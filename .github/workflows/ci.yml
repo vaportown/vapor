@@ -47,6 +47,8 @@ jobs:
           fetch-depth: 0
       - name: Check names and citations against the pinned spec
         uses: vaportown/vapor-spec@4545ec6b1b192fe811a389765d75593b23bbc619 # main 2026-12-08
+      - name: Check PR paths against the integration commit
+        run: python3 scripts/test-ci-pr-scopes.py
       - id: filter
         env:
           EVENT: ${{ github.event_name }}
@@ -60,20 +62,35 @@ jobs:
             echo "tlaheavy=false" >> "$GITHUB_OUTPUT"
             # A push to main builds no release archives; a tag does, in release.yml.
             echo "release=false" >> "$GITHUB_OUTPUT"
+            echo "apple_sdk=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          DIFF="$(git diff --name-only "$PR_BASE" "$PR_HEAD")"
-          echo "$DIFF" | grep -Eq '^(Cargo\.(toml|lock)$|crates/vapor-(app-core/|(store|os)/Cargo\.toml$)|scripts/(check-apple-sqlite-abi\.py|package-app-core-xcframework\.sh)$|\.github/workflows/release-build\.yml$)' && echo "apple_sdk=true" >> "$GITHUB_OUTPUT" || echo "apple_sdk=false" >> "$GITHUB_OUTPUT"
-          echo "$DIFF" | grep -Eq '^specs/((GroupChain|GroupRecovery|Removal|ClockSkew)[^/]*|check\.sh)$' && echo "tlaheavy=true" >> "$GITHUB_OUTPUT" || echo "tlaheavy=false" >> "$GITHUB_OUTPUT"
-          echo "$DIFF" | grep -Evq '^docs/' && echo "code=true" >> "$GITHUB_OUTPUT" || echo "code=false" >> "$GITHUB_OUTPUT"
-          echo "$DIFF" | grep -Eq '^(specs/|crates/vapor-core/|crates/vapor-store/src/missions|crates/vapord/src/missions|crates/vapor-proto/src/missions|\.github/workflows/ci\.yml)' && echo "tla=true" >> "$GITHUB_OUTPUT" || echo "tla=false" >> "$GITHUB_OUTPUT"
-          echo "$DIFF" | grep -Eq '^(proofs/|crates/vapor-core/|\.github/workflows/ci\.yml)' && echo "lean=true" >> "$GITHUB_OUTPUT" || echo "lean=false" >> "$GITHUB_OUTPUT"
-          echo "$DIFF" | grep -Eq '^(crates/vapor-vt/|\.github/workflows/ci\.yml)' && echo "kani=true" >> "$GITHUB_OUTPUT" || echo "kani=false" >> "$GITHUB_OUTPUT"
-          echo "$DIFF" | grep -Eq '^(specs/tamarin/|\.github/workflows/ci\.yml)' && echo "tamarin=true" >> "$GITHUB_OUTPUT" || echo "tamarin=false" >> "$GITHUB_OUTPUT"
-          echo "$DIFF" | grep -Eq '^(crates/(vapor|vapord|vapor-os|vapor-store|vapor-search|vapor-app-core|vapor-runtime|vapor-view|vapor-view-peers)/|Cargo\.(toml|lock)|scripts/(install\.sh|stage-runtime\.sh|test-install[^/]*\.py|test-runtime-footprint\.py|check-view-budgets\.sh|long-tests\.sh)|\.github/workflows/(ci|release)\.yml)' && echo "macos=true" >> "$GITHUB_OUTPUT" || echo "macos=false" >> "$GITHUB_OUTPUT"
-          echo "$DIFF" | grep -Eq '^(crates/vapor-view(-peers)?/|Cargo\.(toml|lock)|budgets\.json|scripts/(check-view-peers|check-budgets|check-view-budgets|verify-repo)\.sh|\.github/workflows/ci\.yml)' && echo "view=true" >> "$GITHUB_OUTPUT" || echo "view=false" >> "$GITHUB_OUTPUT"
-          echo "$DIFF" | grep -Eq '^(crates/(vapor-kernel|vapor-store|vapord|vapor-proto|vapor-events)/|Cargo\.(toml|lock)|budgets\.json|\.github/workflows/ci\.yml)' && echo "shadow=true" >> "$GITHUB_OUTPUT" || echo "shadow=false" >> "$GITHUB_OUTPUT"
-          echo "$DIFF" | grep -Eq '^(crates/(vapor-vocab|vapor-kernel|vapor-events|vapor-program)/|Cargo\.(toml|lock)$|budgets\.json$|scripts/(check-vocab|check-budgets|verify-repo)\.sh$|\.github/workflows/ci\.yml$)' && echo "vocab=true" >> "$GITHUB_OUTPUT" || echo "vocab=false" >> "$GITHUB_OUTPUT"
+          # The jobs check out GitHub's synthetic merge. A comparison with the
+          # topic head alone also sees independent changes already on the base.
+          # Disable rename detection so moving a file out of a governed path
+          # still selects the checks for its old name.
+          if ! checkout=$(git rev-parse HEAD) || [ "$checkout" != "$GITHUB_SHA" ] ||
+             ! parents=$(git show -s --format=%P HEAD) || [ "$parents" != "$PR_BASE $PR_HEAD" ] ||
+             ! DIFF=$(git -c core.quotePath=false diff --no-renames --name-only "$PR_BASE" HEAD) ||
+             grep -q '^"' <<< "$DIFF"; then
+            # Missing parents, an unexpected integration, or a quoted filename:
+            # there is no dependable line-oriented path list.
+            for scope in code tla tlaheavy lean kani tamarin macos view shadow vocab release apple_sdk; do
+              echo "$scope=true" >> "$GITHUB_OUTPUT"
+            done
+            exit 0
+          fi
+          grep -Eq '^(Cargo\.(toml|lock)$|crates/vapor-(app-core/|(store|os)/Cargo\.toml$)|scripts/(check-apple-sqlite-abi\.py|package-app-core-xcframework\.sh)$|\.github/workflows/release-build\.yml$)' <<< "$DIFF" && echo "apple_sdk=true" >> "$GITHUB_OUTPUT" || echo "apple_sdk=false" >> "$GITHUB_OUTPUT"
+          grep -Eq '^specs/((GroupChain|GroupRecovery|Removal|ClockSkew)[^/]*|check\.sh)$' <<< "$DIFF" && echo "tlaheavy=true" >> "$GITHUB_OUTPUT" || echo "tlaheavy=false" >> "$GITHUB_OUTPUT"
+          grep -Evq '^docs/|^$' <<< "$DIFF" && echo "code=true" >> "$GITHUB_OUTPUT" || echo "code=false" >> "$GITHUB_OUTPUT"
+          grep -Eq '^(specs/|crates/vapor-core/|crates/vapor-store/src/missions|crates/vapord/src/missions|crates/vapor-proto/src/missions|\.github/workflows/ci\.yml)' <<< "$DIFF" && echo "tla=true" >> "$GITHUB_OUTPUT" || echo "tla=false" >> "$GITHUB_OUTPUT"
+          grep -Eq '^(proofs/|crates/vapor-core/|\.github/workflows/ci\.yml)' <<< "$DIFF" && echo "lean=true" >> "$GITHUB_OUTPUT" || echo "lean=false" >> "$GITHUB_OUTPUT"
+          grep -Eq '^(crates/vapor-vt/|\.github/workflows/ci\.yml)' <<< "$DIFF" && echo "kani=true" >> "$GITHUB_OUTPUT" || echo "kani=false" >> "$GITHUB_OUTPUT"
+          grep -Eq '^(specs/tamarin/|\.github/workflows/ci\.yml)' <<< "$DIFF" && echo "tamarin=true" >> "$GITHUB_OUTPUT" || echo "tamarin=false" >> "$GITHUB_OUTPUT"
+          grep -Eq '^(crates/(vapor|vapord|vapor-os|vapor-store|vapor-search|vapor-app-core|vapor-runtime|vapor-view|vapor-view-peers)/|Cargo\.(toml|lock)|scripts/(install\.sh|stage-runtime\.sh|test-install[^/]*\.py|test-runtime-footprint\.py|check-view-budgets\.sh|long-tests\.sh)|\.github/workflows/(ci|release)\.yml)' <<< "$DIFF" && echo "macos=true" >> "$GITHUB_OUTPUT" || echo "macos=false" >> "$GITHUB_OUTPUT"
+          grep -Eq '^(crates/vapor-view(-peers)?/|Cargo\.(toml|lock)|budgets\.json|scripts/(check-view-peers|check-budgets|check-view-budgets|verify-repo)\.sh|\.github/workflows/ci\.yml)' <<< "$DIFF" && echo "view=true" >> "$GITHUB_OUTPUT" || echo "view=false" >> "$GITHUB_OUTPUT"
+          grep -Eq '^(crates/(vapor-kernel|vapor-store|vapord|vapor-proto|vapor-events)/|Cargo\.(toml|lock)|budgets\.json|\.github/workflows/ci\.yml)' <<< "$DIFF" && echo "shadow=true" >> "$GITHUB_OUTPUT" || echo "shadow=false" >> "$GITHUB_OUTPUT"
+          grep -Eq '^(crates/(vapor-vocab|vapor-kernel|vapor-events|vapor-program)/|Cargo\.(toml|lock)$|budgets\.json$|scripts/(check-vocab|check-budgets|verify-repo)\.sh$|\.github/workflows/ci\.yml$)' <<< "$DIFF" && echo "vocab=true" >> "$GITHUB_OUTPUT" || echo "vocab=false" >> "$GITHUB_OUTPUT"
           # Every input of the release builds. This is the only copy of the list:
           # add a path here when release-build.yml starts to read it.
           RELEASE='^(crates/|Cargo\.(toml|lock)$|budgets\.json$'
@@ -82,7 +99,7 @@ jobs:
           RELEASE="$RELEASE"'|scripts/(test-install-containers\.sh|check-static-binary\.sh|check-static-perf\.sh|pull-image\.sh)$'
           RELEASE="$RELEASE"'|scripts/(test-runtime-footprint\.py|test-trail\.py|runtime-footprint-child\.c)$'
           RELEASE="$RELEASE"'|\.github/workflows/(ci|release|release-build)\.yml$)'
-          echo "$DIFF" | grep -Eq "$RELEASE" && echo "release=true" >> "$GITHUB_OUTPUT" || echo "release=false" >> "$GITHUB_OUTPUT"
+          grep -Eq "$RELEASE" <<< "$DIFF" && echo "release=true" >> "$GITHUB_OUTPUT" || echo "release=false" >> "$GITHUB_OUTPUT"
 
   fast:
     name: Fast (Linux fmt + clippy + unit + PBT + DST + budgets)

@@ -919,7 +919,7 @@ fn the_wipe_leaves_a_shared_body_alone() {
     wipe(alone);
 }
 
-async fn redact_batch(state: &DaemonState, texts: &[String], token: &str) -> (StatusCode, Value) {
+async fn redact_batch(app: &axum::Router, texts: &[String], token: &str) -> (StatusCode, Value) {
     let req = axum::http::Request::builder()
         .method("POST")
         .uri("/v2/redact")
@@ -927,10 +927,7 @@ async fn redact_batch(state: &DaemonState, texts: &[String], token: &str) -> (St
         .header("authorization", format!("Bearer {token}"))
         .body(Body::from(json!({"texts":texts}).to_string()))
         .unwrap();
-    let response = crate::http::router(state.clone())
-        .oneshot(req)
-        .await
-        .unwrap();
+    let response = app.clone().oneshot(req).await.unwrap();
     let code = response.status();
     let bytes = axum::body::to_bytes(response.into_body(), MAX_BODY)
         .await
@@ -943,6 +940,7 @@ async fn registered_values_are_scrubbed_in_each_supported_text_representation() 
     use base64::Engine as _;
     use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
     let state = daemon(true);
+    let app = crate::http::router(state.clone());
     let raw = "fixture/År⛵️🌊?=/%\\\"!";
     let mut registration = add_body("forge");
     registration["value_b64"] = json!(b64(raw));
@@ -985,7 +983,7 @@ async fn registered_values_are_scrubbed_in_each_supported_text_representation() 
     }
     forms.push(STANDARD.encode(format!("sample:{raw}")));
     let expected_len = forms.len();
-    let (status, answer) = redact_batch(&state, &forms, &wrapper).await;
+    let (status, answer) = redact_batch(&app, &forms, &wrapper).await;
     assert_eq!(status, StatusCode::OK);
     let out = answer["texts"].as_array().unwrap();
     assert_eq!(out.len(), expected_len);
@@ -997,7 +995,7 @@ async fn registered_values_are_scrubbed_in_each_supported_text_representation() 
     }
     assert_eq!(out.last().unwrap(), "[connection forge]");
     assert_eq!(
-        redact_batch(&state, &[raw.into()], &session).await.0,
+        redact_batch(&app, &[raw.into()], &session).await.0,
         StatusCode::FORBIDDEN
     );
 }
@@ -1005,13 +1003,14 @@ async fn registered_values_are_scrubbed_in_each_supported_text_representation() 
 #[tokio::test]
 async fn redaction_reloads_after_changes_preserves_ordinary_text_and_limits_each_caller() {
     let state = daemon(true);
+    let app = crate::http::router(state.clone());
     let texts = vec![
         VALUE.to_owned(),
         NEW_VALUE.to_owned(),
         "line 1\nline 2".into(),
     ];
     assert_eq!(
-        redact_batch(&state, &texts, "t").await.1["texts"],
+        redact_batch(&app, &texts, "t").await.1["texts"],
         json!(texts)
     );
     assert!(
@@ -1021,7 +1020,7 @@ async fn redaction_reloads_after_changes_preserves_ordinary_text_and_limits_each
             .is_success()
     );
     assert_eq!(
-        redact_batch(&state, &texts, "t").await.1["texts"],
+        redact_batch(&app, &texts, "t").await.1["texts"],
         json!(["[connection forge]", NEW_VALUE, "line 1\nline 2"])
     );
     let rotated = person(
@@ -1032,7 +1031,7 @@ async fn redaction_reloads_after_changes_preserves_ordinary_text_and_limits_each
     .await;
     assert!(rotated.0.is_success());
     assert_eq!(
-        redact_batch(&state, &texts, "t").await.1["texts"],
+        redact_batch(&app, &texts, "t").await.1["texts"],
         json!(["[connection forge]", "[connection forge]", "line 1\nline 2"])
     );
     let (other, _) = state
@@ -1042,16 +1041,18 @@ async fn redaction_reloads_after_changes_preserves_ordinary_text_and_limits_each
         .unwrap();
     let plain = vec!["short".into()];
     for _ in 0..57 {
-        assert_eq!(redact_batch(&state, &plain, "t").await.0, StatusCode::OK);
+        assert_eq!(redact_batch(&app, &plain, "t").await.0, StatusCode::OK);
     }
     assert_eq!(
-        redact_batch(&state, &plain, "t").await.0,
+        redact_batch(&app, &plain, "t").await.0,
         StatusCode::TOO_MANY_REQUESTS
     );
-    assert_eq!(redact_batch(&state, &plain, &other).await.0, StatusCode::OK);
+    assert_eq!(redact_batch(&app, &plain, &other).await.0, StatusCode::OK);
     let off = daemon(false);
     assert_eq!(
-        redact_batch(&off, &plain, "t").await.0,
+        redact_batch(&crate::http::router(off.clone()), &plain, "t")
+            .await
+            .0,
         StatusCode::NOT_FOUND
     );
     assert_eq!(off.connection_store_opened(), 0);
@@ -1115,6 +1116,7 @@ async fn redaction_refuses_remote_sources_and_invalid_batches_before_loading_val
 #[tokio::test]
 async fn redaction_merges_shared_bytes_and_refuses_labels_containing_a_registered_value() {
     let state = daemon(true);
+    let app = crate::http::router(state.clone());
     let add = |name, value: &str| {
         let mut body = add_body(name);
         body["value_b64"] = json!(b64(value));
@@ -1133,7 +1135,7 @@ async fn redaction_merges_shared_bytes_and_refuses_labels_containing_a_registere
             .is_success()
     );
     let (code, answer) =
-        redact_batch(&state, &["before fixture-one-two-three after".into()], "t").await;
+        redact_batch(&app, &["before fixture-one-two-three after".into()], "t").await;
     assert_eq!(code, StatusCode::OK);
     assert_eq!(answer["texts"], json!(["before [connection first] after"]));
     assert!(
@@ -1142,7 +1144,7 @@ async fn redaction_merges_shared_bytes_and_refuses_labels_containing_a_registere
             .0
             .is_success()
     );
-    let (code, answer) = redact_batch(&state, &["another-fixture".into()], "t").await;
+    let (code, answer) = redact_batch(&app, &["another-fixture".into()], "t").await;
     assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE);
     assert!(!answer.to_string().contains("fixture"));
 }
@@ -1157,6 +1159,7 @@ async fn redaction_pauses_and_preserves_a_restored_item_with_an_unreadable_forma
         ("value_b64", json!(b64("short"))),
     ] {
         let state = daemon(true);
+        let app = crate::http::router(state.clone());
         assert!(
             person(&state, "add", add_body("forge"))
                 .await
@@ -1187,7 +1190,7 @@ async fn redaction_pauses_and_preserves_a_restored_item_with_an_unreadable_forma
                 &SecretBytes::copy_of(&serde_json::to_vec(&restored).unwrap()),
             )
             .unwrap();
-        let (code, answer) = redact_batch(&state, &[VALUE.into()], "t").await;
+        let (code, answer) = redact_batch(&app, &[VALUE.into()], "t").await;
         assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE, "{field}");
         assert!(answer.get("texts").is_none());
         assert!(!answer.to_string().contains(VALUE));
