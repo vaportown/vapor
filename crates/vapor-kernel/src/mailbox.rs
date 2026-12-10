@@ -139,6 +139,24 @@ impl Issuer {
         &self.0
     }
 
+    /// The issuer's part of a request key: its kind, then, for a kind with a name,
+    /// the name's length in bytes and the name (`person`, `kernel`, `router`,
+    /// `session:<len>:<child ref>`, `client:<len>:<name>`, `root_rule:<len>:<rule>`).
+    /// The kind words differ and the length fixes where the name ends, so no two
+    /// issuers share a part and no part is a prefix of another followed by `/`.
+    #[must_use]
+    pub fn key_part(&self) -> String {
+        let named = |kind: &str, name: &str| format!("{kind}:{}:{name}", name.len());
+        match &self.0 {
+            IssuerKind::Person => "person".to_owned(),
+            IssuerKind::Kernel => "kernel".to_owned(),
+            IssuerKind::Router => "router".to_owned(),
+            IssuerKind::Session(s) => named("session", &s.to_string()),
+            IssuerKind::Client(c) => named("client", c),
+            IssuerKind::RootRule(r) => named("root_rule", r),
+        }
+    }
+
     /// The authority a `command` from this issuer carries.
     #[must_use]
     pub fn origin(&self) -> crate::effects::Origin {

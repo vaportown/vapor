@@ -439,8 +439,17 @@ impl Tables {
             return Accepted::NoMission;
         };
         let status = record.status;
-        let key = arrival.occurrence.key(config);
+        let mut key = arrival.occurrence.key(config);
+        // A request is keyed on (mission, issuer, request id): a duplicate is only
+        // ever the same issuer's own retry.
+        if let Occurrence::Command { request } | Occurrence::Control { request, .. } =
+            &arrival.occurrence
+            && config.on(crate::Rule::KeysByIssuer)
+        {
+            key = format!("req/{}/{request}", arrival.issuer.key_part());
+        }
         let mission = arrival.mission.clone();
+        // The idempotency lookup comes first, within the issuer's own keys.
         if self.keys.contains_key(&(mission.clone(), key.clone())) {
             return Accepted::Duplicate;
         }

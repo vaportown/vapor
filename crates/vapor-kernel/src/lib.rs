@@ -211,6 +211,9 @@ pub enum Rule {
     /// The router's issuer delivers what happened: a command or a control entry
     /// from it is refused.
     RouterDeliversOnly,
+    /// A request is keyed by its issuer as well as its id, so one issuer's id never
+    /// makes another's request a duplicate.
+    KeysByIssuer,
     /// A command naming a major the kernel does not serve is refused `version`.
     VersionChecked,
     /// A catalogue entry whose behaviour is not built yet is refused `not_built`.
@@ -224,7 +227,7 @@ pub enum Rule {
 
 impl Rule {
     /// Every rule, for the mutation check.
-    pub const ALL: [Rule; 61] = [
+    pub const ALL: [Rule; 62] = [
         Rule::RepeatableKeysBySequence,
         Rule::ControlFirst,
         Rule::FenceBeforeFailed,
@@ -282,6 +285,7 @@ impl Rule {
         Rule::ClientsWaitForGrants,
         Rule::KernelPathsOnly,
         Rule::RouterDeliversOnly,
+        Rule::KeysByIssuer,
         Rule::VersionChecked,
         Rule::NotBuiltRefused,
         Rule::PermissionListsNarrow,

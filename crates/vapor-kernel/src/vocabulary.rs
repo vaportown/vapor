@@ -11,9 +11,10 @@
 //! named here with [`Status::NotBuilt`], and the kernel refuses it with reason
 //! `not_built`, so nothing half-works.
 //!
-//! Request keys are not scoped by issuer here: an entry's key is its request id
-//! alone, and the duplicate lookup comes before admission, as the request-keys
-//! design asks for a request already admitted.
+//! A request (a `command` or control entry) is keyed on its mission, its issuer, and
+//! its request id, and the duplicate lookup runs first within that issuer's own
+//! keys, so a request already admitted gets its first answer and no issuer can take
+//! or probe another's id.
 
 use serde::Serialize;
 

@@ -53,6 +53,7 @@ scenarios!(
     kernel_paths_admit_only_the_kernel,
     the_router_sends_no_command,
     the_router_sends_no_control,
+    request_keys_belong_to_their_issuer,
     a_stage_issues_nothing_outside_its_column,
     an_unknown_version_is_refused,
     a_not_built_entry_is_refused,
@@ -491,6 +492,58 @@ fn the_router_sends_no_control(config: &Config) -> Check {
         ensure(t == before, "a refused control entry changes nothing")?;
     }
     Ok(())
+}
+
+fn request_keys_belong_to_their_issuer(config: &Config) -> Check {
+    use crate::mailbox::Control;
+    let mut t = world(true, config);
+    let m = mid(1);
+    let shared = || Occurrence::Command {
+        request: "shared".to_owned(),
+    };
+    let body = json!({ "intent": set("by_session") });
+    let agent = || admission().session(session("s1"));
+    ensure(
+        matches!(
+            offer(&mut t, &m, agent(), shared(), body.clone(), config),
+            Accepted::New(_)
+        ),
+        "the session's command is admitted",
+    )?;
+    // The same issuer's retry is a duplicate, and changes nothing.
+    let before = t.clone();
+    ensure(
+        offer(&mut t, &m, agent(), shared(), body, config) == Accepted::Duplicate,
+        "the session's retry gets its first answer",
+    )?;
+    ensure(t == before, "a retry changes nothing")?;
+    // Another issuer that is refused learns nothing about the id: it gets its own
+    // refusal, not `Duplicate`.
+    let before = t.clone();
+    ensure(
+        offer(
+            &mut t,
+            &m,
+            admission().client("ci"),
+            shared(),
+            json!({ "intent": set("by_client") }),
+            config,
+        ) == Accepted::Refused(Reason::Grant),
+        "a client's command under the same id is refused for itself",
+    )?;
+    ensure(t == before, "the refusal changes nothing")?;
+    // The person's pause under the same id is a request of its own, and applies.
+    let pause = Occurrence::Control {
+        request: "shared".to_owned(),
+        command: Control::Paused,
+    };
+    ensure(
+        matches!(
+            offer(&mut t, &m, Issuer::person(), pause, Value::Null, config),
+            Accepted::New(_)
+        ) && t.missions.get(&m).map(|r| r.status) == Some(crate::tables::Status::Paused),
+        "the person's pause under the session's id is applied",
+    )
 }
 
 fn a_stage_issues_nothing_outside_its_column(config: &Config) -> Check {
