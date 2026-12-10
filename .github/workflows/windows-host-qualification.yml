@@ -38,3 +38,5 @@ jobs:
             }
             Write-Host $output
           }
+      - name: Read an authenticated session with the Windows CLI and daemon HTTP server
+        run: cargo run --locked -p vapord --example qualify_session_reader -- .\target\debug\vapor.exe
