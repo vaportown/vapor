@@ -65,6 +65,8 @@
  *                           proposal stops counting for the reports
  *   "stated_prev"           a device takes the held key a version states
  *                           instead of recomputing it from the chain
+ *   "accepted_only"         a restriction, not a rule: the relay serves a
+ *                           device only versions it accepts (traces A, B)
  *   "single_prev"           the round-five device rule: one previous key per
  *                           device, replaced by a later confirmation and
  *                           cleared by a final or a current-key re-founding,
@@ -619,6 +621,10 @@ Fetch(d) ==
         IN
         /\ Liar \/ d \in Hd.st.mem
         /\ IF stopped[d] THEN isRef /\ i > pos[d] ELSE i = pos[d] + 1
+        \* A restriction for round five's counterexamples (traces A and B):
+        \* the relay serves a device only versions it accepts, so no device
+        \* stops.
+        /\ ("accepted_only" \notin Mutant \/ ok)
         /\ Due(d, a)
         /\ rrep' = [rrep EXCEPT ![d] = r]
         /\ IF ok
