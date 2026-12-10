@@ -48,6 +48,26 @@ pub enum TaskControlError {
     Store(io::Error),
 }
 
+/// Lives inside the blocking Rex worker even if the HTTP caller disconnects.
+struct PaneControl {
+    store: Arc<StdRwLock<TaskStore>>,
+    block: String,
+}
+
+impl Drop for PaneControl {
+    fn drop(&mut self) {
+        if let Ok(mut store) = self.store.write() {
+            store.controlling_panes.remove(&self.block);
+        }
+    }
+}
+
+fn changed_pane() -> TaskControlError {
+    TaskControlError::Conflict(
+        "this session or its Rex pane changed: look again before controlling it".into(),
+    )
+}
+
 /// A process may have started this long after the task was last heard from and still be
 /// the task's own (clock steps, coarse `ps` timing).
 const PID_REUSE_SLACK_SECS: u64 = 120;
@@ -2682,6 +2702,9 @@ impl DaemonState {
                     let mut store = self.inner.tasks.write().map_err(|_| {
                         DispatchError::Failed("task store lock poisoned".to_string())
                     })?;
+                    store
+                        .allow_pane_registration(spawned.block_id.as_deref(), Some(&task_id))
+                        .map_err(|e| DispatchError::Failed(e.to_string()))?;
                     let mut rec = store.get(&task_id).unwrap_or(initial_record);
                     rec.rex_session = spawned.session_id;
                     if spawned.window_id.is_some() {
@@ -2867,6 +2890,9 @@ impl DaemonState {
                 .tasks
                 .write()
                 .map_err(|_| io::Error::other("task store lock poisoned"))?;
+            if req.host_id.as_ref().is_none_or(|h| h == self.host_id()) {
+                store.allow_pane_registration(req.rex_block.as_deref(), Some(id))?;
+            }
             store.attach(id, &req, Some(&self.inner.host_id), active_tier, now)
         };
 
@@ -2905,6 +2931,12 @@ impl DaemonState {
                 .map_err(|_| io::Error::other("task store lock poisoned"))?;
             // A rename or re-adoption while checking must keep its current title.
             if store.adoption_title(&req) == title {
+                if req.host_id.as_ref().is_none_or(|h| h == self.host_id())
+                    && !store.controlling_panes.is_empty()
+                {
+                    let prior = store.id_for_session(&req.session_id.0);
+                    store.allow_pane_registration(req.rex_block.as_deref(), prior.as_deref())?;
+                }
                 break store.adopt_with_title(
                     &req,
                     Some(self.inner.host_id.clone()),
@@ -3114,6 +3146,29 @@ impl DaemonState {
         Ok(resumed)
     }
 
+    fn reserve_pane_control(
+        &self,
+        expected: &TaskRecord,
+        allow: impl FnOnce(&TaskRecord) -> bool,
+    ) -> Result<PaneControl, TaskControlError> {
+        let mut tasks =
+            self.inner.tasks.write().map_err(|_| {
+                TaskControlError::Store(io::Error::other("task store lock poisoned"))
+            })?;
+        let block = expected.rex_block.as_ref().ok_or_else(changed_pane)?;
+        if !tasks
+            .current_pane_owner(expected, self.host_id())
+            .is_some_and(allow)
+            || !tasks.controlling_panes.insert(block.clone())
+        {
+            return Err(changed_pane());
+        }
+        Ok(PaneControl {
+            store: self.inner.tasks.clone(),
+            block: block.clone(),
+        })
+    }
+
     /// Closes a session's pane in Rex and lists the session as closed. A working session is
     /// stopped first, never closed out from under itself. A session that already ended
     /// only has its leftover pane closed. `Ok(None)` when there is no such task.
@@ -3159,39 +3214,40 @@ impl DaemonState {
                 "this session runs in a terminal outside Rex: close it there".into(),
             ));
         };
-        // Last look before acting: a session that started working again stays open.
-        let latest = self
-            .get_task(id)
-            .ok_or_else(|| TaskControlError::Conflict("this session is no longer listed".into()))?;
-        if latest.updated_at_secs != task.updated_at_secs
-            || !matches!(latest.state, TaskState::Idle | TaskState::Waiting)
-        {
-            return Err(TaskControlError::Conflict(
-                "this session changed since it was shown: look again before closing it".into(),
-            ));
-        }
-        {
-            {
-                let rex = Arc::clone(&self.inner.rex_client);
-                // Block ids are unique across Rex, so no session scope: a stale session
-                // would make Rex answer "not found" for a pane that is still open.
-                crate::blocking::run(move || match rex.close_block("", &block) {
-                    Err(err) if block_missing_error(&err) => Ok(()),
-                    other => other,
-                })
-                .await
-                .map_err(|e| TaskControlError::Rex(format!("closing the pane failed: {e}")))?
-                .map_err(TaskControlError::Rex)?;
+        let state = self.clone();
+        let expected = task.clone();
+        let _control = crate::blocking::run(move || {
+            let control = state.reserve_pane_control(&expected, |now| {
+                now.updated_at_secs == expected.updated_at_secs
+                    && matches!(now.state, TaskState::Idle | TaskState::Waiting)
+            })?;
+            // Block ids are unique across Rex, including when its session was renamed.
+            match state.inner.rex_client.close_block("", &block) {
+                Err(err) if block_missing_error(&err) => Ok(()),
+                other => other.map_err(TaskControlError::Rex),
+            }?;
+            Ok::<_, TaskControlError>(control)
+        })
+        .await
+        .map_err(|e| TaskControlError::Rex(format!("closing the pane failed: {e}")))??;
+        let closed = {
+            let mut tasks = self.inner.tasks.write().map_err(|_| {
+                TaskControlError::Store(io::Error::other("task store lock poisoned"))
+            })?;
+            let now = tasks
+                .current_pane_owner(&task, self.host_id())
+                .ok_or_else(changed_pane)?;
+            // Rex could have answered after the task attached to a new wrapper,
+            // or after the reaper already observed this pane's close.
+            if matches!(now.state, TaskState::Exited | TaskState::Failed) {
+                return Ok(Some(now.clone()));
             }
-        }
-        let closed = self
-            .inner
-            .tasks
-            .write()
-            .map_err(|_| TaskControlError::Store(io::Error::other("task store lock poisoned")))?
-            .close(id, CLOSED_FROM_VAPOR, Self::now_secs());
-        let Some(closed) = closed else {
-            return Ok(self.get_task(id));
+            if !matches!(now.state, TaskState::Idle | TaskState::Waiting) {
+                return Err(changed_pane());
+            }
+            tasks
+                .close(id, CLOSED_FROM_VAPOR, Self::now_secs())
+                .ok_or_else(changed_pane)?
         };
         self.publish_if_present(closed.clone());
         self.persist_tasks()
@@ -3221,17 +3277,26 @@ impl DaemonState {
                 "this session runs in a terminal outside Rex: stop it there".into(),
             ));
         };
-        let rex = Arc::clone(&self.inner.rex_client);
-        crate::blocking::run(move || rex.send_key("", &block, "escape"))
-            .await
-            .map_err(|e| TaskControlError::Rex(format!("stopping the session failed: {e}")))?
-            .map_err(|err| {
-                TaskControlError::Rex(if block_missing_error(&err) {
-                    "that session's pane is no longer open in Rex".into()
-                } else {
-                    err
-                })
+        let state = self.clone();
+        let expected = task.clone();
+        crate::blocking::run(move || {
+            let _control = state.reserve_pane_control(&expected, |now| {
+                matches!(now.state, TaskState::Launching | TaskState::Working)
             })?;
+            state
+                .inner
+                .rex_client
+                .send_key("", &block, "escape")
+                .map_err(|err| {
+                    TaskControlError::Rex(if block_missing_error(&err) {
+                        "that session's pane is no longer open in Rex".into()
+                    } else {
+                        err
+                    })
+                })
+        })
+        .await
+        .map_err(|e| TaskControlError::Rex(format!("stopping the session failed: {e}")))??;
         Ok(Some(task))
     }
 
