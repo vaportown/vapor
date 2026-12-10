@@ -24,8 +24,9 @@ const SETUP: &str = "\
 /// Each wrapped built-in on small operands, with the exact steps it charges. The rates
 /// are in `docs/programs.md`: copying 4 units a step, substring search 16, converting 1,
 /// normalizing 0.25, a pattern 0.5, JSON parsing 1 and writing 0.125, array items
-/// 0.125, array search 0.25, split pieces 0.125, arguments 0.5, sort comparisons 0.0625,
-/// and own properties 0.03125; each charge rounds down.
+/// 0.125, array search 0.25, split pieces 0.125, arguments 0.5,
+/// and own properties 0.03125; each charge rounds down. A replacement string is applied
+/// once per match in bytecode, charged for what each one copies.
 const TABLE: &[(&str, u64)] = &[
     // Substring search: (scanned positions) x (needle length) / 16.
     ("t.indexOf('c')", 4),
@@ -80,10 +81,19 @@ const TABLE: &[(&str, u64)] = &[
     ("a64.with(0, 1)", 520),
     ("fresh().shift()", 512 + 512),
     ("fresh().unshift(1, 2)", 512 + 528),
-    // 64 x 6 comparisons / 0.0625; none with a comparator, whose calls are metered.
-    ("a64.toSorted()", 6144),
-    ("fresh().sort()", 512 + 6144),
-    ("a64.toSorted((x, y) => x - y)", 0),
+    // 64 items / 0.125. Each comparison is a metered call, charged for the shorter
+    // string form / 16 (here under 16 units, so nothing more).
+    ("a64.toSorted()", 512),
+    ("fresh().sort()", 512 + 512),
+    ("a64.toSorted((x, y) => x - y)", 512),
+    // Two repeats (8 + 12), 3 items, then the two comparisons with a 32-unit form.
+    ("['a'.repeat(32), 'a'.repeat(48), 'b'].sort()", 20 + 24 + 2),
+    // Items / 0.25, plus items x a string needle's length / 16.
+    ("a64.indexOf(5)", 256),
+    // The needle's repeat (8), then 2 items and 2 x 32 units.
+    ("[p32, p32].indexOf('b'.repeat(32))", 8 + 8 + 4),
+    ("[p32, p32].includes('b'.repeat(32))", 8 + 8 + 4),
+    ("[p32, p32].lastIndexOf('b'.repeat(32))", 8 + 8 + 4),
     // Done in bytecode, which the meter counts as it goes.
     ("a64.concat(a64)", 0),
     ("[a64, a64].flat()", 0),
@@ -187,6 +197,87 @@ fn each_wrapped_built_in_charges_exactly_its_operands_work() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// Replacement strings and the matches they apply to: each `$` pattern, captures that
+/// did not take part, names that are missing, empty matches, sticky and Unicode
+/// patterns, string searches, and a program-defined `exec`.
+const SUBSTITUTIONS: &[&str] = &[
+    "'abcabc'.replace(/b/g, '[$&]')",
+    "'abcabc'.replace(/(b)(c)/g, '$2$1$$')",
+    "'abcabc'.replace(/(b)/g, '$0$00$01$10$1x$2')",
+    "'abcabc'.replace(/(?<n>b)/g, '<$<n>>$<m>$<n')",
+    "'abcabc'.replace(/b/g, '$<n>')",
+    "'abcabc'.replace(/b/, \"$`|$'\")",
+    "'abcabc'.replace(/c/g, \"$'$`\")",
+    "'abc'.replace(/x*/g, '-$&-')",
+    "'a\\u{1F600}b'.replace(/(?:)/gu, '.')",
+    "'aaaa'.replace(/a/y, 'b')",
+    "'aaaa'.replace(/a/gy, '$&b')",
+    "'abc'.replace(/(b)|(z)/g, '[$1|$2]')",
+    "'abc'.replaceAll(/b/g, '$&$&')",
+    "'abcb'.replace('b', \"$`$&$'$$$1\")",
+    "'abcb'.replaceAll('b', \"[$`$&$'$$$<x>]\")",
+    "'abcb'.replaceAll('', '$&.')",
+    "'abc'.replace(/b/g, '$')",
+    "'abc'.replace(/b/g, 'x$')",
+    "'abc'.replace(/b/g, '$$$')",
+    "'abc'.replace(/(b)/g, '$11')",
+    "'abcdefghijkl'.replace(/(a)(b)(c)(d)(e)(f)(g)(h)(i)(j)(k)/, '$11$10$012$99')",
+    "'abc'.replace(/b/g)",
+    "'abc'.replace(/b/g, 42)",
+    "'abc'.replace(/b/g, { toString() { return '<$&>'; } })",
+    "RegExp.prototype[Symbol.replace].call({ exec() { if (this.done) return null; this.done = true; \
+     return { 0: 'b', 1: 7, length: 3, index: 1, groups: { g: { toString() { return 'G'; } } } }; }, flags: '' }, \
+     'abc', '[$1|$2|$<g>|$<h>|$&]')",
+    "RegExp.prototype[Symbol.replace].call({ exec() { if (this.n === 2) return null; this.n = (this.n || 0) + 1; \
+     return { 0: 'x', length: 1, index: 3 - this.n }; }, flags: 'g', lastIndex: 0 }, 'abcd', \"($`|$')\")",
+    "RegExp.prototype[Symbol.replace].call({ exec() { if (this.done) return null; this.done = true; \
+     return { 0: 'b', length: 1, index: 9 }; }, flags: '' }, 'abc', \"$`$'\")",
+    "(() => { try { return RegExp.prototype[Symbol.replace].call({ exec() { if (this.done) return null; \
+     this.done = true; return { 0: 'b', length: 1, index: 1, groups: null }; }, flags: '' }, 'abc', '$<a>'); } \
+     catch (e) { return e.name; } })()",
+];
+
+/// The results of `expressions` in one program run, or in a context of the engine
+/// itself, which has none of the prelude's wrappers.
+fn results(expressions: &[&str], wrapped: bool) -> Vec<String> {
+    let list = expressions.join(",\n");
+    if wrapped {
+        let source = format!(
+            "function step(s) {{\n  const out = [{list}];\n  return {{ state: {{ out }}, effects: [] }};\n}}"
+        );
+        let run = probe(Limits::PRODUCTION, &source);
+        assert_eq!(run.kind, RunKind::Ok, "{:?}", run.error);
+        let output: serde_json::Value =
+            serde_json::from_str(run.output.as_deref().unwrap()).unwrap();
+        serde_json::from_value(output["state"]["out"].clone()).unwrap()
+    } else {
+        let runtime = rquickjs::Runtime::new().unwrap();
+        let context = rquickjs::Context::full(&runtime).unwrap();
+        context.with(|ctx| {
+            let text: String = ctx.eval(format!("JSON.stringify([{list}])")).unwrap();
+            serde_json::from_str(&text).unwrap()
+        })
+    }
+}
+
+#[test]
+fn a_replacement_string_gives_the_engines_own_results() {
+    assert_eq!(results(SUBSTITUTIONS, true), results(SUBSTITUTIONS, false));
+}
+
+#[test]
+fn an_array_of_property_names_is_refused_as_a_replacer() {
+    let got = results(
+        &[
+            "(() => { try { return JSON.stringify({ a: 1 }, ['a']); } catch (e) { return e.name; } })()",
+            "JSON.stringify({ a: 1, b: 2 }, (k, v) => (k === 'b' ? undefined : v))",
+            "JSON.stringify({ a: 1 }, null, 1)",
+        ],
+        true,
+    );
+    assert_eq!(got, ["TypeError", "{\"a\":1}", "{\n \"a\": 1\n}"]);
+}
+
 /// Operands too long for the meter, made without a charge: a 16,777,216-unit string
 /// (ropes, never written out), a 1,048,576-unit one for the results charged after the
 /// call, a sparse array of length 100,000,000, a dense array of 65,535 items (the most arguments a call takes), and an
@@ -212,6 +303,11 @@ const BOUNDS: &[&str] = &[
     "s.split('y')",
     "s.replace('y', '')",
     "s.replaceAll('y', '')",
+    "'xx'.replace(/x/g, s)",
+    "'xx'.replaceAll(/x/g, s)",
+    "'xx'.replace('x', s)",
+    "'xx'.replaceAll('x', s)",
+    "/x/g[Symbol.replace]('xx', s)",
     "'a'.match(s)",
     "'a'.matchAll(s)",
     "'a'.search(s)",
@@ -236,6 +332,11 @@ const BOUNDS: &[&str] = &[
     "sparse.indexOf(1)",
     "sparse.includes(1)",
     "sparse.lastIndexOf(1)",
+    "[s, s].indexOf(s)",
+    "[s, s].includes(s)",
+    "[s, s].lastIndexOf(s)",
+    "[s, s + 'y'].sort()",
+    "[s, s + 'y'].toSorted()",
     "sparse.fill(1)",
     "sparse.slice()",
     "sparse.splice(0, 1)",
@@ -358,6 +459,7 @@ fn every_wrapped_built_in_ends_at_the_step_limit_on_long_operands() {
 const BYPASS: &str = r#"function step(st) {
   const fails = [];
   const check = (what, ok) => { if (!ok) fails.push(what); };
+  const threw = (f) => { try { f(); return false; } catch (e) { return e instanceof TypeError; } };
   const isOriginal = (f) => wrapperKind(f) === "original";
   const cost = (f) => { const b = charged(); f(); return charged() - b; };
 
@@ -423,10 +525,15 @@ const BYPASS: &str = r#"function step(st) {
   const matcher = { [Symbol.match](s) { hooked.push(s); return null; } };
   "abc".match(matcher);
   for (let i = 0; i < hooked.length; i++) check("a hook sees an original", !isOriginal(hooked[i]));
-  let matchReads = 0;
-  const notRegExp = { get [Symbol.match]() { matchReads++; return false; }, toString() { return "a"; } };
-  "abc".startsWith(notRegExp);
-  check("Symbol.match read more than once", matchReads === 1);
+  let protocolReads = 0;
+  const notRegExp = { get [Symbol.match]() { protocolReads++; return false; }, toString() { return "a"; } };
+  check("a Symbol.match getter is refused", threw(() => "abc".startsWith(notRegExp)));
+  check("a Symbol.match getter is refused by RegExp", threw(() => new RegExp(notRegExp)));
+  const spreads = { get [Symbol.isConcatSpreadable]() { protocolReads++; return true; }, length: 1, 0: "a" };
+  check("a Symbol.isConcatSpreadable getter is refused", threw(() => [].concat(spreads)));
+  check("a protocol getter ran", protocolReads === 0);
+  check("a data Symbol.match is read", "abc".startsWith({ [Symbol.match]: false, toString() { return "a"; } }));
+  check("a data Symbol.isConcatSpreadable is read", [].concat({ [Symbol.isConcatSpreadable]: true, length: 1, 0: "a" })[0] === "a");
   let primitiveCalls = 0;
   const count = { [Symbol.toPrimitive]() { primitiveCalls++; return 3; } };
   check("repeat with a toPrimitive count", "ab".repeat(count) === "ababab");

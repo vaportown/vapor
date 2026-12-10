@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 //! The engine's tests: the allowlist snapshot, the operand-length charges, the hostile
-//! corpus, meter equality, the sample tasks, arbitrary input, and the compile ceiling.
+//! corpus, meter equality, the time work takes between polls, the sample tasks,
+//! arbitrary input, and the compile ceiling.
 //! One test binary, so the timed workspace run pays for one process. The costly tests run
 //! after the timed run; see `long_run`.
 
@@ -14,6 +15,7 @@ mod long_run;
 mod meter;
 mod props;
 mod stack;
+mod stretch;
 mod tasks;
 
 use vapor_program::{Engine, Function, Limits, Request, StepKind, StepOutcome};

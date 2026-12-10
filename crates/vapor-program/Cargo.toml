@@ -18,5 +18,12 @@ vapor-os = { workspace = true }
 # asks it which compiler and flags that build uses. Host-only; nothing ships it.
 cc = "1.13"
 
+[features]
+# Test only: `Engine::with_wrapper_probe`, which gives programs the globals the
+# allowlist and charge tests read. The crate's own tests turn it on (below); nothing
+# else may.
+wrapper-probe = []
+
 [dev-dependencies]
 proptest = { workspace = true }
+vapor-program = { path = ".", features = ["wrapper-probe"] }

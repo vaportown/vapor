@@ -45,12 +45,15 @@
 //!
 //! # What this crate does not bound
 //!
-//! It does not bound CPU or wall time. One poll comes about every 10,000 steps whatever
-//! each step costs. The charged built-ins keep their work in step with the meter, but
-//! operators and syntax over long values (string `+`, spread, comparisons, long prototype
-//! chains), `BigInt` arithmetic, the work a built-in does before a charge that follows
-//! its result, and garbage collection still run natively between two polls, each bounded
-//! only by the heap. The thread's CPU time is read at every poll as a backstop: a run
+//! It does not bound CPU or wall time. One poll comes about every 10,000 steps (loop
+//! iterations and calls) whatever each step costs. The charged built-ins keep their
+//! work in step with the meter, but operators and syntax over long values (comparisons,
+//! `Map` and `Set` keys, property keys, `ToNumber` of strings, spread, long prototype
+//! chains), `BigInt` arithmetic, straight-line code in a loop body, the work a built-in
+//! does before a charge that follows its result, and garbage collection still run
+//! natively between two polls. Neither the meter nor the heap bounds them (strings reach
+//! the engine's length cap as ropes), and one poll interval of some measured in seconds
+//! to minutes on long operands; `docs/programs.md` gives the figures. The thread's CPU time is read at every poll as a backstop: a run
 //! that passes it ends as [`RunKind::Backstop`], which is never compared with another
 //! run. The backstop is a hint, not a bound. The bound belongs to the process that runs
 //! the engine: an external kill at a wall deadline and the operating system's CPU limit
@@ -124,11 +127,13 @@ pub const RETIRED_LANGUAGE_IDS: &[&str] = &["js1/quickjs-ng-0.18.0"];
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const PRELUDES: &[(&str, &str)] = &[(
     LANGUAGE_ID,
-    "2fef8e3a82c5523c702dbd065d311876a693133daa8e93d6853ce31d8fc957ff",
+    "037ee32b06ba49ef5ca387a9de2dbcdd8978730985e3241395848e93123d81f1",
 )];
 
 /// Whether this build runs programs written for `id`: exactly [`LANGUAGE_ID`]. Every
-/// other id is refused, the retired ones included.
+/// other id is refused, the retired ones included. Nothing calls it yet: the worker
+/// that runs the engine must check a program's id when it is saved, when it is loaded,
+/// and when a step is replayed.
 pub fn accepts_language(id: &str) -> bool {
     id == LANGUAGE_ID
 }

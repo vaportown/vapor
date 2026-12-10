@@ -177,14 +177,17 @@ fi
 
 # 7. The program engine (vapor-program) runs only inside the confined worker, never in
 #    the daemon or the CLI: no crate may depend on it, in any dependency kind, unless it
-#    is named here. None is yet. A missing python3 or cargo fails the check (above).
+#    is named here. None is yet. The engine's own dev-dependency on itself, which turns
+#    on its test-only probe for its own tests and never reaches another crate's build,
+#    is the one exception. A missing python3 or cargo fails the check (above).
 PROGRAM_ENGINE_USERS=""
 if command -v cargo >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
   if cargo metadata --manifest-path "$ROOT_DIR/Cargo.toml" --format-version 1 --no-deps | python3 -c '
 import json, sys
 allowed = set(sys.argv[1].split())
 bad = sorted({p["name"] for p in json.load(sys.stdin)["packages"]
-              for d in p["dependencies"] if d["name"] == "vapor-program" and p["name"] not in allowed})
+              for d in p["dependencies"] if d["name"] == "vapor-program" and p["name"] not in allowed
+              and not (p["name"] == "vapor-program" and d["kind"] == "dev")})
 print(*bad, sep="\n", file=sys.stderr)
 sys.exit(1 if bad else 0)
 ' "$PROGRAM_ENGINE_USERS"; then :; else

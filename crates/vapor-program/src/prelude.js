@@ -133,6 +133,10 @@
   const setPrototypeOf = Object.setPrototypeOf;
   const getterOf = (object, key) => getOwnPropertyDescriptor(object, key).get;
   const sourceOf = getterOf(RegExpProto, "source");
+  const globalOf = getterOf(RegExpProto, "global");
+  const MapCtor = Map;
+  const mapGet = Map.prototype.get;
+  const mapSet = Map.prototype.set;
   const flagGetters = [
     ["d", getterOf(RegExpProto, "hasIndices")], ["g", getterOf(RegExpProto, "global")],
     ["i", getterOf(RegExpProto, "ignoreCase")], ["m", getterOf(RegExpProto, "multiline")],
@@ -141,6 +145,7 @@
   ];
   const setSizeOf = getterOf(Set.prototype, "size");
   const stringIndexOf = StringProto.indexOf;
+  const stringSlice = StringProto.slice;
   const MAX_LENGTH = 9007199254740991;
   // The engine's longest string; a longer result is a RangeError before any work.
   const MAX_STRING = 1073741823;
@@ -162,7 +167,6 @@
   const RATE_PIECES = 0.125; // making one piece of a split or one match of replaceAll
   const RATE_ITEM_SEARCH = 0.25; // reading one array item and comparing it
   const RATE_ARGS = 0.5; // copying one argument of a call
-  const RATE_SORT = 0.0625; // one comparison of the default sort
   const RATE_KEYS = 0.03125; // listing, copying, or changing one own property
   // A search charged after the call may do at most this much work first: about what
   // one interval between two polls costs.
@@ -231,20 +235,28 @@
     if (isObject(v)) refuse(what, "in programs, its length must be a number");
     return toLength(v);
   };
+  // An argument list's length, as far as a call reads it: the engine refuses more than
+  // 65,535 arguments before reading any.
+  const argumentCount = (list, what) => {
+    const n = lengthOf(list, what);
+    return n > 65536 ? 65536 : n;
+  };
   const keyCount = (o) => (isArray(o) ? ownData(o, "length") : ownKeys(o).length);
+  // Whether `v` is a regular expression, by its brand: the `global` getter throws for
+  // anything else, in constant time (RegExp.prototype, which it accepts, is excluded).
   const hasMatcher = (v) => {
     if (!isObject(v) || v === RegExpProto) return false;
     try {
-      apply(sourceOf, v, []);
+      apply(globalOf, v, []);
       return true;
     } catch (e) {
       return false;
     }
   };
-  // IsRegExp: reads Symbol.match once, as the built-ins do.
-  const isRegExp = (v) => {
+  // IsRegExp: reads Symbol.match once, as the built-ins do; a getter there is refused.
+  const isRegExp = (v, what) => {
     if (!isObject(v)) return false;
-    const m = v[matchSymbol];
+    const m = dataGet(v, matchSymbol, what);
     return m !== undefined ? !!m : hasMatcher(v);
   };
   // The flags a regular expression was made with, from its own slots.
@@ -257,7 +269,7 @@
   };
   // The engine's check that a regular expression argument has the g flag.
   const requireGlobal = (v, what) => {
-    if (!isRegExp(v)) return;
+    if (!isRegExp(v, what)) return;
     const flags = v.flags;
     if (flags === undefined || flags === null) refuse(what, "cannot convert to object");
     if (apply(stringIndexOf, `${flags}`, ["g"]) < 0) refuse(what, "regexp must have the 'g' flag");
@@ -328,7 +340,7 @@
     includes(...a) {
       setPrototypeOf(a, null);
       const s = thisString(this, string("includes"));
-      if (isRegExp(a[0])) refuse(string("includes"), "regexp not supported");
+      if (isRegExp(a[0], string("includes"))) refuse(string("includes"), "regexp not supported");
       if (a.length > 0) a[0] = stringOnce(a[0]);
       if (a.length > 1) a[1] = numberOnce(a[1]);
       // The same search as indexOf on the same primitives, which also says where it
@@ -338,7 +350,7 @@
     startsWith(...a) {
       setPrototypeOf(a, null);
       const s = thisString(this, string("startsWith"));
-      if (isRegExp(a[0])) refuse(string("startsWith"), "regexp not supported");
+      if (isRegExp(a[0], string("startsWith"))) refuse(string("startsWith"), "regexp not supported");
       if (a.length > 0) a[0] = stringOnce(a[0]);
       if (a.length > 1) a[1] = numberOnce(a[1]);
       spend(textLength(a[0]), RATE_SEARCH);
@@ -347,7 +359,7 @@
     endsWith(...a) {
       setPrototypeOf(a, null);
       const s = thisString(this, string("endsWith"));
-      if (isRegExp(a[0])) refuse(string("endsWith"), "regexp not supported");
+      if (isRegExp(a[0], string("endsWith"))) refuse(string("endsWith"), "regexp not supported");
       if (a.length > 0) a[0] = stringOnce(a[0]);
       if (a.length > 1) a[1] = numberOnce(a[1]);
       spend(textLength(a[0]), RATE_SEARCH);
@@ -477,7 +489,7 @@
     }
     const s = thisString(t, what);
     if (a.length > 0) a[0] = stringOnce(a[0]);
-    if (typeof a[1] !== "function" && a.length > 1) a[1] = stringOnce(a[1]);
+    if (typeof a[1] !== "function" && a.length > 1) a[1] = substitution(`${stringOnce(a[1])}`);
     const n = s.length;
     const m = textLength(a[0]);
     spend(searchWork(n, m, 0), RATE_SEARCH);
@@ -552,6 +564,13 @@
   }
 
   const array = (t) => "Array.prototype." + t;
+  // Searching `count` items for `needle`: each item read, and, for a string needle, each
+  // item compared with it, which costs at most the needle's length (two strings of
+  // different lengths differ at once).
+  const searchItems = (count, needle) => {
+    spend(count, RATE_ITEM_SEARCH);
+    if (typeof needle === "string") spend(count * needle.length, RATE_SEARCH);
+  };
   // The receiver's length, read after the arguments are converted, as the built-in will
   // read it: nothing runs between the two reads.
   const arrays = {
@@ -569,14 +588,14 @@
       setPrototypeOf(a, null);
       if (a.length > 1) a[1] = numberOnce(a[1]);
       const n = lengthOf(this, array("indexOf"));
-      if (n !== undefined) spend(n - relative(a[1], n), RATE_ITEM_SEARCH);
+      if (n !== undefined) searchItems(n - relative(a[1], n), a[0]);
       return apply(originalOf.arrayIndexOf, this, a);
     },
     includes(...a) {
       setPrototypeOf(a, null);
       if (a.length > 1) a[1] = numberOnce(a[1]);
       const n = lengthOf(this, array("includes"));
-      if (n !== undefined) spend(n - relative(a[1], n), RATE_ITEM_SEARCH);
+      if (n !== undefined) searchItems(n - relative(a[1], n), a[0]);
       return apply(originalOf.arrayIncludes, this, a);
     },
     lastIndexOf(...a) {
@@ -586,7 +605,7 @@
       if (n !== undefined) {
         const from = a.length > 1 ? toInteger(a[1]) : n - 1;
         const k = from >= 0 ? (from < n - 1 ? from : n - 1) : n + from;
-        spend(k + 1, RATE_ITEM_SEARCH);
+        searchItems(k + 1, a[0]);
       }
       return apply(originalOf.arrayLastIndexOf, this, a);
     },
@@ -666,7 +685,7 @@
         const E = i < 0 ? O : items[i];
         let spreadable = false;
         if (isObject(E)) {
-          const flag = E[spreadableSymbol];
+          const flag = dataGet(E, spreadableSymbol, what);
           spreadable = flag !== undefined ? !!flag : isArray(E);
         }
         if (spreadable) {
@@ -720,14 +739,32 @@
     if (n !== undefined) spend((weight === undefined ? 1 : weight) * n + (a.length > numbers ? a.length - numbers : 0), RATE_ITEMS);
     return apply(originalOf[name], t, a);
   };
+  // The built-in collects the items natively (a sparse array's whole length), then
+  // compares. Without a comparator, it is given one that compares exactly as the default
+  // does (string forms, in code units, each item converted once), so each comparison is a
+  // metered call, charged for the units it compares.
   const sortArray = (t, a, name) => {
     const n = lengthOf(t, array(name));
-    if (n !== undefined && a[0] === undefined) {
-      let log = 1;
-      for (let p = 2; p < n; p *= 2) log++;
-      spend(n * log, RATE_SORT);
-    }
-    return apply(originalOf[name], t, a);
+    if (n !== undefined) spend(n, RATE_ITEMS);
+    if (a[0] !== undefined) return apply(originalOf[name], t, a);
+    const converted = new MapCtor();
+    const form = (v) => {
+      if (typeof v === "string") return v;
+      if (!isObject(v)) return `${v}`;
+      let s = apply(mapGet, converted, [v]);
+      if (s === undefined) {
+        s = `${v}`;
+        apply(mapSet, converted, [v, s]);
+      }
+      return s;
+    };
+    const compare = (x, y) => {
+      const xs = form(x);
+      const ys = form(y);
+      spend(xs.length < ys.length ? xs.length : ys.length, RATE_SEARCH);
+      return xs < ys ? -1 : xs > ys ? 1 : 0;
+    };
+    return apply(originalOf[name], t, [compare]);
   };
   function flatten(target, source, length, start, depth, mapper, thisArg, what) {
     let t = start;
@@ -796,6 +833,9 @@
     },
     stringify(...a) {
       setPrototypeOf(a, null);
+      // The engine filters by an array of names with a search per name and per object
+      // written, natively: refused (a function replacer can filter instead).
+      if (isArray(a[1])) refuse("JSON.stringify", "in programs, the replacer must be a function or omitted; an array of property names is not available");
       const r = apply(originalOf.stringify, this, a);
       if (typeof r === "string") spend(r.length, RATE_STRINGIFY);
       return r;
@@ -869,12 +909,12 @@
     // The argument list a call is given: read item by item without a poll.
     apply(...a) {
       setPrototypeOf(a, null);
-      if (isObject(a[2])) spend(lengthOf(a[2], "Reflect.apply"), RATE_ARGS);
+      if (isObject(a[2])) spend(argumentCount(a[2], "Reflect.apply"), RATE_ARGS);
       return apply(originalOf.reflectApply, this, a);
     },
     construct(...a) {
       setPrototypeOf(a, null);
-      if (isObject(a[1])) spend(lengthOf(a[1], "Reflect.construct"), RATE_ARGS);
+      if (isObject(a[1])) spend(argumentCount(a[1], "Reflect.construct"), RATE_ARGS);
       return apply(originalOf.construct, this, a);
     },
     parseInt(...a) {
@@ -930,7 +970,7 @@
     // Function.prototype.apply: the argument list, as Reflect.apply.
     functionApply(...a) {
       setPrototypeOf(a, null);
-      if (isObject(a[1])) spend(lengthOf(a[1], "Function.prototype.apply"), RATE_ARGS);
+      if (isObject(a[1])) spend(argumentCount(a[1], "Function.prototype.apply"), RATE_ARGS);
       return apply(originalOf.functionApply, this, a);
     },
     // A bound function the engine makes copies its bound arguments on every call, and
@@ -1035,12 +1075,105 @@
       setPrototypeOf(a, null);
       return recompiled(this, a, matchAllSymbol, "[Symbol.matchAll]");
     },
+    // A replacement string is applied once per match, natively and without a poll: the
+    // built-in is given a function that applies it instead, so each match is a metered
+    // call, charged for what it copies.
     [replaceSymbol](...a) {
       setPrototypeOf(a, null);
+      if (!isObject(this)) return apply(originalOf[replaceSymbol], this, a);
+      a[0] = stringOnce(a[0]);
+      if (typeof a[1] !== "function") a[1] = substitution(`${stringOnce(a[1])}`);
       const r = apply(originalOf[replaceSymbol], this, a);
       if (typeof r === "string") spend(r.length, RATE_COPY);
       return r;
     },
+  };
+  // GetSubstitution, as the engine writes it, for the replacement string `rep`. The
+  // built-in calls the function with (matched, ...captures, position, string) and, when
+  // the match has them, the named captures last; position is the only number.
+  const substitution = (rep) => {
+    const len = rep.length;
+    // One scan for the first `$`, charged as a search.
+    spend(len, RATE_SEARCH);
+    const first = apply(stringIndexOf, rep, ["$"]);
+    if (first < 0 || first + 1 >= len) {
+      return (...args) => {
+        spend(len, RATE_COPY);
+        return rep;
+      };
+    }
+    const sliceOf = stringSlice;
+    return (...args) => {
+      setPrototypeOf(args, null);
+      const count = args.length;
+      let end = count - 2;
+      let groups;
+      if (typeof args[end] !== "number") {
+        end = count - 3;
+        groups = args[count - 1];
+        if (groups !== undefined) {
+          if (groups === null) throw new TypeErrorCtor("cannot convert to object");
+          groups = apply(ObjectCtor, undefined, [groups]);
+        }
+      }
+      const matched = args[0];
+      const position = args[end];
+      const str = args[end + 1];
+      // args[0..end) are the match and its captures.
+      spend(len, RATE_COPY);
+      let out = "";
+      const add = (piece) => {
+        spend(piece.length, RATE_COPY);
+        out += piece;
+      };
+      let i = 0;
+      for (;;) {
+        let j = apply(stringIndexOf, rep, ["$", i]);
+        if (j < 0 || j + 1 >= len) break;
+        out += apply(sliceOf, rep, [i, j]);
+        const j0 = j++;
+        const c = rep[j++];
+        if (c === "$") {
+          out += "$";
+        } else if (c === "&") {
+          add(matched);
+        } else if (c === "`") {
+          add(apply(sliceOf, str, [0, position]));
+        } else if (c === "'") {
+          add(apply(sliceOf, str, [position + matched.length]));
+        } else if (c >= "0" && c <= "9") {
+          let k = +c;
+          if (j < len) {
+            const c1 = rep[j];
+            if (c1 >= "0" && c1 <= "9") {
+              const k1 = k * 10 + +c1;
+              if (k1 >= 1 && k1 < end) {
+                k = k1;
+                j++;
+              }
+            }
+          }
+          if (k >= 1 && k < end) {
+            if (args[k] !== undefined) add(`${args[k]}`);
+          } else {
+            out += apply(sliceOf, rep, [j0, j]);
+          }
+        } else if (c === "<" && groups !== undefined) {
+          const k = apply(stringIndexOf, rep, [">", j]);
+          if (k < 0) {
+            out += apply(sliceOf, rep, [j0, j]);
+          } else {
+            const capture = groups[apply(sliceOf, rep, [j, k])];
+            if (capture !== undefined) add(`${capture}`);
+            j = k + 1;
+          }
+        } else {
+          out += apply(sliceOf, rep, [j0, j]);
+        }
+        i = j;
+      }
+      return out + apply(sliceOf, rep, [i, len]);
+    };
   };
   const printed = (t, a, name) => {
     const r = apply(originalOf[name], t, a);
@@ -1072,7 +1205,7 @@
   // The RegExp constructor, as the standard writes it, handing the original only a
   // pattern and flags that are already strings.
   const RegExpWrapper = function RegExp(pattern, flags) {
-    const patternIsRegExp = isRegExp(pattern);
+    const patternIsRegExp = isRegExp(pattern, "RegExp");
     let newTarget = new.target;
     if (newTarget === undefined) {
       newTarget = RegExpWrapper;

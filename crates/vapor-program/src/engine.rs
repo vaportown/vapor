@@ -72,6 +72,9 @@ impl Engine {
     /// wrappers, `"original"` for each built-in it replaced, and `""` otherwise, and a
     /// global `charged()` that returns the steps charged so far. The allowlist walk marks
     /// every wrapper by identity with the first, and the charge tests read the second.
+    /// Only built with the test-only `wrapper-probe` feature, which the crate's own tests
+    /// turn on.
+    #[cfg(feature = "wrapper-probe")]
     #[doc(hidden)]
     pub fn with_wrapper_probe(mut self) -> Self {
         self.wrapper_probe = true;
@@ -548,7 +551,10 @@ fn prelude_bytecode(_hooks: TestHooks) -> std::borrow::Cow<'static, [u8]> {
 }
 
 /// Compiles the prelude in a scratch runtime of its own, with no limit, and writes the
-/// compiled script as bytecode. The scratch runtime is forgotten like every other.
+/// compiled script as bytecode without its source text or line tables, which every run
+/// would otherwise read in and retain (about 55 KB of each forgotten runtime). Bytecode
+/// belongs to one runtime, so each run reads its own copy. The scratch runtime is
+/// forgotten like every other.
 fn bytecode_of(source: &str) -> Vec<u8> {
     let runtime = Runtime::new().expect("a scratch runtime starts");
     let context =
@@ -564,8 +570,14 @@ fn bytecode_of(source: &str) -> Vec<u8> {
         // SAFETY: `compiled` is a live compiled script of this context; the returned
         // buffer is `size` bytes allocated by this context, copied and then freed here.
         let bytes = unsafe {
-            let buffer =
-                qjs::JS_WriteObject(raw, &mut size, compiled, qjs::JS_WRITE_OBJ_BYTECODE as i32);
+            let buffer = qjs::JS_WriteObject(
+                raw,
+                &mut size,
+                compiled,
+                (qjs::JS_WRITE_OBJ_BYTECODE
+                    | qjs::JS_WRITE_OBJ_STRIP_SOURCE
+                    | qjs::JS_WRITE_OBJ_STRIP_DEBUG) as i32,
+            );
             assert!(!buffer.is_null(), "the prelude writes as bytecode");
             let bytes = std::slice::from_raw_parts(buffer, size as usize).to_vec();
             qjs::js_free(raw, buffer.cast());
