@@ -120,14 +120,13 @@ fn scoped_router(
     let forum_posts = if rule == HostRule::Remote {
         Router::new()
     } else {
-        crate::workspace_http::forum_action(state.clone(), rule, auth_token.clone()).merge(
-            crate::events_v2::guarded_read(
+        crate::workspace_http::person_dispatch_actions(state.clone(), rule, auth_token.clone())
+            .merge(crate::events_v2::guarded_read(
                 crate::workspace_http::forum_post_reader(),
                 state.clone(),
                 rule,
                 auth_token.clone(),
-            ),
-        )
+            ))
     };
     let mut protected = Router::new()
         .route("/v1/snapshot", snapshot_route.clone())
