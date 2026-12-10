@@ -169,9 +169,10 @@ pub fn stack_depths() -> &'static [(&'static str, u64)] {
     })
 }
 
-/// A hash of the C compiler as this crate's build script found it: the compiler's
-/// `--version` line and the `CC` and `CFLAGS` variables the C build reads. Only the hash
-/// is built in; the values themselves never reach the binary.
+/// A hash of the C compiler as this crate's build script found it, by asking the `cc`
+/// crate the engine's C is built with: the compiler, its `--version` line, its flags and
+/// its environment. Only the hash is built in; the values themselves never reach the
+/// binary.
 pub fn engine_c_compiler() -> &'static str {
     CC_HASH
 }

@@ -230,13 +230,6 @@ pub fn target() -> &'static str {
     TARGET.get_or_init(|| format!("{}-{}-{env}", std::env::consts::ARCH, std::env::consts::OS))
 }
 
-/// The target triple Cargo gives a build script in its `TARGET` variable, for a build
-/// script that must name the target-specific variables a C build reads (`CC_<triple>`
-/// and the like). `None` outside a build script.
-pub fn build_script_target() -> Option<String> {
-    std::env::var("TARGET").ok()
-}
-
 /// The CPU time the calling thread has used. `None` where the platform does not report
 /// it, or the clock cannot be read.
 pub fn thread_cpu_time() -> Option<Duration> {

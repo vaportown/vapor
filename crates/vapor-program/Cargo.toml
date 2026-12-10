@@ -14,8 +14,9 @@ sha2 = { workspace = true }
 vapor-os = { workspace = true }
 
 [build-dependencies]
-# Only for the target triple a build script is given; see build.rs.
-vapor-os = { workspace = true }
+# The same crate the engine's C is built with (already in the lockfile): the build script
+# asks it which compiler and flags that build uses. Host-only; nothing ships it.
+cc = "1.13"
 
 [dev-dependencies]
 proptest = { workspace = true }
