@@ -133,9 +133,22 @@ pub fn trash(
     by: TrashBy<'_>,
     now: i64,
 ) -> io::Result<TrashEntry> {
+    trash_with(db, id, by, now, |_| Ok(()))
+}
+
+/// Recheck a request's authenticated owner in the same write transaction as the
+/// reversible trash entry, live-reference check and captured mass-deletion batch.
+pub fn trash_with(
+    db: &mut Connection,
+    id: &FileId,
+    by: TrashBy<'_>,
+    now: i64,
+    authorized: impl FnOnce(&Connection) -> io::Result<()>,
+) -> io::Result<TrashEntry> {
     let tx = db
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(sql)?;
+    authorized(&tx)?;
     let row = add_trash(&tx, id, &by, now)?;
     tx.commit().map_err(sql)?;
     Ok(row)

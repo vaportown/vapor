@@ -560,7 +560,7 @@ async fn change(
     id: FileId,
     op: Change,
 ) -> Result<Json<Value>, HttpError> {
-    if !matches!(c, Caller::Person) {
+    if !matches!(c, Caller::Person) && !matches!(op, Change::Trash) {
         return Err(error(
             StatusCode::FORBIDDEN,
             "a local person must change file retention",
@@ -571,14 +571,15 @@ async fn change(
         match op {
             Change::Pin(pin) => manifest::set_pin(&mut s.db, &id, host, pin)?,
             Change::Trash => {
-                manifest::trash(
+                manifest::trash_with(
                     &mut s.db,
                     &id,
                     manifest::TrashBy::Person {
-                        actor: "person",
+                        actor: &c.actor(),
                         host,
                     },
                     DaemonState::now_secs() as i64,
+                    |db| c.confirm(db, host),
                 )?;
             }
             Change::Restore => manifest::restore(&mut s.db, &id)?,

@@ -265,19 +265,16 @@ async fn streamed_local_uploads_are_attributed_and_retry_with_one_complete_event
     assert_eq!(code, 416);
     assert_eq!(headers["content-range"], format!("bytes */{}", data.len()));
     let path = format!("/v2/files/{id}");
-    assert_eq!(
-        fetch(
-            &f.app,
-            Method::DELETE,
-            &path,
-            Some(&agent),
-            &[],
-            Body::empty()
-        )
-        .await
-        .0,
-        403
-    );
+    let (code, _, _) = fetch(
+        &f.app,
+        Method::DELETE,
+        &path,
+        Some(&agent),
+        &[],
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(code, 200);
     for _ in 0..2 {
         assert_eq!(
             fetch(
@@ -306,6 +303,20 @@ async fn streamed_local_uploads_are_attributed_and_retry_with_one_complete_event
     let rows: Value = serde_json::from_slice(&trashed).unwrap();
     assert_eq!(rows["files"][0]["id"], id);
     assert!(rows["files"][0]["trash"]["noticed_at"].is_i64());
+    assert_eq!(
+        rows["files"][0]["trash"]["actor"],
+        format!("session/{}", task.id)
+    );
+    assert_eq!(rows["files"][0]["trash"]["host"], f.state.host_id().0);
+    assert_eq!(
+        s.db.query_row(
+            "SELECT session FROM events WHERE type='file.trashed'",
+            [],
+            |r| r.get::<_, String>(0)
+        )
+        .unwrap(),
+        task.id
+    );
     for _ in 0..2 {
         assert_eq!(
             fetch(
@@ -611,39 +622,44 @@ fn failed_file_intents_defer_one_subject_without_hiding_an_independent_file() {
     );
 }
 
+fn manifest_fixture(
+    db: &mut vapor_os::rusqlite::Connection,
+    byte: u8,
+    size: u64,
+    at: i64,
+) -> FileId {
+    let id = FileId::from_digest(&[9; 32], &[byte; 32]);
+    let blocks = vec!["b_00000000000000000000000000000000".into(); size.div_ceil(1 << 20) as usize];
+    manifest::insert(
+        db,
+        manifest::NewFile {
+            id: &id,
+            bytes: size,
+            kind: FileKind::Other,
+            way: Way::Made,
+            placement: vapor_files::Placement::OnOpen,
+            mime: "application/octet-stream",
+            name: "synthetic",
+            sha256: &format!("{byte:02x}").repeat(32),
+            blocks: &blocks,
+            made_by: "person",
+            origin: "test",
+            made_at: at,
+            holder: None,
+        },
+    )
+    .unwrap();
+    id
+}
+
 #[test]
 fn pause_events_capture_the_exact_gibibyte_and_include_later_days_until_restore() {
     let f = Fixture::new();
     let mut s = Service::open(&f.state).unwrap();
     let day = 86_400;
     let at = DaemonState::now_secs() as i64 - 3 * day;
-    let make = |db: &mut vapor_os::rusqlite::Connection, byte: u8, size: u64| {
-        let id = FileId::from_digest(&[9; 32], &[byte; 32]);
-        let blocks =
-            vec!["b_00000000000000000000000000000000".into(); size.div_ceil(1 << 20) as usize];
-        manifest::insert(
-            db,
-            manifest::NewFile {
-                id: &id,
-                bytes: size,
-                kind: FileKind::Other,
-                way: Way::Made,
-                placement: vapor_files::Placement::OnOpen,
-                mime: "application/octet-stream",
-                name: "synthetic",
-                sha256: &format!("{byte:02x}").repeat(32),
-                blocks: &blocks,
-                made_by: "person",
-                origin: "test",
-                made_at: at,
-                holder: None,
-            },
-        )
-        .unwrap();
-        id
-    };
-    let big = make(&mut s.db, 1, 1 << 30);
-    let small = make(&mut s.db, 2, 1);
+    let big = manifest_fixture(&mut s.db, 1, 1 << 30, at);
+    let small = manifest_fixture(&mut s.db, 2, 1, at);
     let by = || manifest::TrashBy::Person {
         actor: "person",
         host: "test",
@@ -1088,4 +1104,125 @@ async fn a_body_crossing_utc_midnight_spends_the_day_of_admission() {
     .await
     .unwrap();
     assert_eq!((made_at, day), (86_400, 1));
+}
+
+#[tokio::test]
+async fn issued_trash_preserves_live_references_requires_current_ownership_and_cannot_confirm_a_pause()
+ {
+    let f = Fixture::new();
+    let task = f.adopt("retention-wrapper").await;
+    let (_, token) = f
+        .state
+        .tokens()
+        .issue("retention-wrapper", "first")
+        .unwrap()
+        .unwrap();
+    let mut s = Service::open(&f.state).unwrap();
+    let at = DaemonState::now_secs() as i64;
+    // Only a manifest is needed to exercise the 1 GiB pause; no large payload is allocated.
+    let id = manifest_fixture(&mut s.db, 17, 1 << 30, at);
+    let path = format!("/v2/files/{id}");
+    manifest::set_holder(&mut s.db, &id, "writing/test", true).unwrap();
+    assert_eq!(
+        fetch(
+            &f.app,
+            Method::DELETE,
+            &path,
+            Some(&token),
+            &[],
+            Body::empty()
+        )
+        .await
+        .0,
+        409
+    );
+    manifest::set_holder(&mut s.db, &id, "writing/test", false).unwrap();
+    manifest::set_pin(&mut s.db, &id, &f.state.host_id().0, true).unwrap();
+    for verb in ["pin", "unpin", "restore"] {
+        assert_eq!(
+            fetch(
+                &f.app,
+                Method::POST,
+                &format!("{path}/{verb}"),
+                Some(&token),
+                &[JSON],
+                Body::empty()
+            )
+            .await
+            .0,
+            403
+        );
+    }
+    assert_eq!(
+        fetch(
+            &f.app,
+            Method::DELETE,
+            &path,
+            Some(&token),
+            &[],
+            Body::empty()
+        )
+        .await
+        .0,
+        409
+    );
+    manifest::set_pin(&mut s.db, &id, &f.state.host_id().0, false).unwrap();
+    s.db.execute("UPDATE core_tasks SET record_json=json_set(record_json,'$.session_id','new-wrapper') WHERE id=?1",[&task.id]).unwrap();
+    assert_eq!(
+        fetch(
+            &f.app,
+            Method::DELETE,
+            &path,
+            Some(&token),
+            &[],
+            Body::empty()
+        )
+        .await
+        .0,
+        403
+    );
+    assert!(manifest::get(&s.db, &id).unwrap().unwrap().trash.is_none());
+    s.db.execute("UPDATE core_tasks SET record_json=json_set(record_json,'$.session_id','retention-wrapper') WHERE id=?1",[&task.id]).unwrap();
+    assert_eq!(
+        fetch(
+            &f.app,
+            Method::DELETE,
+            &path,
+            Some(&token),
+            &[],
+            Body::empty()
+        )
+        .await
+        .0,
+        200
+    );
+    let pause = manifest::status(&s.db).unwrap().purge_pause.unwrap();
+    assert_eq!((pause.files, pause.bytes), (1, 1 << 30));
+    assert_eq!(pause.actor, format!("session/{}", task.id));
+    assert!(
+        s.store
+            .unresolved_notification("files.purge.paused")
+            .unwrap()
+            .unwrap()
+            .content
+            .body
+            .unwrap()
+            .contains(&pause.actor)
+    );
+    let cycle = manifest::get(&s.db, &id).unwrap().unwrap().trash.unwrap();
+    assert!(cycle.noticed_at.is_some());
+    assert_eq!(
+        fetch(
+            &f.app,
+            Method::POST,
+            "/v2/files/purge/confirm",
+            Some(&token),
+            &[JSON],
+            Body::from(json!({"through_cycle":pause.through_cycle}).to_string())
+        )
+        .await
+        .0,
+        403
+    );
+    assert!(!manifest::purge_due(&mut s.db, &id, cycle.cycle, at + 40 * 86400).unwrap());
 }

@@ -229,11 +229,23 @@ impl Service {
                 Subject::new("file", &i.id)
             }
             .map_err(sql)?;
+            let mut refs = vapor_events::Refs::default();
+            if i.kind == "file.trashed" {
+                let actor: String = self
+                    .db
+                    .query_row(
+                        "SELECT actor FROM file_trash WHERE file_id=?1 AND cycle=?2",
+                        params![i.id, i.cycle],
+                        |r| r.get(0),
+                    )
+                    .map_err(sql)?;
+                refs.session = actor.strip_prefix("session/").map(str::to_owned);
+            }
             let mut append = Append::built_in(
                 Draft {
                     event_type: spec.name,
                     subject,
-                    refs: Default::default(),
+                    refs,
                     time: None,
                     data: i.data.clone(),
                 },
