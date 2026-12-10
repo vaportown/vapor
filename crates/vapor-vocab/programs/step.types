@@ -1,0 +1,41 @@
+type VaporReference = { $: `entry.${string}` | `state.${string}` | `mission.${string}`; else?: VaporJson };
+type VaporArgument<T> = VaporReference | (T extends object ? { [P in keyof T]: VaporArgument<T[P]> } : T);
+type VaporEffect = {
+  [C in keyof VaporEffectArgs]: { command: C; args: { [K in keyof VaporEffectArgs[C]]: VaporArgument<VaporEffectArgs[C][K]> }; once?: string; notify?: boolean }
+}[keyof VaporEffectArgs];
+
+type VaporEntry<K extends string = VaporEntryKind> = K extends string ? {
+  kind: K;
+  key: string;
+  lane: "control" | "normal";
+  subject: string;
+  count: number;
+  first_at: number;
+  last_at: number;
+  body: K extends keyof VaporEntryBodies ? VaporEntryBodies[K] : VaporObject;
+} : never;
+
+interface VaporProgramMission {
+  id: string;
+  kept: boolean;
+  status: "active" | "paused" | "ending" | "ended";
+  definition: string;
+  children: Array<{
+    name: string; child: string; kind: "mission" | "session";
+    status: "starting" | "running" | "paused" | "stopping" | "lost" | "exited" | "handed";
+    generation: number; restarts: number;
+  }>;
+  open_decisions: string[];
+}
+interface VaporContext {
+  vocabulary: number;
+  mission: VaporProgramMission;
+  planned: readonly VaporEffect[];
+}
+interface VaporStepOutput<S extends VaporObject = VaporObject> {
+  state: S;
+  effects: VaporEffect[];
+  note?: string;
+}
+type VaporStep<S extends VaporObject = VaporObject> = (state: S, entry: VaporEntry, context: VaporContext) => VaporStepOutput<S>;
+type VaporCheck<S extends VaporObject = VaporObject> = (state: S, entry: VaporEntry, context: VaporContext) => "allow" | "defer" | "deny";

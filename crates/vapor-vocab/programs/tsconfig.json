@@ -1,0 +1,14 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "noEmit": true,
+    "noLib": true,
+    "strict": true,
+    "types": []
+  },
+  "files": [
+    "vapor-program-js2-quickjs-ng-0.18.0.d.ts",
+    "vapor-program.d.ts",
+    "authoring.test.ts"
+  ]
+}
