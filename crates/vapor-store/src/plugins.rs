@@ -3,10 +3,15 @@
 
 //! Ed25519 `.vpkg` bundle signature verification and capability permission-diff approval checker.
 
+use fips204::ml_dsa_65;
+use fips204::traits::{SerDes, Verifier};
 use ring::rand::SystemRandom;
 use ring::signature::{ED25519, Ed25519KeyPair, KeyPair, UnparsedPublicKey};
 use serde::{Deserialize, Serialize};
 use vapor_proto::PluginPermissions;
+
+/// Domain-separation context for FIPS 204 ML-DSA-65 plugin bundle co-signatures.
+pub const PLUGIN_MLDSA65_CONTEXT: &[u8] = b"vapor-vpkg-v1";
 
 /// Newly requested capability scopes requiring explicit user approval on plugin install or upgrade.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -143,6 +148,72 @@ pub fn verify_plugin_bundle_ed25519(
         .map_err(|_| "Ed25519 plugin signature verification failed".to_string())
 }
 
+/// Verifies a FIPS 204 ML-DSA-65 co-signature (`3,309-byte` hex) against a `1,952-byte` hex
+/// public key over the canonical `vapor-vpkg-v1` signing message.
+pub fn verify_plugin_bundle_mldsa65(
+    pubkey_hex: &str,
+    signature_hex: &str,
+    plugin_id: &str,
+    version: &str,
+    payload: &[u8],
+    permissions: &PluginPermissions,
+) -> Result<(), String> {
+    let pubkey_bytes = hex_decode(pubkey_hex)?;
+    let pk_arr: [u8; ml_dsa_65::PK_LEN] = pubkey_bytes.try_into().map_err(|v: Vec<u8>| {
+        format!(
+            "ML-DSA-65 public key must be {} bytes, got {}",
+            ml_dsa_65::PK_LEN,
+            v.len()
+        )
+    })?;
+    let pk = ml_dsa_65::PublicKey::try_from_bytes(pk_arr)
+        .map_err(|_| "malformed ML-DSA-65 public key".to_string())?;
+    let sig_bytes = hex_decode(signature_hex)?;
+    let sig_arr: [u8; ml_dsa_65::SIG_LEN] = sig_bytes.try_into().map_err(|v: Vec<u8>| {
+        format!(
+            "ML-DSA-65 signature must be {} bytes, got {}",
+            ml_dsa_65::SIG_LEN,
+            v.len()
+        )
+    })?;
+    let msg = canonical_signing_message(plugin_id, version, payload, permissions)?;
+    if pk.verify(&msg, &sig_arr, PLUGIN_MLDSA65_CONTEXT) {
+        Ok(())
+    } else {
+        Err("ML-DSA-65 plugin signature verification failed".to_string())
+    }
+}
+
+/// Verifies an Ed25519 signature and, when a post-quantum ML-DSA-65 publisher key is
+/// pinned, enforces that a valid ML-DSA-65 co-signature is also present (fail-closed).
+#[allow(clippy::too_many_arguments)]
+pub fn verify_plugin_bundle_hybrid(
+    ed25519_pubkey_hex: &str,
+    ed25519_sig_hex: &str,
+    mldsa65_pubkey_hex: Option<&str>,
+    mldsa65_sig_hex: Option<&str>,
+    plugin_id: &str,
+    version: &str,
+    payload: &[u8],
+    permissions: &PluginPermissions,
+) -> Result<(), String> {
+    verify_plugin_bundle_ed25519(
+        ed25519_pubkey_hex,
+        ed25519_sig_hex,
+        plugin_id,
+        version,
+        payload,
+        permissions,
+    )?;
+    if let Some(pq_pk) = mldsa65_pubkey_hex {
+        let pq_sig = mldsa65_sig_hex.ok_or_else(|| {
+            "missing ML-DSA-65 co-signature required by pinned PQ publisher key".to_string()
+        })?;
+        verify_plugin_bundle_mldsa65(pq_pk, pq_sig, plugin_id, version, payload, permissions)?;
+    }
+    Ok(())
+}
+
 fn canonical_signing_message(
     id: &str,
     version: &str,
@@ -211,5 +282,84 @@ const fn hex_nibble(b: u8) -> Option<u8> {
         b'a'..=b'f' => Some(b - b'a' + 10),
         b'A'..=b'F' => Some(b - b'A' + 10),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod pqc_tests {
+    use super::*;
+    use fips204::traits::{KeyGen as _, Signer as _};
+
+    #[test]
+    fn hybrid_plugin_bundle_verification_enforces_mldsa65_when_pinned() {
+        let (pkcs8, ed_pub) = generate_ed25519_keypair().expect("ed25519 keygen");
+        let (pq_pk, pq_sk) = ml_dsa_65::KG::keygen_from_seed(&[0x77u8; 32]);
+        let pq_pub_hex = hex_encode(&pq_pk.into_bytes());
+
+        let perms = PluginPermissions::default();
+        let payload = b"export default function() { return 'ok'; }";
+        let ed_sig = sign_plugin_bundle(&pkcs8, "@vapor/test", "1.0.0", payload, &perms)
+            .expect("ed25519 sign");
+        let msg = canonical_signing_message("@vapor/test", "1.0.0", payload, &perms).unwrap();
+        let pq_sig = pq_sk
+            .try_sign_with_seed(&[0x33u8; 32], &msg, PLUGIN_MLDSA65_CONTEXT)
+            .expect("mldsa65 sign");
+        let pq_sig_hex = hex_encode(&pq_sig);
+
+        // Classical-only mode when no PQ key is pinned.
+        verify_plugin_bundle_hybrid(
+            &ed_pub,
+            &ed_sig,
+            None,
+            None,
+            "@vapor/test",
+            "1.0.0",
+            payload,
+            &perms,
+        )
+        .expect("classical mode passes");
+
+        // Hybrid mode passes when both Ed25519 and ML-DSA-65 verify.
+        verify_plugin_bundle_hybrid(
+            &ed_pub,
+            &ed_sig,
+            Some(&pq_pub_hex),
+            Some(&pq_sig_hex),
+            "@vapor/test",
+            "1.0.0",
+            payload,
+            &perms,
+        )
+        .expect("hybrid mode passes");
+
+        // Hybrid mode fails closed if ML-DSA-65 co-signature is omitted.
+        assert!(
+            verify_plugin_bundle_hybrid(
+                &ed_pub,
+                &ed_sig,
+                Some(&pq_pub_hex),
+                None,
+                "@vapor/test",
+                "1.0.0",
+                payload,
+                &perms,
+            )
+            .is_err()
+        );
+
+        // Hybrid mode fails if payload is tampered.
+        assert!(
+            verify_plugin_bundle_hybrid(
+                &ed_pub,
+                &ed_sig,
+                Some(&pq_pub_hex),
+                Some(&pq_sig_hex),
+                "@vapor/test",
+                "1.0.0",
+                b"tampered",
+                &perms,
+            )
+            .is_err()
+        );
     }
 }
