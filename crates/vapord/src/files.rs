@@ -252,7 +252,6 @@ struct Create {
     mime: Option<String>,
 }
 
-static UPLOADS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
 async fn upload(
     State(state): State<DaemonState>,
     Extension(caller): Extension<Caller>,
@@ -296,7 +295,7 @@ async fn upload(
         }
         .response());
     }
-    let permit = UPLOADS.try_acquire().map_err(|_| {
+    let permit = state.file_upload_slots().try_acquire_owned().map_err(|_| {
         error(
             StatusCode::TOO_MANY_REQUESTS,
             "all local file writers are busy",

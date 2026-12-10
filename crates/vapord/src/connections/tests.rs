@@ -1,6 +1,8 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
+mod initial_names;
+
 use super::*;
 use axum::body::Body;
 use tower::ServiceExt as _;
@@ -1195,3 +1197,58 @@ async fn redaction_pauses_and_preserves_a_restored_item_with_an_unreadable_forma
         assert!(store.get(&key).unwrap().is_some(), "{field}");
     }
 }
+
+#[tokio::test]
+async fn registered_values_stay_out_of_pinned_and_automatic_session_names() {
+    let state = daemon(true).with_plugins(crate::plugins::PluginRegistry::default());
+    assert!(
+        person(&state, "add", add_body("forge"))
+            .await
+            .0
+            .is_success()
+    );
+    let task: vapor_proto::TaskRecord = serde_json::from_value(json!({
+        "id":"t-naming","prompt":"","title":"Initial","provider":"codex",
+        "cwd":format!("/fixture/{VALUE}"),"project":"synthetic","rex_session":"",
+        "state":"working","headline":"","created_at_secs":1,"updated_at_secs":1,
+        "origin":"terminal","facets":{"session-art":{"source":"fixture"}}
+    }))
+    .unwrap();
+    state.hold_tasks().upsert(task);
+    let pinned = state
+        .rename_task("t-naming", Some(&format!("Investigate {VALUE}")))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(pinned.title, "Investigate [connection forge]");
+    assert!(pinned.title_pinned);
+    let (first, rest) = VALUE.split_at(16);
+    let after_tidy = state
+        .rename_task("t-naming", Some(&format!("{first}\u{7}{rest}")))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(after_tidy.title, "[connection forge]");
+    // Never rewrite a facet's key into another key or persist a partially
+    // checked unpin. Removing the ambiguous extension lets the operation retry.
+    let mut ambiguous = pinned.clone();
+    ambiguous
+        .facets
+        .insert(VALUE.to_owned(), json!("name field"));
+    state.hold_tasks().upsert(ambiguous);
+    assert!(state.rename_task("t-naming", None).await.is_err());
+    let still_pinned = state.get_task("t-naming").unwrap();
+    assert!(still_pinned.title_pinned);
+    assert_eq!(still_pinned.title, pinned.title);
+    state.hold_tasks().upsert(pinned);
+    let unpinned = state.rename_task("t-naming", None).await.unwrap().unwrap();
+    assert_eq!(unpinned.title, "[connection forge]");
+    assert!(!unpinned.title_pinned);
+    assert_eq!(
+        unpinned.cwd,
+        format!("/fixture/{VALUE}"),
+        "the helper sees a copy"
+    );
+}
+
+mod naming_retry;

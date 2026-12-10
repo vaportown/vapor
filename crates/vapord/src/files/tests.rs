@@ -888,6 +888,31 @@ async fn paginated_export_sees_live_and_trashed_together_and_rejects_change_sinc
 }
 
 #[tokio::test]
+async fn independent_daemons_have_independent_upload_slots() {
+    let busy = Fixture::new();
+    let available = Fixture::new();
+    let full = busy
+        .state
+        .file_upload_slots()
+        .try_acquire_many_owned(4)
+        .unwrap();
+    let upload = |app| {
+        fetch(
+            app,
+            Method::POST,
+            INGEST,
+            Some("test-person"),
+            &[OCTET],
+            Body::from("fixture"),
+        )
+    };
+    assert_eq!(upload(&busy.app).await.0, 429);
+    assert_eq!(upload(&available.app).await.0, 201);
+    drop(full);
+    assert_eq!(upload(&busy.app).await.0, 201);
+}
+
+#[tokio::test]
 async fn file_session_bearer_requires_a_current_local_wrapper_binding() {
     let f = Fixture::new();
     let task = f.adopt("current-wrapper").await;

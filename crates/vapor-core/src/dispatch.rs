@@ -121,6 +121,7 @@ pub struct RoutePlan {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RouteIntent {
     project: String,
+    pane_override: Option<String>,
     pane_label: String,
     cwd: String,
     session_label: String,
@@ -138,6 +139,23 @@ impl RouteIntent {
             sessions,
             cap,
         )
+    }
+
+    /// The chosen display input, before case conversion, filtering or truncation.
+    pub fn pane_label_input<'a>(&'a self, prompt_body: &'a str) -> &'a str {
+        self.pane_override.as_deref().unwrap_or(prompt_body)
+    }
+
+    /// Formats a checked copy with the same policy that selected this pane's name.
+    /// Keep it on the intent so a subsequent placement override inherits the checked name.
+    pub fn set_checked_pane_input(&mut self, input: &str) -> &str {
+        self.pane_label = if let Some(source) = &mut self.pane_override {
+            input.clone_into(source);
+            sanitize_pane_label(input)
+        } else {
+            make_pane_slug(input)
+        };
+        &self.pane_label
     }
 
     /// Base window bucket label before any numbered spill suffix (`-2`, `-3`, ...).
@@ -288,6 +306,7 @@ fn resolve_route_intent(
     // Apply policy to the requested bucket before computing live placement; a
     // spill suffix in one session must not become the bucket in another session.
     let mut intent = RouteIntent {
+        pane_override: None,
         session_label: project.clone(),
         project,
         cwd,
@@ -361,14 +380,18 @@ fn override_route_intent(base: RouteIntent, override_fields: &RouteOverride) -> 
         .filter(|s| !s.is_empty())
         .unwrap_or(base.window_label);
 
-    let pane_label = override_fields
+    let chosen = override_fields
         .pane_label
         .as_deref()
-        .map(sanitize_pane_label)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(base.pane_label);
+        .map(|raw| (raw, sanitize_pane_label(raw)))
+        .filter(|(_, label)| !label.is_empty());
+    let (pane_label, pane_override) = match chosen {
+        Some((raw, label)) => (label, Some(raw.to_owned())),
+        None => (base.pane_label, base.pane_override),
+    };
 
     RouteIntent {
+        pane_override,
         project,
         cwd,
         session_label: session_target,
@@ -1452,6 +1475,7 @@ mod tests {
     #[test]
     fn invalid_project_override_preserves_a_custom_session_target() {
         let base = RouteIntent {
+            pane_override: None,
             project: "vapor".into(),
             cwd: "/home/dev/vapor".into(),
             session_label: "ops".into(),
@@ -1498,6 +1522,7 @@ mod tests {
         ];
 
         let base = RouteIntent {
+            pane_override: None,
             project: "vapor".to_string(),
             cwd: "/Users/dev/src/vapor".to_string(),
             session_label: "vapor".to_string(),
