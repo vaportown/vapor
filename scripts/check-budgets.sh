@@ -15,7 +15,10 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # vapor-view-peers holds test-only crypto and has its own job and budget
 # (scripts/check-view-peers.sh); this run never builds it.
 cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --workspace --exclude vapor-view-peers --doc --quiet
-cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --workspace --exclude vapor-view-peers --all-targets --no-run --quiet
+RUN_FILE="$(mktemp)"
+TARGETS_FILE="$(mktemp)"
+trap 'rm -f "$RUN_FILE" "$TARGETS_FILE"' EXIT
+cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --workspace --exclude vapor-view-peers --all-targets --no-run --message-format=json-render-diagnostics > "$TARGETS_FILE"
 
 # Hosted runners differ in speed by about 2x. Time the suite again only when it
 # is over budget and judge the fastest run. A test failure in any run still fails.
@@ -32,11 +35,9 @@ echo "Runner CPU: ${CPU_MODEL:-unknown} ($(getconf _NPROCESSORS_ONLN) logical CP
 # 0.6 to 1.0 s on runs that caught the write-back. Flush it first, so the run times the
 # tests and not the build's disk writes.
 sync
-RUN_FILE="$(mktemp)"
-trap 'rm -f "$RUN_FILE"' EXIT
 ELAPSED_MS=""
 for _ in 1 2 3; do
-  python3 "$ROOT_DIR/scripts/time-workspace.py" "$RUN_FILE" \
+  python3 "$ROOT_DIR/scripts/time-workspace.py" "$RUN_FILE" "$TARGETS_FILE" \
     cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --workspace --exclude vapor-view-peers
   RUN_MS="$(cat "$RUN_FILE")"
   echo "Workspace tests: $RUN_MS ms (budget $MAX_MS ms)"
@@ -63,7 +64,7 @@ cargo test --manifest-path "$ROOT_DIR/Cargo.toml" -p vapor-sim --release --test 
 
 cargo build --manifest-path "$ROOT_DIR/Cargo.toml" --release --bins --quiet
 stage="$(mktemp -d)"
-trap 'rm -rf "$stage" "$RUN_FILE"' EXIT
+trap 'rm -rf "$stage"; rm -f "$RUN_FILE" "$TARGETS_FILE"' EXIT
 release="$stage/release"
 sh "$ROOT_DIR/scripts/stage-runtime.sh" "$ROOT_DIR/target/release" "$release"
 python3 "$ROOT_DIR/scripts/test-surface-session.py" "$release"
