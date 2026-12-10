@@ -658,6 +658,124 @@ mod unix_e2e {
         assert_eq!(json_files.len(), 1, "expected 1 staged handoff JSON file");
     }
 
+    fn real_pty_resizes_the_attached_replacement_for_a_full_redraw() {
+        use std::process::{Command, Stdio};
+        use vapor::host_tty::TermSize;
+
+        fn size_of(tty: &fs::File) -> String {
+            let size = Command::new("stty")
+                .arg("size")
+                .stdin(Stdio::from(tty.try_clone().unwrap()))
+                .output()
+                .unwrap();
+            assert!(size.status.success(), "stty output: {size:?}");
+            String::from_utf8(size.stdout).unwrap().trim().to_owned()
+        }
+
+        let dir = unique_temp_dir("swap-redraw");
+        let config_a = dir.join("codex-a");
+        let config_b = dir.join("codex-b");
+        fs::create_dir(&config_a).unwrap();
+        fs::create_dir(&config_b).unwrap();
+        let tty_path = dir.join("replacement.tty");
+        let restored = dir.join("restored.fifo");
+        assert!(
+            Command::new("mkfifo")
+                .arg(&restored)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let restored = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(restored)
+            .unwrap();
+
+        let script_a = dir.join("mock_a.sh");
+        let limit = frame_file(&dir, "limit", samples::CODEX_USAGE_LIMIT);
+        write_executable_script(
+            &script_a,
+            &format!("#!/bin/sh\n{WATCHDOG}\ncat '{limit}'\nwhile IFS= read -r line; do :; done\n"),
+        );
+        let script_b = dir.join("mock_b.sh");
+        let idle = frame_file(&dir, "idle", samples::CODEX_IDLE);
+        write_executable_script(
+            &script_b,
+            &format!(
+                "#!/bin/sh\n{WATCHDOG}\n\
+             stty -echo\n\
+             tty > replacement.tty || exit 1\n\
+             cat '{idle}'\n\
+             IFS= read -r handoff || exit 2\n\
+             IFS= read -r ready < restored.fifo || exit 3\n\
+             [ \"$ready\" = restored ] && [ \"$(stty size)\" = '30 100' ]\n",
+            ),
+        );
+
+        let store = LocalPoolStore::in_memory();
+        for (id, label, path) in [
+            ("codex:a", "Codex A", &config_a),
+            ("codex:b", "Codex B", &config_b),
+        ] {
+            let mut account = make_claude_account(id, label, path);
+            account.provider = ProviderKind::Codex;
+            store.upsert_account(account).unwrap();
+        }
+        let mut config = RunnerConfig::new(ProviderKind::Codex, dir.to_string_lossy().as_ref());
+        config.session_id = SessionId("swap-redraw-sess".into());
+        config.handoff_dir = dir.join("handoffs");
+        config.initial_prompt = Some("keep going".into());
+        config.pace = fast_pace();
+
+        let tty = Arc::new(Mutex::new(None::<fs::File>));
+        let tty_at_handoff = Arc::clone(&tty);
+        let host_out = SharedBuf::default();
+        let outcome = PtySessionRunner::new(config, store)
+            .with_spawn_customizer(move |account, mut spec| {
+                let script = if account.id.0 == "codex:a" {
+                    &script_a
+                } else {
+                    &script_b
+                };
+                spec.program = script.to_string_lossy().into_owned();
+                spec.argv.clear();
+                spec
+            })
+            .with_handoff_callback(move |_| {
+                // The wrapper has shrunk the PTY and has yet to return to the loop
+                // that restores it. The kernel size is independent of when B runs.
+                let path = fs::read_to_string(&tty_path).unwrap();
+                let slave = fs::File::open(path.trim()).unwrap();
+                assert_eq!(size_of(&slave), "29 100", "size at handoff");
+                *tty_at_handoff.lock().unwrap() = Some(slave);
+            })
+            .with_size_source(move || {
+                let mut slave = tty.lock().unwrap();
+                if slave
+                    .as_ref()
+                    .is_some_and(|slave| size_of(slave) == "30 100")
+                {
+                    (&restored).write_all(b"restored\n").unwrap();
+                    slave.take();
+                }
+                Some(TermSize {
+                    rows: 30,
+                    cols: 100,
+                })
+            })
+            .run_with_writer(host_out.clone(), None)
+            .expect("runner should complete handoff");
+
+        assert_eq!(outcome.swap_epoch, SwapEpoch(1));
+        assert_eq!(
+            outcome.exit_code,
+            0,
+            "fixture output: {}",
+            host_out.as_string()
+        );
+    }
+
     /// Claude's model-limit menu as Claude Code 2.1.340 draws it, naming the model.
     fn fable_limit_menu() -> String {
         let menu = samples::CLAUDE_LIMIT_MENU.replace(
@@ -3800,5 +3918,6 @@ mod unix_e2e {
         real_pty_answers_the_replacements_folder_question_with_arrow_then_enter,
         real_pty_rotation_reports_the_paid_choice_returned_after_enter,
         real_pty_rotation_reports_a_codex_refusal_after_enter,
+        real_pty_resizes_the_attached_replacement_for_a_full_redraw,
     ];
 }
