@@ -5888,6 +5888,17 @@ fi
 
         let mut config = RunnerConfig::new(ProviderKind::Codex, dir.to_string_lossy().as_ref());
         config.session_id = SessionId("prompt-handoff-sess".to_string());
+        let reviewed = [
+            "--sandbox",
+            "workspace-write",
+            "--ask-for-approval",
+            "on-request",
+            "-c",
+            r#"approvals_reviewer="auto_review""#,
+        ]
+        .map(str::to_string)
+        .to_vec();
+        config.extra_args = reviewed.clone();
         config.handoff_dir = dir.join("handoffs");
         config.initial_prompt = Some("--flag-like prompt text".to_string());
         config.pace.enter_delay = Duration::from_millis(10);
@@ -5931,20 +5942,21 @@ fi
 
         let argvs = observed_argvs.lock().unwrap();
         assert_eq!(argvs.len(), 2, "expected initial + replacement spawn");
-        // Both clients get the primer, the replacement after the switch included.
-        let primer = vec!["-c".to_string(), vapor_providers::primer::codex_setting()];
+        // The original options and the primer follow the user to the replacement account.
+        let mut options = vec!["-c".to_string(), vapor_providers::primer::codex_setting()];
+        options.extend(reviewed);
         assert_eq!(
             argvs[0].1,
             [
-                primer.clone(),
+                options.clone(),
                 vec!["--".to_string(), "--flag-like prompt text".to_string()]
             ]
             .concat(),
-            "initial spawn must receive [primer, --, initial_prompt]"
+            "initial spawn must include the selected review options and initial prompt"
         );
         assert_eq!(
-            argvs[1].1, primer,
-            "replacement spawn gets the primer and must NEVER receive initial_prompt"
+            argvs[1].1, options,
+            "replacement spawn keeps the review options and omits the initial prompt"
         );
 
         let recorded = events.lock().unwrap();

@@ -495,6 +495,7 @@ function clientArgs(input) {
       "--search",
     ];
   let model = null;
+  let reviewer = false, workspace = false, onRequest = false, conflictingPolicy = false;
   for (let i = 0; i < input.length; i++) {
     const flag = input[i];
     if (flag === "--") {
@@ -502,6 +503,7 @@ function clientArgs(input) {
       break;
     }
     if (switches.includes(flag)) {
+      if (flag !== "--no-alt-screen" && flag !== "--search") conflictingPolicy = true;
       argv.push(flag);
       continue;
     }
@@ -520,19 +522,28 @@ function clientArgs(input) {
       const value = input[++i];
       if (typeof value !== "string" || !value || value.startsWith("-"))
         denied("unavailable");
-      if (
-        (flag === "-c" || flag === "--config") &&
-        !/^(model_reasoning_effort|model_verbosity)=[a-zA-Z0-9"_-]+$/.test(
-          value,
-        )
-      )
-        denied("unavailable");
+      if (flag === "-c" || flag === "--config") {
+        if (value === 'approvals_reviewer="auto_review"' || value === "approvals_reviewer=auto_review")
+          reviewer = true;
+        else if (!/^(model_reasoning_effort|model_verbosity)=[a-zA-Z0-9"_-]+$/.test(value))
+          denied("unavailable");
+      }
+      if (flag === "--sandbox" || flag === "-s") {
+        if (value === "workspace-write") workspace = true;
+        else conflictingPolicy = true;
+      }
+      if (flag === "--ask-for-approval" || flag === "-a") {
+        if (value === "on-request") onRequest = true;
+        else conflictingPolicy = true;
+      }
       if (flag === "--model" || flag === "-m") model = value;
       argv.push(flag, value);
       continue;
     }
     denied("unavailable");
   }
+  // Only an explicitly bounded launch can select the automatic reviewer.
+  if (reviewer && (!workspace || !onRequest || conflictingPolicy)) denied("unavailable");
   return {
     model,
     argv: [
