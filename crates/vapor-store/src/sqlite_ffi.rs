@@ -239,58 +239,70 @@ impl Fault {
     }
 }
 
-std::thread_local! {
-    /// The text and fault of the last SQLite error made on this thread. A caller
-    /// classifies an error on the thread that made it, so this names it however
-    /// many errors other threads made since, and whatever their text.
-    static LAST: std::cell::RefCell<Option<(String, Fault)>> =
-        const { std::cell::RefCell::new(None) };
+/// A store operation's diagnostic and the SQLite fault that produced it, if any.
+#[derive(Debug)]
+pub struct StoreError {
+    pub message: String,
+    pub fault: Option<Fault>,
 }
 
-/// How many recent SQLite errors [`fault_of`] can name when they were made on
-/// another thread.
-const RECENT_FAULTS: usize = 32;
+impl From<String> for StoreError {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            fault: None,
+        }
+    }
+}
 
-/// The text of each recent SQLite error, with its fault, newest last.
-static RECENT: std::sync::Mutex<std::collections::VecDeque<(String, Fault)>> =
-    std::sync::Mutex::new(std::collections::VecDeque::new());
+impl std::fmt::Display for StoreError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
 
-/// A SQLite error as a store error's text, noting its result code for [`fault_of`].
+std::thread_local! {
+    // Store APIs return strings. While a caller asks for the code as well, record it
+    // where SQLite supplies it. Most operations never need a diagnostic copy.
+    static CAPTURE: std::cell::RefCell<Option<FaultCapture>> = const { std::cell::RefCell::new(None) };
+}
+
+#[derive(Default)]
+struct FaultCapture {
+    last: Option<(String, Fault)>,
+}
+
+/// Run a synchronous store operation and retain SQLite's code in the returned error.
+/// The capture is scoped to this call. Its returned value can move between workers.
+pub fn with_fault<T>(work: impl FnOnce() -> Result<T, String>) -> Result<T, StoreError> {
+    struct Restore(Option<FaultCapture>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            CAPTURE.set(self.0.take());
+        }
+    }
+
+    let _restore = Restore(CAPTURE.replace(Some(FaultCapture::default())));
+    work().map_err(|message| {
+        let fault = CAPTURE
+            .take()
+            .and_then(|capture| capture.last)
+            .filter(|(original, _)| *original == message)
+            .map(|(_, fault)| fault);
+        StoreError { message, fault }
+    })
+}
+
 fn text(e: rusqlite::Error) -> String {
     let message = e.to_string();
-    if let Some(code) = e.sqlite_error_code() {
-        let fault = Fault::of(code);
-        LAST.with(|last| *last.borrow_mut() = Some((message.clone(), fault)));
-        let mut recent = RECENT.lock().unwrap_or_else(|e| e.into_inner());
-        if recent.len() == RECENT_FAULTS {
-            recent.pop_front();
+    CAPTURE.with_borrow_mut(|capture| {
+        if let Some(capture) = capture {
+            capture.last = e
+                .sqlite_error_code()
+                .map(|code| (message.clone(), Fault::of(code)));
         }
-        recent.push_back((message.clone(), fault));
-    }
-    message
-}
-
-/// The fault of `err`, a store error just received, by the result code SQLite gave
-/// for exactly that text: the last error made on this thread first, then the recent
-/// ones of any thread; `None` when it did not come from SQLite (a store's own
-/// refusal, or an error too old to be remembered). The message itself is never read.
-///
-/// Store errors are text, so the code is looked up rather than carried; a typed
-/// store error that carries it is the lasting fix.
-pub fn fault_of(err: &str) -> Option<Fault> {
-    let mine = LAST.with(|last| match &*last.borrow() {
-        Some((message, fault)) if message == err => Some(*fault),
-        _ => None,
     });
-    if mine.is_some() {
-        return mine;
-    }
-    let recent = RECENT.lock().unwrap_or_else(|e| e.into_inner());
-    recent
-        .iter()
-        .rev()
-        .find(|(message, _)| message == err)
-        .map(|(_, fault)| *fault)
+    message
 }
 
 /// A store error as SQLite would give it for `fault`, through the same path, so a
@@ -489,39 +501,37 @@ mod fault_tests {
              BEGIN SELECT RAISE(ABORT, 'database is locked by the test'); END;",
         )
         .unwrap();
-        let err = conn.execute("INSERT INTO t VALUES (1)", &[]).unwrap_err();
-        assert_eq!(err, "database is locked by the test");
-        assert_eq!(fault_of(&err), Some(Fault::Constraint));
-        assert_eq!(fault_of("the disk is full, says a message"), None);
+        let err = with_fault(|| conn.execute("INSERT INTO t VALUES (1)", &[])).unwrap_err();
+        assert_eq!(err.message, "database is locked by the test");
+        assert_eq!(err.fault, Some(Fault::Constraint));
+        let other = with_fault(|| Err::<(), _>(err.message)).unwrap_err();
+        assert_eq!(
+            other.fault, None,
+            "an independent error may have the same message"
+        );
         for fault in [Fault::Busy, Fault::Locked, Fault::Full, Fault::ReadOnly] {
-            assert_eq!(fault_of(&error_for_tests(fault)), Some(fault));
+            let err = with_fault(|| Err::<(), _>(error_for_tests(fault))).unwrap_err();
+            assert_eq!(err.fault, Some(fault));
         }
     }
 
-    // An error is named by the thread that made it, however many errors other
-    // threads make meanwhile and whatever their text: a storm of them, and one with
-    // the same text but another code, leave a busy error busy.
     #[test]
-    fn a_fault_made_here_outlasts_errors_made_on_other_threads() {
-        let busy = error_for_tests(Fault::Busy);
-        std::thread::scope(|scope| {
-            for t in 0..4 {
-                scope.spawn(move || {
-                    for i in 0..RECENT_FAULTS {
-                        let e = rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR);
-                        text(rusqlite::Error::SqliteFailure(
-                            e,
-                            Some(format!("other {t} {i}")),
-                        ));
-                    }
+    fn other_threads_and_nested_calls_cannot_replace_a_store_operations_fault() {
+        let err = with_fault(|| {
+            let busy = error_for_tests(Fault::Busy);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    let _ = with_fault(|| {
+                        let e = rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CONSTRAINT);
+                        Err::<(), _>(text(rusqlite::Error::SqliteFailure(e, Some(busy.clone()))))
+                    });
                 });
-            }
-            let busy = busy.clone();
-            scope.spawn(move || {
-                let e = rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CONSTRAINT);
-                text(rusqlite::Error::SqliteFailure(e, Some(busy)));
             });
-        });
-        assert_eq!(fault_of(&busy), Some(Fault::Busy));
+            let nested = with_fault(|| Err::<(), _>(error_for_tests(Fault::Full))).unwrap_err();
+            assert_eq!(nested.fault, Some(Fault::Full));
+            Err::<(), _>(busy)
+        })
+        .unwrap_err();
+        assert_eq!(err.fault, Some(Fault::Busy));
     }
 }

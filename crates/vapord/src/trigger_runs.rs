@@ -28,6 +28,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use tokio::sync::{Notify, watch};
 use vapor_events::Append;
+use vapor_store::sqlite_ffi::{StoreError, with_fault};
 use vapor_store::triggers::{Claim, FiringRow, RunEnd, StartClaim};
 use vapor_store::{EventFilter, VaporStore};
 use vapor_triggers::{Action, Armed, Definition, may_start};
@@ -187,6 +188,9 @@ struct Live {
     stopping: bool,
     /// Firings whose store work failed, waiting before they are tried again.
     troubled: HashMap<String, Trouble>,
+    /// A running task met a transient store error. Its write might have committed.
+    /// Admission reads the stored action marker before counting this attempt.
+    pending_store_errors: HashMap<String, String>,
 }
 
 struct Running {
@@ -297,6 +301,8 @@ pub(crate) enum FailAt {
     Claim,
     /// Right after a claim's write, as a commit whose result was lost.
     ClaimWritten,
+    /// Before a session record is written and Rex can launch it.
+    SessionRecord,
 }
 
 impl RunNotes {
@@ -342,7 +348,7 @@ impl RunNotes {
     /// Notes a failed attempt at a firing's store work: one more attempt, a
     /// doubled wait, and `err` as the reason in [`store_trouble`]'s words. Returns
     /// the wait.
-    fn note_trouble(&self, id: &str, err: &str) -> Duration {
+    fn note_trouble(&self, id: &str, err: &StoreError) -> Duration {
         self.note_trouble_reason(id, store_trouble(err))
     }
 
@@ -354,7 +360,7 @@ impl RunNotes {
     /// Notes a failed attempt at the store work of a firing whose command has not
     /// started, for a [`transient`] error: it waits as a failed admission does, and
     /// is never given up on. Returns the wait.
-    fn note_waiting(&self, id: &str, err: &str) -> Duration {
+    fn note_waiting(&self, id: &str, err: &StoreError) -> Duration {
         self.note_waiting_reason(id, store_trouble(err))
     }
 
@@ -378,7 +384,7 @@ impl RunNotes {
     /// Notes a failed attempt at a firing's store work, as [`Self::note_waiting`]
     /// when the error is [`transient`] and nothing of the firing is in flight, and
     /// as [`Self::note_trouble`] otherwise.
-    fn note_failed_write(&self, firing: &FiringRow, err: &str) -> Duration {
+    fn note_failed_write(&self, firing: &FiringRow, err: &StoreError) -> Duration {
         if transient(err) && !in_flight(firing) {
             self.note_waiting(&firing.id, err)
         } else {
@@ -836,7 +842,7 @@ fn admit(state: &DaemonState) -> usize {
     }
     let troubled_here = std::cell::Cell::new(false);
     let at = Instant::now();
-    let (live_ids, troubled, mut free) = {
+    let (live_ids, troubled, has_pending_error, mut free) = {
         let live = notes.live();
         if live.stopping {
             return 0;
@@ -847,7 +853,12 @@ fn admit(state: &DaemonState) -> usize {
             .map(|(id, t)| (id.clone(), (t.reason.clone(), t.until > at, t.attempts)))
             .collect();
         let ids: HashSet<String> = live.firings.keys().cloned().collect();
-        (ids, troubled, MAX_RUNS.saturating_sub(live.firings.len()))
+        (
+            ids,
+            troubled,
+            !live.pending_store_errors.is_empty(),
+            MAX_RUNS.saturating_sub(live.firings.len()),
+        )
     };
     let waiting = |id: &str| troubled.get(id).is_some_and(|(_, wait, _)| *wait);
     let mut started = 0;
@@ -867,15 +878,35 @@ fn admit(state: &DaemonState) -> usize {
         let (_, triggers) = armed(state, &db)?;
         let mut live_sessions = 0;
         let starts = |id: &str| triggers.iter().any(|t| t.id == id && t.definition.starts());
+        let wait_after_task_error = |firing: &FiringRow| {
+            if !has_pending_error {
+                return false;
+            }
+            let reason = notes.live().pending_store_errors.remove(&firing.id);
+            if let Some(reason) = reason {
+                let wait = if in_flight(firing) {
+                    notes.note_trouble_reason(&firing.id, reason)
+                } else {
+                    notes.note_waiting_reason(&firing.id, reason)
+                };
+                state.start_runs_after(wait);
+                true
+            } else {
+                false
+            }
+        };
         // Each left firing is settled on its own: one that cannot be is tried
         // again after a wait, and the others go on.
         for firing in db.running_firings()? {
             open.insert(firing.id.clone());
-            let claimed = if live_ids.contains(&firing.id) || waiting(&firing.id) {
+            let claimed = if live_ids.contains(&firing.id)
+                || wait_after_task_error(&firing)
+                || waiting(&firing.id)
+            {
                 true
             } else {
                 let trouble = troubled.get(&firing.id);
-                let settled = match trouble {
+                let settled = with_fault(|| match trouble {
                     // A firing with nothing in flight and only transient trouble is
                     // put back to wait instead.
                     Some((reason, _, attempts))
@@ -891,7 +922,7 @@ fn admit(state: &DaemonState) -> usize {
                         &firing,
                         trouble.map(|(reason, ..)| reason.as_str()),
                     ),
-                };
+                });
                 match settled {
                     Ok(true) => {
                         notes.live().troubled.remove(&firing.id);
@@ -943,7 +974,11 @@ fn admit(state: &DaemonState) -> usize {
                 continue;
             }
             // A live firing is its task's own, whatever the store says of it.
-            if firing.state != "starting" || live_ids.contains(&firing.id) || waiting(&firing.id) {
+            if firing.state != "starting"
+                || live_ids.contains(&firing.id)
+                || wait_after_task_error(&firing)
+                || waiting(&firing.id)
+            {
                 continue;
             }
             // A firing that could not be claimed MAX_ATTEMPTS times for an error
@@ -953,7 +988,7 @@ fn admit(state: &DaemonState) -> usize {
                 && *attempts >= MAX_ATTEMPTS
                 && !transient_reason(reason)
             {
-                match give_up(state, &db, &triggers, &firing, reason) {
+                match with_fault(|| give_up(state, &db, &triggers, &firing, reason)) {
                     Ok(_) => {
                         notes.live().troubled.remove(&firing.id);
                     }
@@ -983,20 +1018,21 @@ fn admit(state: &DaemonState) -> usize {
             }
             // Claimed in the store as it is admitted, so no event folds into a
             // firing whose command has read its count.
-            #[cfg(not(test))]
-            let claim = db.claim_firing(&firing.id, now());
-            #[cfg(test)]
-            let claim = notes
-                .injected(FailAt::Claim)
-                .and_then(|()| db.claim_firing(&firing.id, now()))
-                .and_then(|c| notes.injected(FailAt::ClaimWritten).map(|()| c));
+            let claim = with_fault(|| {
+                #[cfg(test)]
+                notes.injected(FailAt::Claim)?;
+                let claim = db.claim_firing(&firing.id, now())?;
+                #[cfg(test)]
+                notes.injected(FailAt::ClaimWritten)?;
+                Ok(claim)
+            });
             // A write that failed may have landed: a firing claimed in the store and
             // not live counts as claimed while it waits, and is put back to wait for
             // its turn once the wait is over, so it never runs twice.
             match claim {
                 Ok(Claim::Claimed) => {}
                 Ok(Claim::Changed) => {
-                    if let Err(err) = finish(state, &db, &firing) {
+                    if let Err(err) = with_fault(|| finish(state, &db, &firing)) {
                         eprintln!("vapord: could not finish firing {}: {err}", firing.id);
                         troubled_here.set(true);
                         let wait = notes.note_failed_write(&firing, &err);
@@ -1032,9 +1068,13 @@ fn admit(state: &DaemonState) -> usize {
         // A troubled firing that finished, or whose trigger went, is not tried again.
         let mut live = notes.live();
         let Live {
-            firings, troubled, ..
+            firings,
+            troubled,
+            pending_store_errors,
+            ..
         } = &mut *live;
         troubled.retain(|id, _| open.contains(id) || firings.contains_key(id));
+        pending_store_errors.retain(|id, _| open.contains(id) || firings.contains_key(id));
         Ok(())
     })();
     let failed = scanned.is_err() || troubled_here.get();
@@ -1056,7 +1096,7 @@ fn admit(state: &DaemonState) -> usize {
 /// A short, fixed account of a store error for a firing's reason, which any local
 /// program can read: the kind of failure, never the error's own text, which can
 /// name a file. The full text goes to the daemon's log.
-fn store_trouble(err: &str) -> String {
+fn store_trouble(err: &StoreError) -> String {
     format!(
         "the daemon could not record the firing ({})",
         store_kind(err)
@@ -1081,7 +1121,7 @@ const WAITED_OUT: [&str; 4] = [STORE_BUSY, STORE_FULL, STORE_READ_ONLY, STORE_CA
 /// since retrying it is always safe and a late firing is better than a lost one.
 /// Other errors (a disk error, a damaged file, a failed constraint, any other) may
 /// not pass, and can fail a firing after [`MAX_ATTEMPTS`].
-fn transient(err: &str) -> bool {
+fn transient(err: &StoreError) -> bool {
     WAITED_OUT.contains(&store_kind(err))
 }
 
@@ -1105,9 +1145,9 @@ fn in_flight(firing: &FiringRow) -> bool {
 
 /// The kind of a store error, in words any local program may read, by the result
 /// code SQLite gave for it; the message is never read.
-fn store_kind(err: &str) -> &'static str {
+fn store_kind(err: &StoreError) -> &'static str {
     use vapor_store::sqlite_ffi::Fault;
-    match vapor_store::sqlite_ffi::fault_of(err) {
+    match err.fault {
         Some(Fault::Busy | Fault::Locked) => STORE_BUSY,
         Some(Fault::Full) => STORE_FULL,
         Some(Fault::ReadOnly) => STORE_READ_ONLY,
@@ -1280,8 +1320,8 @@ fn give_up(
 /// Runs `work` on the blocking pool.
 async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> Result<T, String> + Send + 'static,
-) -> Result<T, String> {
-    crate::blocking::run(work)
+) -> Result<T, StoreError> {
+    crate::blocking::run(move || with_fault(work))
         .await
         .map_err(|e| e.to_string())?
 }
@@ -1328,6 +1368,10 @@ impl Drop for Leaving {
             let mut live = notes.live();
             live.firings.remove(&self.id);
             let wait = match trouble {
+                Some(reason) if transient_reason(&reason) => {
+                    live.pending_store_errors.insert(self.id.clone(), reason);
+                    None
+                }
                 Some(reason) => Some(note_trouble_in(&mut live, first, &self.id, reason)),
                 None => {
                     // It ended cleanly: settled, finished, or put back to wait by shutdown.
@@ -1531,7 +1575,7 @@ impl DaemonState {
         db: &VaporStore,
         id: &str,
         result: Option<Vec<Value>>,
-    ) -> Result<(), String> {
+    ) -> Result<(), StoreError> {
         let (db, id) = (db.clone(), id.to_owned());
         blocking(move || {
             db.requeue_firing(&id, result.map(Value::Array).as_ref(), now())
@@ -1544,8 +1588,8 @@ impl DaemonState {
     /// recording each command's start and end. A failure, a timeout, a change to the
     /// trigger, or shutdown stops the chain.
     // spec[impl trigger.action.chain-stops]
-    async fn run_chain(&self, id: &str, mut stop: watch::Receiver<bool>) -> Result<(), String> {
-        let db = self.vapor_store().map_err(|e| e.to_string())?;
+    async fn run_chain(&self, id: &str, mut stop: watch::Receiver<bool>) -> Result<(), StoreError> {
+        let db = with_fault(|| self.vapor_store().map_err(|e| e.to_string()))?;
         let host = self.host_id().0.clone();
         let loaded = {
             let (state, db, id) = (self.clone(), db.clone(), id.to_owned());
@@ -1590,9 +1634,9 @@ impl DaemonState {
                     continue;
                 }
                 Action::Deliver { surfaces } => {
-                    results.push(crate::notifications_v2::deliver(
-                        self, &db, &firing, surfaces,
-                    )?);
+                    results.push(with_fault(|| {
+                        crate::notifications_v2::deliver(self, &db, &firing, surfaces)
+                    })?);
                     continue;
                 }
                 Action::Start {
@@ -1798,7 +1842,7 @@ impl DaemonState {
         resumed: Option<String>,
         effects: Vec<Append>,
         results: &mut Vec<Value>,
-    ) -> Result<bool, String> {
+    ) -> Result<bool, StoreError> {
         if let Some(session) = resumed {
             return self.settle_start(at, session, effects, results).await;
         }
@@ -1832,18 +1876,26 @@ impl DaemonState {
         };
         let session = session_key(&self.host_id().0, recorded, &at.firing.id);
         results.push(json!({ "start": "starting", "session": session }));
-        let claim: Arc<StdMutex<Option<StartClaim>>> = Arc::default();
+        let claim = Arc::new(StdMutex::new(None));
         let record: crate::state::RecordKeyed = {
             let (state, db, claim) = (self.clone(), at.db.clone(), Arc::clone(&claim));
             let (firing, written) = (at.firing.id.clone(), Value::Array(results.clone()));
             let effects = effects.clone();
             Arc::new(move |task: &vapor_proto::TaskRecord| {
-                let found = db.begin_start(&firing, &effects, &written, task, now())?;
-                *claim.lock().unwrap_or_else(|e| e.into_inner()) = Some(found);
-                if let StartClaim::Recorded(Some(seq)) = found {
-                    state.event_log().note_head(seq);
+                let found = with_fault(|| {
+                    #[cfg(test)]
+                    state.triggers().runs.injected(FailAt::SessionRecord)?;
+                    db.begin_start(&firing, &effects, &written, task, now())
+                });
+                if let Ok(StartClaim::Recorded(Some(seq))) = &found {
+                    state.event_log().note_head(*seq);
                 }
-                Ok(matches!(found, StartClaim::Recorded(_)))
+                let recorded = found
+                    .as_ref()
+                    .map(|claim| matches!(claim, StartClaim::Recorded(_)))
+                    .map_err(|error| error.message.clone());
+                *claim.lock().unwrap_or_else(|e| e.into_inner()) = Some(found);
+                recorded
             })
         };
         // The record names the firing and the event its session's own events name
@@ -1878,7 +1930,13 @@ impl DaemonState {
             host_id: None,
         };
         let dispatched = self.dispatch_keyed(request, None, Some(&keyed)).await;
-        let found = *claim.lock().unwrap_or_else(|e| e.into_inner());
+        // Rex was never called if writing the keyed record returned an error.
+        // Admission checks what committed before deciding whether to retry.
+        let found = claim
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .transpose()?;
         let index = at.index;
         match (dispatched, found) {
             (Ok(_), _) => {
@@ -1942,7 +2000,7 @@ impl DaemonState {
         session: String,
         effects: Vec<Append>,
         results: &mut Vec<Value>,
-    ) -> Result<bool, String> {
+    ) -> Result<bool, StoreError> {
         results.truncate(at.index);
         let seen = {
             let (state, session, firing) = (self.clone(), session.clone(), at.firing.id.clone());
@@ -1968,7 +2026,7 @@ impl DaemonState {
         at: Start<'_>,
         effects: Vec<Append>,
         results: &mut Vec<Value>,
-    ) -> Result<bool, String> {
+    ) -> Result<bool, StoreError> {
         results.truncate(at.index);
         results.push(json!({ "start": "failed" }));
         let outcome = json!({ "outcome": "failed" });
@@ -1985,7 +2043,7 @@ impl DaemonState {
         session: &str,
         reason: String,
         results: &mut Vec<Value>,
-    ) -> Result<bool, String> {
+    ) -> Result<bool, StoreError> {
         results.truncate(at.index);
         results.push(json!({ "start": "unknown", "session": session }));
         effects.push(action_event(
@@ -2019,7 +2077,7 @@ impl DaemonState {
         failed: Option<String>,
         outcome: Value,
         results: &[Value],
-    ) -> Result<bool, String> {
+    ) -> Result<bool, StoreError> {
         effects.push(action_event(
             &self.host_id().0,
             at.firing,
@@ -2550,6 +2608,10 @@ mod tests {
         assert_eq!(admission_wait(first, u32::MAX), RETRY_MAX);
     }
 
+    fn test_store_error(fault: StoreFault) -> StoreError {
+        with_fault(|| Err::<(), _>(vapor_store::sqlite_ffi::error_for_tests(fault))).unwrap_err()
+    }
+
     // Store errors are told apart by SQLite's code: busy, locked, a full disk,
     // read-only and cannot-open are waited out by a firing with nothing in flight;
     // a disk error, a damaged file, a constraint (whatever its message says) and any
@@ -2568,13 +2630,28 @@ mod tests {
             (Constraint, false),
             (Other, false),
         ] {
-            let err = vapor_store::sqlite_ffi::error_for_tests(fault);
+            let err = test_store_error(fault);
             assert_eq!(transient(&err), waits, "{fault:?}");
             assert_eq!(transient_reason(&store_trouble(&err)), waits, "{fault:?}");
         }
         assert!(!transient(
-            "database is locked, in a message SQLite never gave"
+            &String::from("database is locked, in a message SQLite never gave").into()
         ));
+    }
+
+    #[tokio::test]
+    async fn a_fault_raised_by_a_blocking_job_stays_with_its_firing() {
+        use vapor_store::sqlite_ffi::error_for_tests;
+        let error = blocking(|| Err::<(), _>(error_for_tests(StoreFault::Busy)))
+            .await
+            .unwrap_err();
+        for _ in 0..64 {
+            error_for_tests(StoreFault::Io);
+        }
+        assert!(
+            transient(&error),
+            "a busy store must leave the firing waiting"
+        );
     }
 
     // A claim that keeps finding the store busy (by SQLite's code), past
@@ -2666,20 +2743,20 @@ mod tests {
     // fail the firing, not the last of MAX_ATTEMPTS.
     #[test]
     fn a_change_in_the_class_of_trouble_starts_the_count_again() {
-        use vapor_store::sqlite_ffi::{Fault, error_for_tests};
+        use vapor_store::sqlite_ffi::Fault;
         let state = DaemonState::new(RoutingPolicy::default(), None, None);
         let notes = &state.triggers().runs;
         for _ in 0..10 {
-            notes.note_waiting("f", &error_for_tests(Fault::Busy));
+            notes.note_waiting("f", &test_store_error(Fault::Busy));
         }
         assert_eq!(notes.live().troubled["f"].attempts, 10);
-        notes.note_trouble("f", &error_for_tests(Fault::Io));
+        notes.note_trouble("f", &test_store_error(Fault::Io));
         assert_eq!(
             notes.live().troubled["f"].attempts,
             1,
             "the first disk error"
         );
-        notes.note_trouble("f", &error_for_tests(Fault::Io));
+        notes.note_trouble("f", &test_store_error(Fault::Io));
         assert_eq!(notes.live().troubled["f"].attempts, 2);
     }
 
@@ -2689,7 +2766,7 @@ mod tests {
     // failure goes to the count that gives up.
     #[test]
     fn alternating_kinds_of_trouble_in_one_class_still_give_up() {
-        use vapor_store::sqlite_ffi::{Fault, error_for_tests};
+        use vapor_store::sqlite_ffi::Fault;
         let state = DaemonState::new(RoutingPolicy::default(), None, None);
         let notes = &state.triggers().runs;
         *notes.retry.lock().unwrap() = Some(Duration::from_millis(1));
@@ -2698,7 +2775,7 @@ mod tests {
             ("in flight", [Fault::Busy, Fault::Io]),
         ] {
             let waits: Vec<Duration> = (0..MAX_ATTEMPTS as usize)
-                .map(|i| notes.note_trouble(id, &error_for_tests(kinds[i % 2])))
+                .map(|i| notes.note_trouble(id, &test_store_error(kinds[i % 2])))
                 .collect();
             let ms = Duration::from_millis;
             assert_eq!(waits, [ms(1), ms(2), ms(4), ms(8), ms(0)], "{id}");
@@ -3322,7 +3399,10 @@ mod tests {
         let a = firings_of(&state, "r")[0].id.clone();
         let db = state.vapor_store().unwrap();
         assert_eq!(db.claim_firing(&a, now()).unwrap(), Claim::Claimed);
-        state.triggers().runs.note_trouble(&a, "database is locked");
+        state
+            .triggers()
+            .runs
+            .note_trouble(&a, &String::from("database is locked").into());
         ended(&state);
         crate::triggers_v2::pass(&state).unwrap();
         assert_eq!(state.start_runs().await, 0, "b waits for a");
@@ -4395,6 +4475,48 @@ mod tests {
                 vapor_proto::TaskState::Launching
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_busy_session_record_gives_the_next_disk_error_its_first_attempt() {
+        let (state, rex) = with_start("start-record-changes", json!({})).await;
+        let notes = &state.triggers().runs;
+        *notes.retry.lock().unwrap() = Some(Duration::from_micros(10));
+        fail_with(
+            &state,
+            FailAt::SessionRecord,
+            MAX_ATTEMPTS,
+            StoreFault::Busy,
+        );
+        let hooked = state.clone();
+        let (left, mut exits) = tokio::sync::mpsc::unbounded_channel();
+        *notes.left.lock().unwrap() = Some(Box::new(move || {
+            let mut failures = hooked.triggers().runs.fail.lock().unwrap();
+            if failures.get(&FailAt::SessionRecord) == Some(&(0, StoreFault::Busy)) {
+                failures.insert(FailAt::SessionRecord, (1, StoreFault::Io));
+            }
+            let _ = left.send(());
+        }));
+        ended(&state);
+        state.run_triggers().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                exits.recv().await.unwrap();
+                match firings_of(&state, "s")[0].state.as_str() {
+                    "done" => break,
+                    "failed" => {
+                        panic!("one disk error after busy waits failed an unstarted firing")
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("an isolated disk error must not end a never-started firing");
+        *notes.left.lock().unwrap() = None;
+        state.runs_settled(0).await;
+        assert_eq!(firings_of(&state, "s")[0].state, "done");
+        assert_eq!(rex.launched().len(), 1);
     }
 
     // The store's transaction that writes a started session's record runs on the
