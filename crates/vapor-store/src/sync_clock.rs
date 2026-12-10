@@ -340,7 +340,7 @@ impl VaporStore {
             apply_suppressed(conn, |conn| {
                 let mut applied = ApplySyncReport::default();
                 for (seq, change) in &held {
-                    apply_change(conn, fts5_enabled, change, &mut applied)?;
+                    apply_change(conn, fts5_enabled, device, change, &mut applied)?;
                     forget(conn, *seq)?;
                 }
                 Ok(())
@@ -375,7 +375,7 @@ impl VaporStore {
                 for (seq, change) in held_rows(conn, &mut report.set_aside)? {
                     if within(latest_ms(&change)?, relay) {
                         reserve_stamp(conn, device, bounded_floor(&change, now, relay)?)?;
-                        apply_change(conn, fts5_enabled, &change, &mut report.applied)?;
+                        apply_change(conn, fts5_enabled, device, &change, &mut report.applied)?;
                         forget(conn, seq)?;
                         report.released += 1;
                     }
@@ -400,7 +400,7 @@ impl VaporStore {
                     if within(latest_ms(change)?, relay) {
                         report.applied.head_watermark_seq = change.server_seq;
                         reserve_stamp(conn, device, bounded_floor(change, now, relay)?)?;
-                        apply_change(conn, fts5_enabled, change, &mut report.applied)?;
+                        apply_change(conn, fts5_enabled, device, change, &mut report.applied)?;
                         continue;
                     }
                     let json = serde_json::to_string(change).map_err(|e| e.to_string())?;
