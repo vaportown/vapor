@@ -1,5 +1,6 @@
 {
   "areas": [
+    "compose",
     "crypto",
     "describe",
     "evolve",
@@ -23,7 +24,8 @@
     "ui",
     "update",
     "view",
-    "vocabulary"
+    "vocabulary",
+    "writing"
   ],
   "components": {
     "browser": {
@@ -1449,6 +1451,159 @@
       "source": "decisions/1707-client-programs-act-under-their-own-grant.md",
       "status": "proposed",
       "text": "The client library MUST NOT send again, by itself, a command whose outcome is unknown.",
+      "version": 1,
+      "was": []
+    },
+    "compose.chip.inline": {
+      "applies": [
+        "mac",
+        "ios",
+        "tui"
+      ],
+      "critical": false,
+      "editorial": [],
+      "evidence": [
+        "test",
+        "journey"
+      ],
+      "file": "behaviour/writings.md",
+      "hash": "sha256:0ffea02e184a3f52509e216070a9a82fdd245b2966ce96c2f9ea33f9a410bd58",
+      "line": 154,
+      "note": [],
+      "replaced-by": null,
+      "source": "owner 2026-12-08",
+      "status": "accepted",
+      "text": "An attachment or mention MUST appear at its place in the text as one chip. Caret movement, deletion, and undo MUST treat it as a unit.",
+      "version": 1,
+      "was": []
+    },
+    "compose.chip.markdown": {
+      "applies": [
+        "mac",
+        "ios",
+        "tui"
+      ],
+      "critical": false,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/writings.md",
+      "hash": "sha256:3d58bf3ecd59241dbebc51fc78d187ade3490ec0099ca26bfabbcc039bc29587",
+      "line": 161,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/2200-local-drafts-and-notes.md",
+      "status": "proposed",
+      "text": "A chip MUST keep its Markdown link in the body. Copying text that includes a chip MUST include the link.",
+      "version": 1,
+      "was": []
+    },
+    "compose.editor.markup-visible": {
+      "applies": [
+        "mac",
+        "ios",
+        "tui"
+      ],
+      "critical": false,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/writings.md",
+      "hash": "sha256:6d9adb53201dbd4d0c2aa4c0c18b99906b340a907b6c0be0e5c79415d9c431f0",
+      "line": 147,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/2200-local-drafts-and-notes.md",
+      "status": "proposed",
+      "text": "The editor MUST show Markdown formatting in place and keep its markup characters visible.",
+      "version": 1,
+      "was": []
+    },
+    "compose.editor.round-trip": {
+      "applies": [
+        "mac",
+        "ios",
+        "tui"
+      ],
+      "critical": true,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/writings.md",
+      "hash": "sha256:9b9ec1b8198d0f5339c26caf96392040998ebb852f5d8c20f3fb92846ca1959f",
+      "line": 139,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/2200-local-drafts-and-notes.md",
+      "status": "proposed",
+      "text": "Opening, rendering, and serializing an unmodified writing MUST reproduce its Markdown byte for byte.",
+      "version": 1,
+      "was": []
+    },
+    "compose.paste.long-fenced": {
+      "applies": [
+        "mac",
+        "ios",
+        "tui"
+      ],
+      "critical": false,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/writings.md",
+      "hash": "sha256:5fbde3fb86ffac7e9f4d1ec80a3352750850feb3d32de964c76e60d696c228fa",
+      "line": 168,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/2200-local-drafts-and-notes.md",
+      "status": "proposed",
+      "text": "A paste of at least 2,000 bytes or at least 20 lines MUST become a single fenced Markdown block that preserves every backtick in the pasted text. The editor MUST display it folded until the person opens it.",
+      "version": 1,
+      "was": []
+    },
+    "compose.terminal.edit": {
+      "applies": [
+        "tui"
+      ],
+      "critical": false,
+      "editorial": [],
+      "evidence": [
+        "test",
+        "journey"
+      ],
+      "file": "behaviour/writings.md",
+      "hash": "sha256:f05409d40e68498fcbb126dcc94c0c003e77c1e7fc29fe69b6cf4f0a46270eea",
+      "line": 175,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/2200-local-drafts-and-notes.md",
+      "status": "proposed",
+      "text": "The terminal composer MUST support editing a body of up to 1 MiB, including cursor and word movement and soft wrapping at the pane width. Enter MUST request a send when the person is editing ordinary text. Alt-Enter, Ctrl-J, and Shift-Enter when reported by the terminal MUST insert a newline.",
+      "version": 1,
+      "was": []
+    },
+    "compose.terminal.external": {
+      "applies": [
+        "tui"
+      ],
+      "critical": false,
+      "editorial": [],
+      "evidence": [
+        "test",
+        "journey"
+      ],
+      "file": "behaviour/writings.md",
+      "hash": "sha256:8123a4024862f3085d7fd6ed547b2c51c6fcc821253600199d9d2a3af00aa0b3",
+      "line": 182,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/2200-local-drafts-and-notes.md",
+      "status": "proposed",
+      "text": "Ctrl-G in the terminal composer MUST open its Markdown using VISUAL, or EDITOR if VISUAL is unset. The temporary file MUST be readable and writable only by its owner, under Vapor’s state directory, and removed after editing. A successful edit MUST replace the body, and a failed edit MUST preserve the draft.",
       "version": 1,
       "was": []
     },
@@ -27334,6 +27489,401 @@
       "source": "decisions/0609-session-widgets.md",
       "status": "proposed",
       "text": "While a person resizes a widget that shows a timeline, each frame MUST stay inside the frame budget.",
+      "version": 1,
+      "was": []
+    },
+    "writing.body.exact": {
+      "applies": [
+        "core",
+        "mac",
+        "ios",
+        "tui"
+      ],
+      "critical": true,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/writings.md",
+      "hash": "sha256:0bf622a5ee5c4c612fe875859bd122958b81dd56d8121a57def0aa8050c63e60",
+      "line": 26,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/2200-local-drafts-and-notes.md",
+      "status": "proposed",
+      "text": "The stored body MUST preserve the Markdown the person wrote, including leading indentation and a final newline. Pasting text MUST normalize its line endings to line feeds.",
+      "version": 1,
+      "was": []
+    },
+    "writing.convert.copies-sent": {
+      "applies": [
+        "core",
+        "mac",
+        "ios",
+        "tui"
+      ],
+      "critical": false,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/writings.md",
+      "hash": "sha256:3de3fff6be06f1c51c15528111d660fef75b6f94bae754907ae0ea66061daf8b",
+      "line": 19,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/2200-local-drafts-and-notes.md",
+      "status": "proposed",
+      "text": "Keeping a sent prompt as a note or choosing to use a copy of a note as a prompt MUST create a writing that identifies its source. The source MUST keep its content.",
+      "version": 1,
+      "was": []
+    },
+    "writing.convert.same-record": {
+      "applies": [
+        "core",
+        "mac",
+        "ios",
+        "tui"
+      ],
+      "critical": false,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/writings.md",
+      "hash": "sha256:1ada0a2e91419918d30d8dab5a0674568022d8e7a3a45f477e57ecc9f86b8b68",
+      "line": 12,
+      "note": [],
+      "replaced-by": null,
+      "source": "owner 2026-12-08",
+      "status": "accepted",
+      "text": "Converting an unsent draft to a note or converting a note to a draft in place MUST keep its writing id.",
+      "version": 1,
+      "was": []
+    },
+    "writing.delete.recoverable": {
+      "applies": [
+        "core",
+        "mac",
+        "ios",
+        "tui"
+      ],
+      "critical": false,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/writings.md",
+      "hash": "sha256:21c6e7e738412dd1439b9247d50162399db63fb886919ea270f7f8f27f088480",
+      "line": 117,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/2200-local-drafts-and-notes.md",
+      "status": "proposed",
+      "text": "A writing moved to Recently deleted MUST remain restorable for 30 days, along with the recordings it holds. With sync enabled, the person MUST be able to restore it from any of their devices.",
+      "version": 1,
+      "was": []
+    },
+    "writing.events.no-text": {
+      "applies": [
+        "core"
+      ],
+      "critical": false,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/writings.md",
+      "hash": "sha256:f756b29770fbeb2ceef0718bb9eda37bcb2f09030e77d71cb9610b8b652e699e",
+      "line": 103,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/2200-local-drafts-and-notes.md",
+      "status": "proposed",
+      "text": "A writing event MUST carry only record ids and states, including the session id for a send. Its fields MUST exclude the body, label, and attachment paths.",
+      "version": 1,
+      "was": []
+    },
+    "writing.files.in-place": {
+      "applies": [
+        "core",
+        "mac",
+        "ios"
+      ],
+      "critical": true,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/writings.md",
+      "hash": "sha256:39a4dbfb57b684057e3f5dde28c509d2af5daa8af2670f6497c21081d492c21a",
+      "line": 41,
+      "note": [],
+      "replaced-by": null,
+      "source": "owner 2026-12-08",
+      "status": "accepted",
+      "text": "A writing MUST reference the person’s own attached file in place. Its path MUST stay on the host that holds the file, and a synced attachment MUST omit that path. A separate explicit import MAY create a Vapor file.",
+      "version": 1,
+      "was": []
+    },
+    "writing.files.other-host": {
+      "applies": [
+        "core",
+        "mac",
+        "ios"
+      ],
+      "critical": true,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/writings.md",
+      "hash": "sha256:e0b431610fa402530a4b6864485663eb1f9b914f9d3cf0cfd6d37b7979bc9d32",
+      "line": 49,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/2200-local-drafts-and-notes.md",
+      "status": "proposed",
+      "text": "A host MUST refuse to send a writing with an in-place attachment whose path belongs to another host. The path MUST stay on its owning host.",
+      "version": 1,
+      "was": []
+    },
+    "writing.history.local": {
+      "applies": [
+        "core"
+      ],
+      "critical": false,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/writings.md",
+      "hash": "sha256:ef516fa60b305d656ebf0d8c44a1828094e3daaffe9213af715b8dc04c60062b",
+      "line": 110,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/2200-local-drafts-and-notes.md",
+      "status": "proposed",
+      "text": "Checkpoints of earlier writing bodies MUST stay on the device that made them. Restoring a checkpoint MUST create an edit.",
+      "version": 1,
+      "was": []
+    },
+    "writing.history.setting": {
+      "applies": [
+        "core",
+        "web"
+      ],
+      "critical": false,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/writings.md",
+      "hash": "sha256:4efe53ed6b12f226c59a5a24583787c0cdadf97112bae28c60e19c8d5ebd1a94",
+      "line": 124,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/2200-local-drafts-and-notes.md",
+      "status": "proposed",
+      "text": "The person MUST be able to choose how long Vapor keeps sent prompts, including keeping none. A shorter retention MUST apply to earlier sent prompts on every device and on the relay.",
+      "version": 1,
+      "was": []
+    },
+    "writing.label": {
+      "applies": [
+        "core",
+        "mac",
+        "ios",
+        "tui"
+      ],
+      "critical": false,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/writings.md",
+      "hash": "sha256:72b7f3b36dc995bf7af8c7438c1240e0ef02d27055c72fdbf8c8de08e7816ff8",
+      "line": 34,
+      "note": [],
+      "replaced-by": null,
+      "source": "owner 2026-12-08",
+      "status": "accepted",
+      "text": "A person MUST be able to set a label of up to 80 characters on a writing before or after a send.",
+      "version": 1,
+      "was": []
+    },
+    "writing.notes.agents-read": {
+      "applies": [
+        "core"
+      ],
+      "critical": true,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/writings.md",
+      "hash": "sha256:9e3055998bfd750f81ffba461b1793c46645988fb910e12cf518f20a7420aefc",
+      "line": 95,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/2200-local-drafts-and-notes.md",
+      "status": "proposed",
+      "text": "An agent MAY read a note only when the person allows agent reads and the note is visible to agents. Every draft and sent prompt MUST stay hidden from agents.",
+      "version": 1,
+      "was": []
+    },
+    "writing.one-record": {
+      "applies": [
+        "core",
+        "mac",
+        "ios",
+        "tui"
+      ],
+      "critical": false,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/writings.md",
+      "hash": "sha256:5cfbe2faa29fc933c5a6745ad0984951edb7b9bd9a7627b366972260ea66927d",
+      "line": 5,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/2200-local-drafts-and-notes.md",
+      "status": "proposed",
+      "text": "A draft prompt, a sent prompt, and a note MUST use the same record type. Each writing MUST identify its kind as prompt or note.",
+      "version": 1,
+      "was": []
+    },
+    "writing.send.draft-only": {
+      "applies": [
+        "core",
+        "mac",
+        "ios",
+        "tui"
+      ],
+      "critical": false,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/writings.md",
+      "hash": "sha256:dbd462b27a367b4004e2443bbc7bf5b1a164a69282e6546b5c281d9b0798850c",
+      "line": 64,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/2200-local-drafts-and-notes.md",
+      "status": "proposed",
+      "text": "Only an unsent prompt draft MAY start a new session. A failed send MUST leave the writing editable as a draft.",
+      "version": 1,
+      "was": []
+    },
+    "writing.send.freezes": {
+      "applies": [
+        "core",
+        "mac",
+        "ios",
+        "tui"
+      ],
+      "critical": false,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/writings.md",
+      "hash": "sha256:5480a98c50c1145b535ff6b879f06c116eb586584705b1029fa627a429f88afb",
+      "line": 57,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/2200-local-drafts-and-notes.md",
+      "status": "proposed",
+      "text": "A successful send MUST freeze the writing’s body, kind, and attachments. Changing its label later MUST preserve what was sent.",
+      "version": 1,
+      "was": []
+    },
+    "writing.send.once-per-request": {
+      "applies": [
+        "core"
+      ],
+      "critical": true,
+      "editorial": [],
+      "evidence": [
+        "test",
+        "model"
+      ],
+      "file": "behaviour/writings.md",
+      "hash": "sha256:2fa2b8d05d7de26e1485931048336b50c1f81664f98f9fa234785f4f1ec51167",
+      "line": 79,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/2200-local-drafts-and-notes.md",
+      "status": "proposed",
+      "text": "A host MUST start at most one session for a send request id and at most one for a given writing. A retry MUST return the existing send result when one was recorded.",
+      "version": 1,
+      "was": []
+    },
+    "writing.send.reconcile": {
+      "applies": [
+        "core",
+        "mac",
+        "ios",
+        "tui"
+      ],
+      "critical": true,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/writings.md",
+      "hash": "sha256:44325f6d6ef4f4e220a0bb13acb8a358ba1ea497567cfa79df977a1ff5063528",
+      "line": 71,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/2200-local-drafts-and-notes.md",
+      "status": "proposed",
+      "text": "When the outcome of a send is unknown, the client MUST read the writing and its recorded sends before retrying. Any retry MUST reuse the same request id.",
+      "version": 1,
+      "was": []
+    },
+    "writing.sync.no-lost-edit": {
+      "applies": [
+        "core",
+        "ios"
+      ],
+      "critical": true,
+      "editorial": [],
+      "evidence": [
+        "test",
+        "model"
+      ],
+      "file": "behaviour/writings.md",
+      "hash": "sha256:f8fd4f6748b03c2eb2c7e1eb84de9df059c17fd0fadcc14918e0194bdf0adf05",
+      "line": 131,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/2200-local-drafts-and-notes.md",
+      "status": "proposed",
+      "text": "When concurrent body edits are merged, all devices MUST retain both edits. Nonoverlapping edits MUST merge into one body. Overlapping edits MUST survive in separate writings.",
+      "version": 1,
+      "was": []
+    },
+    "writing.write.person-only": {
+      "applies": [
+        "core"
+      ],
+      "critical": true,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/writings.md",
+      "hash": "sha256:6b3679402f0825c8b0cdf67b70515729dd5eaaaaf09e8df2021469c3ae02e1b6",
+      "line": 87,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/2200-local-drafts-and-notes.md",
+      "status": "proposed",
+      "text": "To create, edit, send, or delete a writing, the daemon MUST require the person’s local credentials or an authenticated request from their paired device. It MUST refuse a request attributed to a session, even for a note the session can read.",
       "version": 1,
       "was": []
     }

@@ -7,6 +7,7 @@ use std::process::Command;
 
 use vapor_os::{import_file::open_for_import, private_file};
 
+// spec[impl compose.terminal.external]
 pub(crate) fn edit(body: &str) -> io::Result<String> {
     let command = ["VISUAL", "EDITOR"]
         .into_iter()
@@ -63,10 +64,18 @@ mod tests {
     use super::*;
 
     #[test]
+    // spec[verify compose.terminal.external]
     fn a_successful_atomic_save_is_read_back_and_the_private_temp_file_is_removed() {
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path().canonicalize().unwrap();
-        let command = "sh -c 'cp \"$1\" \"$1~\" && printf edited > \"$1.new\" && mv \"$1.new\" \"$1\"' editor";
+        let command = r#"sh -c '
+            set -eu
+            mode=$(LC_ALL=C ls -ld "$1" | cut -c1-10)
+            test "$mode" = "-rw-------"
+            cp "$1" "$1~"
+            printf edited > "$1.new"
+            mv "$1.new" "$1"
+        ' editor"#;
         assert_eq!(edit_in(&dir, command, "original").unwrap(), "edited");
         assert_eq!(
             std::fs::read_dir(temp.path().join("composer"))

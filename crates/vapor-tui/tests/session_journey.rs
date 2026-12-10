@@ -112,6 +112,7 @@ fn composer_marks_headings_and_fenced_code_without_hiding_the_source() {
 }
 
 #[test]
+// spec[verify compose.terminal.edit]
 fn composer_keeps_markdown_edges_and_scrolls_with_the_caret() {
     use crossterm::event::KeyModifiers;
     let mut state = TuiState::new(
