@@ -195,9 +195,10 @@ pub fn build_continuation_prompt(
     extra_note: Option<&str>,
 ) -> String {
     let mut prompt = format!(
-        "You are continuing an active coding session in `{cwd}` after Vapor switched this session to another harness.\n\
-         Read the handoff bundle at `{}` for recent conversation turns, terminal context, and any staged transcript, then resume the work in progress without asking redundant questions.",
-        handoff_path.display()
+        "You are continuing an active coding session in {} after Vapor switched this session to another harness.\n\
+         Read the handoff bundle at {} for recent conversation turns, terminal context, and any staged transcript, then resume the work in progress without asking redundant questions.",
+        vapor_core::typed_input::quote_path(cwd),
+        vapor_core::typed_input::quote_path(&handoff_path.to_string_lossy())
     );
 
     if let Some(note) = extra_note.map(str::trim).filter(|s| !s.is_empty()) {

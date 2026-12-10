@@ -17,6 +17,7 @@ use vapor_core::contracts::{
     OscStatus, PoolTransport, RotationEffect, RotationInput, RotationPhase, SpawnSpec,
 };
 use vapor_core::rotation::InPlaceRotation;
+use vapor_core::typed_input::{self, TypedTextRefused};
 use vapor_proto::missions::WorkClass;
 use vapor_proto::{
     AccountId, AccountRecord, AcquireLeaseRequest, ApprovalState, AttentionKind,
@@ -91,6 +92,8 @@ enum PromptDelivery {
     },
     /// The client answered Enter with a paid-usage choice.
     PaidAfterEnter,
+    /// The typing rules refused the prompt, and nothing of it was typed.
+    Refused(TypedTextRefused),
 }
 
 struct BlockedHandoff {
@@ -111,6 +114,15 @@ impl PromptDelivery {
                 AttentionKind::Question,
                 "you took over the editor. Review the handoff in the terminal",
             ),
+            Self::Refused(refused) => {
+                return Some(BlockedHandoff {
+                    since: Instant::now(),
+                    kind: AttentionKind::Error,
+                    message: format!(
+                        "Continued on {label}: {refused}. Resume from the handoff file in the terminal scrollback"
+                    ),
+                });
+            }
             Self::Limited(reason) => {
                 return Some(BlockedHandoff {
                     since: Instant::now(),
@@ -1111,6 +1123,9 @@ impl LivePty {
     /// editor still holds the text after Enter, Enter is pressed again, a few times at most.
     ///
     /// Everything the client draws meanwhile goes to `host_out`.
+    ///
+    /// The typing rules are applied before anything else happens: a prompt they refuse is
+    /// answered [`PromptDelivery::Refused`] with nothing written to the client.
     fn deliver_prompt<W: Write>(
         &mut self,
         line: &str,
@@ -1119,7 +1134,12 @@ impl LivePty {
         answer_query: bool,
         person_typed: impl Fn() -> bool,
     ) -> Result<PromptDelivery, String> {
-        let collapsed = collapse_prompt_line(line);
+        let checked = typed_input::typed_line(line, self.modes.bracketed_paste)
+            .and_then(|collapsed| Ok((self.modes.typed_text(&collapsed)?, collapsed)));
+        let (typed, collapsed) = match checked {
+            Ok(checked) => checked,
+            Err(refused) => return Ok(PromptDelivery::Refused(refused)),
+        };
         let step = pace.enter_delay.max(Duration::from_millis(1));
         // A client can open a dialog just after its first empty prompt. Let it settle, so
         // the text goes to the editor and not to a menu drawn a moment later.
@@ -1130,7 +1150,6 @@ impl LivePty {
                 && now.duration_since(pty.last_output) >= step * PROMPT_SETTLE_STEPS
                 && pty.screen.frame_complete()
         })?;
-        let typed = self.modes.typed_text(&collapsed);
         let typed_at = Instant::now();
         let output_before = self.last_output;
         if person_typed() {
@@ -2348,6 +2367,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 ContinueAction::GaveUp(summary) => tracker.set_hold(Some(Status::needs_you(
                     AttentionKind::Error,
                     format!("Stopped retrying after repeated errors: {summary}"),
+                ))),
+                ContinueAction::Refused(refused) => tracker.set_hold(Some(Status::needs_you(
+                    AttentionKind::Error,
+                    format!("Vapor did not continue the turn: {refused}"),
                 ))),
                 ContinueAction::Nothing => {}
             }
@@ -3890,14 +3913,6 @@ fn emit_osc_force<W: Write>(
     Ok(())
 }
 
-fn collapse_prompt_line(text: &str) -> String {
-    text.lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
 fn default_handoff_dir() -> PathBuf {
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
@@ -4975,6 +4990,84 @@ mod tests {
             Some((original.into(), Some(copy.into())))
         );
         assert_eq!(found.poll(start + COPY_WATCH_FOR, &cwd, every), None);
+    }
+
+    #[test]
+    fn a_refused_handoff_prompt_types_nothing_and_is_reported() {
+        let dir = unique_temp_dir("refused-prompt");
+        let mut account = codex_account("agy:a", "agy:a", &dir, false);
+        account.provider = ProviderKind::Antigravity;
+        account.config_dir = None;
+        let spec = SpawnSpec {
+            // A client that stays and draws nothing, so a wait on its screen would last.
+            program: "/bin/sleep".into(),
+            argv: vec!["30".into()],
+            env: Vec::new(),
+            cwd: dir.to_string_lossy().into_owned(),
+            initial_prompt_via_queue: false,
+        };
+        let mut pty = LivePty::spawn(
+            &spec,
+            account,
+            ProviderKind::Antigravity,
+            24,
+            80,
+            &SessionId("refused-prompt".into()),
+            None,
+        )
+        .expect("spawn the stand-in client");
+        // Any key write from here on fails and leaves this file behind.
+        let wrote = dir.join("wrote");
+        super::key_hooks::KEYS_FAIL.with(|path| *path.borrow_mut() = Some(wrote.clone()));
+        let mut host = Vec::new();
+        // A control character and a layout control, each between ordinary words.
+        let lines = [
+            format!("Continue {} here.", char::from_u32(0x1B).unwrap()),
+            format!("Continue {} here.", char::from_u32(0x202E).unwrap()),
+        ];
+        // A pace whose settle wait alone would take many seconds: a refusal must come
+        // before any wait on the screen, so it returns at once.
+        let slow = Pace {
+            enter_delay: Duration::from_secs(5),
+            ..Pace::default()
+        };
+        let started = Instant::now();
+        let deliveries: Vec<_> = lines
+            .iter()
+            .map(|line| {
+                pty.deliver_prompt(line, &mut host, &slow, false, || {
+                    panic!("a refused prompt asks nothing of the person")
+                })
+            })
+            .collect();
+        let took = started.elapsed();
+        super::key_hooks::KEYS_FAIL.with(|path| *path.borrow_mut() = None);
+        // Hang up on the stand-in and reap it, without the grace wait of a full kill.
+        let _ = pty.child.clone_killer().kill();
+        let _ = pty.child.wait();
+        let wrote_any = wrote.exists();
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(
+            deliveries,
+            [
+                Ok(PromptDelivery::Refused(TypedTextRefused::Control)),
+                Ok(PromptDelivery::Refused(TypedTextRefused::Layout)),
+            ]
+        );
+        assert!(!wrote_any, "no key was written for a refused prompt");
+        assert!(took < Duration::from_secs(1), "the refusal waited {took:?}");
+        assert!(host.is_empty(), "nothing was waited for or drawn");
+
+        let blocked = PromptDelivery::Refused(TypedTextRefused::Control)
+            .blocked("Account B", false)
+            .expect("a refusal is reported");
+        assert_eq!(blocked.kind, AttentionKind::Error);
+        assert!(
+            blocked.message.contains(TypedTextRefused::Control.reason())
+                && blocked.message.contains("handoff file"),
+            "{}",
+            blocked.message
+        );
     }
 
     fn unique_temp_dir(label: &str) -> PathBuf {
