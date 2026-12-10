@@ -1,0 +1,26 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+plugins {
+    id 'com.android.application' version '8.13.0'
+    id 'org.jetbrains.kotlin.android' version '2.2.20'
+}
+android {
+    namespace 'town.vapor.qa.surface'
+    compileSdk 36
+    defaultConfig {
+        applicationId 'town.vapor.qa.surface'
+        minSdk 28
+        targetSdk 35
+        ndk { abiFilters 'x86_64' }
+    }
+    sourceSets.main {
+        java.srcDir providers.gradleProperty('bindings').get()
+        jniLibs.srcDir providers.gradleProperty('nativeLibs').get()
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+kotlin { compilerOptions { jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17) } }
+dependencies { implementation 'net.java.dev.jna:jna:5.17.0@aar' }
