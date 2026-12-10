@@ -51,7 +51,8 @@ pub(crate) fn begin(args: &[String]) -> Run {
     telemetry::install_panic_hook(crate::host_tty::restore_terminal);
     recorder.set_command(command);
     run.signed_in_before = recorder.paths().cloud.exists();
-    run.prior_user = telemetry::read_user_id(&recorder.paths().cloud);
+    // A user whose device vapor.town rejected is not named again, even on sign-out.
+    run.prior_user = telemetry::current_user(recorder.paths());
     run
 }
 

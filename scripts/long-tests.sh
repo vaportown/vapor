@@ -44,6 +44,8 @@ run_step() {
     engine)
       # The program engine's costly tests (crates/vapor-program/tests/engine/long_run.rs).
       cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --workspace --exclude vapor-view-peers --test engine --quiet -- --ignored
+      # Its unit tests that need the test probe (LONG_RUN_PROBE in the same file).
+      cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --workspace --exclude vapor-view-peers --lib --quiet -- --ignored engine_probe::
       ;;
     daemon_api)
       # Tests that run plugin processes, an installed copy, or real rename pauses
