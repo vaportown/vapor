@@ -4196,6 +4196,7 @@ dependencies = [
  "tokio",
  "vapor-core",
  "vapor-events",
+ "vapor-os",
  "vapor-proto",
  "vapor-providers",
  "vapor-telemetry",
@@ -4299,11 +4300,14 @@ dependencies = [
 name = "vapor-os"
 version = "0.7.11"
 dependencies = [
+ "base64 0.22.1",
  "landlock",
  "libc",
+ "rand 0.9.5",
  "rustix 1.1.6",
  "seccompiler",
  "sha2 0.10.9",
+ "zeroize",
 ]
 
 [[package]]
@@ -4347,6 +4351,7 @@ name = "vapor-runtime"
 version = "0.7.11"
 dependencies = [
  "vapor",
+ "vapor-os",
  "vapord",
 ]
 
@@ -4505,6 +4510,14 @@ dependencies = [
  "turn-server-proto",
  "turn-server-rustls",
  "vapor-view",
+]
+
+[[package]]
+name = "vapor-vocab"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

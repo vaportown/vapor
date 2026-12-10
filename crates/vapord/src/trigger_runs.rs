@@ -384,6 +384,7 @@ impl RunNotes {
     /// Notes a failed attempt at a firing's store work, as [`Self::note_waiting`]
     /// when the error is [`transient`] and nothing of the firing is in flight, and
     /// as [`Self::note_trouble`] otherwise.
+    // spec[impl trigger.fire.wait-for-store]
     fn note_failed_write(&self, firing: &FiringRow, err: &StoreError) -> Duration {
         if transient(err) && !in_flight(firing) {
             self.note_waiting(&firing.id, err)
@@ -1423,6 +1424,7 @@ impl DaemonState {
     /// When the wait first reaches [`RETRY_MAX`] in a run of failures, the daemon's
     /// log says so once, as an error line, which `vapor doctor` lists among its recent
     /// issues.
+    // spec[impl trigger.fire.retry-admission]
     fn admit_again_after_failure(&self) {
         let notes = &self.triggers().runs;
         if notes.live().stopping || tokio::runtime::Handle::try_current().is_err() {
@@ -2418,6 +2420,7 @@ mod tests {
     // A store error in the admission that follows a command's end, as its scan
     // begins or as its work starts on the blocking pool, is tried again after a
     // wait: the waiting firing runs, once, with no evaluator pass to rescue it.
+    // spec[verify trigger.fire.retry-admission]
     #[tokio::test]
     async fn a_failed_admission_is_tried_again_and_the_waiting_firing_runs_once() {
         for at in [FailAt::Scan, FailAt::Start] {
@@ -2658,6 +2661,7 @@ mod tests {
     // MAX_ATTEMPTS, leaves its firing waiting, never failed, since retrying a firing
     // whose command has not started is always safe; it runs once when the store
     // answers. The other passing kinds take the same path (see the test above).
+    // spec[verify trigger.fire.wait-for-store]
     #[tokio::test]
     async fn a_claim_that_keeps_meeting_a_passing_store_error_waits_then_runs_once() {
         for fault in [StoreFault::Busy] {

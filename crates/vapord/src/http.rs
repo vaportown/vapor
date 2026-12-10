@@ -269,6 +269,30 @@ use ApiListener::Tcp as tcp_listener;
 #[cfg(not(unix))]
 use std::convert::identity as tcp_listener;
 
+/// What the daemon knows of the other end of a request's connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Peer {
+    /// A TCP connection: the daemon's address and the client's.
+    Tcp {
+        server: std::net::SocketAddr,
+        client: std::net::SocketAddr,
+    },
+    /// The process on the other end of a Unix socket.
+    Process(u32),
+    /// Not known.
+    Unknown,
+}
+
+// Where the API listener is a plain TCP listener, it learns only the client's address.
+impl
+    axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, tokio::net::TcpListener>>
+    for Peer
+{
+    fn connect_info(_: axum::serve::IncomingStream<'_, tokio::net::TcpListener>) -> Self {
+        Self::Unknown
+    }
+}
+
 // One HTTP/1 and WebSocket server serves both transports. The signal is boxed only
 // at startup, so the TCP and Unix callers also share the graceful-shutdown machinery.
 // When the signal fires, open `/v2` page waits and streams end too, so graceful
@@ -279,12 +303,15 @@ async fn serve_listener(
     state: DaemonState,
     shutdown: Pin<Box<dyn Future<Output = ()> + Send>>,
 ) -> io::Result<()> {
-    axum::serve(listener, router)
-        .with_graceful_shutdown(async move {
-            shutdown.await;
-            state.event_log().close();
-        })
-        .await
+    axum::serve(
+        listener,
+        router.into_make_service_with_connect_info::<Peer>(),
+    )
+    .with_graceful_shutdown(async move {
+        shutdown.await;
+        state.event_log().close();
+    })
+    .await
 }
 
 /// Serves `vapord` over a bound TCP listener.
@@ -293,7 +320,8 @@ pub async fn serve_tcp(listener: tokio::net::TcpListener, state: DaemonState) ->
     let local = addr.ip().is_loopback();
     axum::serve(
         tcp_listener(listener),
-        scoped_router(state, None, local, tcp_rule(addr)),
+        scoped_router(state, None, local, tcp_rule(addr))
+            .into_make_service_with_connect_info::<Peer>(),
     )
     .await
 }
@@ -334,7 +362,11 @@ where
 /// Serves `vapord` over a bound Unix domain socket listener.
 #[cfg(unix)]
 pub async fn serve_unix(listener: tokio::net::UnixListener, state: DaemonState) -> io::Result<()> {
-    axum::serve(ApiListener::Unix(listener), router(state)).await
+    axum::serve(
+        ApiListener::Unix(listener),
+        router(state).into_make_service_with_connect_info::<Peer>(),
+    )
+    .await
 }
 
 /// Serves `vapord` over a bound Unix domain socket listener with graceful shutdown.

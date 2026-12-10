@@ -16,6 +16,8 @@
 //! keys, so a request already admitted gets its first answer and no issuer can take
 //! or probe another's id.
 
+mod wire_schema;
+
 use serde::Serialize;
 
 use crate::decisions::DecisionKind;
@@ -1243,6 +1245,7 @@ pub fn fixture() -> serde_json::Value {
             "client_ceiling": CLIENT_PERMISSION_CEILING,
         },
         "shapes": crate::shapes::examples(),
+        "wire_schema": {"$defs": wire_schema::definitions()},
         "request_keys": {
             "command": ["mission", "issuer", "request_id"],
             "mission_create": ["root", "issuer", "request_id"],

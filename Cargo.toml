@@ -5,6 +5,7 @@ members = [
     "crates/vapor-events",
     "crates/vapor-triggers",
     "crates/vapor-kernel",
+    "crates/vapor-vocab",
     "crates/vapor-notify",
     "crates/vapor-core",
     "crates/vapor-vt",
@@ -77,6 +78,7 @@ libc = "0.2"
 proptest = "1"
 rand = "0.9"
 rand_chacha = "0.9"
+zeroize = "1"
 
 [profile.dev]
 # Faster local incremental link times on macOS/Linux while preserving full backtraces.
