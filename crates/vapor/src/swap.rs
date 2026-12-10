@@ -1873,6 +1873,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let mut limit = LimitLatch::default();
         // When no harness could take over, how long the session waits at its limit.
         let mut park: Option<Park> = None;
+        // When the first walk for the limit on screen began. A person who types after it
+        // decides the limit menu for themselves, through every wait until the limit ends.
+        let mut limit_since: Option<Instant> = None;
         let mut last_resize_check = Instant::now();
 
         // Supervision: answer the launch folder question, tell the daemon what the session
@@ -1980,6 +1983,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
 
                     view = ScreenView::read(&active);
                     let cls = view.classification;
+                    if at_work(cls) {
+                        limit_since = None;
+                    }
                     let limit_reason = is_limit_state(cls);
                     router.set_at_limit(limit_reason.is_some());
                     match limit.read(cls, router.enters() + active.enters_written.get()) {
@@ -2159,6 +2165,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 // An Enter sent while the walk ran begins a new turn.
                 router.forget_draft();
                 let enters_before = router.enters() + active.enters_written.get();
+                let walk_began = *limit_since.get_or_insert_with(Instant::now);
                 let swapped = self.drive_rotation_effects(
                     effects,
                     &mut rotation,
@@ -2176,6 +2183,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 );
                 if swapped {
                     park = None;
+                    limit_since = None;
                     suppressed_limit_epoch = None;
                     reset_tried_epoch = None;
                     limit = LimitLatch::default();
@@ -2206,7 +2214,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     // answered with its choice to wait here.
                     if is_limit_state(view.classification).is_some() {
                         let wait = self.rewalk_wait(&active.account.id);
-                        park = Some(Park::new(Instant::now() + wait));
+                        park = Some(Park::new(Instant::now() + wait, walk_began));
                         let notice = format!(
                             "\r\n[vapor] No harness has capacity. Waiting for a limit to \
                              reset; Vapor tries the other harnesses again in {}.\r\n",
@@ -2255,8 +2263,12 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 {
                     p.answered = true;
                 } else if now.duration_since(active.last_output) >= pace.output_quiet
-                    && p.last_key
-                        .is_none_or(|at| now.duration_since(at) >= pace.settle + pace.output_quiet)
+                    // The client must have redrawn since the last key, so the pointer read
+                    // next is where that key put it.
+                    && p.last_key.is_none_or(|at| {
+                        active.last_change > at
+                            && now.duration_since(at) >= pace.settle + pace.output_quiet
+                    })
                     && let Ok(Some(step)) = active.step_to_limit_wait()
                 {
                     p.keys += 1;
@@ -3859,7 +3871,8 @@ struct LimitLatch {
 struct Park {
     /// When the pool is walked again.
     rewalk_at: Instant,
-    /// Since when the session waits: a person who types after this decides for themselves.
+    /// When the first walk for this limit began: a person who types after it decides for
+    /// themselves, in this wait and every later one for the same limit.
     since: Instant,
     /// Claude's limit menu was answered with its choice to wait here, or left alone.
     answered: bool,
@@ -3873,10 +3886,10 @@ struct Park {
 const PARK_KEYS: u32 = 6;
 
 impl Park {
-    fn new(rewalk_at: Instant) -> Self {
+    fn new(rewalk_at: Instant, since: Instant) -> Self {
         Self {
             rewalk_at,
-            since: Instant::now(),
+            since,
             answered: false,
             keys: 0,
             last_key: None,

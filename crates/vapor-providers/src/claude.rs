@@ -661,7 +661,7 @@ fn about_line(about: &str) -> String {
         .collect::<Vec<_>>()
         .join(" ")
         .chars()
-        .filter(|c| *c != '`')
+        .filter(|c| *c != '`' && !c.is_control())
         .take(80)
         .collect();
     if line.is_empty() {
@@ -679,7 +679,14 @@ pub fn background_note(work: &[BackgroundWork]) -> Option<String> {
     let list = |agent: bool| {
         work.iter()
             .filter(|w| w.agent == agent)
-            .map(|w| format!("`{}` ({})", w.id, about_line(&w.about)))
+            .map(|w| {
+                let id: String =
+                    w.id.chars()
+                        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+                        .take(64)
+                        .collect();
+                format!("`{id}` ({})", about_line(&w.about))
+            })
             .collect::<Vec<_>>()
     };
     let (agents, shells) = (list(true), list(false));
@@ -1060,6 +1067,15 @@ mod tests {
         );
         assert!(note.contains("`a1b2` (Review the parser)"), "{note}");
         assert!(note.contains("SendMessage"), "{note}");
+        // Control characters in a description or id never reach the next client's editor.
+        let sneaky = background_note(&[BackgroundWork {
+            agent: false,
+            id: "bash_1\x1b[201~".into(),
+            about: "ls\x1b[201~\x03 now".into(),
+        }])
+        .unwrap();
+        assert!(!sneaky.chars().any(char::is_control), "{sneaky:?}");
+        assert!(sneaky.contains("`bash_1201` (ls[201~ now)"), "{sneaky}");
         assert!(!note.contains("c3d4"), "{note}");
         assert_eq!(background_note(&[]), None);
         assert!(interrupted_background("").is_empty());
