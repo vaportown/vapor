@@ -33,6 +33,33 @@ pub mod sandbox;
 pub mod secrets;
 pub mod update;
 
+/// Runs a descriptor ownership fixture without other tests forking while it owns
+/// a socket or a lock. A child can inherit both until exec closes its descriptors.
+#[cfg(all(test, unix))]
+fn isolated_ownership_test(fixture: impl FnOnce()) {
+    const CHILD: &str = "VAPOR_OS_OWNERSHIP_TEST";
+    const COMPLETED: i32 = 42;
+    let thread = std::thread::current();
+    let name = thread.name().expect("libtest names its test threads");
+    if std::env::var(CHILD).as_deref() == Ok(name) {
+        fixture();
+        std::process::exit(COMPLETED);
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name, "--test-threads=1", "--nocapture"])
+        .env(CHILD, name)
+        .output()
+        .unwrap();
+    // A libtest invocation matching zero tests exits successfully as well.
+    assert_eq!(
+        output.status.code(),
+        Some(COMPLETED),
+        "{name} did not complete: {}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 /// The error every interface returns where this platform has no answer.
 #[cfg_attr(unix, allow(dead_code))]
 pub(crate) fn unsupported(what: &str) -> std::io::Error {
