@@ -30,7 +30,7 @@ pub enum TypedTextRefused {
     /// embedding, override or isolate, another layout format control, or a line or
     /// paragraph separator.
     Layout,
-    /// An invisible tag character outside an emoji flag sequence.
+    /// An invisible tag character outside a recommended emoji flag sequence.
     HiddenTag,
     /// The line is longer than [`MAX_TYPED_BYTES`].
     TooLong,
@@ -95,7 +95,7 @@ pub fn typed_line(text: &str, bracketed_paste: bool) -> Result<String, TypedText
 }
 
 /// Why `ch` may not be typed on its own, if it may not. Tag characters are refused here;
-/// [`check`] allows them inside an emoji flag sequence.
+/// [`check`] allows them inside a recommended emoji flag sequence.
 ///
 /// The refused set:
 /// - Control characters (Unicode category Cc) other than a tab: C0 `U+0000..=U+001F`
@@ -112,7 +112,8 @@ pub fn typed_line(text: &str, bracketed_paste: bool) -> Result<String, TypedText
 ///   line and paragraph separators `U+2028` and `U+2029`, which some clients show or
 ///   treat as a new line though they are not line breaks to [`join_lines`].
 /// - Tag characters `U+E0000..=U+E007F`: invisible, and able to carry text a reader
-///   never sees. Their one ordinary use, an emoji flag sequence, is allowed by [`check`].
+///   never sees. Their one ordinary use, the three recommended emoji subdivision flags, is allowed by
+///   [`check`].
 ///
 /// Allowed on purpose, because ordinary text uses them and none reorders or hides a
 /// span: zero-width joiner and non-joiner (needed by several scripts and by emoji
@@ -141,29 +142,35 @@ pub const fn refusal(ch: char) -> Option<TypedTextRefused> {
 const BLACK_FLAG: char = '\u{1F3F4}';
 /// The tag that ends an emoji flag sequence.
 const CANCEL_TAG: char = '\u{E007F}';
-/// How many tag letters and digits an emoji flag sequence holds: a region code and a
-/// subdivision code, as in the Unicode emoji tag sequences.
-const FLAG_TAGS: std::ops::RangeInclusive<usize> = 2..=7;
+/// The subdivisions of the only emoji flag sequences Unicode recommends for general
+/// use. Any other run of tag letters, even a well-formed flag, could spell hidden text,
+/// so only these three pass.
+const RECOMMENDED_FLAGS: [&str; 3] = ["gbeng", "gbsct", "gbwls"];
 
-/// How many characters after a black flag at `chars[0]` belong to an emoji flag
-/// sequence: its tag letters and digits and the cancel tag. Zero if none follows.
+/// How many characters after a black flag at `chars[0]` belong to one of the
+/// [`RECOMMENDED_FLAGS`]: its tag letters and the cancel tag. Zero if none follows.
 fn flag_tags_after(chars: &[char]) -> usize {
     if chars.first() != Some(&BLACK_FLAG) {
         return 0;
     }
-    let tags = chars[1..]
-        .iter()
-        .take_while(|ch| matches!(ch, '\u{E0030}'..='\u{E0039}' | '\u{E0061}'..='\u{E007A}'))
-        .count();
-    if FLAG_TAGS.contains(&tags) && chars.get(1 + tags) == Some(&CANCEL_TAG) {
-        tags + 1
-    } else {
-        0
+    let rest = &chars[1..];
+    for letters in RECOMMENDED_FLAGS {
+        let n = letters.len();
+        let matches = rest.len() > n
+            && letters
+                .bytes()
+                .zip(rest)
+                .all(|(b, ch)| u32::from(*ch) == 0xE0000 + u32::from(b))
+            && rest[n] == CANCEL_TAG;
+        if matches {
+            return n + 1;
+        }
     }
+    0
 }
 
-/// `text` with each character mapped by `map`, except the tags of an emoji flag
-/// sequence, which are kept.
+/// `text` with each character mapped by `map`, except the tags of a recommended emoji
+/// flag sequence, which are kept.
 fn map_outside_flags(text: &str, mut map: impl FnMut(char) -> Option<char>) -> String {
     let chars: Vec<char> = text.chars().collect();
     let mut out = String::with_capacity(text.len());
@@ -189,7 +196,7 @@ fn map_outside_flags(text: &str, mut map: impl FnMut(char) -> Option<char>) -> S
 /// # Errors
 ///
 /// [`TypedTextRefused::TooLong`] past [`MAX_TYPED_BYTES`], or the reason for the first
-/// character [`refusal`] refuses outside an emoji flag sequence.
+/// character [`refusal`] refuses outside a recommended emoji flag sequence.
 pub fn check(text: &str) -> Result<(), TypedTextRefused> {
     if text.len() > MAX_TYPED_BYTES {
         return Err(TypedTextRefused::TooLong);
@@ -228,7 +235,7 @@ const MARKER_DRAWS: usize = 8;
 ///
 /// Inside the copy, line breaks become line feeds, tabs become spaces, and every
 /// character [`check`] would refuse, every invisible character ([`is_invisible`]), and
-/// every tag character outside an emoji flag sequence becomes U+FFFD. So the copy never
+/// every tag character outside a recommended emoji flag sequence becomes U+FFFD. So the copy never
 /// makes its prompt unfit to type, and holds nothing invisible that could make a line
 /// read like the closing marker.
 #[must_use]
@@ -357,7 +364,12 @@ mod tests {
             "जारी रखें।".into(),
             "ادامه بده\u{200C}ای".into(),
             "ok 👍 👨\u{200D}👩\u{200D}👧 ❤\u{FE0F}".into(),
-            format!("flags {} and {}", flag("gbsct"), flag("usca")),
+            format!(
+                "flags {} {} {}",
+                flag("gbeng"),
+                flag("gbsct"),
+                flag("gbwls")
+            ),
         ];
         for text in &samples {
             assert_eq!(check(text), Ok(()), "{text}");
@@ -372,23 +384,42 @@ mod tests {
     }
 
     #[test]
-    fn tag_characters_pass_only_as_an_emoji_flag_sequence() {
+    fn tag_characters_pass_only_as_the_three_recommended_flags() {
         let tag = |b: u8| char::from_u32(0xE0000 + u32::from(b)).unwrap();
-        // Too few or too many tags, a tag outside the letters and digits, no cancel tag,
-        // or no black flag before them: each leaves tags outside a flag.
+        for letters in RECOMMENDED_FLAGS {
+            assert_eq!(check(&flag(letters)), Ok(()), "{letters}");
+        }
+        // Another well-formed subdivision flag, a run of such flags, a recommended flag
+        // in capitals, one without its cancel tag or its black flag, or with extra tags:
+        // each leaves tags outside a recommended flag.
         let mut no_cancel = flag("gbsct");
         no_cancel.pop();
-        let mut not_letters = String::from(BLACK_FLAG);
-        not_letters.extend([tag(b'G'), tag(b'B'), CANCEL_TAG]);
+        let mut capitals = String::from(BLACK_FLAG);
+        capitals.extend(b"GBSCT".map(tag));
+        capitals.push(CANCEL_TAG);
+        let run: String = ["usca", "abcde", "fghij"].map(flag).concat();
         for text in [
-            flag("g"),
-            flag("abcdefgh"),
-            not_letters,
+            flag("usca"),
+            run.clone(),
+            capitals,
             no_cancel,
             flag("gbsct").chars().skip(1).collect(),
+            flag("gbsctx"),
         ] {
             assert_eq!(check(&text), Err(TypedTextRefused::HiddenTag), "{text:?}");
         }
+        // In a copy, a run of other flags keeps only its black flags.
+        let quoted = quote_screen_copy(&run, &mut draws(&[7])).unwrap();
+        let data = parts(&quoted).1;
+        assert!(
+            data.chars().all(|ch| ch == BLACK_FLAG || ch == '\u{FFFD}'),
+            "{data:?}"
+        );
+        assert!(
+            !data
+                .chars()
+                .any(|ch| ('\u{E0000}'..='\u{E007F}').contains(&ch))
+        );
     }
 
     #[test]
