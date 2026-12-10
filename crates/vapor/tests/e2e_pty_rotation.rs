@@ -3684,12 +3684,8 @@ mod unix_e2e {
     /// order, so the list runs from slowest to fastest: a long test started last would
     /// keep the binary running after the others finish.
     pub(crate) const TRIALS: &[crate::harness::Trial] = trials![
-        real_pty_rotation_resumes_a_reopened_session_on_the_next_harness,
         real_pty_refuses_a_fork_named_by_something_else_than_a_session_id,
-        real_pty_continues_a_turn_that_failed_transiently_and_only_once,
         real_pty_rotates_in_place_on_usage_limit_and_delivers_handoff,
-        real_pty_rotation_keeps_an_unknown_response_unconfirmed,
-        real_pty_rotation_sends_no_more_keys_into_a_different_draft,
         real_pty_types_nothing_when_auto_continue_is_off,
         real_pty_rotation_leaves_a_new_question_alone_before_first_enter,
         real_pty_rotation_sends_no_key_into_a_paid_usage_menu,
@@ -3733,5 +3729,11 @@ mod unix_e2e {
         real_pty_answers_the_replacements_folder_question_with_arrow_then_enter,
         real_pty_rotation_reports_the_paid_choice_returned_after_enter,
         real_pty_rotation_reports_a_codex_refusal_after_enter,
+        // The four slowest left in the timed run, 0.6 to 0.8 s each of settle windows and
+        // pacing waits, moved when the timed run neared its budget again.
+        real_pty_continues_a_turn_that_failed_transiently_and_only_once,
+        real_pty_rotation_sends_no_more_keys_into_a_different_draft,
+        real_pty_rotation_keeps_an_unknown_response_unconfirmed,
+        real_pty_rotation_resumes_a_reopened_session_on_the_next_harness,
     ];
 }
