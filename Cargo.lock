@@ -4291,6 +4291,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "vapor-files"
+version = "0.7.12"
+dependencies = [
+ "ring",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "vapor-os",
+ "vapor-store",
+]
+
+[[package]]
 name = "vapor-kernel"
 version = "0.7.12"
 dependencies = [

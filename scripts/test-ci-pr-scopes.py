@@ -11,7 +11,7 @@ import textwrap
 import unittest
 
 WORKFLOW = Path(__file__).resolve().parents[1] / ".github/workflows/ci.yml"
-ALL = {"code", "tla", "tlaheavy", "lean", "kani", "tamarin", "macos", "view", "shadow", "vocab", "client", "release", "apple_sdk"}
+ALL = {"code", "tla", "tlaheavy", "lean", "kani", "tamarin", "macos", "view", "shadow", "vocab", "local_files", "client", "release", "apple_sdk"}
 
 
 def filter_step():
@@ -80,6 +80,10 @@ class IntegrationScopes(unittest.TestCase):
         self.git("rm", "-q", "proofs/fixture.lean")
         self.add("crates/vapor-providers/src/fixture.rs", "PR code")
         self.assertEqual(self.scopes(*self.integrate()), {"code", "tla", "tlaheavy", "lean", "release"})
+
+    def test_import_helper_selects_file_qualification(self):
+        self.add("crates/vapor-os/src/import_file.rs", "fixture")
+        self.assertIn("local_files", self.scopes(*self.integrate()))
 
     def test_follower_uses_its_dedicated_conformance_job(self):
         self.add("crates/vapor-client/src/http.rs", "client change")

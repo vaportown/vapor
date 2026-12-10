@@ -41,6 +41,7 @@ jobs:
       client: ${{ steps.filter.outputs.client }}
       release: ${{ steps.filter.outputs.release }}
       apple_sdk: ${{ steps.filter.outputs.apple_sdk }}
+      local_files: ${{ steps.filter.outputs.local_files }}
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
@@ -57,7 +58,7 @@ jobs:
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
         run: |
           if [ "$EVENT" != "pull_request" ]; then
-            for scope in code tla lean kani tamarin macos view shadow vocab client; do echo "$scope=true" >> "$GITHUB_OUTPUT"; done
+            for scope in code tla lean kani tamarin macos view shadow vocab client local_files; do echo "$scope=true" >> "$GITHUB_OUTPUT"; done
             # The heavy model configurations run on pull requests that change
             # their models and by hand (formal-tla-heavy), never on a push.
             echo "tlaheavy=false" >> "$GITHUB_OUTPUT"
@@ -76,11 +77,12 @@ jobs:
              grep -q '^"' <<< "$DIFF"; then
             # Missing parents, an unexpected integration, or a quoted filename:
             # there is no dependable line-oriented path list.
-            for scope in code tla tlaheavy lean kani tamarin macos view shadow vocab client release apple_sdk; do
+            for scope in code tla tlaheavy lean kani tamarin macos view shadow vocab client local_files release apple_sdk; do
               echo "$scope=true" >> "$GITHUB_OUTPUT"
             done
             exit 0
           fi
+          grep -Eq '^(Cargo\.(toml|lock)$|crates/vapor-files/|crates/vapor-os/(src/(object_dir|import_file)\.rs|Cargo.toml)$|\.github/workflows/ci\.yml$)' <<< "$DIFF" && echo "local_files=true" >> "$GITHUB_OUTPUT" || echo "local_files=false" >> "$GITHUB_OUTPUT"
           grep -Eq '^(Cargo\.(toml|lock)$|crates/vapor-(app-core/|(store|os)/Cargo\.toml$)|scripts/(check-apple-sqlite-abi\.py|package-app-core-xcframework\.sh)$|\.github/workflows/release-build\.yml$)' <<< "$DIFF" && echo "apple_sdk=true" >> "$GITHUB_OUTPUT" || echo "apple_sdk=false" >> "$GITHUB_OUTPUT"
           grep -Eq '^specs/((GroupChain|GroupRecovery|Removal|ClockSkew)[^/]*|check\.sh)$' <<< "$DIFF" && echo "tlaheavy=true" >> "$GITHUB_OUTPUT" || echo "tlaheavy=false" >> "$GITHUB_OUTPUT"
           grep -Evq '^docs/|^$' <<< "$DIFF" && echo "code=true" >> "$GITHUB_OUTPUT" || echo "code=false" >> "$GITHUB_OUTPUT"
@@ -147,6 +149,25 @@ jobs:
           bash scripts/stage-trail.sh "$RUNNER_TEMP/mission-release"
           python3 scripts/test-mission-lifecycle.py "$RUNNER_TEMP/mission-release"
           python3 scripts/test-mission-shadow-plan.py "$RUNNER_TEMP/mission-release/vapor"
+
+  local-files:
+    name: Qualify local file import
+    needs: changes
+    if: needs.changes.outputs.local_files == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Check the local library has no filesystem watcher dependency
+        run: |
+          cargo tree --locked -p vapor-files --edges normal --prefix none > "$RUNNER_TEMP/file-deps"
+          if grep -E '^(notify|inotify|fsevent-sys|notify-debouncer[^ ]*) v' "$RUNNER_TEMP/file-deps"; then exit 1; fi
+      - name: Ingest and read back a one-GiB import
+        run: cargo run --locked --release -p vapor-files --example qualify_ingest
 
   mission-shadow:
     name: Mission shadow repair and contention
@@ -397,7 +418,7 @@ jobs:
   required:
     name: Required
     if: always()
-    needs: [changes, fast, mission-shadow, formal-tla, formal-tamarin, formal-lean, formal-kani, macos-smoke, view-peers, vocab, client, release]
+    needs: [changes, fast, local-files, mission-shadow, formal-tla, formal-tamarin, formal-lean, formal-kani, macos-smoke, view-peers, vocab, client, release]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -406,7 +427,7 @@ jobs:
           CHANGES: ${{ needs.changes.result }}
           CODE: ${{ needs.changes.outputs.code }}
           FAST: ${{ needs.fast.result }}
-          SCOPED: ${{ needs.mission-shadow.result }} ${{ needs.formal-tla.result }} ${{ needs.formal-tamarin.result }} ${{ needs.formal-lean.result }} ${{ needs.formal-kani.result }} ${{ needs.macos-smoke.result }} ${{ needs.view-peers.result }} ${{ needs.vocab.result }} ${{ needs.client.result }} ${{ needs.release.result }}
+          SCOPED: ${{ needs.local-files.result }} ${{ needs.mission-shadow.result }} ${{ needs.formal-tla.result }} ${{ needs.formal-tamarin.result }} ${{ needs.formal-lean.result }} ${{ needs.formal-kani.result }} ${{ needs.macos-smoke.result }} ${{ needs.view-peers.result }} ${{ needs.vocab.result }} ${{ needs.client.result }} ${{ needs.release.result }}
         run: |
           set -euo pipefail
           echo "changes=$CHANGES code=$CODE fast=$FAST scoped=$SCOPED"

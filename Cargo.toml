@@ -12,6 +12,7 @@ members = [
     "crates/vapor-vt",
     "crates/vapor-providers",
     "crates/vapor-store",
+    "crates/vapor-files",
     "crates/vapor-search",
     "crates/vapor-app-core",
     "crates/vapor-tui",
@@ -45,6 +46,7 @@ vapor-core = { version = "0.7.12", path = "crates/vapor-core" }
 vapor-vt = { version = "0.7.12", path = "crates/vapor-vt" }
 vapor-providers = { version = "0.7.12", path = "crates/vapor-providers" }
 vapor-store = { version = "0.7.12", path = "crates/vapor-store" }
+vapor-files = { version = "0.7.12", path = "crates/vapor-files" }
 vapor-search = { version = "0.7.12", path = "crates/vapor-search" }
 vapor-app-core = { version = "0.7.12", path = "crates/vapor-app-core" }
 vapor-tui = { version = "0.7.12", path = "crates/vapor-tui" }
