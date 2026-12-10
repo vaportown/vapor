@@ -517,3 +517,35 @@ fn rows_rebuild_after_clock_bound_and_held_applies() {
     assert_eq!(report.applied.rebuilt, ["t"]);
     assert_eq!(bag(&origin, "t"), ["a", "b", "c"]);
 }
+
+#[test]
+fn bag_only_values_survive_a_blank_row_and_a_tombstone_from_another_device() {
+    // Written before rows were on: the values live only in the origin's bag.
+    let origin = VaporStore::open_in_memory("mac-o").unwrap();
+    let other = VaporStore::open_in_memory("mac-n").unwrap();
+    origin
+        .upsert_task(&task("t", "mac-o", json!({"a": {"n": 1}, "b": {"n": 2}})))
+        .unwrap();
+    let mut seq = 0;
+    other
+        .apply_remote_changes(&drain(&origin, &mut seq), NOW)
+        .unwrap();
+    origin.session_facets_dry_run().unwrap();
+    other.session_facets_dry_run().unwrap();
+    other
+        .patch_record_facet("session", "t", "a", &json!({}), NOW + 5)
+        .unwrap();
+    other
+        .patch_record_facet("session", "t", "b", &Value::Null, NOW + 6)
+        .unwrap();
+    let report = origin
+        .apply_remote_changes(&drain(&other, &mut seq), NOW)
+        .unwrap();
+    assert!(report.rebuilt.is_empty());
+    assert!(rows(&origin, "t").is_empty());
+    let kept = origin.get_task("t").unwrap().unwrap().facets;
+    assert_eq!(
+        serde_json::to_value(kept).unwrap(),
+        json!({"a": {"n": 1}, "b": {"n": 2}})
+    );
+}

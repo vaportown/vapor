@@ -635,16 +635,24 @@ pub(super) fn apply(
             "SELECT record_json, field_hlcs_json FROM core_tasks WHERE id=?1 AND deleted=0",
             &[id.as_str().into()],
         )?;
-        let own = rows.first().is_some_and(|row| {
-            matches!(row.json::<Value>(0), Ok(Value::Object(record))
-                if own_record(&record, &row.json(1).unwrap_or_default(), device))
+        let record = rows.first().and_then(|row| match row.json::<Value>(0) {
+            Ok(Value::Object(record))
+                if own_record(&record, &row.json(1).unwrap_or_default(), device) =>
+            {
+                Some(record)
+            }
+            _ => None,
         });
-        // The origin keeps a row it wrote against any row from another device.
-        if own && own_row(conn, &id, &ns, device)? {
+        // On its own record the origin applies another device's row or tombstone only
+        // where it holds nothing of its own: it wrote no stored row for the namespace,
+        // and its bag either lacks the namespace or holds the stored foreign row's value.
+        if let Some(record) = &record
+            && !foreign_namespace(conn, record, &id, &ns, device)?
+        {
             report.skipped_stale_fields += 1;
             return Ok(());
         }
-        own
+        record.is_some()
     } else {
         false
     };
@@ -658,15 +666,30 @@ pub(super) fn apply(
     Ok(())
 }
 
-/// Whether this device wrote the stored `session` row of `id` and `ns`.
-fn own_row(conn: &SqliteConn, id: &str, ns: &str, device: &str) -> Result<bool, String> {
-    Ok(conn
-        .query(
-            "SELECT hlc FROM core_record_facets WHERE kind='session' AND entity_id=?1 AND namespace=?2",
-            &[id.into(), ns.into()],
-        )?
-        .first()
-        .is_some_and(|row| row.get_string(0).ends_with(&format!("-{device}"))))
+/// Whether namespace `ns` of this host's record holds nothing of this host's own: no
+/// stored row this device wrote, and a bag that lacks `ns` or holds the stored row's value.
+fn foreign_namespace(
+    conn: &SqliteConn,
+    record: &serde_json::Map<String, Value>,
+    id: &str,
+    ns: &str,
+    device: &str,
+) -> Result<bool, String> {
+    let stored = conn.query(
+        "SELECT hlc, value_json FROM core_record_facets WHERE kind='session' AND entity_id=?1 AND namespace=?2",
+        &[id.into(), ns.into()],
+    )?;
+    let stored = stored.first();
+    if stored.is_some_and(|row| row.get_string(0).ends_with(&format!("-{device}"))) {
+        return Ok(false);
+    }
+    let Some(in_bag) = record.get("facets").and_then(|bag| bag.get(ns)) else {
+        return Ok(true);
+    };
+    let row_value = stored
+        .and_then(|row| row.get_opt_string(1))
+        .and_then(|json| serde_json::from_str::<Value>(&json).ok());
+    Ok(row_value.as_ref() == Some(in_bag))
 }
 
 /// An older client may already have advanced its cursor after caching this table as opaque.
