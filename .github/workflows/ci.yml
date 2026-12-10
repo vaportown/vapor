@@ -71,7 +71,7 @@ jobs:
           echo "$DIFF" | grep -Eq '^(crates/(vapor|vapord|vapor-os|vapor-store|vapor-search|vapor-app-core|vapor-runtime|vapor-view|vapor-view-peers)/|Cargo\.(toml|lock)|scripts/(install\.sh|stage-runtime\.sh|test-install[^/]*\.py|test-runtime-footprint\.py|check-view-budgets\.sh|long-tests\.sh)|\.github/workflows/(ci|release)\.yml)' && echo "macos=true" >> "$GITHUB_OUTPUT" || echo "macos=false" >> "$GITHUB_OUTPUT"
           echo "$DIFF" | grep -Eq '^(crates/vapor-view(-peers)?/|Cargo\.(toml|lock)|budgets\.json|scripts/(check-view-peers|check-budgets|check-view-budgets|verify-repo)\.sh|\.github/workflows/ci\.yml)' && echo "view=true" >> "$GITHUB_OUTPUT" || echo "view=false" >> "$GITHUB_OUTPUT"
           echo "$DIFF" | grep -Eq '^(crates/(vapor-kernel|vapor-store|vapord|vapor-proto|vapor-events)/|Cargo\.(toml|lock)|budgets\.json|\.github/workflows/ci\.yml)' && echo "shadow=true" >> "$GITHUB_OUTPUT" || echo "shadow=false" >> "$GITHUB_OUTPUT"
-          echo "$DIFF" | grep -Eq '^(crates/(vapor-vocab|vapor-kernel|vapor-events)/|Cargo\.(toml|lock)$|budgets\.json$|scripts/(check-vocab|check-budgets|verify-repo)\.sh$|\.github/workflows/ci\.yml$)' && echo "vocab=true" >> "$GITHUB_OUTPUT" || echo "vocab=false" >> "$GITHUB_OUTPUT"
+          echo "$DIFF" | grep -Eq '^(crates/(vapor-vocab|vapor-kernel|vapor-events|vapor-program)/|Cargo\.(toml|lock)$|budgets\.json$|scripts/(check-vocab|check-budgets|verify-repo)\.sh$|\.github/workflows/ci\.yml$)' && echo "vocab=true" >> "$GITHUB_OUTPUT" || echo "vocab=false" >> "$GITHUB_OUTPUT"
           # Every input of the release builds. This is the only copy of the list:
           # add a path here when release-build.yml starts to read it.
           RELEASE='^(crates/|Cargo\.(toml|lock)$|budgets\.json$'
@@ -323,6 +323,10 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: cargo clippy -p vapor-vocab --all-targets -- -D warnings
       - run: bash scripts/check-vocab.sh
+      - name: Check the unpublished program declarations
+        run: |
+          python3 crates/vapor-vocab/programs/generate.py --check
+          npm exec --yes --ignore-scripts --package=typescript@5.9.3 -- tsc -p crates/vapor-vocab/programs/tsconfig.json
 
   view-peers:
     name: View peers (Linux, test-only crypto)

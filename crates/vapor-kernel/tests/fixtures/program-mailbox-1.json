@@ -1,0 +1,82 @@
+[
+  {
+    "body": {
+      "command": "session.start",
+      "key": "1:2.0",
+      "reason": null,
+      "result": {
+        "count": 2
+      }
+    },
+    "count": 1,
+    "first_at": 1000,
+    "key": "fx/1:2.0/ok",
+    "kind": "effect.ok",
+    "last_at": 1000,
+    "subject": "mission/m_00000000000000000000000001#fx=1:2.0"
+  },
+  {
+    "body": {
+      "command": "session.start",
+      "key": "1:2.0",
+      "reason": {
+        "named": "no_harness"
+      },
+      "result": null
+    },
+    "count": 1,
+    "first_at": 1000,
+    "key": "fx/1:2.0/failed",
+    "kind": "effect.failed",
+    "last_at": 1000,
+    "subject": "mission/m_00000000000000000000000001#fx=1:2.0"
+  },
+  {
+    "body": {
+      "command": "session.start",
+      "key": "1:2.0",
+      "reason": "unclear",
+      "result": null
+    },
+    "count": 1,
+    "first_at": 1000,
+    "key": "fx/1:2.0/unknown",
+    "kind": "effect.unknown",
+    "last_at": 1000,
+    "subject": "mission/m_00000000000000000000000001#fx=1:2.0"
+  },
+  {
+    "body": {
+      "choice": "yes",
+      "decision": "dc_8ymjx9j0gr5skv48an4z1z9gdv"
+    },
+    "count": 1,
+    "first_at": 1000,
+    "key": "decision/dc_8ymjx9j0gr5skv48an4z1z9gdv/answered",
+    "kind": "decision.answered",
+    "last_at": 1000,
+    "subject": "mission/m_00000000000000000000000001"
+  },
+  {
+    "body": {
+      "child_name": "worker",
+      "choice": "yes",
+      "decision": "dc_8ymjx9j0gr5skv48an4z1z9gdv"
+    },
+    "count": 1,
+    "first_at": 1000,
+    "key": "decision/dc_8ymjx9j0gr5skv48an4z1z9gdv/answered",
+    "kind": "decision.answered",
+    "last_at": 1000,
+    "subject": "mission/m_00000000000000000000000001#child=worker"
+  },
+  {
+    "body": null,
+    "count": 1,
+    "first_at": 1000,
+    "key": "decision/dc_8ymjx9j0gr5skv48an4z1z9gdv/expired",
+    "kind": "decision.expired",
+    "last_at": 1000,
+    "subject": "mission/m_00000000000000000000000001"
+  }
+]
