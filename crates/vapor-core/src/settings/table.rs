@@ -757,6 +757,21 @@ pub const KEYS: &[Key] = &[
         Wider::Higher,
     ),
     Key {
+        name: "files.max_file_bytes",
+        path: &["files", "max_file_bytes"],
+        about: "Maximum size in bytes of one file admitted on this device.",
+        shape: Shape::Int {
+            min: 1,
+            max: 1 << 30,
+        },
+        default: Some(|| json!(1i64 << 30)),
+        scopes: G,
+        session_person_only: false,
+        spend_bearing: true,
+        merge: Merge::Replace,
+        wider: Wider::Higher,
+    },
+    Key {
         name: "limits.unattended",
         path: &["limits", "unattended"],
         about: "Sessions started by an effect, not a person, running at once on a host.",

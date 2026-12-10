@@ -258,7 +258,7 @@ pub(crate) fn routes() -> Router<DaemonState> {
 }
 
 /// A refused request: its status and message. Messages never carry a value.
-struct Refused(StatusCode, String);
+pub(crate) struct Refused(StatusCode, String);
 
 impl IntoResponse for Refused {
     fn into_response(self) -> Response {
@@ -325,7 +325,7 @@ fn wrapper_pids(state: &DaemonState) -> Vec<u32> {
 /// Refuses a request whose sending process descends from a running session's
 /// wrapper. This attributes a request to a session; it does not prove the person sent
 /// it.
-fn not_from_a_session(state: &DaemonState, peer: Option<Peer>) -> Result<(), Refused> {
+pub(crate) fn not_from_a_session(state: &DaemonState, peer: Option<Peer>) -> Result<(), Refused> {
     // A request handed to the router in-process has no connection to look at.
     let Some(peer) = peer else { return Ok(()) };
     let wrappers = wrapper_pids(state);

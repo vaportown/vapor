@@ -37,6 +37,7 @@ enum Command {
     Trail(Vec<String>),
     Event(Vec<String>),
     Trigger(Vec<String>),
+    Files(Vec<String>),
     Notification(Vec<String>),
     Connection(Vec<String>),
     Ask(Vec<String>),
@@ -176,6 +177,7 @@ where
         "tui" => parse_tui_args(iter),
         "trail" => Ok(Command::Trail(iter.collect())),
         "event" | "events" => Ok(Command::Event(iter.collect())),
+        "files" => Ok(Command::Files(iter.collect())),
         "trigger" | "triggers" => Ok(Command::Trigger(iter.collect())),
         "notification" | "notifications" => Ok(Command::Notification(iter.collect())),
         "connection" | "connections" => Ok(Command::Connection(iter.collect())),
@@ -1056,6 +1058,7 @@ USAGE:
   vapor routing --help                    Choose models for your work
   vapor mission --help                    Create and steer a project Mission
   vapor event ls | show | tail | types    Read what happened on this host, in order
+  vapor files --help                      Add, read, and restore local files
   vapor trigger --help                    Run actions when events happen on this host
   vapor notification --help               Read and answer what needs you on this host
   vapor ask <question...>                 From a session: ask the person and wait for the answer
@@ -1170,6 +1173,7 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
     match cmd {
         Command::Trail(args) => crate::trail::run(args).await,
         Command::Event(args) => crate::event_cli::run(&args).await,
+        Command::Files(args) => crate::file_cli::run(&args).await,
         Command::Trigger(args) => crate::trigger_cli::run(&args).await,
         Command::Notification(args) => crate::notification_cli::run(&args).await,
         Command::Connection(args) => crate::connection_cli::run(&args).await,

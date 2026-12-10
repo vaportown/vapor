@@ -404,6 +404,12 @@ impl SqliteConn {
             .map_err(text)?,
         )
     }
+    /// An independent local store can use the same initialized SQLite build, file
+    /// permissions and connection settings as the daemon.
+    pub fn into_companion_connection(self) -> Connection {
+        self.0
+    }
+
     pub fn open_in_memory() -> Result<Self, String> {
         sqlite_init();
         Self::configure(Connection::open_in_memory().map_err(text)?)

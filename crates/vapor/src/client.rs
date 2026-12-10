@@ -241,7 +241,7 @@ impl DaemonEndpoint {
         }
     }
 
-    fn host_header(&self) -> String {
+    pub(crate) fn host_header(&self) -> String {
         match self {
             Self::Tcp {
                 host, port, tls, ..
@@ -2520,6 +2520,14 @@ fn forum_endpoint(person_required: bool) -> Result<(DaemonEndpoint, String), Str
     if !endpoint.is_local() {
         return Err("Run this command on the host that owns the Forum post.".into());
     }
+    let token = local_actor_token(
+        person_required.then_some("Starting a Forum session requires the person's confirmation."),
+    )?;
+    Ok((endpoint, token))
+}
+
+/// A wrapped caller always uses its session credential, including after a failed refresh.
+pub(crate) fn local_actor_token(person_required: Option<&str>) -> Result<String, String> {
     let inside = [
         crate::swap::SESSION_ID_ENV,
         "VAPOR_SESSION_TOKEN",
@@ -2527,21 +2535,21 @@ fn forum_endpoint(person_required: bool) -> Result<(DaemonEndpoint, String), Str
     ]
     .iter()
     .any(|key| std::env::var_os(key).is_some());
-    let token = if inside {
-        if person_required {
-            return Err("Starting a Forum session requires the person's confirmation.".into());
+    if inside {
+        if let Some(message) = person_required {
+            return Err(message.into());
         }
-        session_token_from_env()
-            .ok_or("The session credential is unavailable. Resume the session to refresh it.")?
+        session_token_from_env().ok_or_else(|| {
+            "The session credential is unavailable. Resume the session to refresh it.".to_owned()
+        })
     } else {
         crate::trigger_cli::write_token(
             true,
             None,
             std::env::var(AUTH_TOKEN_ENV).ok(),
             std::env::var_os("HOME").as_deref().map(Path::new),
-        )?
-    };
-    Ok((endpoint, token))
+        )
+    }
 }
 
 pub(crate) async fn start_forum_session(id: &str) -> Result<DispatchResponse, String> {
@@ -2853,39 +2861,77 @@ async fn send_prepared_http(
 ) -> Result<HttpResponse, RequestFailure> {
     // The serialized buffer may carry a connection value or acting credential.
     let raw_req = Zeroizing::new(raw_req);
+    if matches!(endpoint, DaemonEndpoint::Tcp { tls: true, .. }) {
+        return exchange_https(endpoint, &raw_req, connect_timeout, io_timeout)
+            .await
+            .map_err(Into::into);
+    }
+    let stream = plain_stream(endpoint, connect_timeout, false).await?;
+    tokio::time::timeout(io_timeout, exchange_http_async(stream, &raw_req))
+        .await
+        .map_err(|_| "HTTP request timed out".to_string())?
+        .map_err(Into::into)
+}
+
+pub(crate) trait DaemonStream: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<S: AsyncRead + AsyncWrite + Unpin + Send> DaemonStream for S {}
+
+async fn plain_stream(
+    endpoint: &DaemonEndpoint,
+    limit: Duration,
+    local_only: bool,
+) -> Result<Box<dyn DaemonStream>, RequestFailure> {
     match endpoint {
         DaemonEndpoint::Tcp {
             host, port, tls, ..
         } => {
             if *tls {
-                return exchange_https(endpoint, &raw_req, connect_timeout, io_timeout)
-                    .await
-                    .map_err(Into::into);
+                return Err("A plain connection cannot serve a TLS endpoint."
+                    .to_owned()
+                    .into());
             }
-            let stream =
-                tokio::time::timeout(connect_timeout, TcpStream::connect((host.as_str(), *port)))
-                    .await
-                    .map_err(|_| format!("connect timeout to {host}:{port}"))?
-                    .map_err(RequestFailure::Connect)?;
-            tokio::time::timeout(io_timeout, exchange_http_async(stream, &raw_req))
+            let stream = tokio::time::timeout(limit, TcpStream::connect((host.as_str(), *port)))
                 .await
-                .map_err(|_| "HTTP request timed out".to_string())?
-                .map_err(Into::into)
+                .map_err(|_| format!("connect timeout to {host}:{port}"))?
+                .map_err(RequestFailure::Connect)?;
+            if local_only
+                && !stream
+                    .peer_addr()
+                    .map_err(RequestFailure::Connect)?
+                    .ip()
+                    .is_loopback()
+            {
+                return Err("The file daemon must be on the loopback interface."
+                    .to_owned()
+                    .into());
+            }
+            Ok(Box::new(stream))
         }
         #[cfg(unix)]
-        DaemonEndpoint::Unix {
-            path: sock_path, ..
-        } => {
-            let stream = tokio::time::timeout(connect_timeout, UnixStream::connect(sock_path))
+        DaemonEndpoint::Unix { path, .. } => {
+            if local_only && !path.is_absolute() {
+                return Err("The local daemon socket requires an absolute path."
+                    .to_owned()
+                    .into());
+            }
+            let stream = tokio::time::timeout(limit, UnixStream::connect(path))
                 .await
-                .map_err(|_| format!("connect timeout to socket {}", sock_path.display()))?
+                .map_err(|_| format!("connect timeout to socket {}", path.display()))?
                 .map_err(RequestFailure::Connect)?;
-            tokio::time::timeout(io_timeout, exchange_http_async(stream, &raw_req))
-                .await
-                .map_err(|_| format!("I/O timeout talking to socket {}", sock_path.display()))?
-                .map_err(Into::into)
+            Ok(Box::new(stream))
         }
     }
+}
+
+pub(crate) async fn local_stream(
+    endpoint: &DaemonEndpoint,
+) -> Result<Box<dyn DaemonStream>, String> {
+    if !endpoint.is_local() {
+        return Err("File commands require the local daemon.".into());
+    }
+    plain_stream(endpoint, CONNECT_TIMEOUT, true)
+        .await
+        .map_err(RequestFailure::message)
 }
 
 async fn exchange_http_async<S>(mut stream: S, raw_req: &[u8]) -> Result<HttpResponse, String>
