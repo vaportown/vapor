@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Host-owned Mission records shared by the daemon and workspace clients.
 //! Fuel amounts use integer microfuel. Time fields use Unix seconds.
 use serde::{Deserialize, Serialize};

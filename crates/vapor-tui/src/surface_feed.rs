@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Reduces transport frames on the terminal's input loop. Replay only changes newer than an HTTP read.
 use crate::TuiState;
 use serde::Deserialize;

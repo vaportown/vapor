@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Provider screen classification, read from structure.
 //!
 //! A terminal can show any sentence. A conversation quotes a dialog, a transcript scrolls

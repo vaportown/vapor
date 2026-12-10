@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Persistent local installation identity shared by the CLI and daemon.
 //! This is a host identity, separate from provider-account subjects and display names.
 

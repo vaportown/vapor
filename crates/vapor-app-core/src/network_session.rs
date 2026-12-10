@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Shared client session for the local daemon and authenticated cloud relay.
 #[cfg(test)]
 mod tests;

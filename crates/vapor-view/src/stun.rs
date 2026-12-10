@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! A STUN binding client that learns a socket's public address, without I/O.
 //!
 //! Behind a NAT, a device's own addresses are private and the other device cannot

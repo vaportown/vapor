@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! The `run` action: a trigger's command, run in the plugin sandbox with the event on
 //! standard input, off the evaluator's pass and off the async runtime's threads.
 //!

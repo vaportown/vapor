@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Actual HTTP router, subprocess compiler, signed install and paired RPC allowlist.
 use serde_json::{Value, json};
 use vapor_core::RoutingPolicy;

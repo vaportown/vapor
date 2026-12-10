@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! One canonical frame for each screen state the classifiers recognise.
 //!
 //! Simulators and mock CLIs need screens that classify the way the real clients' screens

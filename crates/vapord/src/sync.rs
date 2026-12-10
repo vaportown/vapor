@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Coordinate the opt-in account sync process. The daemon owns its in-memory task
 //! cache and applies pulled pages under the same lock as local edits.
 use crate::{DaemonState, relay::RelayConfig};

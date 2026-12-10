@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Antigravity (`agy`) screens, recognised by where their rows sit.
 //!
 //! Every control `agy` waits on is the last thing on its screen: the folder question and

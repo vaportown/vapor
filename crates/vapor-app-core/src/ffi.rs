@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Stable `extern "C"` FFI bridge for `VaporMacCore`, `VaporApp`, and `VaporIOS` (`ffi.rs`).
 //!
 //! Pairs directly with `include/vapor_app_core.h` and `swift/VaporAppCore.swift` so Swift targets

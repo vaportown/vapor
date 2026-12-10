@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# Copyright 2026 XTE Industries LLC
+# SPDX-License-Identifier: FSL-1.1-MIT
+
 # Check a static (musl) build's SQLite allocator and speed:
 # 1. tests/sqlite_alloc.rs as shipped and with `test-template` (SQLite allocates through
 #    mimalloc; the one-time configuration runs whole in test builds too);

@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Pure zero-I/O `InPlaceRotation` state machine matching `specs/InPlaceRotation.tla`.
 
 use vapor_proto::{

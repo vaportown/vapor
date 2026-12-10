@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Regression tests for states read from wording alone.
 //!
 //! The first classifiers looked for phrases anywhere on the screen. A conversation that

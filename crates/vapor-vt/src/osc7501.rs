@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Program Status Protocol (`OSC 7501`): the terminal status channel Rex understands and
 //! that Claude Code, Codex, and Antigravity emit natively.
 //!

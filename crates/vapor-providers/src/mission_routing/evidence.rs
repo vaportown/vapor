@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! The requested model and the model reported in the session's own turn.
 use super::{ModelFamily, ModelRoute};
 use crate::{interrupted, mission_receipts, trail};

@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Vapor's notification records, without I/O: what a record says and the checks it
 //! passes, its lifecycle as one state machine, the answer rules, the reminder
 //! schedule, and the built-in triggers that deliver records. `vapor-store` keeps the

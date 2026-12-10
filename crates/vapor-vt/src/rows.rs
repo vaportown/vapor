@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Row helpers shared by the provider screen readers.
 //!
 //! The readers work on the screen's rows as text. Nothing here searches a screen for a

@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! The group version record: its types, its canonical bytes, what is signed, its hash, and
 //! the head fingerprint.
 

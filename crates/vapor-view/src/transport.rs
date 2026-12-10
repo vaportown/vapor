@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! One end of a view's transport: the peer, its TURN allocations, its reflexive
 //! addresses, and the ladder, driven by datagrams and time.
 //!

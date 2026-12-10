@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Authenticated native workspace endpoints. SQLite and plugin evaluation run outside Tokio workers.
 use crate::DaemonState;
 use axum::{

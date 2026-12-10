@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Which conversation file on disk belongs to one running client.
 //!
 //! Claude Code and Codex name their conversation files themselves, so a wrapper cannot ask

@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! The one table of setting keys: each key's value shape, default, allowed scopes,
 //! whether it bears spend, how it merges across layers, and which way is wider.
 //!

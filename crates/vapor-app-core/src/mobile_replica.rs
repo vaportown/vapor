@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! A paired client's account-scoped, offline SQLite replica. The relay owns device authentication.
 use crate::bindings::SurfaceError;
 use std::path::Path;

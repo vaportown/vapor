@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Random identifiers and private, atomic file writes.
 
 use std::io::{self, Read, Write};

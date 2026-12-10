@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Names the kernel keeps: mission ids, child names, references, and keys.
 
 use std::fmt;

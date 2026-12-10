@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Bounded sync batches shared by the desktop daemon and paired-device replicas.
 //! Callers commit pulled changes before advancing the SQLite watermark.
 use crate::VaporStore;

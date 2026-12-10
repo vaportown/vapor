@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! `vapor land`: hand a pushed pull request to this host's daemon.
 //!
 //! The daemon watches the checks, messages the session that ran this command

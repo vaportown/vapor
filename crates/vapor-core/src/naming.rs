@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Session naming: what to call a task as its work unfolds.
 //!
 //! A task starts out named after its prompt (or its folder, for a session started by hand).

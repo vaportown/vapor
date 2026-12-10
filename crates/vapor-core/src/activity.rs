@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! The live activity line: what a session's row shows while a turn is working.
 //!
 //! The line is a headline (the newest thinking text, else the newest response, shortened)

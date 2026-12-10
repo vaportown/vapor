@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Landing: the daemon watches a pushed pull request until it merges.
 //!
 //! `vapor land` registers a pull request for the session that pushed it. The

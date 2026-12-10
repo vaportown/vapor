@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! Forum question posts in the event log, and the Mission wakes they carry.
 //!
 //! With the daemon's `forum.wake_by_event` switch on, answering a question records

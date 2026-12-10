@@ -1,3 +1,6 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
 //! A seeded network in virtual time, with a loopback TURN server.
 //!
 //! Packets wait in one queue ordered by delivery time. UDP may be delayed, jittered,

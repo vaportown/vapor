@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright 2026 XTE Industries LLC
+# SPDX-License-Identifier: FSL-1.1-MIT
+
 """Measure installed bytes and allocate the net release link savings to the two roles."""
 import argparse
 import filecmp
