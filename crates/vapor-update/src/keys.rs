@@ -5,7 +5,7 @@
 //! `vapor-release.json` this build accepts. Any one valid signature is enough, so a new
 //! key can be added a release before the old one is retired.
 //!
-//! The ring ships empty. With no key, `vapor update` reports that updates are not yet
+//! With no key, `vapor update` reports that updates are not yet
 //! provisioned and installs nothing, and `vapord` never stages a release.
 //!
 //! To add a key:
@@ -24,4 +24,7 @@
 //! the old key in a later release.
 
 /// Base64 Ed25519 public keys, 32 bytes each.
-pub const RELEASE_KEYS: &[&str] = &[];
+pub const RELEASE_KEYS: &[&str] = &[
+    // Provisioned 2026-12-10; the private half is the `release` environment secret.
+    "VBw6+Wnv4sI7hu7V9E1VjqyDOJrVm+ErKTi0va4YA2g=",
+];
