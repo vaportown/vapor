@@ -728,7 +728,14 @@ impl VaporStore {
                 });
             }
             let stamp = guard.stamp(task.updated_at_secs.saturating_mul(1000))?;
-            super::write_task(conn, guard.fts5_enabled, stamp, task, 0)?;
+            super::write_task(
+                conn,
+                guard.fts5_enabled,
+                stamp,
+                task,
+                0,
+                guard.mission_shadow_host.as_deref(),
+            )?;
             let last = append_effects(conn, effects)?;
             conn.execute(
                 "UPDATE trigger_firings SET result = ?1, updated = ?2 WHERE id = ?3",

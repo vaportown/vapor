@@ -1,0 +1,118 @@
+// TypeScript supplies these global names itself.
+// @intrinsic undefined The primitive value.
+// @intrinsic globalThis The program's global object.
+// @hidden Function Its runtime global is undefined. The interface below is type-only.
+// @hidden Promise The engine retains async intrinsics but never runs jobs.
+// @hidden Iterator Iterator helpers have no JSON output representation.
+// @hidden Reflect Descriptor and metaprogramming operations are outside the authoring surface.
+// @hidden Symbol A symbol cannot cross the JSON boundary.
+// @hidden AggregateError Multiple-error construction is outside the authoring surface.
+// @hidden SuppressedError Resource-management support is outside the authoring surface.
+
+// Core interfaces required by TypeScript's noLib mode. A type-only interface
+// supplies no value or constructor to a program.
+interface Object { toString(): string }
+interface Function { readonly length: number; readonly name: string }
+interface CallableFunction extends Function {}
+interface NewableFunction extends Function {}
+interface IArguments { readonly length: number; [index: number]: unknown }
+interface Boolean { valueOf(): boolean }
+interface Number { toFixed(digits?: number): string; toString(radix?: number): string }
+interface String {
+  readonly length: number;
+  readonly [index: number]: string;
+  charAt(index: number): string;
+  endsWith(search: string, end?: number): boolean;
+  includes(search: string, start?: number): boolean;
+  indexOf(search: string, start?: number): number;
+  replace(search: string | RegExp, replacement: string): string;
+  slice(start?: number, end?: number): string;
+  split(separator: string | RegExp, limit?: number): string[];
+  startsWith(search: string, start?: number): boolean;
+  toLowerCase(): string;
+  toUpperCase(): string;
+  trim(): string;
+}
+interface RegExp { readonly source: string; test(text: string): boolean }
+interface ReadonlyArray<T> {
+  readonly length: number;
+  readonly [index: number]: T;
+  every(test: (value: T, index: number) => boolean): boolean;
+  filter(test: (value: T, index: number) => boolean): T[];
+  find(test: (value: T, index: number) => boolean): T | undefined;
+  forEach(visit: (value: T, index: number) => void): void;
+  includes(value: T): boolean;
+  indexOf(value: T): number;
+  join(separator?: string): string;
+  map<U>(transform: (value: T, index: number) => U): U[];
+  reduce<U>(combine: (value: U, item: T, index: number) => U, initial: U): U;
+  slice(start?: number, end?: number): T[];
+  some(test: (value: T, index: number) => boolean): boolean;
+}
+interface Array<T> extends ReadonlyArray<T> {
+  length: number;
+  [index: number]: T;
+  pop(): T | undefined;
+  push(...values: T[]): number;
+  reverse(): T[];
+  shift(): T | undefined;
+  sort(compare?: (a: T, b: T) => number): this;
+  splice(start: number, count: number, ...values: T[]): T[];
+  unshift(...values: T[]): number;
+}
+interface Map<K, V> {
+  readonly size: number;
+  clear(): void; delete(key: K): boolean; get(key: K): V | undefined;
+  has(key: K): boolean; set(key: K, value: V): this;
+  forEach(visit: (value: V, key: K) => void): void;
+}
+interface Set<T> {
+  readonly size: number;
+  add(value: T): this; clear(): void; delete(value: T): boolean; has(value: T): boolean;
+  forEach(visit: (value: T) => void): void;
+}
+interface Error { name: string; message: string }
+interface VaporErrorConstructor { new(message?: string): Error; (message?: string): Error }
+
+declare const Array: { isArray(value: unknown): value is unknown[]; new<T>(length?: number): T[] };
+declare const Boolean: (value?: unknown) => boolean;
+declare const Number: {
+  (value?: unknown): number;
+  readonly MAX_SAFE_INTEGER: number; readonly MIN_SAFE_INTEGER: number;
+  isFinite(value: unknown): boolean; isInteger(value: unknown): boolean;
+  isNaN(value: unknown): boolean; isSafeInteger(value: unknown): boolean;
+};
+declare const String: (value?: unknown) => string;
+declare const Object: {
+  keys(value: object): string[];
+  values<T>(value: { [key: string]: T }): T[];
+  entries<T>(value: { [key: string]: T }): [string, T][];
+  hasOwn(value: object, key: string | number): boolean;
+};
+declare const JSON: {
+  parse(text: string): VaporJson;
+  stringify(value: VaporJson): string;
+};
+declare const Map: { new<K, V>(entries?: readonly (readonly [K, V])[]): Map<K, V> };
+declare const Set: { new<T>(values?: readonly T[]): Set<T> };
+declare const RegExp: { new(pattern: string, flags?: string): RegExp; (pattern: string, flags?: string): RegExp };
+declare const Error: VaporErrorConstructor;
+declare const EvalError: VaporErrorConstructor;
+declare const RangeError: VaporErrorConstructor;
+declare const ReferenceError: VaporErrorConstructor;
+declare const SyntaxError: VaporErrorConstructor;
+declare const TypeError: VaporErrorConstructor;
+declare const URIError: VaporErrorConstructor;
+declare const Infinity: number;
+declare const NaN: number;
+declare function parseInt(text: string, radix?: number): number;
+declare function parseFloat(text: string): number;
+declare function isNaN(value: number): boolean;
+declare function isFinite(value: number): boolean;
+declare function decodeURI(value: string): string;
+declare function decodeURIComponent(value: string): string;
+declare function encodeURI(value: string): string;
+declare function encodeURIComponent(value: string): string;
+declare const Math: {
+// @math-members
+};

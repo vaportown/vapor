@@ -877,6 +877,15 @@ async fn meta(State(state): State<DaemonState>) -> Json<Meta> {
             levels: Vec::new(),
         });
     }
+    if state
+        .vapor_store()
+        .is_ok_and(|db| db.mission_shadow_enabled())
+    {
+        meta.features.push(vapor_events::Feature {
+            name: "missions".into(),
+            levels: vec!["shadow".into()],
+        });
+    }
     if state.routing_scoped() {
         meta.features.push(vapor_events::Feature {
             name: crate::scoped_settings::ROUTING_SCOPED_FEATURE.to_owned(),
