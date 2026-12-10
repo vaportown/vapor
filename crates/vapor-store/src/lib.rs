@@ -615,6 +615,18 @@ fn now_ms_system() -> u64 {
         .as_millis() as u64
 }
 
+fn forum_post_from_row(r: sqlite_ffi::SqlRow) -> ForumPost {
+    ForumPost {
+        facets: Default::default(),
+        id: r.get_string(0),
+        thread_id: r.get_string(1),
+        project: r.get_string(2),
+        author: r.get_string(3),
+        body: r.get_string(4),
+        created_at_secs: r.get_u64(5),
+    }
+}
+
 fn forum_question_from_row(r: sqlite_ffi::SqlRow) -> ForumQuestion {
     ForumQuestion {
         id: r.get_string(0),
@@ -1641,6 +1653,24 @@ impl VaporStore {
         )?.pop().map(forum_question_from_row))
     }
 
+    /// Reads one stored post with the project of its existing parent thread.
+    /// Independent of the snapshot's page limit and of optional plugin facets.
+    pub fn forum_post_by_id(&self, id: &str) -> Result<Option<ForumPost>, String> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let rows = guard.conn.query_cached(
+            "SELECT p.id, p.thread_id, t.project, p.author, p.body, p.created_at_secs
+             FROM plugin_forum__posts p JOIN plugin_forum__threads t
+             ON t.id = p.thread_id AND t.project = p.project WHERE p.id = ?1",
+            &[id.into()],
+        )?;
+        Ok(rows.into_iter().next().map(|row| {
+            let mut post = forum_post_from_row(row);
+            // Imported posts may predate the local writer's text scrubber.
+            post.body = scrub_text_secrets(&post.body).0;
+            post
+        }))
+    }
+
     /// Loads the complete [`ForumSnapshot`] for `project` (or all projects when `project` is empty).
     pub fn forum_snapshot(&self, project: &str) -> Result<ForumSnapshot, String> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -1685,18 +1715,7 @@ impl VaporStore {
                 &[SqlVal::from(project)],
             )?
         };
-        let mut posts: Vec<ForumPost> = post_rows
-            .into_iter()
-            .map(|r| ForumPost {
-                facets: Default::default(),
-                id: r.get_string(0),
-                thread_id: r.get_string(1),
-                project: r.get_string(2),
-                author: r.get_string(3),
-                body: r.get_string(4),
-                created_at_secs: r.get_u64(5),
-            })
-            .collect();
+        let mut posts: Vec<ForumPost> = post_rows.into_iter().map(forum_post_from_row).collect();
 
         let mut facets = facets::read_many(&guard.conn, "forum_post", posts.iter().map(|p| &p.id))?;
         for post in &mut posts {
