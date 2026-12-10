@@ -72,11 +72,9 @@ impl Engine {
     /// wrappers, `"original"` for each built-in it replaced, and `""` otherwise, and a
     /// global `charged()` that returns the steps charged so far. The allowlist walk marks
     /// every wrapper by identity with the first, and the charge tests read the second.
-    /// Only built with the test-only `wrapper-probe` feature, which the crate's own tests
-    /// turn on.
-    #[cfg(feature = "wrapper-probe")]
-    #[doc(hidden)]
-    pub fn with_wrapper_probe(mut self) -> Self {
+    /// Built only for the crate's own unit tests (`engine_probe`).
+    #[cfg(test)]
+    pub(crate) fn with_wrapper_probe(mut self) -> Self {
         self.wrapper_probe = true;
         self
     }

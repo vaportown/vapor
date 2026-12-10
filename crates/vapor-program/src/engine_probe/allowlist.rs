@@ -8,9 +8,9 @@
 
 use std::path::Path;
 
-use vapor_program::{Engine, Function, Limits, Request, RunKind, StepKind};
+use crate::{Engine, Function, Limits, Request, RunKind, StepKind};
 
-const WALK: &str = include_str!("../programs/allowlist_walk.js");
+const WALK: &str = include_str!("../../tests/programs/allowlist_walk.js");
 const SNAPSHOT: &str = "tests/allowlist.snapshot";
 
 #[test]
@@ -95,6 +95,9 @@ fn the_snapshot_holds_no_clock_randomness_compiler_or_host_object() {
         "unescape",
         "InternalError",
         "DisposableStack",
+        "BigInt",
+        "BigInt64Array",
+        "BigUint64Array",
     ] {
         assert!(!globals.contains(&absent), "{absent} is reachable");
     }
@@ -110,6 +113,8 @@ fn the_snapshot_holds_no_clock_randomness_compiler_or_host_object() {
             "{hook} is not closed"
         );
     }
+    // A BigInt literal still has a prototype, but nothing leads from it to a constructor.
+    assert!(snapshot.contains("%BigInt.prototype%.constructor data --- undefined undefined\n"));
     for proto in [
         "%GeneratorFunction.prototype%",
         "%AsyncFunction.prototype%",

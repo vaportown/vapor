@@ -39,6 +39,7 @@ function step(state) {
     [Object.getPrototypeOf(new Map()[Symbol.iterator]()), "%MapIteratorPrototype%"],
     [Object.getPrototypeOf(new Set()[Symbol.iterator]()), "%SetIteratorPrototype%"],
     [Object.getPrototypeOf(""[Symbol.iterator]()), "%StringIteratorPrototype%"],
+    [Object.getPrototypeOf(0n), "%BigInt.prototype%"],
     [Object.getPrototypeOf("a".matchAll(/a/g)), "%RegExpStringIteratorPrototype%"],
     [Object.getPrototypeOf([].values().map((x) => x)), "%IteratorHelperPrototype%"],
     [Object.getPrototypeOf(Iterator.from({ next() { return { done: true }; } })), "%WrapForValidIteratorPrototype%"],

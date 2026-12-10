@@ -60,8 +60,8 @@ fn rope(name: &str, bits: u32) -> String {
 /// normalizing, writing JSON, and listing properties. The time per meter step of each
 /// (charged steps and counted ones together) stays within `FACTOR` times a step of a
 /// plain loop, so the meter's step limit bounds their CPU time as it bounds bytecode's.
-/// Measured worst on an Apple M5 Max: 1.8 times (a replacement string with a `$`
-/// pattern on every second unit).
+/// Measured worst: 1.8 to 2.7 times, on an Apple M5 Max and in an independent run (a
+/// replacement string with a `$` pattern on every second unit).
 #[test]
 #[ignore = "long run: scripts/long-tests.sh runs it after the timed run"]
 fn a_charged_step_costs_about_as_much_as_a_step_of_bytecode() {
@@ -139,9 +139,10 @@ fn a_charged_step_costs_about_as_much_as_a_step_of_bytecode() {
 /// operand each test uses, and how long one poll interval of it takes (10,000
 /// iterations), in seconds. The bounds are the figures `docs/programs.md` states,
 /// measured on an Apple M5 Max; the test allows `SLACK` times them for slower runners.
-/// Each scales with its operand: strings by their length (up to the engine's cap of
-/// 2^30 units, which ropes reach with little heap), `BigInt` work by the square of its
-/// size. None is bounded by the meter, only by the worker's wall-clock kill.
+/// Each scales with its strings' length, up to the engine's cap of 2^30 units, which
+/// ropes reach with little heap: the 2^28-unit rows show it. None is bounded by the
+/// meter, only by the worker's wall-clock kill. (`BigInt` is not part of the language,
+/// so it has no row; the docs give its figure until the static check refuses literals.)
 const FAMILIES: &[(&str, &str, &str, f64, u32)] = &[
     // (family, setup, one operation, seconds per poll interval, iterations measured)
     (
@@ -187,18 +188,18 @@ const FAMILIES: &[(&str, &str, &str, f64, u32)] = &[
         5,
     ),
     (
-        "squaring a 415,000-bit BigInt",
-        "big",
-        "z = b * b;",
-        1_200.0,
-        1,
+        "comparing two 256 Mi-unit strings",
+        "ropes28",
+        "z = a === b;",
+        70.0,
+        2,
     ),
     (
-        "a 415,000-bit BigInt to a decimal string",
-        "big",
-        "z = `${b}`;",
-        3_200.0,
-        1,
+        "a 256 Mi-unit string as a Set key",
+        "ropes28",
+        "z = S.has(a);",
+        280.0,
+        2,
     ),
     (
         "3,600 additions, about the most a 64 KiB loop body holds",
@@ -218,14 +219,18 @@ fn each_uncounted_operation_stays_within_its_stated_time_between_polls() {
         rope("a", 22),
         rope("b", 22)
     );
-    let big = "  let b = 3n; for (let j = 0; j < 18; j++) b = b * b;\n";
+    let ropes28 = format!(
+        "{}{}  a = a + 'z'; b = b + 'y';\n  const S = new Set();\n",
+        rope("a", 28),
+        rope("b", 28)
+    );
     let plain = "z = (z + 1) | 0; ".repeat(3600);
     let mut report = Vec::new();
     let mut over = false;
     for (family, setup, operation, bound, iterations) in FAMILIES {
         let setup = match *setup {
             "ropes" => ropes.as_str(),
-            "big" => big,
+            "ropes28" => ropes28.as_str(),
             _ => "",
         };
         let operation = if *operation == "PLAIN" {

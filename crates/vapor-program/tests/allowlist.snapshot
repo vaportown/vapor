@@ -30,7 +30,6 @@ globalThis.Math data w-c object
 globalThis.Reflect data w-c object
 globalThis.Symbol data w-c function
 globalThis.globalThis data w-c object = globalThis
-globalThis.BigInt data w-c function
 globalThis.JSON data w-c object
 globalThis.RegExp data w-c function wrapped
 globalThis.Map data w-c function
@@ -62,6 +61,12 @@ globalThis.[Symbol(Symbol.toStringTag)] data --c string "global"
 %StringIteratorPrototype% <proto> object = %ArrayIteratorPrototype%.<proto>
 %StringIteratorPrototype%.next data w-c function
 %StringIteratorPrototype%.[Symbol(Symbol.toStringTag)] data --c string "String Iterator"
+%BigInt.prototype% <proto> object = globalThis.<proto>
+%BigInt.prototype%.toString data w-c function
+%BigInt.prototype%.valueOf data w-c function
+%BigInt.prototype%.constructor data --- undefined undefined
+%BigInt.prototype%.toLocaleString data w-c function
+%BigInt.prototype%.[Symbol(Symbol.toStringTag)] data --c string "BigInt"
 %RegExpStringIteratorPrototype% <proto> object = %ArrayIteratorPrototype%.<proto>
 %RegExpStringIteratorPrototype%.next data w-c function
 %RegExpStringIteratorPrototype%.[Symbol(Symbol.toStringTag)] data --c string "RegExp String Iterator"
@@ -315,12 +320,6 @@ globalThis.Symbol.asyncIterator data --- symbol Symbol(Symbol.asyncIterator)
 globalThis.Symbol.dispose data --- symbol Symbol(Symbol.dispose)
 globalThis.Symbol.asyncDispose data --- symbol Symbol(Symbol.asyncDispose)
 globalThis.Symbol.prototype data --- object
-globalThis.BigInt <proto> function = %GeneratorFunction.prototype%.<proto>
-globalThis.BigInt.length data --c number 1
-globalThis.BigInt.name data --c string "BigInt"
-globalThis.BigInt.asUintN data w-c function
-globalThis.BigInt.asIntN data w-c function
-globalThis.BigInt.prototype data --- object
 globalThis.JSON <proto> object = globalThis.<proto>
 globalThis.JSON.isRawJSON data w-c function
 globalThis.JSON.parse data w-c function wrapped
@@ -415,6 +414,15 @@ globalThis.Promise.[Symbol(Symbol.species)] accessor -c get:function set:undefin
 %StringIteratorPrototype%.next <proto> function = %GeneratorFunction.prototype%.<proto>
 %StringIteratorPrototype%.next.length data --c number 0
 %StringIteratorPrototype%.next.name data --c string "next"
+%BigInt.prototype%.toString <proto> function = %GeneratorFunction.prototype%.<proto>
+%BigInt.prototype%.toString.length data --c number 0
+%BigInt.prototype%.toString.name data --c string "toString"
+%BigInt.prototype%.valueOf <proto> function = %GeneratorFunction.prototype%.<proto>
+%BigInt.prototype%.valueOf.length data --c number 0
+%BigInt.prototype%.valueOf.name data --c string "valueOf"
+%BigInt.prototype%.toLocaleString <proto> function = %GeneratorFunction.prototype%.<proto>
+%BigInt.prototype%.toLocaleString.length data --c number 0
+%BigInt.prototype%.toLocaleString.name data --c string "toLocaleString"
 %RegExpStringIteratorPrototype%.next <proto> function = %GeneratorFunction.prototype%.<proto>
 %RegExpStringIteratorPrototype%.next.length data --c number 0
 %RegExpStringIteratorPrototype%.next.name data --c string "next"
@@ -902,18 +910,6 @@ globalThis.Symbol.prototype.description accessor -c get:function set:undefined
 globalThis.Symbol.prototype.constructor data w-c function = globalThis.Symbol
 globalThis.Symbol.prototype.[Symbol(Symbol.toPrimitive)] data --c function
 globalThis.Symbol.prototype.[Symbol(Symbol.toStringTag)] data --c string "Symbol"
-globalThis.BigInt.asUintN <proto> function = %GeneratorFunction.prototype%.<proto>
-globalThis.BigInt.asUintN.length data --c number 2
-globalThis.BigInt.asUintN.name data --c string "asUintN"
-globalThis.BigInt.asIntN <proto> function = %GeneratorFunction.prototype%.<proto>
-globalThis.BigInt.asIntN.length data --c number 2
-globalThis.BigInt.asIntN.name data --c string "asIntN"
-globalThis.BigInt.prototype <proto> object = globalThis.<proto>
-globalThis.BigInt.prototype.toString data w-c function
-globalThis.BigInt.prototype.valueOf data w-c function
-globalThis.BigInt.prototype.constructor data w-c function = globalThis.BigInt
-globalThis.BigInt.prototype.toLocaleString data w-c function
-globalThis.BigInt.prototype.[Symbol(Symbol.toStringTag)] data --c string "BigInt"
 globalThis.JSON.isRawJSON <proto> function = %GeneratorFunction.prototype%.<proto>
 globalThis.JSON.isRawJSON.length data --c number 1
 globalThis.JSON.isRawJSON.name data --c string "isRawJSON"
@@ -1465,15 +1461,6 @@ globalThis.Symbol.prototype.description.<get>.name data --c string "get descript
 globalThis.Symbol.prototype.[Symbol(Symbol.toPrimitive)] <proto> function = %GeneratorFunction.prototype%.<proto>
 globalThis.Symbol.prototype.[Symbol(Symbol.toPrimitive)].length data --c number 1
 globalThis.Symbol.prototype.[Symbol(Symbol.toPrimitive)].name data --c string "[Symbol.toPrimitive]"
-globalThis.BigInt.prototype.toString <proto> function = %GeneratorFunction.prototype%.<proto>
-globalThis.BigInt.prototype.toString.length data --c number 0
-globalThis.BigInt.prototype.toString.name data --c string "toString"
-globalThis.BigInt.prototype.valueOf <proto> function = %GeneratorFunction.prototype%.<proto>
-globalThis.BigInt.prototype.valueOf.length data --c number 0
-globalThis.BigInt.prototype.valueOf.name data --c string "valueOf"
-globalThis.BigInt.prototype.toLocaleString <proto> function = %GeneratorFunction.prototype%.<proto>
-globalThis.BigInt.prototype.toLocaleString.length data --c number 0
-globalThis.BigInt.prototype.toLocaleString.name data --c string "toLocaleString"
 globalThis.RegExp.prototype.flags.<get> <proto> function = %GeneratorFunction.prototype%.<proto>
 globalThis.RegExp.prototype.flags.<get>.length data --c number 0
 globalThis.RegExp.prototype.flags.<get>.name data --c string "get flags"

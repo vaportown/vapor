@@ -85,6 +85,18 @@
     defineProperty(target, name, { value: localeRefusal(name, instead), writable: true, enumerable: false, configurable: true });
   }
 
+  // BigInt is not part of the language: its arithmetic runs natively for up to minutes
+  // between two polls. The engine always builds it and its parser always accepts a
+  // literal, so the constructor and its typed-array kinds go, and no prototype leads
+  // back to them. (Refusing a literal is the static check's job, at save.)
+  for (const name of ["BigInt", "BigInt64Array", "BigUint64Array"]) {
+    const ctor = G[name];
+    if (ctor !== undefined) {
+      defineProperty(ctor.prototype, "constructor", { value: undefined, writable: false, enumerable: false, configurable: false });
+    }
+    delete G[name];
+  }
+
   // Close the stack-trace hook: QuickJS-NG calls Error.prepareStackTrace whenever an
   // error is built, including errors the engine raises after the step has returned.
   // Deleting the accessors leaves the engine's hook unset; the frozen `undefined`
@@ -1098,6 +1110,9 @@
     const first = apply(stringIndexOf, rep, ["$"]);
     if (first < 0 || first + 1 >= len) {
       return (...args) => {
+        // The engine converts a match's named captures to an object even when the
+        // replacement never reads them.
+        if (args[args.length - 1] === null) throw new TypeErrorCtor("cannot convert to object");
         spend(len, RATE_COPY);
         return rep;
       };

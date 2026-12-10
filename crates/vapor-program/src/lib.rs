@@ -49,11 +49,12 @@
 //! iterations and calls) whatever each step costs. The charged built-ins keep their
 //! work in step with the meter, but operators and syntax over long values (comparisons,
 //! `Map` and `Set` keys, property keys, `ToNumber` of strings, spread, long prototype
-//! chains), `BigInt` arithmetic, straight-line code in a loop body, the work a built-in
-//! does before a charge that follows its result, and garbage collection still run
-//! natively between two polls. Neither the meter nor the heap bounds them (strings reach
-//! the engine's length cap as ropes), and one poll interval of some measured in seconds
-//! to minutes on long operands; `docs/programs.md` gives the figures. The thread's CPU time is read at every poll as a backstop: a run
+//! chains), straight-line code in a loop body, the work a built-in does before a charge
+//! that follows its result, garbage collection, and, until the static check refuses
+//! `BigInt` literals, `BigInt` arithmetic still run natively between two polls. They are
+//! bounded only by the worker's wall-clock kill, not by the meter or the heap (strings
+//! reach the engine's length cap as ropes); one poll interval of some takes seconds to
+//! minutes on long operands, and `docs/programs.md` gives the figures. The thread's CPU time is read at every poll as a backstop: a run
 //! that passes it ends as [`RunKind::Backstop`], which is never compared with another
 //! run. The backstop is a hint, not a bound. The bound belongs to the process that runs
 //! the engine: an external kill at a wall deadline and the operating system's CPU limit
@@ -127,7 +128,7 @@ pub const RETIRED_LANGUAGE_IDS: &[&str] = &["js1/quickjs-ng-0.18.0"];
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const PRELUDES: &[(&str, &str)] = &[(
     LANGUAGE_ID,
-    "037ee32b06ba49ef5ca387a9de2dbcdd8978730985e3241395848e93123d81f1",
+    "037e7e46e84c658b6d3d37cd760677a8090b64c90dbc820432ffe646406c9693",
 )];
 
 /// Whether this build runs programs written for `id`: exactly [`LANGUAGE_ID`]. Every
@@ -738,5 +739,7 @@ pub struct Retained {
     pub bytes: u64,
 }
 
+#[cfg(test)]
+mod engine_probe;
 #[cfg(test)]
 mod tests;

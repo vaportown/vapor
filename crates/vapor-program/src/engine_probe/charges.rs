@@ -5,8 +5,8 @@
 //! operands, the step limit each one ends at on large operands, every route a program
 //! could take around a wrapper, and charges that are a pure function of the operands.
 
+use crate::{Engine, Function, Limits, Request, Run, RunKind, StepKind};
 use proptest::prelude::*;
-use vapor_program::{Engine, Function, Limits, Request, Run, RunKind, StepKind};
 
 use super::PLAIN_INPUT;
 
@@ -235,7 +235,17 @@ const SUBSTITUTIONS: &[&str] = &[
     "(() => { try { return RegExp.prototype[Symbol.replace].call({ exec() { if (this.done) return null; \
      this.done = true; return { 0: 'b', length: 1, index: 1, groups: null }; }, flags: '' }, 'abc', '$<a>'); } \
      catch (e) { return e.name; } })()",
+    "(() => { try { return RegExp.prototype[Symbol.replace].call({ exec() { if (this.done) return null; \
+     this.done = true; return { 0: 'b', length: 1, index: 1, groups: null }; }, flags: '' }, 'abc', 'no pattern'); } \
+     catch (e) { return e.name; } })()",
 ];
+
+/// More captures than a call takes arguments: the engine applies the replacement
+/// string to them natively, while in programs the substitution is a call, so the
+/// engine refuses it with a `RangeError` (a documented deviation).
+const MANY_CAPTURES: &str = "(() => { try { return RegExp.prototype[Symbol.replace].call({ exec() { \
+     if (this.done) return null; this.done = true; return { 0: 'b', length: 70000, index: 1 }; }, flags: '' }, \
+     'abc', '[$1]'); } catch (e) { return e.name; } })()";
 
 /// The results of `expressions` in one program run, or in a context of the engine
 /// itself, which has none of the prelude's wrappers.
@@ -263,6 +273,8 @@ fn results(expressions: &[&str], wrapped: bool) -> Vec<String> {
 #[test]
 fn a_replacement_string_gives_the_engines_own_results() {
     assert_eq!(results(SUBSTITUTIONS, true), results(SUBSTITUTIONS, false));
+    assert_eq!(results(&[MANY_CAPTURES], false), ["a[]c"]);
+    assert_eq!(results(&[MANY_CAPTURES], true), ["RangeError"]);
 }
 
 #[test]
@@ -525,6 +537,14 @@ const BYPASS: &str = r#"function step(st) {
   const matcher = { [Symbol.match](s) { hooked.push(s); return null; } };
   "abc".match(matcher);
   for (let i = 0; i < hooked.length; i++) check("a hook sees an original", !isOriginal(hooked[i]));
+  // BigInt is not part of the language: no route returns its constructor.
+  check("a BigInt global", typeof globalThis.BigInt === "undefined" && !("BigInt" in globalThis));
+  check("a BigInt typed array", !("BigInt64Array" in globalThis) && !("BigUint64Array" in globalThis));
+  check("a BigInt constructor from a literal", (1n).constructor === undefined);
+  check("a BigInt constructor from its prototype", Object.getPrototypeOf(1n).constructor === undefined);
+  check("a BigInt constructor from a box", Object(1n).constructor === undefined);
+  check("a BigInt constructor from a descriptor", Object.getOwnPropertyDescriptor(Object.getPrototypeOf(1n), "constructor").value === undefined);
+  check("a BigInt constructor put back", (() => { try { Object.getPrototypeOf(1n).constructor = 1; } catch (e) {} return (1n).constructor === undefined; })());
   let protocolReads = 0;
   const notRegExp = { get [Symbol.match]() { protocolReads++; return false; }, toString() { return "a"; } };
   check("a Symbol.match getter is refused", threw(() => "abc".startsWith(notRegExp)));
