@@ -13,6 +13,7 @@ members = [
     "crates/vapor-providers",
     "crates/vapor-store",
     "crates/vapor-files",
+    "crates/vapor-library",
     "crates/vapor-search",
     "crates/vapor-app-core",
     "crates/vapor-tui",

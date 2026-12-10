@@ -1,11 +1,13 @@
 {
   "areas": [
+    "compose",
     "crypto",
     "describe",
     "evolve",
     "files",
     "helper",
     "identity",
+    "library",
     "limits",
     "list",
     "markdown",
@@ -23,7 +25,8 @@
     "ui",
     "update",
     "view",
-    "vocabulary"
+    "vocabulary",
+    "writing"
   ],
   "components": {
     "browser": {
@@ -1449,6 +1452,159 @@
       "source": "decisions/1707-client-programs-act-under-their-own-grant.md",
       "status": "proposed",
       "text": "The client library MUST NOT send again, by itself, a command whose outcome is unknown.",
+      "version": 1,
+      "was": []
+    },
+    "compose.chip.inline": {
+      "applies": [
+        "mac",
+        "ios",
+        "tui"
+      ],
+      "critical": false,
+      "editorial": [],
+      "evidence": [
+        "test",
+        "journey"
+      ],
+      "file": "behaviour/writings.md",
+      "hash": "sha256:0ffea02e184a3f52509e216070a9a82fdd245b2966ce96c2f9ea33f9a410bd58",
+      "line": 154,
+      "note": [],
+      "replaced-by": null,
+      "source": "owner 2026-12-08",
+      "status": "accepted",
+      "text": "An attachment or mention MUST appear at its place in the text as one chip. Caret movement, deletion, and undo MUST treat it as a unit.",
+      "version": 1,
+      "was": []
+    },
+    "compose.chip.markdown": {
+      "applies": [
+        "mac",
+        "ios",
+        "tui"
+      ],
+      "critical": false,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/writings.md",
+      "hash": "sha256:3d58bf3ecd59241dbebc51fc78d187ade3490ec0099ca26bfabbcc039bc29587",
+      "line": 161,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/2200-local-drafts-and-notes.md",
+      "status": "proposed",
+      "text": "A chip MUST keep its Markdown link in the body. Copying text that includes a chip MUST include the link.",
+      "version": 1,
+      "was": []
+    },
+    "compose.editor.markup-visible": {
+      "applies": [
+        "mac",
+        "ios",
+        "tui"
+      ],
+      "critical": false,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/writings.md",
+      "hash": "sha256:6d9adb53201dbd4d0c2aa4c0c18b99906b340a907b6c0be0e5c79415d9c431f0",
+      "line": 147,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/2200-local-drafts-and-notes.md",
+      "status": "proposed",
+      "text": "The editor MUST show Markdown formatting in place and keep its markup characters visible.",
+      "version": 1,
+      "was": []
+    },
+    "compose.editor.round-trip": {
+      "applies": [
+        "mac",
+        "ios",
+        "tui"
+      ],
+      "critical": true,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/writings.md",
+      "hash": "sha256:9b9ec1b8198d0f5339c26caf96392040998ebb852f5d8c20f3fb92846ca1959f",
+      "line": 139,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/2200-local-drafts-and-notes.md",
+      "status": "proposed",
+      "text": "Opening, rendering, and serializing an unmodified writing MUST reproduce its Markdown byte for byte.",
+      "version": 1,
+      "was": []
+    },
+    "compose.paste.long-fenced": {
+      "applies": [
+        "mac",
+        "ios",
+        "tui"
+      ],
+      "critical": false,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/writings.md",
+      "hash": "sha256:5fbde3fb86ffac7e9f4d1ec80a3352750850feb3d32de964c76e60d696c228fa",
+      "line": 168,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/2200-local-drafts-and-notes.md",
+      "status": "proposed",
+      "text": "A paste of at least 2,000 bytes or at least 20 lines MUST become a single fenced Markdown block that preserves every backtick in the pasted text. The editor MUST display it folded until the person opens it.",
+      "version": 1,
+      "was": []
+    },
+    "compose.terminal.edit": {
+      "applies": [
+        "tui"
+      ],
+      "critical": false,
+      "editorial": [],
+      "evidence": [
+        "test",
+        "journey"
+      ],
+      "file": "behaviour/writings.md",
+      "hash": "sha256:f05409d40e68498fcbb126dcc94c0c003e77c1e7fc29fe69b6cf4f0a46270eea",
+      "line": 175,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/2200-local-drafts-and-notes.md",
+      "status": "proposed",
+      "text": "The terminal composer MUST support editing a body of up to 1 MiB, including cursor and word movement and soft wrapping at the pane width. Enter MUST request a send when the person is editing ordinary text. Alt-Enter, Ctrl-J, and Shift-Enter when reported by the terminal MUST insert a newline.",
+      "version": 1,
+      "was": []
+    },
+    "compose.terminal.external": {
+      "applies": [
+        "tui"
+      ],
+      "critical": false,
+      "editorial": [],
+      "evidence": [
+        "test",
+        "journey"
+      ],
+      "file": "behaviour/writings.md",
+      "hash": "sha256:8123a4024862f3085d7fd6ed547b2c51c6fcc821253600199d9d2a3af00aa0b3",
+      "line": 182,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/2200-local-drafts-and-notes.md",
+      "status": "proposed",
+      "text": "Ctrl-G in the terminal composer MUST open its Markdown using VISUAL, or EDITOR if VISUAL is unset. The temporary file MUST be readable and writable only by its owner, under Vapor’s state directory, and removed after editing. A successful edit MUST replace the body, and a failed edit MUST preserve the draft.",
       "version": 1,
       "was": []
     },
@@ -3565,7 +3721,7 @@
       ],
       "file": "behaviour/vapor-app.md",
       "hash": "sha256:f4b89fe72ff1bfdabf8fb8baa867bc03d02ab79eb120a4ed5df7feaed5dddde0",
-      "line": 258,
+      "line": 274,
       "note": [],
       "replaced-by": null,
       "source": "owner 2026-12-08",
@@ -3585,7 +3741,7 @@
       ],
       "file": "behaviour/vapor-app.md",
       "hash": "sha256:96f68130d57b19014284a18b8e7a9f938ff7c93b40b944492dff755566b08b84",
-      "line": 287,
+      "line": 303,
       "note": [],
       "replaced-by": null,
       "source": "decisions/1105-agent-arranges-tabs-live.md",
@@ -3605,7 +3761,7 @@
       ],
       "file": "behaviour/vapor-app.md",
       "hash": "sha256:11f1180bb8b5e2cf9d4f3f6ce8765cf03cdd2d79b3711ce025dff779db8c70ac",
-      "line": 273,
+      "line": 289,
       "note": [],
       "replaced-by": null,
       "source": "decisions/1106-person-arrangement-wins.md",
@@ -3627,7 +3783,7 @@
       ],
       "file": "behaviour/vapor-app.md",
       "hash": "sha256:65380fa90f309e08083b50ad7db75210fd2cf3d24508ad5c5b09203ca84de05f",
-      "line": 250,
+      "line": 266,
       "note": [],
       "replaced-by": null,
       "source": "decisions/1105-agent-arranges-tabs-live.md",
@@ -3649,7 +3805,7 @@
       ],
       "file": "behaviour/vapor-app.md",
       "hash": "sha256:969a2df72811f260db7b727ec8638c561415588336b492acf7ee5129aed9e047",
-      "line": 236,
+      "line": 252,
       "note": [],
       "replaced-by": null,
       "source": "owner 2026-12-08",
@@ -3672,7 +3828,7 @@
       ],
       "file": "behaviour/vapor-app.md",
       "hash": "sha256:7edd7da7c4008a5d61bc9f5db51af8d35e664229b71a70cc81e658662ba6c80d",
-      "line": 243,
+      "line": 259,
       "note": [],
       "replaced-by": null,
       "source": "owner 2026-12-08",
@@ -3695,7 +3851,7 @@
       ],
       "file": "behaviour/vapor-app.md",
       "hash": "sha256:85bb6ddf176a8e4832c214a506f4947eef2fcd6ee775e488fd93e9eee519884c",
-      "line": 280,
+      "line": 296,
       "note": [],
       "replaced-by": null,
       "source": "decisions/1106-person-arrangement-wins.md",
@@ -4218,7 +4374,7 @@
       ],
       "file": "behaviour/vapor-app.md",
       "hash": "sha256:04c2f8f13333bf2649a015a865a48c936c65ec6da2e4fa711dd7b222fd472d26",
-      "line": 194,
+      "line": 210,
       "note": [],
       "replaced-by": null,
       "source": "owner 2026-12-08",
@@ -4241,7 +4397,7 @@
       ],
       "file": "behaviour/vapor-app.md",
       "hash": "sha256:cdc0574ae5491f668f690d754260494466018bee7b45e808c79f945c95d0e45b",
-      "line": 208,
+      "line": 224,
       "note": [],
       "replaced-by": null,
       "source": "owner 2026-12-08",
@@ -4263,7 +4419,7 @@
       ],
       "file": "behaviour/vapor-app.md",
       "hash": "sha256:d45aeb26b4110026a50ca29435f7b3dde9fdb2a506d850a3261bfeb6adc7dfc1",
-      "line": 201,
+      "line": 217,
       "note": [],
       "replaced-by": null,
       "source": "owner 2026-12-08",
@@ -4327,7 +4483,7 @@
       ],
       "file": "behaviour/vapor-app.md",
       "hash": "sha256:f0fb8e2e177aa48595e46276ef2835fe4556328a209f6f09fa2bc9f2cfd915fb",
-      "line": 265,
+      "line": 281,
       "note": [],
       "replaced-by": null,
       "source": "decisions/1106-person-arrangement-wins.md",
@@ -4351,7 +4507,7 @@
       ],
       "file": "behaviour/vapor-app.md",
       "hash": "sha256:c80a3b39114bdc69eb8bd2c797e479a91eff34e8338c95f8ff06738a3812ec82",
-      "line": 301,
+      "line": 317,
       "note": [],
       "replaced-by": null,
       "source": "decisions/1111-presentation-opens-an-agent-tab.md",
@@ -4542,7 +4698,7 @@
       ],
       "file": "behaviour/vapor-app.md",
       "hash": "sha256:a8e7a5c41eaee63157687fe2927f8095fcc3373bb6aec1367c1bbbdf163fc178",
-      "line": 229,
+      "line": 245,
       "note": [],
       "replaced-by": null,
       "source": "owner 2026-12-08",
@@ -4564,7 +4720,7 @@
       ],
       "file": "behaviour/vapor-app.md",
       "hash": "sha256:4854c6295c407259d838862646ed201d6b470b9d8f04e6ec5f6965d4a1f4a517",
-      "line": 308,
+      "line": 324,
       "note": [],
       "replaced-by": null,
       "source": "decisions/1111-presentation-opens-an-agent-tab.md",
@@ -4586,7 +4742,7 @@
       ],
       "file": "behaviour/vapor-app.md",
       "hash": "sha256:6c47241253676724ad0d0757d6d0b3b5cbe562b8edf60bdc326dc42471cb213a",
-      "line": 294,
+      "line": 310,
       "note": [],
       "replaced-by": null,
       "source": "decisions/1105-agent-arranges-tabs-live.md",
@@ -4610,7 +4766,7 @@
       ],
       "file": "behaviour/vapor-app.md",
       "hash": "sha256:46ef0386ee3ee446cd7dcd570c204da5ad247550212ed12df85830bee0e1dfe0",
-      "line": 222,
+      "line": 238,
       "note": [],
       "replaced-by": null,
       "source": "owner 2026-12-08",
@@ -7190,7 +7346,7 @@
       ],
       "file": "behaviour/vapor-app.md",
       "hash": "sha256:215e1c7624baf310f82d94e97482dc01f02bccbb6afcf91e55b6c8c9a86df857",
-      "line": 143,
+      "line": 159,
       "note": [],
       "replaced-by": null,
       "source": "owner 2026-12-08",
@@ -8340,6 +8496,271 @@
       "source": "decisions/1401-signed-releases-and-idle-restarts.md",
       "status": "proposed",
       "text": "A new signing key MUST ship in the key ring of a release before any release manifest is signed with it, and a key MUST stay in the key ring until every supported release carries its successor.",
+      "version": 1,
+      "was": []
+    },
+    "library.capture.no-side-effects": {
+      "applies": [
+        "core"
+      ],
+      "critical": true,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/library.md",
+      "hash": "sha256:620915c97eff65ed02b9567c0b727579954de656551473a247976e97035b4c84",
+      "line": 65,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/2300-saved-addresses-and-reading-material.md",
+      "status": "proposed",
+      "text": "Automatic capture MUST skip links that perform an action, such as confirming an invitation or unsubscribing. Explicitly saving an action link or a link that grants access to its holder MUST leave fetching it for a separate action by the person.",
+      "version": 1,
+      "was": []
+    },
+    "library.capture.not-code-or-logs": {
+      "applies": [
+        "core"
+      ],
+      "critical": false,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/library.md",
+      "hash": "sha256:0078b917378140aef6ccd348413ed7bc6d418030ccb5ad32d4f8555bc116322b",
+      "line": 50,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/2300-saved-addresses-and-reading-material.md",
+      "status": "proposed",
+      "text": "Automatic capture MUST skip addresses inside code blocks, inline code, and pasted log lines.",
+      "version": 1,
+      "was": []
+    },
+    "library.capture.not-forge-objects": {
+      "applies": [
+        "core"
+      ],
+      "critical": false,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/library.md",
+      "hash": "sha256:c624974009e147a6048fd919fcc99828726c5b5bcf22d9ecb983c1e27dfe7306",
+      "line": 73,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/2300-saved-addresses-and-reading-material.md",
+      "status": "proposed",
+      "text": "Automatic capture MUST skip pull requests, issues, commits, and other forge objects tracked as work references. A repository home page or a release page MAY qualify as reading material.",
+      "version": 1,
+      "was": []
+    },
+    "library.capture.not-private": {
+      "applies": [
+        "core"
+      ],
+      "critical": true,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/library.md",
+      "hash": "sha256:5431f97aaa92847799b9b55cdacb03685d10d4f3ab4d132eae693b7c9fa56e08",
+      "line": 57,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/2300-saved-addresses-and-reading-material.md",
+      "status": "proposed",
+      "text": "Automatic capture MUST skip private-network destinations, sign-in pages and addresses for managing a site login, and addresses containing credentials, access keys, or token-like segments. It MUST apply these checks before removing any information to form the item key.",
+      "version": 1,
+      "was": []
+    },
+    "library.capture.per-writing-limit": {
+      "applies": [
+        "core",
+        "mac",
+        "ios"
+      ],
+      "critical": false,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/library.md",
+      "hash": "sha256:b4de568afcff8739a01a9a85601d20b97b735d9397c6e3d860c18e270cc8ea97",
+      "line": 80,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/2300-saved-addresses-and-reading-material.md",
+      "status": "proposed",
+      "text": "Vapor MUST count distinct eligible items once per writing. If there are more than five, it MUST save none automatically and MUST offer the person a choice.",
+      "version": 1,
+      "was": []
+    },
+    "library.capture.persons-writing-only": {
+      "applies": [
+        "core"
+      ],
+      "critical": true,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/library.md",
+      "hash": "sha256:2731091357f1e64f9bea1498b1547981812d7bc8a7073c9fac61fbd4672b6ce7",
+      "line": 42,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/2300-saved-addresses-and-reading-material.md",
+      "status": "proposed",
+      "text": "Automatic capture MUST consider only prompts and notes written by the person. A prompt injected by a mission, trigger, another session, or an unattributed command MUST stay out of automatic capture.",
+      "version": 1,
+      "was": []
+    },
+    "library.capture.prompt-links": {
+      "applies": [
+        "core",
+        "mac",
+        "ios",
+        "tui"
+      ],
+      "critical": false,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/library.md",
+      "hash": "sha256:8495fe35c780979a56fe96007244079d3376bf2a207fc3ed95fb24ea2ff8b0eb",
+      "line": 35,
+      "note": [],
+      "replaced-by": null,
+      "source": "owner 2026-12-08",
+      "status": "accepted",
+      "text": "When automatic saving is enabled, Vapor MUST save eligible links in a prompt the person wrote. The person MUST be able to turn automatic saving off.",
+      "version": 1,
+      "was": []
+    },
+    "library.item.alias-authority": {
+      "applies": [
+        "core"
+      ],
+      "critical": true,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/library.md",
+      "hash": "sha256:06360eae03bfd205f4c502bc5bb014cbdea8d4ec409a9bbd3497bc15e168f8cf",
+      "line": 19,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/2300-saved-addresses-and-reading-material.md",
+      "status": "proposed",
+      "text": "A redirect MAY add an alias while preserving the saved key. A page-supplied canonical link MUST stay within the final address’s registrable domain to become an alias. A provider claim MUST be verified from the actual final fetched host belonging to that provider. For a DOI, the original saved address and the first request of the redirect chain MUST name the DOI resolver.",
+      "version": 1,
+      "was": []
+    },
+    "library.item.canonical-key": {
+      "applies": [
+        "core"
+      ],
+      "critical": false,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/library.md",
+      "hash": "sha256:ac3a98796d3fb41325f117a9d545b128cb38d93050a9def376ef243b6275f180",
+      "line": 5,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/2300-saved-addresses-and-reading-material.md",
+      "status": "proposed",
+      "text": "A web address key MUST omit user information, tracking query fields, and ordinary fragments. It MUST preserve the order of the remaining query fields and keep application routes introduced by a slash or an exclamation mark immediately after the fragment marker.",
+      "version": 1,
+      "was": []
+    },
+    "library.item.provider-id": {
+      "applies": [
+        "core"
+      ],
+      "critical": false,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/library.md",
+      "hash": "sha256:3e5491e2e2cefd83712c323c3ddc8c56f6495e60b7a47b3f6e86c80c50ea6236",
+      "line": 12,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/2300-saved-addresses-and-reading-material.md",
+      "status": "proposed",
+      "text": "A saved address that identifies a work on its provider’s host MUST use that provider’s work id as its primary key. Other address forms for the same work MUST resolve to the same key.",
+      "version": 1,
+      "was": []
+    },
+    "library.item.unkept-agent-save": {
+      "applies": [
+        "core"
+      ],
+      "critical": true,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/library.md",
+      "hash": "sha256:dc20524e08840689b8a135780a31bfda8640e362e924e220b187d45604aba36c",
+      "line": 27,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/2300-saved-addresses-and-reading-material.md",
+      "status": "proposed",
+      "text": "Until the person keeps an agent’s item, the save MUST NOT create any alias, merge items, or change another item’s timestamps or visibility.",
+      "version": 1,
+      "was": []
+    },
+    "library.search.chunks-structured": {
+      "applies": [
+        "core"
+      ],
+      "critical": false,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/library.md",
+      "hash": "sha256:6bedca97eaf002e7fe4a9f0a060e0c1f6f17cb67a8fa03355742ff70605406e1",
+      "line": 87,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/2300-saved-addresses-and-reading-material.md",
+      "status": "proposed",
+      "text": "Markdown for the library search index MUST be split at headings and block boundaries. Each code block, table, and math block MUST remain intact, and a chunk MUST stay within a single PDF page.",
+      "version": 1,
+      "was": []
+    },
+    "library.search.heading-path": {
+      "applies": [
+        "core"
+      ],
+      "critical": false,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/library.md",
+      "hash": "sha256:817fe4d33bfa38daaa9186214868877e6dcabc46c001283a043c39e89488d55d",
+      "line": 94,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/2300-saved-addresses-and-reading-material.md",
+      "status": "proposed",
+      "text": "Each library search chunk MUST carry the item title and heading path in its index text and in the result.",
       "version": 1,
       "was": []
     },
@@ -9523,7 +9944,7 @@
       ],
       "file": "behaviour/vapor-app.md",
       "hash": "sha256:ab3e8bee7c038b8bf8c7dfc9e56e376aee352540f541594e5d5e2b0c5f19fcb2",
-      "line": 400,
+      "line": 416,
       "note": [],
       "replaced-by": null,
       "source": "owner 2026-12-08",
@@ -9543,7 +9964,7 @@
       ],
       "file": "behaviour/vapor-app.md",
       "hash": "sha256:79bd26d6aa5d8ca5d555643cb438d02ba7d55c7493e7866735d5cd871aff8997",
-      "line": 415,
+      "line": 431,
       "note": [],
       "replaced-by": null,
       "source": "decisions/1110-mission-edit-returns-a-proposal.md",
@@ -9564,7 +9985,7 @@
       ],
       "file": "behaviour/vapor-app.md",
       "hash": "sha256:359a670ac852430830756c0a92f3ae97915aeda31cf4dee78f56acdb7b0c2aa4",
-      "line": 422,
+      "line": 438,
       "note": [],
       "replaced-by": null,
       "source": "decisions/1110-mission-edit-returns-a-proposal.md",
@@ -9587,7 +10008,7 @@
       ],
       "file": "behaviour/vapor-app.md",
       "hash": "sha256:493615e36167969d6feda5ee16b4db3d965251ea5d42ba69f931da92ae67036c",
-      "line": 407,
+      "line": 423,
       "note": [],
       "replaced-by": null,
       "source": "decisions/1110-mission-edit-returns-a-proposal.md",
@@ -10105,7 +10526,7 @@
       ],
       "file": "behaviour/vapor-app.md",
       "hash": "sha256:d52c07c4019498cf760eaf041dbfb34beed2a826ae6a49a50f0b49cd565d2732",
-      "line": 113,
+      "line": 129,
       "note": [],
       "replaced-by": null,
       "source": "owner 2026-12-08",
@@ -12787,7 +13208,7 @@
       ],
       "file": "behaviour/vapor-app.md",
       "hash": "sha256:185e69fce17708973e8dda7308430a0882fef0a9526210f35c06a89b59a17afd",
-      "line": 375,
+      "line": 391,
       "note": [],
       "replaced-by": null,
       "source": "decisions/1109-inline-answers-grouped.md",
@@ -12810,7 +13231,7 @@
       ],
       "file": "behaviour/vapor-app.md",
       "hash": "sha256:b9b7a1e3da6b3f4924b880941b32e415f52b1bffa1cca6008fef3bc5a85a298e",
-      "line": 391,
+      "line": 407,
       "note": [],
       "replaced-by": null,
       "source": "decisions/1109-inline-answers-grouped.md",
@@ -12832,7 +13253,7 @@
       ],
       "file": "behaviour/vapor-app.md",
       "hash": "sha256:9edd0701068ddea82a3a2ffd6e0cb555a61f89a61f2b294a6dba9d2968bc0043",
-      "line": 383,
+      "line": 399,
       "note": [],
       "replaced-by": null,
       "source": "decisions/1109-inline-answers-grouped.md",
@@ -18051,6 +18472,30 @@
       "version": 1,
       "was": []
     },
+    "session.archive.close-owned-pane": {
+      "applies": [
+        "core",
+        "mac",
+        "ios",
+        "tui"
+      ],
+      "critical": true,
+      "editorial": [],
+      "evidence": [
+        "test",
+        "journey"
+      ],
+      "file": "behaviour/vapor-app.md",
+      "hash": "sha256:f3bd6105f0c4dbb86257954b8c9f3a519fea0cd79621e216ff9499e401e4a2d9",
+      "line": 72,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/1113-stop-before-archive.md",
+      "status": "proposed",
+      "text": "For a session with a Rex pane, Vapor MUST hide its cell only after the owning host confirms that the selected session's pane has closed. If ownership changes or remains uncertain, Vapor MUST leave the cell in place.",
+      "version": 1,
+      "was": []
+    },
     "session.archive.list": {
       "applies": [
         "mac",
@@ -18064,7 +18509,7 @@
       ],
       "file": "behaviour/vapor-app.md",
       "hash": "sha256:d03ee36e35b0dd729f1590d4f9ba1ead53ac6c8746ed2ae44dedba5fd5c59b4e",
-      "line": 64,
+      "line": 80,
       "note": [],
       "replaced-by": null,
       "source": "owner 2026-12-08",
@@ -18087,7 +18532,7 @@
       ],
       "file": "behaviour/vapor-app.md",
       "hash": "sha256:7a5fb2cb54d704f6d1307978dd465f374a66e92064e567bebff20cedd4dab728",
-      "line": 92,
+      "line": 108,
       "note": [],
       "replaced-by": null,
       "source": "decisions/1103-archive-is-a-flag.md",
@@ -18109,14 +18554,14 @@
         "test"
       ],
       "file": "behaviour/vapor-app.md",
-      "hash": "sha256:db5d23088933c385a6af752f30b6a0f8448dda9ce679acceb79cb263f6ec7387",
+      "hash": "sha256:e09acf92cdea01d63263fb33c57db33b6a2ebbb8664d39fc90155bbb19472d16",
       "line": 56,
       "note": [],
       "replaced-by": null,
-      "source": "decisions/1103-archive-is-a-flag.md",
+      "source": "decisions/1113-stop-before-archive.md",
       "status": "proposed",
-      "text": "Archiving a session MUST hide it from the live grid without ending the session or deleting its record, and unarchiving MUST restore it to its place.",
-      "version": 1,
+      "text": "Archiving a session MUST keep its record and history. Unarchiving MUST restore the session to its place in the grid.",
+      "version": 2,
       "was": []
     },
     "session.archive.still-notifies": {
@@ -18131,12 +18576,36 @@
       ],
       "file": "behaviour/vapor-app.md",
       "hash": "sha256:bbe42c3fa6fb2301f21e25e15515cfd152aaac184be13cb8edf6fc89ce6083c1",
-      "line": 71,
+      "line": 87,
       "note": [],
       "replaced-by": null,
       "source": "decisions/1103-archive-is-a-flag.md",
       "status": "proposed",
       "text": "An archived session's needs-you records MUST still reach the person.",
+      "version": 1,
+      "was": []
+    },
+    "session.archive.stop-before-close": {
+      "applies": [
+        "core",
+        "mac",
+        "ios",
+        "tui"
+      ],
+      "critical": true,
+      "editorial": [],
+      "evidence": [
+        "test",
+        "journey"
+      ],
+      "file": "behaviour/vapor-app.md",
+      "hash": "sha256:adec74579184c581373359f459835de6ef356d5e7fd7c67a0ed28cae7df60c37",
+      "line": 64,
+      "note": [],
+      "replaced-by": null,
+      "source": "owner 2026-12-10",
+      "status": "accepted",
+      "text": "An Archive request for a working session MUST leave it visible and offer Stop or Stop and Archive. After the person chooses to stop, Vapor MUST wait for the owning host to confirm that work has stopped before closing its Rex pane.",
       "version": 1,
       "was": []
     },
@@ -18449,7 +18918,7 @@
       ],
       "file": "behaviour/vapor-app.md",
       "hash": "sha256:38827dd56e214be915859db745f06afb3e3d51fbaed57986852ed0514bd81f74",
-      "line": 106,
+      "line": 122,
       "note": [],
       "replaced-by": null,
       "source": "decisions/1100-session-cell.md",
@@ -18541,7 +19010,7 @@
       ],
       "file": "behaviour/vapor-app.md",
       "hash": "sha256:5edb16ee0a42a593016f4ec12b27be856c83f0f56c109f0da09921504775d04d",
-      "line": 85,
+      "line": 101,
       "note": [],
       "replaced-by": null,
       "source": "decisions/1102-rank-by-fractional-keys.md",
@@ -18564,7 +19033,7 @@
       ],
       "file": "behaviour/vapor-app.md",
       "hash": "sha256:d714e537278b9fd3086a4a2a7d259034a46ea798efedda64a2e5e857c8c5de10",
-      "line": 78,
+      "line": 94,
       "note": [],
       "replaced-by": null,
       "source": "decisions/1102-rank-by-fractional-keys.md",
@@ -18585,7 +19054,7 @@
       ],
       "file": "behaviour/vapor-app.md",
       "hash": "sha256:8aaae6b679b3679259afa7c3de719208880280599295bda8e25d483691e2d979",
-      "line": 361,
+      "line": 377,
       "note": [],
       "replaced-by": null,
       "source": "owner 2026-12-08",
@@ -18605,7 +19074,7 @@
       ],
       "file": "behaviour/vapor-app.md",
       "hash": "sha256:78b85847669c4e0f2ec4245a5c26a301e752003cebb664c21b8ae9de7349d34e",
-      "line": 368,
+      "line": 384,
       "note": [],
       "replaced-by": null,
       "source": "owner 2026-12-08",
@@ -18626,7 +19095,7 @@
       ],
       "file": "behaviour/vapor-app.md",
       "hash": "sha256:106a35fbe08b744e59ba75f30ab156cc92c1200d4be59c17dc963664b4ebbb54",
-      "line": 354,
+      "line": 370,
       "note": [],
       "replaced-by": null,
       "source": "owner 2026-12-08",
@@ -18773,7 +19242,7 @@
       ],
       "file": "behaviour/vapor-app.md",
       "hash": "sha256:34024fecefbee87361081279817a85a3b6acca951ce21b9470c379cee4c75b1e",
-      "line": 122,
+      "line": 138,
       "note": [],
       "replaced-by": null,
       "source": "owner 2026-12-08",
@@ -18794,7 +19263,7 @@
       ],
       "file": "behaviour/vapor-app.md",
       "hash": "sha256:56eb7c4f4e2fd51a1ddcb419698f641c60b1cbd3273d7d4dd8bea07c0f0d216e",
-      "line": 129,
+      "line": 145,
       "note": [],
       "replaced-by": null,
       "source": "owner 2026-12-08",
@@ -19563,7 +20032,7 @@
       ],
       "file": "behaviour/vapor-app.md",
       "hash": "sha256:6c714445b897330b654d9e98b955800d71df65e258733ddd3e3c8bad1301b903",
-      "line": 99,
+      "line": 115,
       "note": [],
       "replaced-by": null,
       "source": "decisions/1100-session-cell.md",
@@ -19731,7 +20200,7 @@
       ],
       "file": "behaviour/vapor-app.md",
       "hash": "sha256:eda2882956e59fdcf33f1358d962f835e0683be6a10b51fb084808e1adf539b3",
-      "line": 157,
+      "line": 173,
       "note": [],
       "replaced-by": null,
       "source": "owner 2026-12-08",
@@ -19774,7 +20243,7 @@
       ],
       "file": "behaviour/vapor-app.md",
       "hash": "sha256:6fb7ea6a14fe5b1a0815b6c45ae849de743b69b7f5e204d0b1075cfd0a24452c",
-      "line": 164,
+      "line": 180,
       "note": [],
       "replaced-by": null,
       "source": "decisions/1104-stats-bullet-bars.md",
@@ -19817,7 +20286,7 @@
       ],
       "file": "behaviour/vapor-app.md",
       "hash": "sha256:46b4fb6059c00754fb800618fc524906128037549e291bdc379ddd9dba331d1a",
-      "line": 150,
+      "line": 166,
       "note": [],
       "replaced-by": null,
       "source": "owner 2026-12-08",
@@ -20520,7 +20989,7 @@
       ],
       "file": "behaviour/vapor-app.md",
       "hash": "sha256:ff3a8aaed05587fad1751ecd6ee9ce5309c1799c12652e334037d3f73931cb58",
-      "line": 136,
+      "line": 152,
       "note": [],
       "replaced-by": null,
       "source": "owner 2026-12-08",
@@ -25654,7 +26123,7 @@
       ],
       "file": "behaviour/vapor-app.md",
       "hash": "sha256:6697dd3449fec2f219ba3957ca0e2c00ed537f74fb814d7c5b09dd5f16860386",
-      "line": 446,
+      "line": 462,
       "note": [],
       "replaced-by": null,
       "source": "decisions/1100-session-cell.md",
@@ -25698,7 +26167,7 @@
       ],
       "file": "behaviour/vapor-app.md",
       "hash": "sha256:09de0b36acc58db46cdc1c19e87ced44f16a6a898d50e4f7293973ee544c329a",
-      "line": 331,
+      "line": 347,
       "note": [],
       "replaced-by": null,
       "source": "decisions/1108-project-colour-is-stored.md",
@@ -25719,7 +26188,7 @@
       ],
       "file": "behaviour/vapor-app.md",
       "hash": "sha256:019ffbabb7c2082593a1e291e03e1fb8cceefd7b50de70a005b125172698c6a7",
-      "line": 324,
+      "line": 340,
       "note": [],
       "replaced-by": null,
       "source": "decisions/1108-project-colour-is-stored.md",
@@ -25742,7 +26211,7 @@
       ],
       "file": "behaviour/vapor-app.md",
       "hash": "sha256:6b84b5c9fd6858ad9280e8aaeb3fb534ae0d0c095de11958e3955e13fca464d9",
-      "line": 338,
+      "line": 354,
       "note": [],
       "replaced-by": null,
       "source": "decisions/1108-project-colour-is-stored.md",
@@ -25765,7 +26234,7 @@
       ],
       "file": "behaviour/vapor-app.md",
       "hash": "sha256:36dd1ce1672d974ad14ce32f0141446de6cc1c98a90c77c5e581a3294428928b",
-      "line": 317,
+      "line": 333,
       "note": [],
       "replaced-by": null,
       "source": "owner 2026-12-08",
@@ -25965,7 +26434,7 @@
       ],
       "file": "behaviour/vapor-app.md",
       "hash": "sha256:b92ef7a9ee57a79ed126e36dbb9fe55360fd90ac3121c9a7563e6f4453423076",
-      "line": 439,
+      "line": 455,
       "note": [],
       "replaced-by": null,
       "source": "decisions/1100-session-cell.md",
@@ -26006,7 +26475,7 @@
       ],
       "file": "behaviour/vapor-app.md",
       "hash": "sha256:bc6c4862d0fb8233f169dc5a0a8cdd774ee7b9242d67ee6b4e926afef660cb26",
-      "line": 185,
+      "line": 201,
       "note": [],
       "replaced-by": null,
       "source": "decisions/1104-stats-bullet-bars.md",
@@ -26027,7 +26496,7 @@
       ],
       "file": "behaviour/vapor-app.md",
       "hash": "sha256:83e618d1d4dafd42412cf7c4394ff31e44fc94cd7fb0efa1b1d666435514cd60",
-      "line": 178,
+      "line": 194,
       "note": [],
       "replaced-by": null,
       "source": "decisions/1104-stats-bullet-bars.md",
@@ -26048,7 +26517,7 @@
       ],
       "file": "behaviour/vapor-app.md",
       "hash": "sha256:d012947dda222615dc8dfa08d5b14f26a6bfa5e096d8add86d3fde57eb7bcae9",
-      "line": 171,
+      "line": 187,
       "note": [],
       "replaced-by": null,
       "source": "owner 2026-12-08",
@@ -26069,7 +26538,7 @@
       ],
       "file": "behaviour/vapor-app.md",
       "hash": "sha256:03aef80e152c3fdc23915a4d41c05d8aa78bf39c94434848a0e2ad0ba926b7d0",
-      "line": 345,
+      "line": 361,
       "note": [],
       "replaced-by": null,
       "source": "decisions/1112-panel-sizes-on-the-device.md",
@@ -26089,7 +26558,7 @@
       ],
       "file": "behaviour/vapor-app.md",
       "hash": "sha256:84b5b4567cb4aaa7164b3da5185c0866640a3a21117fd5f0d5b4f70b0306689a",
-      "line": 215,
+      "line": 231,
       "note": [],
       "replaced-by": null,
       "source": "owner 2026-12-08",
@@ -26416,7 +26885,7 @@
       ],
       "file": "behaviour/vapor-app.md",
       "hash": "sha256:6cac54b78b4a5b4805b9e6098f056e3917e51eb829a78caad7446d98c88d2769",
-      "line": 431,
+      "line": 447,
       "note": [
         "The search index, its ranking, and its named queries are in `search.md`."
       ],
@@ -27334,6 +27803,401 @@
       "source": "decisions/0609-session-widgets.md",
       "status": "proposed",
       "text": "While a person resizes a widget that shows a timeline, each frame MUST stay inside the frame budget.",
+      "version": 1,
+      "was": []
+    },
+    "writing.body.exact": {
+      "applies": [
+        "core",
+        "mac",
+        "ios",
+        "tui"
+      ],
+      "critical": true,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/writings.md",
+      "hash": "sha256:0bf622a5ee5c4c612fe875859bd122958b81dd56d8121a57def0aa8050c63e60",
+      "line": 26,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/2200-local-drafts-and-notes.md",
+      "status": "proposed",
+      "text": "The stored body MUST preserve the Markdown the person wrote, including leading indentation and a final newline. Pasting text MUST normalize its line endings to line feeds.",
+      "version": 1,
+      "was": []
+    },
+    "writing.convert.copies-sent": {
+      "applies": [
+        "core",
+        "mac",
+        "ios",
+        "tui"
+      ],
+      "critical": false,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/writings.md",
+      "hash": "sha256:3de3fff6be06f1c51c15528111d660fef75b6f94bae754907ae0ea66061daf8b",
+      "line": 19,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/2200-local-drafts-and-notes.md",
+      "status": "proposed",
+      "text": "Keeping a sent prompt as a note or choosing to use a copy of a note as a prompt MUST create a writing that identifies its source. The source MUST keep its content.",
+      "version": 1,
+      "was": []
+    },
+    "writing.convert.same-record": {
+      "applies": [
+        "core",
+        "mac",
+        "ios",
+        "tui"
+      ],
+      "critical": false,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/writings.md",
+      "hash": "sha256:1ada0a2e91419918d30d8dab5a0674568022d8e7a3a45f477e57ecc9f86b8b68",
+      "line": 12,
+      "note": [],
+      "replaced-by": null,
+      "source": "owner 2026-12-08",
+      "status": "accepted",
+      "text": "Converting an unsent draft to a note or converting a note to a draft in place MUST keep its writing id.",
+      "version": 1,
+      "was": []
+    },
+    "writing.delete.recoverable": {
+      "applies": [
+        "core",
+        "mac",
+        "ios",
+        "tui"
+      ],
+      "critical": false,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/writings.md",
+      "hash": "sha256:21c6e7e738412dd1439b9247d50162399db63fb886919ea270f7f8f27f088480",
+      "line": 117,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/2200-local-drafts-and-notes.md",
+      "status": "proposed",
+      "text": "A writing moved to Recently deleted MUST remain restorable for 30 days, along with the recordings it holds. With sync enabled, the person MUST be able to restore it from any of their devices.",
+      "version": 1,
+      "was": []
+    },
+    "writing.events.no-text": {
+      "applies": [
+        "core"
+      ],
+      "critical": false,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/writings.md",
+      "hash": "sha256:f756b29770fbeb2ceef0718bb9eda37bcb2f09030e77d71cb9610b8b652e699e",
+      "line": 103,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/2200-local-drafts-and-notes.md",
+      "status": "proposed",
+      "text": "A writing event MUST carry only record ids and states, including the session id for a send. Its fields MUST exclude the body, label, and attachment paths.",
+      "version": 1,
+      "was": []
+    },
+    "writing.files.in-place": {
+      "applies": [
+        "core",
+        "mac",
+        "ios"
+      ],
+      "critical": true,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/writings.md",
+      "hash": "sha256:39a4dbfb57b684057e3f5dde28c509d2af5daa8af2670f6497c21081d492c21a",
+      "line": 41,
+      "note": [],
+      "replaced-by": null,
+      "source": "owner 2026-12-08",
+      "status": "accepted",
+      "text": "A writing MUST reference the person’s own attached file in place. Its path MUST stay on the host that holds the file, and a synced attachment MUST omit that path. A separate explicit import MAY create a Vapor file.",
+      "version": 1,
+      "was": []
+    },
+    "writing.files.other-host": {
+      "applies": [
+        "core",
+        "mac",
+        "ios"
+      ],
+      "critical": true,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/writings.md",
+      "hash": "sha256:e0b431610fa402530a4b6864485663eb1f9b914f9d3cf0cfd6d37b7979bc9d32",
+      "line": 49,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/2200-local-drafts-and-notes.md",
+      "status": "proposed",
+      "text": "A host MUST refuse to send a writing with an in-place attachment whose path belongs to another host. The path MUST stay on its owning host.",
+      "version": 1,
+      "was": []
+    },
+    "writing.history.local": {
+      "applies": [
+        "core"
+      ],
+      "critical": false,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/writings.md",
+      "hash": "sha256:ef516fa60b305d656ebf0d8c44a1828094e3daaffe9213af715b8dc04c60062b",
+      "line": 110,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/2200-local-drafts-and-notes.md",
+      "status": "proposed",
+      "text": "Checkpoints of earlier writing bodies MUST stay on the device that made them. Restoring a checkpoint MUST create an edit.",
+      "version": 1,
+      "was": []
+    },
+    "writing.history.setting": {
+      "applies": [
+        "core",
+        "web"
+      ],
+      "critical": false,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/writings.md",
+      "hash": "sha256:4efe53ed6b12f226c59a5a24583787c0cdadf97112bae28c60e19c8d5ebd1a94",
+      "line": 124,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/2200-local-drafts-and-notes.md",
+      "status": "proposed",
+      "text": "The person MUST be able to choose how long Vapor keeps sent prompts, including keeping none. A shorter retention MUST apply to earlier sent prompts on every device and on the relay.",
+      "version": 1,
+      "was": []
+    },
+    "writing.label": {
+      "applies": [
+        "core",
+        "mac",
+        "ios",
+        "tui"
+      ],
+      "critical": false,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/writings.md",
+      "hash": "sha256:72b7f3b36dc995bf7af8c7438c1240e0ef02d27055c72fdbf8c8de08e7816ff8",
+      "line": 34,
+      "note": [],
+      "replaced-by": null,
+      "source": "owner 2026-12-08",
+      "status": "accepted",
+      "text": "A person MUST be able to set a label of up to 80 characters on a writing before or after a send.",
+      "version": 1,
+      "was": []
+    },
+    "writing.notes.agents-read": {
+      "applies": [
+        "core"
+      ],
+      "critical": true,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/writings.md",
+      "hash": "sha256:9e3055998bfd750f81ffba461b1793c46645988fb910e12cf518f20a7420aefc",
+      "line": 95,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/2200-local-drafts-and-notes.md",
+      "status": "proposed",
+      "text": "An agent MAY read a note only when the person allows agent reads and the note is visible to agents. Every draft and sent prompt MUST stay hidden from agents.",
+      "version": 1,
+      "was": []
+    },
+    "writing.one-record": {
+      "applies": [
+        "core",
+        "mac",
+        "ios",
+        "tui"
+      ],
+      "critical": false,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/writings.md",
+      "hash": "sha256:5cfbe2faa29fc933c5a6745ad0984951edb7b9bd9a7627b366972260ea66927d",
+      "line": 5,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/2200-local-drafts-and-notes.md",
+      "status": "proposed",
+      "text": "A draft prompt, a sent prompt, and a note MUST use the same record type. Each writing MUST identify its kind as prompt or note.",
+      "version": 1,
+      "was": []
+    },
+    "writing.send.draft-only": {
+      "applies": [
+        "core",
+        "mac",
+        "ios",
+        "tui"
+      ],
+      "critical": false,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/writings.md",
+      "hash": "sha256:dbd462b27a367b4004e2443bbc7bf5b1a164a69282e6546b5c281d9b0798850c",
+      "line": 64,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/2200-local-drafts-and-notes.md",
+      "status": "proposed",
+      "text": "Only an unsent prompt draft MAY start a new session. A failed send MUST leave the writing editable as a draft.",
+      "version": 1,
+      "was": []
+    },
+    "writing.send.freezes": {
+      "applies": [
+        "core",
+        "mac",
+        "ios",
+        "tui"
+      ],
+      "critical": false,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/writings.md",
+      "hash": "sha256:5480a98c50c1145b535ff6b879f06c116eb586584705b1029fa627a429f88afb",
+      "line": 57,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/2200-local-drafts-and-notes.md",
+      "status": "proposed",
+      "text": "A successful send MUST freeze the writing’s body, kind, and attachments. Changing its label later MUST preserve what was sent.",
+      "version": 1,
+      "was": []
+    },
+    "writing.send.once-per-request": {
+      "applies": [
+        "core"
+      ],
+      "critical": true,
+      "editorial": [],
+      "evidence": [
+        "test",
+        "model"
+      ],
+      "file": "behaviour/writings.md",
+      "hash": "sha256:2fa2b8d05d7de26e1485931048336b50c1f81664f98f9fa234785f4f1ec51167",
+      "line": 79,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/2200-local-drafts-and-notes.md",
+      "status": "proposed",
+      "text": "A host MUST start at most one session for a send request id and at most one for a given writing. A retry MUST return the existing send result when one was recorded.",
+      "version": 1,
+      "was": []
+    },
+    "writing.send.reconcile": {
+      "applies": [
+        "core",
+        "mac",
+        "ios",
+        "tui"
+      ],
+      "critical": true,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/writings.md",
+      "hash": "sha256:44325f6d6ef4f4e220a0bb13acb8a358ba1ea497567cfa79df977a1ff5063528",
+      "line": 71,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/2200-local-drafts-and-notes.md",
+      "status": "proposed",
+      "text": "When the outcome of a send is unknown, the client MUST read the writing and its recorded sends before retrying. Any retry MUST reuse the same request id.",
+      "version": 1,
+      "was": []
+    },
+    "writing.sync.no-lost-edit": {
+      "applies": [
+        "core",
+        "ios"
+      ],
+      "critical": true,
+      "editorial": [],
+      "evidence": [
+        "test",
+        "model"
+      ],
+      "file": "behaviour/writings.md",
+      "hash": "sha256:f8fd4f6748b03c2eb2c7e1eb84de9df059c17fd0fadcc14918e0194bdf0adf05",
+      "line": 131,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/2200-local-drafts-and-notes.md",
+      "status": "proposed",
+      "text": "When concurrent body edits are merged, all devices MUST retain both edits. Nonoverlapping edits MUST merge into one body. Overlapping edits MUST survive in separate writings.",
+      "version": 1,
+      "was": []
+    },
+    "writing.write.person-only": {
+      "applies": [
+        "core"
+      ],
+      "critical": true,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/writings.md",
+      "hash": "sha256:6b3679402f0825c8b0cdf67b70515729dd5eaaaaf09e8df2021469c3ae02e1b6",
+      "line": 87,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/2200-local-drafts-and-notes.md",
+      "status": "proposed",
+      "text": "To create, edit, send, or delete a writing, the daemon MUST require the person’s local credentials or an authenticated request from their paired device. It MUST refuse a request attributed to a session, even for a note the session can read.",
       "version": 1,
       "was": []
     }
