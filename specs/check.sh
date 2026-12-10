@@ -129,6 +129,20 @@ if [[ " $SETS " != *" $TLA_SET "* ]]; then
     exit 1
 fi
 
+# The heavy job's matrix in the workflow is a copy of the heavy sets above;
+# the sync leg fails if the two lists differ, so that no set goes unrun.
+if [[ "$TLA_SET" == main || "$TLA_SET" == main-sync || "$TLA_SET" == all ]]; then
+    workflow="$SCRIPT_DIR/../.github/workflows/ci.yml"
+    matrix="$(sed -n '/^  formal-tla-heavy:/,/^  [a-z]/p' "$workflow" | grep -E '^ +set: \[' | sed -E 's/^ +set: \[(.*)\]$/\1/' | tr ',' '\n' | tr -d ' ' | sort -u)"
+    heavy_sets="$(for entry in "${HEAVY[@]}"; do echo "${entry%% *}"; done | sort -u)"
+    if [[ -z "$matrix" || "$matrix" != "$heavy_sets" ]]; then
+        echo "The formal-tla-heavy matrix in ci.yml does not match the heavy sets in check.sh:" >&2
+        diff <(echo "$heavy_sets") <(echo "$matrix") >&2 || true
+        exit 1
+    fi
+    echo "==> The heavy job's matrix matches the heavy sets."
+fi
+
 if [[ "$TLA_SET" == main || "$TLA_SET" == main-mission || "$TLA_SET" == all ]]; then
     echo "==> Running trace validator self-test..."
     python3 "$SCRIPT_DIR/validate_trace.py" --self-test
@@ -258,6 +272,9 @@ FAIL=(
     "ClockSkew.tla|ClockSkewReachFlag.cfg|NeverFlagOn|<EnableFlag"
     "ClockSkew.tla|ClockSkewReachFlagOff.cfg|NeverFlagTurnedOff|<SignIn"
     "ClockRepair.tla|ClockRepairReach.cfg|NeverRepairedFar|<Repair"
+    "GroupChain.tla|GroupChainNoStopCheck.cfg|StoppedTakesOnlyRefound|<ThiefSign.*<FetchLiar.*<FetchLiar"
+    "GroupRecovery.tla|GroupRecoveryTraceA.cfg|PreviousKeyHonoured|kind \\|-> \"final\".*kind \\|-> \"refound\".*<Fetch.*<Fetch"
+    "GroupRecovery.tla|GroupRecoveryTraceB.cfg|PreviousKeyHonoured|kind \\|-> \"final\".*kind \\|-> \"propose\".*kind \\|-> \"confirm\".*<Fetch.*<Fetch"
     # Liars standing in for the heavy runs of GroupChain, GroupRecovery,
     # Removal, and ClockSkew: a cheap expected failure for each property they
     # check, and the mutants and witnesses of the latest reviews
