@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 //! Private, passive Trail observations. The daemon never copies transcript content.
+#[path = "trail_revisions.rs"]
+pub(crate) mod revisions;
+
 use serde_json::Value;
 use std::{path::Path, process::Stdio, time::Duration};
 use tokio::process::Command;

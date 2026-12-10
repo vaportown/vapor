@@ -17,9 +17,13 @@ use vapor_search::{
     history::{self, Page},
 };
 
+#[path = "chapter_history.rs"]
+mod chapters;
+
 pub(crate) fn routes() -> Router<DaemonState> {
     Router::new()
         .route("/v1/history/prompts", get(read))
+        .route("/v1/history/chapters", get(chapters::read))
         .route("/v1/history/apply", post(apply))
         .route("/v1/history/plan", post(plan))
         .route("/v1/history/embed", post(embed_next))
@@ -464,6 +468,7 @@ mod tests {
                 meta.has_feature(vapor_proto::search::HISTORY_HYBRID_FEATURE),
                 expected
             );
+            assert_eq!(meta.has_feature(vapor_proto::chapters::FEATURE), expected);
         }
     }
 

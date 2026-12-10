@@ -26,7 +26,7 @@ This release stores one embedding generation per passage. Before publishing a re
 
 ## Import native prompts
 
-Run the command on the host that owns the sessions. The installed Vapor command locates its bundled Trail 0.6.0 reader, verifies its release checksum and checks that the running local daemon accepts the person's request. The importer uses Python 3.9 or later. On a new host, run `vapor trail sync` to index native session metadata, or run it again to discover new sessions before importing. Set the start and end of the time window in Unix seconds.
+Run the command on the host that owns the sessions. The installed Vapor command locates its bundled Trail 0.6.1 reader, verifies its release checksum and checks that the running local daemon accepts the person's request. The importer uses Python 3.9 or later. On a new host, run `vapor trail sync` to index native session metadata, or run it again to discover new sessions before importing. Set the start and end of the time window in Unix seconds.
 
 ```sh
 vapor history import --after "$START_SECONDS" --before "$END_SECONDS"
@@ -45,3 +45,17 @@ vapor history forget "$TRAIL_SESSION_ID"
 ```
 
 This removes that session's prompts and summaries from search and records the exclusion in the same transaction. Later imports honor it. A verified exchange exclusion removes the prompt and its derived summaries and records a local exclusion. Earlier or repeated import batches cannot re-admit that exchange. The import currently has no revisioned re-admission command. An unavailable or disconnected source preserves previously admitted entries. Original provider transcripts follow the provider's own retention policy.
+
+## Read a session’s chapters
+
+Select the Vapor session on its own host. The local daemon advertises `history-chapters-v1` in `GET /v2/meta`. Pass its host, record ID, and current wrapper session ID using the [chapter query fields](../crates/vapor-proto/src/chapters.rs).
+
+```sh
+vapor history chapters --query-stdin < selected-session.json
+```
+
+Each chapter carries its first and last turn and the summary through its last turn. The collapsed view also includes the latest summarized turn. Set `expand` to a chapter’s `first_turn` to include each turn’s short summary and canonical exchange ID. If the latest turn is inside the expanded chapter it appears once, inside `turns`. `pending_from` identifies the first turn awaiting a verified digest.
+
+The `source` field identifies what the host could read. `supplied_digests` presents retained turn and chapter summaries. `indexed_activity` presents completed activity using fixed labels and counts. The host resolves the current wrapper to its native conversation. A Mission with several source segments must agree on the conversation across those segments. A changed host or wrapper returns `scope_changed`. An older session without a verified native conversation returns `source_unavailable`.
+
+Forgetting the session prevents both reading modes. Withdrawing a turn retracts its summary and all chapter updates that depend on it. The host can display an eligible earlier prefix once it verifies that prefix with Trail. Trail 0.6.1 verifies a multi-turn text prefix in one reading of its native file. Trail 0.6.0 can verify one turn. These responses are local, person-authenticated, and carry `Cache-Control: no-store`.

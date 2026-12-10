@@ -952,10 +952,15 @@ async fn meta(
         });
     }
     if matches!(rule, HostRule::Socket | HostRule::Loopback(_)) {
-        meta.features.push(vapor_events::Feature {
-            name: vapor_proto::search::HISTORY_HYBRID_FEATURE.into(),
-            levels: Vec::new(),
-        });
+        for name in [
+            vapor_proto::chapters::FEATURE,
+            vapor_proto::search::HISTORY_HYBRID_FEATURE,
+        ] {
+            meta.features.push(vapor_events::Feature {
+                name: name.into(),
+                levels: Vec::new(),
+            });
+        }
     }
     for spec in &mut meta.event_types {
         spec.emitted = state.records_event_type(&spec.name);

@@ -54,16 +54,15 @@ const ROUTING_PREVIEW_TIMEOUT: Duration = Duration::from_secs(35);
 
 fn actor_io_timeout(method: &str, path: &str) -> Duration {
     let (route, query) = path.split_once('?').unwrap_or((path, ""));
-    let embeds = match (method, route) {
-        ("POST", "/v1/history/embed") => true,
-        ("GET", "/v1/history/prompts") => query.split('&').any(|param| param == "hybrid=true"),
-        _ => false,
-    };
-    if embeds {
+    match (method, route) {
+        // The host may take 15 seconds each to project and verify a chapter prefix.
+        ("GET", "/v1/history/chapters") => Duration::from_secs(40),
         // A cold local model can use the host's whole 60-second inference budget.
-        Duration::from_secs(70)
-    } else {
-        IO_TIMEOUT
+        ("POST", "/v1/history/embed") => Duration::from_secs(70),
+        ("GET", "/v1/history/prompts") if query.split('&').any(|param| param == "hybrid=true") => {
+            Duration::from_secs(70)
+        }
+        _ => IO_TIMEOUT,
     }
 }
 
@@ -3319,6 +3318,10 @@ exit 1
 
     #[test]
     fn local_history_inference_allows_the_model_deadline_only_for_explicit_requests() {
+        assert!(
+            actor_io_timeout("GET", "/v1/history/chapters?task_id=fixture")
+                >= Duration::from_secs(36)
+        );
         let cold_load = Duration::from_secs(65);
         assert!(
             actor_io_timeout("GET", "/v1/history/prompts?q=words&hybrid=true&limit=5") >= cold_load

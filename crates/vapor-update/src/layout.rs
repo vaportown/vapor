@@ -459,14 +459,14 @@ pub(crate) mod tests {
 
         // The next release renames its companion: the old link goes, the new one comes.
         std::fs::write(layout.bin_dir.join("vapor-browser"), "another program").unwrap();
-        let archive = fake_archive(&root, "0.9.0", "vapor-trail-0.6.0");
+        let archive = fake_archive(&root, "0.9.0", "vapor-trail-0.6.1");
         let second = layout.stage(&v("0.9.0"), &archive).unwrap();
         layout.activate(&second).unwrap();
         assert_eq!(
             reported_version(&layout.bin_dir.join("vapor")),
             Some(v("0.9.0"))
         );
-        assert!(layout.bin_dir.join("vapor-trail-0.6.0").exists());
+        assert!(layout.bin_dir.join("vapor-trail-0.6.1").exists());
         assert!(std::fs::symlink_metadata(layout.bin_dir.join("vapor-trail-0.3.1")).is_err());
         assert_eq!(
             std::fs::read_to_string(layout.bin_dir.join("vapor-browser")).unwrap(),
@@ -598,7 +598,7 @@ pub(crate) mod tests {
         let names = [
             "0.4.0",
             "0.5.0",
-            "0.6.0",
+            "0.6.1",
             "0.7.0",
             "0.7.5",
             "0.8.0",
@@ -622,9 +622,9 @@ pub(crate) mod tests {
         .unwrap();
         let dead = layout
             .versions_dir()
-            .join("0.6.0")
+            .join("0.6.1")
             .join(format!("{RUNNING_MARKER}4000000000"));
-        std::fs::write(&dead, "0.6.0").unwrap();
+        std::fs::write(&dead, "0.6.1").unwrap();
         vapor_os::update::replace_with_symlink(
             Path::new("versions/0.8.0+u1p1"),
             &layout.current_link(),
@@ -636,7 +636,7 @@ pub(crate) mod tests {
             .map(|r| r.name)
             .collect();
         // Newer releases (0.9.0, 1.0.0) are kept: one rolled back from or not yet switched to.
-        assert_eq!(removed, vec!["0.6.0", "0.8.0"]);
+        assert_eq!(removed, vec!["0.6.1", "0.8.0"]);
         let kept: Vec<String> = layout.kept().into_iter().map(|r| r.name).collect();
         assert_eq!(
             kept,
