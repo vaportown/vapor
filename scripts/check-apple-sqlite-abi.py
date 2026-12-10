@@ -26,38 +26,46 @@ SOURCE_ID = b"2026-10-16 14:45:20 555e07ef33f69a0957d24d8e555b702464a131d6f1607f
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("target", choices=TARGETS)
-    parser.add_argument("files", type=Path, nargs="+")
+    parser.add_argument("bundled", type=Path, nargs="+", help="runtime, plugin host or a thin SDK archive")
+    parser.add_argument("--system-helper", type=Path, action="append", default=[])
     parser.add_argument("--nm", default="nm", help="use the compiler's llvm-nm for Rust archives")
     args = parser.parse_args()
     sdk, triple = TARGETS[args.target]
     arch = triple.split("-", 1)[0]
-    symbols = set()
-    for index, path in enumerate(args.files):
-        output = subprocess.check_output([args.nm, "-arch", arch, "-um", path], text=True)
+    def nm(path, flags):
+        result = subprocess.run([args.nm, "-arch", arch, flags, path], capture_output=True, text=True)
+        if result.returncode:
+            raise SystemExit(result.stderr or f"could not inspect {path}")
+        return result.stdout
+
+    def imports(path):
         # Weak references are guarded by their caller. A strong reference must
         # resolve when dyld loads the binary, regardless of its deployment target.
-        imports = set(re.findall(r"^\s*\(undefined\) external _(sqlite3_\w+)\b", output, re.M))
-        if index == 0:
-            # The first argument is the packaged runtime or one thin app-core archive.
-            # Each Rust archive member can reference SQLite that another member defines.
-            if path.suffix == ".a":
-                names = subprocess.check_output([args.nm, "-arch", arch, "-gUj", path], text=True)
-                defined = {name[1:] for name in names.splitlines() if name.startswith("_sqlite3_")}
-                if "sqlite3_open_v2" not in defined:
-                    raise SystemExit(f"{path}: missing bundled SQLite definitions")
-                imports -= defined
-            else:
-                dylibs = subprocess.check_output(["otool", "-L", path], text=True)
-                if re.search(r"^\s*\S*/libsqlite3[^/ ]*\.dylib ", dylibs, re.M):
-                    raise SystemExit(f"{path}: runtime still links system SQLite")
-            if imports:
-                raise SystemExit(f"{path}: bundled engine leaves external SQLite imports: {sorted(imports)}")
-            if SOURCE_ID not in path.read_bytes():
-                raise SystemExit(f"{path}: missing the locked bundled SQLite source ID")
-            print(f"{path.name} ({triple}): bundled SQLite 3.54.1", flush=True)
+        return set(re.findall(r"^\s*\(undefined\) external _(sqlite3_\w+)\b", nm(path, "-um"), re.M))
+
+    for path in args.bundled:
+        external = imports(path)
+        if path.suffix == ".a":
+            # Each Rust archive member can reference SQLite defined by another member.
+            defined = {name[1:] for name in nm(path, "-gUj").splitlines() if name.startswith("_sqlite3_")}
+            if "sqlite3_open_v2" not in defined:
+                raise SystemExit(f"{path}: missing bundled SQLite definitions")
+            external -= defined
         else:
-            print(f"{path.name} ({triple}): {len(imports)} required system SQLite symbols", flush=True)
-            symbols.update(imports)
+            dylibs = subprocess.check_output(["otool", "-L", path], text=True)
+            if re.search(r"^\s*\S*/libsqlite3[^/ ]*\.dylib ", dylibs, re.M):
+                raise SystemExit(f"{path}: runtime still links system SQLite")
+        if external:
+            raise SystemExit(f"{path}: bundled engine leaves external SQLite imports: {sorted(external)}")
+        if SOURCE_ID not in path.read_bytes():
+            raise SystemExit(f"{path}: missing the locked bundled SQLite source ID")
+        print(f"{path.name} ({triple}): bundled SQLite 3.54.1", flush=True)
+
+    symbols = set()
+    for path in args.system_helper:
+        external = imports(path)
+        print(f"{path.name} ({triple}): {len(external)} required system SQLite symbols", flush=True)
+        symbols.update(external)
     if not symbols:
         return
     # Apple's sqlite3.h carries API_AVAILABLE for newer functions, including
