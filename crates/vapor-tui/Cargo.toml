@@ -8,6 +8,7 @@ license.workspace = true
 vapor-app-core.workspace = true
 vapor-proto = { workspace = true }
 vapor-core = { workspace = true }
+vapor-os.workspace = true
 ratatui = { workspace = true }
 crossterm = { workspace = true }
 tiny-skia = { workspace = true }
@@ -20,7 +21,6 @@ shell-words = "1"
 tempfile = "3"
 unicode-segmentation = "1"
 unicode-width = "0.2"
-vapor-os.workspace = true
 
 [dev-dependencies]
 proptest = { workspace = true }
