@@ -1,0 +1,1479 @@
+{
+  "builtins": [
+    "core/default.1",
+    "core/until-check.1"
+  ],
+  "columns": [
+    "person",
+    "session",
+    "client",
+    "rules",
+    "program",
+    "manager"
+  ],
+  "commands": [
+    {
+      "args": [
+        "prompt",
+        "project",
+        "cwd",
+        "harness",
+        "model",
+        "effort",
+        "ultra",
+        "continue",
+        "child",
+        "permissions"
+      ],
+      "class": "outside",
+      "grant": "session.start",
+      "issue": {
+        "client": {
+          "limited": "run, or a named mission's verb; permissions at most reviewed"
+        },
+        "manager": "via_manager_answer",
+        "person": "yes",
+        "program": "yes",
+        "rules": "yes",
+        "session": "with_grant"
+      },
+      "kind": "effect",
+      "major": 1,
+      "name": "session.start",
+      "reasons": [
+        "no_route",
+        "no_harness",
+        "fuel",
+        "rate",
+        "rex",
+        "dispatch",
+        "name_taken",
+        "ephemeral_done"
+      ],
+      "repeat_safe": false,
+      "status": "built",
+      "subject": "child,prompt",
+      "versioned": "session.start@1"
+    },
+    {
+      "args": [
+        "session",
+        "text",
+        "when"
+      ],
+      "class": "outside",
+      "grant": "session.prompt",
+      "issue": {
+        "client": {
+          "limited": "a named mission's verb; turn_end only; target at most reviewed"
+        },
+        "manager": "via_manager_answer",
+        "person": "yes",
+        "program": "yes",
+        "rules": "yes",
+        "session": "with_grant"
+      },
+      "kind": "effect",
+      "major": 1,
+      "name": "session.prompt",
+      "reasons": [
+        "not_reader",
+        "ended",
+        "left_in_editor",
+        "refused",
+        "cancelled"
+      ],
+      "repeat_safe": false,
+      "status": "built",
+      "subject": "session",
+      "versioned": "session.prompt@1"
+    },
+    {
+      "args": [
+        "session",
+        "request",
+        "choice"
+      ],
+      "class": "outside",
+      "grant": "session.answer",
+      "issue": {
+        "client": "no",
+        "manager": "no",
+        "person": "yes",
+        "program": "with_decide",
+        "rules": "with_decide",
+        "session": "with_decide"
+      },
+      "kind": "effect",
+      "major": 1,
+      "name": "session.answer",
+      "reasons": [
+        "gone",
+        "person_typed",
+        "not_offered"
+      ],
+      "repeat_safe": false,
+      "status": "built",
+      "subject": "session",
+      "versioned": "session.answer@1"
+    },
+    {
+      "args": [
+        "session",
+        "mode",
+        "reason"
+      ],
+      "class": "outside",
+      "grant": "session.stop",
+      "issue": {
+        "client": {
+          "limited": "its own runs' sessions; turn_end only"
+        },
+        "manager": "no",
+        "person": "yes",
+        "program": "yes",
+        "rules": "yes",
+        "session": "with_grant"
+      },
+      "kind": "effect",
+      "major": 1,
+      "name": "session.stop",
+      "reasons": [
+        "ended"
+      ],
+      "repeat_safe": true,
+      "status": "built",
+      "subject": "session",
+      "versioned": "session.stop@1"
+    },
+    {
+      "args": [
+        "outcome",
+        "summary"
+      ],
+      "class": "local",
+      "grant": "own_mission",
+      "issue": {
+        "client": "no",
+        "manager": "via_manager_answer",
+        "person": "no",
+        "program": "yes",
+        "rules": "yes",
+        "session": "with_grant"
+      },
+      "kind": "effect",
+      "major": 1,
+      "name": "mission.finish",
+      "reasons": [
+        "ended"
+      ],
+      "repeat_safe": false,
+      "status": "built",
+      "subject": null,
+      "versioned": "mission.finish@1"
+    },
+    {
+      "args": [
+        "definition",
+        "name",
+        "prompt",
+        "project",
+        "grants",
+        "kept"
+      ],
+      "class": "local",
+      "grant": "mission.start",
+      "issue": {
+        "client": "no",
+        "manager": "no",
+        "person": "yes",
+        "program": "yes",
+        "rules": "yes",
+        "session": "with_grant"
+      },
+      "kind": "effect",
+      "major": 1,
+      "name": "mission.start",
+      "reasons": [
+        "definition",
+        "depth",
+        "count",
+        "client_origin",
+        "name_taken"
+      ],
+      "repeat_safe": false,
+      "status": "built",
+      "subject": null,
+      "versioned": "mission.start@1"
+    },
+    {
+      "args": [
+        "child",
+        "from"
+      ],
+      "class": "local",
+      "grant": "mission.adopt",
+      "issue": {
+        "client": "no",
+        "manager": "no",
+        "person": "yes",
+        "program": "yes",
+        "rules": "yes",
+        "session": "with_grant"
+      },
+      "kind": "effect",
+      "major": 1,
+      "name": "mission.adopt",
+      "reasons": [
+        "moved",
+        "ancestor"
+      ],
+      "repeat_safe": false,
+      "status": "built",
+      "subject": "child",
+      "versioned": "mission.adopt@1"
+    },
+    {
+      "args": [
+        "kind",
+        "need",
+        "text",
+        "urgency",
+        "key"
+      ],
+      "class": "local",
+      "grant": "notify",
+      "issue": {
+        "client": {
+          "limited": "a named mission's verb"
+        },
+        "manager": "no",
+        "person": "yes",
+        "program": "yes",
+        "rules": "yes",
+        "session": "with_grant"
+      },
+      "kind": "effect",
+      "major": 1,
+      "name": "notify",
+      "reasons": [
+        "closed"
+      ],
+      "repeat_safe": false,
+      "status": "built",
+      "subject": null,
+      "versioned": "notify@1"
+    },
+    {
+      "args": [
+        "type",
+        "subject",
+        "data"
+      ],
+      "class": "local",
+      "grant": "event.emit",
+      "issue": {
+        "client": "no",
+        "manager": "no",
+        "person": "yes",
+        "program": "yes",
+        "rules": "yes",
+        "session": "with_grant"
+      },
+      "kind": "effect",
+      "major": 1,
+      "name": "event.emit",
+      "reasons": [
+        "type"
+      ],
+      "repeat_safe": false,
+      "status": "built",
+      "subject": null,
+      "versioned": "event.emit@1"
+    },
+    {
+      "args": [
+        "path",
+        "value",
+        "remove"
+      ],
+      "class": "local",
+      "grant": "own_mission",
+      "issue": {
+        "client": "no",
+        "manager": "no",
+        "person": "yes",
+        "program": "yes",
+        "rules": "yes",
+        "session": "with_grant"
+      },
+      "kind": "effect",
+      "major": 1,
+      "name": "state.set",
+      "reasons": [
+        "size"
+      ],
+      "repeat_safe": false,
+      "status": "built",
+      "subject": null,
+      "versioned": "state.set@1"
+    },
+    {
+      "args": [
+        "kind",
+        "about",
+        "question",
+        "choices",
+        "deadline_secs",
+        "on_deadline",
+        "stages"
+      ],
+      "class": "local",
+      "grant": "decision.ask",
+      "issue": {
+        "client": {
+          "limited": "a named mission's verb"
+        },
+        "manager": "via_manager_answer",
+        "person": "yes",
+        "program": "yes",
+        "rules": "yes",
+        "session": "with_grant"
+      },
+      "kind": "effect",
+      "major": 1,
+      "name": "decision.ask",
+      "reasons": [
+        "choices",
+        "deadline"
+      ],
+      "repeat_safe": false,
+      "status": "built",
+      "subject": null,
+      "versioned": "decision.ask@1"
+    },
+    {
+      "args": [
+        "decision",
+        "choice",
+        "note"
+      ],
+      "class": "local",
+      "grant": "decide",
+      "issue": {
+        "client": {
+          "limited": "a named mission's verb; decide at most question"
+        },
+        "manager": "via_stage",
+        "person": "yes",
+        "program": "with_decide",
+        "rules": "with_decide",
+        "session": "with_decide"
+      },
+      "kind": "effect",
+      "major": 1,
+      "name": "decision.answer",
+      "reasons": [
+        "answered",
+        "withdrawn",
+        "person_only",
+        "not_offered",
+        "no_decide_grant",
+        "stage"
+      ],
+      "repeat_safe": false,
+      "status": "built",
+      "subject": null,
+      "versioned": "decision.answer@1"
+    },
+    {
+      "args": [
+        "once",
+        "reason"
+      ],
+      "class": "local",
+      "grant": "own_mission",
+      "issue": {
+        "client": "no",
+        "manager": "no",
+        "person": "no",
+        "program": "yes",
+        "rules": "yes",
+        "session": "no"
+      },
+      "kind": "effect",
+      "major": 1,
+      "name": "decision.withdraw",
+      "reasons": [
+        "not_found",
+        "answered",
+        "not_own"
+      ],
+      "repeat_safe": false,
+      "status": {
+        "not_built": "the Decisions slice"
+      },
+      "subject": null,
+      "versioned": "decision.withdraw@1"
+    },
+    {
+      "args": [
+        "key",
+        "at",
+        "after_secs",
+        "every_secs",
+        "body"
+      ],
+      "class": "local",
+      "grant": "own_mission",
+      "issue": {
+        "client": "no",
+        "manager": "via_manager_answer",
+        "person": "yes",
+        "program": "yes",
+        "rules": "yes",
+        "session": "with_grant"
+      },
+      "kind": "effect",
+      "major": 1,
+      "name": "timer.set",
+      "reasons": [
+        "range"
+      ],
+      "repeat_safe": false,
+      "status": "built",
+      "subject": null,
+      "versioned": "timer.set@1"
+    },
+    {
+      "args": [
+        "key"
+      ],
+      "class": "local",
+      "grant": "own_mission",
+      "issue": {
+        "client": "no",
+        "manager": "no",
+        "person": "yes",
+        "program": "yes",
+        "rules": "yes",
+        "session": "with_grant"
+      },
+      "kind": "effect",
+      "major": 1,
+      "name": "timer.cancel",
+      "reasons": [],
+      "repeat_safe": false,
+      "status": "built",
+      "subject": null,
+      "versioned": "timer.cancel@1"
+    },
+    {
+      "args": [
+        "record",
+        "value",
+        "from"
+      ],
+      "class": "local",
+      "grant": "record.write",
+      "issue": {
+        "client": "no",
+        "manager": "no",
+        "person": "yes",
+        "program": "yes",
+        "rules": "yes",
+        "session": "with_grant"
+      },
+      "kind": "effect",
+      "major": 1,
+      "name": "record.write",
+      "reasons": [
+        "size"
+      ],
+      "repeat_safe": false,
+      "status": "built",
+      "subject": null,
+      "versioned": "record.write@1"
+    },
+    {
+      "args": [
+        "patch",
+        "body",
+        "reason",
+        "base"
+      ],
+      "class": "local",
+      "grant": "definition.change",
+      "issue": {
+        "client": "no",
+        "manager": "no",
+        "person": "yes",
+        "program": "no",
+        "rules": "no",
+        "session": "with_grant"
+      },
+      "kind": "effect",
+      "major": 1,
+      "name": "definition.change",
+      "reasons": [
+        "base",
+        "invalid",
+        "rate",
+        "issuer"
+      ],
+      "repeat_safe": false,
+      "status": "built",
+      "subject": null,
+      "versioned": "definition.change@1"
+    },
+    {
+      "args": [
+        "verdict",
+        "note"
+      ],
+      "class": "local",
+      "grant": "check.report",
+      "issue": {
+        "client": "no",
+        "manager": "no",
+        "person": "no",
+        "program": "no",
+        "rules": "no",
+        "session": {
+          "limited": "its own child only"
+        }
+      },
+      "kind": "effect",
+      "major": 1,
+      "name": "check.report",
+      "reasons": [],
+      "repeat_safe": false,
+      "status": {
+        "not_built": "the work-until-check slice"
+      },
+      "subject": null,
+      "versioned": "check.report@1"
+    },
+    {
+      "args": [
+        "mission",
+        "body"
+      ],
+      "class": "local",
+      "grant": "global",
+      "issue": {
+        "client": "no",
+        "manager": "no",
+        "person": "no",
+        "program": "no",
+        "rules": "root_only",
+        "session": "no"
+      },
+      "kind": "global",
+      "major": 1,
+      "name": "mission.send",
+      "reasons": [],
+      "repeat_safe": false,
+      "status": "built",
+      "subject": null,
+      "versioned": "mission.send@1"
+    },
+    {
+      "args": [
+        "key"
+      ],
+      "class": "outside",
+      "grant": "global",
+      "issue": {
+        "client": "no",
+        "manager": "no",
+        "person": "no",
+        "program": "no",
+        "rules": "root_only",
+        "session": "no"
+      },
+      "kind": "global",
+      "major": 1,
+      "name": "notification.deliver",
+      "reasons": [],
+      "repeat_safe": false,
+      "status": "built",
+      "subject": "key",
+      "versioned": "notification.deliver@1"
+    },
+    {
+      "args": [
+        "packet"
+      ],
+      "class": "model",
+      "grant": "kernel",
+      "issue": {
+        "client": "no",
+        "manager": "no",
+        "person": "no",
+        "program": "no",
+        "rules": "no",
+        "session": "no"
+      },
+      "kind": "kernel_only",
+      "major": 1,
+      "name": "manager.ask",
+      "reasons": [],
+      "repeat_safe": false,
+      "status": "built",
+      "subject": null,
+      "versioned": "manager.ask@1"
+    },
+    {
+      "args": [
+        "packet"
+      ],
+      "class": "model",
+      "grant": "kernel",
+      "issue": {
+        "client": "no",
+        "manager": "no",
+        "person": "no",
+        "program": "no",
+        "rules": "no",
+        "session": "no"
+      },
+      "kind": "kernel_only",
+      "major": 1,
+      "name": "helper.call",
+      "reasons": [],
+      "repeat_safe": false,
+      "status": "built",
+      "subject": null,
+      "versioned": "helper.call@1"
+    },
+    {
+      "args": [
+        "stop_children"
+      ],
+      "class": null,
+      "grant": "person",
+      "issue": {
+        "client": "no",
+        "manager": "no",
+        "person": "yes",
+        "program": "no",
+        "rules": "no",
+        "session": "no"
+      },
+      "kind": "control",
+      "major": 1,
+      "name": "mission.pause",
+      "reasons": [],
+      "repeat_safe": false,
+      "status": "built",
+      "subject": null,
+      "versioned": "mission.pause@1"
+    },
+    {
+      "args": [],
+      "class": null,
+      "grant": "person",
+      "issue": {
+        "client": "no",
+        "manager": "no",
+        "person": "yes",
+        "program": "no",
+        "rules": "no",
+        "session": "no"
+      },
+      "kind": "control",
+      "major": 1,
+      "name": "mission.resume",
+      "reasons": [],
+      "repeat_safe": false,
+      "status": "built",
+      "subject": null,
+      "versioned": "mission.resume@1"
+    },
+    {
+      "args": [],
+      "class": null,
+      "grant": "person",
+      "issue": {
+        "client": "no",
+        "manager": "no",
+        "person": "yes",
+        "program": "no",
+        "rules": "no",
+        "session": "no"
+      },
+      "kind": "control",
+      "major": 1,
+      "name": "mission.end",
+      "reasons": [],
+      "repeat_safe": false,
+      "status": "built",
+      "subject": null,
+      "versioned": "mission.end@1"
+    },
+    {
+      "args": [],
+      "class": null,
+      "grant": "person",
+      "issue": {
+        "client": "no",
+        "manager": "no",
+        "person": "yes",
+        "program": "no",
+        "rules": "no",
+        "session": "no"
+      },
+      "kind": "control",
+      "major": 1,
+      "name": "mission.reopen",
+      "reasons": [],
+      "repeat_safe": false,
+      "status": "built",
+      "subject": null,
+      "versioned": "mission.reopen@1"
+    },
+    {
+      "args": [],
+      "class": null,
+      "grant": "person",
+      "issue": {
+        "client": "no",
+        "manager": "no",
+        "person": "yes",
+        "program": "no",
+        "rules": "no",
+        "session": "no"
+      },
+      "kind": "control",
+      "major": 1,
+      "name": "mission.keep",
+      "reasons": [],
+      "repeat_safe": false,
+      "status": {
+        "not_built": "keeping and splitting missions"
+      },
+      "subject": null,
+      "versioned": "mission.keep@1"
+    },
+    {
+      "args": [
+        "child",
+        "from"
+      ],
+      "class": null,
+      "grant": "person",
+      "issue": {
+        "client": "no",
+        "manager": "no",
+        "person": "yes",
+        "program": "no",
+        "rules": "no",
+        "session": "no"
+      },
+      "kind": "control",
+      "major": 1,
+      "name": "mission.join",
+      "reasons": [],
+      "repeat_safe": false,
+      "status": "built",
+      "subject": null,
+      "versioned": "mission.join@1"
+    },
+    {
+      "args": [
+        "children"
+      ],
+      "class": null,
+      "grant": "person",
+      "issue": {
+        "client": "no",
+        "manager": "no",
+        "person": "yes",
+        "program": "no",
+        "rules": "no",
+        "session": "no"
+      },
+      "kind": "control",
+      "major": 1,
+      "name": "mission.split",
+      "reasons": [],
+      "repeat_safe": false,
+      "status": {
+        "not_built": "keeping and splitting missions"
+      },
+      "subject": null,
+      "versioned": "mission.split@1"
+    },
+    {
+      "args": [
+        "version"
+      ],
+      "class": null,
+      "grant": "person",
+      "issue": {
+        "client": "no",
+        "manager": "no",
+        "person": "yes",
+        "program": "no",
+        "rules": "no",
+        "session": "no"
+      },
+      "kind": "control",
+      "major": 1,
+      "name": "mission.move",
+      "reasons": [],
+      "repeat_safe": false,
+      "status": "built",
+      "subject": null,
+      "versioned": "mission.move@1"
+    },
+    {
+      "args": [
+        "grants"
+      ],
+      "class": null,
+      "grant": "person",
+      "issue": {
+        "client": "no",
+        "manager": "no",
+        "person": "yes",
+        "program": "no",
+        "rules": "no",
+        "session": "no"
+      },
+      "kind": "control",
+      "major": 1,
+      "name": "mission.grants",
+      "reasons": [],
+      "repeat_safe": false,
+      "status": "built",
+      "subject": null,
+      "versioned": "mission.grants@1"
+    },
+    {
+      "args": [
+        "request_id",
+        "definition",
+        "name",
+        "prompt",
+        "start"
+      ],
+      "class": null,
+      "grant": "person",
+      "issue": {
+        "client": {
+          "limited": "under its client grant"
+        },
+        "manager": "no",
+        "person": "yes",
+        "program": "no",
+        "rules": "no",
+        "session": {
+          "limited": "in its own mission, keyed by its session"
+        }
+      },
+      "kind": "request",
+      "major": 1,
+      "name": "mission.create",
+      "reasons": [],
+      "repeat_safe": false,
+      "status": {
+        "not_built": "request keys and the start route"
+      },
+      "subject": null,
+      "versioned": "mission.create@1"
+    },
+    {
+      "args": [
+        "request_id",
+        "command",
+        "args"
+      ],
+      "class": null,
+      "grant": "person",
+      "issue": {
+        "client": {
+          "limited": "under its client grant"
+        },
+        "manager": "no",
+        "person": "yes",
+        "program": "no",
+        "rules": "no",
+        "session": {
+          "limited": "in its own mission, keyed by its session"
+        }
+      },
+      "kind": "request",
+      "major": 1,
+      "name": "mission.command",
+      "reasons": [],
+      "repeat_safe": false,
+      "status": {
+        "not_built": "request keys and the start route"
+      },
+      "subject": null,
+      "versioned": "mission.command@1"
+    },
+    {
+      "args": [
+        "request_id"
+      ],
+      "class": null,
+      "grant": "person",
+      "issue": {
+        "client": {
+          "limited": "under its client grant"
+        },
+        "manager": "no",
+        "person": "yes",
+        "program": "no",
+        "rules": "no",
+        "session": {
+          "limited": "in its own mission, keyed by its session"
+        }
+      },
+      "kind": "request",
+      "major": 1,
+      "name": "request.read",
+      "reasons": [],
+      "repeat_safe": false,
+      "status": {
+        "not_built": "request keys and the start route"
+      },
+      "subject": null,
+      "versioned": "request.read@1"
+    },
+    {
+      "args": [
+        "mission"
+      ],
+      "class": null,
+      "grant": "person",
+      "issue": {
+        "client": {
+          "limited": "under its client grant"
+        },
+        "manager": "no",
+        "person": "yes",
+        "program": "no",
+        "rules": "no",
+        "session": {
+          "limited": "in its own mission, keyed by its session"
+        }
+      },
+      "kind": "request",
+      "major": 1,
+      "name": "run.result",
+      "reasons": [],
+      "repeat_safe": false,
+      "status": {
+        "not_built": "client grants and tokens"
+      },
+      "subject": null,
+      "versioned": "run.result@1"
+    }
+  ],
+  "decision_kinds": [
+    {
+      "choices": [],
+      "kind": "approval",
+      "person_only": false
+    },
+    {
+      "choices": [
+        {
+          "id": "to_person",
+          "person": false,
+          "safe": true
+        }
+      ],
+      "kind": "prompt",
+      "person_only": false
+    },
+    {
+      "choices": [],
+      "kind": "question",
+      "person_only": false
+    },
+    {
+      "choices": [
+        {
+          "id": "acknowledge",
+          "person": false,
+          "safe": true
+        }
+      ],
+      "kind": "notice",
+      "person_only": false
+    },
+    {
+      "choices": [
+        {
+          "id": "wait_for_reset",
+          "person": false,
+          "safe": true
+        },
+        {
+          "id": "switch:<harness>",
+          "person": false,
+          "safe": false
+        },
+        {
+          "id": "stop",
+          "person": false,
+          "safe": true
+        }
+      ],
+      "kind": "limit",
+      "person_only": false
+    },
+    {
+      "choices": [],
+      "kind": "route",
+      "person_only": false
+    },
+    {
+      "choices": [
+        {
+          "id": "it_happened",
+          "person": false,
+          "safe": false
+        },
+        {
+          "id": "it_did_not",
+          "person": true,
+          "safe": false
+        },
+        {
+          "id": "retry",
+          "person": true,
+          "safe": false
+        },
+        {
+          "id": "leave_unknown",
+          "person": false,
+          "safe": true
+        }
+      ],
+      "kind": "uncertain_outcome",
+      "person_only": false
+    },
+    {
+      "choices": [
+        {
+          "id": "retry",
+          "person": true,
+          "safe": false
+        },
+        {
+          "id": "restart_once",
+          "person": true,
+          "safe": false
+        },
+        {
+          "id": "skip_entry",
+          "person": true,
+          "safe": false
+        },
+        {
+          "id": "revert_definition",
+          "person": true,
+          "safe": false
+        },
+        {
+          "id": "leave_stopped",
+          "person": true,
+          "safe": true
+        },
+        {
+          "id": "pause_mission",
+          "person": true,
+          "safe": true
+        },
+        {
+          "id": "end",
+          "person": true,
+          "safe": false
+        }
+      ],
+      "kind": "supervision",
+      "person_only": true
+    },
+    {
+      "choices": [
+        {
+          "id": "apply",
+          "person": true,
+          "safe": false
+        },
+        {
+          "id": "reject",
+          "person": true,
+          "safe": true
+        }
+      ],
+      "kind": "self_change",
+      "person_only": true
+    },
+    {
+      "choices": [
+        {
+          "id": "apply",
+          "person": true,
+          "safe": false
+        },
+        {
+          "id": "reject",
+          "person": true,
+          "safe": true
+        }
+      ],
+      "kind": "grant",
+      "person_only": true
+    },
+    {
+      "choices": [
+        {
+          "id": "<version>",
+          "person": true,
+          "safe": false
+        },
+        {
+          "id": "stay_paused",
+          "person": true,
+          "safe": true
+        }
+      ],
+      "kind": "move",
+      "person_only": true
+    },
+    {
+      "choices": [
+        {
+          "id": "done",
+          "person": true,
+          "safe": false
+        },
+        {
+          "id": "cancel",
+          "person": true,
+          "safe": true
+        }
+      ],
+      "kind": "handoff",
+      "person_only": true
+    },
+    {
+      "choices": [
+        {
+          "id": "apply",
+          "person": true,
+          "safe": false
+        },
+        {
+          "id": "reject",
+          "person": true,
+          "safe": true
+        }
+      ],
+      "kind": "agent_request",
+      "person_only": true
+    },
+    {
+      "choices": [
+        {
+          "id": "apply_over",
+          "person": true,
+          "safe": false
+        },
+        {
+          "id": "keep_current",
+          "person": true,
+          "safe": true
+        }
+      ],
+      "kind": "definition_fork",
+      "person_only": true
+    },
+    {
+      "choices": [
+        {
+          "id": "apply",
+          "person": true,
+          "safe": false
+        },
+        {
+          "id": "remove_program",
+          "person": true,
+          "safe": false
+        },
+        {
+          "id": "wait",
+          "person": true,
+          "safe": true
+        }
+      ],
+      "kind": "engine_upgrade",
+      "person_only": true
+    }
+  ],
+  "entry_kinds": [
+    "child.deadline",
+    "child.exited",
+    "child.joined",
+    "child.left",
+    "child.lost",
+    "child.paused",
+    "child.resumed",
+    "child.stalled",
+    "child.started",
+    "children.idle",
+    "command",
+    "decision.answered",
+    "decision.asked",
+    "decision.expired",
+    "definition.moved",
+    "effect.failed",
+    "effect.ok",
+    "effect.unknown",
+    "grants.changed",
+    "mailbox.overflow",
+    "manager.answered",
+    "message",
+    "mission.ending",
+    "mission.paused",
+    "mission.reopened",
+    "mission.resumed",
+    "mission.started",
+    "timer.fired"
+  ],
+  "issuers": [
+    {
+      "columns": [
+        "person"
+      ],
+      "kind": "person"
+    },
+    {
+      "columns": [
+        "session"
+      ],
+      "kind": "agent"
+    },
+    {
+      "columns": [
+        "client"
+      ],
+      "kind": "client"
+    },
+    {
+      "columns": [
+        "rules",
+        "program",
+        "manager"
+      ],
+      "kind": "program"
+    }
+  ],
+  "outcome_classes": {
+    "admission": [
+      "accepted",
+      "refused",
+      "unreachable",
+      "indeterminate"
+    ],
+    "decision": [
+      "open",
+      "answered",
+      "expired",
+      "withdrawn"
+    ],
+    "effect": [
+      "planned",
+      "started",
+      "ok",
+      "failed",
+      "unknown"
+    ],
+    "entry": [
+      "pending",
+      "done",
+      "dropped"
+    ],
+    "mission": [
+      "finished",
+      "failed",
+      "stopped"
+    ],
+    "waiting": [
+      "waiting_slot",
+      "waiting_claim",
+      "waiting_transfer"
+    ]
+  },
+  "permissions": {
+    "client_ceiling": "reviewed",
+    "default": "ask",
+    "modes": [
+      {
+        "in_lists": true,
+        "mode": "ask",
+        "rank": 0
+      },
+      {
+        "in_lists": true,
+        "mode": "reviewed",
+        "rank": 1
+      },
+      {
+        "in_lists": true,
+        "mode": "full_auto",
+        "rank": 2
+      },
+      {
+        "in_lists": false,
+        "mode": "harness",
+        "rank": 3
+      }
+    ]
+  },
+  "reasons": {
+    "client_refusals": [
+      "grant",
+      "person_only",
+      "invalid",
+      "requirement",
+      "not_found",
+      "ended",
+      "rate",
+      "fuel",
+      "revoked",
+      "expired",
+      "version",
+      "request_reused",
+      "transcript"
+    ],
+    "common": [
+      "grant",
+      "invalid",
+      "reference",
+      "undeclared_command",
+      "unknown_pending",
+      "ending",
+      "paused",
+      "moved",
+      "duplicate",
+      "version",
+      "not_built"
+    ],
+    "kernel": [
+      "grant",
+      "invalid",
+      "reference",
+      "unknown_pending",
+      "ending",
+      "paused",
+      "moved",
+      "duplicate",
+      "name_taken",
+      "ephemeral_done",
+      "cancelled",
+      "interrupted",
+      "unclear",
+      "version",
+      "not_built",
+      "person_only",
+      "revoked",
+      "expired",
+      "request_reused",
+      "client_origin",
+      "not_own"
+    ]
+  },
+  "shapes": {
+    "check_reported": {
+      "at_ms": 1000000,
+      "child": "fix-1",
+      "note": "All tests pass.",
+      "verdict": "passed"
+    },
+    "command_accepted": {
+      "entry": 7,
+      "mission": "mission/m_1",
+      "state": "pending"
+    },
+    "command_request": {
+      "args": {
+        "session": "session/s1",
+        "text": "Continue.",
+        "when": "turn_end"
+      },
+      "command": "session.prompt@1",
+      "request_id": "r-2"
+    },
+    "decision_entry": {
+      "about_once": null,
+      "asked_once": "ask-1",
+      "by": "person",
+      "choice": "yes",
+      "decision": "decision/d_1",
+      "kind": "question",
+      "stage": "person"
+    },
+    "effect_entry": {
+      "command": "session.start",
+      "key": "fx=1:3.0",
+      "once": "attempt-1",
+      "reason": null,
+      "result": {
+        "session": "session/s2"
+      },
+      "settled_at_ms": 1000000
+    },
+    "mission_start_request": {
+      "definition": "core/default.1",
+      "name": "fix-tests",
+      "prompt": {
+        "text": "Fix the failing test."
+      },
+      "request_id": "r-1",
+      "start": {
+        "child": {
+          "name": "fix-1",
+          "template": "fix"
+        },
+        "permissions": [
+          "reviewed",
+          "ask"
+        ],
+        "prompt": {
+          "from": "mission"
+        }
+      }
+    },
+    "request_route": {
+      "effect": {
+        "key": "fx=1:3.0",
+        "reason": null,
+        "result": {
+          "session": "session/s2"
+        },
+        "state": "ok"
+      },
+      "entry": "done",
+      "step": 3
+    },
+    "run_result": {
+      "ended_at": 1000,
+      "final_answer": "Done.",
+      "outcome": "finished",
+      "start": {
+        "reason": null,
+        "state": "ok"
+      },
+      "summary": null
+    }
+  },
+  "vocabulary": 1
+}

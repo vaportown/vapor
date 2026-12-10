@@ -103,7 +103,7 @@ impl MissionRecord {
             revision: 0,
             claim: 1,
             step: 0,
-            definition_hash: "core/default@1".to_owned(),
+            definition_hash: crate::vocabulary::DEFAULT_DEFINITION.to_owned(),
             state: Map::new(),
             grants,
             held,
@@ -169,6 +169,8 @@ pub struct ChildRow {
     /// The start's harness and folder, which a restart carries over.
     pub harness: Option<String>,
     pub cwd: Option<String>,
+    /// The child template it takes when that is not the one its name names.
+    pub template: Option<ChildName>,
 }
 
 /// A child's stay in a mission from a log sequence on, so an event is routed to the
@@ -441,6 +443,24 @@ impl Tables {
         let mission = arrival.mission.clone();
         if self.keys.contains_key(&(mission.clone(), key.clone())) {
             return Accepted::Duplicate;
+        }
+        if let Occurrence::Command { .. } = &arrival.occurrence
+            && let Some(command) = arrival
+                .body
+                .get("intent")
+                .and_then(|v| serde_json::from_value::<crate::effects::Intent>(v.clone()).ok())
+                .map(|i| i.command())
+            && let Err(reason) = crate::vocabulary::admit_body(
+                &arrival.issuer,
+                command,
+                arrival
+                    .body
+                    .get("command")
+                    .and_then(serde_json::Value::as_str),
+                config,
+            )
+        {
+            return Accepted::Refused(reason);
         }
         let lane = arrival.occurrence.lane();
         let kind = arrival.occurrence.kind();

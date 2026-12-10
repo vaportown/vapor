@@ -543,6 +543,7 @@ fn restart(b: &mut Builtin, tables: &Tables, before: ChildRow, now: Now, config:
             window_secs: row.window_secs,
             harness: row.harness.clone(),
             cwd: row.cwd.clone(),
+            template: row.template.clone(),
         },
         prompt: row.prompt.clone(),
         continues: Some(row.child.clone()),
@@ -1411,7 +1412,9 @@ fn plan_one(
             .is_some_and(|r| r.status.live())
     };
     let mut refusal = None;
-    if !permitted(tables, mission, &proposed.origin, &intent, ctx.now.calendar) {
+    if let Err(reason) = crate::vocabulary::admit(&proposed.origin, command, config) {
+        refusal = Some(reason);
+    } else if !permitted(tables, mission, &proposed.origin, &intent, ctx.now.calendar) {
         refusal = Some(Reason::Grant);
     } else if command.start_bearing() && ends_ephemeral && proposed.origin != Origin::Kernel {
         refusal = Some(Reason::EphemeralDone);
@@ -1511,6 +1514,7 @@ fn plan_one(
                 prompt: prompt.clone(),
                 harness: child.harness.clone(),
                 cwd: child.cwd.clone(),
+                template: child.template.clone(),
             });
             tables.put_child(ChildRow {
                 child: session.clone(),
@@ -1687,6 +1691,7 @@ fn carry_out_local(
                 prompt: crate::effects::PromptRef::FromMission,
                 harness: None,
                 cwd: None,
+                template: None,
             });
             Ok(json!({ "mission": id.address() }))
         }

@@ -115,6 +115,9 @@ pub enum IssuerKind {
     Kernel,
     RootRule(String),
     Person,
+    /// A client program, by its own token, outside any wrapped session (inside one,
+    /// a client acts as that session).
+    Client(String),
 }
 
 impl Issuer {
@@ -140,6 +143,7 @@ impl Issuer {
             IssuerKind::Session(s) => Origin::Session(s.clone()),
             IssuerKind::Kernel => Origin::Kernel,
             IssuerKind::RootRule(r) => Origin::RootRule(r.clone()),
+            IssuerKind::Client(c) => Origin::Client(c.clone()),
         }
     }
 }
@@ -169,6 +173,12 @@ impl Admission {
     #[must_use]
     pub fn root_rule(&self, rule: &str) -> Issuer {
         Issuer(IssuerKind::RootRule(rule.to_owned()))
+    }
+
+    /// A client program's own token (`client/<name>`).
+    #[must_use]
+    pub fn client(&self, name: &str) -> Issuer {
+        Issuer(IssuerKind::Client(name.to_owned()))
     }
 }
 
@@ -403,7 +413,7 @@ pub struct Arrival {
 }
 
 /// What accepting an arrival did.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Accepted {
     New(u64),
     /// The same occurrence again: nothing changed.
@@ -418,4 +428,7 @@ pub enum Accepted {
     Dropped(u64),
     /// No such mission.
     NoMission,
+    /// A `command` refused at admission, with its reason: an unknown name or
+    /// version, a command outside its issuer's column, or one not built yet.
+    Refused(crate::effects::Reason),
 }
