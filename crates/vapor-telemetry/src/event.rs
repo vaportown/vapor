@@ -29,10 +29,10 @@ impl App {
 /// How a CLI command ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExitClass {
-    Ok,
-    UserError,
     Error,
+    Ok,
     Panic,
+    UserError,
 }
 
 impl ExitClass {
@@ -67,10 +67,10 @@ impl Harness {
 /// What an update check found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UpdateCheckResult {
-    Current,
-    Available,
     Blocked,
     Error,
+    Current,
+    Available,
 }
 
 impl UpdateCheckResult {
@@ -217,14 +217,14 @@ impl Event {
 /// The properties every event carries.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Context {
-    pub app: App,
-    pub app_version: &'static str,
-    pub build: &'static str,
-    pub channel: &'static str,
-    pub os: &'static str,
-    pub os_version: String,
     pub arch: &'static str,
+    pub channel: &'static str,
     pub install_method: &'static str,
+    pub app: App,
+    pub os: &'static str,
+    pub build: &'static str,
+    pub os_version: String,
+    pub app_version: &'static str,
 }
 
 impl Context {

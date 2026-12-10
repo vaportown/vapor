@@ -115,11 +115,11 @@ pub(crate) async fn fetch(
 }
 
 pub struct SurfaceFeed {
-    frames: mpsc::Receiver<Vec<u8>>,
+    controls: watch::Sender<u64>,
     projection: vapor_tui::surface_feed::SurfaceProjection,
     showing_fallback: bool,
-    controls: watch::Sender<u64>,
     reader: tokio::task::JoinHandle<()>,
+    frames: mpsc::Receiver<Vec<u8>>,
 }
 
 impl SurfaceFeed {

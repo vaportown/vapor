@@ -5,19 +5,19 @@
 // Eject with `vapor plugin eject bonsai-namer` to customize naming rules or leading visuals.
 
 interface NameTaskSignals {
-  terminal_title?: string | null;
+  state?: string;
+  headline?: string;
   prompt?: string;
   cwd?: string;
-  headline?: string;
-  state?: string;
+  terminal_title?: string | null;
 }
 
 interface SessionTask {
-  id: string;
   title?: string;
-  project?: string;
-  cwd?: string;
   provider?: string;
+  project?: string;
+  id: string;
+  cwd?: string;
   facets?: Record<string, any>;
 }
 

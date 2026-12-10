@@ -370,11 +370,11 @@ pub fn blocked_by_unknown(intent: &Intent, row: &EffectRow, config: &Config) -> 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EffectState {
-    Planned,
     Started,
-    Ok,
-    Failed,
+    Planned,
     Unknown,
+    Failed,
+    Ok,
 }
 
 impl EffectState {

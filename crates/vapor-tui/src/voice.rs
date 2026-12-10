@@ -140,10 +140,10 @@ pub fn clean(text: &str) -> String {
 /// What the host offers. The run loop reads these; tests inject them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HostFacts {
-    pub ssh: bool,
-    pub macos: bool,
     pub app: bool,
     pub protocol_ok: bool,
+    pub ssh: bool,
+    pub macos: bool,
 }
 
 /// The one line that says why voice cannot work here. A remote shell is checked first,
@@ -199,27 +199,27 @@ pub fn parse_command(text: &str) -> Option<Result<VoiceCommand, ()>> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VoicePhase {
-    Idle,
-    Arming,
-    Listening,
-    Finishing,
-    Paused,
     Failed(String),
+    Idle,
+    Paused,
+    Arming,
+    Finishing,
+    Listening,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Gesture {
-    Toggle,
-    F2Hold,
     SpaceHold,
+    F2Hold,
     SpaceTap,
+    Toggle,
 }
 
 /// A request for the recorder, or an action for the run loop.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VoiceOut {
-    Start,
     Finish,
+    Start,
     Cancel,
     Action(Box<TuiAction>),
 }

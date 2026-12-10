@@ -28,7 +28,14 @@ pub struct RenderRequest {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum RenderAction {
-    WorkspacePages,
+    SessionSlots {
+        slots: Vec<String>,
+        rows: Vec<(String, Value)>,
+    },
+    Page {
+        page: String,
+        state: Value,
+    },
     WorkspacePage {
         id: String,
         owner: Option<String>,
@@ -37,20 +44,13 @@ pub enum RenderAction {
     Icon {
         seed: String,
     },
-    Name {
-        context: Value,
-    },
-    Page {
-        page: String,
-        state: Value,
-    },
-    SessionSlots {
-        slots: Vec<String>,
-        rows: Vec<(String, Value)>,
-    },
     Slots {
         slot: String,
         rows: Vec<(Value, ViewNode)>,
+    },
+    WorkspacePages,
+    Name {
+        context: Value,
     },
 }
 pub fn session_slots(

@@ -45,20 +45,20 @@ const TERMINAL_DIMS: [(u16, u16); 13] = [
 ];
 
 struct SeedChaosStats {
+    saw_unicode_mode: bool,
+    captured_frames: Vec<(Buffer, Option<String>)>,
+    saw_limited_account: bool,
+    saw_vertical_split: bool,
     swaps_committed: u64,
     lease_expirations: u64,
-    saw_limited_account: bool,
-    saw_ready_account: bool,
-    saw_earned_reset: bool,
-    saw_open_reset_action: bool,
-    saw_probe_action: bool,
-    saw_kitty_overlay: bool,
-    saw_unicode_mode: bool,
-    saw_tiny_frame: bool,
-    saw_horizontal_split: bool,
-    saw_vertical_split: bool,
     saw_sessions_pane: bool,
-    captured_frames: Vec<(Buffer, Option<String>)>,
+    saw_tiny_frame: bool,
+    saw_open_reset_action: bool,
+    saw_ready_account: bool,
+    saw_probe_action: bool,
+    saw_horizontal_split: bool,
+    saw_earned_reset: bool,
+    saw_kitty_overlay: bool,
 }
 
 fn header_row_text(buf: &Buffer) -> String {

@@ -241,10 +241,10 @@ impl Status {
 /// re-founding may bring.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Via {
-    Genesis,
-    Code,
     Qr,
+    Genesis,
     Recovery,
+    Code,
 }
 
 impl Via {

@@ -265,18 +265,18 @@ impl LaunchQuestion for AccountCopyQuestion {
 /// after a person has typed.
 #[derive(Debug)]
 pub struct LaunchAnswerer<Q> {
-    enabled: bool,
-    pace: Pace,
+    reading: Option<Q>,
+    answered: bool,
+    last_sent: Option<Instant>,
     allowed_folders: Vec<String>,
     started: Instant,
-    first_seen: Option<Instant>,
-    reading: Option<Q>,
-    reading_since: Instant,
-    acted_on: Option<Q>,
-    last_sent: Option<Instant>,
+    enabled: bool,
     moves: u32,
-    answered: bool,
+    reading_since: Instant,
+    first_seen: Option<Instant>,
     left: Option<LeftToPerson>,
+    acted_on: Option<Q>,
+    pace: Pace,
 }
 
 /// Answers the folder question a client asks at launch.

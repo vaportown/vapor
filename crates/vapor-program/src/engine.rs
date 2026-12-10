@@ -298,18 +298,18 @@ enum Mode {
 /// backstop. It is never switched off: every poll reads the backstop, and once any limit
 /// fires every later poll stops the run again.
 struct Gauge {
-    limit: u32,
-    cpu_limit: Option<Duration>,
-    clock: CpuClock,
-    heap: Rc<HeapMeter>,
-    mode: Cell<Mode>,
+    host_over: Cell<bool>,
+    backstop: Cell<bool>,
     polls: Cell<u32>,
+    cpu_limit: Option<Duration>,
     host_polls: Cell<u32>,
+    heap: Rc<HeapMeter>,
+    clock: CpuClock,
+    mode: Cell<Mode>,
+    limit: u32,
+    memory_stop: Cell<bool>,
     cpu_start: Option<Duration>,
     over_limit: Cell<bool>,
-    host_over: Cell<bool>,
-    memory_stop: Cell<bool>,
-    backstop: Cell<bool>,
 }
 
 impl Gauge {

@@ -720,9 +720,9 @@ struct ParsedUsageWindows {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum UsageSection {
-    FiveHour,
     WeeklyAll,
     WeeklyModel(&'static str),
+    FiveHour,
     Other,
 }
 

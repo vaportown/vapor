@@ -20,10 +20,10 @@ use std::{
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(tag = "kind", content = "text", rename_all = "lowercase")]
 pub enum SpeechEvent {
-    Recording(String),
-    Preview(String),
     Final(String),
     Error(String),
+    Preview(String),
+    Recording(String),
 }
 
 /// How long a helper whose input was closed may take to finish before it is killed. Closing
@@ -90,10 +90,10 @@ const CLOSED: &str = "The recorder closed before returning a transcript.";
 const LINE_CAP: u64 = 1024 * 1024;
 
 pub(crate) struct Dictation {
-    child: Option<Child>,
-    reaper: Sender<Child>,
-    input: Option<ChildStdin>,
     events: Receiver<SpeechEvent>,
+    child: Option<Child>,
+    input: Option<ChildStdin>,
+    reaper: Sender<Child>,
 }
 
 impl Dictation {
@@ -231,8 +231,8 @@ type Launcher = Box<dyn Fn() -> Result<Command, String>>;
 /// Runs the voice machine's requests against the helper. Tests give it a fake helper.
 pub(crate) struct VoiceDriver {
     reaper: RecorderReaper,
-    capture: Option<Dictation>,
     launch: Launcher,
+    capture: Option<Dictation>,
     polite: Duration,
 }
 

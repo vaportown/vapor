@@ -791,11 +791,11 @@ fn verify_account_stable(before: &AccountIdentity, after: &AccountIdentity) -> R
 }
 
 struct AppServerClient {
-    child: Child,
-    stdin: Option<ChildStdin>,
+    auth_revision: u64,
     lines_rx: Receiver<io::Result<Option<String>>>,
     next_id: u64,
-    auth_revision: u64,
+    stdin: Option<ChildStdin>,
+    child: Child,
 }
 
 impl AppServerClient {

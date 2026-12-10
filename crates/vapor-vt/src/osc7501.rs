@@ -38,11 +38,11 @@ pub const CAPABILITY_REPLY: &str =
 /// Program Status Protocol (`OSC 7501`) status values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ProgramStatus {
-    Idle,
-    Working,
     Blocked,
-    Done,
     Error,
+    Idle,
+    Done,
+    Working,
 }
 
 impl ProgramStatus {

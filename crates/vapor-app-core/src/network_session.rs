@@ -156,11 +156,11 @@ pub async fn paired_request(
 
 #[derive(uniffi::Object)]
 pub struct SurfaceSession {
-    endpoint: Arc<Endpoint>,
-    stop: watch::Sender<bool>,
     refresh: watch::Sender<u64>,
-    authorization: watch::Receiver<u16>,
+    stop: watch::Sender<bool>,
     messages: Mutex<mpsc::Receiver<String>>,
+    endpoint: Arc<Endpoint>,
+    authorization: watch::Receiver<u16>,
 }
 
 #[uniffi::export]

@@ -67,10 +67,10 @@ impl Verdict {
 /// Why a judge's output was not a verdict.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VerdictError {
-    NoJson,
     Malformed(String),
     UnknownDecision(String),
     EmptyRationale,
+    NoJson,
 }
 
 impl std::fmt::Display for VerdictError {

@@ -167,8 +167,8 @@ mod tests {
     #[derive(Clone, Default)]
     struct Gated {
         started: Arc<AtomicUsize>,
-        running: Arc<AtomicUsize>,
         most_at_once: Arc<AtomicUsize>,
+        running: Arc<AtomicUsize>,
         gate: Arc<SemaphoreGate>,
     }
 

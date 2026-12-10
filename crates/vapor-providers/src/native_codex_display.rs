@@ -31,12 +31,12 @@ impl ProfileStamp {
 }
 
 pub struct NativeCodexDisplay {
-    id: AccountId,
     profile: PathBuf,
-    stamp: ProfileStamp,
-    email: String,
-    plan: Option<String>,
     observed: u64,
+    id: AccountId,
+    plan: Option<String>,
+    email: String,
+    stamp: ProfileStamp,
 }
 impl NativeCodexDisplay {
     pub(crate) fn capture(

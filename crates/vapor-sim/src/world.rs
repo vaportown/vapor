@@ -34,19 +34,19 @@ const FIVE_H_SECS: u64 = 18_000;
 /// Summary report produced by a deterministic simulation run.
 #[derive(Debug, Clone)]
 pub struct SimReport {
-    pub seed: u64,
-    pub ticks: usize,
-    pub final_now_secs: u64,
+    pub total_lease_expirations: u64,
     pub total_events: usize,
-    pub total_swaps_committed: u64,
     pub total_withdrawals: u64,
-    pub total_typed_replacements_kept: u64,
+    pub total_network_drops: u64,
+    pub final_now_secs: u64,
     pub total_prompts_queued: u64,
+    pub total_swaps_committed: u64,
+    pub total_typed_replacements_kept: u64,
+    pub ticks: usize,
     pub total_prompts_delivered: u64,
     pub total_vt_limits_detected: u64,
-    pub total_network_drops: u64,
-    pub total_lease_expirations: u64,
     pub session_traces: BTreeMap<SessionId, Vec<TraceEvent>>,
+    pub seed: u64,
 }
 
 impl SimReport {
@@ -62,40 +62,40 @@ impl SimReport {
 }
 
 struct SimSession {
-    session_id: SessionId,
+    traces: Vec<TraceEvent>,
     host_id: HostId,
+    next_prompt_seq: u64,
+    transcript_bytes: u64,
+    replacement_screen: Option<VtScreen>,
+    session_id: SessionId,
+    next_handoff_seq: u64,
     provider: ProviderKind,
     tier: ModelTier,
+    typed_tokens: BTreeSet<LeaseToken>,
+    last_swap_epoch: SwapEpoch,
     rotation: InPlaceRotation,
     screen: VtScreen,
-    replacement_screen: Option<VtScreen>,
-    transcript_bytes: u64,
     pending_lease_exclude: Option<Vec<AccountId>>,
-    typed_tokens: BTreeSet<LeaseToken>,
     expected_queued_ids: Vec<String>,
-    last_swap_epoch: SwapEpoch,
-    traces: Vec<TraceEvent>,
-    next_prompt_seq: u64,
-    next_handoff_seq: u64,
 }
 
 /// Multi-host deterministic simulation world sharing one `PoolLedger`.
 pub struct SimWorld {
-    seed: u64,
-    clock: SimClock,
-    faults: FaultInjector,
-    ledger: PoolLedger,
-    policy: RoutingPolicy,
     sessions: Vec<SimSession>,
-    ticks_executed: usize,
-    total_swaps_committed: u64,
-    total_withdrawals: u64,
+    faults: FaultInjector,
+    clock: SimClock,
     total_typed_replacements_kept: u64,
-    total_prompts_queued: u64,
-    total_prompts_delivered: u64,
-    total_vt_limits_detected: u64,
-    total_network_drops: u64,
+    ledger: PoolLedger,
     total_lease_expirations: u64,
+    total_vt_limits_detected: u64,
+    total_withdrawals: u64,
+    seed: u64,
+    ticks_executed: usize,
+    total_network_drops: u64,
+    total_prompts_delivered: u64,
+    total_swaps_committed: u64,
+    policy: RoutingPolicy,
+    total_prompts_queued: u64,
 }
 
 impl SimWorld {

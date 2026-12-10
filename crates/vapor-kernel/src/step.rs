@@ -183,10 +183,10 @@ impl Handler {
 /// effect with the stage that asked for it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HandlerOutput {
-    pub state: Option<Value>,
     pub effects: Vec<(Handler, Request)>,
-    pub note: String,
     pub handler: String,
+    pub note: String,
+    pub state: Option<Value>,
 }
 
 /// The seam for stages 2 to 4: the rule interpreter, the program worker, and the
@@ -247,9 +247,9 @@ impl Proposed {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum StatusChange {
     Pause(PauseReason),
-    Resume,
-    BeginEnd(Outcome),
     Reopen,
+    BeginEnd(Outcome),
+    Resume,
 }
 
 /// A child row as the step read it and as it writes it.
@@ -283,19 +283,19 @@ struct Builtin {
 /// [`prepare`] makes one and nothing changes it before [`commit`].
 #[derive(Debug, Clone)]
 pub struct Prepared {
-    mission: MissionId,
-    entry_seq: u64,
-    entry_count: u64,
-    revision: u64,
-    claim: u64,
-    step: u64,
-    input: StepInput,
-    output_state: Option<Value>,
     handler: String,
-    effects: Vec<(EffectKey, Proposed)>,
-    digests: Vec<String>,
-    builtin: Builtin,
+    claim: u64,
     abort: Option<String>,
+    step: u64,
+    output_state: Option<Value>,
+    digests: Vec<String>,
+    entry_seq: u64,
+    input: StepInput,
+    mission: MissionId,
+    effects: Vec<(EffectKey, Proposed)>,
+    revision: u64,
+    builtin: Builtin,
+    entry_count: u64,
 }
 
 impl Prepared {

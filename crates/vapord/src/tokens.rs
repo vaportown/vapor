@@ -87,8 +87,8 @@ const MAX_UNLOGGED: usize = 256;
 
 #[derive(Default)]
 struct Tokens {
-    by_id: HashMap<String, Entry>,
     pairs: HashMap<String, Pair>,
+    by_id: HashMap<String, Entry>,
     clock: u64,
     unlogged: VecDeque<(String, String, Unlogged)>,
 }

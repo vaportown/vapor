@@ -181,6 +181,60 @@ Not modelled:
 - a device kept out of a removal's cascade, a replaced device, and re-founding (carrying claims across a re-founding is not settled);
 - liveness.
 
+### 7. The carry across a forced move (`MissionCarry.tla`)
+
+Host A holds a kept mission. The person forces it to host B, and may force it again, from B to host C, before the first move has settled. A forced-away host does not know of the force at once. It may go on acting until it learns of the force or its lease ends; after that it only reports. The model checks one part at a time: a timer whose firing plans an outside effect, or one question the person answers. The two parts share no guard except a clean park, so checking each alone is sound, and running them together multiplies the states.
+
+**What crosses.** The holder pushes carries (snapshots of the timer, the effect rows, and the question) and intents (one per started effect, with its one result) to the relay. The relay accepts an owned row only from the head's holder; at a stale claim it accepts only result reports and late reports. A force names the newest carry the relay holds, and the new holder imports it with the intents of every claim from that carry's claim to the forced claim:
+- an intent with a result gives that result;
+- an intent without a result gives `unknown`;
+- a carried planned row with no intent gives `unknown`, unless a clean park by the forced host, recorded after the carry, says nothing changed since. A planned row kept that way is re-keyed to the new holder's claim.
+
+**On the new holder.**
+- Until every earlier holder's lease has ended, the new holder takes only answers and the person's acts. A park ends the parked holder's own lease term, and no other.
+- A timer that came due while another holder's lease ran, up to the latest lease end of every holder since the fenced carry, may have fired there. The new holder fires it only after the person's `run_now`.
+- A carried open answer is put to the person only when the relay served it to an earlier holder during that holder's lease, and the step on it would start an outside effect or reach a child. Otherwise it is applied without asking: the old holder's local state is thrown away, so a second application changes nothing outside. The relay serves no new entry to a forced-away host.
+- An unknown row is resolved by its intent's result under any claim, or by the person. While a row is unknown, no other row for the same effect starts.
+
+The header lists the assumptions; each is assumed, not proved. The one tying the model to the lease model is one holder: a forced-away host stops acting by its lease end, and the new holder starts unattended work only after that end. That needs clocks that do not stop unannounced. With a clock that froze and was not corrected, a double run within the lease model's stated overlap remains possible. For two forces, the model also assumes that the second force's stamp covers the first holder's lease.
+
+| Invariant | What it says | Liars |
+| --- | --- | --- |
+| `NoDoubleEffect` | The effect is carried out at most once, plus the person's explicit retries and `run_now` confirmations | a carried timer fired inside another holder's window without asking; a carried planned row kept planned without a park; an effect started while another row for it is unknown; a forced-away host acting after its lease end; a parked holder's stamp replacing every earlier holder's lease term; a timer window ending at the last holder's lease end |
+| `NothingLostSilently` | An import never drops a row an old holder planned, started, or recorded at the relay | a carried planned row dropped; only the forced claim's intents read after a second force |
+| `ResultNotLost` | A result a host observed stays at the relay, or with a host that will report it | a forced-away host's late reports thrown away |
+| `NoStaleWrite` | The relay accepts nothing a forced-away host writes after the force, except result and late reports | a carry accepted from a forced-away host; an intent accepted at a stale claim |
+| `NoStaleEffect` | No effect starts under a key of another claim | a re-kept planned row keeping the old holder's key |
+| `AnswerOnce` | An outward step on the answer runs at most once, plus the person's confirmations | the answer applied to a question that is not open; the new holder never asking; asking only about an answer served after the fenced carry; the relay serving a forced-away host |
+| `ImportAsFenced` | The new holder imports exactly the carry the force names, no newer and no older | a late carry accepted and imported; an older carry imported |
+
+`ResultNotLost` checks that a result is kept until the relay holds it. That the holder then resolves its unknown row from it is liveness, which only the witness for a late report shows.
+
+Each `MissionCarryWitness*.cfg` names a run that must be reachable, so each must fail its witness:
+- a second force after which the last holder carries the effect out;
+- an imported unknown resolved by the old holder's late report;
+- the effect carried out twice, the second time on the person's `run_now`;
+- the new holder firing the timer without asking;
+- a carried planned row imported unknown;
+- a carried planned row kept by a clean park, re-keyed, and carried out by the new holder;
+- a forced-away host's intent refused and kept for a late report;
+- the import of a carry the old holder pushed;
+- the answer applied on the old holder before it learned of the force;
+- the answer applied on the new holder after the person confirmed it;
+- an old holder that never pulled the answer, and the new holder applying it without asking;
+- an old holder that pulled the answer whose step is not outward, and the new holder applying it without asking.
+
+Bounds:
+
+| Configuration | Part | Forced moves | Carries pushed |
+| --- | --- | --- | --- |
+| `MissionCarry.cfg` | the timer | one | two |
+| `MissionCarrySecondForce.cfg` | the timer | two | none |
+| `MissionCarrySecondForcePush.cfg` | the timer | two | one |
+| `MissionCarryAnswer.cfg` | the question | two | two |
+
+Not modelled: an orderly move, a host's return, crashes (they are in the step model), more than one effect or question, and liveness. A person at the old host's keyboard may act there after its lease; that is the person's own double act, and the model blocks it. Two parts are left for the next module: a displaced holder's late reports applied as one batch, so that a step depending on an earlier result waits for the batch to end, and a child's start in flight on the old host.
+
 ## Running locally
 
 ### Trace validator
