@@ -134,7 +134,7 @@ jobs:
           if-no-files-found: error
 
   apple-consumer:
-    name: Run the Apple archive with macOS 15 system SQLite
+    name: Run the Apple archive on macOS 15
     needs: build
     runs-on: macos-15
     timeout-minutes: 5

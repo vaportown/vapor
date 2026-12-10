@@ -8,6 +8,7 @@
 #![cfg(target_env = "musl")]
 
 use rusqlite::ffi;
+use vapor_os::rusqlite;
 use vapor_store::sqlite_alloc::{MI_OPTION_ARENA_EAGER_COMMIT, MIMALLOC_VERSION};
 use vapor_store::sqlite_ffi::{SqlVal, SqliteConn};
 
