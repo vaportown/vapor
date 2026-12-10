@@ -946,10 +946,15 @@ async fn meta(
         });
     }
     if rule != HostRule::Remote {
-        meta.features.push(vapor_events::Feature {
-            name: vapor_proto::dispatch::MODEL_SELECTION_FEATURE.into(),
-            levels: Vec::new(),
-        });
+        for name in [
+            vapor_proto::dispatch::MODEL_SELECTION_FEATURE,
+            vapor_proto::chapters::FEATURE,
+        ] {
+            meta.features.push(vapor_events::Feature {
+                name: name.into(),
+                levels: Vec::new(),
+            });
+        }
     }
     for spec in &mut meta.event_types {
         spec.emitted = state.records_event_type(&spec.name);

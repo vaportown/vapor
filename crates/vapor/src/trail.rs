@@ -441,6 +441,7 @@ impl Observation {
 
 pub(crate) struct Tracker {
     previous: Option<Observation>,
+    native_conversation: Option<String>,
     first_payer: Option<(vapor_proto::LeaseToken, String, bool)>,
     executable: std::path::PathBuf,
 }
@@ -449,9 +450,14 @@ impl Tracker {
     pub fn new() -> Option<Self> {
         Some(Self {
             previous: None,
+            native_conversation: None,
             first_payer: None,
             executable: vapor_providers::trail::executable_path().ok()?,
         })
+    }
+
+    pub fn take_native_conversation(&mut self) -> Option<String> {
+        self.native_conversation.take()
     }
 
     /// Observe both ends. Nothing before the first sample, after a swap, or on a
@@ -466,6 +472,7 @@ impl Tracker {
         if let Some(home) = std::env::var_os("HOME") {
             source.record_mission_source(std::path::Path::new(&home), token);
         }
+        self.native_conversation = None;
         let previous = self.previous.take();
         let Some(binding) = transport.trail_binding(token) else {
             return;
@@ -483,6 +490,9 @@ impl Tracker {
         let Some(receipt) = source.receipt_source() else {
             return;
         };
+        // The child owns the unique writable transcript in this lease's profile.
+        // Knowing which conversation to open needs no cost or funding inference.
+        self.native_conversation = Some(receipt.0.clone());
         let Ok(now) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) else {
             return;
         };

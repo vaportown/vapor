@@ -1131,6 +1131,7 @@ USAGE:
   vapor dispatch [--host <host-id>] [--project <p>] [--cwd <dir>] [--provider <claude|codex|agy>] <prompt...>
   vapor guide                             Print the reference for agents in a Vapor session
   vapor history prompts --query-stdin     Search private prompts on this host
+  vapor history chapters --query-stdin    Read chapters for a local session
   vapor routing --help                    Choose models for your work
   vapor mission --help                    Create and steer a project Mission
   vapor event ls | show | tail | types    Read what happened on this host, in order

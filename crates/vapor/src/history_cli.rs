@@ -20,7 +20,7 @@ fn input(cap: u64) -> Result<Vec<u8>, String> {
 }
 
 pub(crate) async fn run(args: &[String]) -> Result<i32, String> {
-    let usage = "usage: vapor history prompts --query-stdin | (plan|apply) --batch-stdin | forget SESSION_ID";
+    let usage = "usage: vapor history (prompts|chapters) --query-stdin | (plan|apply) --batch-stdin | forget SESSION_ID";
     let args: Vec<_> = args.iter().map(String::as_str).collect();
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
@@ -40,12 +40,20 @@ pub(crate) async fn run(args: &[String]) -> Result<i32, String> {
     let client = VaporClient::new(DEFAULT_DAEMON_URL, None)?;
     let person = || crate::trigger_cli::write_token(true, None, None, Some(&home));
     let answer = match args.as_slice() {
-        ["prompts", "--query-stdin"] => {
+        [mode @ ("prompts" | "chapters"), "--query-stdin"] => {
             let request: serde_json::Value =
                 serde_json::from_slice(&input(8192)?).map_err(|_| "Invalid history query")?;
-            let parsed: history::Query =
-                serde_json::from_value(request.clone()).map_err(|_| "Invalid history query")?;
-            parsed.validate().map_err(|_| "Invalid history query")?;
+            if *mode == "chapters" {
+                let query: vapor_proto::chapters::ChapterQuery =
+                    serde_json::from_value(request.clone()).map_err(|_| "Invalid chapter query")?;
+                if !query.valid() {
+                    return Err("Invalid chapter query".into());
+                }
+            } else {
+                let parsed: history::Query =
+                    serde_json::from_value(request.clone()).map_err(|_| "Invalid history query")?;
+                parsed.validate().map_err(|_| "Invalid history query")?;
+            }
             let mut pairs = Vec::new();
             for (k, v) in request.as_object().ok_or("Invalid history query")? {
                 if v.is_null() {
@@ -61,7 +69,7 @@ pub(crate) async fn run(args: &[String]) -> Result<i32, String> {
             client
                 .actor_request(
                     "GET",
-                    &format!("/v1/history/prompts?{}", pairs.join("&")),
+                    &format!("/v1/history/{mode}?{}", pairs.join("&")),
                     None,
                     None,
                     None,

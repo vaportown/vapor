@@ -1,0 +1,423 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+//! A person opens one task's verified chronological chapter projection.
+
+use super::{Origin, refusal};
+use crate::trail::revisions::{SourceRevision, pipe, verify};
+use crate::{events_v2::Guard, state::DaemonState};
+use axum::{
+    Extension, Json,
+    extract::{Query, State},
+    http::{HeaderMap, StatusCode, header},
+    response::{IntoResponse, Response},
+};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use sha2::{Digest, Sha256};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+use vapor_proto::chapters::ChapterQuery;
+use vapor_search::{SearchIndex, history};
+use vapor_store::ChapterBinding;
+
+const MAX_BYTES: u64 = 4 * 1024 * 1024;
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Turn {
+    turn: u32,
+    exchange_id: String,
+    summary: String,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Chapter {
+    first_turn: u32,
+    last_turn: u32,
+    summary: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    turns: Option<Vec<Turn>>,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Reader {
+    source: String,
+    chapters: Vec<Chapter>,
+    latest_turn: Option<Turn>,
+    pending_from: Option<u32>,
+}
+
+#[derive(Serialize)]
+struct Report {
+    state: &'static str,
+    host_id: String,
+    task_id: String,
+    session_id: Option<String>,
+    trail_session_id: String,
+    #[serde(flatten)]
+    reader: Reader,
+}
+
+fn track(home: &Path, binding: &ChapterBinding) -> Option<String> {
+    let native = binding.native.as_deref();
+    let mut bound: Option<(String, String)> =
+        native.map(|id| (binding.provider.clone(), id.to_owned()));
+    if let Some(wrapper) = binding
+        .wrapper
+        .as_deref()
+        .filter(|s| s.starts_with("mission-"))
+    {
+        let sources = vapor_providers::mission_receipts::sources(home, wrapper).ok()??;
+        if sources.is_empty() {
+            return None;
+        }
+        for (_, source) in sources {
+            if source.harness != binding.provider {
+                return None;
+            }
+            if bound
+                .as_ref()
+                .is_some_and(|(p, id)| p != &source.harness || id != &source.id)
+            {
+                return None;
+            }
+            bound = Some((source.harness, source.id));
+        }
+    }
+    let (provider, native) = bound?;
+    if !matches!(provider.as_str(), "claude" | "codex" | "antigravity")
+        || !vapor_proto::is_conversation_id(&native)
+    {
+        return None;
+    }
+    let hash = Sha256::digest(format!("{provider}:{native}").as_bytes());
+    let hex = format!("{hash:x}");
+    Some(format!("{provider}:{}", &hex[..24]))
+}
+
+#[derive(Serialize)]
+struct TrailDigest {
+    turn: u64,
+    exchange_id: String,
+    revision: u32,
+    previous_revision: u32,
+    starts_chapter: bool,
+    turn_summary: String,
+    chapter_summary: String,
+}
+
+struct Lane {
+    key: Vec<SourceRevision>,
+    exclusions: bool,
+    input: Option<Vec<u8>>,
+}
+
+async fn lane(path: PathBuf, host: String, sid: String) -> Result<Option<Lane>, ()> {
+    crate::blocking::run(move || {
+        if !path.try_exists().map_err(|_| ())? {
+            return Ok(Some(Lane {
+                key: vec![],
+                exclusions: false,
+                input: None,
+            }));
+        }
+        let db = SearchIndex::open_history(&path, false).map_err(|_| ())?;
+        let Some(rows) = db.digest_lane(&host, &sid).map_err(|_| ())? else {
+            return Ok(None);
+        };
+        let exclusions = db
+            .history_session_has_exclusions(&host, &sid)
+            .map_err(|_| ())?;
+        if exclusions && rows.is_empty() {
+            return Ok(None);
+        }
+        let mut key = Vec::with_capacity(rows.len());
+        let mut digests = Vec::with_capacity(rows.len());
+        for row in rows {
+            key.push(SourceRevision {
+                exchange_id: row.exchange_id.clone(),
+                expected_revision: row.source_revision,
+                digest_revision: row.revision,
+            });
+            digests.push(TrailDigest {
+                turn: row.turn,
+                exchange_id: row.exchange_id,
+                revision: u32::try_from(row.revision).map_err(|_| ())?,
+                previous_revision: u32::try_from(row.previous_revision).map_err(|_| ())?,
+                starts_chapter: row.starts_chapter,
+                turn_summary: row.short_turn,
+                chapter_summary: row.chapter_so_far,
+            });
+        }
+        let input = if digests.is_empty() {
+            None
+        } else {
+            let bytes =
+                serde_json::to_vec(&json!({"finished_turns": digests.len(), "digests": digests}))
+                    .map_err(|_| ())?;
+            if bytes.len() as u64 > MAX_BYTES {
+                return Err(());
+            }
+            Some(bytes)
+        };
+        Ok(Some(Lane {
+            key,
+            exclusions,
+            input,
+        }))
+    })
+    .await
+    .map_err(|_| ())?
+}
+
+async fn project(bin: &Path, sid: &str, lane: &Lane, expand: Option<u32>) -> Option<Reader> {
+    let mut cmd = tokio::process::Command::new(bin);
+    cmd.args(["chapters", "--from-session", sid]);
+    if lane.input.is_some() {
+        cmd.arg("--verify-digests");
+    }
+    if let Some(n) = expand {
+        cmd.args(["--expand", &n.to_string()]);
+    }
+    let data = pipe(cmd, lane.input.as_deref(), MAX_BYTES).await?;
+    let reader = serde_json::from_slice::<Reader>(&data).ok()?;
+    (reader.source
+        == if lane.input.is_some() {
+            "supplied_digests"
+        } else {
+            "indexed_activity"
+        })
+    .then_some(reader)
+}
+
+fn unavailable(reason: &str) -> Response {
+    (
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(json!({"state":"unavailable","reason":reason})),
+    )
+        .into_response()
+}
+
+async fn binding(
+    state: &DaemonState,
+    query: &ChapterQuery,
+) -> Result<Option<(ChapterBinding, String)>, ()> {
+    let host = state.host_id().0.clone();
+    let db = state.vapor_store().map_err(|_| ())?;
+    let task_id = query.task_id.clone();
+    let home = state.effective_home_dir();
+    crate::blocking::run(move || {
+        let Some(row) = db.task_chapter_binding(&host, &task_id).map_err(|_| ())? else {
+            return Ok(None);
+        };
+        Ok(track(&home, &row).map(|sid| (row, sid)))
+    })
+    .await
+    .map_err(|_| ())?
+}
+
+// spec[impl session.timeline.not-stored]
+pub(super) async fn read(
+    State(state): State<DaemonState>,
+    Extension(guard): Extension<Arc<Guard>>,
+    peer: Origin,
+    headers: HeaderMap,
+    Query(query): Query<ChapterQuery>,
+) -> Response {
+    if let Some(denied) = refusal(&state, &guard, &headers, peer) {
+        return denied;
+    }
+    if !query.valid() {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    if query.host_id != state.host_id().0 {
+        return unavailable("scope_changed");
+    }
+    let selected = match binding(&state, &query).await {
+        Ok(Some(v)) => v,
+        Ok(None) => return unavailable("source_unavailable"),
+        Err(()) => return unavailable("host_unavailable"),
+    };
+    if query
+        .session_id
+        .as_ref()
+        .is_some_and(|observed| selected.0.wrapper.as_ref() != Some(observed))
+    {
+        return unavailable("scope_changed");
+    }
+    let Some(dir) = state.database_path().map(|db| history::path(&db)) else {
+        return unavailable("host_unavailable");
+    };
+    let read_lane = || lane(dir.clone(), query.host_id.clone(), selected.1.clone());
+    let snapshot = match read_lane().await {
+        Ok(Some(v)) => v,
+        Ok(None) => return unavailable("withheld"),
+        Err(()) => return unavailable("host_unavailable"),
+    };
+    let Some(bin) = crate::trail::executable() else {
+        return unavailable("reader_unavailable");
+    };
+    let Some(mut reader) = project(&bin, &selected.1, &snapshot, query.expand).await else {
+        return unavailable("source_unavailable");
+    };
+    if snapshot.exclusions {
+        reader.pending_from = None;
+    }
+    for chapter in &mut reader.chapters {
+        if !redact(&state, &mut chapter.summary).await {
+            return unavailable("withheld");
+        }
+        for turn in chapter.turns.iter_mut().flatten() {
+            if !redact(&state, &mut turn.summary).await {
+                return unavailable("withheld");
+            }
+        }
+    }
+    if let Some(latest) = &mut reader.latest_turn
+        && !redact(&state, &mut latest.summary).await
+    {
+        return unavailable("withheld");
+    }
+    if !verify(&bin, &selected.1, &snapshot.key).await {
+        return unavailable("source_unavailable");
+    }
+    if !matches!(binding(&state,&query).await,Ok(Some(ref now)) if now==&selected) {
+        return unavailable("scope_changed");
+    }
+    if !matches!(read_lane().await,Ok(Some(ref now)) if now.key==snapshot.key && now.exclusions==snapshot.exclusions)
+    {
+        return unavailable("scope_changed");
+    }
+    let report = Report {
+        state: "ready",
+        host_id: query.host_id,
+        task_id: query.task_id,
+        session_id: selected.0.wrapper,
+        trail_session_id: selected.1,
+        reader,
+    };
+    ([(header::CACHE_CONTROL, "no-store")], Json(report)).into_response()
+}
+
+async fn redact(state: &DaemonState, text: &mut String) -> bool {
+    match state
+        .checked_name_text(history::scrub(&std::mem::take(text)))
+        .await
+    {
+        Ok(clean) => {
+            *text = clean;
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{
+        body::{Body, to_bytes},
+        http::Request,
+    };
+    use tower::ServiceExt;
+    use vapor_core::RoutingPolicy;
+    use vapor_proto::LeaseToken;
+    use vapor_providers::mission_receipts::{self, Source};
+
+    #[test]
+    fn a_mission_resolves_only_when_all_segments_agree_with_its_current_task() {
+        let tmp = tempfile::tempdir().unwrap();
+        let id = "00000000-0000-4000-8000-000000000001".to_owned();
+        let run = format!("mission-{}", "1".repeat(32));
+        let mut binding = ChapterBinding {
+            provider: "claude".into(),
+            wrapper: Some(run.clone()),
+            native: None,
+        };
+        let mut source = Source {
+            harness: "codex".into(),
+            id: id.clone(),
+            path: tmp.path().join("synthetic.jsonl"),
+        };
+        assert!(track(tmp.path(), &binding).is_none());
+        mission_receipts::prepare(tmp.path(), &run).unwrap();
+        mission_receipts::start_segment(tmp.path(), &run, LeaseToken(1)).unwrap();
+        mission_receipts::observe(tmp.path(), &run, LeaseToken(1), &source).unwrap();
+        assert!(track(tmp.path(), &binding).is_none());
+        binding.provider = "codex".into();
+        let expected = track(tmp.path(), &binding).unwrap();
+        binding.native = Some(id);
+        assert_eq!(
+            track(tmp.path(), &binding).as_deref(),
+            Some(expected.as_str())
+        );
+        source.id = "00000000-0000-4000-8000-000000000002".into();
+        mission_receipts::start_segment(tmp.path(), &run, LeaseToken(2)).unwrap();
+        mission_receipts::observe(tmp.path(), &run, LeaseToken(2), &source).unwrap();
+        assert!(track(tmp.path(), &binding).is_none());
+    }
+
+    #[tokio::test]
+    async fn host_change_and_withdrawal_close_the_chapter_reader_before_trail_runs() {
+        let root = tempfile::tempdir().unwrap();
+        let state = DaemonState::new(
+            RoutingPolicy::default(),
+            Some(root.path().join("pool.json")),
+            None,
+        );
+        state.set_local_token("fixture-person".into());
+        let host = state.host_id().0.clone();
+        let native = "00000000-0000-4000-8000-000000000001";
+        let record = serde_json::from_value(json!({"id":"focus","host_id":host,"session_id":"pane","provider":"codex",
+          "prompt":"","title":"Sample","cwd":"","project":"","rex_session":"","state":"working","headline":"",
+          "created_at_secs":1,"updated_at_secs":2,"facets":{vapor_proto::NATIVE_SESSION_FACET:{"provider":"codex","id":native}}})).unwrap();
+        state.vapor_store().unwrap().upsert_task(&record).unwrap();
+        let bound = state
+            .vapor_store()
+            .unwrap()
+            .task_chapter_binding(&host, "focus")
+            .unwrap()
+            .unwrap();
+        let sid = track(root.path(), &bound).unwrap();
+        let file = history::path(&state.database_path().unwrap());
+        let index = SearchIndex::open_history(&file, true).unwrap();
+        index.history_forget(&host, &sid).unwrap();
+        let app = crate::http::router(state.clone());
+        let get = |origin: &str, session: &str, token: &str| {
+            let uri =
+                format!("/v1/history/chapters?host_id={origin}&task_id=focus&session_id={session}");
+            app.clone().oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(uri)
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+        };
+        for (origin, wrapper, reason) in [
+            ("other", "pane", "scope_changed"),
+            (&host, "old", "scope_changed"),
+            (&host, "pane", "withheld"),
+        ] {
+            let res = get(origin, wrapper, "fixture-person").await.unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+            let body: serde_json::Value =
+                serde_json::from_slice(&to_bytes(res.into_body(), 4096).await.unwrap()).unwrap();
+            assert_eq!(body, json!({"state":"unavailable","reason":reason}));
+        }
+        let session_token = state
+            .tokens()
+            .issue("unrelated", "wake")
+            .unwrap()
+            .unwrap()
+            .1;
+        assert_eq!(
+            get(&host, "pane", &session_token).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+}
