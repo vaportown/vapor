@@ -1356,24 +1356,17 @@ pub async fn run_from_env() -> ExitCode {
     {
         eprintln!("{hint}");
     }
-    // This read may consume a captured page offline, even on a previously signed-in host.
-    let passive_trail = matches!(&args[..], [cmd, rest @ ..] if cmd == "trail" && crate::trail::is_wait_report(rest));
-    let telemetry = (!passive_trail).then(|| crate::telemetry::begin(&args));
-    let finish = |outcome| {
-        if let Some(run) = telemetry {
-            run.finish(outcome);
-        }
-    };
+    let telemetry = crate::telemetry::begin(&args);
     let cmd = match parse_args(args) {
         Ok(c) => c,
         Err(err) => {
             eprintln!("error: {err}");
-            finish(crate::telemetry::Outcome::Usage);
+            telemetry.finish(crate::telemetry::Outcome::Usage);
             return ExitCode::from(2);
         }
     };
 
-    if !passive_trail
+    if !telemetry.is_trail_wait_report()
         && !matches!(
             cmd,
             Command::Update(_)
@@ -1390,12 +1383,12 @@ pub async fn run_from_env() -> ExitCode {
     }
     match run_command(cmd).await {
         Ok(code) => {
-            finish(crate::telemetry::Outcome::Exit(code));
+            telemetry.finish(crate::telemetry::Outcome::Exit(code));
             ExitCode::from(u8::try_from(code.clamp(0, 255)).unwrap_or(1))
         }
         Err(err) => {
             eprintln!("error: {err}");
-            finish(crate::telemetry::Outcome::Failed);
+            telemetry.finish(crate::telemetry::Outcome::Failed);
             ExitCode::from(1)
         }
     }
