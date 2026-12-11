@@ -73,6 +73,30 @@ fn status(db: &VaporStore, who: &Audience, l: &Locator) -> Disposition {
         .unwrap()
 }
 #[test]
+fn losing_the_witness_with_only_a_paired_mailbox_grant_withdraws_it() {
+    let dir = std::env::temp_dir().join(format!(
+        "paired-mailbox-witness-{}",
+        crate::mission_shadow::mint_id(1).unwrap()
+    ));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("store.db");
+    let db = VaporStore::open(&path, HOST).unwrap();
+    let locator = issue(&db).locator;
+    drop(db);
+    let reopened = VaporStore::open(&path, HOST).unwrap();
+    assert_eq!(status(&reopened, &who(), &locator), Disposition::NotApplied);
+    drop(reopened);
+    std::fs::remove_file(dir.join("store.db.session-views")).unwrap();
+    let reopened = VaporStore::open(&path, HOST).unwrap();
+    assert_eq!(
+        status(&reopened, &who(), &locator),
+        Disposition::Unavailable
+    );
+    drop(reopened);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn one_reviewed_generation_and_action_survive_a_lost_reply_without_disclosing_the_answer() {
     let db = VaporStore::open_in_memory(HOST).unwrap();
     let r = issue(&db);

@@ -1371,4 +1371,5 @@ fn mission_passes_list_two_passes_started_in_one_second_newest_first() {
     );
 }
 
+mod fuel_window;
 mod mailbox_wait;
