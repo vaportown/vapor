@@ -2212,7 +2212,18 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 let _ = active.send_keys(key);
             }
             active.answer_copy(now, view.account_copy.as_ref(), typed_ago.is_some());
-            if self.record_native_copy(&mut active, now)
+            let copied = self.record_native_copy(&mut active, now);
+            let discovered = if active.native_id.is_none()
+                && let Some(lease) = rotation.active_lease()
+                && let Some(source) = &active.trail_source
+                && let Some(id) = heartbeat.conversation(lease.token, source.pid)
+            {
+                active.native_id = Some(id);
+                true
+            } else {
+                false
+            };
+            if (copied || discovered)
                 && let Some(cb) = &self.on_spawn
             {
                 cb(
@@ -3704,8 +3715,16 @@ struct LeaseHeartbeat {
 
 struct HeartbeatState {
     source: Option<crate::trail::NativeSource>,
+    conversation: Option<(LeaseToken, u32, String)>,
     token: Option<LeaseToken>,
     stop: bool,
+}
+
+impl HeartbeatState {
+    fn conversation_for(&self, active: LeaseToken, pid: u32) -> Option<String> {
+        let (token, observed_pid, id) = self.conversation.as_ref()?;
+        (self.token == Some(active) && *token == active && *observed_pid == pid).then(|| id.clone())
+    }
 }
 
 impl LeaseHeartbeat {
@@ -3721,6 +3740,7 @@ impl LeaseHeartbeat {
             Mutex::new(HeartbeatState {
                 token: Some(token),
                 source,
+                conversation: None,
                 stop: false,
             }),
             Condvar::new(),
@@ -3740,10 +3760,16 @@ impl LeaseHeartbeat {
                     let token = state.token;
                     let source = state.source.clone();
                     drop(state);
-                    if let (Some(token), Some(source)) = (token, source) {
+                    let conversation = token.zip(source).and_then(|(token, source)| {
                         tracker.sample(trail_client.as_ref(), token, &session, &source);
+                        Some((token, source.pid, tracker.take_native_conversation()?))
+                    });
+                    let Ok(mut relocked) = lock.lock() else {
+                        return;
+                    };
+                    if relocked.token == token {
+                        relocked.conversation = conversation;
                     }
-                    let Ok(relocked) = lock.lock() else { return };
                     let Ok((next, _)) =
                         wake.wait_timeout_while(relocked, Duration::from_secs(15), |s| {
                             !s.stop && s.token == token
@@ -3783,11 +3809,16 @@ impl LeaseHeartbeat {
         }
     }
 
+    fn conversation(&self, active: LeaseToken, pid: u32) -> Option<String> {
+        self.shared.0.lock().ok()?.conversation_for(active, pid)
+    }
+
     /// Renew `token` from now on (the lease changes on every account switch).
     fn follow(&self, token: Option<LeaseToken>, source: Option<crate::trail::NativeSource>) {
         if let Ok(mut state) = self.shared.0.lock() {
             state.token = token;
             state.source = source;
+            state.conversation = None;
             self.shared.1.notify_all();
         }
     }
@@ -4250,6 +4281,24 @@ mod key_hooks {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chapter_observation_belongs_to_the_current_lease_and_child() {
+        let mut state = HeartbeatState {
+            source: None,
+            token: Some(LeaseToken(1)),
+            conversation: Some((LeaseToken(1), 23, "verified".into())),
+            stop: false,
+        };
+        assert_eq!(
+            state.conversation_for(LeaseToken(1), 23).as_deref(),
+            Some("verified")
+        );
+        assert!(state.conversation_for(LeaseToken(1), 24).is_none());
+        state.token = Some(LeaseToken(2));
+        assert!(state.conversation_for(LeaseToken(1), 23).is_none());
+        assert!(state.conversation_for(LeaseToken(2), 23).is_none());
+    }
 
     #[test]
     fn the_login_to_answer_for_is_the_one_both_sources_agree_on() {

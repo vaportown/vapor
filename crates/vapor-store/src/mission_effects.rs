@@ -91,6 +91,7 @@ fn migrate_inbox(conn: &SqliteConn) -> Result<(), String> {
 mod admission;
 pub(crate) mod adopt;
 pub mod browser;
+pub mod digest;
 mod executor;
 pub(crate) mod local;
 mod retention;

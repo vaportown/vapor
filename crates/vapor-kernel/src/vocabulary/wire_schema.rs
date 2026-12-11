@@ -51,7 +51,7 @@ pub(super) fn definitions() -> Value {
     let object = || json!({"type":"object"});
     let prompt = reference("Prompt");
     let opt_reason = || nullable(reference("FailureReason"));
-    json!({
+    let Value::Object(mut defs) = json!({
         "FailureReason": text(),
         "DecisionKind": text(),
         "ChoiceId": text(),
@@ -135,5 +135,26 @@ pub(super) fn definitions() -> Value {
         ], &[]),
         "CheckReported": fields(&[("child", text()), ("verdict", strings(&["done","passed","failed","blocked"])),
             ("note", optional_text()), ("at_ms", uint())], &[])
-    })
+    }) else {
+        return Value::Null;
+    };
+    defs.insert(
+        "TurnSummarizeArgs".into(),
+        fields(
+            &[
+                ("session_id", text()),
+                ("exchange_id", text()),
+                ("source_revision", text()),
+                ("context", strings(&["session_chapter_summaries"])),
+                (
+                    "vendors",
+                    list(strings(&["claude", "codex", "antigravity"])),
+                ),
+                ("retain", strings(&["local_summaries"])),
+                ("max_microfuel", uint()),
+            ],
+            &[],
+        ),
+    );
+    Value::Object(defs)
 }

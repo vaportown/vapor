@@ -27,6 +27,7 @@
 #[cfg(feature = "sqlite")]
 pub use rusqlite;
 
+pub mod embedding_power;
 pub mod host;
 pub mod import_file;
 pub mod object_dir;

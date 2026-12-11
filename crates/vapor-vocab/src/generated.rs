@@ -40,6 +40,7 @@ vocabulary_enum! { CommandName {
     StateSet => "state.set",
     TimerCancel => "timer.cancel",
     TimerSet => "timer.set",
+    TurnSummarize => "turn.summarize",
 } }
 
 vocabulary_enum! { VersionedCommandName {
@@ -79,6 +80,7 @@ vocabulary_enum! { VersionedCommandName {
     StateSet1 => "state.set@1",
     TimerCancel1 => "timer.cancel@1",
     TimerSet1 => "timer.set@1",
+    TurnSummarize1 => "turn.summarize@1",
 } }
 
 vocabulary_enum! { EntryKind {
@@ -286,6 +288,7 @@ vocabulary_enum! { GrantFamily {
     SessionPrompt => "session.prompt",
     SessionStart => "session.start",
     SessionStop => "session.stop",
+    TurnSummarize => "turn.summarize",
 } }
 
 vocabulary_enum! { PermissionMode {
@@ -317,7 +320,9 @@ vocabulary_enum! { FailureReason {
     Answered => "answered",
     Base => "base",
     BrowserUnavailable => "browser_unavailable",
+    Budget => "budget",
     Cancelled => "cancelled",
+    Capacity => "capacity",
     Choices => "choices",
     ClientOrigin => "client_origin",
     Closed => "closed",
@@ -352,6 +357,7 @@ vocabulary_enum! { FailureReason {
     Paused => "paused",
     PersonOnly => "person_only",
     PersonTyped => "person_typed",
+    Predecessor => "predecessor",
     Range => "range",
     Rate => "rate",
     Reference => "reference",
@@ -361,13 +367,17 @@ vocabulary_enum! { FailureReason {
     Rex => "rex",
     Scope => "scope",
     Size => "size",
+    Source => "source",
     Stage => "stage",
     Type => "type",
     Unclear => "unclear",
     UndeclaredCommand => "undeclared_command",
     UnknownPending => "unknown_pending",
+    Unqualified => "unqualified",
+    Usage => "usage",
     Version => "version",
     Withdrawn => "withdrawn",
+    Withheld => "withheld",
 } }
 
 vocabulary_enum! { AdmissionOutcome {
@@ -755,6 +765,17 @@ pub struct TimerSetArgs {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TurnSummarizeArgs {
+    pub context: TurnSummarizeArgsContext,
+    pub exchange_id: String,
+    pub max_microfuel: u64,
+    pub retain: TurnSummarizeArgsRetain,
+    pub session_id: String,
+    pub source_revision: String,
+    pub vendors: Vec<TurnSummarizeArgsVendorsItem>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Event {
     #[serde(default)]
     pub cause: Option<u64>,
@@ -936,6 +957,28 @@ pub enum SessionStopArgsMode {
     TurnEnd,
     #[serde(rename = "now")]
     Now,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum TurnSummarizeArgsContext {
+    #[serde(rename = "session_chapter_summaries")]
+    SessionChapterSummaries,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum TurnSummarizeArgsRetain {
+    #[serde(rename = "local_summaries")]
+    LocalSummaries,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum TurnSummarizeArgsVendorsItem {
+    #[serde(rename = "claude")]
+    Claude,
+    #[serde(rename = "codex")]
+    Codex,
+    #[serde(rename = "antigravity")]
+    Antigravity,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

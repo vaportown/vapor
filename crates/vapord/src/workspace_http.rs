@@ -558,18 +558,32 @@ struct Search {
     limit: Option<usize>,
 }
 
-async fn embed_texts(inputs: &[String], purpose: &str) -> Option<Vec<([i8; 256], [u8; 32])>> {
+pub(crate) async fn embed_texts(
+    state: &DaemonState,
+    inputs: &[String],
+    purpose: &str,
+    require_generation: bool,
+) -> Option<Vec<([i8; 256], [u8; 32])>> {
     let request = serde_json::json!({"inputs":inputs,"dimensions":256,"purpose":purpose});
-    local_embeddings(&request, inputs.len(), &[]).await
+    local_embeddings(
+        state,
+        &request,
+        inputs.len(),
+        &[],
+        require_generation.then_some(purpose),
+    )
+    .await
 }
 
 #[cfg(unix)]
 async fn local_embeddings(
+    state: &DaemonState,
     request: &serde_json::Value,
     count: usize,
     attachments: &[usize],
+    verified_purpose: Option<&str>,
 ) -> Option<Vec<([i8; 256], [u8; 32])>> {
-    let res = local_ml("embed", serde_json::to_vec(request).ok()?.into())
+    let res = local_ml(state, "embed", serde_json::to_vec(request).ok()?.into())
         .await
         .ok()?;
     if !res.status().is_success() {
@@ -578,7 +592,7 @@ async fn local_embeddings(
     let bytes = axum::body::to_bytes(res.into_body(), 256 * 1024)
         .await
         .ok()?;
-    decode_embeddings(&bytes, count, attachments)
+    decode_embeddings(&bytes, count, attachments, verified_purpose)
 }
 
 #[cfg(any(unix, test))]
@@ -586,11 +600,14 @@ fn decode_embeddings(
     bytes: &[u8],
     count: usize,
     attachments: &[usize],
+    verified_purpose: Option<&str>,
 ) -> Option<Vec<([i8; 256], [u8; 32])>> {
     #[derive(Deserialize)]
     struct Embeddings {
         model_id: String,
         dimensions: usize,
+        generation: Option<String>,
+        purpose: Option<String>,
         embeddings: Vec<Item>,
         #[serde(default)]
         embedded_attachment_indices: Vec<usize>,
@@ -601,6 +618,12 @@ fn decode_embeddings(
         vec_bits_hex: String,
     }
     let reply: Embeddings = serde_json::from_slice(bytes).ok()?;
+    if let Some(purpose) = verified_purpose
+        && (reply.generation.as_deref() != Some(vapor_search::history::vectors::GENERATION)
+            || reply.purpose.as_deref() != Some(purpose))
+    {
+        return None;
+    }
     if reply.model_id != "embeddinggemma-2"
         || reply.dimensions != 256
         || count != reply.embeddings.len()
@@ -631,9 +654,11 @@ fn decode_embeddings(
 
 #[cfg(not(unix))]
 async fn local_embeddings(
+    _: &DaemonState,
     _: &serde_json::Value,
     _: usize,
     _: &[usize],
+    _: Option<&str>,
 ) -> Option<Vec<([i8; 256], [u8; 32])>> {
     None
 }
@@ -692,7 +717,7 @@ async fn index_media(
     let id = format!("{:x}", hash.finalize());
     let request = serde_json::json!({"inputs":[""], "dimensions":256, "purpose":"document",
         "attachments":[{"input_index":0,"format":doc.format, "data":base64::engine::general_purpose::STANDARD.encode(&body)}]});
-    let (vector, bits) = local_embeddings(&request, 1, &[0])
+    let (vector, bits) = local_embeddings(&state, &request, 1, &[0], None)
         .await
         .and_then(|mut values| values.pop())
         .ok_or_else(|| {
@@ -728,7 +753,7 @@ async fn search(
             "Supply a query and a limit between 1 and 100".into(),
         ));
     }
-    let embedded = embed_texts(std::slice::from_ref(&query), "query")
+    let embedded = embed_texts(&state, std::slice::from_ref(&query), "query", false)
         .await
         .and_then(|mut items| items.pop());
     let model = if embedded.is_some() {
@@ -851,7 +876,7 @@ pub async fn index_local_embeddings(
             continue;
         }
         let (hashes, text): (Vec<_>, Vec<_>) = jobs.into_iter().unzip();
-        let Some(vectors) = embed_texts(&text, "document").await else {
+        let Some(vectors) = embed_texts(&state, &text, "document", false).await else {
             continue;
         };
         let result = stored(state.clone(), &Scope::default(), move |db| {
@@ -913,7 +938,7 @@ async fn ml(
     }
     #[cfg(unix)]
     {
-        local_ml(&cap, body).await
+        local_ml(&state, &cap, body).await
     }
     #[cfg(not(unix))]
     {
@@ -923,10 +948,9 @@ async fn ml(
 }
 
 #[cfg(unix)]
-async fn local_ml(cap: &str, body: Bytes) -> Result<Response, StatusCode> {
-    let socket = std::env::var_os("HOME")
-        .map(std::path::PathBuf::from)
-        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?
+async fn local_ml(state: &DaemonState, cap: &str, body: Bytes) -> Result<Response, StatusCode> {
+    let socket = state
+        .effective_home_dir()
         .join(".local/state/vapor/ml.sock");
     let timeout = match cap {
         "complete" | "decide" => 180,
@@ -1052,10 +1076,17 @@ mod tests {
         let mut reply = json!({"model_id":"embeddinggemma-2","dimensions":256,
             "embeddings":[{"vec_int8":vec![1;256],"vec_bits_hex":"ff".repeat(32)}]});
         let text_only = serde_json::to_vec(&reply).unwrap();
-        assert!(decode_embeddings(&text_only, 1, &[]).is_some());
-        assert!(decode_embeddings(&text_only, 1, &[0]).is_none());
+        assert!(decode_embeddings(&text_only, 1, &[], Some("query")).is_none());
+        let mut signed = reply.clone();
+        signed["generation"] = serde_json::json!(vapor_search::history::vectors::GENERATION);
+        signed["purpose"] = serde_json::json!("document");
+        let signed = serde_json::to_vec(&signed).unwrap();
+        assert!(decode_embeddings(&signed, 1, &[], Some("document")).is_some());
+        assert!(decode_embeddings(&signed, 1, &[], Some("query")).is_none());
+        assert!(decode_embeddings(&text_only, 1, &[], None).is_some());
+        assert!(decode_embeddings(&text_only, 1, &[0], None).is_none());
         reply["embedded_attachment_indices"] = json!([0]);
-        assert!(decode_embeddings(&serde_json::to_vec(&reply).unwrap(), 1, &[0]).is_some());
+        assert!(decode_embeddings(&serde_json::to_vec(&reply).unwrap(), 1, &[0], None).is_some());
     }
 
     async fn call(app: &Router, path: &str, input: Option<Value>) -> (StatusCode, Bytes) {

@@ -17,11 +17,16 @@ use vapor_search::{
     history::{self, Page},
 };
 
+#[path = "chapter_history.rs"]
+mod chapters;
+
 pub(crate) fn routes() -> Router<DaemonState> {
     Router::new()
         .route("/v1/history/prompts", get(read))
+        .route("/v1/history/chapters", get(chapters::read))
         .route("/v1/history/apply", post(apply))
         .route("/v1/history/plan", post(plan))
+        .route("/v1/history/embed", post(embed_next))
         .route("/v1/history/forget", post(forget))
         .layer(DefaultBodyLimit::max(5 * 1024 * 1024))
 }
@@ -77,9 +82,47 @@ async fn read(
         Ok(q) => q,
         Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
     };
-    // Corpus evaluation has not yet qualified a model for default ranking.
+    // spec[impl search.vector.optional]
+    let mut embedding = None;
+    if query.hybrid && !query.q.trim().is_empty() {
+        let probe_path = path.clone();
+        let probe_host = host.clone();
+        let probe = history::Query {
+            q: String::new(),
+            project: query.project.clone(),
+            after: query.after,
+            before: query.before,
+            ..Default::default()
+        };
+        let ready = crate::blocking::run(move || {
+            Ok::<bool, vapor_search::SearchError>(
+                vapor_os::embedding_power::may_query()
+                    && SearchIndex::open_history(&probe_path, false)?
+                        .history_vectors_ready(&probe_host, &probe)?,
+            )
+        })
+        .await;
+        if matches!(ready, Ok(Ok(true))) {
+            embedding = crate::workspace_http::embed_texts(
+                &state,
+                std::slice::from_ref(&query.q),
+                "query",
+                true,
+            )
+            .await
+            .and_then(|v| v.into_iter().next());
+        }
+    }
     let page = crate::blocking::run(move || {
-        SearchIndex::open_history(&path, false)?.history_page(&host, &query)
+        SearchIndex::open_history(&path, false)?.history_page_with_vector(
+            &host,
+            &query,
+            embedding.as_ref().map(|(v, b)| vapor_search::QueryVector {
+                model: history::vectors::GENERATION,
+                int8: v,
+                bits: b,
+            }),
+        )
     })
     .await;
     match page {
@@ -221,6 +264,77 @@ async fn forget(
         _ => StatusCode::SERVICE_UNAVAILABLE.into_response(),
     }
 }
+async fn embed_next(
+    State(state): State<DaemonState>,
+    Extension(guard): Extension<Arc<Guard>>,
+    peer: Origin,
+    headers: HeaderMap,
+) -> Response {
+    if let Some(response) = refusal(&state, &guard, &headers, peer) {
+        return response;
+    }
+    static INFERENCE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+    let Ok(_permit) = INFERENCE.try_acquire() else {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    };
+    let Some(path) = state.database_path().map(|p| history::path(&p)) else {
+        return Json(json!({"status":"no_index","embedded":0})).into_response();
+    };
+    let host = state.host_id().0.clone();
+    let (candidate_path, candidate_host) = (path.clone(), host.clone());
+    let pending = crate::blocking::run(move || {
+        if !candidate_path
+            .try_exists()
+            .map_err(|_| vapor_search::SearchError::Index("Prompt history unavailable".into()))?
+        {
+            return Ok(None);
+        }
+        SearchIndex::open_history(&candidate_path, false)?
+            .pending_history_passages(&candidate_host)
+            .map(Some)
+    })
+    .await;
+    let Ok(Ok(passages)) = pending else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let Some(passages) = passages else {
+        return Json(json!({"status":"no_index","embedded":0})).into_response();
+    };
+    if passages.is_empty() {
+        return Json(json!({"status":"current","examined":0,"embedded":0})).into_response();
+    }
+    let ready = crate::blocking::run(vapor_os::embedding_power::may_backfill)
+        .await
+        .unwrap_or(false);
+    if !ready {
+        return Json(json!({"status":"deferred_power","embedded":0})).into_response();
+    }
+    let mut texts = Vec::with_capacity(passages.len());
+    for passage in &passages {
+        let Ok(checked) = state.checked_name_text(passage.text.clone()).await else {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        };
+        texts.push(checked);
+    }
+    // spec[impl search.vector.out-of-daemon]
+    let Some(vectors) = crate::workspace_http::embed_texts(&state, &texts, "document", true).await
+    else {
+        return Json(json!({"status":"model_unavailable","examined":texts.len(),"embedded":0}))
+            .into_response();
+    };
+    match crate::blocking::run(move || {
+        SearchIndex::open_history(&path, false)?.write_history_vectors(&host, &passages, &vectors)
+    })
+    .await
+    {
+        Ok(Ok(written)) => {
+            Json(json!({"status":"ready","examined":texts.len(),"embedded":written}))
+                .into_response()
+        }
+        _ => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -258,6 +372,15 @@ mod tests {
             app.clone().oneshot(req)
         };
         let target = history::path(&state.database_path().unwrap());
+        let reply = send("/v1/history/embed", "owner-fixture", json!({}))
+            .await
+            .unwrap();
+        assert_eq!(reply.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(reply.into_body(), 1024).await.unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["status"],
+            "no_index"
+        );
         assert_eq!(
             send("/v1/history/apply", &token, body.clone())
                 .await
@@ -318,6 +441,35 @@ mod tests {
                 .items
                 .is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn hybrid_capability_is_advertised_on_the_local_transport_only() {
+        let state = DaemonState::new(RoutingPolicy::default(), None, None);
+        for (router, expected) in [
+            (crate::http::router(state.clone()), true),
+            (crate::http::relay_router(state.clone()), false),
+        ] {
+            let reply = router
+                .oneshot(
+                    Request::builder()
+                        .uri("/v2/meta")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(reply.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(reply.into_body(), 65536)
+                .await
+                .unwrap();
+            let meta: vapor_events::Meta = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(
+                meta.has_feature(vapor_proto::search::HISTORY_HYBRID_FEATURE),
+                expected
+            );
+            assert_eq!(meta.has_feature(vapor_proto::chapters::FEATURE), expected);
+        }
     }
 
     #[tokio::test]

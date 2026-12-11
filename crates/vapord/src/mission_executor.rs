@@ -6,6 +6,12 @@
 
 #[path = "mission_browser.rs"]
 mod browser;
+#[path = "mission_digest.rs"]
+mod digest;
+enum Read {
+    Browser(vapor_store::mission_effects::browser::BrowserDispatch),
+    Digest(MissionEffect),
+}
 
 use crate::state::{DaemonState, Keyed};
 use std::{path::Path, sync::Arc};
@@ -36,9 +42,21 @@ pub(super) async fn round(
             store.planned_mission_effects_at(16, at)?,
             store.claim_idle_stops(at)?,
             store
-                .ready_browser_reads(slots, at)?
-                .iter()
-                .filter_map(|e| store.claim_browser_read(e, at).transpose())
+                .ready_mission_reads(slots, at)?
+                .into_iter()
+                .filter_map(|e| {
+                    if e.command == "turn.summarize@1" {
+                        store
+                            .claim_digest(&e, at)
+                            .map(|claimed| claimed.then_some(Read::Digest(e)))
+                            .transpose()
+                    } else {
+                        store
+                            .claim_browser_read(&e, at)
+                            .map(|call| call.map(Read::Browser))
+                            .transpose()
+                    }
+                })
                 .collect::<Result<Vec<_>, _>>()?,
         ))
     })
@@ -46,7 +64,14 @@ pub(super) async fn round(
     .map_err(|e| e.to_string())??;
     let mut progress = observed > 0 || !stops.is_empty() || !calls.is_empty();
     for call in calls {
-        reads.spawn(browser::run(db.clone(), call));
+        match call {
+            Read::Browser(call) => {
+                reads.spawn(browser::run(db.clone(), call));
+            }
+            Read::Digest(effect) => {
+                reads.spawn(digest::run(state.clone(), db.clone(), effect));
+            }
+        }
     }
     for (id, seen) in stops {
         let _ = state.close_task(&id, Some(seen)).await;
