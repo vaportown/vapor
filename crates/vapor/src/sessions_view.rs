@@ -22,7 +22,7 @@ const HELP: &str = "Open a reviewed Sessions view.
   vapor sessions view read PROFILE
 
 Create takes a JSON object with host_id, project, and instance_id. It writes a private profile.
-Prepare takes task_id, mode (live or saved), and optional name and project_label.
+Prepare takes session_id, mode (live or saved), and optional name and project_label.
 Review the returned row, then pass its receipt to admit. Forget takes row_id.
 Open shows the view in the terminal. An optional Vapor UI v1 document chooses the visible columns.
 Read prints the current authorized page as JSON.";
@@ -96,20 +96,25 @@ pub(super) fn read_profile(path: &Path) -> Result<ProfileFile, String> {
     Ok(value)
 }
 
-async fn person(op: &str, body: &Value) -> Result<Value, String> {
+async fn person(op: &str, body: &Value) -> Result<Vec<u8>, String> {
     person_view_request(&format!("/v2/session-views/{op}"), body).await
 }
 
-pub(super) async fn person_view_request(path: &str, body: &Value) -> Result<Value, String> {
+pub(super) async fn person_view_request(path: &str, body: &Value) -> Result<Vec<u8>, String> {
     let home = crate::client::local_person_home("View management")?;
     let client = VaporClient::new(DEFAULT_DAEMON_URL, None)?;
-    let bytes = serde_json::to_vec(body).map_err(|_| "Invalid Sessions request")?;
+    let bytes = serde_json::to_vec(body).map_err(|_| "Invalid view request")?;
     let answer = client
-        .actor_request("POST", path, Some(&bytes), None, None, || {
-            crate::trigger_cli::write_token(true, None, None, Some(&home))
-        })
+        .actor_response(
+            "POST",
+            path,
+            Some(&bytes),
+            None,
+            None,
+            Box::new(|| crate::trigger_cli::write_token(true, None, None, Some(&home))),
+        )
         .await;
-    answer.map_err(|_| "The host could not complete the Sessions view request.".into())
+    answer.map_err(|_| "The host could not complete the view request.".into())
 }
 
 async fn create(path: &Path) -> Result<(), String> {
@@ -129,7 +134,7 @@ async fn create(path: &Path) -> Result<(), String> {
     }
     let result = person("create", &serde_json::to_value(&request).unwrap()).await?;
     let reader: SessionViewProfile =
-        serde_json::from_value(result).map_err(|_| "Invalid Sessions profile from the host")?;
+        serde_json::from_slice(&result).map_err(|_| "Invalid Sessions profile from the host")?;
     if reader.host_id != request.host_id || !valid_reader(&reader) {
         return Err("The host did not confirm the requested Sessions profile".into());
     }
@@ -157,7 +162,8 @@ fn management_body(op: &str, reader: &SessionViewProfile, bytes: &[u8]) -> Resul
     #[derive(Deserialize, Serialize)]
     #[serde(deny_unknown_fields)]
     struct Prepare {
-        task_id: String,
+        #[serde(rename(serialize = "task_id"), alias = "task_id")]
+        session_id: String,
         mode: SessionViewMode,
         name: Option<String>,
         project_label: Option<String>,
@@ -199,7 +205,7 @@ async fn manage(op: &str, profile: &ProfileFile) -> Result<(), String> {
     // Print the approved response fields. Credentials are only accepted when creating a profile.
     if op == "prepare" {
         let result: PreparedSessionView =
-            serde_json::from_value(answer).map_err(|_| "Invalid review response")?;
+            serde_json::from_slice(&answer).map_err(|_| "Invalid review response")?;
         if !opaque_id(&result.receipt, "p-")
             || !opaque_id(&result.row.id, "r-")
             || !opaque_id(&result.row.revision, "v-")
@@ -211,7 +217,7 @@ async fn manage(op: &str, profile: &ProfileFile) -> Result<(), String> {
         println!("{}", serde_json::to_string(&result).unwrap());
     } else {
         let result: SessionViewApplied =
-            serde_json::from_value(answer).map_err(|_| "Invalid Sessions response")?;
+            serde_json::from_slice(&answer).map_err(|_| "Invalid Sessions response")?;
         println!("{}", serde_json::to_string(&result).unwrap());
     }
     Ok(())
@@ -387,6 +393,21 @@ mod tests {
             grant_id: "grant".into(),
             credential: String::new(),
         };
+        let stable = management_body(
+            "prepare",
+            &reader,
+            br#"{"session_id":"session-one","mode":"live"}"#,
+        )
+        .unwrap();
+        assert_eq!(stable["task_id"], "session-one");
+        assert!(
+            management_body(
+                "prepare",
+                &reader,
+                br#"{"session_id":"a","task_id":"b","mode":"live"}"#
+            )
+            .is_err()
+        );
         for (op, bytes) in [
             (
                 "prepare",

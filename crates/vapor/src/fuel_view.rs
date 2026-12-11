@@ -44,7 +44,7 @@ async fn person<T: Serialize, R: DeserializeOwned>(op: &str, body: &T) -> Result
     let result = person_view_request(&format!("/v2/fuel-views/{op}"), &value)
         .await
         .map_err(|_| "Fuel review unavailable")?;
-    serde_json::from_value(result).map_err(|_| "Invalid host response".into())
+    serde_json::from_slice(&result).map_err(|_| "Invalid host response".into())
 }
 
 fn default_host(endpoint: &str) -> Result<(), String> {

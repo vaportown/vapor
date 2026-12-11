@@ -7,7 +7,7 @@ Run the management commands from a local terminal outside a wrapped agent sessio
 ```sh
 printf '%s\n' '{"host_id":"example-host","project":"demo","instance_id":"desk"}' |
   vapor sessions view create desk.json --stdin
-printf '%s\n' '{"task_id":"example-task","mode":"live","name":"Library","project_label":"Demo"}' |
+printf '%s\n' '{"session_id":"example-session","mode":"live","name":"Library","project_label":"Demo"}' |
   vapor sessions view prepare desk.json --stdin
 ```
 
@@ -18,7 +18,7 @@ printf '%s\n' '{"receipt":"RECEIPT_FROM_PREPARE"}' | vapor sessions view admit d
 vapor sessions view open desk.json
 ```
 
-A live row follows the authorized local task. Saved mode retains just the reviewed labels and status. `vapor sessions view read desk.json` prints one authorized page. In the terminal, use the arrow keys to focus a row, **s** to keep its reference for this window, and **r** to ask the host for that exact row revision. Page Up and Page Down change the window. Losing the connection clears the table while the reader reconnects. A source with a new revision needs a new selection.
+A live row follows the authorized local session. Saved mode retains just the reviewed labels and status. `vapor sessions view read desk.json` prints one authorized page. In the terminal, use the arrow keys to focus a row, **s** to keep its reference for this window, and **r** to ask the host for that exact row revision. Page Up and Page Down change the window. Losing the connection clears the table while the reader reconnects. A source with a new revision needs a new selection.
 
 To withdraw one row, send its `row_id` to `vapor sessions view forget desk.json --stdin`. To withdraw the entire profile, run `vapor sessions view revoke desk.json` on its issuing host. The local profile contains its bearer and needs an owner-only file on a supported local file system. A phone uses a separately issued device grant.
 
