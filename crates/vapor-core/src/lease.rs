@@ -278,6 +278,7 @@ impl PoolLedger {
                         &req.host_id,
                         &req.exclude_accounts,
                         req.has_queued_images,
+                        now_secs,
                     )
                     && (req.tier != ModelTier::Frontier || can_use_frontier(acc, &effective_policy))
             })
@@ -295,6 +296,7 @@ impl PoolLedger {
                                     &req.host_id,
                                     &req.exclude_accounts,
                                     req.has_queued_images,
+                                    now_secs,
                                 )
                         })
                         .map(|acc| (acc.id.clone(), acc.provider, ModelTier::Standard))
@@ -315,6 +317,7 @@ impl PoolLedger {
                                     &req.host_id,
                                     &req.exclude_accounts,
                                     req.has_queued_images,
+                                    now_secs,
                                 )
                         })
                         .map(|acc| {
@@ -503,6 +506,80 @@ mod tests {
             active_frontier_sessions: 0,
             supports_images: true,
         }
+    }
+
+    #[test]
+    fn full_harness_is_skipped_for_initial_and_fallback_leases_until_reset() {
+        use vapor_proto::{BasisPoints, QuotaWindow, UsageSnapshot};
+
+        for weekly in [false, true] {
+            let mut ledger = PoolLedger::new();
+            let mut exhausted = make_account("claude:full", ProviderKind::Claude);
+            let window = QuotaWindow {
+                used: BasisPoints::FULL,
+                resets_at_secs: Some(200),
+                window_secs: if weekly { 604_800 } else { 18_000 },
+            };
+            exhausted.usage = Some(UsageSnapshot {
+                observed_at_secs: 100,
+                five_hour: (!weekly).then(|| window.clone()),
+                weekly: weekly.then_some(window),
+                groups: vec![],
+                earned_reset_available: false,
+            });
+            ledger.upsert_account(exhausted);
+            let policy = RoutingPolicy::default();
+
+            let request = make_req("initial", ProviderKind::Claude, ModelTier::Standard);
+            assert!(ledger.acquire(&request, 199, &policy).is_none());
+            let request = make_req("fallback", ProviderKind::Codex, ModelTier::Standard);
+            assert!(ledger.acquire(&request, 199, &policy).is_none());
+            let lease = ledger.acquire(&request, 200, &policy).unwrap();
+            assert_eq!(lease.account_id.0, "claude:full");
+            ledger.verify_invariants().unwrap();
+        }
+    }
+
+    #[test]
+    fn antigravity_remains_eligible_while_any_quota_group_has_room() {
+        use vapor_proto::{BasisPoints, QuotaGroup, QuotaWindow, UsageSnapshot};
+
+        let mut ledger = PoolLedger::new();
+        let mut account = make_account("agy:local", ProviderKind::Antigravity);
+        let full = QuotaWindow {
+            used: BasisPoints::FULL,
+            resets_at_secs: Some(200),
+            window_secs: 18_000,
+        };
+        let group = |name: &str, five_hour| QuotaGroup {
+            name: name.into(),
+            five_hour: Some(five_hour),
+            weekly: None,
+            models: vec![],
+        };
+        account.usage = Some(UsageSnapshot {
+            observed_at_secs: 100,
+            five_hour: Some(full.clone()),
+            groups: vec![
+                group("third-party", full.clone()),
+                group(
+                    "gemini",
+                    QuotaWindow {
+                        used: BasisPoints::from_percent(20),
+                        ..full.clone()
+                    },
+                ),
+            ],
+            ..UsageSnapshot::default()
+        });
+        ledger.upsert_account(account.clone());
+        let request = make_req("initial", ProviderKind::Antigravity, ModelTier::Hydrogen);
+        let policy = RoutingPolicy::default();
+        assert!(ledger.acquire(&request, 199, &policy).is_some());
+
+        account.usage.as_mut().unwrap().groups[1].five_hour = Some(full);
+        ledger.upsert_account(account);
+        assert!(ledger.acquire(&request, 199, &policy).is_none());
     }
 
     fn make_req(session: &str, provider: ProviderKind, tier: ModelTier) -> AcquireLeaseRequest {

@@ -2441,7 +2441,7 @@ impl DaemonState {
             resolved.plan.pane_label = resolved.intent.set_checked_pane_input(&checked).to_owned();
         }
         let mut plan = resolved.plan;
-        let mut provider = resolved.provider;
+        let mut provider = req.provider.unwrap_or(resolved.provider);
         let mut provider_pinned = resolved.provider_pinned;
 
         if mission.is_none()
@@ -2515,7 +2515,9 @@ impl DaemonState {
                             resolved.max_panes_per_window,
                         );
                     }
-                    if let Some(override_provider) = resp.provider {
+                    if req.provider.is_none()
+                        && let Some(override_provider) = resp.provider
+                    {
                         provider = override_provider;
                         provider_pinned = true;
                     }
@@ -2559,6 +2561,18 @@ impl DaemonState {
             }
         };
         let mut facets = keyed.map(|k| k.facets.clone()).unwrap_or_default();
+        if mission.is_none() && keyed.is_none() && forum.is_none() {
+            facets.insert(
+                "vapor.native_auto_review".into(),
+                serde_json::Value::Bool(true),
+            );
+        }
+        if req.provider.is_some() && mission.is_none() {
+            facets.insert(
+                "vapor.initial_provider".into(),
+                serde_json::Value::Bool(true),
+            );
+        }
         if let Some((run, work_class, _)) = mission {
             facets.insert(
                 "vapor.mission".into(),

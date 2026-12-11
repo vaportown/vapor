@@ -555,6 +555,8 @@ pub struct RunnerConfig {
     pub lease_ttl_secs: u64,
     pub allow_model_fallback: bool,
     pub allow_cross_provider: bool,
+    /// Start on the explicitly selected provider. Later swaps follow rotation policy.
+    pub pin_initial_provider: bool,
     pub initial_queued_prompts: Vec<QueuedPrompt>,
     /// Answer the child's `OSC 7501 ; ?` capability query on the terminal's behalf. Set when
     /// the host terminal is not Rex, so provider CLIs still report blocked/working/idle and
@@ -569,6 +571,8 @@ pub struct RunnerConfig {
     pub primer: bool,
     /// How the client's requests for permission are handled, and who judges them.
     pub approvals: ApprovalSettings,
+    /// Request the provider reviewer for launches authorized to use native Auto Review.
+    pub native_auto_review: bool,
     /// How long a failed turn waits before it is retried, and how often.
     pub continue_policy: ContinuationPolicy,
     /// How long supervision waits at each step. Shorten only for mock clients.
@@ -606,12 +610,14 @@ impl RunnerConfig {
             lease_ttl_secs: 300,
             allow_model_fallback: true,
             allow_cross_provider: true,
+            pin_initial_provider: false,
             initial_queued_prompts: Vec::new(),
             answer_status_query: false,
             auto_approve_folder: true,
             auto_continue: true,
             primer: true,
             approvals: ApprovalSettings::default(),
+            native_auto_review: false,
             continue_policy: ContinuationPolicy::default(),
             pace: Pace::default(),
         }
@@ -1764,7 +1770,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             tier: self.config.tier,
             exclude_accounts: Vec::new(),
             allow_model_fallback: self.config.allow_model_fallback,
-            allow_cross_provider: self.config.allow_cross_provider,
+            allow_cross_provider: self.config.allow_cross_provider
+                && !self.config.pin_initial_provider,
             has_queued_images: self
                 .config
                 .initial_queued_prompts
@@ -2913,6 +2920,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let accounts = self.transport.list_accounts()?;
         let install = vapor_providers::host_identity::load_host_id(&home);
         let hostname = vapor_providers::host_identity::local_hostname();
+        let now = now_secs();
         let eligible = accounts
             .iter()
             .filter(|a| {
@@ -2922,6 +2930,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         a.pinned_host.as_ref().unwrap_or(&req.host_id),
                         &req.exclude_accounts,
                         req.has_queued_images,
+                        now,
                     )
             })
             .cloned()
@@ -3370,6 +3379,12 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let mut extra = route
             .as_ref()
             .map_or_else(|| self.config.extra_args.clone(), ModelRoute::extra_args);
+        if account.provider == ProviderKind::Codex
+            && self.config.native_auto_review
+            && self.config.approvals.mode == crate::approvals::ApprovalMode::Auto
+        {
+            crate::approvals::default_codex_permissions(&mut extra);
+        }
         if include_initial_prompt
             && let Some(prompt) = self
                 .config
@@ -5500,6 +5515,72 @@ mod tests {
         assert_eq!(fs::read_to_string(carried).unwrap(), "agent\n");
         assert!(source.exists(), "the original stays where it was");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn codex_launch_defaults_to_native_auto_review_and_preserves_explicit_permissions() {
+        use crate::approvals::ApprovalMode;
+
+        let account = codex_account("codex:local", "Local", Path::new("/fixture/local"), false);
+        let model_args = ["-c", "model_reasoning_effort=ultra"];
+        let permissions = [
+            "--sandbox",
+            "workspace-write",
+            "--ask-for-approval",
+            "on-request",
+            "-c",
+            r#"approvals_reviewer="auto_review""#,
+        ];
+        let launch = |args: &[&str], mode, requested| {
+            let mut config = RunnerConfig::new(ProviderKind::Codex, "/fixture/project");
+            config.approvals.mode = mode;
+            config.native_auto_review = requested;
+            config.primer = false;
+            config.extra_args = args.iter().map(ToString::to_string).collect();
+            let runner = PtySessionRunner::new(config, LocalPoolStore::in_memory());
+            let initial = runner.build_spawn_spec(&account, true).unwrap();
+            assert_eq!(
+                initial.argv,
+                runner.build_spawn_spec(&account, false).unwrap().argv
+            );
+            initial.argv
+        };
+        assert_eq!(
+            launch(&model_args, ApprovalMode::Auto, true),
+            [permissions.as_slice(), &model_args].concat()
+        );
+        for explicit in [
+            &["--sandbox=read-only"][..],
+            &["-a", "never"][..],
+            &["--approve-for-me"][..],
+            &["-c", "approvals_reviewer=user"][..],
+        ] {
+            assert_eq!(launch(explicit, ApprovalMode::Auto, true), explicit);
+        }
+        assert_eq!(launch(&model_args, ApprovalMode::Review, true), model_args);
+        assert_eq!(launch(&model_args, ApprovalMode::Auto, false), model_args);
+    }
+
+    #[test]
+    fn explicitly_selected_provider_does_not_start_on_another_provider() {
+        let store = LocalPoolStore::in_memory();
+        store
+            .upsert_account(codex_account(
+                "codex:other",
+                "Other",
+                Path::new("/fixture/other"),
+                false,
+            ))
+            .unwrap();
+
+        let mut config = RunnerConfig::new(ProviderKind::Claude, "/fixture/project");
+        config.pin_initial_provider = true;
+        let runner = PtySessionRunner::new(config, store);
+
+        assert_eq!(
+            runner.run_with_writer(Vec::new(), None).err().as_deref(),
+            Some("no eligible harness in the pool for provider `claude`"),
+        );
     }
 
     #[test]
