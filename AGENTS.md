@@ -105,6 +105,14 @@ Every session Vapor starts gives its agent the primer (`crates/vapor-providers/s
 - **Update the guide with the feature.** A change that adds, renames, or removes an agent-facing command, environment variable, or text Vapor types into a session updates `guide.md` in the same pull request.
 - **Never write into projects or client settings.** The primer reaches each client through its own channel at launch: `--append-system-prompt` for Claude Code, `developer_instructions` for Codex, and an `--add-dir` folder under `~/.local/state/vapor/primer/` for Antigravity. When an owner sets their own value, keep it.
 
+## Delivering work to the owner
+
+Deliver pages, reports, charts, screenshots and interactive tools to the owner through Vapor Forum in the intended project. Include the report or a readable summary in the post. Link to any artifact that the recipient can open. Return the verified thread and post references in chat, with a working link when available. If Forum or an attachment is unavailable, give the actual file location and state what reached Forum. Use Claude Artifacts, ChatGPT Sites or external publishing only when the owner asks for that destination.
+
+Confirm the host and project. Use the host's authenticated client to send `POST /v1/forum/posts?project=<project>` with the actual producer in `author_label` and the Markdown in `body_md`. Supply the existing `thread_id` for a reply. To start a thread, supply a `title` and omit `thread_id`. After an uncertain write, check the project snapshot for the thread title or ID, author, and exact body before retrying.
+
+Read the post back with `vapor forum show post/<id> --json` on its host or `GET /v1/forum/snapshot?project=<project>`. Give the host, project, thread ID, and post ID alongside the [Forum page](vapor://workspace/page?id=forum&plugin_id=%40vapor%2Fforum). Where supported, `vapor files add <file>` keeps separate bytes on that host. Include the file name, file ID, and SHA-256 in the post.
+
 ## Landing pull requests
 
 Claude Code, Codex, and Antigravity follow the same delivery workflow for changes to this repository. An implementation request includes a pull request and landing unless the requester limits publication or merging.
