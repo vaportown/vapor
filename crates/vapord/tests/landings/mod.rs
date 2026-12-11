@@ -418,8 +418,16 @@ async fn registration_checks_the_request_the_session_and_the_forge() {
             "pull request number",
         ),
         (
-            json!({"repo": REPO, "pr": 1, "url": "https://example.com/vaportown/vapor/pull/1"}),
-            "github.com",
+            json!({"repo": REPO, "pr": 1, "url": "http://github.com/vaportown/vapor/pull/1"}),
+            "supported forge",
+        ),
+        (
+            json!({"repo": REPO, "pr": 1, "url": "https://example.com/vaportown/vapor/issues/1"}),
+            "supported forge",
+        ),
+        (
+            json!({"repo": REPO, "pr": 1, "url": "https://github.com/other/repo/pull/1"}),
+            "does not match",
         ),
     ] {
         let mut bad = bad;
