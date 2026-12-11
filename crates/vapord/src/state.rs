@@ -416,6 +416,7 @@ fn lifecycle_transitions(
 
 struct RuntimeNotes {
     file_upload_slots: Arc<tokio::sync::Semaphore>,
+    chapter_reads: crate::prompt_history::chapter_reads::ChapterReads,
     account_import_lock: Mutex<()>,
     conversation_resume_lock: Mutex<()>,
     limit_persist_pending: std::sync::atomic::AtomicBool,
@@ -499,6 +500,7 @@ impl Default for RuntimeNotes {
             account_import_lock: Mutex::default(),
             conversation_resume_lock: Mutex::default(),
             file_upload_slots: Arc::new(tokio::sync::Semaphore::new(4)),
+            chapter_reads: Default::default(),
             limit_persist_pending: std::sync::atomic::AtomicBool::new(false),
             applying_reports: tokio::sync::Mutex::new(()),
             trail_leases: RwLock::default(),
@@ -1038,6 +1040,10 @@ impl DaemonState {
     /// The event log's in-memory notes: the latest position and the local token.
     pub(crate) fn event_log(&self) -> &crate::events_v2::EventLogNotes {
         &self.inner.runtime.event_log
+    }
+
+    pub(crate) fn chapter_reads(&self) -> &crate::prompt_history::chapter_reads::ChapterReads {
+        &self.inner.runtime.chapter_reads
     }
 
     /// All listeners for this daemon share one bound on concurrent blocking file writers.
