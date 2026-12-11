@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 //! One local host's reviewed Sessions projection. Transport credentials stay in headers.
+pub mod paired;
+
 use crate::TaskState;
 use serde::{Deserialize, Serialize};
 
