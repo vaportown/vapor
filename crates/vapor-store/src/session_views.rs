@@ -15,6 +15,24 @@ const VALID_EPOCH: &str = "SELECT 1 FROM _vapor_view_epoch e JOIN view_witness.s
 
 /// The witness contains just a random stamp, outside the product database. Both databases
 /// must corroborate every authority change; a torn multi-database WAL commit fails closed.
+pub(super) const PAIRED_SCHEMA: &str = include_str!("session_views/paired.sql");
+
+fn fresh_file_witness(conn: &SqliteConn) -> Result<bool, String> {
+    if conn.query("PRAGMA view_witness.user_version", &[])?[0].get_i64(0) != 0 {
+        return Err("unsupported session view witness version".into());
+    }
+    match conn.query("PRAGMA view_witness.application_id", &[])?[0].get_i64(0) {
+        1448302130 => Ok(false),
+        0 if conn
+            .query("SELECT name FROM view_witness.sqlite_schema LIMIT 1", &[])?
+            .is_empty() =>
+        {
+            Ok(true)
+        }
+        _ => Err("unrecognized session view witness".into()),
+    }
+}
+
 pub(super) fn open_authority(conn: &SqliteConn) -> Result<(), String> {
     let database = conn
         .query("PRAGMA database_list", &[])?
@@ -22,7 +40,8 @@ pub(super) fn open_authority(conn: &SqliteConn) -> Result<(), String> {
         .find(|r| r.get_string(1) == "main")
         .ok_or("main database missing")?
         .get_string(2);
-    let target = if database.is_empty() {
+    let anonymous = database.is_empty();
+    let target = if anonymous {
         ":memory:".to_string()
     } else {
         let path = std::path::PathBuf::from(format!("{database}.session-views"));
@@ -43,21 +62,13 @@ pub(super) fn open_authority(conn: &SqliteConn) -> Result<(), String> {
              UPDATE session_view_witness_v1 SET stamp=NEW.stamp WHERE slot=1 AND stamp=OLD.stamp;
           END;";
     conn.with_tx(|tx| {
-        tx.exec_batch(include_str!("session_views/paired.sql"))?;
-        if tx.query("PRAGMA view_witness.user_version", &[])?[0].get_i64(0) != 0 {
-            return Err("unsupported session view witness version".into());
-        }
-        let id = tx.query("PRAGMA view_witness.application_id", &[])?[0].get_i64(0);
-        if id == 0
-            && tx
-                .query("SELECT name FROM view_witness.sqlite_schema LIMIT 1", &[])?
-                .is_empty()
-        {
+        tx.exec_batch(PAIRED_SCHEMA)?;
+        // ATTACH ':memory:' creates a private, empty witness for this connection.
+        let fresh = anonymous || fresh_file_witness(tx)?;
+        if fresh {
             tx.exec_batch(INITIALIZE_WITNESS)?;
-        } else if id != 1448302130 {
-            return Err("unrecognized session view witness".into());
         }
-        if tx.query(VALID_EPOCH, &[])?.is_empty() {
+        if fresh || tx.query(VALID_EPOCH, &[])?.is_empty() {
             // This is also how a fresh database, a missing witness or an interrupted commit
             // recovers. Forget both prepared and accepted interests before issuing new grants.
             // On an empty store there is nothing to revoke. Preparing these
