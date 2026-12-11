@@ -33,6 +33,10 @@ static READS: Semaphore = Semaphore::const_new(32);
 pub(crate) fn management(state: DaemonState) -> Router<DaemonState> {
     Router::new()
         .route("/session-views/create", post(manage))
+        .route(
+            "/session-views/create-paired",
+            post(crate::relay::paired::create),
+        )
         .route("/session-views/prepare", post(manage))
         .route("/session-views/admit", post(manage))
         .route("/session-views/forget", post(manage))
