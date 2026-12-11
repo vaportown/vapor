@@ -76,6 +76,8 @@ Every session Vapor starts learns `vapor land` from the [primer](agents.md), whi
 
 ## Phases
 
+For longer-lived pull requests, external upstream pull requests with post-merge follow-ups, and courteous `/btw` session-to-session messaging, see [session messaging and pull request shepherding](session-messaging-and-pr-shepherd.md).
+
 Each registered session's record carries the landing in its `vapor.landing` facet: `repo`, `pr`, `url`, `phase`, `checks_passed`, `checks_total`, `detail` when there is one, and `merge`, which is `false` for a landing that only watches. A facet without `merge`, written by Vapor 0.7.8, is a landing that merges. `merge_refused` is `true`, and absent otherwise, once the forge refused the merge of the head commit three times: the merge is then yours to make. Vapor's session lists show a session whose landing is `checking`, `failed`, or `merging` under Working, since it waits on the landing and not on you.
 
 | Phase | Meaning | Leaves when |

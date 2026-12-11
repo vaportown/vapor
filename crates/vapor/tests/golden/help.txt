@@ -48,6 +48,8 @@ USAGE:
   vapor ask <question...>                 From a session: ask the person and wait for the answer
   vapor report <title...> [--problem]     From a session: leave the person a report
   vapor land [<number|url>] [--no-merge]  Hand a pushed pull request to vapord to watch and merge
+  vapor msg send|reply --help             Send courteous `/btw` or main-turn messages between sessions
+  vapor prs list|track|untrack|sweep      Track and babysit internal and external pull requests
   vapor forum show post/<id>              Read an attributed Forum post on its host
   vapor forum start post/<id> --json-stdin  Start a session in the confirmed Forum project
   vapor trail [ARGS...]                   Run Vapor Trail on this machine

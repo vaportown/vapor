@@ -233,8 +233,21 @@ fn scoped_router(
                 "/v1/sessions/{id}/inbox/{message}",
                 post(crate::inbox::settle),
             )
-            // A landing queues a merge with the person's forge sign-in, so its
-            // routes take the guard the `/v2` writes take.
+            // Courteous session messaging, PR shepherding, and landings either
+            // inject prompts into live sessions or run `gh` with the person's
+            // forge sign-in, so their routes sit behind the local page guard.
+            .merge(crate::events_v2::guarded(
+                crate::inbox::messaging_routes(),
+                state.clone(),
+                rule,
+                auth_token.clone(),
+            ))
+            .merge(crate::events_v2::guarded(
+                crate::shepherd::routes(),
+                state.clone(),
+                rule,
+                auth_token.clone(),
+            ))
             .merge(crate::events_v2::guarded(
                 crate::landing::routes(),
                 state.clone(),

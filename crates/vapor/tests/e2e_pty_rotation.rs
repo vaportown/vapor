@@ -2385,10 +2385,10 @@ mod unix_e2e {
         config.pace.idle_settle = Duration::from_millis(60);
         config.approvals.mode = ApprovalMode::Auto;
 
-        let message = InboxMessage {
-            id: INBOX_E2E_ID.to_string(),
-            text: "Check lint failed on abc1234.\n  Log: /tmp/lint.log".to_string(),
-        };
+        let message = InboxMessage::simple(
+            INBOX_E2E_ID,
+            "Check lint failed on abc1234.\n  Log: /tmp/lint.log",
+        );
         let (tx, rx) = mpsc::channel();
         tx.send(message.clone()).unwrap();
         tx.send(message.clone()).unwrap();
@@ -2591,11 +2591,8 @@ mod unix_e2e {
         config.pace = fast_pace();
 
         let (tx, rx) = mpsc::channel();
-        tx.send(InboxMessage {
-            id: INBOX_E2E_ID.to_string(),
-            text: "Check lint failed.".to_string(),
-        })
-        .unwrap();
+        tx.send(InboxMessage::simple(INBOX_E2E_ID, "Check lint failed."))
+            .unwrap();
         let settled = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&settled);
         let idle = Arc::new(AtomicBool::new(false));
@@ -2621,13 +2618,7 @@ mod unix_e2e {
             [(INBOX_E2E_ID.to_string(), "session_ended")]
         );
         assert!(!idle.load(Ordering::Relaxed));
-        assert!(
-            tx.send(InboxMessage {
-                id: "late".into(),
-                text: "x".into()
-            })
-            .is_err()
-        );
+        assert!(tx.send(InboxMessage::simple("late", "x")).is_err());
     }
 
     /// A client that takes the first Enter without starting a turn, the message still in
