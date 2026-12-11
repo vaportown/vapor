@@ -430,10 +430,15 @@ impl DaemonState {
             .unwrap_or_default();
         // When the wrapper does not support `/btw`, downgrade `BtwSideChat` to `MainTurn`
         // so the wrapper types a standard `Vapor: ` prompt instead of prefixing `/btw `.
-        let effective_mode = match can_deliver(meta.delivery_mode, readiness, supports_btw) {
-            DeliveryDecision::DeliverMain => MessageDeliveryMode::MainTurn,
-            DeliveryDecision::DeliverBtw => MessageDeliveryMode::BtwSideChat,
-            DeliveryDecision::Defer => meta.delivery_mode,
+        // Preserve `UrgentInterrupt` so urgent alerts still deliver while working.
+        let effective_mode = match (
+            meta.delivery_mode,
+            can_deliver(meta.delivery_mode, readiness, supports_btw),
+        ) {
+            (MessageDeliveryMode::BtwSideChat, DeliveryDecision::DeliverMain) => {
+                MessageDeliveryMode::MainTurn
+            }
+            _ => meta.delivery_mode,
         };
         Ok(Some(InboxMessage {
             id,
@@ -1009,5 +1014,47 @@ mod tests {
         let main_msg: InboxMessage = serde_json::from_str(&idle_body).unwrap();
         assert_eq!(main_msg.delivery_mode, MessageDeliveryMode::MainTurn);
         assert!(main_msg.text.contains("Do this after your current turn."));
+
+        // Settle the main message, then verify UrgentInterrupt preserves its mode while working.
+        let encoded_main = main_msg.id.replace('/', "%2F");
+        let (status, _) = call(
+            &router,
+            post_guarded(
+                &format!("/v1/sessions/wrapper-target/inbox/{encoded_main}"),
+                r#"{"outcome":"sent"}"#,
+                token,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+
+        let (status, _) = call(
+            &router,
+            post_guarded(
+                "/v1/sessions/wrapper-target/messages",
+                r#"{"text":"Stop build now.","delivery_mode":"urgent_interrupt","from_session":"wrapper-asker"}"#,
+                token,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (status, urgent_body) = call(
+            &router,
+            Request::get(
+                "/v1/sessions/wrapper-target/inbox?readiness=actively_working&supports_btw=false",
+            )
+            .header("authorization", format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{urgent_body}");
+        let urgent_msg: InboxMessage = serde_json::from_str(&urgent_body).unwrap();
+        assert_eq!(
+            urgent_msg.delivery_mode,
+            MessageDeliveryMode::UrgentInterrupt
+        );
+        assert!(urgent_msg.text.contains("Stop build now."));
     }
 }

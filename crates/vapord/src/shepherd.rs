@@ -760,15 +760,32 @@ impl DaemonState {
                             .await;
                     }
                 } else {
-                    let pairs = owners.len().max(authors.len());
-                    for idx in 0..pairs {
-                        let req = SweepTrackedPrsRequest {
-                            discover_owner: owners.get(idx).cloned(),
-                            discover_author: authors.get(idx).cloned(),
-                            stale_after_secs: None,
-                        };
-                        let _ = state.sweep_tracked_prs_with(&forge, req).await;
+                    // Discover every configured owner before any author so owned-org PRs
+                    // are always classified as Internal, then run a single sweep pass.
+                    let mut all_discovered = Vec::new();
+                    for owner in &owners {
+                        if let Ok(items) = forge.discover_prs(Some(owner.as_str()), None).await {
+                            all_discovered.extend(items);
+                        }
                     }
+                    for author in &authors {
+                        if let Ok(items) = forge.discover_prs(None, Some(author.as_str())).await {
+                            all_discovered.extend(items);
+                        }
+                    }
+                    let state_ins = state.clone();
+                    let _ = crate::blocking::run(move || {
+                        let mut seen: HashSet<(String, u64)> = HashSet::new();
+                        for item in all_discovered {
+                            if seen.insert((item.repo.to_ascii_lowercase(), item.pr)) {
+                                let _ = state_ins.insert_discovered_pr(item);
+                            }
+                        }
+                    })
+                    .await;
+                    let _ = state
+                        .sweep_tracked_prs_with(&forge, SweepTrackedPrsRequest::default())
+                        .await;
                 }
             }
         })
