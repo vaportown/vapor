@@ -262,6 +262,20 @@ pub(super) fn prune_listings(conn: &SqliteConn, now: u64) -> std::result::Result
     Ok(())
 }
 
+const JOURNAL_GUARDS: &str = include_str!("selection_effects/guards.sql");
+
+pub(super) fn migrate(conn: &SqliteConn) -> std::result::Result<(), String> {
+    // The general inbox always has a readable, possibly empty, journal.
+    conn.exec_batch(include_str!("selection_effects.sql"))?;
+    if !conn
+        .query("SELECT 1 FROM _vapor_selection_effects LIMIT 1", &[])?
+        .is_empty()
+    {
+        conn.exec_batch(JOURNAL_GUARDS)?;
+    }
+    Ok(())
+}
+
 impl VaporStore {
     // A refusal may itself write a terminal receipt, so commit successful SQL on a logical
     // refusal. A storage error must roll back partial effects (including the general inbox ref).
@@ -376,6 +390,17 @@ impl VaporStore {
                 )?;
                 passage(tx, &r.host_id, &r.project, &r.source, check)?;
                 let SelectionSource::FieldForumQuote { quote_id, revision } = &r.source;
+                // The first admitted row and its source/witness guards commit together.
+                // A competing writer cannot observe either half of this transaction.
+                if tx
+                    .query_cached(
+                        "SELECT 1 FROM sqlite_schema WHERE name='selection_advanced'",
+                        &[],
+                    )?
+                    .is_empty()
+                {
+                    tx.exec_batch(JOURNAL_GUARDS)?;
+                }
                 tx.execute_cached(
                     PREPARE,
                     &[

@@ -16,9 +16,9 @@ use proptest::prelude::*;
 use serde_json::json;
 
 use super::{AT, Script, arrival, mid, name, start_intent, world, writing};
-use crate::decisions::{DecisionState, Stage};
+use crate::decisions::{DecisionKind, DecisionState, Stage};
 use crate::effects::{Command, EffectState, Origin, Outcome, Reason, Restart, Settle};
-use crate::ids::{ChildRef, MissionId};
+use crate::ids::{ChildRef, DecisionId, MissionId};
 use crate::mailbox::{Arrival, Control, EntryState, Issuer, Occurrence};
 use crate::step::{Committed, RecordOnly, StepInput, commit, prepare};
 use crate::tables::{Status, Tables};
@@ -293,6 +293,7 @@ impl World {
 pub(crate) struct Seen {
     revisions: BTreeMap<MissionId, u64>,
     generations: BTreeMap<(MissionId, crate::ids::ChildName), u32>,
+    open_before_end: BTreeSet<DecisionId>,
 }
 
 /// The invariants this crate holds by itself, each by name. Returns the first that
@@ -435,18 +436,25 @@ pub(crate) fn check(t: &Tables, seen: &mut Seen) -> Result<(), String> {
     if let Some((r, n)) = open.iter().find(|(_, n)| **n > 1) {
         return Err(format!("DecisionIdentity: {n} open records of {r}"));
     }
-    // WithdrawnNeverApplies / FloorToPerson: no open Decision of an ended mission, and
-    // none held at a handler stage by a mission that cannot run its handlers.
+    // A late outcome may ask the person to record what happened after the mission ended.
+    // Questions already open when it ended must be withdrawn.
     for d in t
         .decisions
         .values()
         .filter(|d| d.state == DecisionState::Open)
     {
         let status = t.missions.get(&d.mission).map(|r| r.status);
-        if !d.concerns.is_root()
-            && t.missions
-                .get(&d.concerns)
-                .is_some_and(|r| r.status == Status::Ended)
+        let ended = t
+            .missions
+            .get(&d.concerns)
+            .is_some_and(|r| r.status == Status::Ended);
+        if !ended {
+            seen.open_before_end.insert(d.id.clone());
+        } else if !d.concerns.is_root()
+            && (seen.open_before_end.contains(&d.id)
+                || d.kind != DecisionKind::UncertainOutcome
+                || d.stage != Stage::Person
+                || d.choices.iter().any(|c| c.id == "retry"))
         {
             return Err(format!(
                 "WithdrawnNeverApplies: {} open after the end",
@@ -608,6 +616,30 @@ fn the_interleaving_finds_an_unconditional_commit() {
         .into_iter()
         .any(|which| !interleavings(which, off, true).is_empty());
     assert!(found, "the pairs do not tell a stale commit apart");
+}
+
+#[test]
+fn an_unknown_outcome_after_end_cannot_offer_a_retry() {
+    let mut w = World::new(false, Config::without(crate::Rule::RetryWithheld));
+    let mut seen = Seen::default();
+    for op in [
+        Op::Message(1),
+        Op::Step(1),
+        Op::StartAll,
+        Op::End(1),
+        Op::Step(1),
+        Op::Time(120),
+        Op::Step(1),
+    ] {
+        w.apply(op);
+        check(&w.t, &mut seen).unwrap();
+    }
+    w.apply(Op::Settle(2));
+    assert!(
+        check(&w.t, &mut seen)
+            .unwrap_err()
+            .starts_with("WithdrawnNeverApplies:")
+    );
 }
 
 fn op() -> impl Strategy<Value = Op> {

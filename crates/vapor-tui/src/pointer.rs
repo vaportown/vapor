@@ -55,6 +55,9 @@ impl TuiState {
     }
 
     pub fn handle_mouse(&mut self, event: MouseEvent) -> Option<TuiAction> {
+        if self.workflows.is_some() {
+            return None;
+        }
         let target = self.frame.borrow().target(event.column, event.row).cloned();
         if matches!(event.kind, MouseEventKind::Moved) {
             self.hover = target;

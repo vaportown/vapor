@@ -67,6 +67,28 @@ fn key(r: &PrepareSelection) -> SelectionKey {
 }
 
 #[test]
+fn an_unused_journal_installs_its_guards_with_the_first_admitted_selection() {
+    let db = VaporStore::open_in_memory(HOST).unwrap();
+    let r = seed(&db);
+    let installed = || {
+        let inner = db.inner.lock().unwrap();
+        !inner
+            .conn
+            .query(
+                "SELECT 1 FROM sqlite_schema WHERE name='selection_created'",
+                &[],
+            )
+            .unwrap()
+            .is_empty()
+    };
+    assert!(!installed());
+    assert!(db.prepare_selection(&r, 4, &safe, &|_| None).is_err());
+    assert!(!installed());
+    let _ = db.prepare_selection(&r, 4, &safe, &enrolled).unwrap();
+    assert!(installed());
+}
+
+#[test]
 fn concurrent_confirm_and_claim_release_one_exact_line_and_dropped_ack_is_unknown_after_restart() {
     let path = std::env::temp_dir().join(format!(
         "selection-effect-{}-{}",
