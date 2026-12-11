@@ -660,6 +660,11 @@ impl StatusTracker {
         self.base = Some(status);
     }
 
+    /// A full reset invalidated the observed screen. A wrapper-owned hold still applies.
+    pub(crate) fn forget_base(&mut self) {
+        self.base = None;
+    }
+
     pub fn set_hold(&mut self, status: Option<Status>) {
         self.hold = status;
     }
@@ -1864,6 +1869,27 @@ mod tests {
         tracker.set_hold(None);
         assert_eq!(
             status_event(tracker.poll(later, 6, false)),
+            Some((SessionActivity::Idle, None))
+        );
+    }
+
+    #[test]
+    fn an_erased_screen_supplies_no_turn_evidence_and_preserves_wrapper_holds() {
+        let now = Instant::now();
+        let mut tracker = StatusTracker::new(SessionId("s".into()), now, Pace::default());
+        tracker.set_base(Status::working());
+        tracker.set_hold(Some(Status::needs_you(
+            AttentionKind::Error,
+            "Handoff failed",
+        )));
+        tracker.forget_base();
+        assert!(!tracker.is_working() && !tracker.is_idle());
+        assert_eq!(tracker.hold_kind(), Some(AttentionKind::Error));
+        tracker.set_hold(None);
+        assert_eq!(tracker.poll(now, 1, false), None);
+        tracker.set_base(Status::idle());
+        assert_eq!(
+            status_event(tracker.poll(now, 2, false)),
             Some((SessionActivity::Idle, None))
         );
     }

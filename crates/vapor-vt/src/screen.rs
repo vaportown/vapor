@@ -457,6 +457,12 @@ impl VtScreen {
                 self.state = ParserState::Escape;
             }
             b'c' => {
+                self.erase_in_display(3);
+                self.cursor_row = 0;
+                self.cursor_col = 0;
+                self.wrap_pending = false;
+                self.synchronized = false;
+                self.resize_epoch = None;
                 self.state = ParserState::Ground;
                 return Some(TerminalStatusEvent::FullReset);
             }
@@ -1039,6 +1045,22 @@ mod tests {
             bytewise.feed(&[b]);
         }
         assert_eq!(bytewise.take_status_frames(), frames);
+    }
+
+    #[test]
+    fn full_reset_clears_the_screen_and_history_and_starts_drawing_at_home() {
+        let mut screen = VtScreen::new(2, 12, 6);
+        screen.feed(b"history\r\nold row\r\nquestion\x1b[?2026h");
+        assert!(!screen.frame_complete());
+        assert!(screen.scrollback_len() > 0);
+        let epoch = screen.screen_epoch();
+        screen.feed(b"\x1bc");
+        assert!(screen.tail_text(6).is_empty());
+        assert!(screen.screen_epoch() > epoch);
+        assert!(screen.frame_complete());
+        assert!(screen.drawn_since_resize());
+        screen.feed(b"new");
+        assert_eq!(screen.visible_lines(), ["new", ""]);
     }
 
     #[test]

@@ -695,6 +695,8 @@ struct LivePty {
     /// Whether this client has started reporting native status.
     native_status: bool,
     reported: Option<ReportedStatuses>,
+    /// A full reset withdrew screen-based questions since the last supervision pass.
+    screen_reset: bool,
     /// A failed handoff remains actionable across idle reports and partial redraws.
     blocked_handoff: Option<BlockedHandoff>,
     /// Enters Vapor has written to this client.
@@ -944,6 +946,7 @@ impl LivePty {
             screen_digest: 0,
             native_status: false,
             reported: None,
+            screen_reset: false,
             blocked_handoff: None,
             enters_written: std::cell::Cell::new(0),
             copier: AccountCopier::new(false, None, Instant::now(), Pace::default()),
@@ -1062,6 +1065,7 @@ impl LivePty {
                     // This forwarded marker also cleared any status the wrapper wrote for a
                     // blocked handoff. Its caller can reassert that independently owned hold.
                     reported |= self.blocked_handoff.is_some();
+                    self.screen_reset |= matches!(event, TerminalStatusEvent::FullReset);
                     if let Some(records) = &mut self.reported {
                         if matches!(event, TerminalStatusEvent::FullReset) {
                             records.clear(None);
@@ -2537,6 +2541,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 answerer.answering(now) || approver.engaged() || active.copier.answering(now);
 
             let had_blocked_handoff = active.blocked_handoff.is_some();
+            if std::mem::take(&mut active.screen_reset) {
+                tracker.forget_base();
+            }
             if let Some(status) = active.supervision_status(&view) {
                 if had_blocked_handoff {
                     if let Some(blocked) = &active.blocked_handoff {
@@ -5578,6 +5585,15 @@ mod tests {
         assert!(!pty.absorb(b"\x1b]133;A\x07\x1bc", false));
         assert!(!pty.native_status);
         assert!(pty.reported.is_none());
+        pty.absorb(vapor_vt::samples::CODEX_FOLDER_QUESTION.as_bytes(), false);
+        assert!(ScreenView::read(&pty).folder_question.is_some());
+        pty.absorb(b"\x1bc", false);
+        let reset_view = ScreenView::read(&pty);
+        assert!(reset_view.folder_question.is_none());
+        assert!(pty.supervision_status(&reset_view).is_none());
+        pty.absorb(vapor_vt::samples::CODEX_WORKING.as_bytes(), false);
+        let repainted = ScreenView::read(&pty);
+        assert_eq!(pty.supervision_status(&repainted), Some(Status::working()));
         let actual: Vec<_> = wire
             .split(|byte| *byte == b'\n')
             .map(|chunk| {
