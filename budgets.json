@@ -159,9 +159,9 @@
   },
   "releaseTargets": {
     "x86_64-unknown-linux-gnu": {
-      "imageMiB": 11.684,
+      "imageMiB": 11.686,
       "executablesMiB": 17.678,
-      "note": "The Vapor 0.7.13 GNU package measured 11,676,224 runtime bytes and 17,958,136 installed bytes (job 149524517624), increases of 13,152 and 12,096 from the shared base (149485558211). Applying those measured increases to the browser-read package (11,740,360 and 18,023,456 bytes, job 149508875023) gives 11.209023 and 17.200043 MiB before rounding up. Linux Fast retains its own limits. Local prompt history (#268) measured 11,753,064 to 11,870,056 runtime bytes and 18,034,848 to 18,151,840 installed bytes (jobs 149570719937 and 149572545090). The 0.7.14 verified chapter reader, private history and summary Mission measured 12,144,248 runtime and 18,429,232 installed bytes, up from 11,870,056 and 18,151,840 (jobs 149587616702 and 149610605107). The 0.7.15 future-turn consent observer measured 12,250,976 runtime bytes and 18,535,960 installed bytes in archive job 149623422213."
+      "note": "The Vapor 0.7.13 GNU package measured 11,676,224 runtime bytes and 17,958,136 installed bytes (job 149524517624), increases of 13,152 and 12,096 from the shared base (149485558211). Applying those measured increases to the browser-read package (11,740,360 and 18,023,456 bytes, job 149508875023) gives 11.209023 and 17.200043 MiB before rounding up. Linux Fast retains its own limits. Local prompt history (#268) measured 11,753,064 to 11,870,056 runtime bytes and 18,034,848 to 18,151,840 installed bytes (jobs 149570719937 and 149572545090). The 0.7.14 verified chapter reader, private history and summary Mission measured 12,144,248 runtime and 18,429,232 installed bytes, up from 11,870,056 and 18,151,840 (jobs 149587616702 and 149610605107). The 0.7.15 future-turn consent observer measured 12,250,976 runtime bytes and 18,535,960 installed bytes in archive job 149623422213. Provider selection, quota admission, and Codex Auto Review (#274) measured 12,252,856 runtime bytes and 18,532,624 installed bytes in archive job 149712583927."
     },
     "aarch64-apple-darwin": {
       "imageMiB": 9.535,
