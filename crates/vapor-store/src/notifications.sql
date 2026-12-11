@@ -63,3 +63,12 @@ CREATE TABLE IF NOT EXISTS notification_deliveries (
     at INTEGER NOT NULL,
     PRIMARY KEY(notification, surface, device, round)
 ) WITHOUT ROWID;
+
+-- The answer and observed generation are one logical submission. Only their
+-- fingerprint is needed in addition to the receipt kept by older hosts.
+CREATE TABLE IF NOT EXISTS _vapor_notification_answer_inputs (
+    request_id TEXT PRIMARY KEY, digest BLOB NOT NULL
+) WITHOUT ROWID;
+CREATE TRIGGER IF NOT EXISTS vapor_forget_notification_input AFTER DELETE ON notification_commands BEGIN
+    DELETE FROM _vapor_notification_answer_inputs WHERE request_id=OLD.request_id;
+END;

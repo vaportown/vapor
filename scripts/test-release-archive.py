@@ -49,6 +49,7 @@ with tempfile.TemporaryDirectory(prefix="vapor-release-") as temporary:
     actual_help = subprocess.check_output([executables[0], "--help"], text=True, timeout=10)
     assert actual_help == expected_help, "the packaged CLI commands differ from this checkout"
     if target == "x86_64-unknown-linux-gnu":
+        subprocess.run([sys.executable, "scripts/test-passive-host-health.py", str(extracted / "vapor")], check=True, timeout=20)
         subprocess.run([sys.executable, "scripts/check-linux-gnu-abi.py", *executables], check=True)
         # The static check must reject the glibc build, or it would prove nothing for musl.
         rejected = subprocess.run(["sh", "scripts/check-static-binary.sh", executables[0]], capture_output=True, text=True)
