@@ -24,6 +24,7 @@ use std::{sync::Arc, time::Duration};
 use tokio::sync::Semaphore;
 use vapor_proto::session_views::*;
 use vapor_store::VaporStore;
+mod fuel;
 type Error = StatusCode;
 const READ_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_SUBSCRIPTIONS: usize = 8;
@@ -39,6 +40,7 @@ pub(crate) fn management(state: DaemonState) -> Router<DaemonState> {
         .route("/session-views/forget", post(manage))
         .route("/session-views/revoke", post(manage))
         .layer(DefaultBodyLimit::max(8192))
+        .merge(fuel::management())
         .route_layer(middleware::from_fn_with_state(state, person))
 }
 
@@ -184,7 +186,9 @@ async fn reader_transport(State(rule): State<HostRule>, req: Request, next: Next
 fn credential(headers: &HeaderMap) -> Option<&str> {
     let mut auth = headers.get_all(header::AUTHORIZATION).iter();
     let value = auth.next()?.to_str().ok()?.strip_prefix("Bearer ")?;
-    (auth.next().is_none() && reader_credential(value)).then_some(value)
+    (auth.next().is_none()
+        && (reader_credential(value) || vapor_proto::fuel_views::fuel_credential(value)))
+    .then_some(value)
 }
 async fn current(
     state: &DaemonState,
@@ -227,7 +231,11 @@ async fn read(
     State(state): State<DaemonState>,
     headers: HeaderMap,
     Json(body): Json<Box<RawValue>>,
-) -> Result<Json<SessionViewResult>, Error> {
+) -> Result<Response, Error> {
+    let token = credential(&headers).ok_or(StatusCode::UNAUTHORIZED)?;
+    if vapor_proto::fuel_views::fuel_credential(token) {
+        return fuel::read(state, token.to_owned(), decode(&body)?).await;
+    }
     let request: SessionViewRequest = decode(&body)?;
     if !request.valid() {
         return Err(StatusCode::BAD_REQUEST);
@@ -235,9 +243,9 @@ async fn read(
     let _slot = READS
         .try_acquire()
         .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
-    let token = Arc::from(credential(&headers).ok_or(StatusCode::UNAUTHORIZED)?);
+    let token = Arc::from(token);
     let result = current(&state, &token, request.clone(), false).await?;
-    Ok(Json(confirm(&state, &token, &request, result).await?))
+    Ok(Json(confirm(&state, &token, &request, result).await?).into_response())
 }
 async fn upgrade(
     ws: WebSocketUpgrade,
@@ -412,6 +420,62 @@ mod tests {
         let status = response.status();
         let bytes = to_bytes(response.into_body(), 16384).await.unwrap();
         (status, serde_json::from_slice(&bytes).unwrap_or_default())
+    }
+
+    #[tokio::test]
+    async fn fuel_display_credentials_are_confined_to_the_fixed_named_read() {
+        let person = "fixture-person";
+        let token = format!("vapor-fuel-{}", "a".repeat(64));
+        let sessions = format!("vapor-view-{}", "b".repeat(64));
+        let state =
+            DaemonState::new(Default::default(), None, None).with_host_id(HostId("host".into()));
+        let app = crate::http::router_with_auth(state, Some(person.into()));
+        let fuel =
+            json!({"query":"fuel.window","host_id":"host","grant_id":format!("f-{:032x}",1)});
+        for (path, credential, request, status) in [
+            (
+                "/v2/queries/read",
+                person,
+                fuel.clone(),
+                StatusCode::UNAUTHORIZED,
+            ),
+            (
+                "/v2/queries/read",
+                &sessions,
+                fuel.clone(),
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (
+                "/v2/queries/read",
+                &token,
+                fuel.clone(),
+                StatusCode::NOT_FOUND,
+            ),
+            (
+                "/v2/queries/read",
+                &token,
+                json!({"query":"sessions.list","host_id":"host","grant_id":format!("g-{:032x}",1)}),
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (
+                "/v2/queries/read",
+                &token,
+                json!({"query":"fuel.window","host_id":"host","grant_id":fuel["grant_id"],"window":{"start_secs":9}}),
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (
+                "/v2/fuel-views/revoke",
+                &token,
+                json!({"host_id":"host","grant_id":fuel["grant_id"]}),
+                StatusCode::UNAUTHORIZED,
+            ),
+        ] {
+            assert_eq!(
+                call(app.clone(), path, credential, request, false).await.0,
+                status,
+                "{path}"
+            );
+        }
     }
 
     #[tokio::test]
