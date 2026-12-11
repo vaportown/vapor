@@ -161,3 +161,58 @@ fn judged_lookups_reach_their_prompt_or_summary_and_show_the_match() {
         }
     }
 }
+
+#[test]
+fn excerpts_show_the_matching_accented_word_in_long_paths() {
+    let index = SearchIndex::open_in_memory().unwrap();
+    let text = format!("{}café/calibration", "répertoire/".repeat(38));
+    index
+        .history_apply(
+            HOST,
+            Batch {
+                session_id: session(0),
+                project: Some("mapping".into()),
+                changes: vec![Change::Upsert {
+                    exchange_id: "e_000000000000000000000000".into(),
+                    started_at_secs: 100,
+                    kind: Kind::Prompt,
+                    text,
+                }],
+            },
+        )
+        .unwrap();
+    let query = Query {
+        q: "cafe".into(),
+        hybrid: true,
+        ..Query::default()
+    };
+    let assert_excerpt = |page: vapor_search::history::Page| {
+        assert_eq!(page.items.len(), 1);
+        let excerpt = &page.items[0].excerpt;
+        assert!(
+            excerpt.contains("café/calibration"),
+            "Missing hit in {excerpt:?}"
+        );
+        assert!(excerpt.starts_with('…'));
+        assert!(excerpt.chars().count() <= 222);
+    };
+    assert_excerpt(index.history_page(HOST, &query).unwrap());
+
+    let passages = index.pending_history_passages(HOST).unwrap();
+    assert_eq!(passages.len(), 1);
+    let int8 = [1; 256];
+    let bits = [255; 32];
+    index
+        .write_history_vectors(HOST, &passages, &[(int8, bits)])
+        .unwrap();
+    let probe = vapor_search::QueryVector {
+        model: vapor_search::history::vectors::GENERATION,
+        int8: &int8,
+        bits: &bits,
+    };
+    let page = index
+        .history_page_with_vector(HOST, &query, Some(probe))
+        .unwrap();
+    assert!(page.used_vectors);
+    assert_excerpt(page);
+}
