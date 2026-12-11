@@ -446,13 +446,11 @@ impl SearchIndex {
         };
         params.extend([((limit + 1) as i64).into(), (offset as i64).into()]);
         let filter = FILTER;
-        let mut excerpt_terms = q.q.clone();
         let sql = if q.q.trim().is_empty() {
-            format!("SELECT d.doc,d.parent,d.project,d.at_ms,d.text FROM docs d
+            format!("SELECT d.doc,d.parent,d.project,d.at_ms,d.text,NULL FROM docs d
                 WHERE d.doc=d.source_kind AND {filter} ORDER BY d.at_ms DESC,d.doc LIMIT ?5 OFFSET ?6")
         } else {
             let terms = history_terms(&self.conn, &q.q).map_err(SearchError::from_index)?;
-            excerpt_terms = terms.join(" ");
             let expression = terms
                 .iter()
                 .map(|word| format!("{}*", crate::query::quoted(word)))
@@ -462,7 +460,7 @@ impl SearchIndex {
                 return Ok(page);
             }
             params.push(expression.into());
-            if !dense.is_empty() {
+            let ranked = if !dense.is_empty() {
                 params.push(
                     serde_json::to_string(&dense)
                         .expect("primitive dense ranks")
@@ -479,10 +477,18 @@ impl SearchIndex {
                 FROM fts JOIN docs d ON d.id=fts.rowid WHERE fts MATCH ?7 AND {filter}
             ), ranked AS (
                 SELECT *,row_number() OVER(PARTITION BY root ORDER BY score,doc) AS n FROM hits
-            ) SELECT h.root,d.parent,d.project,d.at_ms,d.text FROM ranked h JOIN docs d ON d.id=h.id
-              WHERE h.n=1 ORDER BY h.score,d.at_ms DESC,h.root LIMIT ?5 OFFSET ?6"
+            ) SELECT h.root,h.id,-h.score AS score,d.at_ms
+              FROM ranked h JOIN docs d ON d.id=h.id WHERE h.n=1"
                 )
-            }
+            };
+            // Compute FTS offsets only for the returned page and its lookahead.
+            format!(
+                "WITH page AS MATERIALIZED (
+                    {ranked} ORDER BY score DESC,at_ms DESC,root LIMIT ?5 OFFSET ?6
+                 ) SELECT p.root,d.parent,d.project,d.at_ms,d.text,
+                    (SELECT highlight(fts,1,' ','') FROM fts WHERE rowid=d.id AND fts MATCH ?7)
+                 FROM page p JOIN docs d ON d.id=p.id ORDER BY p.score DESC,p.at_ms DESC,p.root"
+            )
         };
         let rows = self
             .conn
@@ -507,7 +513,7 @@ impl SearchIndex {
                 session_id: row.get_string(1),
                 project: (!project.is_empty()).then_some(project),
                 started_at_secs: row.get_u64(3) / 1000,
-                excerpt: excerpt(&row.get_string(4), &excerpt_terms),
+                excerpt: excerpt(&row.get_string(4), row.get_opt_string(5).as_deref()),
             });
         }
         Ok(page)
@@ -721,19 +727,13 @@ fn history_terms(conn: &SqliteConn, query: &str) -> Result<Vec<String>, String> 
     Ok(terms)
 }
 
-fn excerpt(text: &str, query: &str) -> String {
-    let terms: Vec<_> = query.split_whitespace().map(str::to_lowercase).collect();
-    let mut pos = 0;
-    for word in text.split_inclusive(char::is_whitespace) {
-        let lower = word.to_lowercase();
-        if terms.iter().any(|term| lower.contains(term)) {
-            break;
-        }
-        pos += word.chars().count();
-    }
-    if pos >= text.chars().count() || terms.is_empty() {
-        pos = 0;
-    }
+fn excerpt(text: &str, marked: Option<&str>) -> String {
+    // FTS inserts a space immediately before each matched token. A token cannot
+    // start with a space, so the first difference is the match, even after
+    // diacritic folding or inside a path. Only the original text is displayed.
+    let pos = marked
+        .and_then(|marked| text.chars().zip(marked.chars()).position(|(a, b)| a != b))
+        .unwrap_or(0);
     let start = pos.saturating_sub(64);
     let fragment: String = text.chars().skip(start).take(220).collect();
     format!(

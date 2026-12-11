@@ -75,8 +75,25 @@ fn parse_force_query(raw: Option<&str>) -> bool {
     })
 }
 
-/// Builds the `axum::Router` exposing all `vapord` v1 HTTP and WebSocket endpoints
-/// without Bearer authentication.
+/// Requires the local person and refuses requests originating in a wrapped session.
+pub(crate) fn local_person_refusal(
+    state: &DaemonState,
+    guard: &crate::events_v2::Guard,
+    headers: &axum::http::HeaderMap,
+    peer: Option<Peer>,
+) -> Option<axum::response::Response> {
+    use axum::response::IntoResponse;
+    match guard.authenticated_writer(headers) {
+        Ok(crate::tokens::Writer::Person) => {}
+        Ok(_) => return Some(StatusCode::FORBIDDEN.into_response()),
+        Err((status, _)) => return Some(status.into_response()),
+    }
+    crate::connections::not_from_a_session(state, peer)
+        .err()
+        .map(IntoResponse::into_response)
+}
+
+/// Builds the v1 HTTP and WebSocket router without a configured server bearer token.
 pub fn router(state: DaemonState) -> Router {
     router_with_auth(state, None)
 }
@@ -189,7 +206,7 @@ fn scoped_router(
     if local {
         protected = protected
             .merge(crate::events_v2::guarded_read(
-                crate::prompt_history::routes(),
+                crate::prompt_history::routes().merge(crate::forum_quotes::routes(state.clone())),
                 state.clone(),
                 rule,
                 auth_token.clone(),

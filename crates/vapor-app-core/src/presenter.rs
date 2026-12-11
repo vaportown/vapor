@@ -112,6 +112,8 @@ pub struct PresentedSessionRow {
     pub selected: bool,
     pub icon_sha256: Option<String>,
     pub fallback_glyph: String,
+    #[serde(default)]
+    pub project_label: String,
     pub accent_hex: String,
 }
 
@@ -241,6 +243,14 @@ impl SessionBrowser {
             self.selected_task_id = Some(flat_ids[0].to_string());
         }
 
+        let max_label = match viewport {
+            ViewportClass::Compact => 12,
+            ViewportClass::Regular => 18,
+        };
+        let labels = crate::project_labels::project_labels(
+            tasks.iter().map(|task| task.project.as_str()),
+            max_label,
+        );
         let bucket_kinds = [
             SessionBucket::NeedsYou,
             SessionBucket::Working,
@@ -258,6 +268,7 @@ impl SessionBrowser {
                     let (icon_sha256, fallback_glyph, accent_hex) = extract_session_art(task);
                     PresentedSessionRow {
                         selected: self.selected_task_id.as_deref() == Some(task.id.as_str()),
+                        project_label: labels[task.project.as_str()].clone(),
                         task: task.clone(),
                         bucket: kind,
                         icon_sha256,

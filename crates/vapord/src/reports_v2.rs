@@ -204,7 +204,28 @@ fn parse(body: &[u8]) -> Result<Report, Refusal> {
             ))
         })?
         .to_owned();
+    if let PoolEvent::ApprovalUpdated(receipt) = &event
+        && !receipt
+            .approval_id
+            .strip_prefix(&session)
+            .and_then(|tail| tail.strip_prefix('/'))
+            .is_some_and(|n| {
+                !n.is_empty() && n.len() <= 20 && n.bytes().all(|b| b.is_ascii_digit())
+            })
+    {
+        return Err(bad(
+            "an approval id names this wrapper and its sequence number",
+        ));
+    }
     Ok(Report { id, session, event })
+}
+
+fn retained_answer(state: &DaemonState, report: &Report) -> Result<bool, String> {
+    let PoolEvent::ApprovalUpdated(receipt) = &report.event else {
+        return Ok(false);
+    };
+    let db = state.vapor_store().map_err(|e| e.to_string())?;
+    db.has_approval_answer(&state.host_id().0, &report.session, &receipt.approval_id)
 }
 
 /// Applies a report once and answers. A report sent with the person's token is
@@ -255,18 +276,19 @@ fn accept_once(
             report.session,
             report.id
         );
+        let unreadable = |e: String| {
+            eprintln!("vapord: could not look up report {id}: {e}");
+            Refusal(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "the event log could not be read; send the report again".into(),
+            )
+        };
         let known = tokens.applied(&report.session, &report.id)
             || state
                 .vapor_store()
                 .map_err(|e| e.to_string())
                 .and_then(|db| db.event_id_known(vapor_events::DAEMON_SOURCE, &id))
-                .map_err(|e| {
-                    eprintln!("vapord: could not look up report {id}: {e}");
-                    Refusal(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "the event log could not be read; send the report again".into(),
-                    )
-                })?;
+                .map_err(&unreadable)?;
         if !known {
             // A report whose event the log did not take counts in `log.lost` once,
             // from its first failed write until a repeat records it.
@@ -282,6 +304,9 @@ fn accept_once(
                     }
                     None => Err(held),
                 },
+                // An earlier applied report must finish its own append above, even if the
+                // wrapper has since answered. This check covers only newly received reports.
+                None if retained_answer(state, &report).map_err(unreadable)? => Ok(0),
                 None => {
                     let event = report.event.clone();
                     // Only the original authenticated wrapper report can request a
@@ -299,8 +324,8 @@ fn accept_once(
                         new_limit.replace(event.clone());
                     }
                     match state.emit_report(report.event, &id) {
-                        (Some(_), _) => Ok(0),
-                        (None, record) => {
+                        Err(crate::state::ApprovalReplay) | Ok((Some(_), _)) => Ok(0),
+                        Ok((None, record)) => {
                             state
                                 .event_log()
                                 .note_lost(lost(&event), crate::triggers_v2::now());
@@ -436,6 +461,172 @@ mod tests {
             .unwrap()
             .map(Result::unwrap)
             .collect()
+    }
+
+    fn approval(session: &str, id: &str, status: &str) -> PoolEvent {
+        let fixtures: Value =
+            serde_json::from_str(include_str!("../../vapor-proto/fixtures/v1.json")).unwrap();
+        let mut record = fixtures["pool_events"]["approval_updated"].clone();
+        record["session_id"] = json!(session);
+        record["approval_id"] = json!(id);
+        record["state"] = json!(status);
+        serde_json::from_value(record).unwrap()
+    }
+
+    #[test]
+    fn stale_approval_reports_are_acknowledged_without_a_retry_or_log_entry() {
+        let (state, dir) = file_state("first-approval");
+        let event = |status| approval("s1", "s1/1", status);
+        let mut rx = state.subscribe();
+        accepted(
+            &state,
+            &Writer::Person,
+            &body("answer", "approval.decided", &event("answered")),
+        );
+        assert_eq!(broadcasts(&mut rx), 1);
+        let lost = state.event_log().lost().0;
+        for status in ["escalated", "approved", "withdrawn"] {
+            let replay = body(status, "approval.decided", &event(status));
+            for _ in 0..2 {
+                accepted(&state, &Writer::Person, &replay);
+            }
+            assert!(logged(&dir, &format!("report/s1/{status}")).is_empty());
+        }
+        assert_eq!(state.event_log().lost().0, lost);
+        assert_eq!(broadcasts(&mut rx), 0);
+        drop(state);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_reconnected_wrapper_cannot_reopen_its_retained_answer() {
+        let (state, dir) = file_state("retained-approval");
+        let report = |id, session, key, status| {
+            body(id, "approval.decided", &approval(session, key, status))
+        };
+        accepted(
+            &state,
+            &Writer::Person,
+            &report("first", "wrap-a", "wrap-a/1", "answered"),
+        );
+        state.emit_event_as(
+            approval("wrap-b", "wrap-b/1", "approved"),
+            vapor_events::Origin {
+                trust: vapor_events::Trust::Legacy,
+                ..vapor_events::Origin::INTERNAL
+            },
+        );
+        drop(state);
+        let state =
+            DaemonState::load_or_new(RoutingPolicy::default(), Some(dir.join("pool.json")), None)
+                .unwrap();
+        let mut rx = state.subscribe();
+        let reply = accepted(
+            &state,
+            &Writer::Person,
+            &report("reconnected", "wrap-a", "wrap-a/1", "escalated"),
+        );
+        assert!(tokens_of(&reply).is_some());
+        assert_eq!(broadcasts(&mut rx), 0);
+        assert!(logged(&dir, "report/wrap-a/reconnected").is_empty());
+        accepted(
+            &state,
+            &Writer::Person,
+            &report("another", "wrap-a", "wrap-a/2", "escalated"),
+        );
+        accepted(
+            &state,
+            &Writer::Person,
+            &report("other", "wrap-b", "wrap-b/1", "escalated"),
+        );
+        assert_eq!(broadcasts(&mut rx), 2);
+        drop(state);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_unauthenticated_legacy_report_cannot_block_the_wrappers_own_decision() {
+        let (state, dir) = file_state("approval-ingress");
+        let event = |status| approval("s1", "s1/1", status);
+        let legacy = vapor_events::Origin {
+            trust: vapor_events::Trust::Legacy,
+            ..vapor_events::Origin::INTERNAL
+        };
+        state.emit_event_as(event("approved"), legacy);
+        let mut rx = state.subscribe();
+        accepted(
+            &state,
+            &Writer::Person,
+            &body("confirmed", "approval.decided", &event("answered")),
+        );
+        assert_eq!(broadcasts(&mut rx), 1);
+        state.emit_event_as(event("escalated"), legacy);
+        assert_eq!(broadcasts(&mut rx), 0);
+        drop(state);
+        let state =
+            DaemonState::load_or_new(RoutingPolicy::default(), Some(dir.join("pool.json")), None)
+                .unwrap();
+        let mut rx = state.subscribe();
+        state.emit_event_as(event("escalated"), legacy);
+        assert_eq!(broadcasts(&mut rx), 0);
+        drop(state);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_lost_append_of_an_applied_escalation_recovers_after_the_answer() {
+        let (state, dir) = file_state("late-approval-append");
+        state.vapor_store().unwrap();
+        let database = vapor_store::sqlite_ffi::open_raw_for_tests(dir.join("vapor.db")).unwrap();
+        database.execute_batch("CREATE TRIGGER block_one BEFORE INSERT ON events
+            WHEN NEW.id='report/s1/escalate' BEGIN SELECT RAISE(ABORT, 'fixture append failure'); END").unwrap();
+        let earlier = body(
+            "escalate",
+            "approval.decided",
+            &approval("s1", "s1/1", "escalated"),
+        );
+        let mut rx = state.subscribe();
+        assert!(matches!(
+            accept(&state, &Writer::Person, &earlier),
+            Err(Refusal(StatusCode::SERVICE_UNAVAILABLE, _))
+        ));
+        assert_eq!(broadcasts(&mut rx), 1);
+        assert_eq!(state.event_log().lost().0, 1);
+        database.execute_batch("DROP TRIGGER block_one").unwrap();
+        accepted(
+            &state,
+            &Writer::Person,
+            &body(
+                "answer",
+                "approval.decided",
+                &approval("s1", "s1/1", "answered"),
+            ),
+        );
+        assert_eq!(broadcasts(&mut rx), 1);
+        accepted(&state, &Writer::Person, &earlier);
+        assert_eq!(broadcasts(&mut rx), 0);
+        assert_eq!(logged(&dir, "report/s1/escalate").len(), 1);
+        assert_eq!(state.event_log().lost().0, 0);
+        let rows = state.session_approvals("s1").unwrap();
+        assert_eq!(rows[0].state, vapor_proto::ApprovalState::Answered);
+        drop(database);
+        drop(state);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_wrappers_report_must_name_its_own_approval_sequence() {
+        for id in ["other/1", "s1/", "s1/id", "s1/1/1"] {
+            let report = body(
+                "reported",
+                "approval.decided",
+                &approval("s1", id, "approved"),
+            );
+            assert!(
+                matches!(parse(&report), Err(Refusal(StatusCode::BAD_REQUEST, _))),
+                "{id}"
+            );
+        }
     }
 
     fn tokens_of(answer: &Value) -> Option<(String, String)> {
@@ -680,7 +871,7 @@ mod tests {
             // The store refuses every append at once while the table is away, as it
             // refuses one it could not make within its wait.
             other
-                .execute_batch("ALTER TABLE events RENAME TO events_away")
+                .execute_batch("CREATE TRIGGER refuse_append BEFORE INSERT ON events BEGIN SELECT RAISE(ABORT, 'fixture append failure'); END")
                 .unwrap();
             let refused = accept(&state, &Writer::Person, &report);
             assert!(
@@ -699,9 +890,7 @@ mod tests {
                 lost,
                 "{event_type}: counted twice"
             );
-            other
-                .execute_batch("ALTER TABLE events_away RENAME TO events")
-                .unwrap();
+            other.execute_batch("DROP TRIGGER refuse_append").unwrap();
             drop(other);
             accepted(&state, &Writer::Person, &report);
             assert_eq!(

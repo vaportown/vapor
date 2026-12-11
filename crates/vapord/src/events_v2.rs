@@ -953,7 +953,9 @@ async fn meta(
     }
     if matches!(rule, HostRule::Socket | HostRule::Loopback(_)) {
         for name in [
+            "local-forum-quotes-v1",
             vapor_proto::chapters::FEATURE,
+            vapor_proto::chapters::COMPLETION_FEATURE,
             vapor_proto::search::HISTORY_HYBRID_FEATURE,
         ] {
             meta.features.push(vapor_events::Feature {
@@ -1664,7 +1666,7 @@ pub(crate) mod tests {
                     cwd: "/w".into(),
                     started_at_secs: 1,
                 };
-                state.emit_report(started, "report/table/r1")
+                state.emit_report(started, "report/table/r1").unwrap()
             })
         };
         held_at(&state, "tasks");

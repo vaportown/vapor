@@ -558,6 +558,11 @@ fn base_title(task: &TaskRecord) -> String {
     make_pane_slug(extract_at_project(&task.prompt).1)
 }
 
+/// This report repeated or regressed an identified approval. The reporter may stop
+/// retrying it without appending a log row or changing the accepted decision.
+#[derive(Debug)]
+pub(crate) struct ApprovalReplay;
+
 struct DaemonStateInner {
     plugins: Arc<PluginRegistry>,
     probe_lock: Arc<Mutex<()>>,
@@ -1085,14 +1090,18 @@ impl DaemonState {
     /// with that origin's trust mark, and the session record change it causes directly
     /// keeps the mark. Work the daemon schedules later (naming, Mission wakes) does not.
     pub fn emit_event_as(&self, event: PoolEvent, origin: vapor_events::Origin) {
-        self.emit_event_with(event, origin, None);
+        let _ = self.emit_event_with(event, origin, None);
     }
 
     /// [`Self::emit_event`] for a lifecycle report from Vapor's own wrapper, which
     /// arrived with a wrapper token or the person's local token. Its log event is
     /// `internal` and carries `id`, so the log records it at most once however often
     /// the wrapper repeats it.
-    pub(crate) fn emit_report(&self, event: PoolEvent, id: &str) -> (Option<u64>, Option<String>) {
+    pub(crate) fn emit_report(
+        &self,
+        event: PoolEvent,
+        id: &str,
+    ) -> Result<(Option<u64>, Option<String>), ApprovalReplay> {
         self.emit_event_with(event, vapor_events::Origin::INTERNAL, Some(id))
     }
 
@@ -1125,7 +1134,7 @@ impl DaemonState {
         event: PoolEvent,
         origin: vapor_events::Origin,
         id: Option<&str>,
-    ) -> (Option<u64>, Option<String>) {
+    ) -> Result<(Option<u64>, Option<String>), ApprovalReplay> {
         crate::telemetry::note_pool_event(&event);
         let updated_task = if matches!(
             event,
@@ -1153,8 +1162,29 @@ impl DaemonState {
         if let PoolEvent::ApprovalUpdated(approval) = &event {
             // A report that would reopen a settled request is not kept, sent to Trail,
             // logged, or broadcast.
-            if !self.inner.runtime.approvals.record(approval) {
-                return (None, None);
+            if origin.trust == vapor_events::Trust::Legacy
+                && self
+                    .vapor_store()
+                    .ok()
+                    .and_then(|db| {
+                        db.has_approval_answer(
+                            &self.host_id().0,
+                            &approval.session_id.0,
+                            &approval.approval_id,
+                        )
+                        .ok()
+                    })
+                    .unwrap_or(true)
+            {
+                return Err(ApprovalReplay);
+            }
+            if !self
+                .inner
+                .runtime
+                .approvals
+                .record_from(approval, origin.trust)
+            {
+                return Err(ApprovalReplay);
             }
             if tokio::runtime::Handle::try_current().is_ok() {
                 self.inner.runtime.approvals.send_to_trail(approval.clone());
@@ -1248,7 +1278,7 @@ impl DaemonState {
                 });
             }
         }
-        (seq, record)
+        Ok((seq, record))
     }
 
     /// Sends an event to plugins and live subscribers, and tells `task_lifecycle` plugins

@@ -18,6 +18,7 @@ mod forum_claims;
 pub mod forum_events;
 mod forum_merge;
 mod forum_prime;
+pub mod forum_quotes;
 pub mod hlc;
 pub mod landings;
 pub mod mission_effects;
@@ -168,6 +169,7 @@ fn migrate_forum_clocks(conn: &SqliteConn) -> Result<(), String> {
 fn migrate(conn: &SqliteConn) -> Result<bool, String> {
     conn.exec_batch(SCHEMA_SQL)?;
     migrate_forum_clocks(conn)?;
+    conn.exec_batch(include_str!("forum_quotes.sql"))?;
     conn.exec_batch(include_str!("missions.sql"))?;
     missions::migrate_price_basis(conn)?;
     conn.exec_batch(include_str!("events.sql"))?;

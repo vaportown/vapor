@@ -707,7 +707,7 @@ fn session_lines(state: &TuiState) -> (Vec<ListItem<'_>>, Option<usize>) {
                 row_visual(state, row).0.to_owned(),
                 projected(state, id, S::SESSION_ROW_TITLE, &row.task.title),
                 projected(state, id, S::SESSION_ROW_BADGES, ""),
-                projected(state, id, S::SESSION_ROW_META, ""),
+                projected(state, id, S::SESSION_ROW_META, &row.project_label),
                 projected(state, id, S::SESSION_ROW_TRAILING_ACTIONS, ""),
             ];
             let hovered = state.hovered(&WidgetId::Session(row.task.id.clone()));
@@ -991,13 +991,23 @@ fn missions(frame: &mut Frame, area: Rect, state: &TuiState) {
 fn forum(frame: &mut Frame, area: Rect, state: &TuiState) {
     let mut lines = Vec::new();
     let mut selected = None;
-    match &state.forum {
-        Some(ViewNode::ThreadView { title, posts, .. }) => {
-            lines.push(ListItem::new(title.as_str()).style(Style::default().fg(ACCENT)));
-            for post in posts {
-                lines.push(ListItem::new(format!("{}  {}", post.author, post.body)));
-            }
-        }
+    if let Some(view) = &state.forum_view {
+        use crate::forum_thread::Role;
+        let border = block("Forum");
+        let inner = border.inner(area);
+        let visible: Vec<_> = view
+            .visible(inner.width, inner.height)
+            .into_iter()
+            .map(|(role, text)| match role {
+                Role::Title => Line::styled(text, Style::default().fg(ACCENT)),
+                Role::Author => Line::styled(text, Style::default().fg(MUTED)),
+                Role::Body => Line::raw(text),
+            })
+            .collect();
+        frame.render_widget(Paragraph::new(visible).block(border), area);
+        return;
+    }
+    match state.forum_page() {
         Some(ViewNode::SectionList { sections }) => {
             for section in sections {
                 lines

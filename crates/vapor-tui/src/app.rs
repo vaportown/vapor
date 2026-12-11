@@ -66,7 +66,8 @@ pub struct TuiState {
     pub(crate) external_editor_requested: bool,
     pub(crate) composer_width: std::cell::Cell<u16>,
     pub detail_open: bool,
-    pub forum: Option<ViewNode>,
+    forum: Option<ViewNode>,
+    pub(crate) forum_view: Option<crate::forum_thread::ThreadView>,
     pub forum_thread: Option<String>,
     pub forum_selection: usize,
     pub missions: Vec<vapor_proto::missions::Mission>,
@@ -124,6 +125,7 @@ impl TuiState {
             composer_width: std::cell::Cell::new(70),
             detail_open: false,
             forum: None,
+            forum_view: None,
             forum_thread: None,
             forum_selection: 0,
             missions: Vec::new(),
@@ -208,7 +210,15 @@ impl TuiState {
     }
 
     pub(crate) fn present(&mut self) {
-        self.sessions = self.browser.present(&self.tasks, ViewportClass::Regular);
+        self.sessions = self.browser.present(&self.tasks, self.sessions.viewport);
+    }
+
+    /// Recompute row labels only when crossing the compact layout breakpoint.
+    pub fn set_terminal_width(&mut self, cols: u16) {
+        let viewport = ViewportClass::from_terminal_cols(cols);
+        if self.sessions.viewport != viewport {
+            self.sessions = self.browser.present(&self.tasks, viewport);
+        }
     }
 
     /// Check the content address and dimensions before forwarding an icon to the terminal.
@@ -289,6 +299,34 @@ impl TuiState {
         self.editor = InputMode::Normal;
         self.draft.clear();
         self.present();
+    }
+
+    /// Parse the bounded card profile once when a page arrives, outside the draw loop.
+    pub fn set_forum_page(&mut self, page: Option<ViewNode>) {
+        fn thread_id(page: Option<&ViewNode>) -> Option<&str> {
+            match page {
+                Some(ViewNode::ThreadView { thread_id, .. }) => Some(thread_id),
+                _ => None,
+            }
+        }
+        let same = thread_id(self.forum.as_ref()) == thread_id(page.as_ref());
+        let previous = self.forum_view.take();
+        self.forum_view = match &page {
+            Some(ViewNode::ThreadView { title, posts, .. }) => {
+                let mut view = crate::forum_thread::ThreadView::new(title, posts);
+                if let Some(old) = previous.filter(|_| same) {
+                    view.offset.set(old.offset.get());
+                    view.source = old.source && view.has_panels;
+                }
+                Some(view)
+            }
+            _ => None,
+        };
+        self.forum = page;
+    }
+
+    pub fn forum_page(&self) -> Option<&ViewNode> {
+        self.forum.as_ref()
     }
 
     pub fn forum_threads(&self) -> &[vapor_proto::ViewListItem] {
@@ -572,6 +610,11 @@ impl TuiState {
                                 .min(self.workspace_pages.len().saturating_sub(1));
                         }
                     } else if self.workspace == WorkspaceTab::Forum {
+                        if let Some(view) = &self.forum_view {
+                            view.offset
+                                .set(view.offset.get().saturating_add_signed(delta));
+                            return None;
+                        }
                         self.forum_selection = self
                             .forum_selection
                             .saturating_add_signed(delta)
@@ -607,6 +650,14 @@ impl TuiState {
                     self.workspace_page = None;
                     self.page_scroll.set(0);
                     return Some(TuiAction::LoadPlugins);
+                }
+                KeyIntent::CyclePane
+                    if self.workspace == WorkspaceTab::Forum
+                        && self.forum_view.as_ref().is_some_and(|v| v.has_panels) =>
+                {
+                    let view = self.forum_view.as_mut()?;
+                    view.source = !view.source;
+                    view.offset.set(0);
                 }
                 KeyIntent::Confirm if self.workspace == WorkspaceTab::Forum => {
                     self.forum_thread =

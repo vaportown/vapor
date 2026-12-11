@@ -88,6 +88,84 @@ fn store_of(state: &DaemonState) -> Arc<dyn SecretStore> {
 }
 
 #[tokio::test]
+async fn forum_quotes_recheck_the_whole_post_and_personal_metadata_after_registration() {
+    use sha2::{Digest, Sha256};
+    use vapor_store::forum_quotes::{QuoteSelection, QuoteSource, QuoteWrite};
+    let state = daemon(true);
+    assert_eq!(store_of(&state).backend().as_str(), "memory");
+    let db = state.vapor_store().unwrap();
+    let mut selections = Vec::new();
+    // A protected value outside the selected range can straddle a 64 KiB boundary.
+    for (i, body) in [
+        format!("word {}{}", "x ".repeat(32763), VALUE),
+        "word alone".into(),
+        "word again".into(),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (thread, post) = db
+            .forum_post("books", None, "Source", "reader", &body, 1)
+            .unwrap();
+        let source = QuoteSource {
+            host_id: "desk".into(),
+            project: "books".into(),
+            thread_id: thread.id,
+            post_id: post.id,
+            body_sha256: format!("{:x}", Sha256::digest(&body)),
+        };
+        let rev = state
+            .with_forum_quote_check(|check| db.prepare_forum_quote(&source, check))
+            .unwrap()
+            .unwrap();
+        let selection: QuoteSelection = serde_json::from_value(json!({
+            "host_id":"desk","project":"books","post_id":source.post_id,"thread_id":source.thread_id,"body_sha256":source.body_sha256,
+            "source_revision":rev,"request_id":format!("{i:032x}"),"start_utf8":0,"end_utf8":4,
+            "surface":{"view_id":"forum","instance_id":"shipped-field","component_id":"body","revision":1,
+                       "field":{"kind":"session","id": if i == 2 { VALUE } else { "reading" }}},
+            "comment":if i == 1 { VALUE } else { "note" }
+        })).unwrap();
+        assert_eq!(
+            state
+                .with_forum_quote_check(|check| db.save_forum_quote_checked(&selection, check))
+                .unwrap(),
+            QuoteWrite::Saved
+        );
+        selections.push((source, selection));
+    }
+    assert!(
+        person(&state, "add", add_body("forge"))
+            .await
+            .0
+            .is_success()
+    );
+    let page = state
+        .with_forum_quote_check(|check| {
+            db.forum_quotes_checked("desk", "books", "", None, None, check)
+        })
+        .unwrap()
+        .unwrap();
+    assert!(page.items.is_empty());
+    for (i, (source, mut selection)) in selections.into_iter().enumerate() {
+        if i == 0 {
+            assert!(
+                state
+                    .with_forum_quote_check(|check| db.prepare_forum_quote(&source, check))
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        selection.request_id = format!("{:032x}", i + 20);
+        assert_eq!(
+            state
+                .with_forum_quote_check(|check| db.save_forum_quote_checked(&selection, check))
+                .unwrap(),
+            QuoteWrite::Unavailable
+        );
+    }
+}
+
+#[tokio::test]
 async fn a_local_redaction_batch_hides_a_registered_value_and_never_reads_the_real_store() {
     let state = daemon(true);
     let (added, _) = person(&state, "add", add_body("forge")).await;

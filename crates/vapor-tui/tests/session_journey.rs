@@ -60,6 +60,42 @@ fn checkpoint(state: &TuiState, cols: u16, name: &str) -> String {
     text
 }
 
+// spec[verify ui.chip.project-label]
+#[test]
+fn compact_project_chips_distinguish_siblings_and_full_names_remain_searchable() {
+    let mut state = TuiState::new(
+        PoolSnapshot::default(),
+        GraphicsMode::UnicodeTruecolor,
+        "Rex",
+        "Local",
+    );
+    let mut north = task("a", "First", "working");
+    north.project = "Plan-Client-North-Work".into();
+    let mut south = task("b", "Second", "working");
+    south.project = "Plan-Client-South-Work".into();
+    state.update_tasks(vec![north, south]);
+    state.handle_key(KeyCode::Char('1'));
+    state.set_terminal_width(68);
+    let compact = checkpoint(&state, 68, "compact-projects.svg");
+    let rows = &state.sessions.sections[0].rows;
+    assert_ne!(rows[0].project_label, rows[1].project_label);
+    for row in rows {
+        assert!(compact.contains(&row.project_label));
+        assert_eq!(row.project_label, row.project_label.to_lowercase());
+    }
+    state.handle_key(KeyCode::Char('/'));
+    for c in "client-south".chars() {
+        state.handle_key(KeyCode::Char(c));
+    }
+    state.handle_key(KeyCode::Enter);
+    state.set_terminal_width(120);
+    assert_eq!(state.sessions.total_matching, 1);
+    assert_eq!(
+        state.selected_task().unwrap().project,
+        "Plan-Client-South-Work"
+    );
+}
+
 #[test]
 fn large_draft_stays_editable_when_a_direct_launch_cannot_carry_it() {
     let mut state = TuiState::new(
@@ -769,4 +805,100 @@ fn steer_mission_and_recover_on_a_compact_terminal() {
     );
     state.mission_notice = None;
     assert!(checkpoint(&state, 60, "mission-recovery.svg").contains("No Missions on this host"));
+}
+
+#[test]
+fn forum_cards_switch_to_the_original_post_and_scroll_at_narrow_widths() {
+    use vapor_proto::{ThreadPostNode, ViewNode};
+    let mut state = TuiState::new(
+        Default::default(),
+        GraphicsMode::UnicodeTruecolor,
+        String::new(),
+        String::new(),
+    );
+    assert_eq!(
+        state.handle_key(KeyCode::Char('3')),
+        Some(TuiAction::LoadForum)
+    );
+    let json = r#"{"kind":"key_value_card","title":"Build","rows":[["Target","iPhone"],["Result","Passed"]]}"#;
+    let body = format!("```vapor-view-v1\n{json}\n```");
+    let page = |id: &str, body: &str| ViewNode::ThreadView {
+        thread_id: id.into(),
+        title: "Build report".into(),
+        status: "open".into(),
+        posts: vec![ThreadPostNode {
+            id: "post".into(),
+            author: "Agent".into(),
+            body: body.into(),
+            created_at_secs: 1,
+            badge: None,
+        }],
+    };
+    state.set_forum_page(Some(page("t", &body)));
+    let screen = |state: &TuiState, width, height| {
+        let mut term = Terminal::new(TestBackend::new(width, height)).unwrap();
+        term.draw(|f| ui::draw_frame(f, state)).unwrap();
+        term.backend()
+            .buffer()
+            .content
+            .chunks(usize::from(width))
+            .map(|row| row.iter().map(|c| c.symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let rendered = checkpoint(&state, 72, "forum-native-panel");
+    assert!(
+        rendered.contains("Target: iPhone") && rendered.contains("Result: Passed"),
+        "{rendered}"
+    );
+    assert!(!rendered.contains("key_value_card"));
+    assert!(rendered.contains("Tab show source") && !rendered.contains("select thread"));
+    state.handle_key(KeyCode::Tab);
+    assert!(screen(&state, 72, 20).contains("vapor-view-v1"));
+    for _ in 0..40 {
+        state.handle_key(KeyCode::Down);
+    }
+    let bottom = screen(&state, 23, 12);
+    assert!(bottom.contains("```"), "{bottom}");
+    state.handle_key(KeyCode::Tab);
+    assert!(screen(&state, 72, 20).contains("Result: Passed"));
+    state.set_forum_page(Some(page("other", "New text\u{1b}\u{202e}")));
+    let changed = screen(&state, 72, 20);
+    assert!(changed.contains("New text") && !changed.contains("Passed"));
+    state.set_forum_page(None);
+    assert!(!screen(&state, 72, 20).contains("New text"));
+}
+
+#[test]
+fn forum_scroll_reaches_the_last_post_after_seventy_thousand_lines() {
+    use vapor_proto::{ThreadPostNode, ViewNode};
+    let mut state = TuiState::new(
+        Default::default(),
+        GraphicsMode::UnicodeTruecolor,
+        String::new(),
+        String::new(),
+    );
+    state.handle_key(KeyCode::Char('3'));
+    let post = |id: &str, body: String| ThreadPostNode {
+        id: id.into(),
+        author: "Agent".into(),
+        body,
+        created_at_secs: 1,
+        badge: None,
+    };
+    let card = "```vapor-view-v1\n{\"kind\":\"key_value_card\",\"title\":\"Receipt\",\"rows\":[[\"Final\",\"Reached\"]]}\n```";
+    state.set_forum_page(Some(ViewNode::ThreadView {
+        thread_id: "long".into(),
+        title: "Long thread".into(),
+        status: "open".into(),
+        posts: vec![
+            post("first", "row\n".repeat(70_000)),
+            post("last", card.into()),
+        ],
+    }));
+    for _ in 0..70_100 {
+        state.handle_key(KeyCode::Down);
+    }
+    let screen = checkpoint(&state, 72, "forum-large-thread-last-post");
+    assert!(screen.contains("Final: Reached"), "{screen}");
 }

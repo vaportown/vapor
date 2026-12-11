@@ -17,5 +17,4 @@ WITH hits AS MATERIALIZED (
            COALESCE(1.0/(60+l.pos),0)+COALESCE(1.0/(60+v.pos),0) AS score
     FROM roots r LEFT JOIN lexical l ON l.root=r.root LEFT JOIN dense v ON v.root=r.root
 )
-SELECT f.root,d.parent,d.project,d.at_ms,d.text FROM fused f JOIN docs d ON d.doc=f.passage
-ORDER BY f.score DESC,d.at_ms DESC,f.root LIMIT ?5 OFFSET ?6
+SELECT f.root,d.id,f.score,d.at_ms FROM fused f JOIN docs d ON d.doc=f.passage

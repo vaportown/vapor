@@ -15,6 +15,10 @@ Each record has a key, a kind, where it came from, how urgent it is, a title, an
 
 When a session reports that it waits on a permission, a question, a sign-in, a usage limit, or an error, the daemon opens a `detected` record in the same call that applies the report, before the change is broadcast. When the session reports the need is gone, because you answered in the terminal, the record resolves as `cleared`. When the session ends, its records are withdrawn. A detected record offers only "open the session": Vapor does not answer a prompt it saw on a terminal.
 
+For a wrapper approval, the wrapper reports a sequence number under its own session ID. The daemon keeps its first reported answer. If the session closes first, a later answer can correct the withdrawal. After a daemon restart, a retained authenticated answer in the local event journal prevents a replay from reopening that approval.
+
+Rex's blocked status identifies a pane and its current activity. Following a question into another pane requires an explicit request identity shared by the two panes.
+
 The daemon declares one record of its own: when it cannot renew a Claude Code sign-in that expires within 3 days, it opens an `auth` record keyed `claude-login-expiry:<harness-id>`, whose Renew sign-in action starts a renewal. See [Claude Code sign-in renewal](harness-sign-in.md).
 
 The needs-you count is the number of unresolved `needs_you` records that are not passive, snoozed ones included, from one query.

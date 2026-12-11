@@ -281,7 +281,9 @@ async fn the_meta_route_lists_the_events_feature_and_the_log() {
     let (status, body) = get(addr, "/v2/meta").await;
     assert_eq!(status, 200, "{body}");
     let meta: Meta = serde_json::from_str(&body).unwrap();
-    assert_eq!(meta.features.len(), 11);
+    assert_eq!(meta.features.len(), 13);
+    assert!(meta.has_feature(vapor_proto::chapters::COMPLETION_FEATURE));
+    assert!(meta.has_feature("local-forum-quotes-v1"));
     assert!(meta.has_feature(vapor_proto::chapters::FEATURE));
     assert!(meta.has_feature(vapor_proto::dispatch::MODEL_SELECTION_FEATURE));
     assert!(meta.has_feature(vapor_proto::search::HISTORY_HYBRID_FEATURE));

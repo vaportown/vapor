@@ -294,6 +294,32 @@ impl VaporStore {
             .is_empty())
     }
 
+    /// Whether this host retains an authenticated answer from the wrapper for this
+    /// request. The subject index restricts the read to one approval's reports.
+    pub fn has_approval_answer(
+        &self,
+        host: &str,
+        wrapper: &str,
+        approval: &str,
+    ) -> Result<bool, String> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(!guard
+            .conn
+            .query(
+                "SELECT 1 FROM events WHERE subject=?1 AND host=?2 AND type='approval.decided'
+             AND source='daemon' AND trust='internal'
+             AND json_extract(data,'$.wrapper_session')=?3 AND json_extract(data,'$.approval_id')=?4
+             AND json_extract(data,'$.state') IN ('answered','approved') LIMIT 1",
+                &[
+                    format!("approval/{approval}").into(),
+                    host.into(),
+                    wrapper.into(),
+                    approval.into(),
+                ],
+            )?
+            .is_empty())
+    }
+
     /// Returns retained events after `after`, in position order, at most `limit`.
     ///
     /// When retention removed positions after `after`, the page names that gap and
