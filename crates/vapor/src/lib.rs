@@ -17,6 +17,7 @@ pub mod daemon;
 pub mod doctor;
 pub mod event_cli;
 mod field_cli;
+mod field_fuel_cli;
 mod file_cli;
 mod fuel_view;
 mod history_cli;

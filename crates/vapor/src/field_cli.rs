@@ -5,6 +5,9 @@ use crate::client::{DEFAULT_DAEMON_URL, VaporClient};
 use std::io::Read;
 
 pub(crate) async fn run(args: &[String]) -> Result<i32, String> {
+    if args.first().is_some_and(|kind| kind == "fuel-marks") {
+        return crate::field_fuel_cli::run(&args[1..]).await;
+    }
     let usage = "usage: vapor field quotes (prepare|save|search|forget) --stdin";
     let [kind, op, input] = args else {
         return Err(usage.into());
