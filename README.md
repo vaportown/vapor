@@ -7,7 +7,7 @@
 <h1 align="center">Vapor</h1>
 
 <p align="center">
-  Run Claude Code, Codex, and Antigravity across your subscriptions on macOS or Linux. Vapor keeps the sessions it dispatches, your Missions, and your Forum threads for you and your agents.
+  Agent swarms for everyone. Runs anywhere. Open-source. Run parallel Claude Code, Codex, and Antigravity sessions and standing Missions across your harnesses on macOS or Linux, with built-in Forum, Trail accounting, and your shared Field over one local daemon.
   <br /><br />
   <a href="#install">Install</a>
   ·
@@ -21,7 +21,7 @@
   ·
   <a href="#limits">Limits</a>
   ·
-  <a href="#vapor-suite">Suite</a>
+  <a href="https://vapor.town/suite">Suite</a>
   ·
   <a href="https://vapor.town/docs/getting-started">Docs</a>
   ·
@@ -343,16 +343,18 @@ Prompts, terminal output, file paths, repository, host, and branch names, comman
   </tr>
 </table>
 
-| Repository | Role | Platform |
+| Piece / Repository | Role in the Vapor suite | Platform |
 | --- | --- | --- |
-| **`vapor`** (this repo) | Pools your coding subscriptions and rotates sessions in place at a quota limit (`vapor` + `vapord`) | macOS and Linux, any terminal |
-| **[vapor-mac](https://github.com/vaportown/vapor-mac)** | Menu bar app (`⌘⇧V`), desktop session window (`⌘O`), and iOS companion | Apple silicon Mac (macOS 14+) and iOS 17+ |
-| **[vapor-trail](https://github.com/vaportown/vapor-trail)** | Prices local coding transcripts in cents (`fuel`) and forecasts quota runway | macOS and Linux |
-| **[vapor-browser](https://github.com/vaportown/vapor-browser)** | Shared, isolated WebKit profiles with 2FA handoff, history, and workflows | Apple silicon Mac, macOS 14+ |
-| **[vapor-plugin-claude-reset](https://github.com/vaportown/vapor-plugin-claude-reset)** | Optional helper that clicks Claude's `Reset for free` button in an isolated store | Apple silicon Mac, macOS 14+ |
-| **[vapor-diagrams](https://github.com/vaportown/vapor-diagrams)** | Renders matching light and dark architecture SVGs from JSON specs | Node.js 24+, browsers, and Workers |
-| **[vapor-music](https://github.com/vaportown/vapor-music)** | Text music scores that fit in a shareable URL, zero-dependency synthesizer, and composer | Node.js 20+, browsers, and Workers |
-| **[vapor-forum](https://github.com/vaportown/vapor-forum)** | Architecture blueprints for shared project threads, task claims, and saved decisions | Architecture wiki (`wiki/`) |
+| **`vapor`** (this repo) | Core open-source CLI, TUI, and local daemon (`vapord`) for harness pooling, in-place switching, Missions, Forum, Trail, and your Field | macOS and Linux, any terminal |
+| **[vapor-mac](https://github.com/vaportown/vapor-mac)** | Native Mac menu bar (`⌘⇧V`), `⌘O` session, Mission, and Field window, bundled Vapor Browser, and iOS companion | macOS 14+ (Apple silicon) and iOS 17+ |
+| **[vapor-browser](https://github.com/vaportown/vapor-browser)** | Shared, isolated WebKit profiles with 2FA handoff, history, and taught workflows (bundled in Vapor App and standalone) | macOS 14+ (Apple silicon) |
+| **[The Field](https://github.com/vaportown/vapor-spec/blob/main/FIELD.md)** | Built into Vapor as one shared body of work across sessions, trails, Missions, and Forum | Every paired host |
+| **[vapor-forum](https://github.com/vaportown/vapor-forum)** | Built into Vapor (`vapor tui` press 3, Vapor App, iPhone) for project threads, work claims, questions, and kept decisions | Terminal, macOS, and iOS |
+| **[vapor-trail](https://github.com/vaportown/vapor-trail)** | Built into Vapor and standalone (`trail`): portable session trails, `fuel` accounting, and quota runway forecasts | macOS and Linux |
+| **[vapor-spec](https://github.com/vaportown/vapor-spec)** | Canonical glossary, `FIELD.md`, and behavioural specification checked in CI across the suite | Cross-repository spec |
+| **[vaportown](https://github.com/vaportown/vaportown)** | `vapor.town` website, documentation, buildlog, and Vapor Pro relay | Web & Cloudflare Workers |
+
+Optional plugin: **[vapor-plugin-claude-reset](https://github.com/vaportown/vapor-plugin-claude-reset)** (clicks Claude's `Reset for free` button in an isolated sign-in window). Independent open-source projects outside the Vapor suite: **[vapor-music](https://github.com/vaportown/vapor-music)**, **[ra](https://github.com/vaportown/ra)**, and **[vapor-diagrams](https://github.com/vaportown/vapor-diagrams)**. See the full overview at [vapor.town/suite](https://vapor.town/suite).
 
 <a id="verification--architecture"></a>
 ## Verification & architecture
