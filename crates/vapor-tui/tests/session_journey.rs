@@ -905,3 +905,36 @@ fn forum_scroll_reaches_the_last_post_after_seventy_thousand_lines() {
     let screen = checkpoint(&state, 72, "forum-large-thread-last-post");
     assert!(screen.contains("Final: Reached"), "{screen}");
 }
+
+#[test]
+fn forum_claims_show_the_holder_fence_and_deadline_at_two_terminal_widths() {
+    use vapor_proto::ViewNode;
+    let mut state = TuiState::new(
+        Default::default(),
+        GraphicsMode::UnicodeTruecolor,
+        String::new(),
+        String::new(),
+    );
+    state.handle_key(KeyCode::Char('3'));
+    let page: ViewNode = serde_json::from_value(serde_json::json!({
+        "kind": "section_list", "sections": [{
+            "id": "fenced_tasks", "title": "Active Fenced Claims", "items": [{
+                "id": "claim.fixture", "title": "Check the guide",
+                "subtitle": "pass-one · fence 7 · due 2026-12-11 10:11:12 UTC"
+            }]
+        }]
+    }))
+    .unwrap();
+    state.set_forum_page(Some(page));
+    for width in [40, 96] {
+        let screen = checkpoint(&state, width, "forum-claim-deadline.svg");
+        for text in [
+            "Check the guide",
+            "pass-one",
+            "fence 7",
+            "2026-12-11 10:11:12 UTC",
+        ] {
+            assert!(screen.contains(text), "{width} columns, missing {text}");
+        }
+    }
+}

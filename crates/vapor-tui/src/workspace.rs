@@ -1012,6 +1012,21 @@ fn forum(frame: &mut Frame, area: Rect, state: &TuiState) {
                         selected = Some(lines.len());
                     }
                     lines.push(ListItem::new(item.title.as_str()));
+                    if matches!(section.id.as_str(), "fenced_tasks" | "reported_claims")
+                        && let Some(details) = &item.subtitle
+                    {
+                        if Line::from(details.as_str()).width()
+                            <= usize::from(area.width.saturating_sub(2))
+                        {
+                            lines.push(
+                                ListItem::new(details.as_str()).style(Style::default().fg(MUTED)),
+                            );
+                        } else {
+                            for part in details.split(" · ") {
+                                lines.push(ListItem::new(part).style(Style::default().fg(MUTED)));
+                            }
+                        }
+                    }
                 }
             }
         }

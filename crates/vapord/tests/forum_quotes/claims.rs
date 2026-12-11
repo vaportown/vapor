@@ -3,7 +3,7 @@
 
 use super::{KEYS, fixture};
 use serde_json::{Value, json};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use vapord::http;
 
 async fn request(
@@ -13,23 +13,38 @@ async fn request(
     command: &Value,
 ) -> (u16, Option<Value>) {
     let data = command.to_string();
-    let headers = format!(
-        "POST /v1/forum/claims HTTP/1.1\r\nHost: {authority}\r\nAuthorization: Bearer {key}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+    let request = format!(
+        "POST /v1/forum/claims HTTP/1.1\r\nHost: {authority}\r\nAuthorization: Bearer {key}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{data}",
         data.len()
     );
-    stream.write_all(headers.as_bytes()).await.unwrap();
-    stream.write_all(data.as_bytes()).await.unwrap();
-    let mut raw = String::new();
-    stream.read_to_string(&mut raw).await.unwrap();
-    let (head, body) = raw.split_once("\r\n\r\n").unwrap();
-    let code = head.split_whitespace().nth(1).unwrap().parse().unwrap();
-    if code == 200 {
-        assert!(
-            head.to_ascii_lowercase()
-                .contains("cache-control: no-store")
-        );
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    reader.read_line(&mut line).await.unwrap();
+    let code = line.split_whitespace().nth(1).unwrap().parse().unwrap();
+    if code != 200 {
+        return (code, None);
     }
-    (code, serde_json::from_str(body).ok())
+    let mut size = None;
+    let mut no_store = false;
+    loop {
+        line.clear();
+        assert!(reader.read_line(&mut line).await.unwrap() > 0);
+        if line == "\r\n" {
+            break;
+        }
+        let (name, value) = line.trim_end().split_once(':').unwrap();
+        if name.eq_ignore_ascii_case("content-length") {
+            size = Some(value.trim().parse::<usize>().unwrap());
+        }
+        if name.eq_ignore_ascii_case("cache-control") {
+            no_store = value.trim() == "no-store";
+        }
+    }
+    assert!(no_store);
+    let mut body = vec![0; size.unwrap()];
+    reader.read_exact(&mut body).await.unwrap();
+    (code, Some(serde_json::from_slice(&body).unwrap()))
 }
 
 #[cfg(unix)]
