@@ -12,6 +12,7 @@ pub mod missions;
 pub mod pool_governor;
 
 pub mod search;
+pub mod selection_effects;
 pub mod session_views;
 
 pub mod surface;
@@ -857,6 +858,9 @@ pub struct InboxMessage {
     pub id: String,
     /// One line with no control characters.
     pub text: String,
+    /// Present only after the live wrapper privately claims a reviewed selection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection_binding: Option<selection_effects::SelectionBinding>,
     /// Optional sender session id for reply routing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_session: Option<String>,

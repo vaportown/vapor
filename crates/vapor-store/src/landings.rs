@@ -510,6 +510,7 @@ impl VaporStore {
     pub fn inbox_put(&self, put: &InboxPut<'_>, now: u64) -> Result<bool, String> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.conn.with_tx(|conn| {
+            super::selection_effects::prune_listings(conn, now)?;
             conn.execute(
                 "DELETE FROM session_inbox WHERE created < ?1",
                 &[now.saturating_sub(INBOX_KEEP_SECS).into()],
@@ -738,8 +739,15 @@ impl VaporStore {
             .conn
             .query(
                 &format!(
-                    "SELECT {INBOX_COLUMNS} FROM session_inbox WHERE session = ?1 \
-                     ORDER BY created, rowid"
+                    "SELECT {INBOX_COLUMNS} FROM (
+                       SELECT {INBOX_COLUMNS},rowid AS tie FROM session_inbox WHERE session=?1
+                       UNION ALL
+                       SELECT 'selection/'||request,task,'','','selection',
+                         CASE phase WHEN 'queued' THEN 'queued' WHEN 'delivered' THEN 'delivered'
+                           WHEN 'refused' THEN 'failed' ELSE 'claimed' END,
+                         listed_at,started,settled,phase,0
+                       FROM _vapor_selection_effects WHERE task=?1 AND listed_at IS NOT NULL
+                     ) ORDER BY created,tie,id"
                 ),
                 &[session.into()],
             )?

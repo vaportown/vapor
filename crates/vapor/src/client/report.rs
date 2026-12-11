@@ -124,6 +124,7 @@ struct State {
     route: Route,
     /// The wrapper token, and the session it was issued for.
     wrapper: Option<(String, String)>,
+    selection_actions: bool,
     /// Reasons already given for sending a report through v1, at most [`MAX_TOLD`].
     told: Vec<String>,
     /// Until when a timed-out `/v2/meta` probe is not repeated.
@@ -217,6 +218,7 @@ impl Reports {
             state: tokio::sync::Mutex::new(State {
                 route: Route::Unknown,
                 wrapper: None,
+                selection_actions: false,
                 told: Vec::new(),
                 quiet_until: None,
                 types: None,
@@ -258,6 +260,18 @@ impl Reports {
     #[cfg(test)]
     pub(crate) async fn holds_wrapper_token(&self) -> bool {
         self.state.lock().await.wrapper.is_some()
+    }
+
+    pub(crate) async fn wrapper_token_for(&self, session: &str) -> Option<String> {
+        let state = self.state.lock().await;
+        if !state.selection_actions {
+            return None;
+        }
+        state
+            .wrapper
+            .as_ref()
+            .filter(|(_, owner)| owner == session)
+            .map(|(token, _)| token.clone())
     }
 
     /// The session token the daemon issued for `session`, once a report brought it.
@@ -347,6 +361,11 @@ impl Reports {
                             features
                                 .iter()
                                 .any(|f| f["name"] == vapor_events::REPORTS_FEATURE)
+                        });
+                        state.selection_actions = meta["features"].as_array().is_some_and(|f| {
+                            f.iter().any(|entry| {
+                                entry["name"] == vapor_proto::selection_effects::FEATURE
+                            })
                         });
                         state.types = meta["event_types"].as_array().map(|types| {
                             types
