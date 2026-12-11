@@ -147,6 +147,7 @@ async fn an_expiry_opens_one_record_updates_it_and_clears_it_when_renewed_elsewh
         axum::extract::State(state.clone()),
         axum::Extension(crate::tokens::Writer::Person),
         axum::Extension(crate::events_v2::HostRule::Socket),
+        None,
         axum::extract::Path((records(&state, false)[0].id.clone(), "answer".into())),
         r#"{"request_id": "dismiss-1", "action": "dismiss"}"#.into(),
     )
@@ -548,6 +549,7 @@ async fn the_renew_action_starts_a_renewal() {
         axum::extract::State(state.clone()),
         axum::Extension(crate::tokens::Writer::Person),
         axum::Extension(crate::events_v2::HostRule::Socket),
+        None,
         axum::extract::Path((record.id.clone(), "answer".into())),
         r#"{"request_id": "renew-1", "action": "approve"}"#.into(),
     )
@@ -573,6 +575,7 @@ async fn the_renew_action_starts_a_renewal() {
         axum::extract::State(state.clone()),
         axum::Extension(crate::tokens::Writer::Person),
         axum::Extension(crate::events_v2::HostRule::Socket),
+        None,
         axum::extract::Path((record.id.clone(), "answer".into())),
         r#"{"request_id": "renew-1", "action": "approve"}"#.into(),
     )
