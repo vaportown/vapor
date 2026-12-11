@@ -404,3 +404,22 @@ fn ordinary_session_numbers_remain_readable_and_registered_values_still_win() {
     assert!(!checked_session_id("task-1797000000-secret", &safe).unwrap());
     assert!(!checked_session_id("task-1797000000-1:ghs_syntheticexample", &safe).unwrap());
 }
+
+#[test]
+fn compare_the_complete_typed_line_to_the_current_registered_values() {
+    let db = VaporStore::open_in_memory(HOST).unwrap();
+    let r = seed(&db);
+    let deny_line = |text: &str| Ok(text != "Vapor: café");
+    assert_eq!(
+        db.prepare_selection(&r, 1, &deny_line, &enrolled).err(),
+        Some(Refusal::Unavailable)
+    );
+    let preview = db.prepare_selection(&r, 1, &safe, &enrolled).unwrap();
+    db.confirm_selection(&confirm(&r, &preview), 2, &safe, &enrolled)
+        .unwrap();
+    assert!(
+        db.receive_selection(HOST, WRAPPER, &presence(), 3, &deny_line, &enrolled)
+            .unwrap()
+            .is_none()
+    );
+}

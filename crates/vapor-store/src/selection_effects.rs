@@ -164,7 +164,9 @@ fn passage(
     .ok_or(Refusal::Unavailable)?;
     // The terminal must transmit the exact reviewed bytes. A selection that cannot fit its
     // one-line composer must be narrowed by the person, never truncated or rewritten.
-    if inbox_line_with_limit(&quote.text, MAX_TYPED - PREFIX.len()) != quote.text {
+    if inbox_line_with_limit(&quote.text, MAX_TYPED - PREFIX.len()) != quote.text
+        || !check(&format!("{PREFIX}{}", quote.text))?
+    {
         return Err(Refusal::Unavailable);
     }
     Ok(quote.text)

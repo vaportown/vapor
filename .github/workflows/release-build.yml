@@ -117,6 +117,14 @@ jobs:
       - name: Smoke-test the packaged native binaries
         run: python3 scripts/test-release-archive.py "${{ matrix.target }}"
 
+      - name: Deliver one reviewed passage through the packaged personal CLI and wrapper
+        if: ${{ !cancelled() && matrix.target == 'x86_64-unknown-linux-gnu' && steps.archive.outcome == 'success' }}
+        run: |
+          sudo unshare --net -- sh -ec '
+            ip link set lo up
+            exec runuser -u "$SUDO_USER" -- python3 scripts/test-selection-disclosure.py --person-cli "$1"
+          ' sh dist/vapor-*-x86_64-unknown-linux-gnu.tar.gz
+
       # Check the tag-only compile setting on release-candidate PRs (`release/*`)
       # without doubling release build wall time on every ordinary pull request.
       # Tag builds (`refs/tags/v*`) already compile with VAPOR_OFFICIAL_BUILD=1 above.
@@ -186,12 +194,6 @@ jobs:
           name: release-x86_64-unknown-linux-gnu
           path: dist
       - run: python3 scripts/test-release-archive.py x86_64-unknown-linux-gnu
-      - name: Deliver one reviewed passage through the packaged personal CLI and wrapper
-        run: |
-          sudo unshare --net -- sh -ec '
-            ip link set lo up
-            exec runuser -u "$SUDO_USER" -- python3 scripts/test-selection-disclosure.py --person-cli "$1"
-          ' sh dist/vapor-*-x86_64-unknown-linux-gnu.tar.gz
 
   linux-static-consumer:
     name: Install on Ubuntu 22.04, Debian 12, AlmaLinux 9, Alpine, Ubuntu 24.04 (static) and Ubuntu 24.04 with SQLite (glibc)
