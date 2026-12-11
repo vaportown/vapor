@@ -60,21 +60,10 @@ fn checked_text(s: &str, max: usize, check: &TextCheck<'_>) -> Result<bool> {
     Ok(identity_text(s, max) && super::scrub_text_secrets(s).1 == 0 && check(s)?)
 }
 
-// The host allocates task-<seconds>-<sequence>. Its fixed prefix ends in the
-// generic "sk-" marker. Accept only two bounded decimal numbers through this
-// path; always run the registered-value matcher over the complete identifier.
+// The host's canonical task IDs contain the generic bearer prefix. Registered values
+// still apply to the complete identifier at this trusted metadata position.
 fn checked_session_id(id: &str, check: &TextCheck<'_>) -> Result<bool> {
-    let decimal = |s: &str| {
-        !s.is_empty()
-            && s.len() <= 20
-            && s.bytes().all(|b| b.is_ascii_digit())
-            && s.parse::<u64>().is_ok()
-    };
-    if id
-        .strip_prefix("task-")
-        .and_then(|s| s.split_once('-'))
-        .is_some_and(|(time, seq)| decimal(time) && decimal(seq))
-    {
+    if crate::scrub::is_host_task_id(id) {
         return Ok(check(id)?);
     }
     checked_text(id, 256, check)

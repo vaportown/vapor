@@ -400,6 +400,9 @@ fn killed_writer_before_and_after_external_input_cannot_release_the_passage_twic
 fn ordinary_session_numbers_remain_readable_and_registered_values_still_win() {
     let id = "task-1797000000-1";
     assert!(checked_session_id(id, &safe).unwrap());
+    assert!(checked_session_id("task-0-0", &safe).unwrap());
+    assert!(!checked_session_id("task-00000000000000000001-0007", &safe).unwrap());
+    assert!(!checked_session_id("task-1797000000-01", &safe).unwrap());
     assert!(!checked_session_id(id, &|_| Ok(false)).unwrap());
     assert!(!checked_session_id("task-1797000000-secret", &safe).unwrap());
     assert!(!checked_session_id("task-1797000000-1:ghs_syntheticexample", &safe).unwrap());
