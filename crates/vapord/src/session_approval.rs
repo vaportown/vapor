@@ -1,0 +1,461 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+//! Person-owned control for a live local wrapper. A desired change and its actual
+//! application at the PTY are separate until the same enrolled process acknowledges it.
+
+use crate::{events_v2::Guard, http::Peer, state::DaemonState, tokens::Writer};
+use axum::{
+    Extension, Json, Router,
+    body::Bytes,
+    extract::{ConnectInfo, DefaultBodyLimit, State},
+    http::{HeaderMap, StatusCode, header},
+    response::{IntoResponse, Response},
+    routing::post,
+};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+use tokio::sync::watch;
+use vapor_proto::{
+    TaskRecord, TaskState,
+    session_approval::{Change, Limits, Status, Subject, Synchronize, valid_instance},
+};
+
+const WATCH: Duration = Duration::from_secs(10);
+const FRESH: Duration = Duration::from_secs(30);
+const MAX_LIVE: usize = 512;
+type Error = StatusCode;
+
+#[derive(Default)]
+pub(crate) struct Sessions(Mutex<HashMap<String, Presence>>);
+struct Presence {
+    subject: Subject,
+    instance: String,
+    pid: u32,
+    limits: Limits,
+    sequence: u64,
+    offered: u32,
+    applied: Option<u32>,
+    seen: Instant,
+    wake: watch::Sender<()>,
+}
+
+pub(crate) fn routes() -> Router<DaemonState> {
+    Router::new()
+        .route("/session-approval/read", post(read))
+        .route("/session-approval/set", post(set))
+        .route("/session-approval/sync", post(sync))
+        .layer(DefaultBodyLimit::max(4096))
+}
+
+fn binding(state: &DaemonState, task: &TaskRecord) -> Result<(Subject, u32), Error> {
+    if task.host_id.as_ref() != Some(state.host_id())
+        || matches!(
+            task.state,
+            TaskState::Launching | TaskState::Exited | TaskState::Failed
+        )
+    {
+        return Err(Error::NOT_FOUND);
+    }
+    let pid = task.pid.filter(|n| *n != 0).ok_or(Error::NOT_FOUND)?;
+    let session_id = task.session_id.as_ref().ok_or(Error::NOT_FOUND)?.0.clone();
+    Ok((
+        Subject {
+            host_id: state.host_id().0.clone(),
+            task_id: task.id.clone(),
+            created_at_secs: task.created_at_secs,
+            session_id,
+        },
+        pid,
+    ))
+}
+
+impl Presence {
+    fn status(&self, revision: u32, enabled: bool) -> Status {
+        Status {
+            subject: self.subject.clone(),
+            instance: self.instance.clone(),
+            revision,
+            enabled,
+            applied: self.applied == Some(revision),
+            limits: self.limits,
+        }
+    }
+}
+
+fn response(result: Result<Status, Error>) -> Response {
+    let mut r = match result {
+        Ok(status) => Json(status).into_response(),
+        Err(status) => status.into_response(),
+    };
+    r.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
+    r
+}
+
+async fn read(
+    State(state): State<DaemonState>,
+    Extension(guard): Extension<Arc<Guard>>,
+    peer: Option<Extension<ConnectInfo<Peer>>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    person(state, guard, peer, headers, body, false).await
+}
+async fn set(
+    State(state): State<DaemonState>,
+    Extension(guard): Extension<Arc<Guard>>,
+    peer: Option<Extension<ConnectInfo<Peer>>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    person(state, guard, peer, headers, body, true).await
+}
+
+async fn person(
+    state: DaemonState,
+    guard: Arc<Guard>,
+    peer: Option<Extension<ConnectInfo<Peer>>>,
+    headers: HeaderMap,
+    body: Bytes,
+    change: bool,
+) -> Response {
+    let Some(peer) = peer.map(|p| p.0.0) else {
+        return Error::FORBIDDEN.into_response();
+    };
+    if let Some(r) = crate::http::local_person_refusal(&state, &guard, &headers, Some(peer)) {
+        return r;
+    }
+    response(
+        crate::blocking::run(move || {
+            let (subject, change) = if change {
+                let c: Change = serde_json::from_slice(&body).map_err(|_| Error::BAD_REQUEST)?;
+                (c.subject.clone(), Some(c))
+            } else {
+                (
+                    serde_json::from_slice(&body).map_err(|_| Error::BAD_REQUEST)?,
+                    None,
+                )
+            };
+            if !subject.valid() {
+                return Err(Error::BAD_REQUEST);
+            }
+            person_setting(&state, &subject, change.as_ref())
+        })
+        .await
+        .unwrap_or(Err(Error::SERVICE_UNAVAILABLE)),
+    )
+}
+
+fn person_setting(
+    state: &DaemonState,
+    subject: &Subject,
+    change: Option<&Change>,
+) -> Result<Status, Error> {
+    // Open the database before taking the task read lock. No database initialization
+    // or filesystem migration should block live task reattachment.
+    let db = state
+        .vapor_store()
+        .map_err(|_| Error::SERVICE_UNAVAILABLE)?;
+    state
+        .with_approval_task(&subject.task_id, |task| {
+            let (bound, pid) = binding(state, task)?;
+            if bound != *subject {
+                return Err(Error::NOT_FOUND);
+            }
+            let sessions = state
+                .approval_controls()
+                .0
+                .lock()
+                .map_err(|_| Error::SERVICE_UNAVAILABLE)?;
+            let live = sessions
+                .get(&subject.session_id)
+                .filter(|l| l.subject == *subject && l.pid == pid && l.seen.elapsed() < FRESH)
+                .ok_or(Error::NOT_FOUND)?;
+            let (revision, enabled) = if let Some(change) = change {
+                if change.instance != live.instance {
+                    return Err(Error::CONFLICT);
+                }
+                let setting = db
+                    .change_session_approval(subject, change.seen_revision, change.enabled)
+                    .map_err(|_| Error::SERVICE_UNAVAILABLE)?
+                    .ok_or(Error::CONFLICT)?;
+                if live.offered != setting.0 {
+                    live.wake.send_replace(());
+                }
+                setting
+            } else {
+                db.session_approval(subject)
+                    .map_err(|_| Error::SERVICE_UNAVAILABLE)?
+            };
+            Ok(live.status(revision, enabled))
+        })
+        .ok_or(Error::NOT_FOUND)?
+}
+
+type Poll = (Status, Option<watch::Receiver<()>>);
+fn synchronize(
+    state: &DaemonState,
+    peer: Option<Peer>,
+    req: &Synchronize,
+    new_request: bool,
+) -> Result<Poll, Error> {
+    let id = state
+        .task_id_for_session(&req.session_id)
+        .ok_or(Error::NOT_FOUND)?;
+    let caller = match peer {
+        Some(Peer::Process(pid)) => pid,
+        Some(Peer::Tcp { server, client }) => {
+            let pid = state
+                .with_approval_task(&id, |task| task.pid)
+                .flatten()
+                .ok_or(Error::FORBIDDEN)?;
+            if !vapor_os::peer::owns_loopback_connection(pid, client, server) {
+                return Err(Error::FORBIDDEN);
+            }
+            pid
+        }
+        _ => return Err(Error::FORBIDDEN),
+    };
+    let db = state
+        .vapor_store()
+        .map_err(|_| Error::SERVICE_UNAVAILABLE)?;
+    state
+        .with_approval_task(&id, |task| {
+            let (subject, pid) = binding(state, task)?;
+            if pid != caller || !subject.valid() || subject.session_id != req.session_id {
+                return Err(Error::FORBIDDEN);
+            }
+            let mut sessions = state
+                .approval_controls()
+                .0
+                .lock()
+                .map_err(|_| Error::SERVICE_UNAVAILABLE)?;
+            let now = Instant::now();
+            sessions.retain(|_, p| now.duration_since(p.seen) < FRESH);
+            if sessions.len() >= MAX_LIVE && !sessions.contains_key(&subject.session_id) {
+                return Err(Error::TOO_MANY_REQUESTS);
+            }
+            let (revision, enabled) = db
+                .session_approval(&subject)
+                .map_err(|_| Error::SERVICE_UNAVAILABLE)?;
+            if !new_request && !sessions.contains_key(&subject.session_id) {
+                return Err(Error::NOT_FOUND);
+            }
+            let slot = sessions.entry(subject.session_id.clone());
+            let live = slot.or_insert_with(|| Presence {
+                subject: subject.clone(),
+                instance: req.instance.clone(),
+                pid,
+                limits: req.limits,
+                sequence: 0,
+                offered: 0,
+                applied: None,
+                seen: now,
+                wake: watch::channel(()).0,
+            });
+            if live.subject != subject
+                || live.pid != pid
+                || live.instance != req.instance
+                || live.limits != req.limits
+            {
+                return Err(Error::CONFLICT);
+            }
+            if new_request {
+                if req.sequence <= live.sequence {
+                    return Err(Error::CONFLICT);
+                }
+                live.sequence = req.sequence;
+                live.seen = now;
+                live.applied = req
+                    .applied_revision
+                    .filter(|r| *r == revision && live.offered == revision);
+            } else if req.sequence != live.sequence {
+                // A delayed long poll cannot overwrite a newer acknowledgment after reconnection.
+                return Err(Error::CONFLICT);
+            }
+            live.offered = revision;
+            let status = live.status(revision, enabled);
+            let watch = (new_request && status.applied).then(|| live.wake.subscribe());
+            Ok((status, watch))
+        })
+        .ok_or(Error::NOT_FOUND)?
+}
+
+fn sync_principal(guard: &Guard, headers: &HeaderMap) -> Result<Option<String>, Error> {
+    match guard.authenticated_writer(headers) {
+        Ok(Writer::Wrapper { session }) => Ok(Some(session)),
+        // A restarted managed host may have rotated its wrapper credentials.
+        // The exact registered OS process must still own this connection.
+        Ok(Writer::Person) => Ok(None),
+        Ok(_) => Err(Error::FORBIDDEN),
+        Err((code, _)) => Err(code),
+    }
+}
+
+async fn sync(
+    State(state): State<DaemonState>,
+    Extension(guard): Extension<Arc<Guard>>,
+    peer: Option<Extension<ConnectInfo<Peer>>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let principal = match sync_principal(&guard, &headers) {
+        Ok(principal) => principal,
+        Err(code) => return response(Err(code)),
+    };
+    let req: Synchronize = match serde_json::from_slice(&body) {
+        Ok(s) => s,
+        Err(_) => return Error::BAD_REQUEST.into_response(),
+    };
+    if req.sequence == 0
+        || principal.as_ref().is_some_and(|s| &req.session_id != s)
+        || !valid_instance(&req.instance)
+    {
+        return Error::FORBIDDEN.into_response();
+    }
+    let peer = peer.map(|p| p.0.0);
+    let poll = |wait| {
+        let state = state.clone();
+        let req = req.clone();
+        crate::blocking::run(move || synchronize(&state, peer, &req, wait))
+    };
+    let first = poll(true).await.unwrap_or(Err(Error::SERVICE_UNAVAILABLE));
+    let result = match first {
+        Ok((_, Some(mut changed))) => {
+            let mut closing = state.event_log().closing();
+            tokio::select! {
+                biased;
+                _ = closing.wait_for(|closing| *closing) => return response(Err(Error::SERVICE_UNAVAILABLE)),
+                _ = tokio::time::timeout(WATCH, changed.changed()) => {}
+            }
+            poll(false).await.unwrap_or(Err(Error::SERVICE_UNAVAILABLE))
+        }
+        result => result,
+    };
+    response(result.and_then(|(status, _)| {
+        // The daemon can revoke a credential while this connection waits for a change.
+        if state.event_log().is_closing() {
+            return Err(Error::SERVICE_UNAVAILABLE);
+        }
+        if sync_principal(&guard, &headers)? == principal {
+            Ok(status)
+        } else {
+            Err(Error::FORBIDDEN)
+        }
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vapor_core::RoutingPolicy;
+    use vapor_proto::{
+        AccountId, AdoptSessionRequest, ProviderKind, SessionId, session_approval::PermissionMode,
+    };
+
+    #[tokio::test]
+    async fn only_the_serving_wrapper_can_ack_the_actual_revision_and_binding() {
+        let state = DaemonState::new(RoutingPolicy::default(), None, None);
+        let pid = std::process::id();
+        let task = state
+            .adopt_session(AdoptSessionRequest {
+                pid,
+                host_id: Some(state.host_id().clone()),
+                session_id: SessionId("fixture-wrapper".into()),
+                account_id: AccountId("claude:fixture".into()),
+                provider: ProviderKind::Claude,
+                cwd: "/fixture".into(),
+                rex_session: None,
+                rex_block: None,
+                native_session_id: None,
+            })
+            .await
+            .unwrap();
+        let (subject, _) = binding(&state, &task).unwrap();
+        let mut req = Synchronize {
+            sequence: 1,
+            session_id: subject.session_id.clone(),
+            instance: "1".repeat(32),
+            limits: Limits {
+                permissions: PermissionMode::Review,
+                launch_questions: false,
+                transient_retries: true,
+            },
+            applied_revision: Some(1),
+        };
+        let owner = Some(Peer::Process(pid));
+        assert!(matches!(
+            synchronize(&state, None, &req, true),
+            Err(Error::FORBIDDEN)
+        ));
+        assert!(matches!(
+            synchronize(&state, Some(Peer::Process(pid + 1)), &req, true),
+            Err(Error::FORBIDDEN)
+        ));
+        assert!(!synchronize(&state, owner, &req, true).unwrap().0.applied);
+        req.sequence += 1;
+        assert!(synchronize(&state, owner, &req, true).unwrap().0.applied);
+        let db = state.vapor_store().unwrap();
+        assert_eq!(
+            db.change_session_approval(&subject, 1, false).unwrap(),
+            Some((2, false))
+        );
+        let last_request = req.clone();
+        req.sequence += 1;
+        let off = synchronize(&state, owner, &req, true).unwrap().0;
+        assert!(!off.applied && !off.enabled);
+        req.instance = "2".repeat(32);
+        assert!(matches!(
+            synchronize(&state, owner, &req, true),
+            Err(Error::CONFLICT)
+        ));
+        req.instance = "1".repeat(32);
+        req.sequence += 1;
+        req.applied_revision = Some(2);
+        assert!(synchronize(&state, owner, &req, true).unwrap().1.is_some());
+        assert!(matches!(
+            synchronize(&state, owner, &last_request, false),
+            Err(Error::CONFLICT)
+        ));
+        assert!(synchronize(&state, owner, &req, false).unwrap().0.applied);
+        let prior_change = Change {
+            subject: subject.clone(),
+            instance: req.instance.clone(),
+            seen_revision: 2,
+            enabled: true,
+        };
+        let rebound = state
+            .attach_task(
+                &task.id,
+                vapor_proto::AttachTaskRequest {
+                    pid,
+                    host_id: Some(state.host_id().clone()),
+                    session_id: SessionId("replacement".into()),
+                    account_id: AccountId("claude:fixture".into()),
+                    rex_block: None,
+                    native_session_id: None,
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(rebound.created_at_secs, task.created_at_secs);
+        assert_eq!(
+            person_setting(&state, &subject, Some(&prior_change)),
+            Err(Error::NOT_FOUND)
+        );
+        let (new_subject, _) = binding(&state, &rebound).unwrap();
+        assert_eq!(db.session_approval(&new_subject).unwrap(), (2, false));
+        req.session_id = "unrelated-wrapper".into();
+        assert!(matches!(
+            synchronize(&state, owner, &req, true),
+            Err(Error::NOT_FOUND)
+        ));
+    }
+}
