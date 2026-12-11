@@ -232,6 +232,12 @@ Vapor has one vocabulary for the state of a session or a mission as one list row
 
 When a Codex harness hits a limit with a free reset banked, Vapor redeems it automatically so the session stays on that harness. It redeems at most one per limit window: if the limit shows again before that window resets, the session says so and leaves the next reset to you (`vapor harness claim-reset <harness-id>`, run in your own terminal, outside a session). This rule guards against a faulty or repeated automatic claim; it is not a check on who asks. `vapord` also redeems one without a running session when a usage check shows a native harness at 100% with more than an hour until it resets. Held harnesses and work harnesses declared by a profile manager are skipped, and attempts are at least six hours apart. To turn off these background claims, start `vapord` with `VAPOR_AUTO_CLAIM_RESET=0`. Claude offers free resets only as a button on `claude.ai`. Follow the [reset claiming guide](https://vapor.town/docs/reset-claiming) to claim one via **Claim Reset** in `Vapor.app` or `vapor harness claim-reset claude:work`.
 
+### Keep awake in the terminal
+
+On Windows and Linux, the local Vapor terminal has a **Keep awake** switch above the footer. Click it or press F12 to change it. It starts on. Terminal windows on the same computer share the saved preference and release their requests when closed. The switch concerns the machine running the terminal. A paired phone or a remote daemon is a separate host.
+
+On Windows, Vapor requests system power only. On Linux it requests an idle inhibitor through the system logind service. A missing service or refused request appears as unavailable. The display can turn off and the operating system retains its power and manual sleep policies.
+
 ### Rex session dispatch and `routing.toml`
 
 ```bash

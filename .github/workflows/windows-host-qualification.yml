@@ -21,6 +21,11 @@ jobs:
         run: cargo test --locked -p vapor-core -p vapor-proto --lib
       - name: Test provider enrollment and private login requirements
         run: cargo test --locked -p vapor-providers --test onboarding --test private_login
+      - name: Observe and release a real Windows system power request
+        run: |
+          cargo build --locked -p vapor-os --example qualify_keep_awake
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/test-keep-awake.py ./target/debug/examples/qualify_keep_awake.exe
       - name: Render the terminal session journeys on Windows
         run: cargo test --locked -p vapor-tui --test session_journey
       - name: Build and start the Windows CLI and daemon version commands
