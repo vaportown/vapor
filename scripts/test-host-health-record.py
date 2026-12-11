@@ -7,11 +7,30 @@ import os
 from pathlib import Path
 import queue
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+
+
+def check_linux_reading(sample, home):
+    memory = Path("/proc/meminfo").read_text().splitlines()
+    total_kib = next(int(line.split()[1]) for line in memory if line.startswith("MemTotal:"))
+    assert sample["memory_total_bytes"] == total_kib * 1024
+    assert 0 < sample["memory_available_bytes"] <= sample["memory_total_bytes"]
+    assert 0 <= sample["cpu_busy_basis_points"] <= 10_000
+    for key, path in (("root_filesystem", "/"), ("vapor_data_filesystem", home)):
+        disk = os.statvfs(path)
+        assert sample[key]["total_bytes"] == disk.f_blocks * disk.f_frsize
+    assert sample["vapor_data_filesystem"]["location"] == "existing_ancestor"
+    route = sample["network"]
+    if route is not None:
+        assert route["interface_index"] in dict(socket.if_nameindex())
+    print(f"Linux reading: CPU {sample['cpu_busy_basis_points']} basis points, "
+          f"RAM {sample['memory_total_bytes']} B, data volume {sample['vapor_data_filesystem']['total_bytes']} B, "
+          f"default interface {route['interface_index'] if route else 'unavailable'}.")
 
 
 def exercise(binary, home, suspend):
@@ -62,6 +81,8 @@ def exercise(binary, home, suspend):
             continue
         assert row["kind"] == "sample"
         sample = row["sample"]
+        if sys.platform == "linux" and row["slot"] == 0:
+            check_linux_reading(sample, home)
         begin, end = row["started_at_unix_ms"], sample["observed_at_unix_ms"]
         assert 0 < begin <= end and 200 <= sample["interval_ms"] <= 2000
         assert previous is None or previous < end

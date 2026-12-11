@@ -134,7 +134,17 @@ fn with_matcher<T>(
     let notes = state.connection_notes();
     let _write = notes.writes.lock().unwrap_or_else(|e| e.into_inner());
     let mut cache = notes.redaction.lock().unwrap_or_else(|e| e.into_inner());
-    let now = now_secs();
+    use_matcher(current_matcher(state, &mut cache, now_secs())?)
+}
+
+// Each operation holds both locks while it uses the current registration.
+// Keep cache preparation shared across the readers' different return types.
+#[inline(never)]
+fn current_matcher<'a>(
+    state: &DaemonState,
+    cache: &'a mut Cache,
+    now: u64,
+) -> Result<&'a Matcher, Refused> {
     if cache
         .matcher
         .as_ref()
@@ -160,7 +170,7 @@ fn with_matcher<T>(
         cache.matcher = Some((expires, Matcher::build(&loaded)?));
     }
     let (_, matcher) = cache.matcher.as_ref().ok_or_else(unavailable)?;
-    use_matcher(matcher)
+    Ok(matcher)
 }
 
 impl DaemonState {
