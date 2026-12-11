@@ -2801,14 +2801,20 @@ impl DaemonState {
                 .map_err(|_| DispatchError::Failed("task store lock poisoned".into()))?
                 .refresh_synced(&task_id, Some(initial_record.clone()));
         } else {
+            let db = self
+                .vapor_store()
+                .map_err(|error| DispatchError::Failed(error.to_string()))?;
+            let host = self.host_id().0.clone();
+            let initial = initial_record.clone();
+            crate::blocking::run(move || db.create_local_session_task(&host, &initial))
+                .await
+                .map_err(|error| DispatchError::Failed(error.to_string()))?
+                .map_err(DispatchError::Failed)?;
             self.inner
                 .tasks
                 .write()
                 .map_err(|_| DispatchError::Failed("task store lock poisoned".into()))?
-                .upsert(initial_record.clone());
-            self.persist_tasks().await.map_err(|error| {
-                DispatchError::Failed(format!("cannot save task before Rex launch: {error}"))
-            })?;
+                .refresh_synced(&task_id, Some(initial_record.clone()));
         }
         let plan_for_spawn = plan.clone();
         let task_id_for_spawn = task_id.clone();

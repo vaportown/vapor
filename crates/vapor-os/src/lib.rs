@@ -27,6 +27,28 @@
 #[cfg(feature = "sqlite")]
 pub use rusqlite;
 
+/// SQLite can retain an unlinked DB on Unix. Check the open files against their paths
+/// before a scoped reader discloses anything. Windows SQLite opens DBs without delete sharing.
+#[cfg(feature = "sqlite")]
+pub fn sqlite_files_current(
+    conn: &rusqlite::Connection,
+    schemas: &[&std::ffi::CStr],
+) -> rusqlite::Result<bool> {
+    #[cfg(unix)]
+    if conn.path().is_some_and(|p| !p.is_empty()) {
+        for schema in schemas {
+            let mut moved = 0;
+            conn.file_control(Some(*schema), rusqlite::FileControl::HasMoved(&mut moved))?;
+            if moved != 0 {
+                return Ok(false);
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (conn, schemas);
+    Ok(true)
+}
+
 pub mod embedding_power;
 pub mod host;
 pub mod import_file;

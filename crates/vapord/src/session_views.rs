@@ -1,0 +1,725 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+use crate::{
+    events_v2::{Guard, HostRule},
+    http::Peer,
+    state::DaemonState,
+};
+use axum::{
+    Extension, Json, Router,
+    extract::{
+        ConnectInfo, DefaultBodyLimit, Request, State,
+        ws::{Message, WebSocket, WebSocketUpgrade},
+    },
+    http::{HeaderMap, StatusCode, Uri, header},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use futures_util::{SinkExt, StreamExt};
+use serde::{Serialize, de::DeserializeOwned};
+use serde_json::value::RawValue;
+use std::{sync::Arc, time::Duration};
+use tokio::sync::Semaphore;
+use vapor_proto::session_views::*;
+use vapor_store::VaporStore;
+type Error = StatusCode;
+const READ_INTERVAL: Duration = Duration::from_secs(1);
+const MAX_SUBSCRIPTIONS: usize = 8;
+static CONNECTIONS: Semaphore = Semaphore::const_new(64);
+static READS: Semaphore = Semaphore::const_new(32);
+
+pub(crate) fn management(state: DaemonState) -> Router<DaemonState> {
+    Router::new()
+        .route("/session-views/create", post(manage))
+        .route("/session-views/prepare", post(manage))
+        .route("/session-views/admit", post(manage))
+        .route("/session-views/forget", post(manage))
+        .route("/session-views/revoke", post(manage))
+        .layer(DefaultBodyLimit::max(8192))
+        .route_layer(middleware::from_fn_with_state(state, person))
+}
+
+async fn person(
+    State(state): State<DaemonState>,
+    Extension(guard): Extension<Arc<Guard>>,
+    peer: Option<Extension<ConnectInfo<Peer>>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let mut r = if let Some(refusal) =
+        crate::http::local_person_refusal(&state, &guard, req.headers(), peer.map(|p| p.0.0))
+    {
+        refusal
+    } else {
+        next.run(req).await
+    };
+    r.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
+    r
+}
+async fn store<T: Send + 'static>(
+    state: DaemonState,
+    work: impl FnOnce(&DaemonState, &VaporStore) -> Result<T, String> + Send + 'static,
+) -> Result<T, Error> {
+    crate::blocking::run(move || {
+        let db = state
+            .vapor_store()
+            .map_err(|_| "session store unavailable".to_string())?;
+        work(&state, &db)
+    })
+    .await
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+}
+// All five person operations share the bounded JSON extractor, blocking job and HTTP
+// handler. Keep the original JSON bytes so typed decoding still rejects duplicate fields.
+async fn manage(
+    State(state): State<DaemonState>,
+    uri: Uri,
+    Json(body): Json<Box<RawValue>>,
+) -> Result<Response, Error> {
+    crate::blocking::run(move || {
+        let database = |host: &str| {
+            if host != state.host_id().0 {
+                return Err(StatusCode::NOT_FOUND);
+            }
+            state
+                .vapor_store()
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+        };
+        match uri.path().rsplit('/').next() {
+            Some("create") => {
+                let d: CreateSessionView = decode(&body)?;
+                let value = database(&d.host_id)?.create_session_view(&d);
+                reply(value, StatusCode::BAD_REQUEST)
+            }
+            Some("prepare") => {
+                let d: PrepareSessionView = decode(&body)?;
+                let db = database(&d.host_id)?;
+                let value =
+                    state.with_forum_quote_check(|check| db.prepare_session_view(&d, check));
+                reply(value, StatusCode::NOT_FOUND)
+            }
+            Some("admit") => {
+                let d: AdmitSessionView = decode(&body)?;
+                let db = database(&d.host_id)?;
+                let applied = state
+                    .with_forum_quote_check(|check| db.admit_session_view(&d, check))
+                    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+                if !applied {
+                    return Err(StatusCode::CONFLICT);
+                }
+                Ok(Json(SessionViewApplied { applied }).into_response())
+            }
+            Some("forget") => {
+                let d: ForgetSessionViewRow = decode(&body)?;
+                let applied = database(&d.host_id)?
+                    .forget_session_view_row(&d)
+                    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+                Ok(Json(SessionViewApplied { applied }).into_response())
+            }
+            Some("revoke") => {
+                let d: RevokeSessionView = decode(&body)?;
+                let applied = database(&d.host_id)?
+                    .revoke_session_view(&d)
+                    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+                Ok(Json(SessionViewApplied { applied }).into_response())
+            }
+            _ => Err(StatusCode::NOT_FOUND),
+        }
+    })
+    .await
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+}
+
+fn decode<T: DeserializeOwned>(body: &RawValue) -> Result<T, Error> {
+    serde_json::from_str(body.get()).map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)
+}
+
+fn reply<T: Serialize>(
+    value: Result<Option<T>, String>,
+    missing: Error,
+) -> Result<Response, Error> {
+    let value = value
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+        .ok_or(missing)?;
+    Ok(Json(value).into_response())
+}
+
+pub(crate) fn readers(rule: HostRule) -> Router<DaemonState> {
+    Router::new()
+        .route("/v2/queries/read", post(read))
+        .route("/v2/subscriptions", get(upgrade))
+        .layer(DefaultBodyLimit::max(4096))
+        .route_layer(middleware::from_fn_with_state(rule, reader_transport))
+}
+async fn reader_transport(State(rule): State<HostRule>, req: Request, next: Next) -> Response {
+    let mut result = if let Err((status, _)) =
+        crate::events_v2::check_page_headers(rule, req.method(), req.headers())
+    {
+        status.into_response()
+    } else if req.uri().query().is_some() {
+        StatusCode::BAD_REQUEST.into_response()
+    } else if credential(req.headers()).is_none() {
+        StatusCode::UNAUTHORIZED.into_response()
+    } else {
+        next.run(req).await
+    };
+    result.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
+    result
+}
+fn credential(headers: &HeaderMap) -> Option<&str> {
+    let mut auth = headers.get_all(header::AUTHORIZATION).iter();
+    let value = auth.next()?.to_str().ok()?.strip_prefix("Bearer ")?;
+    (auth.next().is_none() && reader_credential(value)).then_some(value)
+}
+async fn current(
+    state: &DaemonState,
+    token: &Arc<str>,
+    request: SessionViewRequest,
+    confirm_cursor: bool,
+) -> Result<SessionViewResult, Error> {
+    if request.host_id != state.host_id().0 {
+        return Ok(SessionViewResult::Unavailable);
+    }
+    let token = token.clone();
+    store(state.clone(), move |state, db| {
+        state.with_forum_quote_check(|check| {
+            let page = db.read_session_view(&request, &token, check)?;
+            if confirm_cursor
+                && let SessionViewResult::Snapshot { cursor, .. } = &page
+                && !db.session_view_cursor_current(&request, &token, cursor)?
+            {
+                return Err("view changed before delivery".into());
+            }
+            Ok(page)
+        })
+    })
+    .await
+}
+/// A completed store read may have been delayed on the blocking executor. Re-read the
+/// whole bounded set under current label policy before the final cursor/authority check.
+async fn confirm(
+    state: &DaemonState,
+    token: &Arc<str>,
+    request: &SessionViewRequest,
+    candidate: SessionViewResult,
+) -> Result<SessionViewResult, Error> {
+    if candidate == SessionViewResult::Unavailable {
+        return Ok(candidate);
+    }
+    current(state, token, request.clone(), true).await
+}
+async fn read(
+    State(state): State<DaemonState>,
+    headers: HeaderMap,
+    Json(body): Json<Box<RawValue>>,
+) -> Result<Json<SessionViewResult>, Error> {
+    let request: SessionViewRequest = decode(&body)?;
+    if !request.valid() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let _slot = READS
+        .try_acquire()
+        .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
+    let token = Arc::from(credential(&headers).ok_or(StatusCode::UNAUTHORIZED)?);
+    let result = current(&state, &token, request.clone(), false).await?;
+    Ok(Json(confirm(&state, &token, &request, result).await?))
+}
+async fn upgrade(
+    ws: WebSocketUpgrade,
+    State(state): State<DaemonState>,
+    headers: HeaderMap,
+) -> Result<Response, Error> {
+    let token: Arc<str> = Arc::from(credential(&headers).ok_or(StatusCode::UNAUTHORIZED)?);
+    let auth = token.clone();
+    if !store(state.clone(), move |s, db| {
+        db.session_view_reader(&s.host_id().0, &auth)
+    })
+    .await?
+    {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let slot = CONNECTIONS
+        .try_acquire()
+        .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
+    Ok(ws
+        .max_frame_size(4096)
+        .max_message_size(4096)
+        .on_upgrade(move |socket| async move {
+            let _slot = slot;
+            stream(socket, state, token).await;
+        }))
+}
+struct Subscription {
+    id: String,
+    request: SessionViewRequest,
+    delivered: Option<String>,
+}
+async fn deliver(
+    socket: &mut WebSocket,
+    state: &DaemonState,
+    token: &Arc<str>,
+    sub: &mut Subscription,
+) -> Result<bool, ()> {
+    // Flush the previous frame before capturing the next authorized page. There is no
+    // queue of computed snapshots waiting for a slow peer or a retired subscription.
+    tokio::time::timeout(Duration::from_secs(2), socket.flush())
+        .await
+        .map_err(|_| ())?
+        .map_err(|_| ())?;
+    let candidate = current(state, token, sub.request.clone(), false)
+        .await
+        .map_err(|_| ())?;
+    if matches!(&candidate,SessionViewResult::Snapshot{cursor,..} if sub.delivered.as_ref()==Some(cursor))
+    {
+        return Ok(true);
+    }
+    let mut result = confirm(state, token, &sub.request, candidate)
+        .await
+        .map_err(|_| ())?;
+    let alive = if let SessionViewResult::Snapshot {
+        cursor,
+        previous,
+        offset,
+        ..
+    } = &mut result
+    {
+        if sub.delivered.as_ref() == Some(cursor) {
+            return Ok(true);
+        }
+        *previous = sub.delivered.replace(cursor.clone());
+        if sub.request.locate.is_none() {
+            sub.request.cursor = Some(cursor.clone());
+            sub.request.offset = *offset;
+        }
+        true
+    } else {
+        false
+    };
+    let json = serde_json::to_string(&SessionViewFrame {
+        subscription: sub.id.clone(),
+        result,
+    })
+    .map_err(|_| ())?;
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        socket.send(Message::Text(json.into())),
+    )
+    .await
+    .map_err(|_| ())?
+    .map_err(|_| ())?;
+    Ok(alive)
+}
+async fn stream(mut ws: WebSocket, state: DaemonState, token: Arc<str>) {
+    let mut subscribed = Vec::<Subscription>::new();
+    let mut tick = tokio::time::interval(READ_INTERVAL);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut last_interest = tokio::time::Instant::now();
+    let mut commands = 0;
+    let mut window = tokio::time::Instant::now();
+    loop {
+        tokio::select! {
+            message = ws.next() => {
+                let Some(Ok(message)) = message else { break };
+                if window.elapsed() >= READ_INTERVAL {
+                    window = tokio::time::Instant::now();
+                    commands = 0;
+                }
+                commands += 1;
+                if commands > 16 { break; }
+                let text = match message {
+                    Message::Text(text) => text,
+                    Message::Ping(_) | Message::Pong(_) => continue,
+                    _ => break,
+                };
+                match serde_json::from_str::<SessionViewCommand>(&text) {
+                    Ok(SessionViewCommand::Subscribe { subscription, request })
+                        if identifier(&subscription) && request.valid()
+                            && subscribed.len() < MAX_SUBSCRIPTIONS
+                            && !subscribed.iter().any(|s| s.id == subscription) => {
+                        let mut item = Subscription { id: subscription, request, delivered: None };
+                        match deliver(&mut ws, &state, &token, &mut item).await {
+                            Ok(true) => { subscribed.push(item); }
+                            Ok(false) => {}
+                            Err(()) => break,
+                        }
+                    }
+                    Ok(SessionViewCommand::Unsubscribe { subscription }) if identifier(&subscription) => {
+                        subscribed.retain(|s| s.id != subscription);
+                    }
+                    _ => break,
+                }
+            }
+            _ = tick.tick() => {
+                if subscribed.is_empty() && last_interest.elapsed() >= Duration::from_secs(10) { break; }
+                if !subscribed.is_empty() { last_interest = tokio::time::Instant::now(); }
+                let mut index = 0;
+                while let Some(sub) = subscribed.get_mut(index) {
+                    match deliver(&mut ws, &state, &token, sub).await {
+                        Ok(true) => index += 1,
+                        Ok(false) => { subscribed.remove(index); }
+                        Err(()) => return,
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{
+        body::{Body, to_bytes},
+        http::Request as HttpRequest,
+    };
+    use serde_json::{Value, json};
+    use tower::ServiceExt;
+    use vapor_proto::{HostId, TaskRecord};
+
+    async fn call(
+        app: Router,
+        path: &str,
+        token: &str,
+        payload: Value,
+        page: bool,
+    ) -> (StatusCode, Value) {
+        let mut request = HttpRequest::post(path)
+            .header("host", "localhost")
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", "application/json");
+        if page {
+            request = request.header("origin", "http://localhost")
+        }
+        let response = app
+            .oneshot(request.body(Body::from(payload.to_string())).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), 16384).await.unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap_or_default())
+    }
+
+    #[tokio::test]
+    async fn management_preserves_the_typed_json_envelope_before_applying_an_operation() {
+        let person = "fixture-person";
+        let state = DaemonState::new(Default::default(), None, None)
+            .with_host_id(HostId("isolated-host".into()));
+        let app = crate::http::router_with_auth(state, Some(person.into()));
+        let create = r#"{"host_id":"isolated-host","project":"p","instance_id":"panel"}"#;
+        let oversized = format!(r#"{{"host_id":"{}"}}"#, "a".repeat(8192));
+        for (path, content_type, body, expected) in [
+            (
+                "create",
+                "application/json; charset=utf-8",
+                create,
+                StatusCode::OK,
+            ),
+            ("create", "text/plain", create, StatusCode::FORBIDDEN),
+            ("create", "application/json", "{", StatusCode::BAD_REQUEST),
+            (
+                "create",
+                "application/json",
+                oversized.as_str(),
+                StatusCode::PAYLOAD_TOO_LARGE,
+            ),
+            (
+                "create",
+                "application/json",
+                r#"{"host_id":"x","host_id":"isolated-host","project":"p","instance_id":"panel"}"#,
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (
+                "create",
+                "application/json",
+                r#"{"host_id":"foreign","project":"p","instance_id":"panel"}"#,
+                StatusCode::NOT_FOUND,
+            ),
+            (
+                "prepare",
+                "application/json",
+                create,
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (
+                "admit",
+                "application/json",
+                create,
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (
+                "forget",
+                "application/json",
+                create,
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (
+                "revoke",
+                "application/json",
+                create,
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+        ] {
+            let request = HttpRequest::post(format!("/v2/session-views/{path}"))
+                .header("host", "localhost")
+                .header("authorization", format!("Bearer {person}"))
+                .header("content-type", content_type)
+                .body(Body::from(body.to_owned()))
+                .unwrap();
+            assert_eq!(
+                app.clone().oneshot(request).await.unwrap().status(),
+                expected,
+                "{path}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn configured_host_accepts_only_scoped_credentials_on_restricted_reader() {
+        let state = DaemonState::new(Default::default(), None, None)
+            .with_host_id(HostId("test-host".into()));
+        state.set_local_token("local-person-fixture".into());
+        let db = state.vapor_store().unwrap();
+        let t:TaskRecord=serde_json::from_value(json!({"id":"test-task","title":"private title","prompt":"private prompt","cwd":"/tmp/synthetic",
+            "project":"p","rex_session":"label","state":"launching","headline":"private headline","provider":"codex","created_at_secs":1,
+            "updated_at_secs":1,"host_id":"test-host"})).unwrap();
+        db.create_local_session_task("test-host", &t).unwrap();
+        let person = "configured-host-fixture";
+        let app = crate::http::router_with_auth(state.clone(), Some(person.into()));
+        let (code, g) = call(
+            app.clone(),
+            "/v2/session-views/create",
+            person,
+            json!({"host_id":"test-host","project":"p","instance_id":"panel"}),
+            false,
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK);
+        let token = g["credential"].as_str().unwrap();
+        let prepare = json!({"host_id":"test-host","grant_id":g["grant_id"],"task_id":"test-task","mode":"live","name":"My session"});
+        let (_, p) = call(
+            app.clone(),
+            "/v2/session-views/prepare",
+            person,
+            prepare.clone(),
+            false,
+        )
+        .await;
+        assert_eq!(p["row"]["name"], "My session");
+        let admit = json!({"host_id":"test-host","grant_id":g["grant_id"],"receipt":p["receipt"]});
+        assert_eq!(
+            call(app.clone(), "/v2/session-views/admit", person, admit, false)
+                .await
+                .0,
+            StatusCode::OK
+        );
+        let ask = json!({"query":"sessions.list","host_id":"test-host","grant_id":g["grant_id"]});
+        let (code, s) = call(app.clone(), "/v2/queries/read", token, ask.clone(), false).await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(s["rows"][0], p["row"]);
+        assert_eq!(s["total"], 1);
+        assert!(!s.to_string().contains("private"));
+        assert_eq!(
+            call(app.clone(), "/v2/queries/read", person, ask.clone(), false)
+                .await
+                .0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            call(app.clone(), "/v2/queries/read", token, ask.clone(), true)
+                .await
+                .0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            call(
+                app.clone(),
+                "/v2/queries/read?token=anything",
+                token,
+                ask.clone(),
+                false
+            )
+            .await
+            .0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            call(
+                app.clone(),
+                "/v2/session-views/prepare",
+                token,
+                prepare,
+                false
+            )
+            .await
+            .0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert!(
+            call(
+                crate::http::relay_router(state),
+                "/v2/queries/read",
+                token,
+                ask.clone(),
+                false
+            )
+            .await
+            .0 != StatusCode::OK
+        );
+        assert_eq!(
+            call(
+                app.clone(),
+                "/v2/session-views/revoke",
+                person,
+                json!({"host_id":"test-host","grant_id":g["grant_id"]}),
+                false
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            call(app, "/v2/queries/read", token, ask, false).await.1,
+            json!({"kind":"unavailable"})
+        );
+    }
+
+    #[tokio::test]
+    async fn socket_replaces_the_exact_previous_window_and_withdraws_it() {
+        use tokio_tungstenite::tungstenite::{Message as ClientMessage, client::IntoClientRequest};
+        let state = DaemonState::new(Default::default(), None, None)
+            .with_host_id(HostId("socket-host".into()));
+        let db = state.vapor_store().unwrap();
+        let g = db
+            .create_session_view(&CreateSessionView {
+                host_id: "socket-host".into(),
+                project: "p".into(),
+                instance_id: "panel".into(),
+            })
+            .unwrap()
+            .unwrap();
+        let mut t:TaskRecord=serde_json::from_value(json!({"id":"socket-task","title":"private title","prompt":"private prompt","cwd":"/fixture",
+          "project":"p","rex_session":"fixture","state":"launching","headline":"private","provider":"codex","created_at_secs":1,"updated_at_secs":1,"host_id":"socket-host"})).unwrap();
+        db.create_local_session_task("socket-host", &t).unwrap();
+        let p = db
+            .prepare_session_view(
+                &PrepareSessionView {
+                    host_id: g.host_id.clone(),
+                    grant_id: g.grant_id.clone(),
+                    task_id: t.id.clone(),
+                    mode: SessionViewMode::Live,
+                    name: None,
+                    project_label: None,
+                },
+                &|_| Ok(true),
+            )
+            .unwrap()
+            .unwrap();
+        assert!(
+            db.admit_session_view(
+                &AdmitSessionView {
+                    host_id: g.host_id.clone(),
+                    grant_id: g.grant_id.clone(),
+                    receipt: p.receipt
+                },
+                &|_| Ok(true)
+            )
+            .unwrap()
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}/v2/subscriptions", listener.local_addr().unwrap());
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(crate::http::serve_tcp_with_auth_and_shutdown(
+            listener,
+            state,
+            Some("synthetic-host-auth".into()),
+            async {
+                let _ = stopped.await;
+            },
+        ));
+        let mut req = url.into_client_request().unwrap();
+        req.headers_mut().insert(
+            "authorization",
+            format!("Bearer {}", g.credential).parse().unwrap(),
+        );
+        let (mut conn, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+        let request = SessionViewRequest {
+            locate: None,
+            query: SessionViewQuery::SessionsList,
+            host_id: g.host_id.clone(),
+            grant_id: g.grant_id.clone(),
+            offset: 0,
+            cursor: None,
+        };
+        conn.send(ClientMessage::Text(
+            serde_json::to_string(&SessionViewCommand::Subscribe {
+                subscription: "panel-a".into(),
+                request,
+            })
+            .unwrap()
+            .into(),
+        ))
+        .await
+        .unwrap();
+        let start: SessionViewFrame =
+            serde_json::from_str(conn.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+        let SessionViewResult::Snapshot {
+            cursor: old,
+            previous: None,
+            rows,
+            ..
+        } = start.result
+        else {
+            panic!("initial window")
+        };
+        assert_eq!(rows.as_slice(), std::slice::from_ref(&p.row));
+        tokio::time::pause();
+        t.state = vapor_proto::TaskState::Working;
+        db.upsert_task(&t).unwrap();
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let updated: SessionViewFrame =
+            serde_json::from_str(conn.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+        let SessionViewResult::Snapshot {
+            cursor,
+            previous,
+            rows,
+            ..
+        } = updated.result
+        else {
+            panic!("replacement")
+        };
+        assert_eq!(previous, Some(old.clone()));
+        assert_ne!(cursor, old);
+        assert_eq!(rows[0].id, p.row.id);
+        assert_ne!(rows[0].revision, p.row.revision);
+        assert!(
+            db.revoke_session_view(&RevokeSessionView {
+                host_id: g.host_id,
+                grant_id: g.grant_id
+            })
+            .unwrap()
+        );
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let withdrawn: SessionViewFrame =
+            serde_json::from_str(conn.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+        assert_eq!(
+            withdrawn,
+            SessionViewFrame {
+                subscription: "panel-a".into(),
+                result: SessionViewResult::Unavailable
+            }
+        );
+        conn.close(None).await.unwrap();
+        drop(conn);
+        stop.send(()).unwrap();
+        server.await.unwrap().unwrap();
+    }
+}

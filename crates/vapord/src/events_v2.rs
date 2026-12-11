@@ -844,7 +844,12 @@ pub(crate) fn routes(
         .fallback(not_found);
     let guard = Guard::new(state, rule, auth_token);
     let routes = if matches!(rule, HostRule::Socket | HostRule::Loopback(_)) {
-        routes.merge(crate::mission_commands::routes().layer(axum::Extension(guard.clone())))
+        routes
+            .merge(crate::mission_commands::routes().layer(axum::Extension(guard.clone())))
+            .merge(
+                crate::session_views::management(guard.state.clone())
+                    .layer(axum::Extension(guard.clone())),
+            )
     } else {
         routes
     };
@@ -953,6 +958,8 @@ async fn meta(
     }
     if matches!(rule, HostRule::Socket | HostRule::Loopback(_)) {
         for name in [
+            vapor_proto::session_views::READ_FEATURE,
+            vapor_proto::session_views::SUBSCRIPTIONS_FEATURE,
             "local-forum-quotes-v1",
             "local-forum-quotes-origin-session-v1",
             vapor_proto::chapters::FEATURE,

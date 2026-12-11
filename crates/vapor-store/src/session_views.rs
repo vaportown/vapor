@@ -1,0 +1,494 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+//! Local authority for one first-party named query. Every readable member has been shown
+//! to the person before acceptance. Only a trusted host-side creation can start a live source.
+use super::{SqliteConn, VaporStore, hex_encode, normalize_device_hex16};
+use ring::rand::{SecureRandom, SystemRandom};
+use sha2::{Digest, Sha256};
+use vapor_proto::session_views::*;
+use vapor_proto::{TaskOrigin, TaskRecord, TaskState};
+
+const VALID_EPOCH: &str = "SELECT 1 FROM _vapor_view_epoch e JOIN view_witness.session_view_witness_v1 w ON w.slot=e.slot AND w.stamp=e.stamp WHERE e.slot=1";
+
+/// The witness contains just a random stamp, outside the product database. Both databases
+/// must corroborate every authority change; a torn multi-database WAL commit fails closed.
+pub(super) fn open_authority(conn: &SqliteConn) -> Result<(), String> {
+    let database = conn
+        .query("PRAGMA database_list", &[])?
+        .into_iter()
+        .find(|r| r.get_string(1) == "main")
+        .ok_or("main database missing")?
+        .get_string(2);
+    let target = if database.is_empty() {
+        ":memory:".to_string()
+    } else {
+        let path = std::path::PathBuf::from(format!("{database}.session-views"));
+        if std::fs::symlink_metadata(&path).is_ok_and(|st| !st.file_type().is_file()) {
+            return Err("session view witness must be a regular file".into());
+        }
+        drop(SqliteConn::database_file(&path)?);
+        path.into_os_string()
+            .into_string()
+            .map_err(|_| "invalid witness path")?
+    };
+    conn.execute("ATTACH DATABASE ?1 AS view_witness", &[target.into()])?;
+    const INITIALIZE_WITNESS: &str = "PRAGMA view_witness.application_id=1448302130;
+              CREATE TABLE view_witness.session_view_witness_v1(slot INTEGER PRIMARY KEY CHECK(slot=1),stamp TEXT NOT NULL);";
+    const RESET_AUTHORITY: &str = "DELETE FROM _vapor_view_grants; DELETE FROM _vapor_view_sources;
+                INSERT OR REPLACE INTO _vapor_view_epoch VALUES(1,lower(hex(randomblob(16))));
+                INSERT OR REPLACE INTO view_witness.session_view_witness_v1 SELECT * FROM _vapor_view_epoch;";
+    const ADVANCE_WITNESS: &str = "CREATE TEMP TRIGGER vapor_session_view_witness AFTER UPDATE OF stamp ON main._vapor_view_epoch BEGIN
+             UPDATE session_view_witness_v1 SET stamp=NEW.stamp WHERE slot=1 AND stamp=OLD.stamp;
+          END;";
+    conn.with_tx(|tx| {
+        if tx.query("PRAGMA view_witness.user_version", &[])?[0].get_i64(0) != 0 {
+            return Err("unsupported session view witness version".into());
+        }
+        let id = tx.query("PRAGMA view_witness.application_id", &[])?[0].get_i64(0);
+        if id == 0
+            && tx
+                .query("SELECT name FROM view_witness.sqlite_schema LIMIT 1", &[])?
+                .is_empty()
+        {
+            tx.exec_batch(INITIALIZE_WITNESS)?;
+        } else if id != 1448302130 {
+            return Err("unrecognized session view witness".into());
+        }
+        if tx.query(VALID_EPOCH, &[])?.is_empty() {
+            // This is also how a fresh database, a missing witness or an interrupted commit
+            // recovers. Forget both prepared and accepted interests before issuing new grants.
+            tx.exec_batch(RESET_AUTHORITY)?;
+        }
+        tx.exec_batch(ADVANCE_WITNESS)?;
+        Ok(())
+    })
+}
+
+fn checked_epoch(conn: &SqliteConn) -> Result<bool, String> {
+    Ok(conn.view_files_current()? && !conn.query_cached(VALID_EPOCH, &[])?.is_empty())
+}
+fn text_key(text: &str, max: usize) -> bool {
+    !text.trim().is_empty() && text.len() <= max && !text.chars().any(char::is_control)
+}
+fn reader_hash(token: &str) -> String {
+    hex_encode(&Sha256::digest(token.as_bytes()))
+}
+fn mode_label(mode: SessionViewMode) -> &'static str {
+    match mode {
+        SessionViewMode::Saved => "saved",
+        SessionViewMode::Live => "live",
+    }
+}
+fn row(value: &crate::sqlite_ffi::SqlRow) -> Result<SessionViewRow, String> {
+    Ok(SessionViewRow {
+        id: value.get_string(0),
+        revision: value.get_string(1),
+        name: value.get_string(2),
+        project: value.get_opt_string(3),
+        status: value.json(4).map_err(|_| "invalid session state")?,
+        mode: match value.get_string(5).as_str() {
+            "live" => SessionViewMode::Live,
+            "saved" => SessionViewMode::Saved,
+            _ => return Err("invalid view member".into()),
+        },
+    })
+}
+fn tracked_source(
+    conn: &SqliteConn,
+    task: &str,
+    origin: &str,
+    legacy: Option<String>,
+    project: &str,
+    live: bool,
+) -> Result<(), String> {
+    const TRACK_SOURCE: &str = "INSERT INTO _vapor_view_sources(task,incarnation,live,project,origin,state,updated)
+        SELECT t.id,lower(hex(randomblob(16))),?5,?4,o.origin,json_extract(t.record_json,'$.state'),t.updated_at_secs
+        FROM core_tasks t CROSS JOIN task_history_origins o WHERE t.id=?1 AND o.task_rowid=t.rowid AND t.deleted=0
+        AND o.origin IN (?2,?3) AND json_extract(t.record_json,'$.project')=?4
+        AND json_extract(t.record_json,'$.state') IN ('launching','working','idle','waiting','failed','exited')
+        ON CONFLICT(task) DO NOTHING";
+    conn.execute_cached(
+        TRACK_SOURCE,
+        &[
+            task.into(),
+            origin.into(),
+            legacy.into(),
+            project.into(),
+            live.into(),
+        ],
+    )?;
+    Ok(())
+}
+/// Called exclusively by a verified local creator *inside* its initial record transaction.
+pub(super) fn birth(conn: &SqliteConn, task: &TaskRecord, host: &str) -> Result<(), String> {
+    if task.host_id.as_ref().map(|h| h.0.as_str()) == Some(host) {
+        tracked_source(
+            conn,
+            &task.id,
+            &format!("h:{host}"),
+            None,
+            &task.project,
+            true,
+        )?;
+    }
+    Ok(())
+}
+
+impl VaporStore {
+    /// Persist the ordinary daemon-created launch and its private incarnation as one operation.
+    /// Never treats a previous/imported task of the same name as a new local birth.
+    pub fn create_local_session_task(&self, host: &str, task: &TaskRecord) -> Result<(), String> {
+        let db = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if normalize_device_hex16(host) != db.clock.device_hex16()
+            || task.origin != TaskOrigin::Dispatch
+            || task.host_id.as_ref().map(|h| h.0.as_str()) != Some(host)
+            || task.state != TaskState::Launching
+        {
+            return Err("local session identity mismatch".into());
+        }
+        db.conn.with_tx(|tx| {
+            if !tx
+                .query_cached(
+                    "SELECT 1 FROM core_tasks WHERE id=?1",
+                    &[task.id.as_str().into()],
+                )?
+                .is_empty()
+            {
+                return Err("session record ID already exists".into());
+            }
+            super::write_task(
+                tx,
+                db.fts5_enabled,
+                db.stamp(task.updated_at_secs.saturating_mul(1000))?,
+                task,
+                0,
+                db.mission_shadow_host.as_deref(),
+            )?;
+            birth(tx, task, host)
+        })
+    }
+
+    pub fn create_session_view(
+        &self,
+        data: &CreateSessionView,
+    ) -> Result<Option<SessionViewProfile>, String> {
+        if !text_key(&data.host_id, 256)
+            || !text_key(&data.project, 1024)
+            || data.project == "*"
+            || !identifier(&data.instance_id)
+        {
+            return Ok(None);
+        }
+        let db = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if normalize_device_hex16(&data.host_id) != db.clock.device_hex16() {
+            return Ok(None);
+        }
+        let mut secret = [0; 32];
+        SystemRandom::new()
+            .fill(&mut secret)
+            .map_err(|_| "reader credential generation failed")?;
+        let credential = format!("vapor-view-{}", hex_encode(&secret));
+        const CREATE_GRANT: &str = "INSERT INTO _vapor_view_grants
+                SELECT 'g-'||lower(hex(randomblob(16))),?1,?2,?3,?4,'c-'||lower(hex(randomblob(16)))
+                WHERE (SELECT count(*) FROM (SELECT 1 FROM _vapor_view_grants LIMIT 1024))<1024 RETURNING id";
+        db.conn.with_tx(|tx| {
+            if !checked_epoch(tx)? {
+                return Ok(None);
+            }
+            let r = tx.query_cached(
+                CREATE_GRANT,
+                &[
+                    data.host_id.as_str().into(),
+                    data.project.as_str().into(),
+                    data.instance_id.as_str().into(),
+                    reader_hash(&credential).into(),
+                ],
+            )?;
+            Ok(r.first().map(|r| SessionViewProfile {
+                version: 1,
+                host_id: data.host_id.clone(),
+                grant_id: r.get_string(0),
+                credential,
+            }))
+        })
+    }
+
+    /// Prepare exactly one source on the person's existing local host/project read surface.
+    /// Saved mode grants retention of the reviewed finite status and person-authored aliases only.
+    pub fn prepare_session_view(
+        &self,
+        request: &PrepareSessionView,
+        check: &super::forum_quotes::TextCheck<'_>,
+    ) -> Result<Option<PreparedSessionView>, String> {
+        let name = request.name.as_deref().unwrap_or("Session");
+        if !opaque_id(&request.grant_id, "g-")
+            || !text_key(&request.task_id, 256)
+            || !display_label(name)
+            || request
+                .project_label
+                .as_deref()
+                .is_some_and(|s| !display_label(s))
+            || !displayable(name, check)?
+            || !displayable(request.project_label.as_deref().unwrap_or(""), check)?
+        {
+            return Ok(None);
+        }
+        let db = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let explicit = format!("h:{}", request.host_id);
+        if normalize_device_hex16(&request.host_id) != db.clock.device_hex16() {
+            return Ok(None);
+        }
+        let legacy = format!("d:{}", db.clock.device_hex16());
+        const PREPARE_MEMBER: &str = "INSERT INTO _vapor_view_members(id,grant_id,task,incarnation,mode,name,project_label,status,revision,updated,receipt)
+                SELECT 'r-'||lower(hex(randomblob(16))),?1,task,incarnation,?5,?6,?7,state,'v-'||lower(hex(randomblob(16))),updated,'p-'||lower(hex(randomblob(16)))
+                  FROM _vapor_view_sources WHERE task=?2 AND origin IN (?3,?8) AND project=?4 AND (?5='saved' OR live=1)
+                ON CONFLICT(grant_id,task) DO NOTHING RETURNING id,revision,name,project_label,json_quote(status),mode,receipt";
+
+        db.conn.with_tx(|tx| {
+            if !checked_epoch(tx)? { return Ok(None); }
+            let grant = tx.query_cached(
+                "SELECT project FROM _vapor_view_grants WHERE id=?1 AND host=?2",
+                &[request.grant_id.as_str().into(), request.host_id.as_str().into()],
+            )?;
+            let Some(grant) = grant.first() else { return Ok(None) };
+            let project = grant.get_string(0);
+            // A later preparation replaces only an outstanding review for this member.
+            tx.execute_cached(
+                "DELETE FROM _vapor_view_members WHERE grant_id=?1 AND task=?2 AND receipt IS NOT NULL",
+                &[request.grant_id.as_str().into(), request.task_id.as_str().into()],
+            )?;
+            let cap = tx.query_cached(
+                "SELECT 1 FROM _vapor_view_members WHERE grant_id=?1 LIMIT 1 OFFSET 255",
+                &[request.grant_id.as_str().into()],
+            )?;
+            if !cap.is_empty() { return Ok(None); }
+            if request.mode == SessionViewMode::Saved {
+                tracked_source(tx, &request.task_id, &explicit, Some(legacy.clone()), &project, false)?;
+            }
+            let prepared = tx.query_cached(PREPARE_MEMBER, &[
+                request.grant_id.as_str().into(), request.task_id.as_str().into(), explicit.as_str().into(),
+                project.into(), mode_label(request.mode).into(), name.into(),
+                request.project_label.clone().into(), legacy.as_str().into(),
+            ])?;
+            prepared.first().map(|record| Ok(PreparedSessionView { receipt: record.get_string(6), row: row(record)? })).transpose()
+        })
+    }
+
+    pub fn admit_session_view(
+        &self,
+        request: &AdmitSessionView,
+        check: &super::forum_quotes::TextCheck<'_>,
+    ) -> Result<bool, String> {
+        if !opaque_id(&request.receipt, "p-") {
+            return Ok(false);
+        }
+        let db = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        const CHECK_REVIEW: &str = "SELECT m.name,m.project_label FROM _vapor_view_grants g CROSS JOIN _vapor_view_members m CROSS JOIN _vapor_view_sources s
+                WHERE g.id=?1 AND g.host=?2 AND m.grant_id=g.id AND m.receipt=?3 AND s.task=m.task AND s.incarnation=m.incarnation AND s.project=g.project AND s.origin IN ('h:'||?2,?4)
+                 AND (m.mode='saved' OR s.live=1) AND m.status=s.state";
+        const ACCEPT_REVIEW: &str = "UPDATE _vapor_view_members SET receipt=NULL,
+                  updated=CASE WHEN mode='live' THEN (SELECT updated FROM _vapor_view_sources s WHERE s.task=_vapor_view_members.task) ELSE updated END
+                  WHERE grant_id=?1 AND receipt=?2";
+        db.conn.with_tx(|tx| {
+            if !checked_epoch(tx)? {
+                return Ok(false);
+            }
+            let args = [
+                request.grant_id.as_str().into(),
+                request.host_id.as_str().into(),
+                request.receipt.as_str().into(),
+                format!("d:{}", db.clock.device_hex16()).into(),
+            ];
+            let proposal = tx.query_cached(CHECK_REVIEW, &args)?;
+            let Some(p) = proposal.first() else {
+                return Ok(false);
+            };
+            if !displayable(&p.get_string(0), check)?
+                || !displayable(p.get_opt_string(1).as_deref().unwrap_or(""), check)?
+            {
+                return Ok(false);
+            }
+            Ok(tx.execute_cached(
+                ACCEPT_REVIEW,
+                &[
+                    request.grant_id.as_str().into(),
+                    request.receipt.as_str().into(),
+                ],
+            )? == 1)
+        })
+    }
+
+    pub fn forget_session_view_row(&self, request: &ForgetSessionViewRow) -> Result<bool, String> {
+        let db = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        db.conn.with_tx(|tx| Ok(checked_epoch(tx)? && tx.execute_cached("DELETE FROM _vapor_view_members WHERE id=?1 AND grant_id=?2 AND EXISTS(SELECT 1 FROM _vapor_view_grants WHERE id=?2 AND host=?3)",
+            &[request.row_id.as_str().into(),request.grant_id.as_str().into(),request.host_id.as_str().into()])?==1))
+    }
+    pub fn revoke_session_view(&self, request: &RevokeSessionView) -> Result<bool, String> {
+        let db = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        db.conn.with_tx(|tx| {
+            Ok(checked_epoch(tx)?
+                && tx.execute_cached(
+                    "DELETE FROM _vapor_view_grants WHERE id=?1 AND host=?2",
+                    &[
+                        request.grant_id.as_str().into(),
+                        request.host_id.as_str().into(),
+                    ],
+                )? == 1)
+        })
+    }
+
+    /// Authenticate the narrow socket before upgrading. Reads recheck the full grant.
+    pub fn session_view_reader(&self, host: &str, credential: &str) -> Result<bool, String> {
+        if !reader_credential(credential) {
+            return Ok(false);
+        }
+        let db = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if normalize_device_hex16(host) != db.clock.device_hex16() {
+            return Ok(false);
+        }
+        let _snapshot = db.conn.read_snapshot()?;
+        Ok(checked_epoch(&db.conn)?
+            && !db
+                .conn
+                .query_cached(
+                    "SELECT 1 FROM _vapor_view_grants WHERE credential_hash=?1 AND host=?2",
+                    &[reader_hash(credential).into(), host.into()],
+                )?
+                .is_empty())
+    }
+
+    /// Validate a computed window against a separate, fresh read transaction immediately
+    /// before handoff. Permission changes may commit after the computation's WAL snapshot.
+    pub fn session_view_cursor_current(
+        &self,
+        request: &SessionViewRequest,
+        credential: &str,
+        cursor: &str,
+    ) -> Result<bool, String> {
+        if !request.valid() || !reader_credential(credential) {
+            return Ok(false);
+        }
+        let db = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if normalize_device_hex16(&request.host_id) != db.clock.device_hex16() {
+            return Ok(false);
+        }
+        let _snapshot = db.conn.read_snapshot()?;
+        Ok(checked_epoch(&db.conn)? && !db.conn.query_cached(
+            "SELECT 1 FROM _vapor_view_grants WHERE id=?1 AND host=?2 AND credential_hash=?3 AND cursor=?4",
+            &[request.grant_id.as_str().into(),request.host_id.as_str().into(),reader_hash(credential).into(),cursor.into()]
+        )?.is_empty())
+    }
+
+    pub fn read_session_view(
+        &self,
+        request: &SessionViewRequest,
+        credential: &str,
+        check: &super::forum_quotes::TextCheck<'_>,
+    ) -> Result<SessionViewResult, String> {
+        if !request.valid() || !reader_credential(credential) {
+            return Ok(SessionViewResult::Unavailable);
+        }
+        let db = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if normalize_device_hex16(&request.host_id) != db.clock.device_hex16() {
+            return Ok(SessionViewResult::Unavailable);
+        }
+        let _snapshot = db.conn.read_snapshot()?;
+        if !checked_epoch(&db.conn)? {
+            return Ok(SessionViewResult::Unavailable);
+        }
+        let grant=db.conn.query_cached("SELECT g.cursor,g.project FROM _vapor_view_grants g WHERE g.id=?1 AND g.host=?2 AND g.credential_hash=?3",
+             &[request.grant_id.as_str().into(),request.host_id.as_str().into(),reader_hash(credential).into()])?;
+        let Some(grant) = grant.first() else {
+            return Ok(SessionViewResult::Unavailable);
+        };
+        project_members(
+            &db.conn,
+            db.clock.device_hex16(),
+            request,
+            grant.get_string(0),
+            grant.get_string(1),
+            check,
+        )
+    }
+}
+
+const MEMBER_PAGE: &str = "SELECT m.id,m.revision,m.name,m.project_label,json_quote(m.status),m.mode
+            FROM _vapor_view_members m INDEXED BY idx_vapor_view_order CROSS JOIN _vapor_view_sources s WHERE m.grant_id=?1 AND m.receipt IS NULL
+              AND s.task=m.task AND s.incarnation=m.incarnation AND s.project=?2 AND s.origin IN (?3,?4)
+              AND (m.mode='saved' OR s.live=1) ORDER BY m.updated DESC,m.id LIMIT 256";
+
+// The caller has resolved the grant's audience and current host inside this read snapshot.
+fn project_members(
+    conn: &SqliteConn,
+    device: &str,
+    request: &SessionViewRequest,
+    cursor: String,
+    project: String,
+    check: &super::forum_quotes::TextCheck<'_>,
+) -> Result<SessionViewResult, String> {
+    let origin = format!("h:{}", request.host_id);
+    let legacy = format!("d:{}", device);
+    // Scan at most the grant's own 256 compact rows in presentation order. Never read core_tasks
+    // or parse private source JSON on paint. Counts share the page's current label policy.
+    let records = conn.query_cached(
+        MEMBER_PAGE,
+        &[
+            request.grant_id.as_str().into(),
+            project.into(),
+            origin.into(),
+            legacy.into(),
+        ],
+    )?;
+    let mut visible = Vec::with_capacity(records.len());
+    for record in &records {
+        let item = row(record)?;
+        // If disclosure policy changed, withhold the whole result (including row counts and
+        // cursor) until it becomes readable. No private data is carried by failure results.
+        if !displayable(&item.name, check)?
+            || !displayable(item.project.as_deref().unwrap_or(""), check)?
+        {
+            return Ok(SessionViewResult::Unavailable);
+        }
+        visible.push(item);
+    }
+    let total = visible.len() as u16;
+    let reset = request
+        .cursor
+        .as_ref()
+        .is_some_and(|expected| expected != &cursor)
+        || (request.offset > 0 && request.offset >= total);
+    let offset = if let Some(target) = &request.locate {
+        let Some(index) = visible
+            .iter()
+            .position(|r| r.id == target.id && r.revision == target.revision)
+        else {
+            return Ok(SessionViewResult::Unavailable);
+        };
+        (index / PAGE_SIZE * PAGE_SIZE) as u16
+    } else if reset {
+        0
+    } else {
+        request.offset
+    };
+    let rows = visible
+        .into_iter()
+        .skip(usize::from(offset))
+        .take(PAGE_SIZE)
+        .collect();
+    Ok(SessionViewResult::Snapshot {
+        cursor,
+        previous: None,
+        offset,
+        total,
+        rows,
+        reset,
+    })
+}
+
+fn displayable(text: &str, check: &super::forum_quotes::TextCheck<'_>) -> Result<bool, String> {
+    Ok(super::scrub_text_secrets(text).1 == 0 && check(text)?)
+}
+
+#[cfg(test)]
+mod tests;
