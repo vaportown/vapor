@@ -21,38 +21,37 @@ use axum::{
     routing::{delete, get, post},
 };
 use serde_json::Value;
-use vapor_core::landing::{PrState, valid_repo};
+use vapor_core::forge::{
+    canonical_change_request_url, effective_host, parse_change_request_url, valid_forge_host,
+    valid_forge_repo,
+};
+use vapor_core::landing::PrState;
 use vapor_core::shepherd::{
     DEFAULT_STALE_AFTER_SECS, PrLiveObservation, ShepherdEffect, build_revival_packet,
     evaluate_tracked_pr,
 };
 use vapor_proto::{
-    RegisterTrackedPrRequest, RevivalPacket, SweepTrackedPrsRequest, SweepTrackedPrsResponse,
-    TrackedPrAction, TrackedPrKind, TrackedPrRecord,
+    ForgeKind, RegisterTrackedPrRequest, RevivalPacket, SweepTrackedPrsRequest,
+    SweepTrackedPrsResponse, TrackedPrAction, TrackedPrKind, TrackedPrRecord,
 };
 use vapor_store::shepherd::InboxMessageMeta;
 
 use crate::DaemonState;
+use crate::forge_client::{self, DiscoveredPr, parse_rfc3339_secs};
 
 const GH_TIMEOUT: Duration = Duration::from_secs(20);
 const DEFAULT_SHEPHERD_INTERVAL_SECS: u64 = 15 * 60;
 const MAX_CONCURRENT_INSPECTS: usize = 4;
 
-fn valid_github_login(raw: &str) -> bool {
+fn valid_forge_login(raw: &str) -> bool {
     let trimmed = raw.trim();
     !trimmed.is_empty()
-        && trimmed.len() <= 39
+        && trimmed.len() <= 100
         && !trimmed.starts_with('-')
         && !trimmed.ends_with('-')
         && trimmed
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-}
-
-fn valid_github_pr_url(raw: &str) -> bool {
-    raw.starts_with("https://github.com/")
-        && !raw.chars().any(|ch| ch.is_control() || ch.is_whitespace())
-        && raw.len() <= 256
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/'))
 }
 
 fn parse_env_logins(name: &str) -> Vec<String> {
@@ -61,7 +60,7 @@ fn parse_env_logins(name: &str) -> Vec<String> {
         .map(|raw| {
             raw.split(',')
                 .map(str::trim)
-                .filter(|s| valid_github_login(s))
+                .filter(|s| valid_forge_login(s))
                 .map(str::to_owned)
                 .collect()
         })
@@ -87,31 +86,29 @@ fn next_pr_id(now_secs: u64) -> String {
     format!("pr-{now_secs:x}-{seq}")
 }
 
-/// Discovered open pull request returned by `gh search prs`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DiscoveredPr {
-    pub repo: String,
-    pub pr: u64,
-    pub url: String,
-    pub is_draft: bool,
-    pub kind: TrackedPrKind,
-}
-
 type ShepherdFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, String>> + Send + 'a>>;
 
-/// Forge abstraction for pull request shepherding so unit tests run offline.
+/// Multi-forge abstraction for pull/merge request shepherding so unit tests run offline.
 pub trait ShepherdForge: Send + Sync {
-    fn inspect_pr<'a>(&'a self, repo: &'a str, pr: u64) -> ShepherdFuture<'a, PrLiveObservation>;
+    fn inspect_pr<'a>(
+        &'a self,
+        forge: ForgeKind,
+        forge_host: &'a str,
+        repo: &'a str,
+        pr: u64,
+    ) -> ShepherdFuture<'a, PrLiveObservation>;
     fn discover_prs<'a>(
         &'a self,
+        forge: ForgeKind,
+        forge_host: &'a str,
         owner: Option<&'a str>,
         author: Option<&'a str>,
     ) -> ShepherdFuture<'a, Vec<DiscoveredPr>>;
 }
 
-struct GhShepherdForge;
+struct MultiForgeShepherd;
 
-async fn run_gh(args: &[&str]) -> Result<String, String> {
+async fn run_gh(host: &str, args: &[&str]) -> Result<String, String> {
     let mut cmd = tokio::process::Command::new("gh");
     cmd.args(args)
         .env("GH_PROMPT_DISABLED", "1")
@@ -121,6 +118,9 @@ async fn run_gh(args: &[&str]) -> Result<String, String> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    if !host.is_empty() && !host.eq_ignore_ascii_case("github.com") {
+        cmd.env("GH_HOST", host);
+    }
     let output = tokio::time::timeout(GH_TIMEOUT, cmd.output())
         .await
         .map_err(|_| format!("gh timed out after {}s", GH_TIMEOUT.as_secs()))?
@@ -134,39 +134,6 @@ async fn run_gh(args: &[&str]) -> Result<String, String> {
         });
     }
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-}
-
-/// Parses an RFC-3339 UTC timestamp (`YYYY-MM-DDTHH:MM:SSZ`) into Unix seconds.
-pub(crate) fn parse_rfc3339_secs(raw: &str) -> Option<u64> {
-    let s = raw.trim();
-    if s.len() < 20 {
-        return None;
-    }
-    let year: i64 = s.get(0..4)?.parse().ok()?;
-    let month: u32 = s.get(5..7)?.parse().ok()?;
-    let day: u32 = s.get(8..10)?.parse().ok()?;
-    let hour: u64 = s.get(11..13)?.parse().ok()?;
-    let min: u64 = s.get(14..16)?.parse().ok()?;
-    let sec: u64 = s.get(17..19)?.parse().ok()?;
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || min > 59 || sec > 60 {
-        return None;
-    }
-    // Howard Hinnant civil-from-days inverse (UTC).
-    let y = year - i64::from(month <= 2);
-    let era = y.div_euclid(400);
-    let yoe = u64::try_from(y - era * 400).ok()?;
-    let m_adj = if month > 2 {
-        u64::from(month - 3)
-    } else {
-        u64::from(month + 9)
-    };
-    let doy = (153 * m_adj + 2) / 5 + u64::from(day) - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146_097 + i64::try_from(doe).ok()? - 719_468;
-    if days < 0 {
-        return None;
-    }
-    Some(u64::try_from(days).ok()? * 86_400 + hour * 3_600 + min * 60 + sec)
 }
 
 /// Parses `gh pr view --json state,isDraft,headRefOid,mergeable,mergeStateStatus,author,comments,reviews,statusCheckRollup,updatedAt`.
@@ -285,7 +252,16 @@ pub(crate) fn parse_pr_observation(raw: &str) -> Result<PrLiveObservation, Strin
     })
 }
 
-fn parse_search_results(raw: &str, kind: TrackedPrKind) -> Result<Vec<DiscoveredPr>, String> {
+fn parse_search_results(
+    host: &str,
+    raw: &str,
+    kind: TrackedPrKind,
+) -> Result<Vec<DiscoveredPr>, String> {
+    let eff_host = if host.is_empty() || host.eq_ignore_ascii_case("github.com") {
+        String::new()
+    } else {
+        host.to_ascii_lowercase()
+    };
     let items: Vec<Value> =
         serde_json::from_str(raw.trim()).map_err(|e| format!("invalid gh search prs JSON: {e}"))?;
     let mut out = Vec::new();
@@ -304,7 +280,9 @@ fn parse_search_results(raw: &str, kind: TrackedPrKind) -> Result<Vec<Discovered
             .get("url")
             .and_then(Value::as_str)
             .map(str::to_owned)
-            .unwrap_or_else(|| format!("https://github.com/{repo}/pull/{pr}"));
+            .unwrap_or_else(|| {
+                canonical_change_request_url(ForgeKind::GitHub, &eff_host, repo, pr)
+            });
         let is_draft = item
             .get("isDraft")
             .and_then(Value::as_bool)
@@ -318,6 +296,8 @@ fn parse_search_results(raw: &str, kind: TrackedPrKind) -> Result<Vec<Discovered
             continue;
         }
         out.push(DiscoveredPr {
+            forge: ForgeKind::GitHub,
+            forge_host: eff_host.clone(),
             repo: repo.to_ascii_lowercase(),
             pr,
             url,
@@ -328,106 +308,188 @@ fn parse_search_results(raw: &str, kind: TrackedPrKind) -> Result<Vec<Discovered
     Ok(out)
 }
 
-impl ShepherdForge for GhShepherdForge {
-    fn inspect_pr<'a>(&'a self, repo: &'a str, pr: u64) -> ShepherdFuture<'a, PrLiveObservation> {
+impl ShepherdForge for MultiForgeShepherd {
+    fn inspect_pr<'a>(
+        &'a self,
+        forge: ForgeKind,
+        forge_host: &'a str,
+        repo: &'a str,
+        pr: u64,
+    ) -> ShepherdFuture<'a, PrLiveObservation> {
         Box::pin(async move {
-            let num = pr.to_string();
-            let fields = "state,isDraft,headRefOid,mergeable,mergeStateStatus,author,comments,reviews,statusCheckRollup,updatedAt";
-            let out = run_gh(&["pr", "view", &num, "-R", repo, "--json", fields]).await?;
-            parse_pr_observation(&out)
+            match forge {
+                ForgeKind::GitHub => {
+                    let num = pr.to_string();
+                    let fields = "state,isDraft,headRefOid,mergeable,mergeStateStatus,author,comments,reviews,statusCheckRollup,updatedAt";
+                    let out = run_gh(
+                        forge_host,
+                        &["pr", "view", &num, "-R", repo, "--json", fields],
+                    )
+                    .await?;
+                    parse_pr_observation(&out)
+                }
+                ForgeKind::GitLab => forge_client::gitlab_inspect(forge_host, repo, pr).await,
+                ForgeKind::Bitbucket => forge_client::bitbucket_inspect(forge_host, repo, pr).await,
+                ForgeKind::Forgejo => forge_client::forgejo_inspect(forge_host, repo, pr).await,
+                ForgeKind::AzureDevOps => {
+                    forge_client::azure_devops_inspect(forge_host, repo, pr).await
+                }
+                ForgeKind::SourceHut => forge_client::sourcehut_inspect(forge_host, repo, pr).await,
+                ForgeKind::Gerrit => forge_client::gerrit_inspect(forge_host, repo, pr).await,
+                ForgeKind::Phabricator => {
+                    forge_client::phabricator_inspect(forge_host, repo, pr).await
+                }
+                ForgeKind::Tangled => forge_client::tangled_inspect(forge_host, repo, pr).await,
+                ForgeKind::CodeCommit => forge_client::codecommit_inspect(repo, pr).await,
+            }
         })
     }
 
     fn discover_prs<'a>(
         &'a self,
+        forge: ForgeKind,
+        forge_host: &'a str,
         owner: Option<&'a str>,
         author: Option<&'a str>,
     ) -> ShepherdFuture<'a, Vec<DiscoveredPr>> {
         Box::pin(async move {
-            let mut found = Vec::new();
-            let mut seen: HashSet<(String, u64)> = HashSet::new();
-            if let Some(owner) = owner.map(str::trim).filter(|s| !s.is_empty()) {
-                if !valid_github_login(owner) {
-                    return Err(format!("invalid GitHub owner `{owner}`"));
-                }
-                let out = run_gh(&[
-                    "search",
-                    "prs",
-                    "--owner",
-                    owner,
-                    "--state",
-                    "open",
-                    "--limit",
-                    "50",
-                    "--json",
-                    "repository,number,url,isDraft,author",
-                ])
-                .await?;
-                for item in parse_search_results(&out, TrackedPrKind::Internal)? {
-                    if seen.insert((item.repo.clone(), item.pr)) {
-                        found.push(item);
+            match forge {
+                ForgeKind::GitHub => {
+                    let mut found = Vec::new();
+                    let mut seen: HashSet<(String, u64)> = HashSet::new();
+                    if let Some(owner) = owner.map(str::trim).filter(|s| !s.is_empty()) {
+                        if !valid_forge_login(owner) {
+                            return Err(format!("invalid GitHub owner `{owner}`"));
+                        }
+                        let out = run_gh(
+                            forge_host,
+                            &[
+                                "search",
+                                "prs",
+                                "--owner",
+                                owner,
+                                "--state",
+                                "open",
+                                "--limit",
+                                "50",
+                                "--json",
+                                "repository,number,url,isDraft,author",
+                            ],
+                        )
+                        .await?;
+                        for item in parse_search_results(forge_host, &out, TrackedPrKind::Internal)?
+                        {
+                            if seen.insert((item.repo.clone(), item.pr)) {
+                                found.push(item);
+                            }
+                        }
                     }
+                    if let Some(author) = author.map(str::trim).filter(|s| !s.is_empty()) {
+                        if !valid_forge_login(author) {
+                            return Err(format!("invalid GitHub author `{author}`"));
+                        }
+                        let out = run_gh(
+                            forge_host,
+                            &[
+                                "search",
+                                "prs",
+                                "--author",
+                                author,
+                                "--state",
+                                "open",
+                                "--limit",
+                                "50",
+                                "--json",
+                                "repository,number,url,isDraft,author",
+                            ],
+                        )
+                        .await?;
+                        for item in parse_search_results(forge_host, &out, TrackedPrKind::External)?
+                        {
+                            if seen.insert((item.repo.clone(), item.pr)) {
+                                found.push(item);
+                            }
+                        }
+                    }
+                    Ok(found)
+                }
+                ForgeKind::GitLab => forge_client::gitlab_discover(forge_host, owner, author).await,
+                ForgeKind::Gerrit => forge_client::gerrit_discover(forge_host, owner, author).await,
+                ForgeKind::Bitbucket
+                | ForgeKind::Forgejo
+                | ForgeKind::AzureDevOps
+                | ForgeKind::SourceHut
+                | ForgeKind::Phabricator
+                | ForgeKind::Tangled
+                | ForgeKind::CodeCommit => {
+                    // Tracked change requests on these forges are registered explicitly via
+                    // `vapor prs track <url>` and swept on every tick.
+                    Ok(Vec::new())
                 }
             }
-            if let Some(author) = author.map(str::trim).filter(|s| !s.is_empty()) {
-                if !valid_github_login(author) {
-                    return Err(format!("invalid GitHub author `{author}`"));
-                }
-                let out = run_gh(&[
-                    "search",
-                    "prs",
-                    "--author",
-                    author,
-                    "--state",
-                    "open",
-                    "--limit",
-                    "50",
-                    "--json",
-                    "repository,number,url,isDraft,author",
-                ])
-                .await?;
-                for item in parse_search_results(&out, TrackedPrKind::External)? {
-                    if seen.insert((item.repo.clone(), item.pr)) {
-                        found.push(item);
-                    }
-                }
-            }
-            Ok(found)
         })
     }
 }
 
 impl DaemonState {
-    /// Registers or updates a tracked pull request on this host.
+    /// Registers or updates a tracked pull or merge request on this host (any supported forge).
     pub fn track_pr(
         &self,
         req: RegisterTrackedPrRequest,
     ) -> Result<TrackedPrRecord, (StatusCode, String)> {
-        if !valid_repo(&req.repo) || req.pr == 0 {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                "repo must be owner/name and pr must be > 0".to_owned(),
-            ));
-        }
-        let repo = req.repo.to_ascii_lowercase();
-        let url = if req.url.trim().is_empty() {
-            format!("https://github.com/{repo}/pull/{}", req.pr)
+        let (forge, forge_host, repo, pr, url) = if !req.url.trim().is_empty() {
+            let parsed = parse_change_request_url(req.url.trim(), Some(req.forge))
+                .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+            let stored_host = if parsed
+                .host
+                .eq_ignore_ascii_case(parsed.forge.default_host())
+            {
+                String::new()
+            } else {
+                parsed.host
+            };
+            (
+                parsed.forge,
+                stored_host,
+                parsed.repo,
+                parsed.number,
+                parsed.url,
+            )
         } else {
-            let trimmed = req.url.trim();
-            if !valid_github_pr_url(trimmed) {
+            if !valid_forge_repo(req.forge, &req.repo) || req.pr == 0 {
                 return Err((
                     StatusCode::BAD_REQUEST,
-                    "url must be a valid https://github.com/ URL without control characters"
-                        .to_owned(),
+                    format!(
+                        "invalid repository `{}` or pr number for forge `{}`",
+                        req.repo,
+                        req.forge.as_str()
+                    ),
                 ));
             }
-            trimmed.to_owned()
+            let trimmed_host = req.forge_host.trim();
+            if !trimmed_host.is_empty() && !valid_forge_host(trimmed_host) {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    format!("invalid forge_host `{trimmed_host}`"),
+                ));
+            }
+            let repo = req.repo.trim().to_ascii_lowercase();
+            let eff = effective_host(req.forge, trimmed_host);
+            let stored_host = if eff.eq_ignore_ascii_case(req.forge.default_host()) {
+                String::new()
+            } else {
+                eff
+            };
+            let url = canonical_change_request_url(req.forge, &stored_host, &repo, req.pr);
+            (req.forge, stored_host, repo, req.pr, url)
         };
         let now = Self::now_secs();
         let record = TrackedPrRecord {
             id: next_pr_id(now),
+            forge,
+            forge_host,
             repo,
-            pr: req.pr,
+            pr,
             url,
             kind: req.kind,
             origin_session: req.origin_session,
@@ -450,20 +512,27 @@ impl DaemonState {
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))
     }
 
-    /// Inserts a discovered pull request without clobbering any existing tracked record.
+    /// Inserts a discovered pull/merge request without clobbering any existing tracked record.
     fn insert_discovered_pr(&self, item: DiscoveredPr) -> Result<bool, (StatusCode, String)> {
-        if !valid_repo(&item.repo) || item.pr == 0 {
+        if !valid_forge_repo(item.forge, &item.repo) || item.pr == 0 {
             return Ok(false);
         }
         let repo = item.repo.to_ascii_lowercase();
-        let url = if valid_github_pr_url(item.url.trim()) {
-            item.url.trim().to_owned()
+        let stored_host = if item.forge_host.trim().is_empty()
+            || item
+                .forge_host
+                .eq_ignore_ascii_case(item.forge.default_host())
+        {
+            String::new()
         } else {
-            format!("https://github.com/{repo}/pull/{}", item.pr)
+            item.forge_host.trim().to_ascii_lowercase()
         };
+        let url = canonical_change_request_url(item.forge, &stored_host, &repo, item.pr);
         let now = Self::now_secs();
         let record = TrackedPrRecord {
             id: next_pr_id(now),
+            forge: item.forge,
+            forge_host: stored_host,
             repo,
             pr: item.pr,
             url,
@@ -535,7 +604,7 @@ impl DaemonState {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            && !valid_github_login(owner)
+            && !valid_forge_login(owner)
         {
             return Err((
                 StatusCode::BAD_REQUEST,
@@ -547,18 +616,34 @@ impl DaemonState {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            && !valid_github_login(author)
+            && !valid_forge_login(author)
         {
             return Err((
                 StatusCode::BAD_REQUEST,
                 format!("invalid discover_author `{author}`"),
             ));
         }
+        if let Some(host) = req
+            .forge_host
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && !valid_forge_host(host)
+        {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!("invalid forge_host `{host}`"),
+            ));
+        }
 
+        let discover_forge = req.forge.unwrap_or_default();
+        let discover_host = req.forge_host.as_deref().unwrap_or("");
         let mut response = SweepTrackedPrsResponse::default();
         if req.discover_owner.is_some() || req.discover_author.is_some() {
             let discovered = forge
                 .discover_prs(
+                    discover_forge,
+                    discover_host,
                     req.discover_owner.as_deref(),
                     req.discover_author.as_deref(),
                 )
@@ -566,7 +651,7 @@ impl DaemonState {
                 .map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
             let state = self.clone();
             let newly_inserted = crate::blocking::run(move || {
-                let mut seen: HashSet<(String, u64)> = HashSet::new();
+                let mut seen: HashSet<(ForgeKind, String, String, u64)> = HashSet::new();
                 let mut count = 0usize;
                 // Process Internal items before External so owned-org PRs are never
                 // misclassified as external when both owner and author are supplied.
@@ -576,7 +661,12 @@ impl DaemonState {
                     TrackedPrKind::External => 1u8,
                 });
                 for item in ordered {
-                    if !seen.insert((item.repo.to_ascii_lowercase(), item.pr)) {
+                    if !seen.insert((
+                        item.forge,
+                        item.forge_host.to_ascii_lowercase(),
+                        item.repo.to_ascii_lowercase(),
+                        item.pr,
+                    )) {
                         continue;
                     }
                     if state.insert_discovered_pr(item)? {
@@ -612,7 +702,9 @@ impl DaemonState {
 
         let mut inspected: Vec<(TrackedPrRecord, PrLiveObservation)> = Vec::new();
         for chunk in active_records.chunks(MAX_CONCURRENT_INSPECTS) {
-            let futs = chunk.iter().map(|rec| forge.inspect_pr(&rec.repo, rec.pr));
+            let futs = chunk
+                .iter()
+                .map(|rec| forge.inspect_pr(rec.forge, &rec.forge_host, &rec.repo, rec.pr));
             let results = futures_util::future::join_all(futs).await;
             for (rec, res) in chunk.iter().cloned().zip(results) {
                 if let Ok(obs) = res {
@@ -741,7 +833,7 @@ impl DaemonState {
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             // Skip immediate tick at startup so daemon boot stays instant.
             ticker.tick().await;
-            let forge = GhShepherdForge;
+            let forge = MultiForgeShepherd;
             loop {
                 ticker.tick().await;
                 if owners.is_empty() && authors.is_empty() {
@@ -764,20 +856,31 @@ impl DaemonState {
                     // are always classified as Internal, then run a single sweep pass.
                     let mut all_discovered = Vec::new();
                     for owner in &owners {
-                        if let Ok(items) = forge.discover_prs(Some(owner.as_str()), None).await {
+                        if let Ok(items) = forge
+                            .discover_prs(ForgeKind::GitHub, "", Some(owner.as_str()), None)
+                            .await
+                        {
                             all_discovered.extend(items);
                         }
                     }
                     for author in &authors {
-                        if let Ok(items) = forge.discover_prs(None, Some(author.as_str())).await {
+                        if let Ok(items) = forge
+                            .discover_prs(ForgeKind::GitHub, "", None, Some(author.as_str()))
+                            .await
+                        {
                             all_discovered.extend(items);
                         }
                     }
                     let state_ins = state.clone();
                     let _ = crate::blocking::run(move || {
-                        let mut seen: HashSet<(String, u64)> = HashSet::new();
+                        let mut seen: HashSet<(ForgeKind, String, String, u64)> = HashSet::new();
                         for item in all_discovered {
-                            if seen.insert((item.repo.to_ascii_lowercase(), item.pr)) {
+                            if seen.insert((
+                                item.forge,
+                                item.forge_host.to_ascii_lowercase(),
+                                item.repo.to_ascii_lowercase(),
+                                item.pr,
+                            )) {
                                 let _ = state_ins.insert_discovered_pr(item);
                             }
                         }
@@ -864,7 +967,7 @@ pub(crate) async fn sweep_prs(
     State(state): State<DaemonState>,
     Json(body): Json<SweepTrackedPrsRequest>,
 ) -> Result<Json<SweepTrackedPrsResponse>, (StatusCode, String)> {
-    let forge = GhShepherdForge;
+    let forge = MultiForgeShepherd;
     let report = state.sweep_tracked_prs_with(&forge, body).await?;
     Ok(Json(report))
 }
@@ -885,6 +988,8 @@ mod tests {
     impl ShepherdForge for FakeShepherdForge {
         fn inspect_pr<'a>(
             &'a self,
+            _forge: ForgeKind,
+            _forge_host: &'a str,
             repo: &'a str,
             pr: u64,
         ) -> ShepherdFuture<'a, PrLiveObservation> {
@@ -899,6 +1004,8 @@ mod tests {
 
         fn discover_prs<'a>(
             &'a self,
+            _forge: ForgeKind,
+            _forge_host: &'a str,
             _owner: Option<&'a str>,
             _author: Option<&'a str>,
         ) -> ShepherdFuture<'a, Vec<DiscoveredPr>> {
@@ -976,6 +1083,8 @@ mod tests {
 
         state
             .track_pr(RegisterTrackedPrRequest {
+                forge: ForgeKind::GitHub,
+                forge_host: String::new(),
                 repo: "ystreet/turn-proto".into(),
                 pr: 121,
                 url: String::new(),
@@ -1064,6 +1173,8 @@ mod tests {
         impl ShepherdForge for DiscoveringForge {
             fn inspect_pr<'a>(
                 &'a self,
+                _forge: ForgeKind,
+                _forge_host: &'a str,
                 repo: &'a str,
                 pr: u64,
             ) -> ShepherdFuture<'a, PrLiveObservation> {
@@ -1077,6 +1188,8 @@ mod tests {
             }
             fn discover_prs<'a>(
                 &'a self,
+                _forge: ForgeKind,
+                _forge_host: &'a str,
                 _owner: Option<&'a str>,
                 _author: Option<&'a str>,
             ) -> ShepherdFuture<'a, Vec<DiscoveredPr>> {
@@ -1114,6 +1227,8 @@ mod tests {
         let forge = DiscoveringForge {
             discovered: vec![
                 DiscoveredPr {
+                    forge: ForgeKind::GitHub,
+                    forge_host: String::new(),
                     repo: "vaportown/vapor".into(),
                     pr: 295,
                     url: "https://github.com/vaportown/vapor/pull/295".into(),
@@ -1121,6 +1236,8 @@ mod tests {
                     kind: TrackedPrKind::External,
                 },
                 DiscoveredPr {
+                    forge: ForgeKind::GitHub,
+                    forge_host: String::new(),
                     repo: "vaportown/vapor".into(),
                     pr: 295,
                     url: "https://github.com/vaportown/vapor/pull/295".into(),
@@ -1131,6 +1248,8 @@ mod tests {
             observations,
         };
         let req = SweepTrackedPrsRequest {
+            forge: None,
+            forge_host: None,
             discover_owner: Some("vaportown".into()),
             discover_author: Some("hraness".into()),
             stale_after_secs: None,

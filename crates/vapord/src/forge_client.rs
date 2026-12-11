@@ -1,0 +1,2693 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+//! Multi-forge HTTPS + CLI adapter shared by `vapord::shepherd` and
+//! `vapord::landing` across GitHub, GitLab, Bitbucket, Forgejo/Gitea/Codeberg,
+//! Azure DevOps Repos, SourceHut (`sr.ht`), Gerrit, Phabricator/Phorge,
+//! Tangled, and AWS CodeCommit.
+
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
+use base64::Engine as _;
+use http_body_util::{BodyExt, Full};
+use hyper::body::Bytes;
+use hyper_util::rt::TokioIo;
+use serde_json::Value;
+use tokio::net::TcpStream;
+use tokio_rustls::TlsConnector;
+use vapor_core::forge::{canonical_change_request_url, effective_host, valid_forge_host};
+use vapor_core::landing::{Bucket, Check, PrState, PrView};
+use vapor_core::shepherd::PrLiveObservation;
+use vapor_proto::{ForgeKind, TrackedPrKind};
+
+pub(crate) const FORGE_HTTP_TIMEOUT: Duration = Duration::from_secs(20);
+const MAX_HTTP_BODY: usize = 1024 * 1024;
+
+/// A pull or merge request found by forge discovery.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveredPr {
+    pub forge: ForgeKind,
+    pub forge_host: String,
+    pub repo: String,
+    pub pr: u64,
+    pub url: String,
+    pub is_draft: bool,
+    pub kind: TrackedPrKind,
+}
+
+fn tls_client_config() -> Arc<rustls::ClientConfig> {
+    static CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
+    Arc::clone(CONFIG.get_or_init(|| {
+        let roots =
+            rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        Arc::new(
+            rustls::ClientConfig::builder()
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+        )
+    }))
+}
+
+/// Percent-encodes a path segment (such as a GitLab `group/subgroup/project` path).
+pub(crate) fn encode_segment(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for byte in raw.bytes() {
+        let safe = byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~');
+        if safe {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+/// Finds an executable on `PATH` or standard Homebrew directories.
+pub(crate) fn find_cli(name: &str) -> Option<PathBuf> {
+    let on_path = std::env::var_os("PATH")
+        .map(|path| std::env::split_paths(&path).collect::<Vec<_>>())
+        .unwrap_or_default();
+    on_path
+        .into_iter()
+        .chain(["/opt/homebrew/bin".into(), "/usr/local/bin".into()])
+        .map(|dir| dir.join(name))
+        .find(|path| crate::rex_client::is_executable_file(path))
+}
+
+/// Runs a forge CLI directly (never through a shell) with bounded timeout.
+pub(crate) async fn run_cli(
+    program: &str,
+    args: &[&str],
+    extra_env: &[(&str, &str)],
+    timeout: Duration,
+) -> Result<String, String> {
+    let bin = find_cli(program).unwrap_or_else(|| PathBuf::from(program));
+    let mut cmd = tokio::process::Command::new(bin);
+    cmd.args(args)
+        .env("NO_COLOR", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    let output = tokio::time::timeout(timeout, cmd.output())
+        .await
+        .map_err(|_| format!("{program} timed out after {}s", timeout.as_secs()))?
+        .map_err(|e| format!("failed to run {program}: {e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let first = stderr.lines().next().unwrap_or("unknown error").trim();
+        return Err(format!("{program} exited with error: {first}"));
+    }
+    String::from_utf8(output.stdout)
+        .map_err(|e| format!("{program} produced non-UTF-8 output: {e}"))
+}
+
+/// Sends a bounded HTTPS/1.1 request to a validated forge hostname and returns `(status, body)`.
+pub(crate) async fn https_request(
+    host_and_port: &str,
+    method: &str,
+    path_and_query: &str,
+    headers: &[(&str, String)],
+    body: Option<&[u8]>,
+) -> Result<(u16, String), String> {
+    if !valid_forge_host(host_and_port) {
+        return Err(format!("refusing invalid forge host `{host_and_port}`"));
+    }
+    if !path_and_query.starts_with('/')
+        || path_and_query
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err("invalid forge request path".to_owned());
+    }
+    let (hostname, port) = match host_and_port.rsplit_once(':') {
+        Some((h, p)) => (
+            h,
+            p.parse::<u16>()
+                .map_err(|_| format!("invalid port in `{host_and_port}`"))?,
+        ),
+        None => (host_and_port, 443u16),
+    };
+    let server_name = rustls::pki_types::ServerName::try_from(hostname.to_owned())
+        .map_err(|_| format!("invalid TLS server name `{hostname}`"))?;
+
+    let work = async {
+        let tcp = TcpStream::connect((hostname, port))
+            .await
+            .map_err(|e| format!("connect {hostname}:{port} failed: {e}"))?;
+        let connector = TlsConnector::from(tls_client_config());
+        let tls = connector
+            .connect(server_name, tcp)
+            .await
+            .map_err(|e| format!("TLS handshake with {hostname} failed: {e}"))?;
+        let io = TokioIo::new(tls);
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
+            .await
+            .map_err(|e| format!("HTTP handshake with {hostname} failed: {e}"))?;
+        let conn_task = tokio::spawn(async move {
+            let _ = conn.await;
+        });
+
+        let mut req_builder = hyper::Request::builder()
+            .method(method)
+            .uri(path_and_query)
+            .header("host", host_and_port)
+            .header("user-agent", "vapor-shepherd/0.7")
+            .header("accept", "application/json");
+        let has_content_type = headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("content-type"));
+        if body.is_some() && !has_content_type {
+            req_builder = req_builder.header("content-type", "application/json");
+        }
+        for (name, value) in headers {
+            req_builder = req_builder.header(*name, value.as_str());
+        }
+        let payload = Bytes::copy_from_slice(body.unwrap_or(&[]));
+        let req = req_builder
+            .body(Full::new(payload))
+            .map_err(|e| format!("failed to build forge HTTP request: {e}"))?;
+        let resp = sender
+            .send_request(req)
+            .await
+            .map_err(|e| format!("forge HTTP request to {hostname} failed: {e}"))?;
+        let status = resp.status().as_u16();
+        let mut body_stream = resp.into_body();
+        let mut buf = Vec::new();
+        while let Some(frame) = body_stream.frame().await {
+            let frame = frame.map_err(|e| format!("reading forge response failed: {e}"))?;
+            if let Some(chunk) = frame.data_ref() {
+                let remaining = MAX_HTTP_BODY.saturating_sub(buf.len());
+                if remaining == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
+            }
+        }
+        conn_task.abort();
+        Ok::<(u16, String), String>((status, String::from_utf8_lossy(&buf).into_owned()))
+    };
+
+    tokio::time::timeout(FORGE_HTTP_TIMEOUT, work)
+        .await
+        .map_err(|_| format!("HTTPS request to {hostname} timed out"))?
+}
+
+/// Parses an RFC 3339 UTC timestamp (`YYYY-MM-DDTHH:MM:SS[.fff]Z`) into Unix seconds.
+pub(crate) fn parse_rfc3339_secs(raw: &str) -> Option<u64> {
+    let raw = raw.trim();
+    if raw.len() < 20 {
+        return None;
+    }
+    let bytes = raw.as_bytes();
+    if bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || !matches!(bytes[10], b'T' | b't' | b' ')
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+    {
+        return None;
+    }
+    let year: i64 = raw.get(0..4)?.parse().ok()?;
+    let month: u32 = raw.get(5..7)?.parse().ok()?;
+    let day: u32 = raw.get(8..10)?.parse().ok()?;
+    let hour: u32 = raw.get(11..13)?.parse().ok()?;
+    let min: u32 = raw.get(14..16)?.parse().ok()?;
+    let sec: u32 = raw.get(17..19)?.parse().ok()?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || min > 59 || sec > 60 {
+        return None;
+    }
+    // Howard Hinnant civil-from-days inverse algorithm.
+    let y = year - i64::from(month <= 2);
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let m = i64::from(month);
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + i64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    if days < 0 {
+        return None;
+    }
+    let secs = (days as u64)
+        .checked_mul(86_400)?
+        .checked_add(u64::from(hour) * 3600 + u64::from(min) * 60 + u64::from(sec))?;
+    Some(secs)
+}
+
+fn gitlab_headers() -> Vec<(&'static str, String)> {
+    let token = std::env::var("GITLAB_TOKEN")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            std::env::var("GL_TOKEN")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        });
+    match token {
+        Some(t) => vec![("private-token", t)],
+        None => Vec::new(),
+    }
+}
+
+fn bitbucket_headers() -> Vec<(&'static str, String)> {
+    if let Ok(token) = std::env::var("BITBUCKET_TOKEN")
+        && !token.trim().is_empty()
+    {
+        return vec![("authorization", format!("Bearer {}", token.trim()))];
+    }
+    if let (Ok(user), Ok(pass)) = (
+        std::env::var("BITBUCKET_USERNAME"),
+        std::env::var("BITBUCKET_APP_PASSWORD"),
+    ) && !user.trim().is_empty()
+        && !pass.trim().is_empty()
+    {
+        let encoded =
+            base64::engine::general_purpose::STANDARD.encode(format!("{}:{}", user.trim(), pass));
+        return vec![("authorization", format!("Basic {encoded}"))];
+    }
+    Vec::new()
+}
+
+fn forgejo_headers() -> Vec<(&'static str, String)> {
+    let token = std::env::var("FORGEJO_TOKEN")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            std::env::var("GITEA_TOKEN")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        });
+    match token {
+        Some(t) => vec![("authorization", format!("token {}", t.trim()))],
+        None => Vec::new(),
+    }
+}
+
+fn azure_headers() -> Vec<(&'static str, String)> {
+    let pat = std::env::var("AZURE_DEVOPS_EXT_PAT")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            std::env::var("AZDO_PAT")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        });
+    match pat {
+        Some(p) => {
+            let encoded =
+                base64::engine::general_purpose::STANDARD.encode(format!(":{}", p.trim()));
+            vec![("authorization", format!("Basic {encoded}"))]
+        }
+        None => Vec::new(),
+    }
+}
+
+fn sourcehut_headers() -> Vec<(&'static str, String)> {
+    let token = std::env::var("SRHT_TOKEN")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            std::env::var("SOURCEHUT_TOKEN")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        });
+    match token {
+        Some(t) => vec![("authorization", format!("Bearer {}", t.trim()))],
+        None => Vec::new(),
+    }
+}
+
+fn gerrit_headers() -> Vec<(&'static str, String)> {
+    if let Ok(token) = std::env::var("GERRIT_TOKEN")
+        && !token.trim().is_empty()
+    {
+        return vec![("authorization", format!("Bearer {}", token.trim()))];
+    }
+    if let (Ok(user), Ok(pass)) = (
+        std::env::var("GERRIT_USER"),
+        std::env::var("GERRIT_PASSWORD"),
+    ) && !user.trim().is_empty()
+        && !pass.trim().is_empty()
+    {
+        let encoded =
+            base64::engine::general_purpose::STANDARD.encode(format!("{}:{}", user.trim(), pass));
+        return vec![("authorization", format!("Basic {encoded}"))];
+    }
+    Vec::new()
+}
+
+fn phabricator_token() -> Option<String> {
+    std::env::var("CONDUIT_TOKEN")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            std::env::var("PHABRICATOR_TOKEN")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        })
+        .map(|s| s.trim().to_owned())
+}
+
+fn tangled_headers() -> Vec<(&'static str, String)> {
+    std::env::var("TANGLED_TOKEN")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(|t| vec![("authorization", format!("Bearer {}", t.trim()))])
+        .unwrap_or_default()
+}
+
+// ---------------------------------------------------------------------------
+// GitLab REST API v4 / glab parsers & operations
+// ---------------------------------------------------------------------------
+
+pub(crate) fn parse_gitlab_mr_landing_view(mr_json: &str) -> Result<PrView, String> {
+    let v: Value = serde_json::from_str(mr_json)
+        .map_err(|e| format!("invalid GitLab merge request JSON: {e}"))?;
+    let state = match v["state"].as_str().unwrap_or("") {
+        "opened" => PrState::Open,
+        "merged" => PrState::Merged,
+        "closed" => PrState::Closed,
+        other => return Err(format!("unexpected GitLab MR state `{other}`")),
+    };
+    let draft =
+        v["draft"].as_bool().unwrap_or(false) || v["work_in_progress"].as_bool().unwrap_or(false);
+    let head_sha = v["sha"]
+        .as_str()
+        .or_else(|| v["diff_refs"]["head_sha"].as_str())
+        .unwrap_or("")
+        .to_owned();
+    let labels = v["labels"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let auto_merge = v["merge_when_pipeline_succeeds"].as_bool().unwrap_or(false)
+        || v["auto_merge_enabled"].as_bool().unwrap_or(false);
+    let conflicting = v["has_conflicts"].as_bool().unwrap_or(false)
+        || v["detailed_merge_status"].as_str() == Some("conflict");
+    Ok(PrView {
+        state,
+        draft,
+        head_sha,
+        labels,
+        auto_merge,
+        conflicting,
+    })
+}
+
+pub(crate) fn parse_gitlab_jobs_as_checks(jobs_json: &str) -> Result<Vec<Check>, String> {
+    let jobs: Vec<Value> =
+        serde_json::from_str(jobs_json).map_err(|e| format!("invalid GitLab jobs JSON: {e}"))?;
+    let mut out = Vec::with_capacity(jobs.len());
+    for job in jobs {
+        let name = job["name"].as_str().unwrap_or("job").to_owned();
+        let status = job["status"].as_str().unwrap_or("");
+        let allow_failure = job["allow_failure"].as_bool().unwrap_or(false);
+        let bucket = match status {
+            "success" => Bucket::Pass,
+            "failed" if allow_failure => Bucket::Pass,
+            "failed" => Bucket::Fail,
+            "canceled" => Bucket::Cancel,
+            "skipped" => Bucket::Skipping,
+            _ => Bucket::Pending,
+        };
+        let workflow = job["stage"].as_str().unwrap_or("pipeline").to_owned();
+        let link = job["web_url"].as_str().unwrap_or("").to_owned();
+        out.push(Check {
+            name,
+            bucket,
+            workflow,
+            link,
+        });
+    }
+    Ok(out)
+}
+
+pub(crate) fn parse_gitlab_mr_observation(
+    mr_json: &str,
+    notes_json: Option<&str>,
+    jobs_json: Option<&str>,
+) -> Result<PrLiveObservation, String> {
+    let view = parse_gitlab_mr_landing_view(mr_json)?;
+    let v: Value = serde_json::from_str(mr_json)
+        .map_err(|e| format!("invalid GitLab merge request JSON: {e}"))?;
+    let mr_author = v["author"]["username"].as_str().unwrap_or("");
+    let updated_at_secs = v["updated_at"]
+        .as_str()
+        .and_then(parse_rfc3339_secs)
+        .unwrap_or(0);
+    let mut failed_check = None;
+    if let Some(jobs) = jobs_json
+        && let Ok(checks) = parse_gitlab_jobs_as_checks(jobs)
+    {
+        failed_check = checks
+            .into_iter()
+            .find(|c| c.bucket.failed())
+            .map(|c| c.name);
+    } else if v["head_pipeline"]["status"].as_str() == Some("failed") {
+        failed_check = Some("pipeline".to_owned());
+    }
+    let mut latest_external_activity_at: Option<u64> = None;
+    let mut latest_external_author: Option<String> = None;
+    if let Some(notes_str) = notes_json
+        && let Ok(notes) = serde_json::from_str::<Vec<Value>>(notes_str)
+    {
+        for note in notes {
+            if note["system"].as_bool().unwrap_or(false) {
+                continue;
+            }
+            let author = note["author"]["username"].as_str().unwrap_or("");
+            if author.is_empty() || author.eq_ignore_ascii_case(mr_author) {
+                continue;
+            }
+            let Some(ts) = note["created_at"].as_str().and_then(parse_rfc3339_secs) else {
+                continue;
+            };
+            if latest_external_activity_at.is_none_or(|prev| ts > prev) {
+                latest_external_activity_at = Some(ts);
+                latest_external_author = Some(author.to_owned());
+            }
+        }
+    }
+    Ok(PrLiveObservation {
+        state: view.state,
+        is_draft: view.draft,
+        head_sha: view.head_sha,
+        conflicting: view.conflicting,
+        failed_check,
+        latest_external_activity_at,
+        latest_external_author,
+        latest_external_excerpt: None,
+        updated_at_secs,
+    })
+}
+
+pub(crate) fn parse_gitlab_search_results(
+    host: &str,
+    json: &str,
+    kind: TrackedPrKind,
+) -> Result<Vec<DiscoveredPr>, String> {
+    let items: Vec<Value> =
+        serde_json::from_str(json).map_err(|e| format!("invalid GitLab MR search JSON: {e}"))?;
+    let mut out = Vec::new();
+    for item in items {
+        let Some(url) = item["web_url"].as_str() else {
+            continue;
+        };
+        if let Ok(parsed) =
+            vapor_core::forge::parse_change_request_url(url, Some(ForgeKind::GitLab))
+        {
+            out.push(DiscoveredPr {
+                forge: ForgeKind::GitLab,
+                forge_host: if host.is_empty() {
+                    parsed.host
+                } else {
+                    host.to_ascii_lowercase()
+                },
+                repo: parsed.repo,
+                pr: parsed.number,
+                url: parsed.url,
+                is_draft: item["draft"].as_bool().unwrap_or(false),
+                kind,
+            });
+        }
+    }
+    Ok(out)
+}
+
+pub(crate) async fn gitlab_get(host: &str, api_path: &str) -> Result<String, String> {
+    let eff = effective_host(ForgeKind::GitLab, host);
+    let headers = gitlab_headers();
+    if headers.is_empty() && find_cli("glab").is_some() {
+        let env = [("GITLAB_HOST", eff.as_str())];
+        let trimmed = api_path.trim_start_matches("/api/v4/");
+        if let Ok(out) = run_cli("glab", &["api", trimmed], &env, FORGE_HTTP_TIMEOUT).await {
+            return Ok(out);
+        }
+    }
+    let (status, body) = https_request(&eff, "GET", api_path, &headers, None).await?;
+    if !(200..300).contains(&status) {
+        return Err(format!("GitLab API {api_path} returned HTTP {status}"));
+    }
+    Ok(body)
+}
+
+pub(crate) async fn gitlab_inspect(
+    host: &str,
+    repo: &str,
+    pr: u64,
+) -> Result<PrLiveObservation, String> {
+    let proj = encode_segment(repo);
+    let mr_path = format!("/api/v4/projects/{proj}/merge_requests/{pr}");
+    let mr_json = gitlab_get(host, &mr_path).await?;
+    let notes_path =
+        format!("/api/v4/projects/{proj}/merge_requests/{pr}/notes?per_page=30&sort=desc");
+    let notes_json = gitlab_get(host, &notes_path).await.ok();
+    let jobs_json = serde_json::from_str::<Value>(&mr_json)
+        .ok()
+        .and_then(|v| v["head_pipeline"]["id"].as_u64())
+        .map(|pid| format!("/api/v4/projects/{proj}/pipelines/{pid}/jobs?per_page=100"));
+    let jobs_body = match jobs_json {
+        Some(path) => gitlab_get(host, &path).await.ok(),
+        None => None,
+    };
+    parse_gitlab_mr_observation(&mr_json, notes_json.as_deref(), jobs_body.as_deref())
+}
+
+pub(crate) async fn gitlab_discover(
+    host: &str,
+    owner: Option<&str>,
+    author: Option<&str>,
+) -> Result<Vec<DiscoveredPr>, String> {
+    let eff = effective_host(ForgeKind::GitLab, host);
+    let mut found = Vec::new();
+    if let Some(group) = owner.map(str::trim).filter(|s| !s.is_empty()) {
+        let path = format!(
+            "/api/v4/groups/{}/merge_requests?state=opened&per_page=50",
+            encode_segment(group)
+        );
+        let body = gitlab_get(&eff, &path).await?;
+        found.extend(parse_gitlab_search_results(
+            &eff,
+            &body,
+            TrackedPrKind::Internal,
+        )?);
+    }
+    if let Some(user) = author.map(str::trim).filter(|s| !s.is_empty()) {
+        let path = format!(
+            "/api/v4/merge_requests?state=opened&scope=all&author_username={}&per_page=50",
+            encode_segment(user)
+        );
+        let body = gitlab_get(&eff, &path).await?;
+        found.extend(parse_gitlab_search_results(
+            &eff,
+            &body,
+            TrackedPrKind::External,
+        )?);
+    }
+    Ok(found)
+}
+
+// ---------------------------------------------------------------------------
+// Bitbucket REST API 2.0 parsers & operations
+// ---------------------------------------------------------------------------
+
+pub(crate) fn parse_bitbucket_pr_landing_view(pr_json: &str) -> Result<PrView, String> {
+    let v: Value = serde_json::from_str(pr_json)
+        .map_err(|e| format!("invalid Bitbucket pull request JSON: {e}"))?;
+    let state = match v["state"].as_str().unwrap_or("") {
+        "OPEN" => PrState::Open,
+        "MERGED" => PrState::Merged,
+        "DECLINED" | "SUPERSEDED" => PrState::Closed,
+        other => return Err(format!("unexpected Bitbucket PR state `{other}`")),
+    };
+    let draft = v["draft"].as_bool().unwrap_or(false);
+    let head_sha = v["source"]["commit"]["hash"]
+        .as_str()
+        .unwrap_or("")
+        .to_owned();
+    let conflicting = v["merge_commit"].is_null()
+        && v["summary"]["raw"].as_str().is_some_and(|_| {
+            v["properties"]["mergeResult"]["conflicted"]
+                .as_bool()
+                .unwrap_or(false)
+        });
+    Ok(PrView {
+        state,
+        draft,
+        head_sha,
+        labels: Vec::new(),
+        auto_merge: false,
+        conflicting,
+    })
+}
+
+pub(crate) fn parse_bitbucket_statuses_as_checks(
+    statuses_json: &str,
+) -> Result<Vec<Check>, String> {
+    let v: Value = serde_json::from_str(statuses_json)
+        .map_err(|e| format!("invalid Bitbucket statuses JSON: {e}"))?;
+    let values = v["values"].as_array().cloned().unwrap_or_default();
+    let mut out = Vec::with_capacity(values.len());
+    for item in values {
+        let name = item["name"]
+            .as_str()
+            .or_else(|| item["key"].as_str())
+            .unwrap_or("build")
+            .to_owned();
+        let bucket = match item["state"].as_str().unwrap_or("") {
+            "SUCCESSFUL" => Bucket::Pass,
+            "FAILED" => Bucket::Fail,
+            "STOPPED" => Bucket::Cancel,
+            _ => Bucket::Pending,
+        };
+        let link = item["url"].as_str().unwrap_or("").to_owned();
+        out.push(Check {
+            name,
+            bucket,
+            workflow: String::new(),
+            link,
+        });
+    }
+    Ok(out)
+}
+
+pub(crate) fn parse_bitbucket_pr_observation(
+    pr_json: &str,
+    comments_json: Option<&str>,
+    statuses_json: Option<&str>,
+) -> Result<PrLiveObservation, String> {
+    let view = parse_bitbucket_pr_landing_view(pr_json)?;
+    let v: Value = serde_json::from_str(pr_json)
+        .map_err(|e| format!("invalid Bitbucket pull request JSON: {e}"))?;
+    let pr_author = v["author"]["nickname"]
+        .as_str()
+        .or_else(|| v["author"]["username"].as_str())
+        .unwrap_or("");
+    let updated_at_secs = v["updated_on"]
+        .as_str()
+        .and_then(parse_rfc3339_secs)
+        .unwrap_or(0);
+    let failed_check = statuses_json
+        .and_then(|s| parse_bitbucket_statuses_as_checks(s).ok())
+        .and_then(|checks| {
+            checks
+                .into_iter()
+                .find(|c| c.bucket.failed())
+                .map(|c| c.name)
+        });
+    let mut latest_external_activity_at: Option<u64> = None;
+    let mut latest_external_author: Option<String> = None;
+    if let Some(cjson) = comments_json
+        && let Ok(cv) = serde_json::from_str::<Value>(cjson)
+        && let Some(values) = cv["values"].as_array()
+    {
+        for comment in values {
+            let author = comment["user"]["nickname"]
+                .as_str()
+                .or_else(|| comment["user"]["username"].as_str())
+                .unwrap_or("");
+            if author.is_empty() || author.eq_ignore_ascii_case(pr_author) {
+                continue;
+            }
+            let Some(ts) = comment["created_on"].as_str().and_then(parse_rfc3339_secs) else {
+                continue;
+            };
+            if latest_external_activity_at.is_none_or(|prev| ts > prev) {
+                latest_external_activity_at = Some(ts);
+                latest_external_author = Some(author.to_owned());
+            }
+        }
+    }
+    Ok(PrLiveObservation {
+        state: view.state,
+        is_draft: view.draft,
+        head_sha: view.head_sha,
+        conflicting: view.conflicting,
+        failed_check,
+        latest_external_activity_at,
+        latest_external_author,
+        latest_external_excerpt: None,
+        updated_at_secs,
+    })
+}
+
+pub(crate) fn bitbucket_api_host(host: &str) -> String {
+    let eff = effective_host(ForgeKind::Bitbucket, host);
+    if eff == "bitbucket.org" {
+        "api.bitbucket.org".to_owned()
+    } else {
+        eff
+    }
+}
+
+pub(crate) async fn bitbucket_inspect(
+    host: &str,
+    repo: &str,
+    pr: u64,
+) -> Result<PrLiveObservation, String> {
+    let api_host = bitbucket_api_host(host);
+    let headers = bitbucket_headers();
+    let pr_path = format!("/2.0/repositories/{repo}/pullrequests/{pr}");
+    let (status, pr_json) = https_request(&api_host, "GET", &pr_path, &headers, None).await?;
+    if !(200..300).contains(&status) {
+        return Err(format!("Bitbucket API {pr_path} returned HTTP {status}"));
+    }
+    let comments_path = format!("/2.0/repositories/{repo}/pullrequests/{pr}/comments?pagelen=30");
+    let comments_json = https_request(&api_host, "GET", &comments_path, &headers, None)
+        .await
+        .ok()
+        .filter(|(s, _)| (200..300).contains(s))
+        .map(|(_, b)| b);
+    let statuses_path = format!("/2.0/repositories/{repo}/pullrequests/{pr}/statuses?pagelen=50");
+    let statuses_json = https_request(&api_host, "GET", &statuses_path, &headers, None)
+        .await
+        .ok()
+        .filter(|(s, _)| (200..300).contains(s))
+        .map(|(_, b)| b);
+    parse_bitbucket_pr_observation(&pr_json, comments_json.as_deref(), statuses_json.as_deref())
+}
+
+// ---------------------------------------------------------------------------
+// Forgejo / Gitea / Codeberg REST API v1 parsers & operations
+// ---------------------------------------------------------------------------
+
+pub(crate) fn parse_forgejo_pr_landing_view(pr_json: &str) -> Result<PrView, String> {
+    let v: Value = serde_json::from_str(pr_json)
+        .map_err(|e| format!("invalid Forgejo/Gitea pull request JSON: {e}"))?;
+    let merged = v["merged"].as_bool().unwrap_or(false);
+    let state = if merged {
+        PrState::Merged
+    } else {
+        match v["state"].as_str().unwrap_or("") {
+            "open" => PrState::Open,
+            "closed" => PrState::Closed,
+            other => return Err(format!("unexpected Forgejo/Gitea PR state `{other}`")),
+        }
+    };
+    let draft = v["draft"].as_bool().unwrap_or(false);
+    let head_sha = v["head"]["sha"].as_str().unwrap_or("").to_owned();
+    let labels = v["labels"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|l| l["name"].as_str())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let conflicting = v["mergeable"].as_bool() == Some(false);
+    Ok(PrView {
+        state,
+        draft,
+        head_sha,
+        labels,
+        auto_merge: false,
+        conflicting,
+    })
+}
+
+pub(crate) fn parse_forgejo_status_as_checks(status_json: &str) -> Result<Vec<Check>, String> {
+    let v: Value = serde_json::from_str(status_json)
+        .map_err(|e| format!("invalid Forgejo/Gitea status JSON: {e}"))?;
+    let statuses = v["statuses"].as_array().cloned().unwrap_or_default();
+    let mut out = Vec::with_capacity(statuses.len());
+    for item in statuses {
+        let name = item["context"].as_str().unwrap_or("status").to_owned();
+        let bucket = match item["status"].as_str().unwrap_or("") {
+            "success" => Bucket::Pass,
+            "failure" | "error" => Bucket::Fail,
+            "warning" => Bucket::Pass,
+            _ => Bucket::Pending,
+        };
+        let link = item["target_url"].as_str().unwrap_or("").to_owned();
+        out.push(Check {
+            name,
+            bucket,
+            workflow: String::new(),
+            link,
+        });
+    }
+    Ok(out)
+}
+
+pub(crate) fn parse_forgejo_pr_observation(
+    pr_json: &str,
+    comments_json: Option<&str>,
+    status_json: Option<&str>,
+) -> Result<PrLiveObservation, String> {
+    let view = parse_forgejo_pr_landing_view(pr_json)?;
+    let v: Value = serde_json::from_str(pr_json)
+        .map_err(|e| format!("invalid Forgejo/Gitea pull request JSON: {e}"))?;
+    let pr_author = v["user"]["login"].as_str().unwrap_or("");
+    let updated_at_secs = v["updated_at"]
+        .as_str()
+        .and_then(parse_rfc3339_secs)
+        .unwrap_or(0);
+    let failed_check = status_json
+        .and_then(|s| parse_forgejo_status_as_checks(s).ok())
+        .and_then(|checks| {
+            checks
+                .into_iter()
+                .find(|c| c.bucket.failed())
+                .map(|c| c.name)
+        });
+    let mut latest_external_activity_at: Option<u64> = None;
+    let mut latest_external_author: Option<String> = None;
+    if let Some(cjson) = comments_json
+        && let Ok(comments) = serde_json::from_str::<Vec<Value>>(cjson)
+    {
+        for comment in comments {
+            let author = comment["user"]["login"].as_str().unwrap_or("");
+            if author.is_empty() || author.eq_ignore_ascii_case(pr_author) {
+                continue;
+            }
+            let Some(ts) = comment["created_at"].as_str().and_then(parse_rfc3339_secs) else {
+                continue;
+            };
+            if latest_external_activity_at.is_none_or(|prev| ts > prev) {
+                latest_external_activity_at = Some(ts);
+                latest_external_author = Some(author.to_owned());
+            }
+        }
+    }
+    Ok(PrLiveObservation {
+        state: view.state,
+        is_draft: view.draft,
+        head_sha: view.head_sha,
+        conflicting: view.conflicting,
+        failed_check,
+        latest_external_activity_at,
+        latest_external_author,
+        latest_external_excerpt: None,
+        updated_at_secs,
+    })
+}
+
+pub(crate) async fn forgejo_inspect(
+    host: &str,
+    repo: &str,
+    pr: u64,
+) -> Result<PrLiveObservation, String> {
+    let eff = effective_host(ForgeKind::Forgejo, host);
+    let headers = forgejo_headers();
+    let pr_path = format!("/api/v1/repos/{repo}/pulls/{pr}");
+    let (status, pr_json) = https_request(&eff, "GET", &pr_path, &headers, None).await?;
+    if !(200..300).contains(&status) {
+        return Err(format!("Forgejo API {pr_path} returned HTTP {status}"));
+    }
+    let comments_path = format!("/api/v1/repos/{repo}/issues/{pr}/comments");
+    let comments_json = https_request(&eff, "GET", &comments_path, &headers, None)
+        .await
+        .ok()
+        .filter(|(s, _)| (200..300).contains(s))
+        .map(|(_, b)| b);
+    let sha = serde_json::from_str::<Value>(&pr_json)
+        .ok()
+        .and_then(|v| v["head"]["sha"].as_str().map(str::to_owned))
+        .unwrap_or_default();
+    let status_json = if !sha.is_empty() {
+        let spath = format!("/api/v1/repos/{repo}/commits/{sha}/status");
+        https_request(&eff, "GET", &spath, &headers, None)
+            .await
+            .ok()
+            .filter(|(s, _)| (200..300).contains(s))
+            .map(|(_, b)| b)
+    } else {
+        None
+    };
+    parse_forgejo_pr_observation(&pr_json, comments_json.as_deref(), status_json.as_deref())
+}
+
+// ---------------------------------------------------------------------------
+// Azure DevOps Repos REST API 7.1 / az CLI parsers & operations
+// ---------------------------------------------------------------------------
+
+pub(crate) fn parse_azure_devops_pr_landing_view(pr_json: &str) -> Result<PrView, String> {
+    let v: Value = serde_json::from_str(pr_json)
+        .map_err(|e| format!("invalid Azure DevOps pull request JSON: {e}"))?;
+    let state = match v["status"].as_str().unwrap_or("") {
+        "active" => PrState::Open,
+        "completed" => PrState::Merged,
+        "abandoned" => PrState::Closed,
+        other => return Err(format!("unexpected Azure DevOps PR status `{other}`")),
+    };
+    let draft = v["isDraft"].as_bool().unwrap_or(false);
+    let head_sha = v["lastMergeSourceCommit"]["commitId"]
+        .as_str()
+        .unwrap_or("")
+        .to_owned();
+    let labels = v["labels"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|l| l["name"].as_str())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let auto_merge = v["autoCompleteSetBy"].is_object();
+    let conflicting = v["mergeStatus"].as_str() == Some("conflicts");
+    Ok(PrView {
+        state,
+        draft,
+        head_sha,
+        labels,
+        auto_merge,
+        conflicting,
+    })
+}
+
+pub(crate) fn parse_azure_devops_statuses_as_checks(
+    statuses_json: &str,
+) -> Result<Vec<Check>, String> {
+    let v: Value = serde_json::from_str(statuses_json)
+        .map_err(|e| format!("invalid Azure DevOps statuses JSON: {e}"))?;
+    let values = v["value"].as_array().cloned().unwrap_or_default();
+    let mut out = Vec::with_capacity(values.len());
+    for item in values {
+        let name = item["context"]["name"]
+            .as_str()
+            .or_else(|| item["description"].as_str())
+            .unwrap_or("status")
+            .to_owned();
+        let bucket = match item["state"].as_str().unwrap_or("") {
+            "succeeded" => Bucket::Pass,
+            "failed" | "error" => Bucket::Fail,
+            "notApplicable" => Bucket::Skipping,
+            _ => Bucket::Pending,
+        };
+        let link = item["targetUrl"].as_str().unwrap_or("").to_owned();
+        out.push(Check {
+            name,
+            bucket,
+            workflow: item["context"]["genre"].as_str().unwrap_or("").to_owned(),
+            link,
+        });
+    }
+    Ok(out)
+}
+
+pub(crate) fn parse_azure_devops_pr_observation(
+    pr_json: &str,
+    threads_json: Option<&str>,
+    statuses_json: Option<&str>,
+) -> Result<PrLiveObservation, String> {
+    let view = parse_azure_devops_pr_landing_view(pr_json)?;
+    let v: Value = serde_json::from_str(pr_json)
+        .map_err(|e| format!("invalid Azure DevOps pull request JSON: {e}"))?;
+    let pr_author = v["createdBy"]["uniqueName"]
+        .as_str()
+        .or_else(|| v["createdBy"]["displayName"].as_str())
+        .unwrap_or("");
+    let updated_at_secs = v["closedDate"]
+        .as_str()
+        .or_else(|| v["creationDate"].as_str())
+        .and_then(parse_rfc3339_secs)
+        .unwrap_or(0);
+    let failed_check = statuses_json
+        .and_then(|s| parse_azure_devops_statuses_as_checks(s).ok())
+        .and_then(|checks| {
+            checks
+                .into_iter()
+                .find(|c| c.bucket.failed())
+                .map(|c| c.name)
+        });
+    let mut latest_external_activity_at: Option<u64> = None;
+    let mut latest_external_author: Option<String> = None;
+    if let Some(tjson) = threads_json
+        && let Ok(tv) = serde_json::from_str::<Value>(tjson)
+        && let Some(threads) = tv["value"].as_array()
+    {
+        for thread in threads {
+            if let Some(comments) = thread["comments"].as_array() {
+                for comment in comments {
+                    if comment["commentType"].as_str() == Some("system") {
+                        continue;
+                    }
+                    let author = comment["author"]["uniqueName"]
+                        .as_str()
+                        .or_else(|| comment["author"]["displayName"].as_str())
+                        .unwrap_or("");
+                    if author.is_empty() || author.eq_ignore_ascii_case(pr_author) {
+                        continue;
+                    }
+                    let Some(ts) = comment["publishedDate"]
+                        .as_str()
+                        .and_then(parse_rfc3339_secs)
+                    else {
+                        continue;
+                    };
+                    if latest_external_activity_at.is_none_or(|prev| ts > prev) {
+                        latest_external_activity_at = Some(ts);
+                        latest_external_author = Some(
+                            comment["author"]["displayName"]
+                                .as_str()
+                                .unwrap_or(author)
+                                .to_owned(),
+                        );
+                    }
+                }
+            }
+        }
+    }
+    Ok(PrLiveObservation {
+        state: view.state,
+        is_draft: view.draft,
+        head_sha: view.head_sha,
+        conflicting: view.conflicting,
+        failed_check,
+        latest_external_activity_at,
+        latest_external_author,
+        latest_external_excerpt: None,
+        updated_at_secs,
+    })
+}
+
+pub(crate) async fn azure_devops_inspect(
+    host: &str,
+    repo: &str,
+    pr: u64,
+) -> Result<PrLiveObservation, String> {
+    let eff = effective_host(ForgeKind::AzureDevOps, host);
+    let mut parts = repo.splitn(3, '/');
+    let org = parts
+        .next()
+        .ok_or("Azure DevOps repo requires org/project/repo")?;
+    let project = parts
+        .next()
+        .ok_or("Azure DevOps repo requires org/project/repo")?;
+    let name = parts
+        .next()
+        .ok_or("Azure DevOps repo requires org/project/repo")?;
+    let headers = azure_headers();
+    if headers.is_empty() && find_cli("az").is_some() {
+        let org_url = format!("https://{eff}/{org}");
+        let id_str = pr.to_string();
+        if let Ok(pr_json) = run_cli(
+            "az",
+            &[
+                "repos", "pr", "show", "--id", &id_str, "--org", &org_url, "-o", "json",
+            ],
+            &[],
+            FORGE_HTTP_TIMEOUT,
+        )
+        .await
+        {
+            return parse_azure_devops_pr_observation(&pr_json, None, None);
+        }
+    }
+    let pr_path =
+        format!("/{org}/{project}/_apis/git/repositories/{name}/pullrequests/{pr}?api-version=7.1");
+    let (status, pr_json) = https_request(&eff, "GET", &pr_path, &headers, None).await?;
+    if !(200..300).contains(&status) {
+        return Err(format!("Azure DevOps API {pr_path} returned HTTP {status}"));
+    }
+    let threads_path = format!(
+        "/{org}/{project}/_apis/git/repositories/{name}/pullrequests/{pr}/threads?api-version=7.1"
+    );
+    let threads_json = https_request(&eff, "GET", &threads_path, &headers, None)
+        .await
+        .ok()
+        .filter(|(s, _)| (200..300).contains(s))
+        .map(|(_, b)| b);
+    let statuses_path = format!(
+        "/{org}/{project}/_apis/git/repositories/{name}/pullrequests/{pr}/statuses?api-version=7.1"
+    );
+    let statuses_json = https_request(&eff, "GET", &statuses_path, &headers, None)
+        .await
+        .ok()
+        .filter(|(s, _)| (200..300).contains(s))
+        .map(|(_, b)| b);
+    parse_azure_devops_pr_observation(&pr_json, threads_json.as_deref(), statuses_json.as_deref())
+}
+
+// ---------------------------------------------------------------------------
+// SourceHut (lists.sr.ht GraphQL + builds.sr.ht) parsers & operations
+// ---------------------------------------------------------------------------
+
+pub(crate) fn parse_sourcehut_patchset_landing_view(graphql_json: &str) -> Result<PrView, String> {
+    let v: Value = serde_json::from_str(graphql_json)
+        .map_err(|e| format!("invalid SourceHut GraphQL JSON: {e}"))?;
+    let ps = &v["data"]["user"]["list"]["patchset"];
+    if ps.is_null() {
+        return Err("SourceHut GraphQL response missing patchset".to_owned());
+    }
+    let status = ps["status"].as_str().unwrap_or("PROPOSED");
+    let state = match status {
+        "APPLIED" => PrState::Merged,
+        "REJECTED" | "SUPERSEDED" => PrState::Closed,
+        "PROPOSED" | "NEEDS_REVISION" | "APPROVED" | "RFC" => PrState::Open,
+        other => return Err(format!("unexpected SourceHut patchset status `{other}`")),
+    };
+    let draft = status == "RFC";
+    let head_sha = ps["patches"]
+        .as_array()
+        .and_then(|arr| arr.last())
+        .and_then(|p| p["commit"].as_str())
+        .or_else(|| ps["version"].as_str())
+        .unwrap_or("")
+        .to_owned();
+    Ok(PrView {
+        state,
+        draft,
+        head_sha,
+        labels: Vec::new(),
+        auto_merge: false,
+        conflicting: false,
+    })
+}
+
+pub(crate) fn parse_sourcehut_builds_as_checks(builds_json: &str) -> Result<Vec<Check>, String> {
+    let v: Value = serde_json::from_str(builds_json)
+        .map_err(|e| format!("invalid SourceHut builds JSON: {e}"))?;
+    let results = v["data"]["jobs"]["results"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let mut out = Vec::with_capacity(results.len());
+    for job in results {
+        let id = job["id"].as_u64().unwrap_or(0);
+        let name = job["note"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("build-{id}"));
+        let bucket = match job["status"].as_str().unwrap_or("") {
+            "SUCCESS" => Bucket::Pass,
+            "FAILED" | "TIMEOUT" => Bucket::Fail,
+            "CANCELLED" => Bucket::Cancel,
+            _ => Bucket::Pending,
+        };
+        let owner = job["owner"]["canonicalName"].as_str().unwrap_or("");
+        let link = if !owner.is_empty() && id > 0 {
+            format!("https://builds.sr.ht/{owner}/job/{id}")
+        } else {
+            String::new()
+        };
+        out.push(Check {
+            name,
+            bucket,
+            workflow: "builds.sr.ht".to_owned(),
+            link,
+        });
+    }
+    Ok(out)
+}
+
+pub(crate) fn parse_sourcehut_patchset_observation(
+    graphql_json: &str,
+    builds_json: Option<&str>,
+) -> Result<PrLiveObservation, String> {
+    let view = parse_sourcehut_patchset_landing_view(graphql_json)?;
+    let v: Value = serde_json::from_str(graphql_json)
+        .map_err(|e| format!("invalid SourceHut GraphQL JSON: {e}"))?;
+    let ps = &v["data"]["user"]["list"]["patchset"];
+    let updated_at_secs = ps["updated"]
+        .as_str()
+        .or_else(|| ps["created"].as_str())
+        .and_then(parse_rfc3339_secs)
+        .unwrap_or(0);
+    let failed_check = builds_json
+        .and_then(|b| parse_sourcehut_builds_as_checks(b).ok())
+        .and_then(|checks| {
+            checks
+                .into_iter()
+                .find(|c| c.bucket.failed())
+                .map(|c| c.name)
+        });
+    let status = ps["status"].as_str().unwrap_or("");
+    let (latest_external_activity_at, latest_external_author) = if status == "NEEDS_REVISION" {
+        (
+            (updated_at_secs > 0).then_some(updated_at_secs),
+            Some("maintainer".to_owned()),
+        )
+    } else {
+        (None, None)
+    };
+    Ok(PrLiveObservation {
+        state: view.state,
+        is_draft: view.draft,
+        head_sha: view.head_sha,
+        conflicting: false,
+        failed_check,
+        latest_external_activity_at,
+        latest_external_author,
+        latest_external_excerpt: None,
+        updated_at_secs,
+    })
+}
+
+async fn sourcehut_fetch_patchset_json(host: &str, repo: &str, pr: u64) -> Result<String, String> {
+    let eff = effective_host(ForgeKind::SourceHut, host);
+    let (raw_owner, list_name) = repo
+        .split_once('/')
+        .ok_or("SourceHut repo requires ~owner/list")?;
+    let owner = raw_owner.trim_start_matches('~');
+    let headers = sourcehut_headers();
+    let query = serde_json::json!({
+        "query": "query($owner: String!, $list: String!, $id: Int!) { user(username: $owner) { list(name: $list) { patchset(id: $id) { id status subject updated created submitter { canonicalName } patches { commit } } } } }",
+        "variables": {
+            "owner": owner,
+            "list": list_name,
+            "id": pr,
+        }
+    })
+    .to_string();
+    let (status, body) =
+        https_request(&eff, "POST", "/query", &headers, Some(query.as_bytes())).await?;
+    if !(200..300).contains(&status) {
+        return Err(format!("SourceHut GraphQL returned HTTP {status}"));
+    }
+    Ok(body)
+}
+
+pub(crate) async fn sourcehut_inspect(
+    host: &str,
+    repo: &str,
+    pr: u64,
+) -> Result<PrLiveObservation, String> {
+    let body = sourcehut_fetch_patchset_json(host, repo, pr).await?;
+    parse_sourcehut_patchset_observation(&body, None)
+}
+
+// ---------------------------------------------------------------------------
+// Gerrit Code Review REST API (with XSSI `)]}'` guard) parsers & operations
+// ---------------------------------------------------------------------------
+
+pub(crate) fn strip_gerrit_xssi(raw: &str) -> &str {
+    let trimmed = raw.trim_start();
+    if let Some(rest) = trimmed.strip_prefix(")]}'") {
+        rest.trim_start()
+    } else {
+        trimmed
+    }
+}
+
+pub(crate) fn parse_gerrit_change_landing_view(raw: &str) -> Result<PrView, String> {
+    let v: Value = serde_json::from_str(strip_gerrit_xssi(raw))
+        .map_err(|e| format!("invalid Gerrit change JSON: {e}"))?;
+    let state = match v["status"].as_str().unwrap_or("") {
+        "NEW" => PrState::Open,
+        "MERGED" => PrState::Merged,
+        "ABANDONED" => PrState::Closed,
+        other => return Err(format!("unexpected Gerrit change status `{other}`")),
+    };
+    let draft = v["work_in_progress"].as_bool().unwrap_or(false);
+    let head_sha = v["current_revision"].as_str().unwrap_or("").to_owned();
+    let conflicting = v["mergeable"].as_bool() == Some(false);
+    let labels = v["hashtags"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(PrView {
+        state,
+        draft,
+        head_sha,
+        labels,
+        auto_merge: false,
+        conflicting,
+    })
+}
+
+pub(crate) fn parse_gerrit_checks(
+    checks_raw: Option<&str>,
+    detail_raw: Option<&str>,
+) -> Result<Vec<Check>, String> {
+    if let Some(raw) = checks_raw {
+        let v: Value = serde_json::from_str(strip_gerrit_xssi(raw))
+            .map_err(|e| format!("invalid Gerrit checks JSON: {e}"))?;
+        let items = v
+            .as_array()
+            .or_else(|| v["checks"].as_array())
+            .cloned()
+            .unwrap_or_default();
+        if !items.is_empty() {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                let name = item["checker_name"]
+                    .as_str()
+                    .or_else(|| item["checker_uuid"].as_str())
+                    .unwrap_or("check")
+                    .to_owned();
+                let bucket = match item["state"].as_str().unwrap_or("") {
+                    "SUCCESSFUL" => Bucket::Pass,
+                    "FAILED" => Bucket::Fail,
+                    "NOT_RELEVANT" => Bucket::Skipping,
+                    _ => Bucket::Pending,
+                };
+                let link = item["url"].as_str().unwrap_or("").to_owned();
+                out.push(Check {
+                    name,
+                    bucket,
+                    workflow: "gerrit-checks".to_owned(),
+                    link,
+                });
+            }
+            return Ok(out);
+        }
+    }
+    if let Some(raw) = detail_raw
+        && let Ok(v) = serde_json::from_str::<Value>(strip_gerrit_xssi(raw))
+    {
+        let verified = &v["labels"]["Verified"];
+        if verified.is_object() {
+            if verified["rejected"].is_object() {
+                return Ok(vec![Check {
+                    name: "Verified".to_owned(),
+                    bucket: Bucket::Fail,
+                    workflow: "gerrit-labels".to_owned(),
+                    link: String::new(),
+                }]);
+            }
+            if verified["approved"].is_object() {
+                return Ok(vec![Check {
+                    name: "Verified".to_owned(),
+                    bucket: Bucket::Pass,
+                    workflow: "gerrit-labels".to_owned(),
+                    link: String::new(),
+                }]);
+            }
+        }
+    }
+    Ok(Vec::new())
+}
+
+pub(crate) fn parse_gerrit_change_observation(
+    detail_raw: &str,
+    checks_raw: Option<&str>,
+) -> Result<PrLiveObservation, String> {
+    let view = parse_gerrit_change_landing_view(detail_raw)?;
+    let v: Value = serde_json::from_str(strip_gerrit_xssi(detail_raw))
+        .map_err(|e| format!("invalid Gerrit change JSON: {e}"))?;
+    let owner_id = v["owner"]["_account_id"].as_u64();
+    let owner_name = v["owner"]["username"]
+        .as_str()
+        .or_else(|| v["owner"]["name"].as_str())
+        .unwrap_or("");
+    let updated_at_secs = v["updated"]
+        .as_str()
+        .and_then(parse_rfc3339_secs)
+        .unwrap_or(0);
+    let failed_check = parse_gerrit_checks(checks_raw, Some(detail_raw))
+        .ok()
+        .and_then(|checks| {
+            checks
+                .into_iter()
+                .find(|c| c.bucket.failed())
+                .map(|c| c.name)
+        });
+    let mut latest_external_activity_at: Option<u64> = None;
+    let mut latest_external_author: Option<String> = None;
+    if let Some(messages) = v["messages"].as_array() {
+        for msg in messages {
+            let msg_id = msg["author"]["_account_id"].as_u64();
+            let author = msg["author"]["username"]
+                .as_str()
+                .or_else(|| msg["author"]["name"].as_str())
+                .unwrap_or("");
+            if author.is_empty()
+                || (owner_id.is_some() && msg_id == owner_id)
+                || author.eq_ignore_ascii_case(owner_name)
+            {
+                continue;
+            }
+            let Some(ts) = msg["date"].as_str().and_then(parse_rfc3339_secs) else {
+                continue;
+            };
+            if latest_external_activity_at.is_none_or(|prev| ts > prev) {
+                latest_external_activity_at = Some(ts);
+                latest_external_author = Some(author.to_owned());
+            }
+        }
+    }
+    Ok(PrLiveObservation {
+        state: view.state,
+        is_draft: view.draft,
+        head_sha: view.head_sha,
+        conflicting: view.conflicting,
+        failed_check,
+        latest_external_activity_at,
+        latest_external_author,
+        latest_external_excerpt: None,
+        updated_at_secs,
+    })
+}
+
+pub(crate) fn parse_gerrit_search_results(
+    host: &str,
+    raw: &str,
+    kind: TrackedPrKind,
+) -> Result<Vec<DiscoveredPr>, String> {
+    let eff = effective_host(ForgeKind::Gerrit, host);
+    let items: Vec<Value> = serde_json::from_str(strip_gerrit_xssi(raw))
+        .map_err(|e| format!("invalid Gerrit search JSON: {e}"))?;
+    let mut out = Vec::new();
+    for item in items {
+        let Some(number) = item["_number"].as_u64() else {
+            continue;
+        };
+        let repo = item["project"]
+            .as_str()
+            .unwrap_or("change")
+            .to_ascii_lowercase();
+        let url = canonical_change_request_url(ForgeKind::Gerrit, &eff, &repo, number);
+        out.push(DiscoveredPr {
+            forge: ForgeKind::Gerrit,
+            forge_host: eff.clone(),
+            repo,
+            pr: number,
+            url,
+            is_draft: item["work_in_progress"].as_bool().unwrap_or(false),
+            kind,
+        });
+    }
+    Ok(out)
+}
+
+pub(crate) async fn gerrit_inspect(
+    host: &str,
+    _repo: &str,
+    pr: u64,
+) -> Result<PrLiveObservation, String> {
+    let eff = effective_host(ForgeKind::Gerrit, host);
+    let headers = gerrit_headers();
+    let prefix = if headers.is_empty() { "" } else { "/a" };
+    let detail_path =
+        format!("{prefix}/changes/{pr}/detail?o=CURRENT_REVISION&o=LABELS&o=MESSAGES");
+    let (status, detail_raw) = https_request(&eff, "GET", &detail_path, &headers, None).await?;
+    if !(200..300).contains(&status) {
+        return Err(format!("Gerrit API {detail_path} returned HTTP {status}"));
+    }
+    let checks_path = format!("{prefix}/changes/{pr}/revisions/current/checks");
+    let checks_raw = https_request(&eff, "GET", &checks_path, &headers, None)
+        .await
+        .ok()
+        .filter(|(s, _)| (200..300).contains(s))
+        .map(|(_, b)| b);
+    parse_gerrit_change_observation(&detail_raw, checks_raw.as_deref())
+}
+
+pub(crate) async fn gerrit_discover(
+    host: &str,
+    owner: Option<&str>,
+    author: Option<&str>,
+) -> Result<Vec<DiscoveredPr>, String> {
+    let eff = effective_host(ForgeKind::Gerrit, host);
+    let headers = gerrit_headers();
+    let prefix = if headers.is_empty() { "" } else { "/a" };
+    let mut found = Vec::new();
+    if let Some(project) = owner.map(str::trim).filter(|s| !s.is_empty()) {
+        let path = format!(
+            "{prefix}/changes/?q=status:open+project:{}&n=50",
+            encode_segment(project)
+        );
+        let (status, body) = https_request(&eff, "GET", &path, &headers, None).await?;
+        if (200..300).contains(&status) {
+            found.extend(parse_gerrit_search_results(
+                &eff,
+                &body,
+                TrackedPrKind::Internal,
+            )?);
+        }
+    }
+    if let Some(user) = author.map(str::trim).filter(|s| !s.is_empty()) {
+        let path = format!(
+            "{prefix}/changes/?q=status:open+owner:{}&n=50",
+            encode_segment(user)
+        );
+        let (status, body) = https_request(&eff, "GET", &path, &headers, None).await?;
+        if (200..300).contains(&status) {
+            found.extend(parse_gerrit_search_results(
+                &eff,
+                &body,
+                TrackedPrKind::External,
+            )?);
+        }
+    }
+    Ok(found)
+}
+
+// ---------------------------------------------------------------------------
+// Phabricator / Phorge (Differential Conduit API) parsers & operations
+// ---------------------------------------------------------------------------
+
+pub(crate) fn parse_phabricator_revision_landing_view(raw: &str) -> Result<PrView, String> {
+    let v: Value =
+        serde_json::from_str(raw).map_err(|e| format!("invalid Phabricator Conduit JSON: {e}"))?;
+    if let Some(err) = v["error_info"].as_str().filter(|s| !s.is_empty()) {
+        return Err(format!("Phabricator Conduit error: {err}"));
+    }
+    let rev = v["result"]["data"]
+        .as_array()
+        .and_then(|arr| arr.first())
+        .ok_or("Phabricator revision not found")?;
+    let fields = &rev["fields"];
+    let status = fields["status"]["value"].as_str().unwrap_or("");
+    let state = match status {
+        "published" | "closed" => PrState::Merged,
+        "abandoned" => PrState::Closed,
+        "draft" | "needs-review" | "needs-revision" | "accepted" | "changes-planned" => {
+            PrState::Open
+        }
+        other => return Err(format!("unexpected Phabricator revision status `{other}`")),
+    };
+    let draft = status == "draft";
+    let head_sha = fields["diffPHID"].as_str().unwrap_or("").to_owned();
+    Ok(PrView {
+        state,
+        draft,
+        head_sha,
+        labels: Vec::new(),
+        auto_merge: false,
+        conflicting: false,
+    })
+}
+
+pub(crate) fn parse_phabricator_harbormaster_checks(raw: &str) -> Result<Vec<Check>, String> {
+    let v: Value =
+        serde_json::from_str(raw).map_err(|e| format!("invalid Harbormaster JSON: {e}"))?;
+    let items = v["result"]["data"].as_array().cloned().unwrap_or_default();
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let fields = &item["fields"];
+        let name = fields["name"].as_str().unwrap_or("build").to_owned();
+        let bucket = match fields["buildStatus"]["value"].as_str().unwrap_or("") {
+            "passed" => Bucket::Pass,
+            "failed" | "error" => Bucket::Fail,
+            "aborted" => Bucket::Cancel,
+            _ => Bucket::Pending,
+        };
+        let id = item["id"].as_u64().unwrap_or(0);
+        let link = if id > 0 {
+            format!("B{id}")
+        } else {
+            String::new()
+        };
+        out.push(Check {
+            name,
+            bucket,
+            workflow: "harbormaster".to_owned(),
+            link,
+        });
+    }
+    Ok(out)
+}
+
+pub(crate) fn parse_phabricator_revision_observation(
+    raw: &str,
+    builds_raw: Option<&str>,
+) -> Result<PrLiveObservation, String> {
+    let view = parse_phabricator_revision_landing_view(raw)?;
+    let v: Value =
+        serde_json::from_str(raw).map_err(|e| format!("invalid Phabricator Conduit JSON: {e}"))?;
+    let rev = &v["result"]["data"][0];
+    let fields = &rev["fields"];
+    let updated_at_secs = fields["dateModified"].as_u64().unwrap_or(0);
+    let failed_check = builds_raw
+        .and_then(|b| parse_phabricator_harbormaster_checks(b).ok())
+        .and_then(|checks| {
+            checks
+                .into_iter()
+                .find(|c| c.bucket.failed())
+                .map(|c| c.name)
+        });
+    let status = fields["status"]["value"].as_str().unwrap_or("");
+    let (latest_external_activity_at, latest_external_author) = if status == "needs-revision" {
+        let reviewer = rev["attachments"]["reviewers"]["reviewers"]
+            .as_array()
+            .and_then(|arr| {
+                arr.iter().find_map(|r| {
+                    matches!(r["status"].as_str(), Some("rejected" | "blocking"))
+                        .then(|| r["reviewerPHID"].as_str().map(str::to_owned))
+                        .flatten()
+                })
+            })
+            .unwrap_or_else(|| "reviewer".to_owned());
+        (
+            (updated_at_secs > 0).then_some(updated_at_secs),
+            Some(reviewer),
+        )
+    } else {
+        (None, None)
+    };
+    Ok(PrLiveObservation {
+        state: view.state,
+        is_draft: view.draft,
+        head_sha: view.head_sha,
+        conflicting: false,
+        failed_check,
+        latest_external_activity_at,
+        latest_external_author,
+        latest_external_excerpt: None,
+        updated_at_secs,
+    })
+}
+
+async fn phabricator_post_conduit(
+    host: &str,
+    method: &str,
+    form_body: &str,
+) -> Result<String, String> {
+    let eff = effective_host(ForgeKind::Phabricator, host);
+    let headers = vec![(
+        "content-type",
+        "application/x-www-form-urlencoded".to_owned(),
+    )];
+    let (status, body) = https_request(
+        &eff,
+        "POST",
+        &format!("/api/{method}"),
+        &headers,
+        Some(form_body.as_bytes()),
+    )
+    .await?;
+    if !(200..300).contains(&status) {
+        return Err(format!(
+            "Phabricator Conduit {method} returned HTTP {status}"
+        ));
+    }
+    Ok(body)
+}
+
+pub(crate) async fn phabricator_inspect(
+    host: &str,
+    _repo: &str,
+    pr: u64,
+) -> Result<PrLiveObservation, String> {
+    let token = phabricator_token()
+        .ok_or("Phabricator/Phorge requires CONDUIT_TOKEN or PHABRICATOR_TOKEN")?;
+    let form = format!(
+        "api.token={}&constraints[ids][0]={pr}&attachments[reviewers]=1",
+        encode_segment(&token)
+    );
+    let rev_json = phabricator_post_conduit(host, "differential.revision.search", &form).await?;
+    parse_phabricator_revision_observation(&rev_json, None)
+}
+
+// ---------------------------------------------------------------------------
+// Tangled (tangled.org / ATProto) parsers & operations
+// ---------------------------------------------------------------------------
+
+pub(crate) fn parse_tangled_pr_landing_view(raw: &str) -> Result<PrView, String> {
+    let v: Value =
+        serde_json::from_str(raw).map_err(|e| format!("invalid Tangled pull request JSON: {e}"))?;
+    let pull = if v["pull"].is_object() {
+        &v["pull"]
+    } else {
+        &v
+    };
+    let state = match pull["state"]
+        .as_str()
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "open" => PrState::Open,
+        "merged" => PrState::Merged,
+        "closed" => PrState::Closed,
+        other => return Err(format!("unexpected Tangled PR state `{other}`")),
+    };
+    let draft = pull["draft"].as_bool().unwrap_or(false);
+    let head_sha = pull["headSha"]
+        .as_str()
+        .or_else(|| pull["head"]["sha"].as_str())
+        .or_else(|| pull["source"]["sha"].as_str())
+        .unwrap_or("")
+        .to_owned();
+    let conflicting = pull["conflicting"].as_bool().unwrap_or(false)
+        || pull["mergeable"].as_bool() == Some(false);
+    Ok(PrView {
+        state,
+        draft,
+        head_sha,
+        labels: Vec::new(),
+        auto_merge: false,
+        conflicting,
+    })
+}
+
+pub(crate) fn parse_tangled_pr_observation(raw: &str) -> Result<PrLiveObservation, String> {
+    let view = parse_tangled_pr_landing_view(raw)?;
+    let v: Value =
+        serde_json::from_str(raw).map_err(|e| format!("invalid Tangled pull request JSON: {e}"))?;
+    let pull = if v["pull"].is_object() {
+        &v["pull"]
+    } else {
+        &v
+    };
+    let pr_author = pull["author"]["handle"]
+        .as_str()
+        .or_else(|| pull["author"].as_str())
+        .unwrap_or("");
+    let updated_at_secs = pull["updatedAt"]
+        .as_str()
+        .or_else(|| pull["updated_at"].as_str())
+        .or_else(|| pull["createdAt"].as_str())
+        .and_then(parse_rfc3339_secs)
+        .unwrap_or(0);
+    let failed_check = pull["checks"].as_array().and_then(|arr| {
+        arr.iter().find_map(|c| {
+            let status = c["status"].as_str().unwrap_or("").to_ascii_lowercase();
+            matches!(status.as_str(), "failed" | "failure" | "error")
+                .then(|| c["name"].as_str().unwrap_or("spindle").to_owned())
+        })
+    });
+    let mut latest_external_activity_at: Option<u64> = None;
+    let mut latest_external_author: Option<String> = None;
+    if let Some(comments) = pull["comments"].as_array() {
+        for c in comments {
+            let author = c["author"]["handle"]
+                .as_str()
+                .or_else(|| c["author"].as_str())
+                .unwrap_or("");
+            if author.is_empty() || author.eq_ignore_ascii_case(pr_author) {
+                continue;
+            }
+            let Some(ts) = c["createdAt"]
+                .as_str()
+                .or_else(|| c["created_at"].as_str())
+                .and_then(parse_rfc3339_secs)
+            else {
+                continue;
+            };
+            if latest_external_activity_at.is_none_or(|prev| ts > prev) {
+                latest_external_activity_at = Some(ts);
+                latest_external_author = Some(author.to_owned());
+            }
+        }
+    }
+    Ok(PrLiveObservation {
+        state: view.state,
+        is_draft: view.draft,
+        head_sha: view.head_sha,
+        conflicting: view.conflicting,
+        failed_check,
+        latest_external_activity_at,
+        latest_external_author,
+        latest_external_excerpt: None,
+        updated_at_secs,
+    })
+}
+
+async fn tangled_fetch_pull_json(host: &str, repo: &str, pr: u64) -> Result<String, String> {
+    let eff = effective_host(ForgeKind::Tangled, host);
+    let headers = tangled_headers();
+    let xrpc_path = format!(
+        "/xrpc/sh.tangled.repo.pull.get?repo={}&id={pr}",
+        encode_segment(repo)
+    );
+    let (status, body) = https_request(&eff, "GET", &xrpc_path, &headers, None).await?;
+    if (200..300).contains(&status) {
+        return Ok(body);
+    }
+    Err(format!("Tangled API {xrpc_path} returned HTTP {status}"))
+}
+
+pub(crate) async fn tangled_inspect(
+    host: &str,
+    repo: &str,
+    pr: u64,
+) -> Result<PrLiveObservation, String> {
+    let body = tangled_fetch_pull_json(host, repo, pr).await?;
+    parse_tangled_pr_observation(&body)
+}
+
+// ---------------------------------------------------------------------------
+// AWS CodeCommit (`aws codecommit` CLI) parsers & operations
+// ---------------------------------------------------------------------------
+
+fn codecommit_region_and_name(repo: &str) -> (Option<&str>, &str) {
+    match repo.split_once('/') {
+        Some((region, name)) => (Some(region), name),
+        None => (None, repo),
+    }
+}
+
+fn parse_aws_timestamp(v: &Value) -> Option<u64> {
+    if let Some(secs) = v.as_u64() {
+        return Some(secs);
+    }
+    if let Some(f) = v.as_f64()
+        && f >= 0.0
+    {
+        return Some(f as u64);
+    }
+    v.as_str().and_then(parse_rfc3339_secs)
+}
+
+pub(crate) fn parse_codecommit_pr_landing_view(raw: &str) -> Result<PrView, String> {
+    let v: Value = serde_json::from_str(raw)
+        .map_err(|e| format!("invalid AWS CodeCommit pull request JSON: {e}"))?;
+    let pr = &v["pullRequest"];
+    let target = &pr["pullRequestTargets"][0];
+    let merged = target["mergeMetadata"]["isMerged"]
+        .as_bool()
+        .unwrap_or(false);
+    let state = if merged {
+        PrState::Merged
+    } else {
+        match pr["pullRequestStatus"].as_str().unwrap_or("") {
+            "OPEN" => PrState::Open,
+            "CLOSED" => PrState::Closed,
+            other => return Err(format!("unexpected AWS CodeCommit PR status `{other}`")),
+        }
+    };
+    let head_sha = target["sourceCommit"].as_str().unwrap_or("").to_owned();
+    Ok(PrView {
+        state,
+        draft: false,
+        head_sha,
+        labels: Vec::new(),
+        auto_merge: false,
+        conflicting: false,
+    })
+}
+
+pub(crate) fn parse_codecommit_pr_observation(
+    pr_json: &str,
+    comments_json: Option<&str>,
+) -> Result<PrLiveObservation, String> {
+    let view = parse_codecommit_pr_landing_view(pr_json)?;
+    let v: Value = serde_json::from_str(pr_json)
+        .map_err(|e| format!("invalid AWS CodeCommit pull request JSON: {e}"))?;
+    let pr = &v["pullRequest"];
+    let pr_author = pr["authorArn"].as_str().unwrap_or("");
+    let updated_at_secs = parse_aws_timestamp(&pr["lastActivityDate"])
+        .or_else(|| parse_aws_timestamp(&pr["creationDate"]))
+        .unwrap_or(0);
+    let mut latest_external_activity_at: Option<u64> = None;
+    let mut latest_external_author: Option<String> = None;
+    if let Some(cjson) = comments_json
+        && let Ok(cv) = serde_json::from_str::<Value>(cjson)
+        && let Some(groups) = cv["commentsForPullRequestData"].as_array()
+    {
+        for group in groups {
+            if let Some(comments) = group["comments"].as_array() {
+                for comment in comments {
+                    let arn = comment["authorArn"].as_str().unwrap_or("");
+                    if arn.is_empty() || arn.eq_ignore_ascii_case(pr_author) {
+                        continue;
+                    }
+                    let Some(ts) = parse_aws_timestamp(&comment["creationDate"]) else {
+                        continue;
+                    };
+                    if latest_external_activity_at.is_none_or(|prev| ts > prev) {
+                        latest_external_activity_at = Some(ts);
+                        let short = arn.rsplit('/').next().unwrap_or(arn);
+                        latest_external_author = Some(short.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    Ok(PrLiveObservation {
+        state: view.state,
+        is_draft: false,
+        head_sha: view.head_sha,
+        conflicting: false,
+        failed_check: None,
+        latest_external_activity_at,
+        latest_external_author,
+        latest_external_excerpt: None,
+        updated_at_secs,
+    })
+}
+
+pub(crate) async fn codecommit_inspect(repo: &str, pr: u64) -> Result<PrLiveObservation, String> {
+    let (region, _name) = codecommit_region_and_name(repo);
+    let id = pr.to_string();
+    let mut args = vec![
+        "codecommit",
+        "get-pull-request",
+        "--pull-request-id",
+        &id,
+        "--output",
+        "json",
+    ];
+    if let Some(r) = region {
+        args.extend(["--region", r]);
+    }
+    let pr_json = run_cli("aws", &args, &[], FORGE_HTTP_TIMEOUT).await?;
+    let mut c_args = vec![
+        "codecommit",
+        "get-comments-for-pull-request",
+        "--pull-request-id",
+        &id,
+        "--output",
+        "json",
+    ];
+    if let Some(r) = region {
+        c_args.extend(["--region", r]);
+    }
+    let comments_json = run_cli("aws", &c_args, &[], FORGE_HTTP_TIMEOUT).await.ok();
+    parse_codecommit_pr_observation(&pr_json, comments_json.as_deref())
+}
+
+// ---------------------------------------------------------------------------
+// Multi-forge landing helpers (checks, log tails, merge & recall)
+// ---------------------------------------------------------------------------
+
+pub(crate) async fn non_github_landing_pr(
+    forge: ForgeKind,
+    host: &str,
+    repo: &str,
+    pr: u64,
+) -> Result<PrView, String> {
+    match forge {
+        ForgeKind::GitHub => Err("GitHub is handled by GhForge".into()),
+        ForgeKind::GitLab => {
+            let proj = encode_segment(repo);
+            let body = gitlab_get(
+                host,
+                &format!("/api/v4/projects/{proj}/merge_requests/{pr}"),
+            )
+            .await?;
+            parse_gitlab_mr_landing_view(&body)
+        }
+        ForgeKind::Bitbucket => {
+            let api_host = bitbucket_api_host(host);
+            let headers = bitbucket_headers();
+            let (status, body) = https_request(
+                &api_host,
+                "GET",
+                &format!("/2.0/repositories/{repo}/pullrequests/{pr}"),
+                &headers,
+                None,
+            )
+            .await?;
+            if !(200..300).contains(&status) {
+                return Err(format!("Bitbucket returned HTTP {status}"));
+            }
+            parse_bitbucket_pr_landing_view(&body)
+        }
+        ForgeKind::Forgejo => {
+            let eff = effective_host(ForgeKind::Forgejo, host);
+            let headers = forgejo_headers();
+            let (status, body) = https_request(
+                &eff,
+                "GET",
+                &format!("/api/v1/repos/{repo}/pulls/{pr}"),
+                &headers,
+                None,
+            )
+            .await?;
+            if !(200..300).contains(&status) {
+                return Err(format!("Forgejo returned HTTP {status}"));
+            }
+            parse_forgejo_pr_landing_view(&body)
+        }
+        ForgeKind::AzureDevOps => {
+            let eff = effective_host(ForgeKind::AzureDevOps, host);
+            let mut parts = repo.splitn(3, '/');
+            let (org, project, name) = (
+                parts.next().ok_or("invalid Azure DevOps repo")?,
+                parts.next().ok_or("invalid Azure DevOps repo")?,
+                parts.next().ok_or("invalid Azure DevOps repo")?,
+            );
+            let headers = azure_headers();
+            let (status, body) = https_request(
+                &eff,
+                "GET",
+                &format!("/{org}/{project}/_apis/git/repositories/{name}/pullrequests/{pr}?api-version=7.1"),
+                &headers,
+                None,
+            )
+            .await?;
+            if !(200..300).contains(&status) {
+                return Err(format!("Azure DevOps returned HTTP {status}"));
+            }
+            parse_azure_devops_pr_landing_view(&body)
+        }
+        ForgeKind::SourceHut => {
+            let body = sourcehut_fetch_patchset_json(host, repo, pr).await?;
+            parse_sourcehut_patchset_landing_view(&body)
+        }
+        ForgeKind::Gerrit => {
+            let eff = effective_host(ForgeKind::Gerrit, host);
+            let headers = gerrit_headers();
+            let prefix = if headers.is_empty() { "" } else { "/a" };
+            let (status, body) = https_request(
+                &eff,
+                "GET",
+                &format!("{prefix}/changes/{pr}/detail?o=CURRENT_REVISION&o=LABELS"),
+                &headers,
+                None,
+            )
+            .await?;
+            if !(200..300).contains(&status) {
+                return Err(format!("Gerrit returned HTTP {status}"));
+            }
+            parse_gerrit_change_landing_view(&body)
+        }
+        ForgeKind::Phabricator => {
+            let token = phabricator_token()
+                .ok_or("Phabricator/Phorge requires CONDUIT_TOKEN or PHABRICATOR_TOKEN")?;
+            let form = format!(
+                "api.token={}&constraints[ids][0]={pr}",
+                encode_segment(&token)
+            );
+            let body =
+                phabricator_post_conduit(host, "differential.revision.search", &form).await?;
+            parse_phabricator_revision_landing_view(&body)
+        }
+        ForgeKind::Tangled => {
+            let body = tangled_fetch_pull_json(host, repo, pr).await?;
+            parse_tangled_pr_landing_view(&body)
+        }
+        ForgeKind::CodeCommit => {
+            let (region, _name) = codecommit_region_and_name(repo);
+            let id = pr.to_string();
+            let mut args = vec![
+                "codecommit",
+                "get-pull-request",
+                "--pull-request-id",
+                &id,
+                "--output",
+                "json",
+            ];
+            if let Some(r) = region {
+                args.extend(["--region", r]);
+            }
+            let body = run_cli("aws", &args, &[], FORGE_HTTP_TIMEOUT).await?;
+            parse_codecommit_pr_landing_view(&body)
+        }
+    }
+}
+
+pub(crate) async fn non_github_landing_checks(
+    forge: ForgeKind,
+    host: &str,
+    repo: &str,
+    pr: u64,
+) -> Result<Vec<Check>, String> {
+    match forge {
+        ForgeKind::GitHub => Err("GitHub is handled by GhForge".into()),
+        ForgeKind::GitLab => {
+            let proj = encode_segment(repo);
+            let mr_body = gitlab_get(
+                host,
+                &format!("/api/v4/projects/{proj}/merge_requests/{pr}"),
+            )
+            .await?;
+            let pid = serde_json::from_str::<Value>(&mr_body)
+                .ok()
+                .and_then(|v| v["head_pipeline"]["id"].as_u64());
+            let Some(pid) = pid else {
+                return Ok(Vec::new());
+            };
+            let jobs_body = gitlab_get(
+                host,
+                &format!("/api/v4/projects/{proj}/pipelines/{pid}/jobs?per_page=100"),
+            )
+            .await?;
+            parse_gitlab_jobs_as_checks(&jobs_body)
+        }
+        ForgeKind::Bitbucket => {
+            let api_host = bitbucket_api_host(host);
+            let headers = bitbucket_headers();
+            let (status, body) = https_request(
+                &api_host,
+                "GET",
+                &format!("/2.0/repositories/{repo}/pullrequests/{pr}/statuses?pagelen=50"),
+                &headers,
+                None,
+            )
+            .await?;
+            if !(200..300).contains(&status) {
+                return Err(format!("Bitbucket statuses returned HTTP {status}"));
+            }
+            parse_bitbucket_statuses_as_checks(&body)
+        }
+        ForgeKind::Forgejo => {
+            let eff = effective_host(ForgeKind::Forgejo, host);
+            let headers = forgejo_headers();
+            let view = non_github_landing_pr(ForgeKind::Forgejo, host, repo, pr).await?;
+            if view.head_sha.is_empty() {
+                return Ok(Vec::new());
+            }
+            let (status, body) = https_request(
+                &eff,
+                "GET",
+                &format!("/api/v1/repos/{repo}/commits/{}/status", view.head_sha),
+                &headers,
+                None,
+            )
+            .await?;
+            if !(200..300).contains(&status) {
+                return Err(format!("Forgejo commit status returned HTTP {status}"));
+            }
+            parse_forgejo_status_as_checks(&body)
+        }
+        ForgeKind::AzureDevOps => {
+            let eff = effective_host(ForgeKind::AzureDevOps, host);
+            let mut parts = repo.splitn(3, '/');
+            let (org, project, name) = (
+                parts.next().ok_or("invalid Azure DevOps repo")?,
+                parts.next().ok_or("invalid Azure DevOps repo")?,
+                parts.next().ok_or("invalid Azure DevOps repo")?,
+            );
+            let headers = azure_headers();
+            let (status, body) = https_request(
+                &eff,
+                "GET",
+                &format!("/{org}/{project}/_apis/git/repositories/{name}/pullrequests/{pr}/statuses?api-version=7.1"),
+                &headers,
+                None,
+            )
+            .await?;
+            if !(200..300).contains(&status) {
+                return Err(format!("Azure DevOps statuses returned HTTP {status}"));
+            }
+            parse_azure_devops_statuses_as_checks(&body)
+        }
+        ForgeKind::SourceHut => {
+            // builds.sr.ht jobs require a SourceHut token; return empty when anonymous.
+            let headers = sourcehut_headers();
+            if headers.is_empty() {
+                return Ok(Vec::new());
+            }
+            let query = serde_json::json!({
+                "query": "{ jobs { results { id status note owner { canonicalName } } } }"
+            })
+            .to_string();
+            let builds_host =
+                effective_host(ForgeKind::SourceHut, host).replacen("lists.", "builds.", 1);
+            let Ok((status, body)) = https_request(
+                &builds_host,
+                "POST",
+                "/query",
+                &headers,
+                Some(query.as_bytes()),
+            )
+            .await
+            else {
+                return Ok(Vec::new());
+            };
+            if !(200..300).contains(&status) {
+                return Ok(Vec::new());
+            }
+            parse_sourcehut_builds_as_checks(&body)
+        }
+        ForgeKind::Gerrit => {
+            let eff = effective_host(ForgeKind::Gerrit, host);
+            let headers = gerrit_headers();
+            let prefix = if headers.is_empty() { "" } else { "/a" };
+            let checks_raw = https_request(
+                &eff,
+                "GET",
+                &format!("{prefix}/changes/{pr}/revisions/current/checks"),
+                &headers,
+                None,
+            )
+            .await
+            .ok()
+            .filter(|(s, _)| (200..300).contains(s))
+            .map(|(_, b)| b);
+            let detail_raw = https_request(
+                &eff,
+                "GET",
+                &format!("{prefix}/changes/{pr}/detail?o=LABELS"),
+                &headers,
+                None,
+            )
+            .await
+            .ok()
+            .filter(|(s, _)| (200..300).contains(s))
+            .map(|(_, b)| b);
+            parse_gerrit_checks(checks_raw.as_deref(), detail_raw.as_deref())
+        }
+        ForgeKind::Phabricator => {
+            let Some(token) = phabricator_token() else {
+                return Ok(Vec::new());
+            };
+            let view = non_github_landing_pr(ForgeKind::Phabricator, host, repo, pr).await?;
+            if view.head_sha.is_empty() {
+                return Ok(Vec::new());
+            }
+            let form = format!(
+                "api.token={}&constraints[buildables][0]={}",
+                encode_segment(&token),
+                encode_segment(&view.head_sha)
+            );
+            let Ok(body) = phabricator_post_conduit(host, "harbormaster.build.search", &form).await
+            else {
+                return Ok(Vec::new());
+            };
+            parse_phabricator_harbormaster_checks(&body)
+        }
+        ForgeKind::Tangled | ForgeKind::CodeCommit => Ok(Vec::new()),
+    }
+}
+
+pub(crate) async fn non_github_queue_merge(
+    forge: ForgeKind,
+    host: &str,
+    repo: &str,
+    pr: u64,
+    sha: &str,
+) -> Result<(), (bool, String)> {
+    // Err((refused, reason)): refused = true means forge explicitly rejected (no merge queued).
+    match forge {
+        ForgeKind::GitHub => Err((true, "GitHub is handled by GhForge".into())),
+        ForgeKind::GitLab => {
+            let eff = effective_host(ForgeKind::GitLab, host);
+            let proj = encode_segment(repo);
+            let headers = gitlab_headers();
+            let payload = serde_json::json!({
+                "squash": true,
+                "merge_when_pipeline_succeeds": true,
+                "sha": sha,
+            })
+            .to_string();
+            let (status, body) = https_request(
+                &eff,
+                "PUT",
+                &format!("/api/v4/projects/{proj}/merge_requests/{pr}/merge"),
+                &headers,
+                Some(payload.as_bytes()),
+            )
+            .await
+            .map_err(|e| (false, e))?;
+            if (200..300).contains(&status) {
+                Ok(())
+            } else {
+                Err((true, format!("GitLab merge returned HTTP {status}: {body}")))
+            }
+        }
+        ForgeKind::Bitbucket => {
+            let api_host = bitbucket_api_host(host);
+            let headers = bitbucket_headers();
+            let payload = serde_json::json!({
+                "merge_strategy": "squash",
+                "close_source_branch": true,
+            })
+            .to_string();
+            let (status, body) = https_request(
+                &api_host,
+                "POST",
+                &format!("/2.0/repositories/{repo}/pullrequests/{pr}/merge"),
+                &headers,
+                Some(payload.as_bytes()),
+            )
+            .await
+            .map_err(|e| (false, e))?;
+            if (200..300).contains(&status) {
+                Ok(())
+            } else {
+                Err((
+                    true,
+                    format!("Bitbucket merge returned HTTP {status}: {body}"),
+                ))
+            }
+        }
+        ForgeKind::Forgejo => {
+            let eff = effective_host(ForgeKind::Forgejo, host);
+            let headers = forgejo_headers();
+            let payload = serde_json::json!({
+                "Do": "squash",
+                "head_commit_id": sha,
+                "delete_branch_after_merge": true,
+            })
+            .to_string();
+            let (status, body) = https_request(
+                &eff,
+                "POST",
+                &format!("/api/v1/repos/{repo}/pulls/{pr}/merge"),
+                &headers,
+                Some(payload.as_bytes()),
+            )
+            .await
+            .map_err(|e| (false, e))?;
+            if (200..300).contains(&status) {
+                Ok(())
+            } else {
+                Err((
+                    true,
+                    format!("Forgejo merge returned HTTP {status}: {body}"),
+                ))
+            }
+        }
+        ForgeKind::AzureDevOps => {
+            let eff = effective_host(ForgeKind::AzureDevOps, host);
+            let mut parts = repo.splitn(3, '/');
+            let (org, project, name) = (
+                parts
+                    .next()
+                    .ok_or((true, "invalid Azure DevOps repo".into()))?,
+                parts
+                    .next()
+                    .ok_or((true, "invalid Azure DevOps repo".into()))?,
+                parts
+                    .next()
+                    .ok_or((true, "invalid Azure DevOps repo".into()))?,
+            );
+            let headers = azure_headers();
+            // Fetch creator id so autoCompleteSetBy can be set cleanly.
+            let pr_path = format!(
+                "/{org}/{project}/_apis/git/repositories/{name}/pullrequests/{pr}?api-version=7.1"
+            );
+            let (get_status, pr_body) = https_request(&eff, "GET", &pr_path, &headers, None)
+                .await
+                .map_err(|e| (false, e))?;
+            if !(200..300).contains(&get_status) {
+                return Err((
+                    true,
+                    format!("Azure DevOps PR read returned HTTP {get_status}"),
+                ));
+            }
+            let creator_id = serde_json::from_str::<Value>(&pr_body)
+                .ok()
+                .and_then(|v| v["createdBy"]["id"].as_str().map(str::to_owned))
+                .ok_or((true, "Azure DevOps PR missing createdBy.id".into()))?;
+            let payload = serde_json::json!({
+                "autoCompleteSetBy": { "id": creator_id },
+                "completionOptions": {
+                    "mergeStrategy": "squash",
+                    "deleteSourceBranch": true,
+                }
+            })
+            .to_string();
+            let (status, body) =
+                https_request(&eff, "PATCH", &pr_path, &headers, Some(payload.as_bytes()))
+                    .await
+                    .map_err(|e| (false, e))?;
+            if (200..300).contains(&status) {
+                Ok(())
+            } else {
+                Err((
+                    true,
+                    format!("Azure DevOps auto-complete returned HTTP {status}: {body}"),
+                ))
+            }
+        }
+        ForgeKind::Gerrit => {
+            let eff = effective_host(ForgeKind::Gerrit, host);
+            let headers = gerrit_headers();
+            let prefix = if headers.is_empty() { "" } else { "/a" };
+            let (status, body) = https_request(
+                &eff,
+                "POST",
+                &format!("{prefix}/changes/{pr}/submit"),
+                &headers,
+                Some(b"{}"),
+            )
+            .await
+            .map_err(|e| (false, e))?;
+            if (200..300).contains(&status) {
+                Ok(())
+            } else {
+                Err((true, format!("Gerrit submit returned HTTP {status}: {body}")))
+            }
+        }
+        ForgeKind::CodeCommit => {
+            let (region, name) = codecommit_region_and_name(repo);
+            let id = pr.to_string();
+            let mut args = vec![
+                "codecommit",
+                "merge-pull-request-by-squash",
+                "--pull-request-id",
+                &id,
+                "--repository-name",
+                name,
+                "--source-commit-id",
+                sha,
+                "--output",
+                "json",
+            ];
+            if let Some(r) = region {
+                args.extend(["--region", r]);
+            }
+            run_cli("aws", &args, &[], FORGE_HTTP_TIMEOUT)
+                .await
+                .map(|_| ())
+                .map_err(|e| (true, e))
+        }
+        ForgeKind::SourceHut => Err((
+            true,
+            "SourceHut uses email patchsets; apply locally with `hut lists patchset apply` or `git am`".into(),
+        )),
+        ForgeKind::Phabricator => Err((
+            true,
+            "Phabricator/Phorge revisions are landed locally via `arc land`".into(),
+        )),
+        ForgeKind::Tangled => Err((
+            true,
+            "Tangled pull requests are merged on the knot or web UI".into(),
+        )),
+    }
+}
+
+pub(crate) async fn non_github_recall_merge(
+    forge: ForgeKind,
+    host: &str,
+    repo: &str,
+    pr: u64,
+) -> Result<(), String> {
+    match forge {
+        ForgeKind::GitHub => Err("GitHub is handled by GhForge".into()),
+        ForgeKind::GitLab => {
+            let eff = effective_host(ForgeKind::GitLab, host);
+            let proj = encode_segment(repo);
+            let headers = gitlab_headers();
+            let (status, _) = https_request(
+                &eff,
+                "POST",
+                &format!("/api/v4/projects/{proj}/merge_requests/{pr}/cancel_merge_when_pipeline_succeeds"),
+                &headers,
+                None,
+            )
+            .await?;
+            if (200..300).contains(&status) {
+                Ok(())
+            } else {
+                Err(format!("GitLab cancel auto-merge returned HTTP {status}"))
+            }
+        }
+        ForgeKind::AzureDevOps => {
+            let eff = effective_host(ForgeKind::AzureDevOps, host);
+            let mut parts = repo.splitn(3, '/');
+            let (org, project, name) = (
+                parts.next().ok_or("invalid Azure DevOps repo")?,
+                parts.next().ok_or("invalid Azure DevOps repo")?,
+                parts.next().ok_or("invalid Azure DevOps repo")?,
+            );
+            let headers = azure_headers();
+            let pr_path = format!(
+                "/{org}/{project}/_apis/git/repositories/{name}/pullrequests/{pr}?api-version=7.1"
+            );
+            let payload = serde_json::json!({ "autoCompleteSetBy": null }).to_string();
+            let (status, _) =
+                https_request(&eff, "PATCH", &pr_path, &headers, Some(payload.as_bytes())).await?;
+            if (200..300).contains(&status) {
+                Ok(())
+            } else {
+                Err(format!("Azure DevOps recall returned HTTP {status}"))
+            }
+        }
+        ForgeKind::Bitbucket
+        | ForgeKind::Forgejo
+        | ForgeKind::SourceHut
+        | ForgeKind::Gerrit
+        | ForgeKind::Phabricator
+        | ForgeKind::Tangled
+        | ForgeKind::CodeCommit => {
+            // Direct-merge or local-apply forges hold no queued auto-merge to withdraw.
+            Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_gitlab_mr_jobs_notes_and_search_results() {
+        let mr = r#"{
+            "state": "opened",
+            "draft": false,
+            "sha": "abc1234deadbeef",
+            "labels": ["ci"],
+            "has_conflicts": false,
+            "merge_when_pipeline_succeeds": true,
+            "updated_at": "2026-12-11T05:00:00Z",
+            "author": {"username": "alice"},
+            "head_pipeline": {"id": 99, "status": "failed"}
+        }"#;
+        let notes = r#"[
+            {"system": true, "author": {"username": "bob"}, "created_at": "2026-12-11T06:00:00Z"},
+            {"system": false, "author": {"username": "carol"}, "created_at": "2026-12-11T05:30:00Z"}
+        ]"#;
+        let jobs = r#"[
+            {"name": "clippy", "stage": "lint", "status": "success", "web_url": "https://gitlab.com/g/p/-/jobs/1"},
+            {"name": "unit-tests", "stage": "test", "status": "failed", "allow_failure": false, "web_url": "https://gitlab.com/g/p/-/jobs/2"}
+        ]"#;
+        let view = parse_gitlab_mr_landing_view(mr).unwrap();
+        assert_eq!(view.state, PrState::Open);
+        assert!(view.auto_merge);
+        assert_eq!(view.head_sha, "abc1234deadbeef");
+
+        let checks = parse_gitlab_jobs_as_checks(jobs).unwrap();
+        assert_eq!(checks.len(), 2);
+        assert_eq!(checks[0].bucket, Bucket::Pass);
+        assert_eq!(checks[1].bucket, Bucket::Fail);
+
+        let obs = parse_gitlab_mr_observation(mr, Some(notes), Some(jobs)).unwrap();
+        assert_eq!(obs.failed_check.as_deref(), Some("unit-tests"));
+        assert_eq!(obs.latest_external_author.as_deref(), Some("carol"));
+
+        let search = r#"[{"web_url": "https://gitlab.com/acme/sub/api/-/merge_requests/14", "draft": false}]"#;
+        let found =
+            parse_gitlab_search_results("gitlab.com", search, TrackedPrKind::Internal).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].repo, "acme/sub/api");
+        assert_eq!(found[0].pr, 14);
+    }
+
+    #[test]
+    fn parses_bitbucket_forgejo_and_azure_devops_payloads() {
+        let bb_pr = r#"{
+            "state": "OPEN",
+            "draft": false,
+            "updated_on": "2026-12-11T04:00:00Z",
+            "author": {"nickname": "alice"},
+            "source": {"commit": {"hash": "11223344"}}
+        }"#;
+        let bb_statuses = r#"{"values":[{"name":"pipelines","state":"FAILED","url":"https://bitbucket.org/a/b/pipelines/1"}]}"#;
+        let bb_obs = parse_bitbucket_pr_observation(bb_pr, None, Some(bb_statuses)).unwrap();
+        assert_eq!(bb_obs.state, PrState::Open);
+        assert_eq!(bb_obs.failed_check.as_deref(), Some("pipelines"));
+
+        let fj_pr = r#"{
+            "state": "open",
+            "merged": false,
+            "draft": false,
+            "mergeable": false,
+            "updated_at": "2026-12-11T04:00:00Z",
+            "user": {"login": "alice"},
+            "head": {"sha": "deadbeef1234"}
+        }"#;
+        let fj_obs = parse_forgejo_pr_observation(fj_pr, None, None).unwrap();
+        assert!(fj_obs.conflicting);
+        assert_eq!(fj_obs.head_sha, "deadbeef1234");
+
+        let ado_pr = r#"{
+            "status": "active",
+            "isDraft": false,
+            "mergeStatus": "conflicts",
+            "autoCompleteSetBy": {"id": "user-1"},
+            "creationDate": "2026-12-11T04:00:00Z",
+            "createdBy": {"uniqueName": "alice@example.com"},
+            "lastMergeSourceCommit": {"commitId": "cafe0123"}
+        }"#;
+        let ado_view = parse_azure_devops_pr_landing_view(ado_pr).unwrap();
+        assert!(ado_view.auto_merge);
+        assert!(ado_view.conflicting);
+        assert_eq!(ado_view.head_sha, "cafe0123");
+    }
+
+    #[test]
+    fn canonical_url_helper_is_reexported_and_valid() {
+        assert_eq!(
+            canonical_change_request_url(ForgeKind::GitLab, "git.corp.example", "a/b/c", 7),
+            "https://git.corp.example/a/b/c/-/merge_requests/7"
+        );
+    }
+
+    #[test]
+    fn parses_sourcehut_gerrit_phabricator_tangled_and_codecommit_payloads() {
+        let srht = r#"{
+            "data": {
+                "user": {
+                    "list": {
+                        "patchset": {
+                            "id": 54321,
+                            "status": "NEEDS_REVISION",
+                            "updated": "2026-12-11T05:00:00Z",
+                            "patches": [{"commit": "deadbeef01"}]
+                        }
+                    }
+                }
+            }
+        }"#;
+        let srht_builds = r#"{
+            "data": {
+                "jobs": {
+                    "results": [
+                        {"id": 91, "status": "FAILED", "note": "alpine-x86_64", "owner": {"canonicalName": "~alice"}}
+                    ]
+                }
+            }
+        }"#;
+        let srht_obs = parse_sourcehut_patchset_observation(srht, Some(srht_builds)).unwrap();
+        assert_eq!(srht_obs.state, PrState::Open);
+        assert_eq!(srht_obs.head_sha, "deadbeef01");
+        assert_eq!(srht_obs.failed_check.as_deref(), Some("alpine-x86_64"));
+        assert_eq!(
+            srht_obs.latest_external_author.as_deref(),
+            Some("maintainer")
+        );
+
+        let gerrit = ")]}'\n{\"status\":\"NEW\",\"work_in_progress\":false,\"current_revision\":\"aabbccdd\",\"mergeable\":false,\"updated\":\"2026-12-11 04:00:00.000000000\",\"owner\":{\"_account_id\":1,\"username\":\"alice\"},\"labels\":{\"Verified\":{\"rejected\":{\"_account_id\":2}}},\"messages\":[{\"author\":{\"_account_id\":2,\"username\":\"bob\"},\"date\":\"2026-12-11 04:15:00.000000000\"}]}";
+        let gerrit_obs = parse_gerrit_change_observation(gerrit, None).unwrap();
+        assert_eq!(gerrit_obs.state, PrState::Open);
+        assert!(gerrit_obs.conflicting);
+        assert_eq!(gerrit_obs.failed_check.as_deref(), Some("Verified"));
+        assert_eq!(gerrit_obs.latest_external_author.as_deref(), Some("bob"));
+
+        let phab = r#"{
+            "result": {
+                "data": [{
+                    "id": 48210,
+                    "fields": {
+                        "status": {"value": "needs-revision"},
+                        "diffPHID": "PHID-DIFF-1234",
+                        "dateModified": 1797000000
+                    },
+                    "attachments": {
+                        "reviewers": {
+                            "reviewers": [{"reviewerPHID": "PHID-USER-9", "status": "rejected"}]
+                        }
+                    }
+                }]
+            }
+        }"#;
+        let phab_obs = parse_phabricator_revision_observation(phab, None).unwrap();
+        assert_eq!(phab_obs.state, PrState::Open);
+        assert_eq!(phab_obs.head_sha, "PHID-DIFF-1234");
+        assert_eq!(
+            phab_obs.latest_external_author.as_deref(),
+            Some("PHID-USER-9")
+        );
+
+        let tangled = r#"{
+            "pull": {
+                "state": "open",
+                "draft": false,
+                "headSha": "feed1234",
+                "updatedAt": "2026-12-11T05:00:00Z",
+                "author": {"handle": "alice.bsky.social"},
+                "checks": [{"name": "spindle-ci", "status": "failed"}],
+                "comments": [{"author": {"handle": "bob.bsky.social"}, "createdAt": "2026-12-11T05:10:00Z"}]
+            }
+        }"#;
+        let tangled_obs = parse_tangled_pr_observation(tangled).unwrap();
+        assert_eq!(tangled_obs.head_sha, "feed1234");
+        assert_eq!(tangled_obs.failed_check.as_deref(), Some("spindle-ci"));
+        assert_eq!(
+            tangled_obs.latest_external_author.as_deref(),
+            Some("bob.bsky.social")
+        );
+
+        let aws = r#"{
+            "pullRequest": {
+                "pullRequestStatus": "CLOSED",
+                "authorArn": "arn:aws:iam::123456789012:user/alice",
+                "lastActivityDate": 1797000500,
+                "pullRequestTargets": [{
+                    "sourceCommit": "1234abcd",
+                    "mergeMetadata": {"isMerged": true}
+                }]
+            }
+        }"#;
+        let aws_obs = parse_codecommit_pr_observation(aws, None).unwrap();
+        assert_eq!(aws_obs.state, PrState::Merged);
+        assert_eq!(aws_obs.head_sha, "1234abcd");
+    }
+}

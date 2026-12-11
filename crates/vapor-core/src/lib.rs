@@ -7,6 +7,7 @@ pub mod approval;
 pub mod contracts;
 pub mod dispatch;
 pub mod exclusive_slot;
+pub mod forge;
 pub mod fuel_governor;
 pub mod health;
 pub mod landing;

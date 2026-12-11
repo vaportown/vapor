@@ -5,12 +5,25 @@
 //! (`session_inbox_meta`) and tracked pull requests (`tracked_prs`).
 
 use vapor_proto::{
-    MessageDeliveryMode, PrFollowupObligation, RevivalPacket, TrackedPrAction, TrackedPrKind,
-    TrackedPrRecord,
+    ForgeKind, MessageDeliveryMode, PrFollowupObligation, RevivalPacket, TrackedPrAction,
+    TrackedPrKind, TrackedPrRecord,
 };
 
 use super::VaporStore;
-use crate::sqlite_ffi::{SqlRow, SqlVal};
+use crate::sqlite_ffi::{SqlRow, SqlVal, SqliteConn};
+
+/// Additive migration for existing `tracked_prs` tables created before multi-forge columns.
+pub(crate) fn migrate(conn: &SqliteConn) -> Result<(), String> {
+    let columns = conn.query("PRAGMA table_info(tracked_prs)", &[])?;
+    let has_col = |name: &str| columns.iter().any(|row| row.get_string(1) == name);
+    if !has_col("forge") {
+        conn.exec_batch("ALTER TABLE tracked_prs ADD COLUMN forge TEXT NOT NULL DEFAULT 'github'")?;
+    }
+    if !has_col("forge_host") {
+        conn.exec_batch("ALTER TABLE tracked_prs ADD COLUMN forge_host TEXT NOT NULL DEFAULT ''")?;
+    }
+    Ok(())
+}
 
 /// Courteous delivery and correlation metadata attached to a `session_inbox` row.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,32 +68,34 @@ fn parse_meta_row(row: &SqlRow) -> InboxMessageMeta {
 
 fn parse_tracked_pr_row(row: &SqlRow) -> TrackedPrRecord {
     let followup = row
-        .get_opt_string(14)
+        .get_opt_string(16)
         .and_then(|json| serde_json::from_str::<PrFollowupObligation>(&json).ok());
     TrackedPrRecord {
         id: row.get_string(0),
-        repo: row.get_string(1),
-        pr: u64::try_from(row.get_i64(2)).unwrap_or(0),
-        url: row.get_string(3),
-        kind: TrackedPrKind::parse(&row.get_string(4)).unwrap_or_default(),
-        origin_session: row.get_opt_string(5),
-        head_sha: row.get_string(6),
-        is_draft: row.get_i64(7) != 0,
-        conflicting: row.get_i64(8) != 0,
-        checks_failed: row.get_i64(9) != 0,
-        state: row.get_string(10),
-        last_action: TrackedPrAction::parse(&row.get_string(11)).unwrap_or_default(),
-        last_notified_key: row.get_opt_string(12),
-        last_review_notified_at: u64::try_from(row.get_i64(13)).unwrap_or(0),
+        forge: ForgeKind::parse(&row.get_string(1)).unwrap_or_default(),
+        forge_host: row.get_string(2),
+        repo: row.get_string(3),
+        pr: u64::try_from(row.get_i64(4)).unwrap_or(0),
+        url: row.get_string(5),
+        kind: TrackedPrKind::parse(&row.get_string(6)).unwrap_or_default(),
+        origin_session: row.get_opt_string(7),
+        head_sha: row.get_string(8),
+        is_draft: row.get_i64(9) != 0,
+        conflicting: row.get_i64(10) != 0,
+        checks_failed: row.get_i64(11) != 0,
+        state: row.get_string(12),
+        last_action: TrackedPrAction::parse(&row.get_string(13)).unwrap_or_default(),
+        last_notified_key: row.get_opt_string(14),
+        last_review_notified_at: u64::try_from(row.get_i64(15)).unwrap_or(0),
         followup,
-        created_at_secs: u64::try_from(row.get_i64(15)).unwrap_or(0),
-        updated_at_secs: u64::try_from(row.get_i64(16)).unwrap_or(0),
+        created_at_secs: u64::try_from(row.get_i64(17)).unwrap_or(0),
+        updated_at_secs: u64::try_from(row.get_i64(18)).unwrap_or(0),
     }
 }
 
-const TRACKED_PR_COLS: &str = "id, repo, pr, url, kind, origin_session, head_sha, is_draft, \
-    conflicting, checks_failed, state, last_action, last_notified_key, last_review_notified_at, \
-    followup_json, created_at_secs, updated_at_secs";
+const TRACKED_PR_COLS: &str = "id, forge, forge_host, repo, pr, url, kind, origin_session, \
+    head_sha, is_draft, conflicting, checks_failed, state, last_action, last_notified_key, \
+    last_review_notified_at, followup_json, created_at_secs, updated_at_secs";
 
 impl VaporStore {
     /// Persists messaging v2 metadata for an inbox message id and prunes rows older than 7 days.
@@ -168,7 +183,8 @@ impl VaporStore {
         Ok(rows.first().map(parse_meta_row))
     }
 
-    /// Inserts or updates a tracked pull request for `(host, repo, pr)` and returns the stored row.
+    /// Inserts or updates a tracked pull/merge request for `(host, forge, forge_host, repo, pr)`
+    /// and returns the stored row.
     pub fn tracked_pr_upsert(
         &self,
         host: &str,
@@ -177,6 +193,8 @@ impl VaporStore {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let conn = &guard.conn;
         let repo = record.repo.to_ascii_lowercase();
+        let forge_str = record.forge.as_str().to_owned();
+        let forge_host = record.forge_host.to_ascii_lowercase();
         let followup_json = record
             .followup
             .as_ref()
@@ -184,9 +202,15 @@ impl VaporStore {
             .transpose()
             .map_err(|e| format!("failed to serialize followup obligation: {e}"))?;
         let existing = conn.query(
-            &format!("SELECT {TRACKED_PR_COLS} FROM tracked_prs WHERE host = ?1 AND repo = ?2 AND pr = ?3 LIMIT 1"),
+            &format!(
+                "SELECT {TRACKED_PR_COLS} FROM tracked_prs
+                 WHERE host = ?1 AND forge = ?2 AND forge_host = ?3 AND repo = ?4 AND pr = ?5
+                 LIMIT 1"
+            ),
             &[
                 SqlVal::Text(host.to_owned()),
+                SqlVal::Text(forge_str.clone()),
+                SqlVal::Text(forge_host.clone()),
                 SqlVal::Text(repo.clone()),
                 SqlVal::Int(i64::try_from(record.pr).unwrap_or(i64::MAX)),
             ],
@@ -229,13 +253,15 @@ impl VaporStore {
         }
         conn.execute(
             "INSERT INTO tracked_prs
-             (id, host, repo, pr, url, kind, origin_session, head_sha, is_draft, conflicting,
-              checks_failed, state, last_action, last_notified_key, last_review_notified_at,
-              followup_json, created_at_secs, updated_at_secs)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+             (id, host, forge, forge_host, repo, pr, url, kind, origin_session, head_sha,
+              is_draft, conflicting, checks_failed, state, last_action, last_notified_key,
+              last_review_notified_at, followup_json, created_at_secs, updated_at_secs)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
             &[
                 SqlVal::Text(record.id.clone()),
                 SqlVal::Text(host.to_owned()),
+                SqlVal::Text(forge_str),
+                SqlVal::Text(forge_host),
                 SqlVal::Text(repo),
                 SqlVal::Int(i64::try_from(record.pr).unwrap_or(i64::MAX)),
                 SqlVal::Text(record.url.clone()),
@@ -270,7 +296,7 @@ impl VaporStore {
             .ok_or_else(|| "tracked pull request disappeared after insert".to_owned())
     }
 
-    /// Inserts a newly discovered pull request only if `(host, repo, pr)` is not yet tracked.
+    /// Inserts a newly discovered pull/merge request only if not yet tracked.
     /// Returns `true` if a new row was inserted, `false` if already tracked (never clobbers).
     pub fn tracked_pr_insert_if_missing(
         &self,
@@ -280,6 +306,8 @@ impl VaporStore {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let conn = &guard.conn;
         let repo = record.repo.to_ascii_lowercase();
+        let forge_str = record.forge.as_str().to_owned();
+        let forge_host = record.forge_host.to_ascii_lowercase();
         let followup_json = record
             .followup
             .as_ref()
@@ -288,13 +316,15 @@ impl VaporStore {
             .map_err(|e| format!("failed to serialize followup obligation: {e}"))?;
         let inserted = conn.execute(
             "INSERT OR IGNORE INTO tracked_prs
-             (id, host, repo, pr, url, kind, origin_session, head_sha, is_draft, conflicting,
-              checks_failed, state, last_action, last_notified_key, last_review_notified_at,
-              followup_json, created_at_secs, updated_at_secs)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+             (id, host, forge, forge_host, repo, pr, url, kind, origin_session, head_sha,
+              is_draft, conflicting, checks_failed, state, last_action, last_notified_key,
+              last_review_notified_at, followup_json, created_at_secs, updated_at_secs)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
             &[
                 SqlVal::Text(record.id.clone()),
                 SqlVal::Text(host.to_owned()),
+                SqlVal::Text(forge_str),
+                SqlVal::Text(forge_host),
                 SqlVal::Text(repo),
                 SqlVal::Int(i64::try_from(record.pr).unwrap_or(i64::MAX)),
                 SqlVal::Text(record.url.clone()),
@@ -396,7 +426,9 @@ impl VaporStore {
         if removed > 0 {
             return Ok(true);
         }
-        if let Some((repo, num)) = id_or_ref.rsplit_once('#')
+        if let Some((repo, num)) = id_or_ref
+            .rsplit_once('#')
+            .or_else(|| id_or_ref.rsplit_once('!'))
             && let Ok(pr) = num.parse::<i64>()
             && pr > 0
         {
@@ -515,6 +547,8 @@ mod tests {
         let store = VaporStore::open_in_memory("host-1").unwrap();
         let rec = TrackedPrRecord {
             id: "pr-1".into(),
+            forge: ForgeKind::GitHub,
+            forge_host: String::new(),
             repo: "ystreet/turn-proto".into(),
             pr: 121,
             url: "https://github.com/ystreet/turn-proto/pull/121".into(),

@@ -42,16 +42,20 @@ $ vapor msg reply m-6759a010-1 "Yes, p99 was 120us."
 
 ## Pull request shepherding (`vapor prs`)
 
-`vapor land` watches a single commit for up to 24 hours and queues squash auto-merge. Longer-lived pull requests, including external upstream pull requests filed to fix dependencies or upstream bugs, need durable tracking across days and daemon restarts.
+`vapor land` watches a single commit for up to 24 hours and queues squash auto-merge. Longer-lived change requests across GitHub/GHE, GitLab, Bitbucket, Forgejo/Gitea/Codeberg, Azure DevOps, SourceHut (`sr.ht`), Gerrit, Phabricator/Phorge, Tangled, and AWS CodeCommit (including external upstream pull requests filed to fix dependencies or upstream bugs) need durable tracking across days and daemon restarts. See the [forge coverage matrix](forge-coverage.md) or run `vapor prs forges` for exact per-forge capabilities.
 
 ### Commands
 
 ```console
 $ vapor prs list [--json]
-$ vapor prs track <url | owner/repo#number> [--external] [--session <id>] \
-    [--followup-repo <owner/repo>] [--followup-goal <text>] [--followup-ref <ref>] [--json]
-$ vapor prs untrack <id | owner/repo#number> [--json]
-$ vapor prs sweep [--discover-owner <org>] [--discover-author <user>] [--stale-hours <hours>] [--json]
+$ vapor prs forges [--json]
+$ vapor prs track <url | owner/repo#number | group/project!number | ~owner/list#number> \
+    [--forge <forge>] [--host <hostname>] \
+    [--external] [--session <id>] \
+    [--followup-repo <repo>] [--followup-goal <text>] [--followup-ref <ref>] [--json]
+$ vapor prs untrack <id | owner/repo#number | group/project!number> [--json]
+$ vapor prs sweep [--forge <forge>] [--host <hostname>] \
+    [--discover-owner <org>] [--discover-author <user>] [--stale-hours <hours>] [--json]
 $ vapor prs revivals [--json]
 $ vapor prs ack <event-key> [--json]
 ```
