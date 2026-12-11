@@ -461,6 +461,40 @@ impl Step {
     }
 }
 
+/// A stored response and whether this transaction applied a new lifecycle effect.
+pub struct StepReceipt {
+    pub response: Value,
+    pub applied: bool,
+}
+
+impl Step {
+    fn answer_digest(&self, surface: Option<&str>) -> Result<Option<Vec<u8>>, String> {
+        use sha2::{Digest, Sha256};
+        let Self::Answer { given, seen } = self else {
+            return Ok(None);
+        };
+        let input = serde_json::to_vec(&(given, seen, surface)).map_err(|e| e.to_string())?;
+        Ok(Some(Sha256::digest(input).to_vec()))
+    }
+
+    fn matches_legacy_answer(&self, record: &Value) -> bool {
+        let Self::Answer { given, seen } = self else {
+            return false;
+        };
+        let applied = &record["resolution"];
+        applied["reason"] == "answered"
+            && applied["action"] == given.action
+            && applied["text"].as_str() == given.text.as_deref()
+            && applied.get("value") == given.value.as_ref()
+            && seen.is_none_or(|t| {
+                record["updated"]
+                    .as_str()
+                    .and_then(|v| Timestamp::parse(v).ok())
+                    == Some(t)
+            })
+    }
+}
+
 /// Which records a list shows.
 #[derive(Debug, Clone, Default)]
 pub struct ListQuery {
@@ -593,21 +627,114 @@ impl VaporStore {
         id: &str,
         step: &Step,
     ) -> Result<Result<Option<Value>, Refusal>, String> {
+        Ok(self
+            .notification_step_receipt(w, id, step, None)?
+            .map(|row| row.map(|receipt| receipt.response)))
+    }
+
+    /// Replays retain their response while only the committing writer receives
+    /// permission to deliver the edge-triggered consequence of a new step.
+    pub fn notification_step_receipt(
+        &self,
+        w: Write<'_>,
+        id: &str,
+        step: &Step,
+        surface: Option<&str>,
+    ) -> Result<Result<Option<StepReceipt>, Refusal>, String> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        tx_or_refuse(&guard.conn, |conn| {
+        guard.conn.with_tx(|conn| {
+            let digest = step.answer_digest(surface)?;
             if let Some(answer) = repeated(conn, &w, step.verb(), Some(id))? {
-                return Ok(answer.map(Some));
+                if let (Ok(response), Some(request), Some(digest)) =
+                    (&answer, w.request_id, &digest)
+                {
+                    let stored = conn.query_cached(
+                        "SELECT digest FROM _vapor_notification_answer_inputs WHERE request_id=?1",
+                        &[request.into()],
+                    )?;
+                    let matches = match stored.first() {
+                        Some(row) => row.0[0].as_blob() == Some(digest.as_slice()),
+                        None => {
+                            surface.is_none()
+                                && step.matches_legacy_answer(&response["notification"])
+                        }
+                    };
+                    if !matches {
+                        return Ok(Err(Refusal::Invalid(
+                            "this request id was used for another answer".into(),
+                        )));
+                    }
+                }
+                return Ok(answer.map(|response| {
+                    Some(StepReceipt {
+                        response,
+                        applied: false,
+                    })
+                }));
             }
             let Some(row) = by(conn, "id = ?1", id)? else {
                 return Ok(Ok(None));
             };
-            let (row, _) = match step_in(conn, &w, row, step)? {
+            // Settle the deadline in the same transaction even if the timer was
+            // suspended. A late person action receives the recorded disposition.
+            if matches!(step, Step::Answer { .. })
+                && row.life.resolution.is_none()
+                && row
+                    .content
+                    .request
+                    .as_ref()
+                    .and_then(|r| r.expires)
+                    .is_some_and(|expiry| expiry <= w.now)
+            {
+                let (expired, _) = step_in(conn, &w, row, &Step::Due)?
+                    .map_err(|_| "due notification refused its deadline")?;
+                let reason = expired
+                    .life
+                    .resolution
+                    .ok_or("notification deadline did not resolve")?;
+                return Ok(Err(Refusal::Resolved(reason)));
+            }
+            if matches!(step, Step::Answer { .. })
+                && row.life.resolution.is_none()
+                && row
+                    .content
+                    .request
+                    .as_ref()
+                    .is_none_or(|r| r.answer_path != vapor_notify::AnswerPath::Mailbox)
+            {
+                return Ok(Err(Refusal::Invalid(
+                    "this request no longer accepts mailbox answers".into(),
+                )));
+            }
+            if let (Some(surface), Step::Answer { given, .. }) = (surface, step)
+                && row.life.resolution.is_none()
+                && !row.content.request.as_ref().is_some_and(|r| {
+                    r.actions.iter().any(|a| {
+                        a.id == given.action
+                            && (a.surfaces.is_empty() || a.surfaces.iter().any(|s| s == surface))
+                    })
+                })
+            {
+                return Ok(Err(Refusal::Invalid(
+                    "this action is unavailable on this surface".into(),
+                )));
+            }
+            let (row, effect) = match step_in(conn, &w, row, step)? {
                 Ok(done) => done,
                 Err(refusal) => return Ok(Err(refusal)),
             };
             let response = json!({ "notification": row.view() });
             remember(conn, &w, step.verb(), &row.id, &response)?;
-            Ok(Ok(Some(response)))
+            if let (Some(request), Some(digest)) = (w.request_id, digest) {
+                conn.execute_cached(
+                    "INSERT INTO _vapor_notification_answer_inputs VALUES(?1,?2)",
+                    &[request.into(), digest.into()],
+                )?;
+            }
+            Ok(Ok(Some(StepReceipt {
+                response,
+                applied: effect != Effect::Nothing,
+            })))
         })
     }
 
@@ -1048,6 +1175,195 @@ mod tests {
         .unwrap();
         row.id = "ntf_4".into();
         assert!(write(&guard.conn, &row, true, t(5)).is_err());
+    }
+
+    #[test]
+    fn a_replayed_answer_receipt_binds_the_choice_and_observed_generation() {
+        let db = store();
+        db.open_notification(w(t(10), None), "ntf_1", "k/1", asked("s1"))
+            .unwrap()
+            .unwrap();
+        let submit = |step: &Step| {
+            db.notification_step(w(t(20), Some("person-reply")), "ntf_1", step)
+                .unwrap()
+        };
+        let committed = db
+            .notification_step_receipt(
+                w(t(20), Some("person-reply")),
+                "ntf_1",
+                &reply("staging"),
+                None,
+            )
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(committed.applied);
+        let original = Some(committed.response);
+        assert_eq!(submit(&reply("staging")).unwrap(), original);
+        let replay = db
+            .notification_step_receipt(
+                w(t(20), Some("person-reply")),
+                "ntf_1",
+                &reply("staging"),
+                None,
+            )
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(
+            !replay.applied,
+            "an identical retry cannot trigger delivery again"
+        );
+        assert!(matches!(
+            submit(&reply("production")),
+            Err(Refusal::Invalid(_))
+        ));
+        let Step::Answer { given, .. } = reply("staging") else {
+            unreachable!()
+        };
+        assert!(matches!(
+            submit(&Step::Answer {
+                given,
+                seen: Some(t(10))
+            }),
+            Err(Refusal::Invalid(_))
+        ));
+        assert_eq!(events(&db, "notification.answered").len(), 1);
+    }
+
+    #[test]
+    fn an_authorized_retry_of_a_pre_upgrade_receipt_uses_its_stored_wire_version() {
+        let db = store();
+        db.open_notification(w(t(10), None), "ntf_1", "k/1", asked("s1"))
+            .unwrap()
+            .unwrap();
+        let at = |seen| Step::Answer {
+            given: Given {
+                action: "reply".into(),
+                text: Some("staging".into()),
+                value: None,
+            },
+            seen: Some(t(seen)),
+        };
+        let submit = |step: &Step| {
+            db.notification_step(w(t(20), Some("legacy")), "ntf_1", step)
+                .unwrap()
+        };
+        let first = submit(&at(10)).unwrap();
+        // Simulate the receipt of a previous host, which kept only the wire response.
+        db.inner
+            .lock()
+            .unwrap()
+            .conn
+            .execute("DELETE FROM _vapor_notification_answer_inputs", &[])
+            .unwrap();
+        assert_eq!(submit(&at(10)).unwrap(), first);
+        assert!(matches!(submit(&at(9)), Err(Refusal::Invalid(_))));
+        assert!(matches!(
+            submit(&reply("production")),
+            Err(Refusal::Invalid(_))
+        ));
+        assert_eq!(events(&db, "notification.answered").len(), 1);
+    }
+
+    #[test]
+    fn concurrent_clients_recover_the_same_disposition_after_restart_and_retention() {
+        let dir = std::env::temp_dir().join(format!(
+            "vapor-notification-concurrency-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("host.db");
+        let db = VaporStore::open(&path, "host-a").unwrap();
+        db.open_notification(w(t(10), None), "ntf_1", "k/1", asked("s1"))
+            .unwrap()
+            .unwrap();
+        let gate = std::sync::Barrier::new(2);
+        let mac = VaporStore::open(&path, "host-a").unwrap();
+        let phone = VaporStore::open(&path, "host-a").unwrap();
+        let submit = |peer: VaporStore, id, text| {
+            gate.wait();
+            let result = peer
+                .notification_step(w(t(20), Some(id)), "ntf_1", &reply(text))
+                .unwrap();
+            match result {
+                Ok(Some(v)) => (
+                    true,
+                    v["notification"]["resolution"]["text"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned(),
+                ),
+                Err(Refusal::Resolved(r)) => (false, r.text.unwrap()),
+                other => panic!("expected one committed or recovered answer, got {other:?}"),
+            }
+        };
+        let (a, b) = std::thread::scope(|s| {
+            let a = s.spawn(|| submit(mac, "mac", "first"));
+            let b = s.spawn(|| submit(phone, "phone", "second"));
+            (a.join().unwrap(), b.join().unwrap())
+        });
+        assert_ne!(a.0, b.0);
+        assert_eq!(a.1, b.1);
+        drop(db);
+        let reopened = VaporStore::open(&path, "host-a").unwrap();
+        let stored = reopened.notification("ntf_1").unwrap().unwrap();
+        assert_eq!(stored.life.resolution.unwrap().text, Some(a.1));
+        assert_eq!(events(&reopened, "notification.answered").len(), 1);
+        assert_eq!(reopened.needs_you_count().unwrap(), 0);
+        assert!(
+            reopened
+                .prune_notification_text(t(21).millis(), 10)
+                .unwrap()
+                > 0
+        );
+        assert!(
+            reopened
+                .inner
+                .lock()
+                .unwrap()
+                .conn
+                .query("SELECT 1 FROM _vapor_notification_answer_inputs", &[],)
+                .unwrap()
+                .is_empty()
+        );
+        drop(reopened);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_current_request_must_still_accept_mailbox_answers() {
+        let db = store();
+        db.open_notification(w(t(10), None), "ntf_1", "k/1", asked("s1"))
+            .unwrap()
+            .unwrap();
+        let mut edited = asked("s1");
+        edited.request.as_mut().unwrap().answer_path = AnswerPath::Client;
+        db.open_notification(w(t(11), None), "ntf_unused", "k/1", edited)
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            db.notification_step(w(t(12), Some("a")), "ntf_1", &reply("staging"))
+                .unwrap(),
+            Err(Refusal::Invalid(_))
+        ));
+        assert!(events(&db, "notification.answered").is_empty());
+    }
+
+    #[test]
+    fn answering_at_the_deadline_cannot_overtake_a_late_clock_tick() {
+        let db = store();
+        let mut need = asked("s1");
+        need.request.as_mut().unwrap().expires = Some(t(100));
+        db.open_notification(w(t(10), None), "ntf_1", "k/1", need)
+            .unwrap()
+            .unwrap();
+        let result = db
+            .notification_step(w(t(100), Some("late")), "ntf_1", &reply("late"))
+            .unwrap();
+        assert!(matches!(result, Err(Refusal::Resolved(r)) if r.reason==Reason::Expired));
+        assert_eq!(db.needs_you_count().unwrap(), 0);
+        assert!(events(&db, "notification.answered").is_empty());
     }
 
     // spec[verify notification.answer.first-wins]
