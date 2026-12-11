@@ -250,7 +250,7 @@
         "details": [
           [
             "Work",
-            "Perform a program task"
+            "Perform a program step"
           ],
           [
             "Role",
@@ -266,7 +266,7 @@
           ],
           [
             "Wait for",
-            "Program entry · task.done"
+            "A recorded program step completion"
           ],
           [
             "Permission",
@@ -278,11 +278,11 @@
           ],
           [
             "Program limit",
-            "2 concurrent tasks"
+            "2 concurrent steps"
           ],
           [
             "Program effect",
-            "notify@1 on all tasks terminal"
+            "notify@1 after every step finishes"
           ],
           [
             "Program effect",
@@ -296,7 +296,7 @@
         "details": [
           [
             "Work",
-            "Perform a program task"
+            "Perform a program step"
           ],
           [
             "Role",
@@ -316,7 +316,7 @@
           ],
           [
             "Wait for",
-            "Program entry · task.done"
+            "A recorded program step completion"
           ],
           [
             "Permission",
@@ -328,11 +328,11 @@
           ],
           [
             "Program limit",
-            "2 concurrent tasks"
+            "2 concurrent steps"
           ],
           [
             "Program effect",
-            "notify@1 on all tasks terminal"
+            "notify@1 after every step finishes"
           ],
           [
             "Program effect",
@@ -346,7 +346,7 @@
         "details": [
           [
             "Work",
-            "Perform a program task"
+            "Perform a program step"
           ],
           [
             "Role",
@@ -366,7 +366,7 @@
           ],
           [
             "Wait for",
-            "Program entry · task.done"
+            "A recorded program step completion"
           ],
           [
             "Permission",
@@ -378,11 +378,11 @@
           ],
           [
             "Program limit",
-            "2 concurrent tasks"
+            "2 concurrent steps"
           ],
           [
             "Program effect",
-            "notify@1 on all tasks terminal"
+            "notify@1 after every step finishes"
           ],
           [
             "Program effect",
@@ -396,7 +396,7 @@
         "details": [
           [
             "Work",
-            "Perform a program task"
+            "Perform a program step"
           ],
           [
             "Role",
@@ -412,7 +412,7 @@
           ],
           [
             "Wait for",
-            "Program entry · task.done"
+            "A recorded program step completion"
           ],
           [
             "Permission",
@@ -424,11 +424,11 @@
           ],
           [
             "Program limit",
-            "2 concurrent tasks"
+            "2 concurrent steps"
           ],
           [
             "Program effect",
-            "notify@1 on all tasks terminal"
+            "notify@1 after every step finishes"
           ],
           [
             "Program effect",

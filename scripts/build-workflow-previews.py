@@ -45,7 +45,7 @@ WORK = {
     "mailbox.entry": "Read a mailbox event",
     "mission.pass": "Run a Mission pass",
     "mission.checkpoint": "Checkpoint the Mission",
-    "program.task": "Perform a program task",
+    "program.task": "Perform a program step",
 }
 WAITS = {
     "event": "Event",
@@ -70,7 +70,9 @@ def step_presentation(step, graph, labels):
     if step["wait"]:
         wait = step["wait"]
         value = WAITS[wait["kind"]]
-        if wait["kind"] != "forum_answer":
+        if (wait["kind"], wait.get("key")) == ("program_entry", "task.done"):
+            value = "A recorded program step completion"
+        elif wait["kind"] != "forum_answer":
             value += " · " + wait["key"]
         details.append(["Wait for", value])
     for ref in step["inputs"]:
@@ -85,10 +87,11 @@ def step_presentation(step, graph, labels):
         details.append(["Proposed effect", effect["reference"][-1] + " · " + effect["operation"]])
     program = graph["mission"]["program"]
     if program:
-        details.append(["Program limit", f'{program["concurrency"]} concurrent tasks'])
+        details.append(["Program limit", f'{program["concurrency"]} concurrent steps'])
         for trigger, operation in program["possible_effects"].items():
             if trigger != "ready_task":
-                details.append(["Program effect", f'{operation} on {trigger.replace("_", " ")}'])
+                timing = "after every step finishes" if trigger == "all_tasks_terminal" else "on " + trigger.replace("_", " ")
+                details.append(["Program effect", f"{operation} {timing}"])
     return {"id": step["id"], "label": step["label"], "details": details}
 
 
