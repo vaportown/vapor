@@ -29,9 +29,9 @@ Read prints the current authorized page as JSON.";
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ProfileFile {
-    endpoint: String,
-    reader: SessionViewProfile,
+pub(super) struct ProfileFile<T = SessionViewProfile> {
+    pub endpoint: String,
+    pub reader: T,
 }
 
 fn valid_reader(reader: &SessionViewProfile) -> bool {
@@ -71,7 +71,7 @@ fn read_regular(path: &Path) -> Result<std::fs::File, String> {
         .map_err(|_| "Cannot open the selected file".into())
 }
 
-fn read_profile(path: &Path) -> Result<ProfileFile, String> {
+pub(super) fn read_protected<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, String> {
     let file = read_regular(path)?;
     if !vapor_os::private_file::owned_private_regular(&file).unwrap_or(false) {
         return Err("The Sessions profile must be a private file owned by this user".into());
@@ -83,8 +83,11 @@ fn read_profile(path: &Path) -> Result<ProfileFile, String> {
     if bytes.len() > 8192 {
         return Err("Invalid Sessions profile".into());
     }
-    let value: ProfileFile =
-        serde_json::from_slice(&bytes).map_err(|_| "Invalid Sessions profile")?;
+    serde_json::from_slice(&bytes).map_err(|_| "Invalid view profile".into())
+}
+
+pub(super) fn read_profile(path: &Path) -> Result<ProfileFile, String> {
+    let value: ProfileFile = read_protected(path)?;
     let endpoint =
         DaemonEndpoint::parse(&value.endpoint).map_err(|_| "Invalid Sessions endpoint")?;
     if !endpoint.is_local() || !valid_reader(&value.reader) {
@@ -94,18 +97,17 @@ fn read_profile(path: &Path) -> Result<ProfileFile, String> {
 }
 
 async fn person(op: &str, body: &Value) -> Result<Value, String> {
-    let home = crate::client::local_person_home("Sessions view management")?;
+    person_view_request(&format!("/v2/session-views/{op}"), body).await
+}
+
+pub(super) async fn person_view_request(path: &str, body: &Value) -> Result<Value, String> {
+    let home = crate::client::local_person_home("View management")?;
     let client = VaporClient::new(DEFAULT_DAEMON_URL, None)?;
     let bytes = serde_json::to_vec(body).map_err(|_| "Invalid Sessions request")?;
     let answer = client
-        .actor_request(
-            "POST",
-            &format!("/v2/session-views/{op}"),
-            Some(&bytes),
-            None,
-            None,
-            || crate::trigger_cli::write_token(true, None, None, Some(&home)),
-        )
+        .actor_request("POST", path, Some(&bytes), None, None, || {
+            crate::trigger_cli::write_token(true, None, None, Some(&home))
+        })
         .await;
     answer.map_err(|_| "The host could not complete the Sessions view request.".into())
 }

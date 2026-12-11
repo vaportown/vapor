@@ -55,6 +55,7 @@ USAGE:
   vapor trail [ARGS...]                   Run Vapor Trail on this machine
   vapor trail advise --provider <codex|claude|agy> --fuel <amount> [--model ID]
   vapor sessions
+  vapor fuel view --help                         Review and read a host Fuel chart
   vapor sessions view --help                     Review sources or open a saved Sessions view
   vapor sessions rename <session-id> <title...>  Pin a name; automatic renaming leaves it alone
   vapor sessions resume [<session-id>... | <conversation-id>... | --all]
