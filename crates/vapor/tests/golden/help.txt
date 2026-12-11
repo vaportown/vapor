@@ -114,6 +114,7 @@ USAGE:
   vapor search <query> [--project <name>]
   vapor index-media <PNG, JPEG or mono 16 kHz WAV file> [--project <name>]
   vapor host health [--json]                Sample this machine
+  vapor host health record --count N [--every-ms M]
   vapor doctor [--json]
   vapor telemetry [status | enable | disable | reset]
       Usage data and crash reports, on by default in release builds after a one-time

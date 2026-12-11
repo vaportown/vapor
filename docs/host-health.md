@@ -15,3 +15,13 @@ Run `vapor host health --json` on the machine you want to observe. It returns on
 A JSON `null` means the operating system did not supply that measurement or the sample could not establish a valid value. Zero is a measured value. Route changes and counter resets during the interval make the affected rate unavailable. Platforms without an adapter have unavailable measurements.
 
 The command uses local system APIs and bypasses CLI usage telemetry, including its pairing metadata read. It takes two counter readings about 250 milliseconds apart, prints the result and exits. In one process, concurrent callers share one acquisition and can reuse it for one second. A caller waits up to two seconds. A stalled reader occupies that single acquisition slot, and a late result is discarded. The reader stores no history and schedules no periodic samples.
+
+## Record a foreground series
+
+Run `vapor host health record --count 60 --every-ms 1000` to stream one minute of newline-delimited JSON to standard output. Redirect it to a local file to keep it. The count is required (1–3600 slots). The interval defaults to 1000 ms and accepts 1000–60000 ms, with at most one hour of slots. The foreground process holds the previous reading in memory. It does not enumerate sessions, create a database or install a repeating job.
+
+Each line has a zero-based `slot`, the requested `every_ms` and a `kind`. A `sample` contains the one-shot schema plus `started_at_unix_ms`. Its CPU and network values cover only the window from that instant through `sample.observed_at_unix_ms`, typically about 250 ms. Other gauges are read just after those counters. Compare UTC windows with events already known to belong to the same host. A session's last update can occur while it is still running.
+
+The `rate_issues` fields explain an unavailable CPU or network rate, including `counter_reset`, `interface_changed`, `no_ticks` and `unavailable`. Null means that rate was measured, including a genuine zero. `between_windows` applies the same checks to the previous end and current start counters. It is absent as evidence across a gap (JSON null). Matching endpoints cannot establish what happened between samples.
+
+A `gap` gives its first slot, affected `slots`, UTC detection time when available, and a reason. The recorder coalesces missed slots after a delay, including a blocked output consumer. An unavailable reader, a rate window ending past its slot, unavailable UTC, a backward clock, or UTC elapsed time differing from monotonic elapsed time by more than a second also separates samples. The next reading starts a fresh comparison.

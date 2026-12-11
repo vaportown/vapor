@@ -184,6 +184,7 @@ enum Command {
         all: bool,
     },
     HostHealth,
+    HostHealthRecord(crate::host_health::Recording),
     Doctor {
         json: bool,
     },
@@ -327,9 +328,14 @@ where
                 Ok(Command::Search { query, project })
             }
         }
-        "host" => match (iter.next().as_deref(), iter.next().as_deref(), iter.next()) {
-            (Some("health"), None | Some("--json"), None) => Ok(Command::HostHealth),
-            _ => Err("usage: vapor host health [--json]".into()),
+        "host" => match (iter.next().as_deref(), iter.next().as_deref()) {
+            (Some("health"), None | Some("--json")) if iter.next().is_none() => {
+                Ok(Command::HostHealth)
+            }
+            (Some("health"), Some("record")) => {
+                crate::host_health::Recording::parse(iter).map(Command::HostHealthRecord)
+            }
+            _ => Err(crate::host_health::USAGE.into()),
         },
         "doctor" => parse_doctor_args(iter),
         "update" | "self-update" => Ok(Command::Update(iter.collect())),
@@ -1317,6 +1323,7 @@ USAGE:
   vapor search <query> [--project <name>]
   vapor index-media <PNG, JPEG or mono 16 kHz WAV file> [--project <name>]
   vapor host health [--json]                Sample this machine
+  vapor host health record --count N [--every-ms M]
   vapor doctor [--json]
   vapor telemetry [status | enable | disable | reset]
       Usage data and crash reports, on by default in release builds after a one-time
@@ -1367,6 +1374,7 @@ pub async fn run_from_env() -> ExitCode {
             | Command::FuelView(_)
             | Command::Workflow(_)
             | Command::HostHealth
+            | Command::HostHealthRecord(_)
     ) {
         crate::update_cli::daily_notice();
     }
@@ -2343,6 +2351,7 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
             Ok(0)
         }
         Command::HostHealth => crate::host_health::run(),
+        Command::HostHealthRecord(recording) => recording.run(),
         Command::Doctor { json } => {
             let report = collect_doctor_report().await;
             if json {
