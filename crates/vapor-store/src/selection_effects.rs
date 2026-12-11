@@ -15,6 +15,12 @@ use vapor_proto::selection_effects::*;
 /// Captures the currently enrolled wrapper generation without storing a bearer or token ID.
 pub type WrapperGeneration<'a> = dyn Fn(&str) -> Option<(String, SelectionPresence)> + 'a;
 
+/// The precise candidate awaiting publication. Neither variant can start a new attempt.
+pub enum SelectionOutput<'a> {
+    Preview(&'a PrepareSelection, &'a SelectionPreview),
+    Claim(&'a str, &'a SelectionPresence, &'a ClaimedSelection),
+}
+
 const REVIEW_SECS: u64 = 600;
 const RECEIVER: &str = "SELECT s.incarnation,json_extract(t.record_json,'$.session_id'),json_extract(t.record_json,'$.pid'),
           json_extract(t.record_json,'$.provider'),json_extract(t.record_json,'$.model'),json_extract(t.record_json,'$.account_id')
@@ -288,6 +294,66 @@ impl VaporStore {
                 result => Ok(result),
             }
         })?
+    }
+
+    /// Read the original receipt, current source and current wrapper in one fresh snapshot
+    /// after the write's commit. Refusing this return leaves its durable disposition alone.
+    pub fn selection_output_current(
+        &self,
+        host: &str,
+        output: SelectionOutput<'_>,
+        now: u64,
+        check: &TextCheck<'_>,
+        generation: &WrapperGeneration<'_>,
+    ) -> Result<bool> {
+        let db = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let device = db.clock.device_hex16();
+        if device != normalize_device_hex16(host) {
+            return Ok(false);
+        }
+        let _snapshot = db.conn.read_snapshot()?;
+        if !checked_epoch(&db.conn)? {
+            return Ok(false);
+        }
+        let request_id = match &output {
+            SelectionOutput::Preview(r, _) => &r.request_id,
+            SelectionOutput::Claim(_, _, issued) => &issued.request_id,
+        };
+        let e = match entry(&db.conn, host, request_id) {
+            Err(Refusal::Unavailable) => return Ok(false),
+            result => result?,
+        };
+        let expected = match output {
+            SelectionOutput::Preview(r, p)
+                if e.phase == SelectionPhase::Prepared
+                    && e.request == *r
+                    && e.receipt == p.receipt
+                    && e.expires == p.expires_at
+                    && e.receiver.destination == p.destination
+                    && p.request_id == r.request_id =>
+            {
+                p.line.strip_prefix(PREFIX)
+            }
+            SelectionOutput::Claim(wrapper, presence, issued)
+                if e.phase == SelectionPhase::OutcomeUnknown
+                    && e.started
+                    && !e.settled
+                    && e.receiver.wrapper == wrapper
+                    && e.request.recipient.task_id == presence.session_id
+                    && issued.binding == presence.binding =>
+            {
+                Some(issued.passage.as_str())
+            }
+            _ => None,
+        };
+        let Some(expected) = expected else {
+            return Ok(false);
+        };
+        match e.current(&db.conn, now, check, generation) {
+            Ok(current) => Ok(current == expected),
+            Err(Refusal::Unavailable) => Ok(false),
+            Err(error) => Err(error),
+        }
     }
 
     pub fn prepare_selection(

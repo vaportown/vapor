@@ -122,8 +122,8 @@ jobs:
         run: |
           sudo unshare --net -- sh -ec '
             ip link set lo up
-            exec runuser -u "$SUDO_USER" -- python3 scripts/test-selection-disclosure.py --person-cli "$1"
-          ' sh dist/vapor-*-x86_64-unknown-linux-gnu.tar.gz
+            exec runuser -u "$SUDO_USER" -- python3 scripts/test-selection-disclosure.py --person-cli "$2" "$1"
+          ' sh dist/vapor-*-x86_64-unknown-linux-gnu.tar.gz "$(stat -Lc %i /proc/self/ns/net)"
 
       # Check the tag-only compile setting on release-candidate PRs (`release/*`)
       # without doubling release build wall time on every ordinary pull request.
