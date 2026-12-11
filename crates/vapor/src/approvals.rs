@@ -25,8 +25,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use vapor_core::approval::{
-    ApprovalContext, FloorFacts, MAX_REQUEST_CHARS, Verdict, hard_floor_with, judge_prompt,
-    redact_secrets,
+    ApprovalContext, FloorFacts, MAX_REQUEST_CHARS, OversightLevel, Verdict,
+    fast_allow_for_oversight, hard_floor_with, judge_prompt, redact_secrets,
 };
 use vapor_proto::{
     AccountId, ApprovalActionKind, ApprovalJudge, ApprovalRecord, ApprovalState, ProviderKind,
@@ -120,6 +120,8 @@ pub const DEFAULT_MODE: ApprovalMode = ApprovalMode::Auto;
 pub struct ApprovalSettings {
     pub mode: ApprovalMode,
     pub judges: JudgeConfig,
+    /// Approve clearly benign workspace operations locally in < 1 ms without calling a model.
+    pub fast_allow: bool,
 }
 
 impl Default for ApprovalSettings {
@@ -127,6 +129,7 @@ impl Default for ApprovalSettings {
         Self {
             mode: DEFAULT_MODE,
             judges: JudgeConfig::default(),
+            fast_allow: true,
         }
     }
 }
@@ -137,7 +140,10 @@ impl Default for ApprovalSettings {
 struct SettingsFile {
     mode: Option<String>,
     judges: Option<Vec<JudgeChoice>>,
+    elevated_judges: Option<Vec<JudgeChoice>>,
     timeout_secs: Option<u64>,
+    fast_allow: Option<bool>,
+    local_ml: Option<bool>,
 }
 
 impl ApprovalSettings {
@@ -174,8 +180,17 @@ impl ApprovalSettings {
                     if let Some(judges) = file.judges {
                         settings.judges.judges = judges;
                     }
+                    if let Some(elevated_judges) = file.elevated_judges {
+                        settings.judges.elevated_judges = elevated_judges;
+                    }
                     if let Some(secs) = file.timeout_secs {
                         settings.judges.timeout = Duration::from_secs(secs.clamp(5, 600));
+                    }
+                    if let Some(fast_allow) = file.fast_allow {
+                        settings.fast_allow = fast_allow;
+                    }
+                    if let Some(local_ml) = file.local_ml {
+                        settings.judges.local_ml = local_ml;
                     }
                 }
                 Err(e) => {
@@ -221,7 +236,7 @@ const MAX_MOVES: u32 = 4;
 
 /// Let a split redraw finish without applying the folder-trust menu's pacing to
 /// a permission request that has already been read and judged.
-const APPROVAL_REDRAW_SETTLE: Duration = Duration::from_millis(40);
+const APPROVAL_REDRAW_SETTLE: Duration = Duration::from_millis(15);
 
 /// What the approver wants done after one observation.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -349,6 +364,10 @@ pub struct Approver {
     current: Option<Pending>,
     /// How long a judge may take before the request is left to the person.
     judge_deadline: Duration,
+    /// Layer 0 deterministic fast-allow for benign workspace operations (< 1 ms).
+    fast_allow: bool,
+    /// Oversight strength derived from the session's active model tier.
+    oversight: OversightLevel,
 }
 
 impl Approver {
@@ -361,7 +380,28 @@ impl Approver {
             seq: 0,
             current: None,
             judge_deadline: LEFT_STANDING,
+            fast_allow: false,
+            oversight: OversightLevel::Fast,
         }
+    }
+
+    /// Enables or disables the Layer 0 deterministic fast-allow path.
+    #[must_use]
+    pub const fn with_fast_allow(mut self, enabled: bool) -> Self {
+        self.fast_allow = enabled;
+        self
+    }
+
+    /// Sets the session's oversight level (based on its active model tier).
+    #[must_use]
+    pub const fn with_oversight(mut self, oversight: OversightLevel) -> Self {
+        self.oversight = oversight;
+        self
+    }
+
+    /// Updates the session's oversight level (for example after a swap to another model).
+    pub const fn set_oversight(&mut self, oversight: OversightLevel) {
+        self.oversight = oversight;
     }
 
     /// Leaves a request to the person when no verdict came within `deadline`.
@@ -369,6 +409,12 @@ impl Approver {
     pub const fn with_judge_deadline(mut self, deadline: Duration) -> Self {
         self.judge_deadline = deadline;
         self
+    }
+
+    /// Updates the judge deadline (for example when oversight switches between Fast and
+    /// Elevated judge lists on a swap).
+    pub const fn set_judge_deadline(&mut self, deadline: Duration) {
+        self.judge_deadline = deadline;
     }
 
     #[must_use]
@@ -402,11 +448,15 @@ impl Approver {
     pub fn waiting_on_person(&self) -> Option<String> {
         let pending = self.current.as_ref()?;
         (pending.phase == Phase::Escalated).then(|| {
-            match pending.request.kind {
-                ApprovalKind::Command => "Waiting for you to approve a command",
-                ApprovalKind::Edit => "Waiting for you to approve an edit",
-                ApprovalKind::Fetch => "Waiting for you to approve a fetch",
-                ApprovalKind::Tool => "Waiting for you to approve a tool",
+            if pending.request.shortcut.is_some() {
+                "Waiting for you to approve a subagent action"
+            } else {
+                match pending.request.kind {
+                    ApprovalKind::Command => "Waiting for you to approve a command",
+                    ApprovalKind::Edit => "Waiting for you to approve an edit",
+                    ApprovalKind::Fetch => "Waiting for you to approve a fetch",
+                    ApprovalKind::Tool => "Waiting for you to approve a tool",
+                }
             }
             .to_string()
         })
@@ -639,7 +689,7 @@ impl Approver {
                 }
                 pending.acted_on = Some(request.clone());
                 pending.last_sent = Some(now);
-                step.keys = Some(modes.key_for(key));
+                step.keys = Some(request.shortcut.unwrap_or_else(|| modes.key_for(key)));
             }
             Phase::Pressed(at) if now.duration_since(at) >= pace.answer_grace => {
                 // Enter changed nothing: the client did not take the answer.
@@ -733,9 +783,23 @@ impl Approver {
             branch: branch.as_deref(),
         };
         // Every way the rows may join is read: one that reaches the floor is enough.
+        // Shortcut cues (e.g. Antigravity subagent `ctrl+k`) infer kind heuristically
+        // from cue prose, so check them against Command, Edit, and Tool floors alike.
         let floor = std::iter::once(&request.summary)
             .chain(&request.readings)
-            .find_map(|text| hard_floor_with(kind, text, &floor_facts));
+            .find_map(|text| {
+                if request.shortcut.is_some() {
+                    [
+                        ApprovalActionKind::Command,
+                        ApprovalActionKind::Edit,
+                        ApprovalActionKind::Tool,
+                    ]
+                    .into_iter()
+                    .find_map(|k| hard_floor_with(k, text, &floor_facts))
+                } else {
+                    hard_floor_with(kind, text, &floor_facts)
+                }
+            });
         let (phase, judge) = match (self.mode, floor) {
             (ApprovalMode::Off, _) => {
                 record.rationale = Some("Auto-approval is off.".into());
@@ -754,6 +818,22 @@ impl Approver {
             (_, Some(reason)) => {
                 record.rationale = Some(format!("Vapor's fixed rules: {reason}"));
                 (Phase::Escalated, None)
+            }
+            (ApprovalMode::Auto, None)
+                if self.fast_allow
+                    && request.shortcut.is_none()
+                    && std::iter::once(&request.summary)
+                        .chain(&request.readings)
+                        .all(|text| {
+                            fast_allow_for_oversight(kind, text, &floor_facts, self.oversight)
+                                .is_some()
+                        }) =>
+            {
+                let reason =
+                    fast_allow_for_oversight(kind, &request.summary, &floor_facts, self.oversight)
+                        .unwrap_or("Safe workspace action.");
+                record.rationale = Some(format!("Vapor fast-allow: {reason}"));
+                (Phase::Approving, None)
             }
             _ => {
                 let tail = redact_secrets(&screen_tail());
@@ -842,6 +922,7 @@ mod tests {
             choice_count: 3,
             unclear: None,
             readings: Vec::new(),
+            shortcut: None,
         }
     }
 
@@ -1210,7 +1291,7 @@ mod tests {
         assert_eq!(done.state, ApprovalState::Withdrawn);
         // Approved, but the client exited before the screen settled for the key.
         let (mut rig, r) = approved_rig();
-        assert_eq!(rig.at(20, Some(&r), None).keys, None);
+        assert_eq!(rig.at(10, Some(&r), None).keys, None);
         let done = rig
             .approver
             .client_exited(1_001, LastScreen::Prompt)
@@ -1249,8 +1330,8 @@ mod tests {
                 .is_none()
         );
         // spec[verify approval-request.reread]
-        assert_eq!(rig.at(20, Some(&r), None).keys, None);
-        assert_eq!(rig.at(40, Some(&r), None).keys, Some(&b"\r"[..]));
+        assert_eq!(rig.at(10, Some(&r), None).keys, None);
+        assert_eq!(rig.at(15, Some(&r), None).keys, Some(&b"\r"[..]));
         // Enter is never sent twice for the same screen.
         assert_eq!(rig.at(900, Some(&r), None).keys, None);
         // Gone from the screen, it waits until the client shows it moved on.
@@ -1341,8 +1422,8 @@ mod tests {
         assert_eq!(rig.at(400, Some(&r), None).keys, Some(&b"\x1b[A"[..]));
         let moved = request("cargo test", 0);
         assert_eq!(rig.at(500, Some(&moved), None).keys, None);
-        assert_eq!(rig.at(520, Some(&moved), None).keys, None);
-        assert_eq!(rig.at(540, Some(&moved), None).keys, Some(&b"\r"[..]));
+        assert_eq!(rig.at(510, Some(&moved), None).keys, None);
+        assert_eq!(rig.at(515, Some(&moved), None).keys, Some(&b"\r"[..]));
     }
 
     #[test]
@@ -1696,5 +1777,87 @@ mod tests {
         let stuck = rig.at(400 + 3_500, Some(&r), None);
         assert_eq!(stuck.records[0].state, ApprovalState::Escalated);
         assert!(rig.approver.waiting_on_person().is_some());
+    }
+
+    #[test]
+    fn fast_allow_approves_safe_workspace_commands_without_a_judge() {
+        let mut rig = Rig::new(ApprovalMode::Auto);
+        rig.approver = rig.approver.with_fast_allow(true);
+        let safe = request("cargo test -p vapor-vt", 0);
+        let open = rig.at(0, Some(&safe), None);
+        assert!(open.judge.is_none(), "Layer 0 must skip judge");
+        assert!(rig.approver.engaged());
+        assert_eq!(rig.approver.waiting_on_person(), None);
+        let confirm = rig.at(20, Some(&safe), None);
+        assert_eq!(confirm.keys, Some(&b"\r"[..]));
+        // Floor commands still escalate immediately even when fast_allow is enabled.
+        let mut rig_floor = Rig::new(ApprovalMode::Auto);
+        rig_floor.approver = rig_floor.approver.with_fast_allow(true);
+        let danger = request("rm -rf ~", 0);
+        let esc = rig_floor.at(0, Some(&danger), None);
+        assert!(esc.judge.is_none());
+        assert_eq!(esc.records[1].state, ApprovalState::Escalated);
+    }
+
+    #[test]
+    fn subagent_ctrl_k_shortcut_runs_through_the_approver_and_sends_ctrl_k() {
+        let mut rig = Rig::new(ApprovalMode::Auto);
+        rig.approver = rig.approver.with_fast_allow(true);
+        let mut subagent = request("subagent-1 needs approval for curl https://example.com", 0);
+        subagent.shortcut = Some(b"\x0b");
+        let open = rig.at(0, Some(&subagent), None);
+        let id = open
+            .judge
+            .expect("subagent cue goes through approver judge")
+            .0;
+        rig.approver.judged(
+            &id,
+            Ok((
+                Verdict::Approve {
+                    rationale: "Safe subagent fetch.".into(),
+                },
+                judge(),
+            )),
+            1_001,
+        );
+        let confirm = rig.at(20, Some(&subagent), None);
+        assert_eq!(confirm.keys, Some(&b"\x0b"[..]));
+
+        // A subagent cue mentioning a file alongside a dangerous command must hit the
+        // Command hard floor and escalate immediately rather than calling a judge.
+        let mut danger_rig = Rig::new(ApprovalMode::Auto);
+        let mut danger = request("subagent-1 needs approval for edit file then rm -rf ~", 0);
+        danger.kind = ApprovalKind::Edit;
+        danger.shortcut = Some(b"\x0b");
+        let esc = danger_rig.at(0, Some(&danger), None);
+        assert!(esc.judge.is_none());
+        assert_eq!(esc.records[1].state, ApprovalState::Escalated);
+    }
+
+    #[test]
+    fn approvals_extra_fields_are_honored_and_noted_by_seeding() {
+        use vapor_core::settings::{TodayApprovals, TodayConfig, from_today};
+        let json = r#"{
+            "mode": "auto",
+            "fast_allow": false,
+            "local_ml": false,
+            "elevated_judges": [{"provider": "claude", "model": "opus"}]
+        }"#;
+        let (settings, problems) = ApprovalSettings::resolve(Some(Ok(json)), None);
+        assert!(problems.is_empty(), "{problems:?}");
+        assert!(!settings.fast_allow);
+        assert!(!settings.judges.local_ml);
+        assert_eq!(settings.judges.elevated_judges.len(), 1);
+        assert_eq!(settings.judges.elevated_judges[0].model, "opus");
+
+        let parsed: TodayApprovals = serde_json::from_str(json).unwrap();
+        let seeded = from_today(&TodayConfig {
+            approvals: Some(Ok(&parsed)),
+            ..TodayConfig::default()
+        });
+        let fields: Vec<&str> = seeded.notes.iter().map(|n| n.field.as_str()).collect();
+        assert!(fields.contains(&"fast_allow"), "{fields:?}");
+        assert!(fields.contains(&"local_ml"), "{fields:?}");
+        assert!(fields.contains(&"elevated_judges"), "{fields:?}");
     }
 }
