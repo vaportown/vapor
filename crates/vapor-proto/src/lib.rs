@@ -8,6 +8,7 @@ pub mod chapters;
 pub mod dispatch;
 pub mod field_evidence;
 pub mod field_memory;
+pub mod fuel_views;
 pub mod messaging_shepherd;
 pub mod missions;
 pub mod pool_governor;

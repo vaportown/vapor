@@ -36,6 +36,7 @@ pub mod sqlite_alloc;
 pub use events::{Deadline, EventFilter, SystemClock, WaitClock};
 pub use offers::{MAX_PACKAGE_BYTES, SignedPackage, SignedPluginOffer, verify_package_publisher};
 pub use plugins::{FIRST_PARTY_PUBLISHER, RegistryPreview};
+pub mod fuel_views;
 pub mod plugins;
 pub mod scrub;
 mod search_source;
@@ -177,6 +178,7 @@ fn migrate(conn: &SqliteConn) -> Result<bool, String> {
     conn.exec_batch(include_str!("session_views.sql"))?;
     conn.exec_batch(include_str!("missions.sql"))?;
     missions::migrate_price_basis(conn)?;
+    conn.exec_batch(include_str!("fuel_views.sql"))?;
     conn.exec_batch(include_str!("events.sql"))?;
     conn.exec_batch(include_str!("triggers.sql"))?;
     conn.exec_batch(include_str!("landings.sql"))?;
@@ -209,9 +211,9 @@ mod template {
             .get_or_init(|| {
                 let empty = SqliteConn::open_in_memory()?;
                 let fts5_enabled = migrate(&empty)?;
-                // The event log's identity is made once per database: no copy may
-                // share the template's.
-                empty.execute("DELETE FROM _vapor_meta WHERE key='events_log_id'", &[])?;
+                // Paired-view tables live in the primary database. Each restored copy
+                // still opens its own witness and initializes a distinct authority.
+                empty.exec_batch(super::session_views::PAIRED_SCHEMA)?;
                 Ok(Mutex::new((empty, fts5_enabled)))
             })
             .as_ref()
@@ -222,7 +224,15 @@ mod template {
         let conn = conn.copy_from(&template.0)?;
         let fts5_enabled = template.1;
         drop(template);
-        conn.exec_batch(include_str!("events.sql"))?;
+        // Each new database gets its own event identity. The copied store already
+        // contains the tables and indexes created by the production migration.
+        let updated = conn.execute(
+            "UPDATE _vapor_meta SET value=lower(hex(randomblob(16))) WHERE key='events_log_id'",
+            &[],
+        )?;
+        if updated != 1 {
+            return Err("New store template is missing its event log identity".into());
+        }
         Ok(VaporStore::with_conn(conn, device_id, fts5_enabled))
     }
 

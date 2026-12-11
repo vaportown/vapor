@@ -300,7 +300,10 @@ async fn refuse_view_reader(req: Request, next: Next) -> Response {
         v.to_str()
             .ok()
             .and_then(|s| s.strip_prefix("Bearer "))
-            .is_some_and(vapor_proto::session_views::reader_credential)
+            .is_some_and(|v| {
+                vapor_proto::session_views::reader_credential(v)
+                    || vapor_proto::fuel_views::fuel_credential(v)
+            })
     }) {
         return StatusCode::FORBIDDEN.into_response();
     }

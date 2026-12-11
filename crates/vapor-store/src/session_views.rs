@@ -15,6 +15,24 @@ const VALID_EPOCH: &str = "SELECT 1 FROM _vapor_view_epoch e JOIN view_witness.s
 
 /// The witness contains just a random stamp, outside the product database. Both databases
 /// must corroborate every authority change; a torn multi-database WAL commit fails closed.
+pub(super) const PAIRED_SCHEMA: &str = include_str!("session_views/paired.sql");
+
+fn fresh_file_witness(conn: &SqliteConn) -> Result<bool, String> {
+    if conn.query("PRAGMA view_witness.user_version", &[])?[0].get_i64(0) != 0 {
+        return Err("unsupported session view witness version".into());
+    }
+    match conn.query("PRAGMA view_witness.application_id", &[])?[0].get_i64(0) {
+        1448302130 => Ok(false),
+        0 if conn
+            .query("SELECT name FROM view_witness.sqlite_schema LIMIT 1", &[])?
+            .is_empty() =>
+        {
+            Ok(true)
+        }
+        _ => Err("unrecognized session view witness".into()),
+    }
+}
+
 pub(super) fn open_authority(conn: &SqliteConn) -> Result<(), String> {
     let database = conn
         .query("PRAGMA database_list", &[])?
@@ -22,7 +40,8 @@ pub(super) fn open_authority(conn: &SqliteConn) -> Result<(), String> {
         .find(|r| r.get_string(1) == "main")
         .ok_or("main database missing")?
         .get_string(2);
-    let target = if database.is_empty() {
+    let anonymous = database.is_empty();
+    let target = if anonymous {
         ":memory:".to_string()
     } else {
         let path = std::path::PathBuf::from(format!("{database}.session-views"));
@@ -37,31 +56,31 @@ pub(super) fn open_authority(conn: &SqliteConn) -> Result<(), String> {
     conn.execute("ATTACH DATABASE ?1 AS view_witness", &[target.into()])?;
     const INITIALIZE_WITNESS: &str = "PRAGMA view_witness.application_id=1448302130;
               CREATE TABLE view_witness.session_view_witness_v1(slot INTEGER PRIMARY KEY CHECK(slot=1),stamp TEXT NOT NULL);";
-    const RESET_AUTHORITY: &str = "DELETE FROM _vapor_view_grants; DELETE FROM _vapor_view_sources;
-                INSERT OR REPLACE INTO _vapor_view_epoch VALUES(1,lower(hex(randomblob(16))));
+    const RESET_EPOCH: &str = "INSERT OR REPLACE INTO _vapor_view_epoch VALUES(1,lower(hex(randomblob(16))));
                 INSERT OR REPLACE INTO view_witness.session_view_witness_v1 SELECT * FROM _vapor_view_epoch;";
     const ADVANCE_WITNESS: &str = "CREATE TEMP TRIGGER vapor_session_view_witness AFTER UPDATE OF stamp ON main._vapor_view_epoch BEGIN
              UPDATE session_view_witness_v1 SET stamp=NEW.stamp WHERE slot=1 AND stamp=OLD.stamp;
           END;";
     conn.with_tx(|tx| {
-        tx.exec_batch(include_str!("session_views/paired.sql"))?;
-        if tx.query("PRAGMA view_witness.user_version", &[])?[0].get_i64(0) != 0 {
-            return Err("unsupported session view witness version".into());
-        }
-        let id = tx.query("PRAGMA view_witness.application_id", &[])?[0].get_i64(0);
-        if id == 0
-            && tx
-                .query("SELECT name FROM view_witness.sqlite_schema LIMIT 1", &[])?
-                .is_empty()
-        {
+        tx.exec_batch(PAIRED_SCHEMA)?;
+        // ATTACH ':memory:' creates a private, empty witness for this connection.
+        let fresh = anonymous || fresh_file_witness(tx)?;
+        if fresh {
             tx.exec_batch(INITIALIZE_WITNESS)?;
-        } else if id != 1448302130 {
-            return Err("unrecognized session view witness".into());
         }
-        if tx.query(VALID_EPOCH, &[])?.is_empty() {
+        if fresh || tx.query(VALID_EPOCH, &[])?.is_empty() {
             // This is also how a fresh database, a missing witness or an interrupted commit
             // recovers. Forget both prepared and accepted interests before issuing new grants.
-            tx.exec_batch(RESET_AUTHORITY)?;
+            // On an empty store there is nothing to revoke. Preparing these
+            // deletions also compiles all dependent member and Fuel triggers.
+            let has_state = !tx.query(
+                "SELECT 1 WHERE EXISTS(SELECT 1 FROM _vapor_view_grants) OR EXISTS(SELECT 1 FROM _vapor_view_sources)",
+                &[],
+            )?.is_empty();
+            if has_state {
+                tx.exec_batch("DELETE FROM _vapor_view_grants; DELETE FROM _vapor_view_sources;")?;
+            }
+            tx.exec_batch(RESET_EPOCH)?;
         }
         tx.exec_batch(ADVANCE_WITNESS)?;
         Ok(())
@@ -74,7 +93,7 @@ pub(super) fn checked_epoch(conn: &SqliteConn) -> Result<bool, String> {
 fn text_key(text: &str, max: usize) -> bool {
     !text.trim().is_empty() && text.len() <= max && !text.chars().any(char::is_control)
 }
-fn reader_hash(token: &str) -> String {
+pub(super) fn reader_hash(token: &str) -> String {
     hex_encode(&Sha256::digest(token.as_bytes()))
 }
 fn mode_label(mode: SessionViewMode) -> &'static str {
@@ -498,7 +517,10 @@ fn project_members(
     })
 }
 
-fn displayable(text: &str, check: &super::forum_quotes::TextCheck<'_>) -> Result<bool, String> {
+pub(super) fn displayable(
+    text: &str,
+    check: &super::forum_quotes::TextCheck<'_>,
+) -> Result<bool, String> {
     Ok(super::scrub_text_secrets(text).1 == 0 && check(text)?)
 }
 
