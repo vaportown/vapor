@@ -131,6 +131,275 @@ pub trait Forge: Send + Sync {
     /// Withdraws the queued merge of `pr`. An `Err` leaves it unknown whether a
     /// merge is queued.
     fn recall_merge<'a>(&'a self, repo: &'a str, pr: u64) -> ForgeFuture<'a, ()>;
+
+    /// URL-aware variants allow multi-forge implementations (GitHub/GHE, GitLab,
+    /// Bitbucket, Forgejo/Gitea, Azure DevOps) to dispatch on the canonical URL
+    /// while keeping GitHub-only test doubles simple.
+    fn pr_for_url<'a>(&'a self, _url: &'a str, repo: &'a str, pr: u64) -> ForgeFuture<'a, PrView> {
+        self.pr(repo, pr)
+    }
+    fn checks_for_url<'a>(
+        &'a self,
+        _url: &'a str,
+        repo: &'a str,
+        pr: u64,
+    ) -> ForgeFuture<'a, Vec<Check>> {
+        self.checks(repo, pr)
+    }
+    fn required_for_url<'a>(
+        &'a self,
+        _url: &'a str,
+        repo: &'a str,
+        pr: u64,
+    ) -> ForgeFuture<'a, Vec<String>> {
+        self.required(repo, pr)
+    }
+    fn queue_merge_for_url<'a>(
+        &'a self,
+        _url: &'a str,
+        repo: &'a str,
+        pr: u64,
+        sha: &'a str,
+    ) -> MergeFuture<'a> {
+        self.queue_merge(repo, pr, sha)
+    }
+    fn recall_merge_for_url<'a>(
+        &'a self,
+        _url: &'a str,
+        repo: &'a str,
+        pr: u64,
+    ) -> ForgeFuture<'a, ()> {
+        self.recall_merge(repo, pr)
+    }
+    fn run_head_for_url<'a>(
+        &'a self,
+        _url: &'a str,
+        repo: &'a str,
+        run: u64,
+    ) -> ForgeFuture<'a, String> {
+        self.run_head(repo, run)
+    }
+    fn failed_log_for_url<'a>(
+        &'a self,
+        _url: &'a str,
+        repo: &'a str,
+        job: u64,
+    ) -> ForgeFuture<'a, String> {
+        self.failed_log(repo, job)
+    }
+}
+
+/// Extracts a custom GitHub Enterprise hostname from a canonical GitHub URL,
+/// returning `None` for public `github.com` or non-GitHub URLs.
+fn ghe_host_for_url(url: &str) -> Option<String> {
+    let parsed = vapor_core::forge::parse_change_request_url(url, None).ok()?;
+    if parsed.forge == vapor_proto::ForgeKind::GitHub
+        && !parsed.host.eq_ignore_ascii_case("github.com")
+    {
+        Some(parsed.host)
+    } else {
+        None
+    }
+}
+
+/// Multi-forge landing implementation routing GitHub/GHE through [`GhForge`] and
+/// GitLab, Bitbucket, Forgejo/Gitea/Codeberg, Azure DevOps, SourceHut, Gerrit,
+/// Phabricator/Phorge, Tangled, and AWS CodeCommit through [`crate::forge_client`].
+#[derive(Debug, Default, Clone, Copy)]
+pub struct MultiForgeLanding;
+
+impl Forge for MultiForgeLanding {
+    fn pr<'a>(&'a self, repo: &'a str, pr: u64) -> ForgeFuture<'a, PrView> {
+        GhForge.pr(repo, pr)
+    }
+    fn checks<'a>(&'a self, repo: &'a str, pr: u64) -> ForgeFuture<'a, Vec<Check>> {
+        GhForge.checks(repo, pr)
+    }
+    fn required<'a>(&'a self, repo: &'a str, pr: u64) -> ForgeFuture<'a, Vec<String>> {
+        GhForge.required(repo, pr)
+    }
+    fn run_head<'a>(&'a self, repo: &'a str, run: u64) -> ForgeFuture<'a, String> {
+        GhForge.run_head(repo, run)
+    }
+    fn failed_log<'a>(&'a self, repo: &'a str, job: u64) -> ForgeFuture<'a, String> {
+        GhForge.failed_log(repo, job)
+    }
+    fn queue_merge<'a>(&'a self, repo: &'a str, pr: u64, sha: &'a str) -> MergeFuture<'a> {
+        GhForge.queue_merge(repo, pr, sha)
+    }
+    fn recall_merge<'a>(&'a self, repo: &'a str, pr: u64) -> ForgeFuture<'a, ()> {
+        GhForge.recall_merge(repo, pr)
+    }
+
+    fn pr_for_url<'a>(&'a self, url: &'a str, repo: &'a str, pr: u64) -> ForgeFuture<'a, PrView> {
+        if let Ok(parsed) = vapor_core::forge::parse_change_request_url(url, None) {
+            if parsed.forge != vapor_proto::ForgeKind::GitHub {
+                return Box::pin(async move {
+                    crate::forge_client::non_github_landing_pr(
+                        parsed.forge,
+                        &parsed.host,
+                        &parsed.repo,
+                        parsed.number,
+                    )
+                    .await
+                });
+            }
+            if !parsed.host.eq_ignore_ascii_case("github.com") {
+                return Box::pin(async move {
+                    GhForge::pr_on_host(Some(&parsed.host), &parsed.repo, parsed.number).await
+                });
+            }
+        }
+        GhForge.pr(repo, pr)
+    }
+
+    fn checks_for_url<'a>(
+        &'a self,
+        url: &'a str,
+        repo: &'a str,
+        pr: u64,
+    ) -> ForgeFuture<'a, Vec<Check>> {
+        if let Ok(parsed) = vapor_core::forge::parse_change_request_url(url, None) {
+            if parsed.forge != vapor_proto::ForgeKind::GitHub {
+                return Box::pin(async move {
+                    crate::forge_client::non_github_landing_checks(
+                        parsed.forge,
+                        &parsed.host,
+                        &parsed.repo,
+                        parsed.number,
+                    )
+                    .await
+                });
+            }
+            if !parsed.host.eq_ignore_ascii_case("github.com") {
+                return Box::pin(async move {
+                    GhForge::checks_on_host(Some(&parsed.host), &parsed.repo, parsed.number).await
+                });
+            }
+        }
+        GhForge.checks(repo, pr)
+    }
+
+    fn required_for_url<'a>(
+        &'a self,
+        url: &'a str,
+        repo: &'a str,
+        pr: u64,
+    ) -> ForgeFuture<'a, Vec<String>> {
+        if let Ok(parsed) = vapor_core::forge::parse_change_request_url(url, None) {
+            if parsed.forge != vapor_proto::ForgeKind::GitHub {
+                return Box::pin(async { Ok(Vec::new()) });
+            }
+            if !parsed.host.eq_ignore_ascii_case("github.com") {
+                return Box::pin(async move {
+                    GhForge::required_on_host(Some(&parsed.host), &parsed.repo, parsed.number).await
+                });
+            }
+        }
+        GhForge.required(repo, pr)
+    }
+
+    fn run_head_for_url<'a>(
+        &'a self,
+        url: &'a str,
+        repo: &'a str,
+        run: u64,
+    ) -> ForgeFuture<'a, String> {
+        if let Some(host) = ghe_host_for_url(url) {
+            let repo = repo.to_owned();
+            return Box::pin(
+                async move { GhForge::run_head_on_host(Some(&host), &repo, run).await },
+            );
+        }
+        GhForge.run_head(repo, run)
+    }
+
+    fn failed_log_for_url<'a>(
+        &'a self,
+        url: &'a str,
+        repo: &'a str,
+        job: u64,
+    ) -> ForgeFuture<'a, String> {
+        if let Some(host) = ghe_host_for_url(url) {
+            let repo = repo.to_owned();
+            return Box::pin(
+                async move { GhForge::failed_log_on_host(Some(&host), &repo, job).await },
+            );
+        }
+        GhForge.failed_log(repo, job)
+    }
+
+    fn queue_merge_for_url<'a>(
+        &'a self,
+        url: &'a str,
+        repo: &'a str,
+        pr: u64,
+        sha: &'a str,
+    ) -> MergeFuture<'a> {
+        if let Ok(parsed) = vapor_core::forge::parse_change_request_url(url, None) {
+            if parsed.forge != vapor_proto::ForgeKind::GitHub {
+                let sha = sha.to_owned();
+                return Box::pin(async move {
+                    crate::forge_client::non_github_queue_merge(
+                        parsed.forge,
+                        &parsed.host,
+                        &parsed.repo,
+                        parsed.number,
+                        &sha,
+                    )
+                    .await
+                    .map_err(|(refused, reason)| {
+                        if refused {
+                            MergeFailure::Refused(reason)
+                        } else {
+                            MergeFailure::Unanswered(reason)
+                        }
+                    })
+                });
+            }
+            if !parsed.host.eq_ignore_ascii_case("github.com") {
+                let sha = sha.to_owned();
+                return Box::pin(async move {
+                    GhForge::queue_merge_on_host(
+                        Some(&parsed.host),
+                        &parsed.repo,
+                        parsed.number,
+                        &sha,
+                    )
+                    .await
+                });
+            }
+        }
+        GhForge.queue_merge(repo, pr, sha)
+    }
+
+    fn recall_merge_for_url<'a>(
+        &'a self,
+        url: &'a str,
+        repo: &'a str,
+        pr: u64,
+    ) -> ForgeFuture<'a, ()> {
+        if let Ok(parsed) = vapor_core::forge::parse_change_request_url(url, None) {
+            if parsed.forge != vapor_proto::ForgeKind::GitHub {
+                return Box::pin(async move {
+                    crate::forge_client::non_github_recall_merge(
+                        parsed.forge,
+                        &parsed.host,
+                        &parsed.repo,
+                        parsed.number,
+                    )
+                    .await
+                });
+            }
+            if !parsed.host.eq_ignore_ascii_case("github.com") {
+                return Box::pin(async move {
+                    GhForge::recall_merge_on_host(Some(&parsed.host), &parsed.repo, parsed.number)
+                        .await
+                });
+            }
+        }
+        GhForge.recall_merge(repo, pr)
+    }
 }
 
 /// GitHub, through the `gh` command the person is signed in to.
@@ -169,10 +438,14 @@ fn gh_failure(out: &ProcessOutput) -> String {
     }
 }
 
-/// Runs `gh` with `args` as its argument list and returns what it printed,
-/// whatever its exit status. The call is stopped, with everything it started,
-/// after [`GH_SECS`].
-async fn gh(args: &[&str], keep: Keep) -> Result<ProcessOutput, String> {
+/// Runs `gh` with `args` as its argument list (setting `GH_HOST` for custom
+/// GitHub Enterprise hosts) and returns what it printed, whatever its exit status.
+/// The call is stopped, with everything it started, after [`GH_SECS`].
+async fn gh_on_host(
+    host: Option<&str>,
+    args: &[&str],
+    keep: Keep,
+) -> Result<ProcessOutput, String> {
     let bin = find_gh().ok_or("the gh command is not installed where vapord can find it")?;
     let mut command = tokio::process::Command::new(bin);
     command
@@ -185,6 +458,9 @@ async fn gh(args: &[&str], keep: Keep) -> Result<ProcessOutput, String> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    if let Some(h) = host.filter(|h| !h.is_empty() && !h.eq_ignore_ascii_case("github.com")) {
+        command.env("GH_HOST", h);
+    }
     #[cfg(unix)]
     command.process_group(0);
     let mut child = command
@@ -198,9 +474,9 @@ async fn gh(args: &[&str], keep: Keep) -> Result<ProcessOutput, String> {
     }
 }
 
-/// Runs a `gh` call that prints JSON.
-async fn gh_json(args: &[&str]) -> Result<ProcessOutput, String> {
-    gh(args, Keep::Truncate(MAX_JSON)).await
+/// Runs a `gh` call that prints JSON on `host` (or default `github.com`).
+async fn gh_json_on_host(host: Option<&str>, args: &[&str]) -> Result<ProcessOutput, String> {
+    gh_on_host(host, args, Keep::Truncate(MAX_JSON)).await
 }
 
 fn json(text: &str, what: &str) -> Result<Value, String> {
@@ -393,92 +669,119 @@ fn recall_args<'a>(number: &'a str, repo: &'a str) -> [&'a str; 6] {
     ["pr", "merge", "--disable-auto", number, "-R", repo]
 }
 
+impl GhForge {
+    async fn pr_on_host(host: Option<&str>, repo: &str, pr: u64) -> Result<PrView, String> {
+        let out = gh_json_on_host(host, &pr_args(&pr.to_string(), repo)).await?;
+        if out.stdout.trim().is_empty() {
+            return Err(gh_failure(&out));
+        }
+        parse_pr(&out.stdout, pr)
+    }
+
+    async fn checks_on_host(host: Option<&str>, repo: &str, pr: u64) -> Result<Vec<Check>, String> {
+        let out = gh_json_on_host(host, &checks_args(&pr.to_string(), repo)).await?;
+        parse_checks(&out.stdout, &out.stderr)
+    }
+
+    async fn required_on_host(
+        host: Option<&str>,
+        repo: &str,
+        pr: u64,
+    ) -> Result<Vec<String>, String> {
+        let out = gh_json_on_host(host, &required_args(&pr.to_string(), repo)).await?;
+        parse_required(&out.stdout, &out.stderr)
+    }
+
+    async fn run_head_on_host(host: Option<&str>, repo: &str, run: u64) -> Result<String, String> {
+        let out = gh_json_on_host(host, &run_args(&run.to_string(), repo)).await?;
+        if out.stdout.trim().is_empty() {
+            return Err(gh_failure(&out));
+        }
+        parse_run_head(&out.stdout)
+    }
+
+    async fn failed_log_on_host(
+        host: Option<&str>,
+        repo: &str,
+        job: u64,
+    ) -> Result<String, String> {
+        let job = job.to_string();
+        let keep = Keep::Tail(LOG_READ);
+        if let Ok(out) = gh_on_host(host, &log_args(&job, repo), keep).await
+            && out.status.success()
+            && !out.stdout.trim().is_empty()
+        {
+            return Ok(out.stdout);
+        }
+        let path = format!("repos/{repo}/actions/jobs/{job}/logs");
+        let out = gh_on_host(host, &log_api_args(&path), keep).await?;
+        if !out.status.success() || out.stdout.trim().is_empty() {
+            return Err(gh_failure(&out));
+        }
+        Ok(out.stdout)
+    }
+
+    async fn queue_merge_on_host(
+        host: Option<&str>,
+        repo: &str,
+        pr: u64,
+        sha: &str,
+    ) -> Result<(), MergeFailure> {
+        if !valid_repo(repo) || !valid_sha(sha) || pr == 0 {
+            let reason = "the merge names no pull request and commit gh can take";
+            return Err(MergeFailure::Refused(reason.into()));
+        }
+        let number = pr.to_string();
+        let out = gh_json_on_host(host, &merge_args(&number, repo, sha))
+            .await
+            .map_err(MergeFailure::Unanswered)?;
+        if out.status.success() {
+            Ok(())
+        } else {
+            Err(MergeFailure::Refused(gh_failure(&out)))
+        }
+    }
+
+    async fn recall_merge_on_host(host: Option<&str>, repo: &str, pr: u64) -> Result<(), String> {
+        if !valid_repo(repo) || pr == 0 {
+            return Err("the recall names no pull request gh can take".into());
+        }
+        let out = gh_json_on_host(host, &recall_args(&pr.to_string(), repo)).await?;
+        if out.status.success() {
+            Ok(())
+        } else {
+            Err(gh_failure(&out))
+        }
+    }
+}
+
 impl Forge for GhForge {
     fn pr<'a>(&'a self, repo: &'a str, pr: u64) -> ForgeFuture<'a, PrView> {
-        Box::pin(async move {
-            let out = gh_json(&pr_args(&pr.to_string(), repo)).await?;
-            if out.stdout.trim().is_empty() {
-                return Err(gh_failure(&out));
-            }
-            parse_pr(&out.stdout, pr)
-        })
+        Box::pin(async move { Self::pr_on_host(None, repo, pr).await })
     }
 
     fn checks<'a>(&'a self, repo: &'a str, pr: u64) -> ForgeFuture<'a, Vec<Check>> {
-        Box::pin(async move {
-            let out = gh_json(&checks_args(&pr.to_string(), repo)).await?;
-            parse_checks(&out.stdout, &out.stderr)
-        })
+        Box::pin(async move { Self::checks_on_host(None, repo, pr).await })
     }
 
     fn required<'a>(&'a self, repo: &'a str, pr: u64) -> ForgeFuture<'a, Vec<String>> {
-        Box::pin(async move {
-            let out = gh_json(&required_args(&pr.to_string(), repo)).await?;
-            parse_required(&out.stdout, &out.stderr)
-        })
+        Box::pin(async move { Self::required_on_host(None, repo, pr).await })
     }
 
     fn run_head<'a>(&'a self, repo: &'a str, run: u64) -> ForgeFuture<'a, String> {
-        Box::pin(async move {
-            let out = gh_json(&run_args(&run.to_string(), repo)).await?;
-            if out.stdout.trim().is_empty() {
-                return Err(gh_failure(&out));
-            }
-            parse_run_head(&out.stdout)
-        })
+        Box::pin(async move { Self::run_head_on_host(None, repo, run).await })
     }
 
     fn failed_log<'a>(&'a self, repo: &'a str, job: u64) -> ForgeFuture<'a, String> {
-        Box::pin(async move {
-            let job = job.to_string();
-            let keep = Keep::Tail(LOG_READ);
-            if let Ok(out) = gh(&log_args(&job, repo), keep).await
-                && out.status.success()
-                && !out.stdout.trim().is_empty()
-            {
-                return Ok(out.stdout);
-            }
-            let path = format!("repos/{repo}/actions/jobs/{job}/logs");
-            let out = gh(&log_api_args(&path), keep).await?;
-            if !out.status.success() || out.stdout.trim().is_empty() {
-                return Err(gh_failure(&out));
-            }
-            Ok(out.stdout)
-        })
+        Box::pin(async move { Self::failed_log_on_host(None, repo, job).await })
     }
 
     fn queue_merge<'a>(&'a self, repo: &'a str, pr: u64, sha: &'a str) -> MergeFuture<'a> {
-        Box::pin(async move {
-            if !valid_repo(repo) || !valid_sha(sha) || pr == 0 {
-                let reason = "the merge names no pull request and commit gh can take";
-                return Err(MergeFailure::Refused(reason.into()));
-            }
-            let number = pr.to_string();
-            // Only an exit status is an answer. A `gh` that timed out may have
-            // reached the forge before it was stopped.
-            let out = gh_json(&merge_args(&number, repo, sha))
-                .await
-                .map_err(MergeFailure::Unanswered)?;
-            if out.status.success() {
-                Ok(())
-            } else {
-                Err(MergeFailure::Refused(gh_failure(&out)))
-            }
-        })
+        Box::pin(async move { Self::queue_merge_on_host(None, repo, pr, sha).await })
     }
 
     fn recall_merge<'a>(&'a self, repo: &'a str, pr: u64) -> ForgeFuture<'a, ()> {
-        Box::pin(async move {
-            if !valid_repo(repo) || pr == 0 {
-                return Err("the recall names no pull request gh can take".into());
-            }
-            let out = gh_json(&recall_args(&pr.to_string(), repo)).await?;
-            if out.status.success() {
-                Ok(())
-            } else {
-                Err(gh_failure(&out))
-            }
-        })
+        Box::pin(async move { Self::recall_merge_on_host(None, repo, pr).await })
     }
 }
 
@@ -525,7 +828,7 @@ impl LandingNotes {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
-            .unwrap_or_else(|| Arc::new(GhForge))
+            .unwrap_or_else(|| Arc::new(MultiForgeLanding))
     }
 
     fn busy(&self) -> std::sync::MutexGuard<'_, HashSet<String>> {
@@ -668,9 +971,9 @@ fn record(row: &LandingRow) -> LandingRecord {
 /// that had just merged. Merged is merged, no queued merge is recalled, and
 /// anything else, an unreadable pull request included, is a failed recall. Two
 /// `gh` calls, each within [`GH_SECS`], and every outcome ends the landing.
-async fn recall(forge: &dyn Forge, repo: &str, pr: u64) -> MergeRecall {
-    let asked = forge.recall_merge(repo, pr).await;
-    let view = forge.pr(repo, pr).await;
+async fn recall(forge: &dyn Forge, url: &str, repo: &str, pr: u64) -> MergeRecall {
+    let asked = forge.recall_merge_for_url(url, repo, pr).await;
+    let view = forge.pr_for_url(url, repo, pr).await;
     match &view {
         Ok(view) if view.state == PrState::Merged => return MergeRecall::Merged,
         Ok(view) if !view.auto_merge => return MergeRecall::Recalled,
@@ -1195,12 +1498,13 @@ async fn observe(
     forge: &dyn Forge,
     notes: &LandingNotes,
     id: &str,
+    url: &str,
     repo: &str,
     pr: u64,
 ) -> Observation {
     let read = async {
-        let mut view = forge.pr(repo, pr).await?;
-        let checks = forge.checks(repo, pr).await?;
+        let mut view = forge.pr_for_url(url, repo, pr).await?;
+        let checks = forge.checks_for_url(url, repo, pr).await?;
         let known = notes
             .required()
             .get(id)
@@ -1209,7 +1513,7 @@ async fn observe(
         let required = match known {
             Some(names) => names,
             None => {
-                let names = forge.required(repo, pr).await?;
+                let names = forge.required_for_url(url, repo, pr).await?;
                 if !names.is_empty() {
                     let kept = (view.head_sha.clone(), names.clone());
                     notes.required().insert(id.to_owned(), kept);
@@ -1218,7 +1522,7 @@ async fn observe(
             }
         };
         if !checks.iter().any(|c| c.bucket.failed()) {
-            let again = forge.pr(repo, pr).await?;
+            let again = forge.pr_for_url(url, repo, pr).await?;
             if again.head_sha != view.head_sha {
                 return Err("the head commit moved while its checks were read".to_owned());
             }
@@ -1387,23 +1691,36 @@ impl DaemonState {
     /// or signed-out `gh` refuses the request while the agent that asked is in its
     /// turn and can watch the checks itself.
     pub async fn register_landing(&self, req: LandRequest) -> Result<LandResponse, LandError> {
-        if !valid_repo(&req.repo) {
-            return Err(LandError::Invalid(
-                "repo must be owner/name, as GitHub writes it".into(),
-            ));
-        }
         if req.pr == 0 || req.pr > MAX_PR {
             return Err(LandError::Invalid(
                 "pr must be a pull request number".into(),
             ));
         }
-        let repo = req.repo.to_ascii_lowercase();
-        let url = pr_url(&repo, req.pr);
-        if !req.url.is_empty() && !req.url.eq_ignore_ascii_case(&url) {
-            return Err(LandError::Invalid(format!(
-                "url must be {url}: a landing takes pull requests on github.com"
-            )));
-        }
+        let (repo, url) = if req.url.trim().is_empty() {
+            if !valid_repo(&req.repo) {
+                return Err(LandError::Invalid(
+                    "repo must be owner/name, as GitHub writes it".into(),
+                ));
+            }
+            let repo = req.repo.to_ascii_lowercase();
+            let url = pr_url(&repo, req.pr);
+            (repo, url)
+        } else {
+            let parsed = vapor_core::forge::parse_change_request_url(req.url.trim(), None)
+                .map_err(|_| {
+                    LandError::Invalid(format!(
+                        "url must be a valid supported forge change-request URL: {}",
+                        req.url
+                    ))
+                })?;
+            if parsed.number != req.pr || !parsed.repo.eq_ignore_ascii_case(req.repo.trim()) {
+                return Err(LandError::Invalid(format!(
+                    "url {} does not match repo {}#{}",
+                    parsed.url, req.repo, req.pr
+                )));
+            }
+            (parsed.repo, parsed.url)
+        };
         let (session, wrapper) = self
             .landing_session(&req)
             .ok_or(LandError::UnknownSession)?;
@@ -1414,12 +1731,12 @@ impl DaemonState {
         }
         let forge = self.landing_notes().forge();
         let wait = Duration::from_secs(REGISTER_SECS);
-        match tokio::time::timeout(wait, forge.pr(&repo, req.pr)).await {
+        match tokio::time::timeout(wait, forge.pr_for_url(&url, &repo, req.pr)).await {
             Ok(Ok(_)) => {}
             Ok(Err(reason)) => return Err(LandError::Forge(brief(&reason))),
             Err(_) => {
                 return Err(LandError::Forge(format!(
-                    "gh did not answer within {REGISTER_SECS} seconds"
+                    "the forge did not answer within {REGISTER_SECS} seconds"
                 )));
             }
         }
@@ -1598,10 +1915,20 @@ impl DaemonState {
             return None;
         }
         // A link can outlive the commit it was made for: the log has to be this head's.
-        if forge.run_head(&row.repo, run).await.ok()? != state.head_sha {
+        if forge
+            .run_head_for_url(&row.url, &row.repo, run)
+            .await
+            .ok()?
+            != state.head_sha
+        {
             return None;
         }
-        let tail = log_tail(&forge.failed_log(&row.repo, job).await.ok()?);
+        let tail = log_tail(
+            &forge
+                .failed_log_for_url(&row.url, &row.repo, job)
+                .await
+                .ok()?,
+        );
         if tail.is_empty() {
             return None;
         }
@@ -1643,7 +1970,10 @@ impl DaemonState {
                 Effect::QueueMerge { sha } => {
                     let db = self.vapor_store().map_err(|e| e.to_string())?;
                     db.landing_merge_sha(&row.id, Some(&sha))?;
-                    match forge.queue_merge(&row.repo, row.pr, &sha).await {
+                    match forge
+                        .queue_merge_for_url(&row.url, &row.repo, row.pr, &sha)
+                        .await
+                    {
                         Ok(()) => {
                             state.merge_queued = true;
                             merge_sha = Some(sha);
@@ -1679,7 +2009,7 @@ impl DaemonState {
                     undelivered |= !self.message_landing(row, &key, &text)?;
                 }
                 Effect::RecallMerge => {
-                    let outcome = recall(forge, &row.repo, row.pr).await;
+                    let outcome = recall(forge, &row.url, &row.repo, row.pr).await;
                     effects.extend(step(state, Observation::Recall(outcome), now));
                 }
                 Effect::Stop => {}
@@ -1717,7 +2047,7 @@ impl DaemonState {
         let mut seen = if due.cancel_requested.is_some() {
             Observation::Cancelled
         } else {
-            observe(forge, notes, id, &due.repo, due.pr).await
+            observe(forge, notes, id, &due.url, &due.repo, due.pr).await
         };
         // Read the row again: a registration during the read may have added a
         // session or asked to only watch, and the store decides both.
@@ -1735,7 +2065,7 @@ impl DaemonState {
             // A state this build cannot read is never acted on: the landing ends.
             // A cancel still keeps its promise about the merge the landing queued.
             if row.cancel_requested.is_some() && row.merge_sha.is_some() {
-                let outcome = recall(forge, &row.repo, row.pr).await;
+                let outcome = recall(forge, &row.url, &row.repo, row.pr).await;
                 eprintln!(
                     "vapord: landing {}#{}: cancelled with a state this build cannot read; its merge: {}",
                     row.repo,

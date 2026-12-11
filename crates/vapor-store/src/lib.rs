@@ -185,6 +185,7 @@ fn migrate(conn: &SqliteConn) -> Result<bool, String> {
     conn.exec_batch(include_str!("definitions.sql"))?;
     conn.exec_batch(include_str!("harness_health.sql"))?;
     conn.exec_batch(include_str!("shepherd.sql"))?;
+    shepherd::migrate(conn)?;
     facets::restore_older_client_records(conn)?;
     rewrite_queued_sent_forms(conn)?;
     let fts5_enabled = conn.exec_batch(FTS5_SQL).is_ok();
