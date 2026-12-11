@@ -36,8 +36,14 @@ ARCHIVE_SIZE_RE = re.compile(
 )
 
 
-def ceil_mib(value_mib: float, headroom_mib: float = 0.005, step_mib: float = 0.005) -> float:
+def ceil_mib(value_mib: float, headroom_mib: float = 0.05, step_mib: float = 0.25) -> float:
     """Round value_mib + headroom_mib up to the next multiple of step_mib."""
+    if not math.isfinite(value_mib) or value_mib < 0:
+        raise ValueError(f"value_mib must be finite and non-negative, got {value_mib!r}")
+    if not math.isfinite(headroom_mib) or headroom_mib < 0:
+        raise ValueError(f"headroom_mib must be finite and non-negative, got {headroom_mib!r}")
+    if not math.isfinite(step_mib) or step_mib <= 0:
+        raise ValueError(f"step_mib must be finite and positive, got {step_mib!r}")
     raw = value_mib + headroom_mib
     steps = math.ceil(raw / step_mib - 1e-12)
     return round(steps * step_mib, 3)
@@ -69,7 +75,8 @@ def apply_measurements(
     fast_metrics: dict[str, float],
     archive_sizes: dict[str, tuple[int, int]],
     *,
-    headroom_mib: float = 0.005,
+    headroom_mib: float = 0.05,
+    step_mib: float = 0.25,
     note_suffix: str | None = None,
     sync_all: bool = False,
 ) -> list[str]:
@@ -81,7 +88,7 @@ def apply_measurements(
             continue
         actual = fast_metrics[key]
         current = float(budgets[key]["max"])
-        target_max = ceil_mib(actual, headroom_mib=headroom_mib)
+        target_max = ceil_mib(actual, headroom_mib=headroom_mib, step_mib=step_mib)
         if actual > current or (sync_all and target_max != current):
             budgets[key]["max"] = target_max
             if note_suffix:
@@ -104,8 +111,8 @@ def apply_measurements(
         entry = release_targets[target]
         cur_image = float(entry["imageMiB"])
         cur_total = float(entry["executablesMiB"])
-        new_image = ceil_mib(image_mib, headroom_mib=headroom_mib)
-        new_total = ceil_mib(total_mib, headroom_mib=headroom_mib)
+        new_image = ceil_mib(image_mib, headroom_mib=headroom_mib, step_mib=step_mib)
+        new_total = ceil_mib(total_mib, headroom_mib=headroom_mib, step_mib=step_mib)
         updated = False
         if image_mib > cur_image or (sync_all and new_image != cur_image):
             entry["imageMiB"] = new_image
@@ -220,8 +227,19 @@ def main(argv: list[str]) -> int:
     parser.add_argument(
         "--headroom",
         type=float,
-        default=0.005,
-        help="Headroom in MiB added above measured sizes before rounding up (default 0.005)",
+        default=0.05,
+        help="Minimum headroom in MiB added above measured sizes before rounding up (default 0.05)",
+    )
+    parser.add_argument(
+        "--step",
+        type=float,
+        default=0.25,
+        help="Ceiling step size in MiB for PR updates (default 0.25)",
+    )
+    parser.add_argument(
+        "--release-ratchet",
+        action="store_true",
+        help="Ratchet ceilings tightly (0.01 MiB headroom and step, syncing all entries) for a release tag",
     )
     parser.add_argument("--note", default=None, help="Optional note sentence appended to raised entries")
     parser.add_argument(
@@ -231,6 +249,14 @@ def main(argv: list[str]) -> int:
     )
     parser.add_argument("--dry-run", action="store_true", help="Print planned updates without writing")
     args = parser.parse_args(argv)
+
+    headroom = 0.01 if args.release_ratchet else args.headroom
+    step = 0.01 if args.release_ratchet else args.step
+    sync_all = True if args.release_ratchet else args.sync_all
+    if not math.isfinite(headroom) or headroom < 0:
+        parser.error("--headroom must be finite and >= 0")
+    if not math.isfinite(step) or step <= 0:
+        parser.error("--step must be finite and > 0")
 
     run_id = args.run if args.run is not None else resolve_pr_run_id(args.repo, args.pr)
     fast_metrics, archive_sizes = fetch_run_measurements(args.repo, run_id)
@@ -243,9 +269,10 @@ def main(argv: list[str]) -> int:
         config,
         fast_metrics,
         archive_sizes,
-        headroom_mib=args.headroom,
+        headroom_mib=headroom,
+        step_mib=step,
         note_suffix=args.note,
-        sync_all=args.sync_all,
+        sync_all=sync_all,
     )
     if not changes:
         print(f"budgets.json already covers all measured sizes from run {run_id}.")
