@@ -65,11 +65,39 @@ pub enum ScreenClassification {
 /// Classifies a `VtScreen` for the given `ProviderKind`.
 #[must_use]
 pub fn classify(provider: ProviderKind, screen: &VtScreen) -> ScreenClassification {
+    if !settled(screen) {
+        return match provider {
+            ProviderKind::ClaudeCode => ScreenClassification::ClaudeCode(ClaudeCodeState::Unknown),
+            ProviderKind::Codex => ScreenClassification::Codex(CodexState::Unknown),
+            ProviderKind::Antigravity => {
+                ScreenClassification::Antigravity(AntigravityState::Unknown)
+            }
+        };
+    }
+    classify_lines(
+        provider,
+        &screen.visible_lines(),
+        Some(screen.cols()),
+        Some(screen.cursor()),
+    )
+}
+
+/// Classifies already-extracted visible screen lines for `provider`, avoiding repeated
+/// `VtScreen::visible_lines()` allocations when running multiple screen readers on one frame.
+#[must_use]
+pub fn classify_lines(
+    provider: ProviderKind,
+    lines: &[String],
+    columns: Option<usize>,
+    cursor: Option<(usize, usize)>,
+) -> ScreenClassification {
     match provider {
-        ProviderKind::ClaudeCode => ScreenClassification::ClaudeCode(classify_claude_code(screen)),
-        ProviderKind::Codex => ScreenClassification::Codex(classify_codex(screen)),
+        ProviderKind::ClaudeCode => {
+            ScreenClassification::ClaudeCode(claude_code_state(lines, columns, cursor))
+        }
+        ProviderKind::Codex => ScreenClassification::Codex(classify_codex_lines(lines)),
         ProviderKind::Antigravity => {
-            ScreenClassification::Antigravity(classify_antigravity(screen))
+            ScreenClassification::Antigravity(antigravity_state(lines, columns))
         }
     }
 }

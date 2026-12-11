@@ -635,6 +635,9 @@ pub struct StatusTracker {
     /// Something only the wrapper knows that outranks `base`: no account left to switch
     /// to, a question it declined to answer, a failure it stopped retrying.
     hold: Option<Status>,
+    /// When true, `hold` is already confirmed (for example a settled approval escalation)
+    /// and must be reported on the same tick without waiting out `needs_you_hold`.
+    hold_immediate: bool,
     desired: Option<Status>,
     desired_since: Instant,
     desired_since_secs: u64,
@@ -649,6 +652,7 @@ impl StatusTracker {
             needs_you_hold: pace.needs_you_hold,
             base: None,
             hold: None,
+            hold_immediate: false,
             desired: None,
             desired_since: now,
             desired_since_secs: 0,
@@ -666,6 +670,14 @@ impl StatusTracker {
     }
 
     pub fn set_hold(&mut self, status: Option<Status>) {
+        self.hold = status;
+        self.hold_immediate = false;
+    }
+
+    /// Sets a wrapper-owned hold that is already confirmed (such as an approval request
+    /// that Vapor explicitly escalated) and should be reported immediately with zero hold delay.
+    pub fn set_hold_immediate(&mut self, status: Option<Status>) {
+        self.hold_immediate = status.is_some();
         self.hold = status;
     }
 
@@ -713,7 +725,8 @@ impl StatusTracker {
                 self.desired_since = now;
                 return None;
             }
-            if now.duration_since(self.desired_since) < self.needs_you_hold {
+            let immediate = self.hold.is_some() && self.hold_immediate;
+            if !immediate && now.duration_since(self.desired_since) < self.needs_you_hold {
                 return None;
             }
         }
@@ -1908,6 +1921,15 @@ mod tests {
             status_event(tracker.poll(later, 6, false)),
             Some((SessionActivity::Idle, None))
         );
+
+        // An explicitly escalated approval reports NeedsYou immediately with 0 ms hold.
+        tracker.set_hold_immediate(Some(Status::needs_you(
+            AttentionKind::Permission,
+            "Waiting for you to approve a command",
+        )));
+        let (activity, attention) = status_event(tracker.poll(later, 7, false)).unwrap();
+        assert_eq!(activity, SessionActivity::NeedsYou);
+        assert_eq!(attention.unwrap().kind, AttentionKind::Permission);
     }
 
     #[test]
