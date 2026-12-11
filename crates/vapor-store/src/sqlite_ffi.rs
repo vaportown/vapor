@@ -326,6 +326,12 @@ pub fn error_for_tests(fault: Fault) -> String {
 }
 
 impl SqliteConn {
+    /// An open SQLite connection can keep reading an unlinked database on Unix.
+    /// Its private reader must retire when either of its named files is replaced.
+    pub(crate) fn view_files_current(&self) -> Result<bool, String> {
+        vapor_os::sqlite_files_current(&self.0, &[c"main", c"view_witness"]).map_err(text)
+    }
+
     pub fn read_snapshot(&self) -> Result<rusqlite::Transaction<'_>, String> {
         self.0.unchecked_transaction().map_err(text)
     }
@@ -381,14 +387,7 @@ impl SqliteConn {
             }
             dirs.create(parent).map_err(|e| e.to_string())?;
         }
-        let mut opts = std::fs::OpenOptions::new();
-        opts.read(true).write(true).create(true).truncate(false);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let file = opts.open(path).map_err(|e| e.to_string())?;
+        let file = Self::database_file(path)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -403,6 +402,16 @@ impl SqliteConn {
             )
             .map_err(text)?,
         )
+    }
+    pub(crate) fn database_file(path: &Path) -> Result<std::fs::File, String> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        opts.open(path).map_err(|e| e.to_string())
     }
     /// An independent local store can use the same initialized SQLite build, file
     /// permissions and connection settings as the daemon.

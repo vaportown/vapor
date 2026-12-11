@@ -37,6 +37,7 @@ pub use plugins::{FIRST_PARTY_PUBLISHER, RegistryPreview};
 pub mod plugins;
 pub mod scrub;
 mod search_source;
+pub mod session_views;
 pub use search_source::{
     SEARCH_LOG_CAP, SearchLogBounds, SearchSource, SearchSourceChange, SearchSourceChanges,
     StoreSearchDoc,
@@ -171,6 +172,7 @@ fn migrate(conn: &SqliteConn) -> Result<bool, String> {
     conn.exec_batch(SCHEMA_SQL)?;
     migrate_forum_clocks(conn)?;
     conn.exec_batch(include_str!("forum_quotes.sql"))?;
+    conn.exec_batch(include_str!("session_views.sql"))?;
     conn.exec_batch(include_str!("missions.sql"))?;
     missions::migrate_price_basis(conn)?;
     conn.exec_batch(include_str!("events.sql"))?;
@@ -714,6 +716,11 @@ impl VaporStore {
     }
 
     fn with_conn(conn: SqliteConn, device_id: &str, fts5_enabled: bool) -> Self {
+        // A missing/unusable view witness cannot grant access. The primary store still
+        // serves unrelated features if this optional local authority cannot open.
+        if session_views::open_authority(&conn).is_err() {
+            let _ = conn.exec_batch("DETACH DATABASE view_witness");
+        }
         Self {
             inner: Arc::new(Mutex::new(StoreInner {
                 conn,
@@ -3285,7 +3292,7 @@ mod facet_blank_tests;
 mod tests {
     use super::*;
 
-    /// Everything a test store holds, but the event log's identity: the header values
+    /// Everything a test store holds, apart from its event and view authorities' random identifiers: the header values
     /// that matter, the schema (temporary objects too), then every row of every table.
     fn contents(store: &VaporStore) -> Vec<String> {
         let inner = store.inner.lock().unwrap();
@@ -3330,9 +3337,14 @@ mod tests {
             } else {
                 ""
             };
+            let columns = if name == "_vapor_view_epoch" {
+                "slot,length(stamp)"
+            } else {
+                "*"
+            };
             let rows = inner
                 .conn
-                .query(&format!("SELECT * FROM \"{name}\"{filter}"), &[])
+                .query(&format!("SELECT {columns} FROM \"{name}\"{filter}"), &[])
                 .unwrap();
             out.extend(rows.iter().map(|row| format!("{name}: {row:?}")));
         }
@@ -3370,6 +3382,20 @@ mod tests {
             "{on_disk:?}"
         );
         assert_eq!(contents(&copied_file), on_disk);
+        let epochs = [&migrated, &copied, &other, &migrated_file, &copied_file].map(|s| {
+            let db = s.inner.lock().unwrap();
+            db.conn
+                .query("SELECT stamp FROM _vapor_view_epoch WHERE slot=1", &[])
+                .unwrap()[0]
+                .get_string(0)
+        });
+        assert_eq!(
+            epochs
+                .iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len(),
+            epochs.len()
+        );
         let ids = [&migrated, &copied, &other, &migrated_file, &copied_file]
             .map(|store| store.event_log_id().unwrap());
         assert!(ids.iter().all(|id| id.len() == 32), "{ids:?}");

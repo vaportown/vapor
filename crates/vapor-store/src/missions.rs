@@ -831,6 +831,7 @@ impl VaporStore {
                 0,
                 guard.mission_shadow_host.as_deref(),
             )?;
+            super::session_views::birth(conn, task, host)?;
             conn.execute(
                 "UPDATE mission_runs SET launch_claimed=1,retry_at=0,retry_count=0 WHERE id=?1",
                 &[id.into()],

@@ -391,7 +391,7 @@ async fn state_persistence_round_trip() {
     assert!(
         entries.iter().all(|file| matches!(
             file.as_str(),
-            "pool.json" | "vapor.db" | "vapor.db-shm" | "vapor.db-wal"
+            "pool.json" | "vapor.db" | "vapor.db-shm" | "vapor.db-wal" | "vapor.db.session-views"
         )),
         "unexpected state files: {entries:?}"
     );
@@ -1891,6 +1891,7 @@ async fn dispatch_attach_focus_events_dismiss_and_projects_lifecycle() {
         .with_rex_client(mock_rex.clone());
     let mut rx = state.subscribe();
     let attach_host = state.host_id().clone();
+    let view_store = state.vapor_store().unwrap();
     let (addr, handle) = spawn_test_server(state).await;
 
     // 1. GET /v1/projects discovers ~/src/vapor before any Rex session is open.
@@ -1929,6 +1930,32 @@ async fn dispatch_attach_focus_events_dismiss_and_projects_lifecycle() {
     assert_eq!(resp1.task.rex_session, "rex-sess-1");
     assert_eq!(resp1.task.rex_window.as_deref(), Some("rex-win-1"));
     assert_eq!(resp1.task.rex_block.as_deref(), Some("rex-blk-1"));
+    // The normal launch, including its initial persisted record, supplies a live view birth.
+    use vapor_proto::session_views::{CreateSessionView, PrepareSessionView, SessionViewMode};
+    let profile = view_store
+        .create_session_view(&CreateSessionView {
+            host_id: attach_host.0.clone(),
+            project: resp1.task.project.clone(),
+            instance_id: "test-view".into(),
+        })
+        .unwrap()
+        .unwrap();
+    let prepared = view_store
+        .prepare_session_view(
+            &PrepareSessionView {
+                host_id: attach_host.0.clone(),
+                grant_id: profile.grant_id,
+                task_id: resp1.task.id.clone(),
+                mode: SessionViewMode::Live,
+                name: None,
+                project_label: None,
+            },
+            &|_| Ok(true),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(prepared.row.name, "Session");
+    assert_eq!(prepared.row.status, TaskState::Launching);
 
     // WebSocket/broadcast receives TaskUpdated.
     let ev = tokio::time::timeout(Duration::from_secs(2), rx.recv())

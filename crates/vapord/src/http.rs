@@ -242,7 +242,16 @@ fn scoped_router(
                 auth_token.clone(),
             ));
     }
-    let mut protected = protected.with_state(state);
+    // These two exact local routes authenticate a restricted view reader themselves.
+    // Never put the broad configured host bearer onto a restricted client.
+    let public = if matches!(rule, HostRule::Socket | HostRule::Loopback(_)) {
+        public.merge(crate::session_views::readers(rule).with_state(state.clone()))
+    } else {
+        public
+    };
+    let mut protected = protected
+        .with_state(state)
+        .layer(middleware::from_fn(refuse_view_reader));
 
     if let Some(token) = auth_token.filter(|t| !t.trim().is_empty()) {
         let expected = Arc::new(token);
@@ -269,6 +278,20 @@ async fn list_hosts(State(state): State<DaemonState>) -> Json<Vec<HostSummary>> 
         project_count: state.list_projects().await.len() as u32,
         active_tasks: active_tasks as u32,
     }])
+}
+
+/// A token issued for the Sessions view is accepted only on its exact query transports.
+/// Other local clients retain the existing authentication policy of each legacy route.
+async fn refuse_view_reader(req: Request, next: Next) -> Response {
+    if req.headers().get_all(AUTHORIZATION).iter().any(|v| {
+        v.to_str()
+            .ok()
+            .and_then(|s| s.strip_prefix("Bearer "))
+            .is_some_and(vapor_proto::session_views::reader_credential)
+    }) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    next.run(req).await
 }
 
 async fn require_bearer_auth(
