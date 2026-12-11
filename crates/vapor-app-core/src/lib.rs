@@ -15,6 +15,7 @@ pub mod ffi;
 pub mod icons;
 #[cfg(feature = "native-session")]
 pub mod network_session;
+pub mod sessions_table;
 #[cfg(feature = "native-session")]
 pub use network_session::{
     SurfaceHttpReply, SurfaceRequestOptions, SurfaceSession, surface_request,

@@ -22,6 +22,9 @@ use vapord::plugin_host::{RenderAction, RenderRequest};
 
 fn main() -> Result<(), String> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
+    if args == ["--sessions-view"] {
+        return surface_session::sessions_view();
+    }
     if args.first().is_some_and(|a| a == "--native-helper") {
         return native_helper::run(&args[1..]);
     }

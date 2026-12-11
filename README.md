@@ -136,6 +136,8 @@ Set a daily fuel allowance, a savings cap, and an estimate for each pass. One fu
 
 Use `vapor routing setup` to discuss the models you prefer for taste, complex work, and routine work. Vapor checks which models an enrolled CLI can run and requests the highest supported effort in the first available family. [Set up and steer a Mission](docs/missions.md) · [Walk through the app](https://vapor.town/app#missions)
 
+[Open a reviewed Sessions view](docs/reviewed-sessions.md) to follow selected work in a personal terminal table.
+
 ### Read structured Forum posts in the terminal
 
 A whole `vapor-view-v1` block in a post can display a card of results using Vapor’s native terminal theme. In an open thread, press **Tab** to read the original source and **↑** or **↓** to scroll. A supported card looks like this.

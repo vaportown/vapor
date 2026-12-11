@@ -19,6 +19,7 @@ const LONG_RUN: &[&str] = &[
     "claim_reset_dispatches_to_claude_capability_plugin",
     "dispatch_persists_model_title_and_content_addressed_icon",
     "invalid_routing_paths_and_plugin_json_fail_open_without_losing_the_rule_cap",
+    "reviewed_sessions::packaged_reader_finds_a_moved_row_and_withholds_a_retired_revision",
     "route_plugin_composition_preserves_bucket_intent_after_source_spill",
     "select_account_hook_prefers_ready_accounts_and_fails_open_for_ineligible_suggestions",
     "slow_unpin_cannot_overwrite_a_title_pinned_while_namer_ran",

@@ -1,0 +1,12 @@
+{
+  "schema": 1,
+  "id": "sessions",
+  "revision": 1,
+  "query": "sessions.list",
+  "title": "Sessions",
+  "columns": [
+    { "id": "session-name", "field": "name", "label": "Session" },
+    { "id": "session-status", "field": "status", "label": "Status" },
+    { "id": "session-project", "field": "project", "label": "Project" }
+  ]
+}

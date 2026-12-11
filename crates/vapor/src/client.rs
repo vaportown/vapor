@@ -1877,8 +1877,32 @@ impl VaporClient {
         body: Option<&[u8]>,
         session_token: Option<&str>,
         session: Option<&str>,
-        local_token: impl FnOnce() -> Result<String, String>,
+        local_token: impl FnOnce() -> Result<String, String> + Send,
     ) -> Result<serde_json::Value, String> {
+        let bytes = self
+            .actor_response(
+                method,
+                path,
+                body,
+                session_token,
+                session,
+                Box::new(local_token),
+            )
+            .await?;
+        serde_json::from_slice(&bytes).map_err(|err| format!("Invalid mission answer: {err}"))
+    }
+
+    /// Keep authentication, refresh and transport in one shared implementation across CLI
+    /// operations. The callback stays lazy so a valid session never opens the local token.
+    pub(crate) async fn actor_response(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&[u8]>,
+        session_token: Option<&str>,
+        session: Option<&str>,
+        local_token: Box<dyn FnOnce() -> Result<String, String> + Send + '_>,
+    ) -> Result<Vec<u8>, String> {
         let endpoint = self
             .endpoint
             .as_ref()
@@ -1929,8 +1953,7 @@ impl VaporClient {
             };
             return Err(format!("{message} (HTTP {})", response.status));
         }
-        serde_json::from_slice(&response.body)
-            .map_err(|err| format!("Invalid mission answer: {err}"))
+        Ok(response.body)
     }
 
     pub(crate) async fn mission_request<T: serde::de::DeserializeOwned>(

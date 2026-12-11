@@ -204,6 +204,22 @@ pub fn open(path: &Path, how: Create) -> io::Result<File> {
     }
 }
 
+/// Check a credential file on its open descriptor before writing or consuming a secret.
+pub fn owned_private_regular(file: &File) -> io::Result<bool> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let m = file.metadata()?;
+        // SAFETY: geteuid takes no arguments and only reads the caller's effective uid.
+        Ok(m.is_file() && is_private(&m) == Some(true) && m.uid() == unsafe { libc::geteuid() })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = file;
+        Ok(false)
+    }
+}
+
 /// Opens a regular file below a configured directory, refusing links in every
 /// descendant name. The configured root can itself be an operator-supplied alias.
 pub fn open_regular_below(root: &Path, relative: &Path) -> io::Result<File> {
@@ -326,6 +342,18 @@ mod tests {
             .permissions()
             .mode()
             & 0o777
+    }
+
+    #[test]
+    fn private_reader_files_require_owner_only_permissions_on_the_open_file() {
+        let root = temp("reader");
+        let dir = &root.0;
+        let file = super::open(&dir.join("read"), Create::New).unwrap();
+        assert!(super::owned_private_regular(&file).unwrap());
+        file.set_permissions(std::fs::Permissions::from_mode(0o644))
+            .unwrap();
+        assert!(!super::owned_private_regular(&file).unwrap());
+        assert!(!super::owned_private_regular(&std::fs::File::open(dir).unwrap()).unwrap());
     }
 
     #[test]
