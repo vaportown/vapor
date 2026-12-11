@@ -66,9 +66,8 @@ pub struct TuiState {
     pub(crate) external_editor_requested: bool,
     pub(crate) composer_width: std::cell::Cell<u16>,
     pub detail_open: bool,
-    pub forum: Option<ViewNode>,
-    pub(crate) forum_cards: std::collections::HashMap<String, String>,
-    pub(crate) forum_source: bool,
+    forum: Option<ViewNode>,
+    pub(crate) forum_view: Option<crate::forum_thread::ThreadView>,
     pub forum_thread: Option<String>,
     pub forum_selection: usize,
     pub missions: Vec<vapor_proto::missions::Mission>,
@@ -126,8 +125,7 @@ impl TuiState {
             composer_width: std::cell::Cell::new(70),
             detail_open: false,
             forum: None,
-            forum_cards: Default::default(),
-            forum_source: false,
+            forum_view: None,
             forum_thread: None,
             forum_selection: 0,
             missions: Vec::new(),
@@ -303,31 +301,24 @@ impl TuiState {
                 _ => None,
             }
         }
-        if thread_id(self.forum.as_ref()) != thread_id(page.as_ref()) {
-            self.page_scroll.set(0);
-            self.forum_source = false;
-        }
-        self.forum_cards.clear();
-        if let Some(ViewNode::ThreadView { posts, .. }) = &page {
-            // A large or malformed thread retains its ordinary text representation.
-            let mut input_bytes = 0;
-            for post in posts
-                .iter()
-                .filter(|p| p.body.starts_with("```vapor-view-v1"))
-            {
-                if post.body.len() > crate::forum_panel::MAX_POST_BYTES {
-                    continue;
+        let same = thread_id(self.forum.as_ref()) == thread_id(page.as_ref());
+        let previous = self.forum_view.take();
+        self.forum_view = match &page {
+            Some(ViewNode::ThreadView { title, posts, .. }) => {
+                let mut view = crate::forum_thread::ThreadView::new(title, posts);
+                if let Some(old) = previous.filter(|_| same) {
+                    view.offset.set(old.offset.get());
+                    view.source = old.source && view.has_panels;
                 }
-                input_bytes += post.body.len();
-                if input_bytes > 256 * 1024 || self.forum_cards.len() >= 32 {
-                    break;
-                }
-                if let Some(lines) = crate::forum_panel::read(&post.body) {
-                    self.forum_cards.insert(post.body.clone(), lines);
-                }
+                Some(view)
             }
-        }
+            _ => None,
+        };
         self.forum = page;
+    }
+
+    pub fn forum_page(&self) -> Option<&ViewNode> {
+        self.forum.as_ref()
     }
 
     pub fn forum_threads(&self) -> &[vapor_proto::ViewListItem] {
@@ -610,12 +601,12 @@ impl TuiState {
                                 .saturating_add_signed(delta)
                                 .min(self.workspace_pages.len().saturating_sub(1));
                         }
-                    } else if self.workspace == WorkspaceTab::Forum
-                        && matches!(self.forum, Some(ViewNode::ThreadView { .. }))
-                    {
-                        self.page_scroll
-                            .set(self.page_scroll.get().saturating_add_signed(delta as i16));
                     } else if self.workspace == WorkspaceTab::Forum {
+                        if let Some(view) = &self.forum_view {
+                            view.offset
+                                .set(view.offset.get().saturating_add_signed(delta));
+                            return None;
+                        }
                         self.forum_selection = self
                             .forum_selection
                             .saturating_add_signed(delta)
@@ -653,10 +644,12 @@ impl TuiState {
                     return Some(TuiAction::LoadPlugins);
                 }
                 KeyIntent::CyclePane
-                    if self.workspace == WorkspaceTab::Forum && !self.forum_cards.is_empty() =>
+                    if self.workspace == WorkspaceTab::Forum
+                        && self.forum_view.as_ref().is_some_and(|v| v.has_panels) =>
                 {
-                    self.forum_source = !self.forum_source;
-                    self.page_scroll.set(0);
+                    let view = self.forum_view.as_mut()?;
+                    view.source = !view.source;
+                    view.offset.set(0);
                 }
                 KeyIntent::Confirm if self.workspace == WorkspaceTab::Forum => {
                     self.forum_thread =

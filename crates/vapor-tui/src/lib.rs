@@ -9,6 +9,7 @@ pub mod compose;
 mod dictation;
 mod external_editor;
 mod forum_panel;
+mod forum_thread;
 pub mod graphics;
 mod pointer;
 pub mod surface_feed;

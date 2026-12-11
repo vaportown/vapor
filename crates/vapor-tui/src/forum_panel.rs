@@ -3,7 +3,6 @@
 
 //! The read-only Forum profile of the shared ViewNode wire format.
 use serde::Deserialize;
-use std::borrow::Cow;
 
 const FENCE: &str = "```vapor-view-v1\n";
 pub(super) const MAX_POST_BYTES: usize = 8192;
@@ -28,15 +27,14 @@ fn safe(c: char) -> bool {
         && !matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{206f}')
 }
 
-pub(super) fn display_line(text: &str) -> Cow<'_, str> {
-    if text.chars().all(safe) {
-        return Cow::Borrowed(text);
+pub(super) fn clean(text: &str, multiline: bool) -> String {
+    let allowed = |c| safe(c) || (multiline && c == '\n');
+    if text.chars().all(allowed) {
+        return text.to_owned();
     }
-    Cow::Owned(
-        text.chars()
-            .map(|c| if safe(c) { c } else { ' ' })
-            .collect(),
-    )
+    text.chars()
+        .map(|c| if allowed(c) { c } else { ' ' })
+        .collect()
 }
 
 fn label(text: &str, bytes: usize) -> bool {
@@ -81,7 +79,10 @@ impl Panel {
                 {
                     return None;
                 }
-                for child in children {
+                for (i, child) in children.into_iter().enumerate() {
+                    if i > 0 && gap_pt >= 8.0 {
+                        out.push(String::new());
+                    }
                     child.lines(depth + 1, nodes, rows_left, out)?;
                 }
             }

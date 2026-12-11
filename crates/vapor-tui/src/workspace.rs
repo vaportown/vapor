@@ -991,41 +991,23 @@ fn missions(frame: &mut Frame, area: Rect, state: &TuiState) {
 fn forum(frame: &mut Frame, area: Rect, state: &TuiState) {
     let mut lines = Vec::new();
     let mut selected = None;
-    match &state.forum {
-        Some(ViewNode::ThreadView { title, posts, .. }) => {
-            let mut thread = vec![Line::styled(
-                crate::forum_panel::display_line(title),
-                Style::default().fg(ACCENT),
-            )];
-            for post in posts {
-                thread.push(Line::styled(
-                    crate::forum_panel::display_line(&post.author),
-                    Style::default().fg(MUTED),
-                ));
-                let body = if state.forum_source {
-                    &post.body
-                } else {
-                    state.forum_cards.get(&post.body).unwrap_or(&post.body)
-                };
-                thread.extend(
-                    body.split('\n')
-                        .map(|line| Line::raw(crate::forum_panel::display_line(line))),
-                );
-            }
-            let frame_block = block("Forum");
-            let inner = frame_block.inner(area);
-            let text = Paragraph::new(thread).wrap(Wrap { trim: false });
-            let last = text
-                .line_count(inner.width)
-                .saturating_sub(usize::from(inner.height));
-            let offset = state
-                .page_scroll
-                .get()
-                .min(u16::try_from(last).unwrap_or(u16::MAX));
-            state.page_scroll.set(offset);
-            frame.render_widget(text.block(frame_block).scroll((offset, 0)), area);
-            return;
-        }
+    if let Some(view) = &state.forum_view {
+        use crate::forum_thread::Role;
+        let border = block("Forum");
+        let inner = border.inner(area);
+        let visible: Vec<_> = view
+            .visible(inner.width, inner.height)
+            .into_iter()
+            .map(|(role, text)| match role {
+                Role::Title => Line::styled(text, Style::default().fg(ACCENT)),
+                Role::Author => Line::styled(text, Style::default().fg(MUTED)),
+                Role::Body => Line::raw(text),
+            })
+            .collect();
+        frame.render_widget(Paragraph::new(visible).block(border), area);
+        return;
+    }
+    match state.forum_page() {
         Some(ViewNode::SectionList { sections }) => {
             for section in sections {
                 lines

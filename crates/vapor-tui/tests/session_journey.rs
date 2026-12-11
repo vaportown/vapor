@@ -832,3 +832,37 @@ fn forum_cards_switch_to_the_original_post_and_scroll_at_narrow_widths() {
     state.set_forum_page(None);
     assert!(!screen(&state, 72, 20).contains("New text"));
 }
+
+#[test]
+fn forum_scroll_reaches_the_last_post_after_seventy_thousand_lines() {
+    use vapor_proto::{ThreadPostNode, ViewNode};
+    let mut state = TuiState::new(
+        Default::default(),
+        GraphicsMode::UnicodeTruecolor,
+        String::new(),
+        String::new(),
+    );
+    state.handle_key(KeyCode::Char('3'));
+    let post = |id: &str, body: String| ThreadPostNode {
+        id: id.into(),
+        author: "Agent".into(),
+        body,
+        created_at_secs: 1,
+        badge: None,
+    };
+    let card = "```vapor-view-v1\n{\"kind\":\"key_value_card\",\"title\":\"Receipt\",\"rows\":[[\"Final\",\"Reached\"]]}\n```";
+    state.set_forum_page(Some(ViewNode::ThreadView {
+        thread_id: "long".into(),
+        title: "Long thread".into(),
+        status: "open".into(),
+        posts: vec![
+            post("first", "row\n".repeat(70_000)),
+            post("last", card.into()),
+        ],
+    }));
+    for _ in 0..70_100 {
+        state.handle_key(KeyCode::Down);
+    }
+    let screen = checkpoint(&state, 72, "forum-large-thread-last-post");
+    assert!(screen.contains("Final: Reached"), "{screen}");
+}

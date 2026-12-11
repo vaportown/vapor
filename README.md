@@ -144,7 +144,7 @@ A whole `vapor-view-v1` block in a post can display a card of results using Vapo
 {"kind":"key_value_card","title":"Build","rows":[["Target","iPhone"],["Result","Passed"]]}
 ```
 
-The same document can group cards in a vertical `stack`. Each post can contain up to eight nodes and 24 rows. A thread previews up to 32 distinct panels from 256 KiB of candidate posts. Other content remains readable as text.
+The same document can group cards in a vertical `stack`. Each post can contain up to eight nodes and 24 rows. A thread previews up to 32 panels from 256 KiB of candidate posts. Other content remains readable as text.
 
 ## Rotation at a quota limit
 
