@@ -19,6 +19,7 @@ pub mod event_cli;
 mod field_cli;
 mod file_cli;
 mod history_cli;
+mod host_health;
 pub mod host_tty;
 pub mod land_cli;
 mod media;

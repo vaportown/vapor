@@ -6,6 +6,8 @@ edition.workspace = true
 license.workspace = true
 
 [features]
+# On-demand desktop host measurements, linked only by clients that read them.
+host-health = ["dep:serde", "dep:cc"]
 # The store selects the native SQLite implementation through this interface.
 sqlite = ["dep:rusqlite"]
 sqlite-backup = ["sqlite", "rusqlite/backup"]
@@ -16,6 +18,7 @@ secrets = ["dep:base64", "dep:rand", "dep:sha2", "dep:zeroize"]
 test-store = ["secrets"]
 
 [dependencies]
+serde = { workspace = true, optional = true }
 rusqlite = { version = "0.41", optional = true, features = ["blob"] }
 base64 = { workspace = true, optional = true }
 rand = { workspace = true, optional = true }
@@ -45,3 +48,6 @@ base64 = { workspace = true }
 rand = { workspace = true }
 sha2 = { workspace = true }
 zeroize = { workspace = true }
+
+[build-dependencies]
+cc = { version = "1.13", optional = true }
