@@ -35,6 +35,7 @@ static READS: Semaphore = Semaphore::const_new(32);
 pub(crate) fn management(state: DaemonState) -> Router<DaemonState> {
     Router::new()
         .route("/session-views/create", post(manage))
+        .route("/session-views/create-paired", post(manage))
         .route("/session-views/prepare", post(manage))
         .route("/session-views/admit", post(manage))
         .route("/session-views/forget", post(manage))
@@ -86,6 +87,11 @@ async fn manage(
     uri: Uri,
     Json(body): Json<Box<RawValue>>,
 ) -> Result<Response, Error> {
+    if uri.path().ends_with("/create-paired") {
+        return crate::relay::paired::create(state, decode(&body)?)
+            .await
+            .map(|locator| Json(locator).into_response());
+    }
     crate::blocking::run(move || {
         let database = |host: &str| {
             if host != state.host_id().0 {
@@ -516,12 +522,32 @@ mod tests {
     #[tokio::test]
     async fn management_preserves_the_typed_json_envelope_before_applying_an_operation() {
         let person = "fixture-person";
+        let home = tempfile::tempdir().unwrap();
         let state = DaemonState::new(Default::default(), None, None)
+            .with_home_dir(home.path().to_path_buf())
             .with_host_id(HostId("isolated-host".into()));
         let app = crate::http::router_with_auth(state, Some(person.into()));
         let create = r#"{"host_id":"isolated-host","project":"p","instance_id":"panel"}"#;
         let oversized = format!(r#"{{"host_id":"{}"}}"#, "a".repeat(8192));
         for (path, content_type, body, expected) in [
+            (
+                "create-paired",
+                "application/json",
+                create,
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (
+                "create-paired",
+                "application/json",
+                r#"{"host_id":"isolated-host","project":"p","instance_id":"panel","device_id":"phone","device_id":"peer"}"#,
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (
+                "create-paired",
+                "application/json",
+                r#"{"host_id":"isolated-host","project":"p","instance_id":"panel","device_id":"phone"}"#,
+                StatusCode::FORBIDDEN,
+            ),
             (
                 "create",
                 "application/json; charset=utf-8",

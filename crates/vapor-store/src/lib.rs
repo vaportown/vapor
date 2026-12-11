@@ -190,6 +190,7 @@ fn migrate(conn: &SqliteConn) -> Result<bool, String> {
     conn.exec_batch(include_str!("definitions.sql"))?;
     conn.exec_batch(include_str!("harness_health.sql"))?;
     conn.exec_batch(include_str!("shepherd.sql"))?;
+    shepherd::migrate(conn)?;
     facets::restore_older_client_records(conn)?;
     rewrite_queued_sent_forms(conn)?;
     let fts5_enabled = conn.exec_batch(FTS5_SQL).is_ok();
@@ -212,9 +213,6 @@ mod template {
             .get_or_init(|| {
                 let empty = SqliteConn::open_in_memory()?;
                 let fts5_enabled = migrate(&empty)?;
-                // The event log's identity is made once per database: no copy may
-                // share the template's.
-                empty.execute("DELETE FROM _vapor_meta WHERE key='events_log_id'", &[])?;
                 Ok(Mutex::new((empty, fts5_enabled)))
             })
             .as_ref()
@@ -225,7 +223,15 @@ mod template {
         let conn = conn.copy_from(&template.0)?;
         let fts5_enabled = template.1;
         drop(template);
-        conn.exec_batch(include_str!("events.sql"))?;
+        // Each new database gets its own event identity. The copied store already
+        // contains the tables and indexes created by the production migration.
+        let updated = conn.execute(
+            "UPDATE _vapor_meta SET value=lower(hex(randomblob(16))) WHERE key='events_log_id'",
+            &[],
+        )?;
+        if updated != 1 {
+            return Err("New store template is missing its event log identity".into());
+        }
         Ok(VaporStore::with_conn(conn, device_id, fts5_enabled))
     }
 
