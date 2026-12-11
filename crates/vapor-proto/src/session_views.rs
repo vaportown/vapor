@@ -7,6 +7,10 @@ use serde::{Deserialize, Serialize};
 
 pub const READ_FEATURE: &str = "sessions-list-read-v1";
 pub const SUBSCRIPTIONS_FEATURE: &str = "view-subscriptions-v1";
+pub const PAIRED_ISSUER: &str = "https://vapor.town";
+pub const PAIRED_AUDIENCE: &str = "vapor.sessions.paired.v1";
+pub const PAIRED_READ_FEATURE: &str = "sessions-list-paired-read-v1";
+pub const PAIRED_SUBSCRIPTIONS_FEATURE: &str = "sessions-list-paired-subscriptions-v1";
 pub const PAGE_SIZE: usize = 50;
 pub const MAX_MEMBERS: usize = 256;
 
@@ -86,6 +90,17 @@ pub enum SessionViewCommand {
 pub struct SessionViewFrame {
     pub subscription: String,
     pub result: SessionViewResult,
+}
+
+/// A paired device opens this reference through its separately verified relay identity.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionViewLocator {
+    pub version: u8,
+    pub issuer: String,
+    pub audience: String,
+    pub host_id: String,
+    pub grant_id: String,
 }
 
 // The read-only credential is returned once to the local person.
