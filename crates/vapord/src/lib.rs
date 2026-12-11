@@ -14,6 +14,7 @@ mod claude_login;
 mod connections;
 pub mod events_v2;
 mod files;
+mod forum_quotes;
 pub mod http;
 pub mod inbox;
 pub mod landing;

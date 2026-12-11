@@ -1,7 +1,7 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-use crate::{events_v2::Guard, http::Peer, state::DaemonState, tokens::Writer};
+use crate::{events_v2::Guard, http::Peer, state::DaemonState};
 use axum::{
     Extension, Json, Router,
     extract::{ConnectInfo, DefaultBodyLimit, Query, State},
@@ -42,14 +42,7 @@ fn refusal(
     headers: &HeaderMap,
     peer: Origin,
 ) -> Option<Response> {
-    match guard.authenticated_writer(headers) {
-        Ok(Writer::Person) => {}
-        Ok(_) => return Some(StatusCode::FORBIDDEN.into_response()),
-        Err((status, _)) => return Some(status.into_response()),
-    }
-    crate::connections::not_from_a_session(state, peer.map(|p| p.0.0))
-        .err()
-        .map(IntoResponse::into_response)
+    crate::http::local_person_refusal(state, guard, headers, peer.map(|p| p.0.0))
 }
 
 async fn read(

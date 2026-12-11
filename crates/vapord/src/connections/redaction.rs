@@ -164,6 +164,26 @@ fn with_matcher<T>(
 }
 
 impl DaemonState {
+    /// The caller runs on the blocking pool. Keep the connection revision fixed across
+    /// the bounded Forum read/write and scan each full string before projecting any range.
+    pub(crate) fn with_forum_quote_check<T>(
+        &self,
+        work: impl FnOnce(&vapor_store::forum_quotes::TextCheck<'_>) -> Result<T, String>,
+    ) -> Result<T, String> {
+        if !self.connections_on() {
+            return work(&|_| Ok(true));
+        }
+        with_matcher(self, |matcher| {
+            Ok(work(&|text| {
+                matcher
+                    .locate(text)
+                    .map(|hits| hits.is_empty())
+                    .map_err(|_| String::from("Forum source unavailable"))
+            }))
+        })
+        .map_err(|_| String::from("Forum source unavailable"))?
+    }
+
     pub(crate) async fn checked_name_text(&self, text: String) -> std::io::Result<String> {
         if !self.connections_on() {
             return Ok(text);

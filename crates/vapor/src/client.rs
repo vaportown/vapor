@@ -34,6 +34,30 @@ use tokio::net::UnixStream;
 /// Default `vapord` HTTP endpoint when `VAPOR_DAEMON_URL` is unset.
 pub const DEFAULT_DAEMON_URL: &str = "http://127.0.0.1:7845";
 
+pub(crate) fn local_person_home(purpose: &str) -> Result<PathBuf, String> {
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .ok_or("HOME is not set")?;
+    // The person's local token must never be sent to an endpoint chosen by input.
+    if std::env::var("VAPOR_DAEMON_URL")
+        .is_ok_and(|v| v.trim_end_matches('/') != DEFAULT_DAEMON_URL)
+    {
+        return Err(format!("{purpose} runs on the default local Vapor host"));
+    }
+    if [
+        "VAPOR_SESSION_TOKEN",
+        "VAPOR_SESSION_ID",
+        "VAPOR_TASK_ID",
+        "VAPOR_ACCOUNT_ID",
+    ]
+    .iter()
+    .any(|key| std::env::var_os(key).is_some())
+    {
+        return Err(format!("{purpose} requires the person's local client"));
+    }
+    Ok(home)
+}
+
 /// Environment variable overriding the `vapord` URL.
 pub const DAEMON_URL_ENV: &str = "VAPOR_DAEMON_URL";
 

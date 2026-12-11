@@ -953,6 +953,7 @@ async fn meta(
     }
     if matches!(rule, HostRule::Socket | HostRule::Loopback(_)) {
         for name in [
+            "local-forum-quotes-v1",
             vapor_proto::chapters::FEATURE,
             vapor_proto::search::HISTORY_HYBRID_FEATURE,
         ] {
