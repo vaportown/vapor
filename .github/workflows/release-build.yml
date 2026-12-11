@@ -30,7 +30,7 @@ jobs:
   build:
     name: Build (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -96,6 +96,7 @@ jobs:
           cargo build --release --locked --target "${{ matrix.target }}" --bin vapor-runtime --bin vapor-plugin-host
 
       - name: Package release archive
+        id: archive
         env:
           TAG: ${{ steps.tag.outputs.value }}
           TARGET: ${{ matrix.target }}
@@ -115,6 +116,26 @@ jobs:
 
       - name: Smoke-test the packaged native binaries
         run: python3 scripts/test-release-archive.py "${{ matrix.target }}"
+
+      # Check the tag-only compile setting too. Keep this probe in the runner's
+      # temporary folder; consumers and uploads use the ordinary PR archive.
+      - name: Measure native sizes in official release mode
+        # Collect both configurations' measurements, including an oversized PR archive.
+        if: ${{ !cancelled() && github.event_name == 'pull_request' && steps.archive.outcome == 'success' }}
+        env:
+          TARGET: ${{ matrix.target }}
+          TAG: ${{ steps.tag.outputs.value }}
+          VAPOR_OFFICIAL_BUILD: "1"
+          VAPOR_BUILD_COMMIT: ${{ github.event.pull_request.head.sha }}
+        shell: bash
+        run: |
+          cargo build --release --locked --target "$TARGET" --bin vapor-runtime --bin vapor-plugin-host
+          archive="vapor-${TAG}-${TARGET}"
+          stage="$RUNNER_TEMP/official-size"
+          sh scripts/stage-runtime.sh "target/$TARGET/release" "$stage"
+          tar -xzf "dist/$archive.tar.gz" -C "$RUNNER_TEMP"
+          mv "$RUNNER_TEMP/$archive"/vapor-trail-* "$stage/"
+          python3 scripts/runtime-sizes.py --archive "$TARGET" "$stage"
 
       # The static builds' SQLite allocator and speed (scripts/check-static-perf.sh). Pull
       # requests and pushes to main run it in static-builds.yml; here it gates the release.
