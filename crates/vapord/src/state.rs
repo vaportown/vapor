@@ -428,6 +428,8 @@ struct RuntimeNotes {
     native_login: RwLock<crate::agy_login::LoginCache>,
     /// Each local Claude harness's sign-in expiry, and its renewals.
     claude_logins: crate::claude_login::LoginNotes,
+    /// Host-exclusive login slot switch state (e.g., Antigravity).
+    slot_switches: crate::slot_switch::SlotSwitchNotes,
     trail_leases: RwLock<BTreeMap<LeaseToken, (String, String)>>,
     trail_bindings: RwLock<BTreeMap<AccountId, crate::trail::Binding>>,
     sync_wake: tokio::sync::Notify,
@@ -491,6 +493,7 @@ impl Default for RuntimeNotes {
         Self {
             native_login: RwLock::default(),
             claude_logins: crate::claude_login::LoginNotes::default(),
+            slot_switches: crate::slot_switch::SlotSwitchNotes::default(),
             native_codex_displays: RwLock::default(),
             managed_codex_displays: RwLock::default(),
             account_import_lock: Mutex::default(),
@@ -750,6 +753,16 @@ impl DaemonState {
             .clone()
     }
 
+    /// Returns the already-opened local store without initializing a new database.
+    pub(crate) fn vapor_store_if_open(&self) -> Option<VaporStore> {
+        self.inner
+            .runtime
+            .database
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone())
+    }
+
     pub fn vapor_store(&self) -> io::Result<VaporStore> {
         let mut slot = self
             .inner
@@ -836,7 +849,14 @@ impl DaemonState {
                         })?;
                         ledger.restore_token_watermark(watermark);
                     }
-                    for account in snapshot.accounts {
+                    for mut account in snapshot.accounts {
+                        if let Some(mut meta) =
+                            vapor_proto::ExclusiveSlotMeta::from_record(&account)
+                            && meta.state == vapor_proto::ExclusiveSlotState::Switching
+                        {
+                            meta.state = vapor_proto::ExclusiveSlotState::Parked;
+                            meta.apply_to_record(&mut account);
+                        }
                         ledger.upsert_account(account);
                     }
                     ledger.restore_leases(snapshot.leases, Self::now_secs());
@@ -1066,6 +1086,11 @@ impl DaemonState {
         &self.inner.runtime.claude_logins
     }
 
+    /// Host-exclusive login slot switch state (e.g., Antigravity).
+    pub(crate) fn slot_switches(&self) -> &crate::slot_switch::SlotSwitchNotes {
+        &self.inner.runtime.slot_switches
+    }
+
     /// What the notification records remember of each session's reported need.
     pub(crate) fn notifications(&self) -> &crate::notifications_v2::NotificationNotes {
         &self.inner.runtime.notifications
@@ -1136,6 +1161,33 @@ impl DaemonState {
         id: Option<&str>,
     ) -> Result<(Option<u64>, Option<String>), ApprovalReplay> {
         crate::telemetry::note_pool_event(&event);
+        match &event {
+            PoolEvent::SessionStarted {
+                account_id,
+                provider,
+                ..
+            } => {
+                self.record_internal_health_event(
+                    account_id,
+                    *provider,
+                    vapor_proto::HarnessHealthEventKind::Attempt,
+                    1,
+                );
+            }
+            PoolEvent::LimitHit {
+                account_id,
+                provider,
+                ..
+            } => {
+                self.record_internal_health_event(
+                    account_id,
+                    *provider,
+                    vapor_proto::HarnessHealthEventKind::EarlyRateLimit,
+                    1,
+                );
+            }
+            _ => {}
+        }
         let updated_task = if matches!(
             event,
             PoolEvent::LeaseAcquired(_)
@@ -3850,7 +3902,16 @@ impl DaemonState {
             )
             .await;
         for account in &mut snapshot.accounts {
+            let slot_facet = account
+                .facets
+                .get(vapor_proto::EXCLUSIVE_SLOT_FACET)
+                .cloned();
             account.facets = bags.remove(&account.id.0).unwrap_or_default();
+            if let Some(slot) = slot_facet {
+                account
+                    .facets
+                    .insert(vapor_proto::EXCLUSIVE_SLOT_FACET.into(), slot);
+            }
         }
         snapshot
     }
@@ -3915,10 +3976,19 @@ impl DaemonState {
     }
 
     async fn populate_account_facets(&self, account: &mut AccountRecord) {
+        let slot_facet = account
+            .facets
+            .get(vapor_proto::EXCLUSIVE_SLOT_FACET)
+            .cloned();
         let mut facets = self
             .entity_facets("account", vec![account.id.0.clone()])
             .await;
         account.facets = facets.remove(&account.id.0).unwrap_or_default();
+        if let Some(slot) = slot_facet {
+            account
+                .facets
+                .insert(vapor_proto::EXCLUSIVE_SLOT_FACET.into(), slot);
+        }
     }
 
     pub(crate) async fn populate_event_facets(&self, event: &mut PoolEvent) {
@@ -3951,11 +4021,23 @@ impl DaemonState {
     /// If `earned_reset_available` is true on the account's usage snapshot, also triggers
     /// `trigger_reset_hook` (broadcasting `PoolEvent::ResetEligible` and spawning the hook if set).
     pub async fn upsert_account(&self, mut account: AccountRecord) -> io::Result<AccountRecord> {
-        // Full account edits may contain a stale view; only the scoped facet endpoint owns this map.
+        // Full account edits may contain a stale view; only the scoped facet endpoint owns
+        // general facets, while daemon-validated exclusive-slot metadata stays on the record.
+        let slot_meta = vapor_proto::ExclusiveSlotMeta::from_record(&account);
         account.facets.clear();
+        if let Some(meta) = slot_meta {
+            meta.apply_to_record(&mut account);
+        }
         let account_id = account.id.clone();
         let mut stored = {
             let mut ledger = self.inner.ledger.write().await;
+            // Preserve previously stored exclusive-slot metadata if the edit omitted it.
+            if vapor_proto::ExclusiveSlotMeta::from_record(&account).is_none()
+                && let Some(prev) = ledger.get_account(&account_id)
+                && let Some(meta) = vapor_proto::ExclusiveSlotMeta::from_record(prev)
+            {
+                meta.apply_to_record(&mut account);
+            }
             ledger.upsert_account(account);
             ledger
                 .get_account(&account_id)
@@ -4557,6 +4639,7 @@ impl DaemonState {
                     self.trigger_reset_hook(stored.id.clone(), stored.provider, None);
                 }
             }
+            self.maybe_auto_switch_exclusive_slot(now).await;
         }
 
         if needs_seat_comparison {
@@ -5100,14 +5183,29 @@ impl DaemonState {
         };
 
         let now = Self::now_secs();
+        let horizon = self.pool_fuel_horizon(Some(req.provider)).await;
+        let strategy = self.drain_strategy();
+        let accounts_for_health: Vec<AccountRecord> = {
+            let ledger = self.inner.ledger.read().await;
+            ledger.accounts().cloned().collect()
+        };
+        let state_for_health = self.clone();
+        let health = crate::blocking::run(move || {
+            state_for_health.load_health_summaries(&accounts_for_health, now)
+        })
+        .await
+        .unwrap_or_default();
         let (lease, lifted) = {
             let mut ledger = self.inner.ledger.write().await;
             let lifted = ledger.expire_limits(now);
-            let acquired = ledger.acquire_with_preferred(
+            let acquired = ledger.acquire_with_governor(
                 &req,
                 now,
                 &self.inner.policy,
                 preferred_account.as_ref(),
+                &health,
+                strategy,
+                horizon.pressure,
             );
             // Keep attribution anchored to the profile and native payer at lease acquisition.
             if let Some(lease) = &acquired
@@ -5178,6 +5276,12 @@ impl DaemonState {
                 token: lease.token,
                 session_id: lease.session_id,
             });
+            if lease.provider.concurrency_mode()
+                == vapor_proto::ProviderConcurrency::ExclusiveHostSlot
+            {
+                self.maybe_auto_switch_exclusive_slot(Self::now_secs())
+                    .await;
+            }
             Ok(true)
         } else {
             Ok(false)

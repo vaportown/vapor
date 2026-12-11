@@ -54,6 +54,8 @@ A trail is the record of a session across every harness it ran on. Fuel is the c
 - `vapor trail list --project <name>` lists recent turns for a project, and `vapor trail show <id>` shows one with its fuel per call.
 - `vapor trail fuel` reports fuel by harness, month, or record.
 - `vapor trail forecast --account <name> --fuel <n>` tests whether a piece of work fits before a quota resets. `vapor trail accounts` lists the names. It answers unknown when its evidence is thin.
+- `vapor harness health [--provider <claude|codex|agy>] [--json]` compares per-harness reliability, latency, 7-day fuel yield, and the active pool fuel horizon (abundant, conserving, or protected reserve).
+- `vapor harness switch <harness-id>` switches a host-exclusive login harness (such as Antigravity) to `<harness-id>` through its Vapor Browser profile once active sessions on that slot finish.
 
 Never commit Trail's database or its exports to a repository.
 

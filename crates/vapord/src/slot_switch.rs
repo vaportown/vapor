@@ -1,0 +1,1097 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+//! Daemon-side coordination for host-exclusive login slots (such as Antigravity),
+//! pool-wide fuel horizon governance, and per-harness health telemetry.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+
+use vapor_core::exclusive_slot::{SlotSwitchPlan, active_slot_account, plan_slot_switch};
+use vapor_core::fuel_governor::{
+    FuelGovernorConfig, ScheduledMissionDemand, evaluate_pool_horizon,
+};
+use vapor_core::health::{LONG_HEALTH_WINDOW_SECS, summarize_harness_health};
+use vapor_events::Trust;
+use vapor_notify::{
+    AnswerPath, Content, How, Kind, Need, Origin, Reason, Refs, Request, RequestAction, Urgency,
+};
+use vapor_proto::missions::{MissionStatus, MissionWake};
+use vapor_proto::{
+    AccountId, AccountReadiness, AccountRecord, DrainStrategy, ExclusiveSlotMeta,
+    ExclusiveSlotState, HarnessHealthEvent, HarnessHealthEventKind, HarnessHealthSummary,
+    HealthComparisonReport, PoolEvent, PoolFuelHorizon, ProviderConcurrency, ProviderKind,
+    RecordHealthSignalRequest, SwitchSlotResponse,
+};
+use vapor_providers::agy_login::{AgySlotAuthDriver, SlotAuthDriver, SlotSwitchTarget};
+use vapor_providers::browser::{BrowserTransport, HttpBrowserClient};
+use vapor_providers::claude_reset::{resolve_browser_token, resolve_browser_url};
+use vapor_store::notifications::{Step, Write, fresh_id};
+
+use crate::state::DaemonState;
+
+/// Key prefix for exclusive-slot sign-in notifications.
+pub(crate) const KEY_PREFIX: &str = "agy-slot-switch:";
+/// Cooldown before retrying an automatic slot switch for a harness that failed.
+const AUTO_SWITCH_RETRY_SECS: u64 = 15 * 60;
+
+/// In-memory coordination state for host-exclusive login slot switches.
+pub(crate) struct SlotSwitchNotes {
+    switching: StdMutex<BTreeSet<ProviderKind>>,
+    failed: StdMutex<BTreeMap<AccountId, (u64, String)>>,
+    auto: AtomicBool,
+}
+
+impl Default for SlotSwitchNotes {
+    fn default() -> Self {
+        let auto = !cfg!(test)
+            && crate::auto_claim::enabled(std::env::var("VAPOR_AUTO_SWITCH_SLOT").ok().as_deref());
+        Self {
+            switching: StdMutex::default(),
+            failed: StdMutex::default(),
+            auto: AtomicBool::new(auto),
+        }
+    }
+}
+
+impl SlotSwitchNotes {}
+
+fn lock<T>(m: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+struct SlotSwitchGuard {
+    state: DaemonState,
+    provider: ProviderKind,
+}
+
+impl Drop for SlotSwitchGuard {
+    fn drop(&mut self) {
+        lock(&self.state.slot_switches().switching).remove(&self.provider);
+    }
+}
+
+fn begin_switch(state: &DaemonState, provider: ProviderKind) -> Option<SlotSwitchGuard> {
+    lock(&state.slot_switches().switching)
+        .insert(provider)
+        .then(|| SlotSwitchGuard {
+            state: state.clone(),
+            provider,
+        })
+}
+
+fn internal_write(state: &DaemonState) -> Write<'_> {
+    Write {
+        host: &state.host_id().0,
+        request_id: None,
+        writer: "",
+        trust: Trust::Internal,
+        now: crate::notifications_v2::now(),
+    }
+}
+
+fn notify_key(id: &AccountId) -> String {
+    format!("{KEY_PREFIX}{}", id.0)
+}
+
+fn notify_switch_needed(state: &DaemonState, id: &AccountId, label: &str, reason: &str) {
+    let Ok(db) = state.vapor_store() else {
+        return;
+    };
+    let title = format!("Sign in required to switch Antigravity to {label}");
+    let body = format!(
+        "{reason} Run `vapor harness switch {}` to sign in through Vapor Browser.",
+        id.0
+    );
+    let content = Content {
+        kind: Kind::NeedsYou,
+        need: Some(Need::Auth),
+        origin: Origin {
+            how: How::Declared,
+            signal: "daemon".into(),
+        },
+        urgency: Urgency::Active,
+        title,
+        body: Some(body),
+        detail: None,
+        request: Some(Request {
+            answer: None,
+            actions: vec![RequestAction {
+                id: "dismiss".into(),
+                label: "Dismiss".into(),
+                surfaces: Vec::new(),
+            }],
+            answer_path: AnswerPath::Mailbox,
+            answer_action: None,
+            purpose: None,
+            expires: None,
+        }),
+        group: None,
+        refs: Refs {
+            harness: Some(id.0.clone()),
+            ..Refs::default()
+        },
+    };
+    if let Ok(Some(open)) = db.unresolved_notification(&notify_key(id))
+        && open.content.title == content.title
+        && open.content.body == content.body
+    {
+        return;
+    }
+    if let Ok(Ok(_)) = fresh_id().and_then(|new_id| {
+        db.open_notification(internal_write(state), &new_id, &notify_key(id), content)
+            .map(|r| r.map_err(|refused| format!("{refused:?}")))
+    }) {
+        crate::notifications_v2::note_written(state, &db);
+    }
+}
+
+fn clear_switch_notification(state: &DaemonState, id: &AccountId) {
+    let Ok(db) = state.vapor_store() else {
+        return;
+    };
+    if let Ok(Some(row)) = db.unresolved_notification(&notify_key(id)) {
+        let _ = db.notification_step(
+            internal_write(state),
+            &row.id,
+            &Step::Resolve(Reason::Cleared),
+        );
+        crate::notifications_v2::note_written(state, &db);
+    }
+}
+
+fn default_browser_client() -> Box<dyn BrowserTransport> {
+    let url = resolve_browser_url();
+    let token = resolve_browser_token();
+    Box::new(HttpBrowserClient::new(&url, token.as_deref()))
+}
+
+fn fuel_governor_config_from_env() -> FuelGovernorConfig {
+    let mut cfg = FuelGovernorConfig::default();
+    if let Ok(raw) = std::env::var("VAPOR_INTERACTIVE_RESERVE_FUEL")
+        && let Ok(fuel) = raw.trim().parse::<i64>()
+        && fuel >= 0
+    {
+        cfg.interactive_reserve_microfuel = fuel.saturating_mul(1_000_000);
+    }
+    cfg
+}
+
+pub(crate) fn drain_strategy_from_env() -> DrainStrategy {
+    match std::env::var("VAPOR_DRAIN_STRATEGY")
+        .ok()
+        .as_deref()
+        .map(str::trim)
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("spread") | Some("round_robin") => DrainStrategy::Spread,
+        _ => DrainStrategy::SequentialDrain,
+    }
+}
+
+impl DaemonState {
+    /// Returns the active drain strategy for routing across healthy harnesses.
+    pub(crate) fn drain_strategy(&self) -> DrainStrategy {
+        drain_strategy_from_env()
+    }
+
+    /// Computes the live pool fuel horizon across active and parked harnesses and scheduled Missions.
+    pub async fn pool_fuel_horizon(
+        &self,
+        provider_filter: Option<ProviderKind>,
+    ) -> PoolFuelHorizon {
+        let now = Self::now_secs();
+        let accounts = self.snapshot().await.accounts;
+        let demands = self.scheduled_mission_demands(now);
+        let cfg = fuel_governor_config_from_env();
+        evaluate_pool_horizon(&accounts, provider_filter, &demands, &cfg, now)
+    }
+
+    fn scheduled_mission_demands(&self, now: u64) -> Vec<ScheduledMissionDemand> {
+        let Some(db) = self.vapor_store_if_open() else {
+            return Vec::new();
+        };
+        let Ok(missions) = db.missions(&self.host_id().0, None, 200, now) else {
+            return Vec::new();
+        };
+        let mut demands = Vec::new();
+        for mission in missions {
+            if mission.status != MissionStatus::Active {
+                continue;
+            }
+            let due_at_secs = if mission.pending_wake {
+                Some(now)
+            } else {
+                match mission.brief.wake {
+                    MissionWake::At { at_secs } => Some(at_secs),
+                    MissionWake::Interval { next_at_secs, .. } => Some(next_at_secs),
+                    MissionWake::Event { .. }
+                    | MissionWake::Question { .. }
+                    | MissionWake::Manual => None,
+                }
+            };
+            if let Some(due_at_secs) = due_at_secs {
+                demands.push(ScheduledMissionDemand {
+                    mission_id: mission.id.clone(),
+                    due_at_secs,
+                    estimated_microfuel: mission.brief.estimate_microfuel,
+                    work_class: mission.pass_work_class(),
+                });
+            }
+        }
+        demands
+    }
+
+    /// Loads summarized health metrics for every harness in `accounts` from `vapor-store`.
+    pub(crate) fn load_health_summaries(
+        &self,
+        accounts: &[AccountRecord],
+        now_secs: u64,
+    ) -> BTreeMap<AccountId, HarnessHealthSummary> {
+        let since = now_secs.saturating_sub(LONG_HEALTH_WINDOW_SECS);
+        let events = self
+            .vapor_store_if_open()
+            .and_then(|db| db.load_harness_health_events(since).ok())
+            .unwrap_or_default();
+        let mut map = BTreeMap::new();
+        for acc in accounts {
+            let summary = summarize_harness_health(acc, &events, now_secs);
+            map.insert(acc.id.clone(), summary);
+        }
+        map
+    }
+
+    /// Builds a side-by-side health comparison report across all enrolled harnesses plus the live fuel horizon.
+    pub async fn health_comparison_report(
+        &self,
+        provider_filter: Option<ProviderKind>,
+    ) -> HealthComparisonReport {
+        let now = Self::now_secs();
+        let accounts = self.snapshot().await.accounts;
+        let summaries = self.load_health_summaries(&accounts, now);
+        let harnesses = accounts
+            .iter()
+            .filter(|acc| provider_filter.is_none_or(|p| acc.provider == p))
+            .filter_map(|acc| summaries.get(&acc.id).cloned())
+            .collect();
+        let pool_horizon = self.pool_fuel_horizon(provider_filter).await;
+        HealthComparisonReport {
+            generated_at_secs: now,
+            harnesses,
+            pool_horizon,
+        }
+    }
+
+    /// Persists one health or quota-yield observation for `account_id` and returns its updated summary.
+    pub async fn record_harness_health_signal(
+        &self,
+        account_id: &AccountId,
+        req: RecordHealthSignalRequest,
+    ) -> io::Result<Option<HarnessHealthSummary>> {
+        let now = Self::now_secs();
+        let account = {
+            let snapshot = self.snapshot().await;
+            snapshot.accounts.into_iter().find(|a| a.id == *account_id)
+        };
+        let Some(account) = account else {
+            return Ok(None);
+        };
+        let event = HarnessHealthEvent {
+            account_id: account.id.clone(),
+            provider: account.provider,
+            recorded_at_secs: req.recorded_at_secs.unwrap_or(now).min(now),
+            kind: req.kind,
+            value: req.value,
+        };
+        let db = self.vapor_store().map_err(io::Error::other)?;
+        db.record_harness_health_event_at(&event, now)
+            .map_err(io::Error::other)?;
+        let since = now.saturating_sub(LONG_HEALTH_WINDOW_SECS);
+        let events = db
+            .load_harness_health_events_for(&account.id, since)
+            .map_err(io::Error::other)?;
+        Ok(Some(summarize_harness_health(&account, &events, now)))
+    }
+
+    /// Best-effort helper to record an internal health observation without failing callers.
+    pub(crate) fn record_internal_health_event(
+        &self,
+        account_id: &AccountId,
+        provider: ProviderKind,
+        kind: HarnessHealthEventKind,
+        value: i64,
+    ) {
+        let Some(db) = self.vapor_store_if_open() else {
+            return;
+        };
+        let _ = db.record_harness_health_event(&HarnessHealthEvent {
+            account_id: account_id.clone(),
+            provider,
+            recorded_at_secs: Self::now_secs(),
+            kind,
+            value,
+        });
+    }
+
+    /// Checks whether an exclusive-slot provider on this host should automatically switch to a parked harness.
+    pub(crate) async fn maybe_auto_switch_exclusive_slot(&self, now_secs: u64) {
+        if !self.slot_switches().auto.load(Ordering::Relaxed) {
+            return;
+        }
+        let snapshot = self.snapshot().await;
+        let health = self.load_health_summaries(&snapshot.accounts, now_secs);
+        let excluded: Vec<AccountId> = lock(&self.slot_switches().failed)
+            .iter()
+            .filter(|(_, (failed_at, _))| {
+                now_secs.saturating_sub(*failed_at) < AUTO_SWITCH_RETRY_SECS
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        let plan = plan_slot_switch(
+            &snapshot.accounts,
+            &snapshot.leases,
+            &health,
+            ProviderKind::Antigravity,
+            self.host_id(),
+            now_secs,
+            &excluded,
+        );
+        if let SlotSwitchPlan::SwitchTo { to, .. } = plan {
+            let state = self.clone();
+            crate::spawn_background(async move {
+                let _ = state.switch_exclusive_slot(&to, false).await;
+            });
+        }
+    }
+
+    /// Switches this host's exclusive login slot to `target_id` using Vapor Browser.
+    pub async fn switch_exclusive_slot(
+        &self,
+        target_id: &AccountId,
+        interactive: bool,
+    ) -> io::Result<SwitchSlotResponse> {
+        let bin = crate::probe::resolve_agy_bin();
+        let driver = Arc::new(AgySlotAuthDriver::new(bin.clone()));
+        let home = self.effective_home_dir();
+        let observe_email = Arc::new(move || {
+            let bin = bin.clone();
+            let home = home.clone();
+            Box::pin(async move {
+                crate::agy_login::observe(&bin, &home)
+                    .await
+                    .map(|login| login.email().to_ascii_lowercase())
+            })
+                as std::pin::Pin<Box<dyn std::future::Future<Output = Option<String>> + Send>>
+        });
+        self.switch_exclusive_slot_with(
+            target_id,
+            interactive,
+            driver,
+            default_browser_client,
+            observe_email,
+        )
+        .await
+    }
+
+    /// Testable exclusive-slot switcher with injectable driver, Vapor Browser client, and email observer.
+    pub(crate) async fn switch_exclusive_slot_with<F, O>(
+        &self,
+        target_id: &AccountId,
+        interactive: bool,
+        driver: Arc<dyn SlotAuthDriver>,
+        browser_factory: F,
+        observe_email: Arc<O>,
+    ) -> io::Result<SwitchSlotResponse>
+    where
+        F: Fn() -> Box<dyn BrowserTransport> + Send + Sync + 'static,
+        O: Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<String>> + Send>>
+            + Send
+            + Sync
+            + 'static,
+    {
+        let now = Self::now_secs();
+        let snapshot = self.snapshot().await;
+        let Some(target) = snapshot
+            .accounts
+            .iter()
+            .find(|acc| acc.id == *target_id)
+            .cloned()
+        else {
+            return Ok(SwitchSlotResponse {
+                account_id: target_id.clone(),
+                provider: ProviderKind::Antigravity,
+                switched: false,
+                previous_account_id: None,
+                email: None,
+                reason: Some(format!("Harness `{}` is not registered.", target_id.0)),
+            });
+        };
+
+        if target.provider.concurrency_mode() != ProviderConcurrency::ExclusiveHostSlot {
+            return Ok(SwitchSlotResponse {
+                account_id: target.id,
+                provider: target.provider,
+                switched: false,
+                previous_account_id: None,
+                email: None,
+                reason: Some(format!(
+                    "{} harnesses run concurrently and do not need a host slot switch.",
+                    target.provider.as_str()
+                )),
+            });
+        }
+
+        if !crate::trail::local_enrollment(&target, self.host_id()) {
+            return Ok(SwitchSlotResponse {
+                account_id: target.id,
+                provider: target.provider,
+                switched: false,
+                previous_account_id: None,
+                email: None,
+                reason: Some("This harness is pinned to a different host.".into()),
+            });
+        }
+
+        if matches!(target.readiness, AccountReadiness::Held { .. }) {
+            return Ok(SwitchSlotResponse {
+                account_id: target.id,
+                provider: target.provider,
+                switched: false,
+                previous_account_id: None,
+                email: None,
+                reason: Some("Unhold this harness before switching to it.".into()),
+            });
+        }
+
+        let Some(expected_email) = ExclusiveSlotMeta::email_for(&target) else {
+            return Ok(SwitchSlotResponse {
+                account_id: target.id,
+                provider: target.provider,
+                switched: false,
+                previous_account_id: None,
+                email: None,
+                reason: Some(
+                    "Register the harness's email (`vapor harness add ... --email <email>`) before switching."
+                        .into(),
+                ),
+            });
+        };
+
+        let Some(_guard) = begin_switch(self, target.provider) else {
+            return Ok(SwitchSlotResponse {
+                account_id: target.id,
+                provider: target.provider,
+                switched: false,
+                previous_account_id: None,
+                email: Some(expected_email),
+                reason: Some("Another slot switch is already running on this host.".into()),
+            });
+        };
+
+        let browser_profile = ExclusiveSlotMeta::browser_profile_for(&target);
+
+        // Atomically re-check zero live leases on this host's slot and mark BOTH the
+        // currently active harness and target harness Switching so no new lease can
+        // attach to the slot while sign-out/sign-in runs.
+        let (previous_id, previous_snapshot, marked_rows) = {
+            let mut ledger = self.ledger().write().await;
+            let live_leases = ledger
+                .leases()
+                .filter(|lease| {
+                    lease.provider == target.provider
+                        && lease.host_id == *self.host_id()
+                        && lease.expires_at_secs > now
+                })
+                .count();
+            let all_local: Vec<AccountRecord> = ledger
+                .accounts()
+                .filter(|acc| {
+                    acc.provider == target.provider
+                        && crate::trail::local_enrollment(acc, self.host_id())
+                })
+                .cloned()
+                .collect();
+            let previous =
+                active_slot_account(&all_local, target.provider, self.host_id()).cloned();
+            let previous_id = previous
+                .as_ref()
+                .filter(|prev| prev.id != target.id)
+                .map(|prev| prev.id.clone());
+            if live_leases > 0 {
+                let noun = if live_leases == 1 { "lease" } else { "leases" };
+                return Ok(SwitchSlotResponse {
+                    account_id: target.id,
+                    provider: target.provider,
+                    switched: false,
+                    previous_account_id: previous_id,
+                    email: Some(expected_email),
+                    reason: Some(format!(
+                        "{live_leases} active session {noun} still hold this host's {} slot. Drain or finish before switching.",
+                        target.provider.as_str()
+                    )),
+                });
+            }
+            let mut changed = Vec::new();
+            if let Some(ref prev) = previous
+                && prev.id != target.id
+            {
+                let mut prev_row = prev.clone();
+                let mut prev_meta =
+                    ExclusiveSlotMeta::from_record(&prev_row).unwrap_or(ExclusiveSlotMeta {
+                        state: ExclusiveSlotState::Switching,
+                        email: ExclusiveSlotMeta::email_for(&prev_row),
+                        browser_profile: Some(ExclusiveSlotMeta::browser_profile_for(&prev_row)),
+                        last_active_at_secs: None,
+                        last_switch_error: None,
+                    });
+                prev_meta.state = ExclusiveSlotState::Switching;
+                prev_meta.apply_to_record(&mut prev_row);
+                ledger.upsert_account(prev_row.clone());
+                changed.push(prev_row);
+            }
+            if let Some(mut target_row) = ledger.get_account(&target.id).cloned() {
+                ExclusiveSlotMeta {
+                    state: ExclusiveSlotState::Switching,
+                    email: Some(expected_email.clone()),
+                    browser_profile: Some(browser_profile.clone()),
+                    last_active_at_secs: ExclusiveSlotMeta::from_record(&target_row)
+                        .and_then(|m| m.last_active_at_secs),
+                    last_switch_error: None,
+                }
+                .apply_to_record(&mut target_row);
+                ledger.upsert_account(target_row.clone());
+                changed.push(target_row);
+            }
+            (previous_id, previous, changed)
+        };
+        self.persist().await?;
+        for row in marked_rows {
+            self.emit_event(PoolEvent::AccountUpdated(row));
+        }
+
+        let home = self.effective_home_dir();
+        let label = target.label.clone();
+        let expected_for_worker = expected_email.clone();
+        let profile_for_worker = browser_profile.clone();
+        let state_for_cancel = self.clone();
+
+        // Run browser preflight BEFORE signing out the working login. Track whether
+        // sign_out already ran so a post-sign-out failure never leaves `previous` marked Active.
+        let switch_outcome: Result<
+            Result<(), (vapor_providers::agy_login::SwitchFailure, bool)>,
+            String,
+        > = crate::blocking::run(move || {
+            let browser = browser_factory();
+            let cancelled = move || state_for_cancel.event_log().is_closing();
+            let req = SlotSwitchTarget {
+                browser_profile: &profile_for_worker,
+                label: &label,
+                email: &expected_for_worker,
+                interactive,
+                cancelled: &cancelled,
+            };
+            if let Err(failure) = driver.preflight(browser.as_ref(), &req) {
+                return Err((failure, false));
+            }
+            if let Err(err) = driver.sign_out(&home) {
+                return Err((vapor_providers::agy_login::SwitchFailure::new(err), true));
+            }
+            driver
+                .sign_in(browser.as_ref(), &home, &req, &mut |_| {})
+                .map_err(|failure| (failure, true))
+        })
+        .await
+        .map_err(|err| format!("slot switch worker failed: {err}"));
+
+        let failure_and_signed_out = match switch_outcome {
+            Ok(Ok(())) => None,
+            Ok(Err((failure, signed_out))) => Some((failure, signed_out)),
+            Err(worker_err) => Some((
+                vapor_providers::agy_login::SwitchFailure::new(worker_err),
+                true,
+            )),
+        };
+
+        if let Some((failure, signed_out)) = failure_and_signed_out {
+            self.record_internal_health_event(
+                &target.id,
+                target.provider,
+                HarnessHealthEventKind::AuthFailure,
+                1,
+            );
+            lock(&self.slot_switches().failed).insert(
+                target.id.clone(),
+                (Self::now_secs(), failure.reason.clone()),
+            );
+            // Restore slot states cleanly: if sign_out did not run, keep previous Active;
+            // if sign_out already ran, mark previous Parked + SignedOut so stale leases cannot attach.
+            let restore_rows = {
+                let mut ledger = self.ledger().write().await;
+                let mut changed = Vec::new();
+                if let Some(ref prev) = previous_snapshot
+                    && prev.id != target.id
+                    && let Some(mut prev_row) = ledger.get_account(&prev.id).cloned()
+                {
+                    let mut prev_meta =
+                        ExclusiveSlotMeta::from_record(&prev_row).unwrap_or(ExclusiveSlotMeta {
+                            state: ExclusiveSlotState::Parked,
+                            email: ExclusiveSlotMeta::email_for(&prev_row),
+                            browser_profile: Some(ExclusiveSlotMeta::browser_profile_for(
+                                &prev_row,
+                            )),
+                            last_active_at_secs: None,
+                            last_switch_error: None,
+                        });
+                    if signed_out {
+                        prev_meta.state = ExclusiveSlotState::Parked;
+                        prev_row.readiness = AccountReadiness::SignedOut;
+                    } else {
+                        prev_meta.state = ExclusiveSlotState::Active;
+                    }
+                    prev_meta.apply_to_record(&mut prev_row);
+                    ledger.upsert_account(prev_row.clone());
+                    changed.push(prev_row);
+                }
+                if let Some(mut target_row) = ledger.get_account(&target.id).cloned() {
+                    let restore_target_state = if !signed_out
+                        && previous_snapshot
+                            .as_ref()
+                            .is_some_and(|prev| prev.id == target.id)
+                    {
+                        ExclusiveSlotState::Active
+                    } else {
+                        ExclusiveSlotState::Parked
+                    };
+                    ExclusiveSlotMeta {
+                        state: restore_target_state,
+                        email: Some(expected_email.clone()),
+                        browser_profile: Some(browser_profile),
+                        last_active_at_secs: ExclusiveSlotMeta::from_record(&target_row)
+                            .and_then(|m| m.last_active_at_secs),
+                        last_switch_error: Some(failure.reason.clone()),
+                    }
+                    .apply_to_record(&mut target_row);
+                    ledger.upsert_account(target_row.clone());
+                    changed.push(target_row);
+                }
+                changed
+            };
+            self.persist().await?;
+            for row in restore_rows {
+                self.emit_event(PoolEvent::AccountUpdated(row));
+            }
+            if !interactive && failure.sign_in {
+                notify_switch_needed(self, &target.id, &target.label, &failure.reason);
+            }
+            return Ok(SwitchSlotResponse {
+                account_id: target.id,
+                provider: target.provider,
+                switched: false,
+                previous_account_id: previous_id,
+                email: Some(expected_email),
+                reason: Some(failure.reason),
+            });
+        }
+
+        // Verify the active slot identity matches the target email.
+        let observed = (observe_email)().await;
+        if observed.as_deref() != Some(expected_email.as_str()) {
+            let reason = match observed {
+                Some(found) => {
+                    format!("Antigravity signed in as `{found}` instead of `{expected_email}`.")
+                }
+                None => "Antigravity did not report an active sign-in after switching.".into(),
+            };
+            self.record_internal_health_event(
+                &target.id,
+                target.provider,
+                HarnessHealthEventKind::AuthFailure,
+                1,
+            );
+            lock(&self.slot_switches().failed)
+                .insert(target.id.clone(), (Self::now_secs(), reason.clone()));
+            let restore_rows = {
+                let mut ledger = self.ledger().write().await;
+                let mut changed = Vec::new();
+                if let Some(ref prev) = previous_snapshot
+                    && prev.id != target.id
+                    && let Some(mut prev_row) = ledger.get_account(&prev.id).cloned()
+                {
+                    let mut prev_meta =
+                        ExclusiveSlotMeta::from_record(&prev_row).unwrap_or(ExclusiveSlotMeta {
+                            state: ExclusiveSlotState::Parked,
+                            email: ExclusiveSlotMeta::email_for(&prev_row),
+                            browser_profile: Some(ExclusiveSlotMeta::browser_profile_for(
+                                &prev_row,
+                            )),
+                            last_active_at_secs: None,
+                            last_switch_error: None,
+                        });
+                    prev_meta.state = ExclusiveSlotState::Parked;
+                    prev_meta.apply_to_record(&mut prev_row);
+                    prev_row.readiness = AccountReadiness::SignedOut;
+                    ledger.upsert_account(prev_row.clone());
+                    changed.push(prev_row);
+                }
+                if let Some(mut target_row) = ledger.get_account(&target.id).cloned() {
+                    ExclusiveSlotMeta {
+                        state: ExclusiveSlotState::Parked,
+                        email: Some(expected_email.clone()),
+                        browser_profile: Some(browser_profile),
+                        last_active_at_secs: ExclusiveSlotMeta::from_record(&target_row)
+                            .and_then(|m| m.last_active_at_secs),
+                        last_switch_error: Some(reason.clone()),
+                    }
+                    .apply_to_record(&mut target_row);
+                    ledger.upsert_account(target_row.clone());
+                    changed.push(target_row);
+                }
+                changed
+            };
+            self.persist().await?;
+            for row in restore_rows {
+                self.emit_event(PoolEvent::AccountUpdated(row));
+            }
+            return Ok(SwitchSlotResponse {
+                account_id: target.id,
+                provider: target.provider,
+                switched: false,
+                previous_account_id: previous_id,
+                email: Some(expected_email),
+                reason: Some(reason),
+            });
+        }
+
+        // Commit the slot transition in the ledger: previous -> Parked, target -> Active + Ready.
+        let committed_at = Self::now_secs();
+        let updated_rows = {
+            let mut ledger = self.ledger().write().await;
+            let mut changed = Vec::new();
+            let host = self.host_id().clone();
+            let peers: Vec<AccountRecord> = ledger
+                .accounts()
+                .filter(|acc| {
+                    acc.provider == target.provider && crate::trail::local_enrollment(acc, &host)
+                })
+                .cloned()
+                .collect();
+            for mut peer in peers {
+                let mut meta = ExclusiveSlotMeta::from_record(&peer).unwrap_or(ExclusiveSlotMeta {
+                    state: ExclusiveSlotState::Parked,
+                    email: ExclusiveSlotMeta::email_for(&peer),
+                    browser_profile: Some(ExclusiveSlotMeta::browser_profile_for(&peer)),
+                    last_active_at_secs: None,
+                    last_switch_error: None,
+                });
+                if peer.id == target.id {
+                    meta.state = ExclusiveSlotState::Active;
+                    meta.email = Some(expected_email.clone());
+                    meta.browser_profile = Some(browser_profile.clone());
+                    meta.last_active_at_secs = Some(committed_at);
+                    meta.last_switch_error = None;
+                    meta.apply_to_record(&mut peer);
+                    peer.readiness = AccountReadiness::Ready;
+                } else {
+                    meta.state = ExclusiveSlotState::Parked;
+                    meta.apply_to_record(&mut peer);
+                }
+                ledger.upsert_account(peer.clone());
+                changed.push(peer);
+            }
+            changed
+        };
+
+        self.invalidate_native_login().await;
+        lock(&self.slot_switches().failed).remove(&target.id);
+        clear_switch_notification(self, &target.id);
+        self.persist().await?;
+        for row in updated_rows {
+            self.emit_event(PoolEvent::AccountUpdated(row));
+        }
+
+        Ok(SwitchSlotResponse {
+            account_id: target.id,
+            provider: target.provider,
+            switched: true,
+            previous_account_id: previous_id,
+            email: Some(expected_email),
+            reason: None,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+    use vapor_proto::{
+        AcquireLeaseRequest, BasisPoints, HostId, ModelTier, QuotaWindow, SessionId, UsageSnapshot,
+    };
+
+    struct FakeDriver {
+        sign_outs: AtomicUsize,
+        sign_ins: AtomicUsize,
+        fail: Option<vapor_providers::agy_login::SwitchFailure>,
+    }
+
+    impl SlotAuthDriver for FakeDriver {
+        fn sign_out(&self, _home_dir: &std::path::Path) -> Result<(), String> {
+            self.sign_outs.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+
+        fn sign_in(
+            &self,
+            _browser: &dyn BrowserTransport,
+            _home_dir: &std::path::Path,
+            _target: &SlotSwitchTarget<'_>,
+            _progress: &mut dyn FnMut(vapor_providers::agy_login::SwitchProgress),
+        ) -> Result<(), vapor_providers::agy_login::SwitchFailure> {
+            self.sign_ins.fetch_add(1, Ordering::Relaxed);
+            if let Some(err) = &self.fail {
+                Err(err.clone())
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    struct DummyBrowser;
+    impl BrowserTransport for DummyBrowser {
+        fn list_connected_profiles(
+            &self,
+            _deadline: std::time::Instant,
+        ) -> Result<Vec<String>, String> {
+            Ok(vec!["antigravity:two".into()])
+        }
+        fn open_tab(
+            &self,
+            _url: &str,
+            _profile: &str,
+            _deadline: std::time::Instant,
+        ) -> Result<String, String> {
+            Ok("t".into())
+        }
+        fn eval_js(
+            &self,
+            _tab_id: &str,
+            _expression: &str,
+            _deadline: std::time::Instant,
+        ) -> Result<serde_json::Value, String> {
+            Ok(serde_json::Value::Null)
+        }
+        fn close_tab(&self, _tab_id: &str) {}
+        fn show_window(
+            &self,
+            _tab_id: &str,
+            _visible: bool,
+            _message: Option<&str>,
+            _deadline: std::time::Instant,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    fn make_agy(
+        id: &str,
+        email: &str,
+        host: &HostId,
+        state: ExclusiveSlotState,
+        used_pct: u8,
+    ) -> AccountRecord {
+        let mut rec = AccountRecord {
+            facets: Default::default(),
+            id: AccountId(id.into()),
+            label: id.into(),
+            provider: ProviderKind::Antigravity,
+            host_id: Some(host.clone()),
+            pinned_host: Some(host.clone()),
+            config_dir: None,
+            readiness: if used_pct >= 100 {
+                AccountReadiness::Limited {
+                    resets_at_secs: Some(DaemonState::now_secs() + 3_600),
+                    reason: "limit".into(),
+                }
+            } else {
+                AccountReadiness::Ready
+            },
+            usage: Some(UsageSnapshot {
+                observed_at_secs: DaemonState::now_secs(),
+                five_hour: Some(QuotaWindow {
+                    used: BasisPoints::from_percent(used_pct),
+                    resets_at_secs: Some(DaemonState::now_secs() + 3_600),
+                    window_secs: 18_000,
+                }),
+                weekly: None,
+                groups: vec![],
+                earned_reset_available: false,
+            }),
+            active_sessions: 0,
+            active_frontier_sessions: 0,
+            supports_images: false,
+        };
+        ExclusiveSlotMeta {
+            state,
+            email: Some(email.into()),
+            browser_profile: Some(id.into()),
+            last_active_at_secs: None,
+            last_switch_error: None,
+        }
+        .apply_to_record(&mut rec);
+        rec
+    }
+
+    #[tokio::test]
+    async fn switches_exclusive_slot_parks_previous_and_refuses_while_leased() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let state = DaemonState::new(
+            vapor_core::RoutingPolicy::default(),
+            Some(tmp.path().join("pool.json")),
+            None,
+        );
+        let host = state.host_id().clone();
+        let a = make_agy(
+            "antigravity:one",
+            "one@example.com",
+            &host,
+            ExclusiveSlotState::Active,
+            100,
+        );
+        let b = make_agy(
+            "antigravity:two",
+            "two@example.com",
+            &host,
+            ExclusiveSlotState::Parked,
+            0,
+        );
+        state.upsert_account(a.clone()).await.expect("upsert a");
+        state.upsert_account(b.clone()).await.expect("upsert b");
+
+        // While a lease holds the active slot, switching is refused safely.
+        let a_ready = make_agy(
+            "antigravity:one",
+            "one@example.com",
+            &host,
+            ExclusiveSlotState::Active,
+            50,
+        );
+        state.upsert_account(a_ready).await.expect("ready a");
+        let lease = state
+            .acquire_lease(AcquireLeaseRequest {
+                session_id: SessionId("sess-1".into()),
+                host_id: host.clone(),
+                provider: ProviderKind::Antigravity,
+                tier: ModelTier::Standard,
+                ttl_secs: 300,
+                exclude_accounts: vec![],
+                has_queued_images: false,
+                allow_model_fallback: true,
+                allow_cross_provider: false,
+            })
+            .await
+            .expect("acquire")
+            .expect("lease");
+
+        let driver = Arc::new(FakeDriver {
+            sign_outs: AtomicUsize::new(0),
+            sign_ins: AtomicUsize::new(0),
+            fail: None,
+        });
+        let observe = Arc::new(|| {
+            Box::pin(async { Some("two@example.com".to_string()) })
+                as std::pin::Pin<Box<dyn std::future::Future<Output = Option<String>> + Send>>
+        });
+        let blocked = state
+            .switch_exclusive_slot_with(
+                &b.id,
+                true,
+                driver.clone(),
+                || Box::new(DummyBrowser),
+                observe.clone(),
+            )
+            .await
+            .expect("switch call");
+        assert!(!blocked.switched);
+        assert_eq!(driver.sign_outs.load(Ordering::Relaxed), 0);
+
+        // Once the lease releases, switching succeeds and parks the previous harness.
+        state.release_lease(lease.token).await.expect("release");
+        let ok = state
+            .switch_exclusive_slot_with(
+                &b.id,
+                true,
+                driver.clone(),
+                || Box::new(DummyBrowser),
+                observe,
+            )
+            .await
+            .expect("switch call");
+        assert!(
+            ok.switched,
+            "expected switch to succeed, got: {:?}",
+            ok.reason
+        );
+        assert_eq!(ok.previous_account_id, Some(a.id.clone()));
+        assert_eq!(driver.sign_outs.load(Ordering::Relaxed), 1);
+        assert_eq!(driver.sign_ins.load(Ordering::Relaxed), 1);
+
+        let snap = state.snapshot().await;
+        let rec_a = snap.accounts.iter().find(|r| r.id == a.id).unwrap();
+        let rec_b = snap.accounts.iter().find(|r| r.id == b.id).unwrap();
+        assert_eq!(
+            ExclusiveSlotMeta::from_record(rec_a).unwrap().state,
+            ExclusiveSlotState::Parked
+        );
+        assert_eq!(
+            ExclusiveSlotMeta::from_record(rec_b).unwrap().state,
+            ExclusiveSlotState::Active
+        );
+    }
+
+    #[tokio::test]
+    async fn health_report_and_pool_horizon_reflect_recorded_signals() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let state = DaemonState::new(
+            vapor_core::RoutingPolicy::default(),
+            Some(tmp.path().join("pool.json")),
+            None,
+        );
+        let host = state.host_id().clone();
+        let a = make_agy(
+            "antigravity:one",
+            "one@example.com",
+            &host,
+            ExclusiveSlotState::Active,
+            90,
+        );
+        state.upsert_account(a.clone()).await.expect("upsert a");
+
+        let summary = state
+            .record_harness_health_signal(
+                &a.id,
+                RecordHealthSignalRequest {
+                    kind: HarnessHealthEventKind::LatencyMs,
+                    value: 1_500,
+                    recorded_at_secs: None,
+                },
+            )
+            .await
+            .expect("record")
+            .expect("summary");
+        assert_eq!(summary.ttft_p50_ms, Some(1_500));
+
+        let report = state
+            .health_comparison_report(Some(ProviderKind::Antigravity))
+            .await;
+        assert_eq!(report.harnesses.len(), 1);
+        assert_eq!(report.harnesses[0].ttft_p50_ms, Some(1_500));
+        assert_eq!(
+            report.pool_horizon.pressure,
+            vapor_proto::FuelPressureBand::ProtectedReserve
+        );
+        assert!(!report.pool_horizon.missions_admitted);
+    }
+}

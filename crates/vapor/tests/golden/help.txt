@@ -63,9 +63,14 @@ USAGE:
   vapor sessions rename <session-id> --auto      Unpin: the name follows the work again
       Set VAPOR_HOST_ID to select a paired host when two hosts advertise the same session ID.
   vapor harness ls
-  vapor harness add --id <id> --provider <claude|codex|agy> --label <label> [--config-dir <dir>] [--host <host>]
+  vapor harness add --id <id> --provider <claude|codex|agy> --label <label> [--config-dir <dir>] [--host <host>] [--email <email>] [--browser-profile <profile>]
   vapor harness import
   vapor harness status
+  vapor harness health [--provider <claude|codex|agy>] [--json]
+      Compare per-harness reliability, latency, 7-day fuel yield, and the active pool fuel horizon.
+  vapor harness switch <harness-id>
+      Switch a host-exclusive login harness (such as Antigravity) to <harness-id> through its
+      Vapor Browser profile after active sessions on the slot finish.
   vapor harness hold <harness-id> [--reason <reason>] [--until <time>]
   vapor harness unhold <harness-id>
   vapor harness qualify <managed-codex-id>

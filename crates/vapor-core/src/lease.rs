@@ -435,6 +435,29 @@ impl PoolLedger {
         policy: &RoutingPolicy,
         preferred_account: Option<&AccountId>,
     ) -> Option<Lease> {
+        self.acquire_with_governor(
+            req,
+            now_secs,
+            policy,
+            preferred_account,
+            &BTreeMap::new(),
+            vapor_proto::DrainStrategy::Spread,
+            vapor_proto::FuelPressureBand::Abundant,
+        )
+    }
+
+    /// Acquires a lease using health-aware ranking, drain strategy, and pool fuel pressure.
+    #[allow(clippy::too_many_arguments)]
+    pub fn acquire_with_governor(
+        &mut self,
+        req: &AcquireLeaseRequest,
+        now_secs: u64,
+        policy: &RoutingPolicy,
+        preferred_account: Option<&AccountId>,
+        health: &BTreeMap<AccountId, vapor_proto::HarnessHealthSummary>,
+        strategy: vapor_proto::DrainStrategy,
+        pressure: vapor_proto::FuelPressureBand,
+    ) -> Option<Lease> {
         let effective_policy = RoutingPolicy {
             allow_model_fallback: policy.allow_model_fallback && req.allow_model_fallback,
             allow_cross_provider: policy.allow_cross_provider && req.allow_cross_provider,
@@ -443,15 +466,24 @@ impl PoolLedger {
         };
 
         self.expire_limits(now_secs);
+        let effective_tier = if effective_policy.allow_model_fallback {
+            crate::fuel_governor::modulate_model_tier(req.tier, pressure)
+        } else {
+            req.tier
+        };
         let all_accounts: Vec<AccountRecord> = self.accounts().cloned().collect();
-        let mut ranked = rank_accounts(&all_accounts, now_secs);
+        let mut ranked = if health.is_empty() && strategy == vapor_proto::DrainStrategy::Spread {
+            rank_accounts(&all_accounts, now_secs)
+        } else {
+            crate::health::rank_accounts_with_health(&all_accounts, health, strategy, now_secs)
+        };
         // Stable preference among otherwise eligible candidates. Keep the existing
         // provider/tier fallback ordering and the same admission checks below.
         if let Some(preferred) = preferred_account {
             ranked.sort_by_key(|account| account.id != *preferred);
         }
 
-        // 1) Same provider, requested tier.
+        // 1) Same provider, requested (or pressure-modulated) tier.
         let selected = ranked
             .iter()
             .copied()
@@ -464,12 +496,13 @@ impl PoolLedger {
                         req.has_queued_images,
                         now_secs,
                     )
-                    && (req.tier != ModelTier::Frontier || can_use_frontier(acc, &effective_policy))
+                    && (effective_tier != ModelTier::Frontier
+                        || can_use_frontier(acc, &effective_policy))
             })
-            .map(|acc| (acc.id.clone(), acc.provider, req.tier))
+            .map(|acc| (acc.id.clone(), acc.provider, effective_tier))
             // 2) Same provider model fallback (Frontier -> Standard).
             .or_else(|| {
-                if effective_policy.allow_model_fallback && req.tier == ModelTier::Frontier {
+                if effective_policy.allow_model_fallback && effective_tier == ModelTier::Frontier {
                     ranked
                         .iter()
                         .copied()
@@ -505,7 +538,18 @@ impl PoolLedger {
                                 )
                         })
                         .map(|acc| {
-                            let tier = select_cross_provider_tier(acc, req.tier, &effective_policy);
+                            let tier = if effective_policy.allow_model_fallback {
+                                crate::fuel_governor::modulate_model_tier(
+                                    select_cross_provider_tier(
+                                        acc,
+                                        effective_tier,
+                                        &effective_policy,
+                                    ),
+                                    pressure,
+                                )
+                            } else {
+                                select_cross_provider_tier(acc, effective_tier, &effective_policy)
+                            };
                             (acc.id.clone(), acc.provider, tier)
                         })
                 } else {

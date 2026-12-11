@@ -6,6 +6,9 @@ pub mod approval;
 #[allow(clippy::large_enum_variant)]
 pub mod contracts;
 pub mod dispatch;
+pub mod exclusive_slot;
+pub mod fuel_governor;
+pub mod health;
 pub mod landing;
 pub mod lease;
 pub mod mission_routing;

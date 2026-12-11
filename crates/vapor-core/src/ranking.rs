@@ -278,6 +278,11 @@ pub fn is_account_eligible(
     if account.readiness != AccountReadiness::Ready || account_limit(account, now_secs) {
         return false;
     }
+    if let Some(slot) = vapor_proto::ExclusiveSlotMeta::from_record(account)
+        && slot.state != vapor_proto::ExclusiveSlotState::Active
+    {
+        return false;
+    }
     if exclude.contains(&account.id) {
         return false;
     }

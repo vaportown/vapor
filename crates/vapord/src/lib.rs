@@ -41,6 +41,7 @@ pub mod relay;
 mod reports_v2;
 pub mod rex_client;
 pub mod scoped_settings;
+mod slot_switch;
 pub mod state;
 pub mod sync;
 pub mod tasks;

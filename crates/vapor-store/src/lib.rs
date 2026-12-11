@@ -19,6 +19,7 @@ pub mod forum_events;
 mod forum_merge;
 mod forum_prime;
 pub mod forum_quotes;
+pub mod harness_health;
 pub mod hlc;
 pub mod landings;
 pub mod mission_effects;
@@ -179,6 +180,7 @@ fn migrate(conn: &SqliteConn) -> Result<bool, String> {
     triggers::migrate(conn)?;
     conn.exec_batch(include_str!("notifications.sql"))?;
     conn.exec_batch(include_str!("definitions.sql"))?;
+    conn.exec_batch(include_str!("harness_health.sql"))?;
     facets::restore_older_client_records(conn)?;
     rewrite_queued_sent_forms(conn)?;
     let fts5_enabled = conn.exec_batch(FTS5_SQL).is_ok();

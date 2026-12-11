@@ -1042,6 +1042,60 @@ impl VaporClient {
         serde_json::from_slice(&response.body).map_err(|e| e.to_string())
     }
 
+    /// Switches this host's exclusive login slot (such as Antigravity) to `account_id`
+    /// through Vapor Browser (`POST /v1/accounts/{id}/activate`).
+    pub async fn activate_slot(
+        &self,
+        account_id: &AccountId,
+    ) -> Result<vapor_proto::SwitchSlotResponse, String> {
+        let endpoint = self
+            .endpoint
+            .as_ref()
+            .ok_or("Start the local Vapor daemon to switch a harness login slot")?;
+        let path = format!(
+            "/v1/accounts/{}/activate",
+            encode_path_segment(&account_id.0)
+        );
+        let response = http_request_async_with_auth(
+            endpoint,
+            "POST",
+            &path,
+            Some(b"{}"),
+            self.bearer_token.as_deref(),
+            CONNECT_TIMEOUT,
+            Duration::from_secs(660),
+        )
+        .await?;
+        if response.status != 200 {
+            return Err(format!(
+                "The harness switch returned HTTP {}.",
+                response.status
+            ));
+        }
+        serde_json::from_slice(&response.body).map_err(|e| e.to_string())
+    }
+
+    /// Reads the per-harness health comparison report and live pool fuel horizon
+    /// (`GET /v1/accounts/health`).
+    pub async fn health_report(
+        &self,
+        provider: Option<ProviderKind>,
+    ) -> Result<vapor_proto::HealthComparisonReport, String> {
+        let endpoint = self
+            .endpoint
+            .as_ref()
+            .ok_or("Start the local Vapor daemon to inspect harness health")?;
+        let path = match provider {
+            Some(p) => format!("/v1/accounts/health?provider={}", p.as_str()),
+            None => "/v1/accounts/health".to_string(),
+        };
+        let response = self.req_async(endpoint, "GET", &path, None).await?;
+        if response.status != 200 {
+            return Err(format!("Harness health returned HTTP {}.", response.status));
+        }
+        serde_json::from_slice(&response.body).map_err(|e| e.to_string())
+    }
+
     /// Places an account into `Held` state (`POST /v1/accounts/{id}/hold`), falling back locally.
     pub async fn hold_account(
         &self,

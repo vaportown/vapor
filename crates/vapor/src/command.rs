@@ -85,9 +85,18 @@ enum Command {
         label: String,
         config_dir: Option<String>,
         host: Option<String>,
+        email: Option<String>,
+        browser_profile: Option<String>,
     },
     PoolImport,
     PoolStatus,
+    PoolHealth {
+        json: bool,
+        provider: Option<ProviderKind>,
+    },
+    PoolSwitch {
+        account_id: String,
+    },
     PoolHold {
         account_id: String,
         reason: Option<String>,
@@ -428,7 +437,7 @@ where
 {
     let Some(sub) = iter.next() else {
         return Err(
-            "missing `harness` subcommand (expected: ls, add, import, status, hold, unhold, qualify, rm, claim-reset, renew)"
+            "missing `harness` subcommand (expected: ls, add, import, status, health, switch, hold, unhold, qualify, rm, claim-reset, renew)"
                 .to_string(),
         );
     };
@@ -437,6 +446,38 @@ where
         "ls" | "list" => Ok(Command::PoolLs),
         "import" => Ok(Command::PoolImport),
         "status" => Ok(Command::PoolStatus),
+        "health" => {
+            let mut json = false;
+            let mut provider: Option<ProviderKind> = None;
+            while let Some(flag) = iter.next() {
+                match flag.as_str() {
+                    "--json" => json = true,
+                    "--provider" => {
+                        let raw = next_flag_value(&mut iter, "--provider")?;
+                        provider = Some(parse_provider(&raw)?);
+                    }
+                    "-h" | "--help" => return Ok(Command::Help),
+                    other => {
+                        return Err(format!("unknown flag `{other}` for `vapor harness health`"));
+                    }
+                }
+            }
+            Ok(Command::PoolHealth { json, provider })
+        }
+        "switch" | "activate" => {
+            let Some(account_id) = iter.next().filter(|v| !v.is_empty()) else {
+                return Err(format!("missing `<harness-id>` for `vapor harness {sub}`"));
+            };
+            if matches!(account_id.as_str(), "-h" | "--help") {
+                return Ok(Command::Help);
+            }
+            if let Some(extra) = iter.next() {
+                return Err(format!(
+                    "unexpected argument `{extra}` for `vapor harness {sub}`"
+                ));
+            }
+            Ok(Command::PoolSwitch { account_id })
+        }
         "hold" => {
             let Some(account_id) = iter.next().filter(|v| !v.is_empty()) else {
                 return Err("missing `<harness-id>` for `vapor harness hold`".to_string());
@@ -534,6 +575,8 @@ where
             let mut label: Option<String> = None;
             let mut config_dir: Option<String> = None;
             let mut host: Option<String> = None;
+            let mut email: Option<String> = None;
+            let mut browser_profile: Option<String> = None;
 
             while let Some(flag) = iter.next() {
                 match flag.as_str() {
@@ -552,6 +595,12 @@ where
                     }
                     "--host" => {
                         host = Some(next_flag_value(&mut iter, "--host")?);
+                    }
+                    "--email" => {
+                        email = Some(next_flag_value(&mut iter, "--email")?);
+                    }
+                    "--browser-profile" => {
+                        browser_profile = Some(next_flag_value(&mut iter, "--browser-profile")?);
                     }
                     "-h" | "--help" => return Ok(Command::Help),
                     other => {
@@ -573,11 +622,13 @@ where
                 label,
                 config_dir,
                 host,
+                email,
+                browser_profile,
             })
         }
         "-h" | "--help" => Ok(Command::Help),
         other => Err(format!(
-            "unknown `harness` subcommand `{other}` (expected: ls, add, import, status, hold, unhold, qualify, rm, claim-reset, renew)"
+            "unknown `harness` subcommand `{other}` (expected: ls, add, import, status, health, switch, hold, unhold, qualify, rm, claim-reset, renew)"
         )),
     }
 }
@@ -1200,9 +1251,14 @@ USAGE:
   vapor sessions rename <session-id> --auto      Unpin: the name follows the work again
       Set VAPOR_HOST_ID to select a paired host when two hosts advertise the same session ID.
   vapor harness ls
-  vapor harness add --id <id> --provider <claude|codex|agy> --label <label> [--config-dir <dir>] [--host <host>]
+  vapor harness add --id <id> --provider <claude|codex|agy> --label <label> [--config-dir <dir>] [--host <host>] [--email <email>] [--browser-profile <profile>]
   vapor harness import
   vapor harness status
+  vapor harness health [--provider <claude|codex|agy>] [--json]
+      Compare per-harness reliability, latency, 7-day fuel yield, and the active pool fuel horizon.
+  vapor harness switch <harness-id>
+      Switch a host-exclusive login harness (such as Antigravity) to <harness-id> through its
+      Vapor Browser profile after active sessions on the slot finish.
   vapor harness hold <harness-id> [--reason <reason>] [--until <time>]
   vapor harness unhold <harness-id>
   vapor harness qualify <managed-codex-id>
@@ -1601,9 +1657,11 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
             label,
             config_dir,
             host,
+            email,
+            browser_profile,
         } => {
             let client = VaporClient::from_env()?;
-            let record = AccountRecord {
+            let mut record = AccountRecord {
                 facets: Default::default(),
                 id: AccountId(id),
                 label,
@@ -1617,6 +1675,38 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                 active_frontier_sessions: 0,
                 supports_images: matches!(provider, ProviderKind::Claude | ProviderKind::Codex),
             };
+            if provider.concurrency_mode() == vapor_proto::ProviderConcurrency::ExclusiveHostSlot {
+                let target_host = record.pinned_host.as_ref();
+                let has_active_peer = client.snapshot().await.ok().is_some_and(|snap| {
+                    snap.accounts.iter().any(|acc| {
+                        acc.provider == provider
+                            && acc.id != record.id
+                            && (target_host.is_none()
+                                || acc.pinned_host.as_ref() == target_host
+                                || acc.host_id.as_ref() == target_host)
+                            && vapor_proto::ExclusiveSlotMeta::from_record(acc)
+                                .is_none_or(|m| m.state == vapor_proto::ExclusiveSlotState::Active)
+                    })
+                });
+                let state = if has_active_peer {
+                    vapor_proto::ExclusiveSlotState::Parked
+                } else {
+                    vapor_proto::ExclusiveSlotState::Active
+                };
+                vapor_proto::ExclusiveSlotMeta {
+                    state,
+                    email: email.map(|e| e.trim().to_ascii_lowercase()),
+                    browser_profile: Some(
+                        browser_profile
+                            .map(|p| p.trim().to_string())
+                            .filter(|p| !p.is_empty())
+                            .unwrap_or_else(|| record.id.0.clone()),
+                    ),
+                    last_active_at_secs: None,
+                    last_switch_error: None,
+                }
+                .apply_to_record(&mut record);
+            }
             let stored = client.upsert_account(&record).await?;
             println!(
                 "Added harness `{}` ({}, label: {})",
@@ -1625,6 +1715,100 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                 stored.label
             );
             Ok(0)
+        }
+        Command::PoolHealth { json, provider } => {
+            let client = VaporClient::from_env()?;
+            let report = client.health_report(provider).await?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+                );
+                return Ok(0);
+            }
+            let h = &report.pool_horizon;
+            let pressure_label = match h.pressure {
+                vapor_proto::FuelPressureBand::Abundant => "abundant",
+                vapor_proto::FuelPressureBand::Conserving => "conserving",
+                vapor_proto::FuelPressureBand::ProtectedReserve => "protected reserve",
+            };
+            println!(
+                "Pool fuel horizon: {pressure_label} (ready: {}, parked: {}, last standing: {}, missions admitted: {})",
+                h.active_ready_count,
+                h.parked_available_count,
+                if h.last_standing_harness { "yes" } else { "no" },
+                if h.missions_admitted { "yes" } else { "no" },
+            );
+            println!(
+                "  Remaining: {:.1} fuel · Scheduled Missions: {:.1} fuel · Interactive reserve: {:.1} fuel",
+                h.estimated_pool_remaining_microfuel as f64 / 1e6,
+                h.committed_mission_demand_microfuel as f64 / 1e6,
+                h.interactive_reserve_microfuel as f64 / 1e6,
+            );
+            println!("  {}", h.reason);
+            if report.harnesses.is_empty() {
+                println!("No harnesses registered.");
+                return Ok(0);
+            }
+            println!(
+                "{:<24} {:<12} {:<8} {:<8} {:<10} {:<10} {:<8} {:<10}",
+                "HARNESS",
+                "PROVIDER",
+                "SLOT",
+                "SCORE",
+                "5M ERR/429",
+                "TTFT P95",
+                "RESETS",
+                "7D FUEL"
+            );
+            for row in &report.harnesses {
+                let slot = match row.slot_state {
+                    Some(vapor_proto::ExclusiveSlotState::Active) => "active",
+                    Some(vapor_proto::ExclusiveSlotState::Parked) => "parked",
+                    Some(vapor_proto::ExclusiveSlotState::Switching) => "switching",
+                    None => "-",
+                };
+                let score = format!("{}%", row.health_score_bps.0 / 100);
+                let errs = format!("{}/{}", row.transient_errors_5m, row.early_rate_limits_5m);
+                let ttft = row
+                    .ttft_p95_ms
+                    .map_or_else(|| "-".to_string(), |ms| format!("{ms}ms"));
+                let resets = format!("{}/{}", row.resets_observed_7d, row.earned_resets_7d);
+                let fuel = format!("{:.1}", row.measured_fuel_7d_micro as f64 / 1e6);
+                println!(
+                    "{:<24} {:<12} {:<8} {:<8} {:<10} {:<10} {:<8} {:<10}",
+                    row.account_id.0,
+                    row.provider.as_str(),
+                    slot,
+                    score,
+                    errs,
+                    ttft,
+                    resets,
+                    fuel,
+                );
+            }
+            Ok(0)
+        }
+        Command::PoolSwitch { account_id } => {
+            let client = VaporClient::from_env()?;
+            println!("Switching exclusive login slot to `{account_id}` via Vapor Browser...");
+            let resp = client.activate_slot(&AccountId(account_id)).await?;
+            if resp.switched {
+                match (&resp.previous_account_id, &resp.email) {
+                    (Some(prev), Some(email)) => println!(
+                        "Switched from `{}` to `{}` ({email}).",
+                        prev.0, resp.account_id.0
+                    ),
+                    (None, Some(email)) => {
+                        println!("Activated `{}` ({email}).", resp.account_id.0);
+                    }
+                    _ => println!("Activated `{}`.", resp.account_id.0),
+                }
+                return Ok(0);
+            }
+            Err(resp
+                .reason
+                .unwrap_or_else(|| "The harness switch did not complete.".into()))
         }
         Command::PoolImport => {
             let client = VaporClient::from_env()?;
@@ -3373,6 +3557,8 @@ mod tests {
                 label: "Work".to_string(),
                 config_dir: Some("/tmp/work".to_string()),
                 host: Some("mac-1".to_string()),
+                email: None,
+                browser_profile: None,
             }
         );
     }
@@ -3394,6 +3580,45 @@ mod tests {
         assert_eq!(
             parse_args(vec_s(&["harness", "renew", "--help"])).unwrap(),
             Command::Help
+        );
+        assert_eq!(
+            parse_args(vec_s(&["harness", "switch", "antigravity:two"])).unwrap(),
+            Command::PoolSwitch {
+                account_id: "antigravity:two".to_string(),
+            }
+        );
+        assert_eq!(
+            parse_args(vec_s(&["harness", "health", "--json", "--provider", "agy"])).unwrap(),
+            Command::PoolHealth {
+                json: true,
+                provider: Some(ProviderKind::Antigravity),
+            }
+        );
+        assert_eq!(
+            parse_args(vec_s(&[
+                "harness",
+                "add",
+                "--id",
+                "antigravity:two",
+                "--provider",
+                "agy",
+                "--label",
+                "Work AGY",
+                "--email",
+                "two@example.com",
+                "--browser-profile",
+                "antigravity:two",
+            ]))
+            .unwrap(),
+            Command::PoolAdd {
+                id: "antigravity:two".to_string(),
+                provider: ProviderKind::Antigravity,
+                label: "Work AGY".to_string(),
+                config_dir: None,
+                host: None,
+                email: Some("two@example.com".to_string()),
+                browser_profile: Some("antigravity:two".to_string()),
+            }
         );
         assert!(parse_args(vec_s(&["pool", "hold"])).is_err());
         assert!(parse_args(vec_s(&["pool", "unhold"])).is_err());

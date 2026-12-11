@@ -7,10 +7,18 @@
 pub mod chapters;
 pub mod dispatch;
 pub mod missions;
+pub mod pool_governor;
 
 pub mod search;
 
 pub mod surface;
+
+pub use pool_governor::{
+    DrainStrategy, EXCLUSIVE_SLOT_FACET, ExclusiveSlotMeta, ExclusiveSlotState, FuelPressureBand,
+    HEALTH_FACET, HarnessHealthEvent, HarnessHealthEventKind, HarnessHealthSummary,
+    HealthComparisonReport, PoolFuelHorizon, ProviderConcurrency, RecordHealthSignalRequest,
+    SwitchSlotResponse,
+};
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -30,6 +38,16 @@ impl ProviderKind {
             Self::Claude => "claude",
             Self::Codex => "codex",
             Self::Antigravity => "antigravity",
+        }
+    }
+
+    /// Returns whether harnesses for this provider can run concurrently on one host
+    /// or share a single host-exclusive login slot.
+    #[must_use]
+    pub const fn concurrency_mode(self) -> ProviderConcurrency {
+        match self {
+            Self::Claude | Self::Codex => ProviderConcurrency::ConcurrentProfiles,
+            Self::Antigravity => ProviderConcurrency::ExclusiveHostSlot,
         }
     }
 }

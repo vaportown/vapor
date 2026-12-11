@@ -5602,3 +5602,91 @@ async fn a_legacy_limit_is_telemetry_and_a_timed_hold_stops_leasing() {
     handle.abort();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn harness_health_and_pool_horizon_endpoints_report_exclusive_slot_and_pressure() {
+    let dir = unique_temp_dir("health-horizon");
+    let state = DaemonState::new(RoutingPolicy::default(), Some(dir.join("pool.json")), None);
+    let (addr, server) = spawn_test_server(state.clone()).await;
+
+    let now = DaemonState::now_secs();
+    let mut agy_active = AccountRecord {
+        facets: Default::default(),
+        id: AccountId("antigravity:primary".into()),
+        label: "Primary AGY".into(),
+        provider: ProviderKind::Antigravity,
+        host_id: Some(state.host_id().clone()),
+        pinned_host: Some(state.host_id().clone()),
+        config_dir: None,
+        readiness: AccountReadiness::Ready,
+        usage: Some(UsageSnapshot {
+            observed_at_secs: now,
+            five_hour: Some(QuotaWindow {
+                used: BasisPoints::from_percent(90),
+                resets_at_secs: Some(now + 3_600),
+                window_secs: 18_000,
+            }),
+            weekly: None,
+            groups: vec![],
+            earned_reset_available: false,
+        }),
+        active_sessions: 0,
+        active_frontier_sessions: 0,
+        supports_images: false,
+    };
+    vapor_proto::ExclusiveSlotMeta {
+        state: vapor_proto::ExclusiveSlotState::Active,
+        email: Some("primary@example.com".into()),
+        browser_profile: Some("antigravity:primary".into()),
+        last_active_at_secs: Some(now),
+        last_switch_error: None,
+    }
+    .apply_to_record(&mut agy_active);
+
+    let (status, body) = http_request(
+        addr,
+        "POST",
+        "/v1/accounts",
+        Some(&serde_json::to_string(&agy_active).unwrap()),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+
+    let signal = vapor_proto::RecordHealthSignalRequest {
+        kind: vapor_proto::HarnessHealthEventKind::LatencyMs,
+        value: 1_800,
+        recorded_at_secs: Some(now),
+    };
+    let (status, body) = http_request(
+        addr,
+        "POST",
+        "/v1/accounts/antigravity%3Aprimary/health",
+        Some(&serde_json::to_string(&signal).unwrap()),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+
+    let (status, body) = http_request(addr, "GET", "/v1/accounts/health", None).await;
+    assert_eq!(status, 200, "{body}");
+    let report: vapor_proto::HealthComparisonReport = serde_json::from_str(&body).unwrap();
+    assert_eq!(report.harnesses.len(), 1);
+    assert_eq!(report.harnesses[0].ttft_p50_ms, Some(1_800));
+    assert_eq!(
+        report.harnesses[0].slot_state,
+        Some(vapor_proto::ExclusiveSlotState::Active)
+    );
+    assert_eq!(
+        report.pool_horizon.pressure,
+        vapor_proto::FuelPressureBand::ProtectedReserve
+    );
+    assert!(!report.pool_horizon.missions_admitted);
+
+    let (status, body) =
+        http_request(addr, "GET", "/v1/pool/horizon?provider=antigravity", None).await;
+    assert_eq!(status, 200, "{body}");
+    let horizon: vapor_proto::PoolFuelHorizon = serde_json::from_str(&body).unwrap();
+    assert!(horizon.last_standing_harness);
+
+    server.abort();
+    let _ = std::fs::remove_dir_all(dir);
+}

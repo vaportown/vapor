@@ -19,6 +19,12 @@ pub(crate) struct NativeLogin {
     plan: Option<String>,
 }
 
+impl NativeLogin {
+    pub(crate) fn email(&self) -> &str {
+        &self.email
+    }
+}
+
 /// A scan can invalidate an observation while the preceding native probe is finishing.
 #[derive(Default)]
 pub(crate) struct LoginCache {
@@ -33,6 +39,7 @@ impl LoginCache {
     }
 }
 pub(crate) struct CachedLogin {
+    account_id: vapor_proto::AccountId,
     login: Option<NativeLogin>,
     pin: Option<HostId>,
     observed_at: u64,
@@ -43,6 +50,7 @@ pub(crate) struct CachedLogin {
 impl CachedLogin {
     pub fn new(row: &AccountRecord, login: Option<NativeLogin>) -> Self {
         Self {
+            account_id: row.id.clone(),
             observed_at: crate::DaemonState::now_secs(),
             directory: row.config_dir.clone(),
             host: row.host_id.clone(),
@@ -53,7 +61,7 @@ impl CachedLogin {
 
     fn recent_for(&self, row: &AccountRecord, seconds: u64) -> bool {
         row.provider == ProviderKind::Antigravity
-            && row.id.0 == "antigravity:local"
+            && row.id == self.account_id
             && row.config_dir == self.directory
             && row.host_id == self.host
             && row.pinned_host == self.pin
@@ -87,11 +95,23 @@ impl CachedLogin {
 }
 
 pub(crate) fn native_index(rows: &[AccountRecord], host: &HostId) -> Option<usize> {
-    let mut local = rows.iter().enumerate().filter(|(_, row)| {
-        row.provider == ProviderKind::Antigravity && crate::trail::local_enrollment(row, host)
-    });
-    let (index, row) = local.next()?;
-    (local.next().is_none() && row.id.0 == "antigravity:local").then_some(index)
+    let local: Vec<(usize, &AccountRecord)> = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| {
+            row.provider == ProviderKind::Antigravity && crate::trail::local_enrollment(row, host)
+        })
+        .collect();
+    if let Some((index, _)) = local.iter().find(|(_, row)| {
+        vapor_proto::ExclusiveSlotMeta::from_record(row)
+            .is_some_and(|meta| meta.state == vapor_proto::ExclusiveSlotState::Active)
+    }) {
+        return Some(*index);
+    }
+    let [(index, row)] = local.as_slice() else {
+        return None;
+    };
+    (row.id.0 == "antigravity:local").then_some(*index)
 }
 
 pub(crate) async fn observe(binary: &str, home: &Path) -> Option<NativeLogin> {
