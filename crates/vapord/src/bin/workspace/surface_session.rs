@@ -167,3 +167,38 @@ pub async fn run(resource: Option<&str>) -> Result<(), String> {
     session.stop();
     result
 }
+
+#[tokio::main(flavor = "current_thread")]
+pub async fn fuel_view() -> Result<(), String> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Config {
+        endpoint: String,
+        reader: vapor_proto::fuel_views::FuelViewProfile,
+    }
+    let mut config = vapor_os::secrets::Zeroizing::new(Vec::new());
+    BufReader::new(tokio::io::stdin())
+        .take(8193)
+        .read_until(b'\n', &mut config)
+        .await
+        .map_err(|_| "Invalid Fuel profile")?;
+    if config.len() > 8192 || config.last() != Some(&b'\n') {
+        return Err("Invalid Fuel profile".into());
+    }
+    let cfg: Config = serde_json::from_slice(&config).map_err(|_| "Invalid Fuel profile")?;
+    let bytes = serde_json::to_vec(&cfg.reader).map_err(|_| "Invalid Fuel profile")?;
+    let result =
+        vapor_app_core::network_session::fuel_views::read_reviewed_fuel(cfg.endpoint, bytes)
+            .await
+            .map_err(|_| "Fuel view unavailable")?;
+    let mut output = tokio::io::stdout();
+    output
+        .write_all(&result)
+        .await
+        .map_err(|_| "Fuel view closed")?;
+    output
+        .write_all(b"\n")
+        .await
+        .map_err(|_| "Fuel view closed")?;
+    Ok(())
+}

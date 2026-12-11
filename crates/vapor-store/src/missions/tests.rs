@@ -1424,3 +1424,4 @@ fn forum_claim_receipts_follow_the_eligible_pass_and_leave_its_funding_untouched
         receipt.fence
     );
 }
+mod fuel_window;
