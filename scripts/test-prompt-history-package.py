@@ -18,7 +18,7 @@ def installed_import(extracted, root, env, parent_namespace, prompt):
     if interfaces != {"lo"}:
         raise RuntimeError("the local-person import test requires only loopback")
     # The host and CLI perform normal local credential issuance/resolution in this empty home.
-    proc = subprocess.Popen([extracted / "vapord", "--state", root / "pool.json", "--probe-interval-secs", "0"],
+    proc = subprocess.Popen([extracted / "vapord", "--probe-interval-secs", "0"],
                             cwd=root, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         deadline = time.monotonic() + 10
