@@ -35,7 +35,9 @@ pub(super) fn open_authority(conn: &SqliteConn) -> Result<(), String> {
     conn.execute("ATTACH DATABASE ?1 AS view_witness", &[target.into()])?;
     const INITIALIZE_WITNESS: &str = "PRAGMA view_witness.application_id=1448302130;
               CREATE TABLE view_witness.session_view_witness_v1(slot INTEGER PRIMARY KEY CHECK(slot=1),stamp TEXT NOT NULL);";
-    const RESET_AUTHORITY: &str = "DELETE FROM _vapor_view_grants; DELETE FROM _vapor_view_sources;
+    const RESET_AUTHORITY: &str = "UPDATE _vapor_selection_effects SET phase='outcome_unknown', settled=coalesce(settled,0), generation=''
+                  WHERE phase IN ('prepared','queued','outcome_unknown');
+                DELETE FROM _vapor_view_grants; DELETE FROM _vapor_view_sources;
                 INSERT OR REPLACE INTO _vapor_view_epoch VALUES(1,lower(hex(randomblob(16))));
                 INSERT OR REPLACE INTO view_witness.session_view_witness_v1 SELECT * FROM _vapor_view_epoch;";
     const ADVANCE_WITNESS: &str = "CREATE TEMP TRIGGER vapor_session_view_witness AFTER UPDATE OF stamp ON main._vapor_view_epoch BEGIN
@@ -65,7 +67,7 @@ pub(super) fn open_authority(conn: &SqliteConn) -> Result<(), String> {
     })
 }
 
-fn checked_epoch(conn: &SqliteConn) -> Result<bool, String> {
+pub(super) fn checked_epoch(conn: &SqliteConn) -> Result<bool, String> {
     Ok(conn.view_files_current()? && !conn.query_cached(VALID_EPOCH, &[])?.is_empty())
 }
 fn text_key(text: &str, max: usize) -> bool {

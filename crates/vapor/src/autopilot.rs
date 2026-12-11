@@ -960,13 +960,13 @@ pub const INBOX_PERSON_QUIET_MS: u64 = 3_000;
 /// The longest line typed, in characters, [`INBOX_PREFIX`] included. A client shows a
 /// longer paste as a placeholder, not as text: the composer would never be seen to
 /// hold the message, and the placeholder would sit in it.
-const INBOX_MAX_TYPED: usize = 500;
+const INBOX_MAX_TYPED: usize = vapor_proto::selection_effects::MAX_TYPED;
 /// The longest message typed, in characters, before [`INBOX_PREFIX`]. The daemon
 /// allows twice as much; the rest is cut.
 const INBOX_MAX_TEXT: usize = INBOX_MAX_TYPED - INBOX_PREFIX.len();
 /// Every message is typed behind this, so its first character is never one a client
 /// reads as a command: `/` for a slash command, `!` for a shell line, `#` for a note.
-pub const INBOX_PREFIX: &str = "Vapor: ";
+pub use vapor_proto::selection_effects::{PREFIX as INBOX_PREFIX, inbox_line_with_limit};
 /// Enter is pressed at most this many times for one message.
 const INBOX_ENTER_ATTEMPTS: u32 = 3;
 /// How many message ids are remembered, so one offered again is not typed again.
@@ -1047,35 +1047,6 @@ pub struct Inbox {
     unconfirmed: Option<InboxWrite>,
 }
 
-/// Whether `ch` is a Unicode format character (category Cf): invisible, and able to
-/// reorder or hide the text around it.
-fn is_format_char(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{00AD}'
-            | '\u{0600}'..='\u{0605}'
-            | '\u{061C}'
-            | '\u{06DD}'
-            | '\u{070F}'
-            | '\u{0890}'..='\u{0891}'
-            | '\u{08E2}'
-            | '\u{180E}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'..='\u{2064}'
-            | '\u{2066}'..='\u{206F}'
-            | '\u{FEFF}'
-            | '\u{FFF9}'..='\u{FFFB}'
-            | '\u{110BD}'
-            | '\u{110CD}'
-            | '\u{13430}'..='\u{1343F}'
-            | '\u{1BCA0}'..='\u{1BCA3}'
-            | '\u{1D173}'..='\u{1D17A}'
-            | '\u{E0001}'
-            | '\u{E0020}'..='\u{E007F}'
-    )
-}
-
 /// `text` as the one line that is typed, without [`INBOX_PREFIX`]: control characters
 /// and line separators become spaces, runs of spaces collapse, and the rest is cut at
 /// [`INBOX_MAX_TEXT`] characters. Format characters are dropped, and so is every `@`,
@@ -1083,32 +1054,6 @@ fn is_format_char(ch: char) -> bool {
 /// sequence must never reach the client from here whatever it sent.
 fn inbox_line(text: &str) -> String {
     inbox_line_with_limit(text, INBOX_MAX_TEXT)
-}
-
-fn inbox_line_with_limit(text: &str, max_chars: usize) -> String {
-    let mut out = String::new();
-    let mut count = 0;
-    let mut gap = false;
-    for ch in text.chars() {
-        if ch.is_whitespace() || ch.is_control() {
-            gap = true;
-            continue;
-        }
-        if ch == '@' || is_format_char(ch) {
-            continue;
-        }
-        if count + usize::from(gap && count > 0) >= max_chars {
-            break;
-        }
-        if gap && count > 0 {
-            out.push(' ');
-            count += 1;
-        }
-        gap = false;
-        out.push(ch);
-        count += 1;
-    }
-    out
 }
 
 impl Inbox {
@@ -1153,6 +1098,7 @@ impl Inbox {
                     self.waiting.push_back(InboxMessage {
                         id: message.id,
                         text: formatted,
+                        selection_binding: message.selection_binding,
                         from_session: message.from_session,
                         correlation_id: message.correlation_id,
                         delivery_mode: message.delivery_mode,
@@ -1225,9 +1171,46 @@ impl Inbox {
         }
     }
 
+    /// A claimed disclosure names one exact recipient. A rotating or replaced provider
+    /// cannot inherit either its pending paste or an Enter for its existing draft.
+    pub fn verify_selection_recipient(
+        &mut self,
+        child: u32,
+        provider: vapor_proto::ProviderKind,
+        payer: &str,
+    ) {
+        let current = |m: &InboxMessage| {
+            m.selection_binding.as_ref().is_none_or(|b| {
+                b.pid == std::process::id()
+                    && b.child_pid == child
+                    && b.provider == provider
+                    && b.payer == payer
+            })
+        };
+        if self.typing.as_ref().is_some_and(|m| !current(&m.message)) {
+            let m = self.typing.take().unwrap();
+            self.unconfirmed = None;
+            self.settle(m.message.id, INBOX_UNCONFIRMED);
+        }
+        self.drop_selections(|m| !current(m));
+    }
+
+    fn drop_selections(&mut self, drop: impl Fn(&InboxMessage) -> bool) {
+        let mut index = 0;
+        while index < self.waiting.len() {
+            if drop(&self.waiting[index]) {
+                let id = self.waiting.remove(index).expect("valid waiting index").id;
+                self.settle(id, INBOX_REFUSED);
+            } else {
+                index += 1
+            }
+        }
+    }
+
     /// A new client took over the session (an account switch). A message that was being
     /// typed went to the old one, and is given up; messages not yet typed wait on.
     pub fn client_replaced(&mut self) {
+        self.drop_selections(|m| m.selection_binding.is_some());
         self.unconfirmed = None;
         self.idle_since = None;
         if let Some(typing) = self.typing.take() {
@@ -1312,7 +1295,10 @@ impl Inbox {
                     if draft_shown(&typing.message.text) {
                         // Enter was taken as part of a paste, or not at all: the
                         // message sits in the composer and the session waits on nobody.
-                        if may_enter && typing.enters < INBOX_ENTER_ATTEMPTS {
+                        if may_enter
+                            && typing.message.selection_binding.is_none()
+                            && typing.enters < INBOX_ENTER_ATTEMPTS
+                        {
                             typing.enters += 1;
                             typing.step = InboxStep::Started {
                                 until: now + self.pace.answer_grace,
@@ -3254,5 +3240,36 @@ mod tests {
             ),
             settled("msg/btw-1", InboxSettle::SENT)
         );
+    }
+}
+
+#[cfg(test)]
+mod reviewed_selection_tests {
+    use super::*;
+    use vapor_proto::{ProviderKind, selection_effects::SelectionBinding};
+    #[test]
+    fn a_new_child_or_payer_cannot_inherit_a_reviewed_passage_while_ordinary_mail_remains_queued() {
+        let binding = SelectionBinding {
+            pid: std::process::id(),
+            child_pid: 100,
+            provider: ProviderKind::Codex,
+            payer: "demo".into(),
+        };
+        for (child, payer) in [(101, "demo"), (100, "other")] {
+            let mut inbox = Inbox::new(Pace::default());
+            let mut selected = InboxMessage::simple("selection/receipt", "one passage");
+            selected.selection_binding = Some(binding.clone());
+            inbox.offer(selected);
+            inbox.offer(InboxMessage::simple("ordinary", "another message"));
+            inbox.verify_selection_recipient(100, ProviderKind::Codex, "demo");
+            assert_eq!(inbox.waiting.len(), 2);
+            inbox.verify_selection_recipient(child, ProviderKind::Codex, payer);
+            assert_eq!(inbox.waiting.len(), 1);
+            assert_eq!(inbox.waiting.front().unwrap().id, "ordinary");
+            assert_eq!(
+                inbox.settled.pop_front(),
+                Some(("selection/receipt".into(), INBOX_REFUSED))
+            );
+        }
     }
 }

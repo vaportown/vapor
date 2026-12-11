@@ -1229,6 +1229,7 @@ USAGE:
   vapor dispatch [--host <host-id>] [--project <p>] [--cwd <dir>] [--provider <claude|codex|agy>] <prompt...>
   vapor guide                             Print the reference for agents in a Vapor session
   vapor field quotes (prepare|save|search|forget) --stdin   Manage personal selections on this host
+  vapor field selection (prepare|confirm|status|cancel) --stdin   Review a disclosure to an existing session
   vapor history prompts --query-stdin     Search private prompts on this host
   vapor history import --after SECONDS    Preview local prompt history imports
   vapor history embed --next-batch        Prepare local prompts for search by meaning
@@ -2576,6 +2577,9 @@ async fn run_provider(
     // Messages the daemon holds for this session are asked for only while it sits idle
     // at an empty prompt. A Mission pass takes none, and neither does a session whose
     // daemon is on another machine.
+    let selection_recipient: Arc<
+        std::sync::Mutex<Option<vapor_proto::selection_effects::SelectionBinding>>,
+    > = Default::default();
     let inbox = has_inbox(mission_run, &client).then(|| {
         let idle = Arc::new(AtomicBool::new(false));
         let readiness = Arc::new(AtomicU8::new(
@@ -2588,18 +2592,45 @@ async fn run_provider(
         let session = config.session_id.0.clone();
         let poll_readiness = Arc::clone(&readiness);
         let poll_btw = Arc::clone(&supports_btw);
+        let recipient = Arc::clone(&selection_recipient);
+        let record = task_id.map(str::to_owned);
         let fetch = move || {
             let (client, session) = (client.clone(), session.clone());
             let state =
                 vapor_proto::SessionDeliveryState::from_u8(poll_readiness.load(Ordering::Relaxed));
             let btw = poll_btw.load(Ordering::Relaxed);
+            let presence = record.as_ref().and_then(|id| {
+                recipient
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone()
+                    .map(
+                        |binding| vapor_proto::selection_effects::SelectionPresence {
+                            session_id: id.clone(),
+                            binding,
+                        },
+                    )
+            });
             async move {
                 if state == vapor_proto::SessionDeliveryState::HumanActive {
                     return Ok(None);
                 }
-                client
+                let ordinary = client
                     .session_inbox_with_readiness(&session, state, btw)
-                    .await
+                    .await?;
+                if let Some(mut m) = ordinary {
+                    if m.id.starts_with(vapor_proto::selection_effects::INBOX_REF) {
+                        return Ok(None);
+                    }
+                    m.selection_binding = None;
+                    return Ok(Some(m));
+                }
+                if state == vapor_proto::SessionDeliveryState::IdlePrompt
+                    && let Some(p) = presence
+                {
+                    return client.receive_selection(&session, &p).await;
+                }
+                Ok(None)
             }
         };
         // A message that arrives as the session ends has nobody to type it.
@@ -2680,15 +2711,17 @@ async fn run_provider(
                 move || token_client.session_token_for(&session)
             });
         if let Some((held, idle, readiness, supports_btw, settle_tx)) = inbox_link {
-            runner = runner.with_inbox_readiness(
-                held,
-                move |id, outcome| {
-                    let _ = settle_tx.send(ToDaemon::InboxSettled(id, outcome));
-                },
-                idle,
-                readiness,
-                supports_btw,
-            );
+            runner = runner
+                .with_inbox_readiness(
+                    held,
+                    move |id, outcome| {
+                        let _ = settle_tx.send(ToDaemon::InboxSettled(id, outcome));
+                    },
+                    idle,
+                    readiness,
+                    supports_btw,
+                )
+                .with_selection_recipient(selection_recipient);
         }
         if let Some(tid) = attach_task_id {
             runner = runner.with_spawn_callback(move |pid, session_id, account_id, native| {
