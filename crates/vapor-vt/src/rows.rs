@@ -66,7 +66,38 @@ pub(crate) fn is_blank(line: &str) -> bool {
     line.trim().is_empty()
 }
 
-/// Whether `hay` contains `needle`, ignoring ASCII case. `needle` is ASCII. Allocation-free:
+/// Normalizes purely typographic character variants that CLIs drift between across releases:
+/// ASCII case, no-break space (`\u{a0}` -> `' '`), curly apostrophes (`’`, `‘`, `ʼ` -> `'`),
+/// and curly double quotes (`“`, `”` -> `"`).
+/// Non-ASCII letters (such as Cyrillic lookalikes) are left untouched so homoglyphs never match.
+#[inline]
+pub(crate) const fn norm_char(c: char) -> char {
+    match c {
+        '\u{a0}' => ' ',
+        '’' | '‘' | 'ʼ' => '\'',
+        '“' | '”' => '"',
+        _ => c.to_ascii_lowercase(),
+    }
+}
+
+/// Glyphs CLIs use to separate shortcut clauses in a footer hint or status row.
+/// Vertical box borders (`│`, `┃`, `║`) are intentionally excluded.
+#[inline]
+pub(crate) const fn is_hint_separator(c: char) -> bool {
+    matches!(c, '·' | '•' | '|' | '∙' | '⋅')
+}
+
+/// Normalizes a character inside a key-hint or status footer, collapsing separator glyphs to `'·'`.
+#[inline]
+pub(crate) const fn norm_hint_char(c: char) -> char {
+    if is_hint_separator(c) {
+        '·'
+    } else {
+        norm_char(c)
+    }
+}
+
+/// Whether `hay` contains `needle`, ignoring ASCII case. Allocation-free:
 /// the classifiers run on every output chunk.
 pub(crate) fn contains_ci(hay: &str, needle: &str) -> bool {
     let (hay, needle) = (hay.as_bytes(), needle.as_bytes());
@@ -76,19 +107,221 @@ pub(crate) fn contains_ci(hay: &str, needle: &str) -> bool {
             .any(|window| window.eq_ignore_ascii_case(needle))
 }
 
-/// Whether `text` starts with `prefix`, ignoring ASCII case. `prefix` is ASCII.
+/// Strips `prefix` from `text`, ignoring ASCII case. Allocation-free and UTF-8 boundary safe.
+pub(crate) fn strip_prefix_ci<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+    let len = prefix.len();
+    (text.is_char_boundary(len)
+        && text
+            .as_bytes()
+            .get(..len)
+            .is_some_and(|start| start.eq_ignore_ascii_case(prefix.as_bytes())))
+    .then(|| &text[len..])
+}
+
+/// Whether `text` starts with `prefix`, ignoring ASCII case. Allocation-free.
 pub(crate) fn starts_with_ci(text: &str, prefix: &str) -> bool {
-    text.as_bytes()
-        .get(..prefix.len())
-        .is_some_and(|start| start.eq_ignore_ascii_case(prefix.as_bytes()))
+    strip_prefix_ci(text, prefix).is_some()
+}
+
+/// Strips `suffix` from `text`, ignoring ASCII case. Allocation-free and UTF-8 boundary safe.
+pub(crate) fn strip_suffix_ci<'a>(text: &'a str, suffix: &str) -> Option<&'a str> {
+    let start = text.len().checked_sub(suffix.len())?;
+    (text.is_char_boundary(start)
+        && text.as_bytes()[start..].eq_ignore_ascii_case(suffix.as_bytes()))
+    .then(|| &text[..start])
 }
 
 /// Whether `text` ends with `suffix`, ignoring ASCII case. Allocation-free.
 pub(crate) fn ends_with_ci(text: &str, suffix: &str) -> bool {
-    text.len()
-        .checked_sub(suffix.len())
-        .filter(|&start| text.is_char_boundary(start))
-        .is_some_and(|start| text.as_bytes()[start..].eq_ignore_ascii_case(suffix.as_bytes()))
+    strip_suffix_ci(text, suffix).is_some()
+}
+
+/// Splits `text` on the first occurrence of `needle`, ignoring ASCII case.
+/// Allocation-free; preserves the original casing of both returned slices.
+pub(crate) fn split_once_ci<'a>(text: &'a str, needle: &str) -> Option<(&'a str, &'a str)> {
+    if needle.is_empty() {
+        return Some(("", text));
+    }
+    let needle_bytes = needle.as_bytes();
+    for (idx, _) in text.char_indices() {
+        let end = idx + needle_bytes.len();
+        if end > text.len() {
+            break;
+        }
+        if text.is_char_boundary(end)
+            && text.as_bytes()[idx..end].eq_ignore_ascii_case(needle_bytes)
+        {
+            return Some((&text[..idx], &text[end..]));
+        }
+    }
+    None
+}
+
+/// Whether `a` and `b` match after typographic normalization (`norm_char`). Allocation-free.
+pub(crate) fn eq_norm_str(a: &str, b: &str) -> bool {
+    a.chars().map(norm_char).eq(b.chars().map(norm_char))
+}
+
+/// Whether `text` and `expected` have the same whitespace-separated words after typographic
+/// normalization. Allocation-free.
+pub(crate) fn eq_norm_words(text: &str, expected: &str) -> bool {
+    eq_norm_words_iter(text.split_whitespace(), expected)
+}
+
+/// Whether `words` matches `expected`'s whitespace-separated words after typographic
+/// normalization. Allocation-free.
+pub(crate) fn eq_norm_words_iter<'a>(
+    mut words: impl Iterator<Item = &'a str>,
+    expected: &str,
+) -> bool {
+    let mut want = expected.split_whitespace();
+    loop {
+        match (words.next(), want.next()) {
+            (Some(a), Some(b)) if eq_norm_str(a, b) => continue,
+            (None, None) => return true,
+            _ => return false,
+        }
+    }
+}
+
+/// Strips `prefix` from `text` char-by-char using `norm_char`. Allocation-free and safe across
+/// differing byte lengths (e.g. curly `’` vs straight `'`).
+pub(crate) fn strip_prefix_norm<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+    let mut text_chars = text.char_indices();
+    for want in prefix.chars() {
+        let (_, got) = text_chars.next()?;
+        if norm_char(got) != norm_char(want) {
+            return None;
+        }
+    }
+    let rest_start = text_chars.next().map_or(text.len(), |(idx, _)| idx);
+    Some(&text[rest_start..])
+}
+
+/// Strips `suffix` from `text` char-by-char from the right using `norm_char`. Allocation-free.
+pub(crate) fn strip_suffix_norm<'a>(text: &'a str, suffix: &str) -> Option<&'a str> {
+    let mut text_chars = text.char_indices().rev();
+    let mut cut = text.len();
+    for want in suffix.chars().rev() {
+        let (idx, got) = text_chars.next()?;
+        if norm_char(got) != norm_char(want) {
+            return None;
+        }
+        cut = idx;
+    }
+    Some(&text[..cut])
+}
+
+/// Splits `text` on the first occurrence of `needle` under `norm_char`. Allocation-free.
+pub(crate) fn split_once_norm<'a>(text: &'a str, needle: &str) -> Option<(&'a str, &'a str)> {
+    if needle.is_empty() {
+        return Some(("", text));
+    }
+    for (idx, _) in text.char_indices() {
+        if let Some(after) = strip_prefix_norm(&text[idx..], needle) {
+            return Some((&text[..idx], after));
+        }
+    }
+    None
+}
+
+/// Strips a normalized multi-word prefix from `text`, allowing any whitespace between words.
+/// Requires a word boundary after the last word unless `expected_prefix` ends with punctuation.
+/// Returns the remaining original slice of `text` immediately after the last matched word.
+pub(crate) fn strip_prefix_norm_words<'a>(text: &'a str, expected_prefix: &str) -> Option<&'a str> {
+    let mut rest = text;
+    let mut last_word_ends_alnum = false;
+    let mut matched_any = false;
+    for want in expected_prefix.split_whitespace() {
+        rest = rest.trim_start();
+        rest = strip_prefix_norm(rest, want)?;
+        last_word_ends_alnum = want.chars().next_back().is_some_and(char::is_alphanumeric);
+        matched_any = true;
+    }
+    if !matched_any {
+        return Some(text);
+    }
+    if last_word_ends_alnum
+        && let Some(next) = rest.chars().next()
+        && next.is_alphanumeric()
+    {
+        return None;
+    }
+    Some(rest)
+}
+
+/// Whether the non-whitespace characters of `rows` equal `expected`'s non-whitespace characters
+/// under `norm_char`. Allocation-free; tolerates arbitrary terminal line wrapping.
+pub(crate) fn eq_norm_compact_rows<S: AsRef<str>>(rows: &[S], expected: &str) -> bool {
+    rows.iter()
+        .flat_map(|row| row.as_ref().chars())
+        .filter(|c| !c.is_whitespace())
+        .map(norm_char)
+        .eq(expected
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .map(norm_char))
+}
+
+/// Whether the non-whitespace characters of `rows` equal `expected`'s non-whitespace characters
+/// under `norm_hint_char` (normalizing ASCII case, quotes, and hint separators `·`/`•`/`|`).
+/// Allocation-free.
+pub(crate) fn eq_norm_hint_rows<S: AsRef<str>>(rows: &[S], expected: &str) -> bool {
+    rows.iter()
+        .flat_map(|row| row.as_ref().chars())
+        .filter(|c| !c.is_whitespace())
+        .map(norm_hint_char)
+        .eq(expected
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .map(norm_hint_char))
+}
+
+/// Splits a hint or footer row into trimmed non-empty clauses separated by `is_hint_separator`.
+pub(crate) fn hint_clauses(text: &str) -> impl Iterator<Item = &str> {
+    text.split(is_hint_separator)
+        .map(str::trim)
+        .filter(|clause| !clause.is_empty())
+}
+
+/// Whether `text` consists of exactly `expected` shortcut clauses separated by `is_hint_separator`,
+/// compared with `eq_norm_words`. Allocation-free.
+pub(crate) fn hint_eq_clauses(text: &str, expected: &[&str]) -> bool {
+    let mut got = hint_clauses(text);
+    for want in expected {
+        let Some(clause) = got.next() else {
+            return false;
+        };
+        if !eq_norm_words(clause, want) {
+            return false;
+        }
+    }
+    got.next().is_none()
+}
+
+/// Whether `text`'s leading shortcut clauses (separated by `is_hint_separator`) match `expected`
+/// via `eq_norm_words`. Allocation-free.
+pub(crate) fn hint_starts_with_clauses(text: &str, expected: &[&str]) -> bool {
+    let mut got = hint_clauses(text);
+    for want in expected {
+        let Some(clause) = got.next() else {
+            return false;
+        };
+        if !eq_norm_words(clause, want) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Splits `text` on the first `is_hint_separator`.
+pub(crate) fn split_once_hint_sep(text: &str) -> Option<(&str, &str)> {
+    text.split_once(is_hint_separator)
+}
+
+/// Splits `text` on the last `is_hint_separator`.
+pub(crate) fn rsplit_once_hint_sep(text: &str) -> Option<(&str, &str)> {
+    text.rsplit_once(is_hint_separator)
 }
 
 /// A row without the vertical edges of a box drawn around it.
@@ -285,5 +518,81 @@ mod tests {
         assert!(is_decorative("────────"));
         assert!(!is_decorative("── title ──"));
         assert!(!is_decorative(""));
+    }
+
+    #[test]
+    fn typographic_normalization_handles_drift_without_folding_homoglyphs() {
+        assert!(eq_norm_words(
+            "You’ve  hit\u{a0}your usage limit",
+            "You've hit your usage limit"
+        ));
+        assert!(eq_norm_words(
+            "try “fix lint errors”",
+            "Try \"fix lint errors\""
+        ));
+        // Cyrillic 'а' (U+0430) must never match ASCII 'a'.
+        assert!(!eq_norm_words(
+            "Yеs, I trust this folder",
+            "Yes, I trust this folder"
+        ));
+        assert_eq!(
+            strip_prefix_norm("You’ve hit your Opus limit", "you've hit your "),
+            Some("Opus limit")
+        );
+        assert_eq!(
+            strip_suffix_norm("access to “example.com”?", "\"?"),
+            Some("access to “example.com")
+        );
+        assert_eq!(
+            split_once_ci("You've HIT YOUR Opus Limit", "hit your "),
+            Some(("You've ", "Opus Limit"))
+        );
+        assert_eq!(
+            strip_prefix_norm_words(
+                "  wait here,  then continue   automatically at 10pm",
+                "Wait here, then continue automatically"
+            ),
+            Some(" at 10pm")
+        );
+        // Word boundary check prevents prefix matching inside a longer word.
+        assert_eq!(
+            strip_prefix_norm_words(
+                "Wait here, then continue automaticallyx",
+                "Wait here, then continue automatically"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn hint_matchers_tolerate_separators_casing_and_wrapping() {
+        for sep in ["·", "•", "|", "∙", "⋅"] {
+            let line = format!("Enter to confirm {sep} Esc to cancel");
+            assert!(hint_eq_clauses(
+                &line,
+                &["enter to confirm", "esc to cancel"]
+            ));
+            assert!(eq_norm_hint_rows(
+                &[line.as_str()],
+                "Enter to confirm · Esc to cancel"
+            ));
+        }
+        assert!(eq_norm_hint_rows(
+            &["  enter to confirm • esc to", "  cancel"],
+            "Enter to confirm · Esc to cancel"
+        ));
+        // Vertical box borders are not hint separators.
+        assert!(!hint_eq_clauses(
+            "Enter to confirm │ Esc to cancel",
+            &["enter to confirm", "esc to cancel"]
+        ));
+        assert!(!hint_eq_clauses(
+            "enter to confirm · esc to cancel · extra",
+            &["enter to confirm", "esc to cancel"]
+        ));
+        assert!(hint_starts_with_clauses(
+            "↑/↓ navigate • tab amend | ctrl+g edit",
+            &["↑/↓ navigate", "tab amend"]
+        ));
     }
 }

@@ -13,8 +13,10 @@
 //! missing says so, and why the reading is still safe.
 
 use crate::rows::{
-    contains_ci, ends_with_ci, indent, is_blank, is_decorative, is_dialog_hint, menu_option, reach,
-    strip_box_frame, text_width,
+    contains_ci, eq_norm_compact_rows, eq_norm_hint_rows, eq_norm_words, hint_clauses, indent,
+    is_blank, is_decorative, is_dialog_hint, is_hint_separator, menu_option, norm_char, reach,
+    split_once_ci, strip_box_frame, strip_prefix_norm, strip_prefix_norm_words, strip_suffix_norm,
+    text_width,
 };
 
 /// The client's own accepting choice. An accepting choice on the screen's last row is read
@@ -278,7 +280,7 @@ pub(crate) fn folder_question(lines: &[String], columns: Option<usize>) -> Optio
     while end < first.min(start + FOLDER_ROWS) {
         let text = rows[end].trim();
         if text.is_empty()
-            || text.starts_with(QUESTION_PREFIX)
+            || strip_prefix_norm_words(text, QUESTION_PREFIX).is_some()
             || (end > start && compact.is_some_and(|width| !wraps_onto(rows[end - 1], text, width)))
         {
             break;
@@ -301,7 +303,7 @@ pub(crate) fn folder_question(lines: &[String], columns: Option<usize>) -> Optio
         || (end == start + FOLDER_ROWS
             && end < first
             && !blank(end)
-            && !rows[end].trim_start().starts_with(QUESTION_PREFIX))
+            && strip_prefix_norm_words(rows[end], QUESTION_PREFIX).is_none())
     {
         return None;
     }
@@ -323,7 +325,7 @@ pub(crate) fn folder_question(lines: &[String], columns: Option<usize>) -> Optio
         return None;
     };
     // With nothing drawn under it, the last row may not be drawn to its end yet.
-    if hint.is_none() && accept == 1 && two.label != ACCEPT_LABEL {
+    if hint.is_none() && accept == 1 && !eq_norm_words(two.label, ACCEPT_LABEL) {
         return None;
     }
     // Older clients number both choices, in the order they are drawn. The numbers are only
@@ -407,11 +409,17 @@ const LIMIT_NOTICE_ROWS: usize = 2;
 fn limit_notice(row: &str) -> bool {
     let row = row.trim();
     let row = row.strip_prefix('⚠').map_or(row, str::trim_start);
-    row.strip_prefix(LIMIT_NOTICE).is_some_and(|rest| {
-        rest.is_empty()
-            || rest
-                .strip_prefix(" · limit resets ")
-                .is_some_and(|when| !when.trim().is_empty() && !when.contains(" · "))
+    strip_prefix_norm_words(row, LIMIT_NOTICE).is_some_and(|rest| {
+        let rest = rest.trim_start();
+        if rest.is_empty() {
+            return true;
+        }
+        let mut chars = rest.chars();
+        chars.next().is_some_and(is_hint_separator)
+            && strip_prefix_norm_words(chars.as_str(), "limit resets").is_some_and(|when| {
+                let when = when.trim();
+                !when.is_empty() && !when.chars().any(is_hint_separator)
+            })
     })
 }
 
@@ -447,11 +455,12 @@ fn placeholder(prompt: &str) -> bool {
     else {
         return false;
     };
-    text == RESEND_HINT
-        || text
-            .strip_prefix("Try \"")
-            .and_then(|example| example.strip_suffix('"'))
-            .is_some_and(|example| !example.is_empty() && !example.contains('"'))
+    eq_norm_words(text, RESEND_HINT)
+        || strip_prefix_norm(text, "Try \"")
+            .and_then(|example| strip_suffix_norm(example, "\""))
+            .is_some_and(|example| {
+                !example.is_empty() && !example.chars().any(|c| norm_char(c) == '"')
+            })
 }
 
 /// The composer's rows: the rule above the draft, the rule under it, and the screen's last
@@ -633,11 +642,11 @@ pub(crate) fn limited_model(lines: &[String]) -> Option<LimitedModel> {
         .map(|row| row.trim())
         .collect::<Vec<_>>()
         .join(" ");
-    let rest = text.split_once("hit your ")?.1;
-    if rest.starts_with("limit for this model") {
+    let rest = split_once_ci(&text, "hit your ")?.1;
+    if strip_prefix_norm_words(rest, "limit for this model").is_some() {
         return Some(LimitedModel::Unnamed);
     }
-    let name = rest.split_once(" limit")?.0;
+    let name = split_once_ci(rest, " limit")?.0;
     (name.chars().count() <= MODEL_NAME_CHARS
         && name.starts_with(|c: char| c.is_ascii_uppercase())
         && name
@@ -646,22 +655,58 @@ pub(crate) fn limited_model(lines: &[String]) -> Option<LimitedModel> {
     .then(|| LimitedModel::Named(name.to_string()))
 }
 
+/// Whether `footer` is Claude Code's key-hint block at the bottom of its limit menu.
+///
+/// Allocation-free so every non-limit screen rejects immediately. Accepts case, separator
+/// (`·`, `•`, `|`), narrow-terminal wrapping, and extra key-hint clauses (such as navigation
+/// or tab shortcuts), while rejecting prose or incomplete hints.
+fn is_limit_menu_hint(footer: &[String]) -> bool {
+    if !(1..=3).contains(&footer.len()) {
+        return false;
+    }
+    if eq_norm_hint_rows(footer, "Enter to confirm · Esc to cancel")
+        || eq_norm_hint_rows(footer, "Enter to select · Esc to cancel")
+    {
+        return true;
+    }
+    if footer.len() != 1 {
+        return false;
+    }
+    let mut count = 0usize;
+    let mut has_confirm = false;
+    let mut has_cancel = false;
+    for clause in hint_clauses(footer[0].trim()) {
+        count += 1;
+        if count > 4 || clause.chars().count() > 48 || !names_a_key(clause) {
+            return false;
+        }
+        if eq_norm_words(clause, "enter to confirm")
+            || eq_norm_words(clause, "enter to select")
+            || eq_norm_words(clause, "enter confirm")
+            || eq_norm_words(clause, "enter select")
+        {
+            has_confirm = true;
+        } else if eq_norm_words(clause, "esc to cancel")
+            || eq_norm_words(clause, "escape to cancel")
+            || eq_norm_words(clause, "esc cancel")
+        {
+            has_cancel = true;
+        }
+    }
+    (2..=4).contains(&count) && has_confirm && has_cancel
+}
+
 /// The block of rows right above Claude's model-limit choices (empty when there is none)
 /// and the choice the pointer is on, when the screen ends in that menu.
 fn model_limit_parts(lines: &[String]) -> Option<(&[String], usize)> {
-    const HINT: &str = "Enter to confirm · Esc to cancel";
     const STOP: &str = "Stop and wait for limit to reset";
     let last = lines.iter().rposition(|l| !is_blank(l))?;
-    if !ends_with_ci(HINT, lines[last].trim()) {
-        return None;
-    }
     // Only the footer and its adjacent choices matter. A small window can wrap each label
     // across several physical rows or clip the refusal above.
     let tail = &lines[last.saturating_sub(23)..=last];
     let mut blocks = tail.rsplit(|l| is_blank(l)).filter(|b| !b.is_empty());
-    let compact = |s: &str| s.split_whitespace().collect::<String>();
     let footer = blocks.next()?;
-    if !compact(&footer.join(" ")).eq_ignore_ascii_case(&compact(HINT)) {
+    if !is_limit_menu_hint(footer) {
         return None;
     }
     let block = blocks.next()?;
@@ -689,7 +734,7 @@ fn model_limit_parts(lines: &[String]) -> Option<(&[String], usize)> {
     };
     let selected = choices.iter().position(|choice| choice.selected)?;
     (choices.iter().all(|choice| choice.column == first.column)
-        && compact(&first.label) == compact(STOP)
+        && eq_norm_compact_rows(&[first.label.as_str()], STOP)
         && waits_here(&second.label)
         && choices.iter().filter(|choice| choice.selected).count() == 1)
         .then(|| (blocks.next().unwrap_or(&[]), selected))
@@ -707,14 +752,12 @@ fn waits_here(label: &str) -> bool {
         "when the limit resets",
         "when your usage limit resets",
     ];
-    let label = label.split_whitespace().collect::<Vec<_>>().join(" ");
-    let Some(rest) = label.strip_prefix(WAIT).and_then(|r| r.strip_prefix(' ')) else {
+    let Some(rest) = strip_prefix_norm_words(label, WAIT) else {
         return false;
     };
-    WHEN.contains(&rest)
-        || rest
-            .strip_prefix("at ")
-            .is_some_and(|time| !time.trim().is_empty())
+    let rest = rest.trim();
+    WHEN.iter().any(|when| eq_norm_words(rest, when))
+        || strip_prefix_norm_words(rest, "at").is_some_and(|time| !time.trim().is_empty())
 }
 
 /// Rows of the screen's tail the older limit menu is looked for in.
@@ -776,7 +819,7 @@ pub(crate) fn legacy_limit_menu(lines: &[String]) -> bool {
                 && if index == 0 {
                     ["stop and wait", "stop and wait for limit to reset"]
                         .iter()
-                        .any(|label| option.label.eq_ignore_ascii_case(label))
+                        .any(|label| eq_norm_words(option.label, label))
                 } else {
                     [
                         "switch to usage credits",
@@ -786,7 +829,7 @@ pub(crate) fn legacy_limit_menu(lines: &[String]) -> bool {
                         "upgrade your plan",
                     ]
                     .iter()
-                    .any(|label| option.label.eq_ignore_ascii_case(label))
+                    .any(|label| eq_norm_words(option.label, label))
                 }
         })
 }

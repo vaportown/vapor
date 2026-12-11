@@ -15,26 +15,29 @@
 //! No rule here needs ink: every one is about which rows are where.
 
 use crate::rows::{
-    contains_ci, is_blank, is_decorative, is_dialog_hint, menu_option, starts_with_ci,
-    strip_box_frame,
+    contains_ci, eq_norm_str, eq_norm_words, hint_eq_clauses, is_blank, is_decorative,
+    is_dialog_hint, is_hint_separator, menu_option, norm_char, split_once_hint_sep,
+    split_once_norm, starts_with_ci, strip_box_frame, strip_prefix_ci, strip_prefix_norm,
+    strip_prefix_norm_words, strip_suffix_ci, strip_suffix_norm,
 };
 
 const HEADING: &str = "Folder access";
-const FOLDER_KEYS: [&str; 2] = [
-    "enter continue · esc back",
-    "enter continue · esc back · ⌃c quit",
-];
 /// The choice that grants access. It is compared with a whole label, never searched for.
 const ACCEPT_LABEL: &str = "Trust and continue";
 /// The body opens with the question. Here it only ends the folder name above it: a small
 /// terminal leaves no blank row between the two.
 const QUESTION_PREFIX: &str = "Trust this folder?";
 /// Below a repository's root the client notes which folder its answer is saved for.
-const NOTE_PREFIX: &str = "Note: ";
+const NOTE_PREFIX: &str = "Note:";
 const POINTER: &str = "› ";
 const INDENT: &str = "  ";
 /// The marks Codex draws before its editor's draft.
 const PROMPTS: [char; 2] = ['›', '»'];
+
+fn is_folder_keys(line: &str) -> bool {
+    hint_eq_clauses(line, &["enter continue", "esc back"])
+        || hint_eq_clauses(line, &["enter continue", "esc back", "⌃c quit"])
+}
 
 /// The folder question as Codex draws it.
 pub(crate) struct FolderReading {
@@ -87,10 +90,10 @@ fn named_folders(rows: &[String]) -> (Option<String>, Option<String>) {
     let mut at = At::Heading;
     for row in rows {
         let text = row.trim();
-        if text.starts_with(QUESTION_PREFIX) {
+        if strip_prefix_norm_words(text, QUESTION_PREFIX).is_some() {
             break;
         }
-        if text.starts_with(NOTE_PREFIX) {
+        if strip_prefix_norm_words(text, NOTE_PREFIX).is_some() {
             at = At::Note;
             continue;
         }
@@ -123,7 +126,7 @@ fn named_folders(rows: &[String]) -> (Option<String>, Option<String>) {
 pub(crate) fn folder_question(lines: &[String]) -> Option<FolderReading> {
     let first = lines.iter().position(|l| !is_blank(l))?;
     let last = lines.iter().rposition(|l| !is_blank(l))?;
-    if lines[first].trim() != HEADING || !FOLDER_KEYS.contains(&lines[last].trim()) {
+    if !eq_norm_words(lines[first].trim(), HEADING) || !is_folder_keys(lines[last].trim()) {
         return None;
     }
     let end = first + 1 + lines[first + 1..last].iter().rposition(|l| !is_blank(l))?;
@@ -148,7 +151,7 @@ pub(crate) fn folder_question(lines: &[String]) -> Option<FolderReading> {
         if choice.selected && selected.replace(index).is_some() {
             return None;
         }
-        if choice.label == ACCEPT_LABEL && accept.replace(index).is_some() {
+        if eq_norm_words(choice.label, ACCEPT_LABEL) && accept.replace(index).is_some() {
             return None;
         }
     }
@@ -193,7 +196,7 @@ const EFFORTS: [&str; 9] = [
 /// This crate keeps no table of model names, so any `gpt-` or `codex` model followed by an
 /// effort is read as the footer. The row is only ever looked for under the editor.
 fn model_footer(text: &str) -> bool {
-    let Some((prefix, _)) = text.split_once('·') else {
+    let Some((prefix, _)) = split_once_hint_sep(text) else {
         return false;
     };
     let Some((model, effort)) = prefix.trim().rsplit_once(char::is_whitespace) else {
@@ -212,14 +215,15 @@ fn warning_footer(text: &str) -> bool {
     };
     !count.is_empty()
         && count.bytes().all(|b| b.is_ascii_digit())
-        && matches!(hint, "warning · f2 to view" | "warnings · f2 to view")
+        && (hint_eq_clauses(hint, &["warning", "f2 to view"])
+            || hint_eq_clauses(hint, &["warnings", "f2 to view"]))
 }
 
 /// A row the client draws under its editor that takes no answer.
 fn status_footer(text: &str) -> bool {
     model_footer(text)
         || warning_footer(text)
-        || text == "tab to queue message"
+        || eq_norm_words(text, "tab to queue message")
         || starts_with_ci(text, "← for agents")
         || starts_with_ci(text, "? for shortcuts")
         || contains_ci(text, "context left")
@@ -245,8 +249,8 @@ fn empty_prompt(prompt: &str) -> bool {
     };
     let text = rest.trim();
     text.is_empty()
-        || text.eq_ignore_ascii_case("ask codex to do anything")
-        || text.eq_ignore_ascii_case("type a message or /command")
+        || eq_norm_words(text, "ask codex to do anything")
+        || eq_norm_words(text, "type a message or /command")
 }
 
 /// The editor: the lowest row that opens with the prompt mark in the first column, a draft's
@@ -294,7 +298,14 @@ pub(crate) fn shows_draft(lines: &[String]) -> bool {
 fn working_marker(line: &str) -> bool {
     let status = line.split('│').next().unwrap_or_default().trim_end();
     status.starts_with(['•', '◦'])
-        && (status.ends_with("esc to interrupt)") || status.contains("esc to interrupt) ·"))
+        && (strip_suffix_norm(status, "esc to interrupt)").is_some()
+            || split_once_norm(status, "esc to interrupt)").is_some_and(|(_, after)| {
+                after
+                    .trim_start()
+                    .chars()
+                    .next()
+                    .is_some_and(is_hint_separator)
+            }))
 }
 
 /// Whether the block the client draws directly above its editor is a turn in progress. The
@@ -309,14 +320,13 @@ fn working_above(lines: &[String], editor: usize) -> bool {
             !(is_blank(line)
                 || is_decorative(line)
                 || line.starts_with(' ')
-                || line.trim_end() == "• Queued follow-up inputs")
+                || eq_norm_words(line.trim(), "• Queued follow-up inputs"))
         })
         .is_some_and(|line| working_marker(line))
 }
 
-/// How Codex words its refusal at a usage limit, without whitespace and with a straight
-/// apostrophe.
-const LIMIT_NOTICE: &str = "■You'vehityourusagelimit";
+/// How Codex words its refusal at a usage limit, normalized without whitespace.
+const LIMIT_NOTICE: &str = "■you'vehityourusagelimit";
 
 /// Whether the block directly above the editor is Codex's notice that the account hit its
 /// usage limit: `■ You've hit your usage limit. …` from the first column, wrapped onto rows
@@ -353,7 +363,7 @@ fn limit_notice_above(lines: &[String], editor: usize) -> bool {
         .iter()
         .flat_map(|line| line.chars())
         .filter(|c| !c.is_whitespace())
-        .map(|c| if c == '’' { '\'' } else { c });
+        .map(norm_char);
     LIMIT_NOTICE.chars().all(|c| shown.next() == Some(c))
         && shown.next().is_none_or(|next| !next.is_alphanumeric())
 }
@@ -400,7 +410,10 @@ fn dialog_above(lines: &[String], editor: usize) -> bool {
     })
 }
 
-const PICKER_FOOTER: &str = "enter select · esc back";
+fn is_picker_footer(line: &str) -> bool {
+    hint_eq_clauses(line, &["enter select", "esc back"])
+}
+
 const CREDITS_BANNER: &str = concat!(
     "You've reached your workspace credit limit ",
     "Your workspace is out of credits. Ask your workspace owner to add more. Notify owner?"
@@ -416,7 +429,7 @@ fn matches_wrapped_body<'a>(lines: impl Iterator<Item = &'a str>, expected: &str
     let mut words = expected.split_whitespace().rev().peekable();
     for line in lines {
         for word in line.split_whitespace().rev() {
-            if words.next() != Some(word) {
+            if !words.next().is_some_and(|want| eq_norm_str(word, want)) {
                 return false;
             }
         }
@@ -432,17 +445,29 @@ fn matches_wrapped_body<'a>(lines: impl Iterator<Item = &'a str>, expected: &str
 /// pointer, and its key row as the last row on the screen.
 fn workspace_limit_picker(lines: &[String]) -> bool {
     let mut bottom = lines.iter().rev().map(|line| line.trim());
-    if bottom.by_ref().find(|line| !line.is_empty()) != Some(PICKER_FOOTER) {
+    if !bottom
+        .by_ref()
+        .find(|line| !line.is_empty())
+        .is_some_and(is_picker_footer)
+    {
         return false;
     }
     let Some(no) = bottom.by_ref().find(|line| !line.is_empty()) else {
         return false;
     };
-    if !matches!(
-        (bottom.next(), no),
-        (Some("› 1. Yes (y)"), "2. No (default) (n)")
-            | (Some("1. Yes (y)"), "› 2. No (default) (n)")
-    ) {
+    let Some(yes) = bottom.next() else {
+        return false;
+    };
+    let (yes_pointed, yes_label) = yes
+        .strip_prefix(POINTER)
+        .map_or((false, yes), |rest| (true, rest));
+    let (no_pointed, no_label) = no
+        .strip_prefix(POINTER)
+        .map_or((false, no), |rest| (true, rest));
+    if (yes_pointed == no_pointed)
+        || !eq_norm_words(yes_label, "1. Yes (y)")
+        || !eq_norm_words(no_label, "2. No (default) (n)")
+    {
         return false;
     }
     let body = bottom
@@ -454,8 +479,7 @@ fn workspace_limit_picker(lines: &[String]) -> bool {
 
 /// A choice's own label, alone or followed by its description in a column of its own.
 fn labelled(row: &str, label: &str) -> bool {
-    row.strip_prefix(label)
-        .is_some_and(|rest| rest.is_empty() || rest.starts_with("  "))
+    strip_prefix_ci(row, label).is_some_and(|rest| rest.is_empty() || rest.starts_with("  "))
 }
 
 /// Codex can open its suggestion to switch to a cheaper model right under its notice that
@@ -468,7 +492,11 @@ fn limit_advice(lines: &[String]) -> bool {
     // Rows keep their leading spaces: Codex draws the notice from the first column.
     let mut rows = lines.iter().rev().map(|line| line.trim_end()).peekable();
     skip_blank(&mut rows);
-    if rows.next().map(str::trim_start) != Some(PICKER_FOOTER) {
+    if !rows
+        .next()
+        .map(str::trim_start)
+        .is_some_and(is_picker_footer)
+    {
         return false;
     }
     skip_blank(&mut rows);
@@ -486,22 +514,22 @@ fn limit_advice(lines: &[String]) -> bool {
     });
     skip_blank(&mut rows);
     let Some(model) = rows.next().and_then(|question| {
-        question
-            .trim_start()
-            .strip_prefix("Switch to ")?
-            .strip_suffix(" for lower credit usage?")
+        let trimmed = question.trim_start();
+        strip_prefix_norm(trimmed, "Switch to ")
+            .and_then(|rest| strip_suffix_ci(rest, " for lower credit usage?"))
     }) else {
         return false;
     };
     if selected != 1
         || model.is_empty()
         || model.contains(char::is_whitespace)
-        || !first
-            .strip_prefix("1. Switch to ")
-            .is_some_and(|rest| labelled(rest, model))
+        || !strip_prefix_norm(first, "1. Switch to ").is_some_and(|rest| labelled(rest, model))
         || !labelled(second, "2. Keep current model")
         || !labelled(third, "3. Keep current model (never show again)")
-        || rows.next().map(str::trim_start) != Some(ADVICE_HEADING)
+        || !rows
+            .next()
+            .map(str::trim_start)
+            .is_some_and(|heading| eq_norm_words(heading, ADVICE_HEADING))
     {
         return false;
     }
@@ -513,8 +541,7 @@ fn limit_advice(lines: &[String]) -> bool {
             return false;
         }
         if let Some(notice) = row.strip_prefix("■ ") {
-            return notice.starts_with("You’ve hit your usage limit")
-                || notice.starts_with("You've hit your usage limit");
+            return strip_prefix_norm(notice, "You've hit your usage limit").is_some();
         }
         if row.starts_with(['›', '»', '•', '└', '⚠', '■']) {
             return false;

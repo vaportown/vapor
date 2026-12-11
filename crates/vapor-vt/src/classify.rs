@@ -165,10 +165,7 @@ pub fn offers_paid_usage_lines(lines: &[String]) -> bool {
             .map(str::trim_start)
             .filter(|rest| !rest.is_empty())
     }
-    let hint = |row: &str| {
-        let lower = row.to_lowercase();
-        MENU_HINTS.iter().any(|h| lower.contains(h))
-    };
+    let hint = |row: &str| MENU_HINTS.iter().any(|h| crate::rows::contains_ci(row, h));
 
     let pointed_number = rows.iter().any(|row| marked(row).is_some_and(&numbered));
     if !pointed_number && !rows.iter().any(|row| hint(row)) {

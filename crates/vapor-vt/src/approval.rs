@@ -25,7 +25,11 @@
 
 use crate::classify::ProviderKind;
 use crate::folder_question::FolderStep;
-use crate::rows::{ends_with_ci, indent, reach, starts_with_ci};
+use crate::rows::{
+    contains_ci, ends_with_ci, eq_norm_words, hint_clauses, hint_eq_clauses, indent, reach,
+    split_once_ci, split_once_norm, starts_with_ci, strip_prefix_ci, strip_prefix_norm,
+    strip_suffix_ci, strip_suffix_norm,
+};
 use crate::screen::VtScreen;
 
 /// What a client asked permission to do.
@@ -475,9 +479,9 @@ const NOT_ALL_SHOWN: &str = "Part of the request is not shown.";
 /// tall for the terminal ("↑ 176 more lines"), or a "One-time Yes only: …" notice.
 fn claude_cut_mark(row: &str) -> bool {
     let row = row.trim();
-    row.starts_with("One-time Yes only")
+    starts_with_ci(row, "One-time Yes only")
         || (row.starts_with(['↑', '↓'])
-            && (row.ends_with("more lines") || row.ends_with("more line")))
+            && (ends_with_ci(row, "more lines") || ends_with_ci(row, "more line")))
 }
 
 /// Rows without the frame Claude Code draws down the left of some boxed text.
@@ -524,8 +528,8 @@ struct McpTool {
 /// rows outside the arguments' box, and only for this server: an argument or the tool's
 /// description can name any tool.
 fn claude_mcp_tool(detail: &str, outside: &[String]) -> Option<McpTool> {
-    let call = detail.strip_suffix("(MCP)")?.trim_end();
-    let (server, rest) = call.split_once(" — ")?;
+    let call = strip_suffix_ci(detail, "(MCP)")?.trim_end();
+    let (server, rest) = call.split_once(" — ").or_else(|| call.split_once(" – "))?;
     let server = server.trim();
     let (title, inline) = rest.split_once(':').unwrap_or((rest, ""));
     let display = snake(title);
@@ -535,11 +539,15 @@ fn claude_mcp_tool(detail: &str, outside: &[String]) -> Option<McpTool> {
     let prefix = format!("mcp__{server}__");
     let id = outside.iter().find_map(|row| {
         let mut words = row.split_whitespace();
-        (words.next() == Some("Rule"))
+        words
+            .next()
+            .is_some_and(|w| w.eq_ignore_ascii_case("Rule"))
             .then(|| words.next())
             .flatten()
             .and_then(|word| word.strip_prefix(&prefix))
-            .filter(|id| !id.is_empty() && words.next() == Some("from"))
+            .filter(|id| {
+                !id.is_empty() && words.next().is_some_and(|w| w.eq_ignore_ascii_case("from"))
+            })
             .map(str::to_string)
     });
     let (name, display) = match id {
@@ -555,6 +563,30 @@ fn claude_mcp_tool(detail: &str, outside: &[String]) -> Option<McpTool> {
     })
 }
 
+fn is_claude_approval_hint(hint: &str) -> bool {
+    if !(strip_suffix_norm(hint, "Esc to cancel").is_some()
+        || strip_suffix_norm(hint, "Escape to cancel").is_some())
+    {
+        return false;
+    }
+    if strip_prefix_norm(hint, "Enter to confirm").is_some()
+        || strip_prefix_norm(hint, "Enter to select").is_some()
+        || strip_prefix_norm(hint, "Tab to amend").is_some()
+    {
+        return true;
+    }
+    let mut clauses = hint_clauses(hint);
+    let Some(first) = clauses.next() else {
+        return false;
+    };
+    (eq_norm_words(first, "↑/↓ to navigate") || eq_norm_words(first, "↑/↓ navigate"))
+        && clauses.any(|clause| {
+            eq_norm_words(clause, "enter to confirm")
+                || eq_norm_words(clause, "enter to select")
+                || eq_norm_words(clause, "tab to amend")
+        })
+}
+
 /// Claude Code draws a request under a full rule: a title row, what is asked for (a
 /// command or a file's content between two dashed rules), the question "Do you want to …?",
 /// its numbered choices with "Yes" first and a refusal last, and a key row that ends in
@@ -563,9 +595,7 @@ fn claude_mcp_tool(detail: &str, outside: &[String]) -> Option<McpTool> {
 fn claude(rows: &[&str], cols: usize) -> Option<ApprovalRequest> {
     let (&hint, above) = rows.split_last()?;
     let hint = hint.trim();
-    if !ends_with_ci(hint, "Esc to cancel")
-        || !(starts_with_ci(hint, "Enter to confirm") || starts_with_ci(hint, "Tab to amend"))
-    {
+    if !is_claude_approval_hint(hint) {
         return None;
     }
     let mut end = above.len();
@@ -578,24 +608,25 @@ fn claude(rows: &[&str], cols: usize) -> Option<ApprovalRequest> {
         rows,
         end,
         '❯',
-        |label| label == "Yes",
-        |label| label == "No" || label.starts_with("No,"),
+        |label| eq_norm_words(label, "Yes"),
+        |label| eq_norm_words(label, "No") || starts_with_ci(label, "No,"),
     )?;
     let question_row = first_row.checked_sub(1)?;
     let question = rows[question_row].trim();
-    if !question.starts_with("Do you want to") || !question.ends_with('?') {
+    if strip_prefix_norm(question, "Do you want to").is_none() || !question.ends_with('?') {
         return None;
     }
     let refused = |text: &str| {
-        let text = text.to_lowercase();
-        CLAUDE_REFUSED.iter().any(|marker| text.contains(marker))
+        CLAUDE_REFUSED
+            .iter()
+            .any(|marker| contains_ci(text, marker))
     };
     if refused(question) {
         return None;
     }
     cut |= rows[..question_row]
         .iter()
-        .any(|row| row.trim().starts_with("One-time Yes only"));
+        .any(|row| starts_with_ci(row.trim(), "One-time Yes only"));
     let Some(rule) = rows[..question_row]
         .iter()
         .rposition(|row| is_rule(row, '─'))
@@ -661,11 +692,14 @@ fn claude(rows: &[&str], cols: usize) -> Option<ApprovalRequest> {
         _ => (rest, None),
     };
 
-    if !CLAUDE_TITLES.iter().any(|known| title.starts_with(known)) {
+    if !CLAUDE_TITLES
+        .iter()
+        .any(|known| starts_with_ci(title, known))
+    {
         unclear = unclear.or(Some("Vapor does not know this kind of request."));
     }
     let mut readings = Vec::new();
-    let (kind, summary, reason) = if title.starts_with("Bash command") {
+    let (kind, summary, reason) = if starts_with_ci(title, "Bash command") {
         let command = boxed?;
         let command: Vec<String> = unframe(command);
         let command: Vec<&str> = command.iter().map(String::as_str).collect();
@@ -679,16 +713,18 @@ fn claude(rows: &[&str], cols: usize) -> Option<ApprovalRequest> {
             joined(&command, cols)
         });
         (ApprovalKind::Command, summary, reason)
-    } else if title.starts_with("Fetch") {
+    } else if starts_with_ci(title, "Fetch") {
         // The URL is boxed as `url: …`, and may run onto rows of its own before the
         // framed prompt.
         let url_rows: Option<Vec<&str>> = boxed.and_then(|rows| {
-            let start = rows.iter().position(|row| row.trim().starts_with("url:"))?;
+            let start = rows
+                .iter()
+                .position(|row| starts_with_ci(row.trim(), "url:"))?;
             let more = rows[start + 1..]
                 .iter()
                 .take_while(|row| {
                     let row = row.trim();
-                    !row.starts_with('│') && !row.starts_with("prompt:")
+                    !row.starts_with('│') && !starts_with_ci(row, "prompt:")
                 })
                 .count();
             Some(rows[start..=start + more].to_vec())
@@ -698,8 +734,10 @@ fn claude(rows: &[&str], cols: usize) -> Option<ApprovalRequest> {
             Some(rows) => (rows.clone(), unframe(rows)),
             None => (before_box.get(..1)?.to_vec(), unframe(before_box.get(..1)?)),
         };
-        if url_rows.is_some() {
-            texts[0] = texts[0].trim_start_matches("url:").trim().to_string();
+        if url_rows.is_some()
+            && let Some(rest) = strip_prefix_ci(&texts[0], "url:")
+        {
+            texts[0] = rest.trim().to_string();
         }
         let url = spread(&raw, &texts, cols);
         if url.edge || raw.len() > 1 {
@@ -708,13 +746,13 @@ fn claude(rows: &[&str], cols: usize) -> Option<ApprovalRequest> {
         let (summary, others) = read_every_way(&url.lines, &url.readings, str::to_string);
         readings = others;
         (ApprovalKind::Fetch, summary, host)
-    } else if title.starts_with("Network request") {
+    } else if starts_with_ci(title, "Network request") {
         // The host a sandboxed command wants to reach, boxed as `Host: name`.
         let rows = boxed.unwrap_or(before_box);
         let at = rows
             .iter()
-            .position(|row| row.trim().starts_with("Host:"))?;
-        let host = rows[at].trim().trim_start_matches("Host:").trim();
+            .position(|row| starts_with_ci(row.trim(), "Host:"))?;
+        let host = strip_prefix_ci(rows[at].trim(), "Host:")?.trim();
         if rows.len() > 1 || near_edge(rows[at], cols) {
             unclear = unclear.or(Some(SPREAD));
         }
@@ -723,7 +761,7 @@ fn claude(rows: &[&str], cols: usize) -> Option<ApprovalRequest> {
             host.to_string(),
             Some(title.to_string()),
         )
-    } else if title.starts_with("Read") {
+    } else if starts_with_ci(title, "Read") {
         // Reading changes nothing; the floor still keeps secret files to the person. The
         // path is above the box, or in it as `Read(path)`.
         let (rows, in_box) = if before_box.is_empty() {
@@ -739,7 +777,7 @@ fn claude(rows: &[&str], cols: usize) -> Option<ApprovalRequest> {
             if !in_box {
                 return Some(text.to_string());
             }
-            text.strip_prefix("Read(")
+            strip_prefix_ci(text, "Read(")
                 .and_then(|t| t.strip_suffix(')'))
                 .map(str::to_string)
         };
@@ -754,9 +792,12 @@ fn claude(rows: &[&str], cols: usize) -> Option<ApprovalRequest> {
         });
         readings = others;
         (ApprovalKind::Tool, summary, None)
-    } else if title.ends_with(" file") || title.starts_with("Edit") || title.starts_with("Write") {
+    } else if ends_with_ci(title, " file")
+        || starts_with_ci(title, "Edit")
+        || starts_with_ci(title, "Write")
+    {
         // One row for the path; a notebook edit adds a row that describes it.
-        let notebook = title.starts_with("Edit notebook");
+        let notebook = starts_with_ci(title, "Edit notebook");
         // The second row describes the edit unless it may continue the path: it names a
         // folder, or the path's row reaches the edge.
         let described = (notebook
@@ -881,9 +922,6 @@ const CODEX_KEY_ROWS: [&str; 2] = [
 /// (`APPROVAL_TOOL_PARAM_DISPLAY_LIMIT`).
 const CODEX_SHOWN_ARGUMENTS: usize = 3;
 
-/// The key row under a Codex MCP tool approval.
-const CODEX_TOOL_KEY_ROW: &str = "enter to submit | esc to cancel";
-
 /// Rows of Codex prompts that are for the person and never for Vapor: switching to a
 /// cheaper model, rate limits, folder trust, a form an MCP server asks to fill, the
 /// questions Codex itself asks, links and app installs. Alone, each of these prompts is
@@ -907,8 +945,8 @@ const CODEX_NEVER: [&str; 12] = [
 /// Whether `row` belongs to a Codex prompt Vapor never answers.
 fn codex_never(row: &str) -> bool {
     let row = row.trim();
-    CODEX_NEVER.iter().any(|marker| row.contains(marker))
-        || (row.starts_with("Question ") && row.contains(" unanswered)"))
+    CODEX_NEVER.iter().any(|marker| contains_ci(row, marker))
+        || (starts_with_ci(row, "Question ") && contains_ci(row, " unanswered)"))
 }
 
 /// The row Codex draws in place of the end of a request too tall for its box:
@@ -916,7 +954,8 @@ fn codex_never(row: &str) -> bool {
 fn codex_clip_row(row: &str) -> bool {
     let row = row.trim();
     row.strip_prefix("[… ")
-        .and_then(|rest| rest.split_once(" lines]"))
+        .or_else(|| row.strip_prefix("[... "))
+        .and_then(|rest| split_once_ci(rest, " lines]"))
         .is_some_and(|(n, _)| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
 }
 
@@ -935,10 +974,13 @@ const HIDDEN_ARGUMENTS: &str = "Codex may have hidden some of the tool's argumen
 fn codex(rows: &[&str], after_blank: &[bool], cols: usize) -> Option<ApprovalRequest> {
     let (&hint, above) = rows.split_last()?;
     let hint = hint.trim();
-    if hint == CODEX_TOOL_KEY_ROW {
+    if hint_eq_clauses(hint, &["enter to submit", "esc to cancel"]) {
         return codex_tool(rows, cols);
     }
-    if !CODEX_KEY_ROWS.contains(&hint) {
+    if !CODEX_KEY_ROWS
+        .iter()
+        .any(|known| eq_norm_words(hint, known))
+    {
         return None;
     }
     let (selected, count, first_row) = choices(
@@ -952,9 +994,9 @@ fn codex(rows: &[&str], after_blank: &[bool], cols: usize) -> Option<ApprovalReq
                 "Yes, grant these permissions for this turn",
             ]
             .iter()
-            .any(|once| label.starts_with(once))
+            .any(|once| starts_with_ci(label, once))
         },
-        |label| label.starts_with("No"),
+        |label| starts_with_ci(label, "No"),
     )?;
     let first_label = rows[first_row]
         .trim_start()
@@ -963,8 +1005,8 @@ fn codex(rows: &[&str], after_blank: &[bool], cols: usize) -> Option<ApprovalReq
         .trim_start_matches("1. ");
     let is_question = |row: &&str| {
         let row = row.trim();
-        (row.starts_with("Would you like to")
-            || row.starts_with("Do you want to approve network access to \""))
+        (strip_prefix_norm(row, "Would you like to").is_some()
+            || strip_prefix_norm(row, "Do you want to approve network access to \"").is_some())
             && row.ends_with('?')
     };
     let clipped = rows[..first_row].iter().any(|row| codex_clip_row(row));
@@ -1039,110 +1081,116 @@ fn codex(rows: &[&str], after_blank: &[bool], cols: usize) -> Option<ApprovalReq
     let field = |name: &str| {
         fields
             .iter()
-            .find(|(label, _)| label == name)
+            .find(|(label, _)| label.eq_ignore_ascii_case(name))
             .map(|(_, values)| joined(values, cols))
     };
     // Each question allows once with a choice of its own.
     let mut once = "Yes, proceed";
     let mut readings = Vec::new();
-    let (kind, summary, reason) = if question == "Would you like to run the following command?" {
-        match fields.iter().find(|(label, _)| label == "$") {
-            Some(command) => {
-                readings = row_readings(&command.1, cols).unwrap_or_else(|| {
-                    unclear = unclear.or(Some(TOO_MANY_BREAKS));
-                    Vec::new()
-                });
-                let summary = command_lines(&command.1, cols).unwrap_or_else(|| {
-                    unclear = Some(CUT_SHORT);
-                    joined(&command.1, cols)
-                });
-                (ApprovalKind::Command, summary, field("Reason"))
+    let (kind, summary, reason) =
+        if eq_norm_words(question, "Would you like to run the following command?") {
+            match fields.iter().find(|(label, _)| label == "$") {
+                Some(command) => {
+                    readings = row_readings(&command.1, cols).unwrap_or_else(|| {
+                        unclear = unclear.or(Some(TOO_MANY_BREAKS));
+                        Vec::new()
+                    });
+                    let summary = command_lines(&command.1, cols).unwrap_or_else(|| {
+                        unclear = Some(CUT_SHORT);
+                        joined(&command.1, cols)
+                    });
+                    (ApprovalKind::Command, summary, field("Reason"))
+                }
+                None if clipped => (ApprovalKind::Command, question.to_string(), field("Reason")),
+                None => return None,
             }
-            None if clipped => (ApprovalKind::Command, question.to_string(), field("Reason")),
-            None => return None,
-        }
-    } else if question == "Would you like to make the following edits?" {
-        // Every file the patch touches, one per line.
-        let destinations: Vec<String> = fields
-            .iter()
-            .filter(|(label, _)| label == "Destination")
-            .map(|(_, values)| joined(values, cols))
-            .collect();
-        if destinations.iter().any(|d| d == "unavailable") {
-            unclear = unclear.or(Some(UNKNOWN));
-        }
-        match destinations.is_empty() {
-            false => (
-                ApprovalKind::Edit,
-                destinations.join("\n"),
-                field("Reason").or_else(|| field("Description")),
-            ),
-            true if clipped => (ApprovalKind::Edit, question.to_string(), field("Reason")),
-            true => return None,
-        }
-    } else if question.starts_with("Would you like to send input to ") {
-        // Keys typed into a running process: read as a command, so the floor sees them.
-        let input = fields.iter().find(|(label, _)| label == "Input");
-        let summary = match input.map(|(_, values)| values.as_slice()) {
-            Some([one]) => debug_string(one),
-            _ => None,
+        } else if eq_norm_words(question, "Would you like to make the following edits?") {
+            // Every file the patch touches, one per line.
+            let destinations: Vec<String> = fields
+                .iter()
+                .filter(|(label, _)| label.eq_ignore_ascii_case("Destination"))
+                .map(|(_, values)| joined(values, cols))
+                .collect();
+            if destinations
+                .iter()
+                .any(|d| d.eq_ignore_ascii_case("unavailable"))
+            {
+                unclear = unclear.or(Some(UNKNOWN));
+            }
+            match destinations.is_empty() {
+                false => (
+                    ApprovalKind::Edit,
+                    destinations.join("\n"),
+                    field("Reason").or_else(|| field("Description")),
+                ),
+                true if clipped => (ApprovalKind::Edit, question.to_string(), field("Reason")),
+                true => return None,
+            }
+        } else if starts_with_ci(question, "Would you like to send input to ") {
+            // Keys typed into a running process: read as a command, so the floor sees them.
+            let input = fields
+                .iter()
+                .find(|(label, _)| label.eq_ignore_ascii_case("Input"));
+            let summary = match input.map(|(_, values)| values.as_slice()) {
+                Some([one]) => debug_string(one),
+                _ => None,
+            };
+            // Vapor cannot tell what reads the input: a shell, a REPL or a remote session.
+            // Only one printable line, with at most one Enter after it, is clear. Control keys
+            // could edit, interrupt or run what comes before or after them.
+            if let Some(input) = &summary {
+                let line = input
+                    .strip_suffix('\n')
+                    .or_else(|| input.strip_suffix('\r'))
+                    .unwrap_or(input);
+                // Printable ASCII only: Unicode adds invisible format characters, bidi
+                // controls and line separators the floor would not read as a reader sees them.
+                if line.trim().is_empty() || !line.chars().all(|c| matches!(c, ' '..='~')) {
+                    unclear = unclear.or(Some(CONTROL_KEYS));
+                }
+            }
+            // Input with no text is still read, as Codex shows it, for the person.
+            let summary = summary.filter(|input| !input.is_empty());
+            let summary = summary.unwrap_or_else(|| {
+                unclear = unclear.or(Some(UNKNOWN));
+                field("Input").unwrap_or_else(|| question.to_string())
+            });
+            (ApprovalKind::Command, summary, field("Reason"))
+        } else if let Some(host) =
+            strip_prefix_norm(question, "Do you want to approve network access to \"")
+                .and_then(|rest| strip_suffix_norm(rest, "\"?"))
+        {
+            once = "Yes, just this once";
+            (ApprovalKind::Fetch, host.to_string(), field("Reason"))
+        } else if eq_norm_words(question, "Would you like to grant these permissions?") {
+            once = "Yes, grant these permissions for this turn";
+            // A grant draws no command: a `$` row is a reason drawn to look like one.
+            if fields.iter().any(|(label, _)| label == "$") {
+                unclear = Some(AMBIGUOUS);
+            }
+            let rule = field("Permission rule").unwrap_or_default();
+            if rule.trim().is_empty() {
+                unclear = unclear.or(Some(UNKNOWN));
+            }
+            (
+                ApprovalKind::Tool,
+                format!("Grant permissions: {rule}"),
+                field("Reason"),
+            )
+        } else {
+            // A question Vapor does not know: read, but for the person.
+            unclear = Some(UNKNOWN);
+            let command = fields
+                .iter()
+                .find(|(label, _)| label == "$")
+                .map(|(_, rows)| command_lines(rows, cols).unwrap_or_else(|| joined(rows, cols)));
+            let detail = command
+                .or_else(|| field("Destination"))
+                .or_else(|| field("Tool"))
+                .unwrap_or_else(|| question.to_string());
+            (ApprovalKind::Tool, detail, field("Reason"))
         };
-        // Vapor cannot tell what reads the input: a shell, a REPL or a remote session.
-        // Only one printable line, with at most one Enter after it, is clear. Control keys
-        // could edit, interrupt or run what comes before or after them.
-        if let Some(input) = &summary {
-            let line = input
-                .strip_suffix('\n')
-                .or_else(|| input.strip_suffix('\r'))
-                .unwrap_or(input);
-            // Printable ASCII only: Unicode adds invisible format characters, bidi
-            // controls and line separators the floor would not read as a reader sees them.
-            if line.trim().is_empty() || !line.chars().all(|c| matches!(c, ' '..='~')) {
-                unclear = unclear.or(Some(CONTROL_KEYS));
-            }
-        }
-        // Input with no text is still read, as Codex shows it, for the person.
-        let summary = summary.filter(|input| !input.is_empty());
-        let summary = summary.unwrap_or_else(|| {
-            unclear = unclear.or(Some(UNKNOWN));
-            field("Input").unwrap_or_else(|| question.to_string())
-        });
-        (ApprovalKind::Command, summary, field("Reason"))
-    } else if let Some(host) = question
-        .strip_prefix("Do you want to approve network access to \"")
-        .and_then(|rest| rest.strip_suffix("\"?"))
-    {
-        once = "Yes, just this once";
-        (ApprovalKind::Fetch, host.to_string(), field("Reason"))
-    } else if question == "Would you like to grant these permissions?" {
-        once = "Yes, grant these permissions for this turn";
-        // A grant draws no command: a `$` row is a reason drawn to look like one.
-        if fields.iter().any(|(label, _)| label == "$") {
-            unclear = Some(AMBIGUOUS);
-        }
-        let rule = field("Permission rule").unwrap_or_default();
-        if rule.trim().is_empty() {
-            unclear = unclear.or(Some(UNKNOWN));
-        }
-        (
-            ApprovalKind::Tool,
-            format!("Grant permissions: {rule}"),
-            field("Reason"),
-        )
-    } else {
-        // A question Vapor does not know: read, but for the person.
-        unclear = Some(UNKNOWN);
-        let command = fields
-            .iter()
-            .find(|(label, _)| label == "$")
-            .map(|(_, rows)| command_lines(rows, cols).unwrap_or_else(|| joined(rows, cols)));
-        let detail = command
-            .or_else(|| field("Destination"))
-            .or_else(|| field("Tool"))
-            .unwrap_or_else(|| question.to_string());
-        (ApprovalKind::Tool, detail, field("Reason"))
-    };
-    if !first_label.starts_with(once) {
+    if !starts_with_ci(first_label, once) {
         unclear = Some(UNKNOWN);
     }
     // A grant of file access, with a command or alone, names paths the floor cannot place
@@ -1150,12 +1198,14 @@ fn codex(rows: &[&str], after_blank: &[bool], cols: usize) -> Option<ApprovalReq
     // rule that wrapped, or a second rule, is still a rule.
     // Every row is checked, whatever field it was read into: a rule row swallowed by a
     // command or a reason is still a rule.
-    let grant = question == "Would you like to grant these permissions?"
-        || details.iter().any(|row| row.contains("Permission rule:"));
+    let grant = eq_norm_words(question, "Would you like to grant these permissions?")
+        || details
+            .iter()
+            .any(|row| contains_ci(row, "Permission rule:"));
     if grant
         && details
             .iter()
-            .any(|row| row.contains('`') || row.contains("glob"))
+            .any(|row| row.contains('`') || contains_ci(row, "glob"))
     {
         unclear = unclear.or(Some(GRANTS_FILES));
     }
@@ -1247,13 +1297,13 @@ fn codex_tool(rows: &[&str], cols: usize) -> Option<ApprovalRequest> {
         rows,
         above.len(),
         '›',
-        |label| label.starts_with("Allow ") && label.ends_with("Run the tool and continue"),
-        |label| label.starts_with("Cancel ") && label.ends_with("Cancel this tool call"),
+        |label| starts_with_ci(label, "Allow ") && ends_with_ci(label, "Run the tool and continue"),
+        |label| starts_with_ci(label, "Cancel ") && ends_with_ci(label, "Cancel this tool call"),
     )?;
     let field_row = rows[..first_row]
         .iter()
-        .rposition(|row| row.trim().starts_with("Field ") && row.trim().contains('/'))?;
-    let mut unclear = (rows[field_row].trim() != "Field 1/1").then_some(UNKNOWN);
+        .rposition(|row| starts_with_ci(row.trim(), "Field ") && row.trim().contains('/'))?;
+    let mut unclear = (!eq_norm_words(rows[field_row].trim(), "Field 1/1")).then_some(UNKNOWN);
     let body = &rows[field_row + 1..first_row];
     // The question may wrap: it ends at the first row ending in '?'.
     let question_end = body.iter().position(|row| row.trim_end().ends_with('?'))?;
@@ -1282,10 +1332,9 @@ fn codex_tool(rows: &[&str], cols: usize) -> Option<ApprovalRequest> {
     {
         unclear = unclear.or(Some(UNKNOWN));
     }
-    let call = question
-        .strip_prefix("Allow the ")
-        .and_then(|rest| rest.split_once(" MCP server to run tool \""))
-        .and_then(|(server, tool)| Some((server, tool.strip_suffix("\"?")?)));
+    let call = strip_prefix_ci(&question, "Allow the ")
+        .and_then(|rest| split_once_norm(rest, " MCP server to run tool \""))
+        .and_then(|(server, tool)| Some((server, strip_suffix_norm(tool, "\"?")?)));
     let summary = match call {
         Some((server, tool)) => format!("{server} - {tool}({})", arguments.join(", ")),
         None => {
@@ -1406,7 +1455,9 @@ fn antigravity(rows: &[&str], cols: usize) -> Option<ApprovalRequest> {
     let [.., keys, footer] = rows else {
         return None;
     };
-    if !keys.trim().starts_with("↑/↓ Navigate") || !footer.starts_with("esc to cancel") {
+    if !starts_with_ci(keys.trim(), "↑/↓ Navigate")
+        || strip_prefix_norm(footer, "esc to cancel").is_none()
+    {
         return None;
     }
     let end = rows.len() - 2;
@@ -1414,30 +1465,29 @@ fn antigravity(rows: &[&str], cols: usize) -> Option<ApprovalRequest> {
         rows,
         end,
         '>',
-        |label| label.starts_with("Yes, ") && !label.starts_with("Yes, and"),
-        |label| label.starts_with("No, ") || label == "No",
+        |label| starts_with_ci(label, "Yes, ") && !starts_with_ci(label, "Yes, and"),
+        |label| starts_with_ci(label, "No, ") || label.eq_ignore_ascii_case("No"),
     )?;
     let first = choice_label(rows[first_row], '>');
     let question_row = first_row.checked_sub(1)?;
     let question = rows[question_row].trim();
     let refused = |text: &str| {
-        let text = text.to_lowercase();
         ANTIGRAVITY_REFUSED
             .iter()
-            .any(|marker| text.contains(marker))
+            .any(|marker| contains_ci(text, marker))
     };
     if !question.ends_with('?') || refused(question) || refused(first) {
         return None;
     }
     let known = ANTIGRAVITY_QUESTIONS
         .iter()
-        .find(|(asked, _, _)| *asked == question);
+        .find(|(asked, _, _)| eq_norm_words(question, asked));
     match known {
-        Some((_, yes, _)) if first != *yes => return None,
-        None if first != ANTIGRAVITY_GRANT
+        Some((_, yes, _)) if !eq_norm_words(first, yes) => return None,
+        None if !eq_norm_words(first, ANTIGRAVITY_GRANT)
             && !ANTIGRAVITY_QUESTIONS
                 .iter()
-                .any(|(_, yes, _)| first == *yes) =>
+                .any(|(_, yes, _)| eq_norm_words(first, yes)) =>
         {
             return None;
         }
@@ -1460,20 +1510,20 @@ fn antigravity(rows: &[&str], cols: usize) -> Option<ApprovalRequest> {
         .then_some("Vapor does not know this kind of request.");
     // What is asked for: under "Requesting permission for:" when it is drawn, otherwise the
     // first row under the rule. A file's row ends with its diff counts.
-    let is_asking = |row: &&str| row.trim() == "Requesting permission for:";
+    let is_asking = |row: &&str| eq_norm_words(row.trim(), "Requesting permission for:");
     let asking = body.iter().position(is_asking);
     if body.iter().filter(|row| is_asking(row)).count() > 1
         || body.iter().any(|row| is_rule(row, '─'))
     {
         unclear = Some(AMBIGUOUS);
     }
-    let is_reason = |row: &str| row.trim().starts_with("Reason:");
+    let is_reason = |row: &str| starts_with_ci(row.trim(), "Reason:");
     if body.iter().filter(|row| is_reason(row)).count() > 1 {
         unclear = Some(AMBIGUOUS);
     }
     let reason = body
         .iter()
-        .find_map(|row| row.trim().strip_prefix("Reason:").map(str::trim))
+        .find_map(|row| strip_prefix_ci(row.trim(), "Reason:").map(str::trim))
         .filter(|r| !r.is_empty())
         .map(str::to_string);
     // Every row of the target is read. Under "Requesting permission for:" that is every
@@ -1494,7 +1544,7 @@ fn antigravity(rows: &[&str], cols: usize) -> Option<ApprovalRequest> {
             // continue the target, and is kept.
             let diff_row = |row: &str| {
                 let row = row.trim();
-                row.starts_with("shift+tab to")
+                starts_with_ci(row, "shift+tab to")
                     || row
                         .split_whitespace()
                         .next()
@@ -1532,7 +1582,7 @@ fn antigravity(rows: &[&str], cols: usize) -> Option<ApprovalRequest> {
     if spread_target.edge {
         unclear = unclear.or(Some(SPREAD));
     }
-    let tool_call = question == "Allow calling this tool?";
+    let tool_call = eq_norm_words(question, "Allow calling this tool?");
     let (summary, readings) = read_every_way(
         &spread_target.lines,
         &spread_target.readings,
@@ -1580,7 +1630,7 @@ fn antigravity_command(
     count: usize,
     cols: usize,
 ) -> Option<ApprovalRequest> {
-    let is_asking = |row: &&str| row.trim() == "Requesting permission for:";
+    let is_asking = |row: &&str| eq_norm_words(row.trim(), "Requesting permission for:");
     let asking = rows[..question_row].iter().rposition(is_asking)?;
     let mut unclear = rows[..asking].iter().any(is_asking).then_some(AMBIGUOUS);
     let command = &rows[asking + 1..question_row];
@@ -1600,10 +1650,12 @@ fn antigravity_command(
     }
     let reason_start = rows[..asking]
         .iter()
-        .rposition(|row| row.starts_with("Reason: "));
+        .rposition(|row| starts_with_ci(row, "Reason: "));
     let reason = reason_start.map(|start| {
         let mut parts: Vec<&str> = rows[start..asking].to_vec();
-        parts[0] = parts[0].trim_start_matches("Reason: ");
+        if let Some(rest) = strip_prefix_ci(parts[0], "Reason: ") {
+            parts[0] = rest;
+        }
         joined(&parts, cols)
     });
     let summary = if command.len() > 1 {

@@ -9,6 +9,11 @@
 //!
 //! No rule here needs ink: every one is about which rows are where.
 
+use crate::rows::{
+    eq_norm_words, eq_norm_words_iter, hint_eq_clauses, hint_starts_with_clauses,
+    rsplit_once_hint_sep, starts_with_ci, strip_prefix_norm_words,
+};
+
 /// Rows of the screen's tail a control is read from.
 const TAIL_ROWS: usize = 20;
 
@@ -16,7 +21,6 @@ const ACCEPT: &str = "Yes, I trust this folder";
 const DECLINE: &str = "No, exit";
 const TRUST: &str = "Do you trust the contents of this project?";
 const LOCATION: &str = "Accessing workspace:";
-const FOLDER_KEYS: &str = "↑/↓ Navigate · enter Confirm";
 const RUN: &str = "Yes, run command";
 const CANCEL: &str = "No, cancel";
 
@@ -46,26 +50,31 @@ fn tail(lines: &[String]) -> ([&str; TAIL_ROWS], usize) {
 /// `auto · Gemini 4 Carbon · medium`: the mode, the model and its effort, right-aligned on
 /// the footer row.
 fn model_footer(row: &str) -> bool {
-    let Some((prefix, last)) = row.rsplit_once(" · ") else {
+    let Some((prefix, last)) = rsplit_once_hint_sep(row) else {
         return false;
     };
-    let (mode, model) = if EFFORTS.contains(&last) {
-        let Some((mode, model)) = prefix.rsplit_once(" · ") else {
+    let (prefix, last) = (prefix.trim(), last.trim());
+    let (mode, model) = if EFFORTS
+        .iter()
+        .any(|effort| last.eq_ignore_ascii_case(effort))
+    {
+        let Some((mode, model)) = rsplit_once_hint_sep(prefix) else {
             return false;
         };
-        (mode, model)
+        (mode.trim(), model.trim())
     } else {
         (prefix, last)
     };
-    let native_mode = matches!(
-        mode.split_whitespace().next_back(),
-        Some("auto" | "plan" | "accept-edits")
-    );
+    let native_mode = mode.split_whitespace().next_back().is_some_and(|word| {
+        word.eq_ignore_ascii_case("auto")
+            || word.eq_ignore_ascii_case("plan")
+            || word.eq_ignore_ascii_case("accept-edits")
+    });
     !model.is_empty()
         && (native_mode
-            || model.starts_with("Gemini ")
-            || model.starts_with("Claude ")
-            || model.starts_with("GPT "))
+            || starts_with_ci(model, "Gemini ")
+            || starts_with_ci(model, "Claude ")
+            || starts_with_ci(model, "GPT "))
 }
 
 /// The folder question as `agy` draws it.
@@ -89,16 +98,29 @@ pub(crate) fn folder_question(
     let rows = &rows[from..];
     let footer = rows.last().is_some_and(|row| model_footer(row));
     let rows = &rows[..rows.len() - usize::from(footer)];
-    let [.., yes, no, FOLDER_KEYS] = rows else {
+    let [.., yes, no, keys] = rows else {
         return None;
     };
-    let selected = match (*yes, *no) {
-        ("> Yes, I trust this folder", DECLINE) => 0,
-        (ACCEPT, "> No, exit") => 1,
-        _ => return None,
-    };
-    let heading = rows.iter().position(|row| *row == TRUST)?;
-    let location = rows[..heading].iter().rposition(|row| *row == LOCATION)?;
+    if !hint_eq_clauses(keys, &["↑/↓ navigate", "enter confirm"]) {
+        return None;
+    }
+    let (yes_pointed, yes_label) = yes
+        .strip_prefix("> ")
+        .map_or((false, *yes), |rest| (true, rest));
+    let (no_pointed, no_label) = no
+        .strip_prefix("> ")
+        .map_or((false, *no), |rest| (true, rest));
+    if yes_pointed == no_pointed
+        || !eq_norm_words(yes_label, ACCEPT)
+        || !eq_norm_words(no_label, DECLINE)
+    {
+        return None;
+    }
+    let selected = usize::from(no_pointed);
+    let heading = rows.iter().position(|row| eq_norm_words(row, TRUST))?;
+    let location = rows[..heading]
+        .iter()
+        .rposition(|row| eq_norm_words(row, LOCATION))?;
     let [name] = &rows[location + 1..heading] else {
         return None;
     };
@@ -120,13 +142,21 @@ pub(crate) fn command_approval(lines: &[String]) -> bool {
     let [body @ .., hint, footer] = &rows[from..] else {
         return false;
     };
-    if !hint.starts_with("↑/↓ Navigate · tab Amend") || !footer.starts_with("esc to cancel") {
+    if !hint_starts_with_clauses(hint, &["↑/↓ navigate", "tab amend"])
+        || strip_prefix_norm_words(footer, "esc to cancel").is_none()
+    {
         return false;
     }
-    let Some(question) = body.iter().rposition(|row| *row == "Run this command?") else {
+    let Some(question) = body
+        .iter()
+        .rposition(|row| eq_norm_words(row, "Run this command?"))
+    else {
         return false;
     };
-    if !body[..question].contains(&"Requesting permission for:") {
+    if !body[..question]
+        .iter()
+        .any(|row| eq_norm_words(row, "Requesting permission for:"))
+    {
         return false;
     }
     let mut options = 0;
@@ -142,10 +172,11 @@ pub(crate) fn command_approval(lines: &[String]) -> bool {
             return false;
         };
         let expected = match options {
-            0 => label == RUN,
-            1 => label.starts_with("Yes, and always allow in this conversation"),
-            2 => label.starts_with("Yes, and always allow for commands"),
-            3 => label == CANCEL,
+            0 => eq_norm_words(label, RUN),
+            1 => strip_prefix_norm_words(label, "Yes, and always allow in this conversation")
+                .is_some(),
+            2 => strip_prefix_norm_words(label, "Yes, and always allow for commands").is_some(),
+            3 => eq_norm_words(label, CANCEL),
             _ => false,
         };
         if !expected || digit.parse::<usize>().ok() != Some(options + 1) {
@@ -177,8 +208,8 @@ pub(crate) fn composer(lines: &[String]) -> Option<Composer> {
     let end = lines.iter().rposition(|row| !row.trim().is_empty())? + 1;
     let rows = &lines[end.saturating_sub(TAIL_ROWS)..end];
     let footer = rows.last()?.trim();
-    let shortcuts = footer.starts_with("? for shortcuts");
-    let working = footer.starts_with("esc to cancel");
+    let shortcuts = strip_prefix_norm_words(footer, "? for shortcuts").is_some();
+    let working = strip_prefix_norm_words(footer, "esc to cancel").is_some();
     let shown_footer = shortcuts || working || model_footer(footer);
     let [body @ .., end] = &rows[..rows.len() - usize::from(shown_footer)] else {
         return None;
@@ -203,7 +234,7 @@ pub(crate) fn composer(lines: &[String]) -> Option<Composer> {
             "Accept-edits mode: file edits auto-approved (shift+tab to cycle)",
         ]
         .iter()
-        .any(|hint| words.clone().eq(hint.split_whitespace()))
+        .any(|hint| eq_norm_words_iter(words.clone(), hint))
     };
     if (input.len() == 1 && line.is_empty()) || placeholder {
         shown_footer.then_some(Composer::Empty)
