@@ -34,7 +34,7 @@ fn open_until(db: &VaporStore, run: &str, ms: u64, expires: Option<u64>) -> Miss
         .unwrap()
         .unwrap();
     MissionWake::Event {
-        key: format!("vapor.request.v1.{NOTE}.{ms}"),
+        key: format!("vapor.request.v1/{NOTE}.{ms}"),
     }
 }
 
@@ -301,5 +301,59 @@ fn a_forgotten_free_text_answer_cannot_start_or_supply_a_successor() {
             assert!(db.mission_admit(HOST, 102).unwrap().is_none());
             assert!(!read_mission(&db, 102).pending_wake);
         }
+    }
+}
+
+#[test]
+fn persisted_ordinary_event_keys_with_the_old_dotted_prefix_still_wake_once() {
+    for (i, key) in [
+        "vapor.request.v1.build-ready",
+        "vapor.request.v1.ntf_0123456789abcdef.100000",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let dir = std::env::temp_dir().join(format!(
+            "vapor-legacy-dotted-wake-{}-{i}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mission.db");
+        let db = VaporStore::open(&path, HOST).unwrap();
+        let original = create(
+            &db,
+            MissionWake::Event {
+                key: "custom.build".into(),
+            },
+        );
+        // Persist exactly what older hosts stored, without using the new command validator.
+        db.inner.lock().unwrap().conn.execute("UPDATE mission_records SET data=json_set(data,'$.mission.brief.wake.key',?1) WHERE id='m'", &[key.into()]).unwrap();
+        drop(db);
+        let db = VaporStore::open(&path, HOST).unwrap();
+        let signal = command(
+            "m",
+            "event",
+            original.revision,
+            MissionAction::Signal {
+                key: key.into(),
+                event_id: "r-1".into(),
+            },
+        );
+        let ready = db.mission_command(HOST, &signal, 101).unwrap();
+        assert_eq!(db.mission_command(HOST, &signal, 101).unwrap(), ready);
+        let run = db.mission_admit(HOST, 101).unwrap().unwrap();
+        assert!(db.mission_claim_launch(HOST, &run.id).unwrap());
+        assert!(
+            !db.mission_run(HOST, &run.id)
+                .unwrap()
+                .unwrap()
+                .waits_for_mailbox()
+        );
+        db.mission_checkpoint(HOST, &checkpoint(&run.id, MissionWake::Manual), 102)
+            .unwrap();
+        db.mission_settle(HOST, &run.id, Some(1), 102).unwrap();
+        assert!(db.mission_admit(HOST, 103).unwrap().is_none());
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
