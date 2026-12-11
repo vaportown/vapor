@@ -93,18 +93,18 @@ fn read_profile(path: &Path) -> Result<ProfileFile, String> {
     Ok(value)
 }
 
-async fn person(op: &str, body: &Value) -> Result<Value, String> {
+async fn person(op: &str, body: &Value) -> Result<Vec<u8>, String> {
     let home = crate::client::local_person_home("Sessions view management")?;
     let client = VaporClient::new(DEFAULT_DAEMON_URL, None)?;
     let bytes = serde_json::to_vec(body).map_err(|_| "Invalid Sessions request")?;
     let answer = client
-        .actor_request(
+        .actor_response(
             "POST",
             &format!("/v2/session-views/{op}"),
             Some(&bytes),
             None,
             None,
-            || crate::trigger_cli::write_token(true, None, None, Some(&home)),
+            Box::new(|| crate::trigger_cli::write_token(true, None, None, Some(&home))),
         )
         .await;
     answer.map_err(|_| "The host could not complete the Sessions view request.".into())
@@ -127,7 +127,7 @@ async fn create(path: &Path) -> Result<(), String> {
     }
     let result = person("create", &serde_json::to_value(&request).unwrap()).await?;
     let reader: SessionViewProfile =
-        serde_json::from_value(result).map_err(|_| "Invalid Sessions profile from the host")?;
+        serde_json::from_slice(&result).map_err(|_| "Invalid Sessions profile from the host")?;
     if reader.host_id != request.host_id || !valid_reader(&reader) {
         return Err("The host did not confirm the requested Sessions profile".into());
     }
@@ -198,7 +198,7 @@ async fn manage(op: &str, profile: &ProfileFile) -> Result<(), String> {
     // Print the approved response fields. Credentials are only accepted when creating a profile.
     if op == "prepare" {
         let result: PreparedSessionView =
-            serde_json::from_value(answer).map_err(|_| "Invalid review response")?;
+            serde_json::from_slice(&answer).map_err(|_| "Invalid review response")?;
         if !opaque_id(&result.receipt, "p-")
             || !opaque_id(&result.row.id, "r-")
             || !opaque_id(&result.row.revision, "v-")
@@ -210,7 +210,7 @@ async fn manage(op: &str, profile: &ProfileFile) -> Result<(), String> {
         println!("{}", serde_json::to_string(&result).unwrap());
     } else {
         let result: SessionViewApplied =
-            serde_json::from_value(answer).map_err(|_| "Invalid Sessions response")?;
+            serde_json::from_slice(&answer).map_err(|_| "Invalid Sessions response")?;
         println!("{}", serde_json::to_string(&result).unwrap());
     }
     Ok(())

@@ -12,6 +12,7 @@ mod landings;
 mod long_run;
 mod notifications;
 mod reports;
+mod reviewed_sessions;
 mod triggers;
 
 use std::net::SocketAddr;

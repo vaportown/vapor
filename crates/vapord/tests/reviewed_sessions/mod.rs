@@ -57,6 +57,7 @@ async fn mount(
 }
 
 #[tokio::test]
+#[ignore = "after the timed run: exercises the packaged helper process (see long_run)"]
 async fn packaged_reader_finds_a_moved_row_and_withholds_a_retired_revision() {
     let home = tempfile::tempdir().unwrap();
     let host = "scoped-test";
