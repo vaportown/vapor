@@ -19,9 +19,12 @@ use vapor_search::{
 
 #[path = "chapter_history.rs"]
 mod chapters;
+#[path = "summary_policy.rs"]
+pub(crate) mod summary_policy;
 
 pub(crate) fn routes() -> Router<DaemonState> {
     Router::new()
+        .merge(summary_policy::routes())
         .route("/v1/history/prompts", get(read))
         .route("/v1/history/chapters", get(chapters::read))
         .route("/v1/history/apply", post(apply))
@@ -208,12 +211,33 @@ async fn process(state: &DaemonState, mut batch: history::Batch, persist: bool) 
     }
     let path = state.database_path().map(|p| history::path(&p));
     let host = state.host_id().0.clone();
+    let withdrawal = if persist
+        && batch
+            .changes
+            .iter()
+            .any(|c| matches!(c, history::Change::Suppress { .. }))
+    {
+        let Ok(db) = state.vapor_store() else {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        };
+        Some((db, batch.session_id.clone()))
+    } else {
+        None
+    };
     let result = crate::blocking::run(move || {
         if persist {
             let path = path.ok_or_else(|| {
                 vapor_search::SearchError::Index("History storage unavailable".into())
             })?;
-            SearchIndex::open_history(&path, true)?.history_apply(&host, batch)
+            let index = SearchIndex::open_history(&path, true)?;
+            if let Some((db, sid)) = withdrawal {
+                // Preview validates the entire typed batch, including contradictory
+                // actions. The durable bar is written before any destructive change.
+                index.history_plan(&host, batch.clone())?;
+                db.exclude_summary_scope(&sid)
+                    .map_err(vapor_search::SearchError::Store)?;
+            }
+            index.history_apply(&host, batch)
         } else if let Some(path) = path
             && path.try_exists().map_err(|_| {
                 vapor_search::SearchError::Index("History storage unavailable".into())
@@ -255,7 +279,13 @@ async fn forget(
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
     let host = state.host_id().0.clone();
+    let Ok(db) = state.vapor_store() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
     match crate::blocking::run(move || {
+        db.exclude_summary_scope(&req.session_id).map_err(|_| {
+            vapor_search::SearchError::Store("cannot withdraw summary consent".into())
+        })?;
         SearchIndex::open_history(&path, true)?.history_forget(&host, &req.session_id)
     })
     .await

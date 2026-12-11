@@ -87,3 +87,20 @@ CREATE TRIGGER IF NOT EXISTS mission_actor_retire_effects AFTER DELETE ON missio
     DELETE FROM mission_budget_entries WHERE owner=OLD.id;
     DELETE FROM mission_budgets WHERE owner=OLD.id;
 END;
+
+-- Host-owned consent for observing future turns. Intents have no dispatch state.
+CREATE TABLE IF NOT EXISTS summary_policies (
+    id TEXT PRIMARY KEY, host TEXT NOT NULL, record TEXT NOT NULL, settings TEXT NOT NULL,
+    sid TEXT NOT NULL, after_turn INTEGER NOT NULL, expires INTEGER NOT NULL,
+    created_seq INTEGER NOT NULL, granted_at INTEGER NOT NULL, due INTEGER NOT NULL DEFAULT 0, handled INTEGER NOT NULL DEFAULT 0,
+    revoked INTEGER NOT NULL DEFAULT 0, tries INTEGER NOT NULL DEFAULT 0, next_at INTEGER NOT NULL DEFAULT 0,
+    queued INTEGER NOT NULL DEFAULT 0, checkpoint TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS one_active_summary_policy ON summary_policies(host,record) WHERE revoked=0;
+CREATE TABLE IF NOT EXISTS summary_turn_intents (
+    policy TEXT NOT NULL, turn INTEGER NOT NULL, exchange_id TEXT NOT NULL, source_revision TEXT NOT NULL,
+    event_seq INTEGER NOT NULL, PRIMARY KEY(policy,turn), UNIQUE(policy,exchange_id)
+);
+CREATE TABLE IF NOT EXISTS summary_scope_exclusions (
+    host TEXT NOT NULL, sid TEXT NOT NULL, PRIMARY KEY(host,sid)
+);

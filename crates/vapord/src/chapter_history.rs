@@ -201,7 +201,7 @@ fn unavailable(reason: &str) -> Response {
         .into_response()
 }
 
-async fn binding(
+pub(super) async fn binding(
     state: &DaemonState,
     query: &ChapterQuery,
 ) -> Result<Option<(ChapterBinding, String)>, ()> {

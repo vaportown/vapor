@@ -635,6 +635,17 @@ impl ShadowWorker {
             for row in rows {
                 let seq = row.get_u64(0);
                 let at = row.get_u64(4) / 1000;
+                if self.execute_commands && row.get_string(5) == self.host {
+                    super::mission_effects::summary_policy::wake(
+                        conn,
+                        &self.host,
+                        &row.get_string(1),
+                        &row.get_string(2),
+                        &row.get_string(7),
+                        seq,
+                        at,
+                    )?;
+                }
                 if self.execute_commands
                     && row.get_string(5) == self.host
                     && row.get_string(1) == "mission.moved"

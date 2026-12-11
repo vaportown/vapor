@@ -62,6 +62,16 @@ The host reads the human prompt and final reply from the verified source, scrubs
 
 The effect receipt records measured Fuel, its price basis and the model's observed outcome. The observation describes what the model inferred. An interrupted call with unknown usage keeps its reservation for reconciliation. The Mission's protected source text stays out of the effect receipt. The vendor receives the scrubbed turn and permitted context under the local person's grant.
 
+## Observe future turns
+
+A local person can ask Vapor to identify future completed turns for summarization on one host. The host records an intent containing the canonical exchange ID, source revision and event sequence. This release keeps unattended dispatch awaiting qualification. Observing a turn reserves zero Fuel.
+
+Send `POST /v1/history/summary-grants` over the authenticated local connection. Supply `grant_id` as an idempotency key, the selected `host_id`, `record_id` and `wrapper_id`, `vendor` set to `claude`, and `retention` set to `local_summaries`. Supply an absolute `expires_at` within seven days and explicit `per_turn_microfuel`, `total_microfuel` and `turn_limit` bounds. A grant covers up to 32 eligible future turns. The effective count fits within the total allowance at the maximum cost per turn. Each worker pass checks up to eight candidate turns and persists its progress. Historical or unfinished work uses none of the allowance. The host must already be able to identify the native session. The host records the current finished-turn position and its approval time. A turn whose native start time is at or before the approval second stays outside the grant even if Trail indexes it later.
+
+A verified local session update wakes an existing Mission worker. Duplicate reports converge on one unspent intent for each eligible turn. The worker independently reads completed-turn metadata from the pinned Trail executable. Temporarily unavailable source metadata gets three attempts for that event, then waits for another update. Read the observed count and last processed event sequence with `GET /v1/history/summary-grants/{id}`. Use `DELETE` on that path to withdraw consent and its intents. Forgetting the session or suppressing an exchange withdraws the session grant as well.
+
+Unattended vendor dispatch still requires separate live provider qualification, a labeled short-lived Rex pane with recovery, and validation of per-subscription routing and spend. The current one-turn Mission uses a person-authorized Sonnet helper. Native app controls for standing consent and other Light model families remain to be integrated.
+
 ## Forget a session
 
 ```sh
