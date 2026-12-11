@@ -15,15 +15,19 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-/// Start a packaged network helper with no caller environment. Windows needs the
-/// OS installation directory to load its socket providers. Ask Windows for it
-/// directly, so a caller cannot choose the provider directory via `SystemRoot`.
-pub fn isolated_network_helper(program: &std::path::Path) -> io::Result<Command> {
-    let mut command = Command::new(program);
-    command.env_clear();
+/// The only environment entry needed by a packaged network helper after
+/// `env_clear`. Windows locates socket providers under the OS installation
+/// directory, so obtain it directly instead of inheriting `SystemRoot`.
+#[inline]
+pub fn network_helper_environment() -> io::Result<Option<(&'static str, std::ffi::OsString)>> {
     #[cfg(windows)]
-    command.env("SystemRoot", system_windows_directory()?);
-    Ok(command)
+    {
+        Ok(Some(("SystemRoot", system_windows_directory()?)))
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(None)
+    }
 }
 
 #[cfg(windows)]
