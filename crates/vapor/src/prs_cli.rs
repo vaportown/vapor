@@ -1,35 +1,49 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-//! `vapor prs`: track, babysit, and sweep internal and external pull requests.
+//! `vapor prs`: track, babysit, and sweep internal and external change requests
+//! across GitHub, GitLab, Bitbucket, Forgejo/Gitea/Codeberg, Azure DevOps,
+//! SourceHut (`sr.ht`), Gerrit, Phabricator/Phorge, Tangled, and AWS CodeCommit.
 
 use crate::VaporClient;
 use std::env;
-use vapor_core::landing::valid_repo;
+use vapor_core::forge::{
+    FORGE_COVERAGE_MATRIX, parse_change_request_target, valid_forge_host, valid_forge_repo,
+};
 use vapor_proto::{
-    PrFollowupObligation, RegisterTrackedPrRequest, SweepTrackedPrsRequest, TrackedPrKind,
+    ForgeKind, PrFollowupObligation, RegisterTrackedPrRequest, SweepTrackedPrsRequest,
+    TrackedPrKind,
 };
 
-const HELP: &str = "Track and babysit open internal and external pull requests in vapord.
+const SUPPORTED_FORGES: &str =
+    "github|gitlab|bitbucket|forgejo|azure_devops|sourcehut|gerrit|phabricator|tangled|codecommit";
+
+const HELP: &str = "Track and babysit open internal and external change requests in vapord.
 
   vapor prs list [--json]
-  vapor prs track <url | owner/repo#number> [--external] [--session <id>]
-                  [--followup-repo <owner/repo>] [--followup-goal <text>] [--followup-ref <ref>] [--json]
-  vapor prs untrack <id | owner/repo#number> [--json]
-  vapor prs sweep [--discover-owner <org>] [--discover-author <user>] [--stale-hours <hours>] [--json]
+  vapor prs forges [--json]
+  vapor prs track <url | owner/repo#number | group/project!number | ~owner/list#number>
+                  [--forge <forge>] [--host <hostname>]
+                  [--external] [--session <id>]
+                  [--followup-repo <repo>] [--followup-goal <text>] [--followup-ref <ref>] [--json]
+  vapor prs untrack <id | owner/repo#number | group/project!number> [--json]
+  vapor prs sweep [--forge <forge>] [--host <hostname>]
+                  [--discover-owner <org>] [--discover-author <user>] [--stale-hours <hours>] [--json]
   vapor prs revivals [--json]
   vapor prs ack <event-key> [--json]
 
-vapord sweeps tracked pull requests in the background, alerts live owning sessions
-(via `/btw` for review feedback and staleness, or main-turn for conflicts, failed
-checks, and post-merge follow-ups), persists ground-truth revival packets when the
-original session ended, and triggers optional follow-up obligations once a tracked
-pull request merges.";
+Supports GitHub (and Enterprise), GitLab (and self-managed), Bitbucket,
+Forgejo/Gitea/Codeberg, Azure DevOps, SourceHut (sr.ht), Gerrit,
+Phabricator/Phorge, Tangled, and AWS CodeCommit. Run `vapor prs forges` to see
+the full forge coverage matrix, or read docs/forge-coverage.md.";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Plan {
     Help,
     List {
+        json: bool,
+    },
+    Forges {
         json: bool,
     },
     Revivals {
@@ -40,6 +54,8 @@ enum Plan {
         json: bool,
     },
     Track {
+        forge: ForgeKind,
+        forge_host: String,
         repo: String,
         pr: u64,
         url: String,
@@ -53,45 +69,13 @@ enum Plan {
         json: bool,
     },
     Sweep {
+        forge: Option<ForgeKind>,
+        forge_host: Option<String>,
         discover_owner: Option<String>,
         discover_author: Option<String>,
         stale_after_secs: Option<u64>,
         json: bool,
     },
-}
-
-fn parse_pr_target(raw: &str) -> Result<(String, u64, String), String> {
-    if let Some(rest) = raw.strip_prefix("https://github.com/") {
-        let rest = rest.split(['?', '#']).next().unwrap_or("");
-        let mut parts = rest.split('/');
-        let owner = parts.next().unwrap_or("");
-        let name = parts.next().unwrap_or("");
-        let kind = parts.next().unwrap_or("");
-        let num = parts.next().unwrap_or("");
-        let repo = format!("{owner}/{name}");
-        if kind == "pull"
-            && valid_repo(&repo)
-            && let Ok(pr) = num.parse::<u64>()
-            && pr > 0
-        {
-            let repo_lc = repo.to_ascii_lowercase();
-            let url = format!("https://github.com/{repo_lc}/pull/{pr}");
-            return Ok((repo_lc, pr, url));
-        }
-        return Err(format!("invalid GitHub pull request URL `{raw}`"));
-    }
-    if let Some((repo, num)) = raw.rsplit_once('#')
-        && valid_repo(repo)
-        && let Ok(pr) = num.parse::<u64>()
-        && pr > 0
-    {
-        let repo_lc = repo.to_ascii_lowercase();
-        let url = format!("https://github.com/{repo_lc}/pull/{pr}");
-        return Ok((repo_lc, pr, url));
-    }
-    Err(format!(
-        "expected a GitHub PR URL or `owner/repo#number`, got `{raw}`"
-    ))
 }
 
 fn parse(args: &[String]) -> Result<Plan, String> {
@@ -110,6 +94,17 @@ fn parse(args: &[String]) -> Result<Plan, String> {
                 }
             }
             Ok(Plan::List { json })
+        }
+        "forges" | "matrix" => {
+            let mut json = false;
+            for arg in &args[1..] {
+                match arg.as_str() {
+                    "--json" => json = true,
+                    "-h" | "--help" => return Ok(Plan::Help),
+                    other => return Err(format!("unknown flag `{other}` for `vapor prs forges`")),
+                }
+            }
+            Ok(Plan::Forges { json })
         }
         "revivals" => {
             let mut json = false;
@@ -157,7 +152,9 @@ fn parse_ack(args: &[String]) -> Result<Plan, String> {
 }
 
 fn parse_track(args: &[String]) -> Result<Plan, String> {
-    let mut target: Option<(String, u64, String)> = None;
+    let mut raw_target: Option<String> = None;
+    let mut forge_hint: Option<ForgeKind> = None;
+    let mut host_hint: Option<String> = None;
     let mut kind = TrackedPrKind::Internal;
     let mut origin_session = None;
     let mut followup_repo = None;
@@ -170,6 +167,25 @@ fn parse_track(args: &[String]) -> Result<Plan, String> {
             "-h" | "--help" => return Ok(Plan::Help),
             "--external" => kind = TrackedPrKind::External,
             "--internal" => kind = TrackedPrKind::Internal,
+            "--forge" => {
+                i += 1;
+                let value = args
+                    .get(i)
+                    .ok_or_else(|| format!("--forge requires {SUPPORTED_FORGES}"))?;
+                forge_hint = Some(ForgeKind::parse(value).ok_or_else(|| {
+                    format!("unknown --forge `{value}` (supported: {SUPPORTED_FORGES})")
+                })?);
+            }
+            "--host" => {
+                i += 1;
+                let value = args
+                    .get(i)
+                    .ok_or_else(|| "--host requires a hostname".to_owned())?;
+                if !valid_forge_host(value) {
+                    return Err(format!("invalid --host `{value}`"));
+                }
+                host_hint = Some(value.to_ascii_lowercase());
+            }
             "--session" => {
                 i += 1;
                 origin_session = Some(
@@ -182,8 +198,19 @@ fn parse_track(args: &[String]) -> Result<Plan, String> {
                 i += 1;
                 let value = args
                     .get(i)
-                    .ok_or_else(|| "--followup-repo requires owner/name".to_owned())?;
-                if !valid_repo(value) {
+                    .ok_or_else(|| "--followup-repo requires a repository path".to_owned())?;
+                let valid = [
+                    ForgeKind::GitHub,
+                    ForgeKind::GitLab,
+                    ForgeKind::AzureDevOps,
+                    ForgeKind::SourceHut,
+                    ForgeKind::Gerrit,
+                    ForgeKind::Tangled,
+                    ForgeKind::CodeCommit,
+                ]
+                .into_iter()
+                .any(|f| valid_forge_repo(f, value));
+                if !valid {
                     return Err(format!("invalid --followup-repo `{value}`"));
                 }
                 followup_repo = Some(value.to_ascii_lowercase());
@@ -211,18 +238,27 @@ fn parse_track(args: &[String]) -> Result<Plan, String> {
                 return Err(format!("unknown flag `{flag}` for `vapor prs track`"));
             }
             raw => {
-                if target.is_some() {
-                    return Err("specify only one pull request to track".to_owned());
+                if raw_target.is_some() {
+                    return Err("specify only one pull or merge request to track".to_owned());
                 }
-                target = Some(parse_pr_target(raw)?);
+                raw_target = Some(raw.to_owned());
             }
         }
         i += 1;
     }
-    let (repo, pr, url) = target.ok_or_else(|| {
-        "usage: vapor prs track <url | owner/repo#number> [--external] [--followup-repo <r> --followup-goal <g>]"
+    let raw_target = raw_target.ok_or_else(|| {
+        "usage: vapor prs track <url | owner/repo#number> [--forge <forge>] [--host <host>] [--external]"
             .to_owned()
     })?;
+    let parsed = parse_change_request_target(&raw_target, forge_hint, host_hint.as_deref())?;
+    let stored_host = if parsed
+        .host
+        .eq_ignore_ascii_case(parsed.forge.default_host())
+    {
+        String::new()
+    } else {
+        parsed.host
+    };
     let followup = match (followup_repo, followup_goal) {
         (Some(target_repo), Some(goal)) => Some(PrFollowupObligation {
             target_repo,
@@ -239,9 +275,11 @@ fn parse_track(args: &[String]) -> Result<Plan, String> {
         }
     };
     Ok(Plan::Track {
-        repo,
-        pr,
-        url,
+        forge: parsed.forge,
+        forge_host: stored_host,
+        repo: parsed.repo,
+        pr: parsed.number,
+        url: parsed.url,
         kind,
         origin_session,
         followup,
@@ -261,9 +299,7 @@ fn parse_untrack(args: &[String]) -> Result<Plan, String> {
             }
             raw => {
                 if id.is_some() {
-                    return Err(
-                        "specify one tracked pull request id or owner/repo#number".to_owned()
-                    );
+                    return Err("specify one tracked id or owner/repo#number".to_owned());
                 }
                 id = Some(raw.to_owned());
             }
@@ -274,6 +310,8 @@ fn parse_untrack(args: &[String]) -> Result<Plan, String> {
 }
 
 fn parse_sweep(args: &[String]) -> Result<Plan, String> {
+    let mut forge = None;
+    let mut forge_host = None;
     let mut discover_owner = None;
     let mut discover_author = None;
     let mut stale_after_secs = None;
@@ -282,11 +320,30 @@ fn parse_sweep(args: &[String]) -> Result<Plan, String> {
     while i < args.len() {
         match args[i].as_str() {
             "-h" | "--help" => return Ok(Plan::Help),
+            "--forge" => {
+                i += 1;
+                let value = args
+                    .get(i)
+                    .ok_or_else(|| format!("--forge requires {SUPPORTED_FORGES}"))?;
+                forge = Some(ForgeKind::parse(value).ok_or_else(|| {
+                    format!("unknown --forge `{value}` (supported: {SUPPORTED_FORGES})")
+                })?);
+            }
+            "--host" => {
+                i += 1;
+                let value = args
+                    .get(i)
+                    .ok_or_else(|| "--host requires a hostname".to_owned())?;
+                if !valid_forge_host(value) {
+                    return Err(format!("invalid --host `{value}`"));
+                }
+                forge_host = Some(value.to_ascii_lowercase());
+            }
             "--discover-owner" => {
                 i += 1;
                 discover_owner = Some(
                     args.get(i)
-                        .ok_or_else(|| "--discover-owner requires an org or user".to_owned())?
+                        .ok_or_else(|| "--discover-owner requires an org or group".to_owned())?
                         .clone(),
                 );
             }
@@ -294,7 +351,7 @@ fn parse_sweep(args: &[String]) -> Result<Plan, String> {
                 i += 1;
                 discover_author = Some(
                     args.get(i)
-                        .ok_or_else(|| "--discover-author requires a GitHub username".to_owned())?
+                        .ok_or_else(|| "--discover-author requires a username".to_owned())?
                         .clone(),
                 );
             }
@@ -324,6 +381,8 @@ fn parse_sweep(args: &[String]) -> Result<Plan, String> {
         i += 1;
     }
     Ok(Plan::Sweep {
+        forge,
+        forge_host,
         discover_owner,
         discover_author,
         stale_after_secs,
@@ -348,6 +407,31 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
             println!("{HELP}");
             Ok(0)
         }
+        Plan::Forges { json } => {
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(FORGE_COVERAGE_MATRIX)
+                        .map_err(|e| e.to_string())?
+                );
+                return Ok(0);
+            }
+            println!(
+                "{:<26} {:<16} {:<24} {:<28} SELF-HOSTED",
+                "FORGE", "DISCOVERY", "LAND CHECKS", "MERGE & RECALL"
+            );
+            for row in FORGE_COVERAGE_MATRIX {
+                println!(
+                    "{:<26} {:<16} {:<24} {:<28} {}",
+                    row.display_name,
+                    row.prs_discovery,
+                    row.land_watch_and_checks,
+                    row.land_merge_and_recall,
+                    row.self_hosted
+                );
+            }
+            Ok(0)
+        }
         Plan::List { json } => {
             let client = VaporClient::from_env()?;
             let records = client.list_tracked_prs().await?;
@@ -359,15 +443,25 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
                 return Ok(0);
             }
             if records.is_empty() {
-                println!("No tracked pull requests.");
+                println!("No tracked pull or merge requests.");
                 return Ok(0);
             }
             println!(
-                "{:<18} {:<28} {:<9} {:<8} {:<10} {:<18} FOLLOWUP",
-                "ID", "PR", "KIND", "STATE", "FLAGS", "ACTION"
+                "{:<16} {:<12} {:<28} {:<9} {:<8} {:<10} {:<16} FOLLOWUP",
+                "ID", "FORGE", "PR", "KIND", "STATE", "FLAGS", "ACTION"
             );
             for rec in records {
-                let pr_col = format!("{}#{}", rec.repo, rec.pr);
+                let sep = if rec.forge == ForgeKind::GitLab {
+                    '!'
+                } else {
+                    '#'
+                };
+                let pr_col = format!("{}{sep}{}", rec.repo, rec.pr);
+                let forge_col = if rec.forge_host.is_empty() {
+                    rec.forge.as_str().to_owned()
+                } else {
+                    format!("{}@{}", rec.forge.as_str(), rec.forge_host)
+                };
                 let kind = rec.kind.as_str();
                 let mut flags = Vec::new();
                 if rec.is_draft {
@@ -393,8 +487,8 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
                     None => "-".to_owned(),
                 };
                 println!(
-                    "{:<18} {pr_col:<28} {kind:<9} {:<8} {flags_str:<10} {action:<18} {followup}",
-                    rec.id, rec.state
+                    "{:<16} {:<12} {pr_col:<28} {kind:<9} {:<8} {flags_str:<10} {action:<16} {followup}",
+                    rec.id, forge_col, rec.state
                 );
             }
             Ok(0)
@@ -415,7 +509,8 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
             }
             for packet in revivals {
                 println!(
-                    "[{}] {}#{} ({}) key={}\n  {}",
+                    "[{} / {}] {}#{} ({}) key={}\n  {}",
+                    packet.forge.as_str(),
                     packet.action.as_str(),
                     packet.repo,
                     packet.pr,
@@ -442,6 +537,8 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
             Ok(0)
         }
         Plan::Track {
+            forge,
+            forge_host,
             repo,
             pr,
             url,
@@ -452,6 +549,8 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
         } => {
             let client = VaporClient::from_env()?;
             let req = RegisterTrackedPrRequest {
+                forge,
+                forge_host,
                 repo,
                 pr,
                 url,
@@ -467,7 +566,8 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
                 );
             } else {
                 println!(
-                    "Tracking {}#{} (id: {}, kind: {}).",
+                    "Tracking {} {}#{} (id: {}, kind: {}).",
+                    record.forge.as_str(),
                     record.repo,
                     record.pr,
                     record.id,
@@ -489,6 +589,8 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
             Ok(0)
         }
         Plan::Sweep {
+            forge,
+            forge_host,
             discover_owner,
             discover_author,
             stale_after_secs,
@@ -496,6 +598,8 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
         } => {
             let client = VaporClient::from_env()?;
             let req = SweepTrackedPrsRequest {
+                forge,
+                forge_host,
                 discover_owner,
                 discover_author,
                 stale_after_secs,
@@ -508,7 +612,7 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
                 );
             } else {
                 println!(
-                    "Swept {} tracked pull request(s) ({} discovered): {} alert(s) queued, {} revival packet(s), {} follow-up(s) triggered.",
+                    "Swept {} tracked request(s) ({} discovered): {} alert(s) queued, {} revival packet(s), {} follow-up(s) triggered.",
                     resp.checked,
                     resp.discovered,
                     resp.notifications_queued,
@@ -517,7 +621,8 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
                 );
                 for packet in &resp.revivals {
                     println!(
-                        "  Revival needed for {}#{} [{}]: {} ({})",
+                        "  Revival needed for {} {}#{} [{}]: {} ({})",
+                        packet.forge.as_str(),
                         packet.repo,
                         packet.pr,
                         packet.action.as_str(),
@@ -540,24 +645,60 @@ mod tests {
     }
 
     #[test]
-    fn parses_url_and_shorthand_targets() {
+    fn parses_multi_forge_urls_and_shorthands() {
+        let gl = parse(&vec_s(&[
+            "track",
+            "https://gitlab.com/acme/sub/api/-/merge_requests/42",
+            "--external",
+        ]))
+        .unwrap();
         assert_eq!(
-            parse_pr_target("https://github.com/ystreet/turn-proto/pull/121").unwrap(),
-            (
-                "ystreet/turn-proto".into(),
-                121,
-                "https://github.com/ystreet/turn-proto/pull/121".into()
-            )
+            gl,
+            Plan::Track {
+                forge: ForgeKind::GitLab,
+                forge_host: String::new(),
+                repo: "acme/sub/api".into(),
+                pr: 42,
+                url: "https://gitlab.com/acme/sub/api/-/merge_requests/42".into(),
+                kind: TrackedPrKind::External,
+                origin_session: None,
+                followup: None,
+                json: false,
+            }
         );
+
+        let fj = parse(&vec_s(&[
+            "track",
+            "https://codeberg.org/alice/crate/pulls/7",
+        ]))
+        .unwrap();
+        assert!(matches!(
+            fj,
+            Plan::Track {
+                forge: ForgeKind::Forgejo,
+                pr: 7,
+                ..
+            }
+        ));
+
+        let ado = parse(&vec_s(&[
+            "track",
+            "https://dev.azure.com/contoso/web/_git/app/pullrequest/99",
+        ]))
+        .unwrap();
+        assert!(matches!(
+            ado,
+            Plan::Track {
+                forge: ForgeKind::AzureDevOps,
+                pr: 99,
+                ..
+            }
+        ));
+
         assert_eq!(
-            parse_pr_target("vaportown/vapor#290").unwrap(),
-            (
-                "vaportown/vapor".into(),
-                290,
-                "https://github.com/vaportown/vapor/pull/290".into()
-            )
+            parse(&vec_s(&["forges", "--json"])).unwrap(),
+            Plan::Forges { json: true }
         );
-        assert!(parse_pr_target("not-a-pr").is_err());
     }
 
     #[test]
@@ -577,6 +718,8 @@ mod tests {
         assert_eq!(
             plan,
             Plan::Track {
+                forge: ForgeKind::GitHub,
+                forge_host: String::new(),
                 repo: "ystreet/turn-proto".into(),
                 pr: 121,
                 url: "https://github.com/ystreet/turn-proto/pull/121".into(),
@@ -609,10 +752,14 @@ mod tests {
     fn parses_sweep_revivals_ack_and_rejects_zero_stale_hours() {
         let plan = parse(&vec_s(&[
             "sweep",
+            "--forge",
+            "gitlab",
+            "--host",
+            "git.corp.example",
             "--discover-owner",
-            "vaportown",
+            "acme",
             "--discover-author",
-            "hraness",
+            "alice",
             "--stale-hours",
             "24",
             "--json",
@@ -621,8 +768,10 @@ mod tests {
         assert_eq!(
             plan,
             Plan::Sweep {
-                discover_owner: Some("vaportown".into()),
-                discover_author: Some("hraness".into()),
+                forge: Some(ForgeKind::GitLab),
+                forge_host: Some("git.corp.example".into()),
+                discover_owner: Some("acme".into()),
+                discover_author: Some("alice".into()),
                 stale_after_secs: Some(24 * 3600),
                 json: true,
             }
