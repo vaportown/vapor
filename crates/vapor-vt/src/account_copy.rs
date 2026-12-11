@@ -53,7 +53,10 @@
 //! profile is signed in to.
 
 use crate::folder_question::FolderStep;
-use crate::rows::{indent, reach};
+use crate::rows::{
+    eq_norm_compact_rows, eq_norm_hint_rows, eq_norm_words, indent, reach, strip_prefix_ci,
+    strip_prefix_norm_words, strip_suffix_ci,
+};
 use crate::screen::VtScreen;
 
 /// Which of the two questions is on screen.
@@ -200,10 +203,9 @@ pub(crate) fn read(lines: &[String], columns: Option<usize>) -> Option<AccountCo
     if last + 1 - hint_start > HINT_ROWS {
         return None;
     }
-    let hint = compact_rows(&rows, hint_start, last + 1);
-    let stage = if hint.eq_ignore_ascii_case(&compact(OTHER_HINT)) {
+    let stage = if eq_norm_hint_rows(&rows[hint_start..=last], OTHER_HINT) {
         AccountCopyStage::OtherAccount
-    } else if hint.eq_ignore_ascii_case(&compact(CONFIRM_HINT)) {
+    } else if eq_norm_hint_rows(&rows[hint_start..=last], CONFIRM_HINT) {
         AccountCopyStage::ConfirmCopy
     } else {
         return None;
@@ -254,22 +256,24 @@ pub(crate) fn read(lines: &[String], columns: Option<usize>) -> Option<AccountCo
             // Exit, change login, then the copy, which a long name can wrap.
             let copy_rows = labels.len().checked_sub(2)?;
             if !(1..=COPY_ROWS).contains(&copy_rows)
-                || labels[0] != EXIT_LABEL
-                || labels[1] != CHANGE_LABEL
-                || !labels[2].starts_with(COPY_OPENS)
+                || !eq_norm_words(labels[0], EXIT_LABEL)
+                || !eq_norm_words(labels[1], CHANGE_LABEL)
+                || strip_prefix_norm_words(labels[2], COPY_OPENS).is_none()
                 || selected_row > 2
             {
                 return None;
             }
             let copy: String = labels[2..].iter().map(|label| compact(label)).collect();
-            let login = copy
-                .strip_prefix(&compact(COPY_OPENS))?
-                .strip_suffix(&compact(COPY_ENDS))?
+            let login = strip_prefix_ci(&copy, &compact(COPY_OPENS))
+                .and_then(|rest| strip_suffix_ci(rest, &compact(COPY_ENDS)))?
                 .to_owned();
             (Some(login), selected_row, 2, 3)
         }
         AccountCopyStage::ConfirmCopy => {
-            if labels != [CONTINUE_LABEL, BACK_LABEL] {
+            if labels.len() != 2
+                || !eq_norm_words(labels[0], CONTINUE_LABEL)
+                || !eq_norm_words(labels[1], BACK_LABEL)
+            {
                 return None;
             }
             (None, selected_row, 0, 2)
@@ -296,10 +300,9 @@ pub(crate) fn read(lines: &[String], columns: Option<usize>) -> Option<AccountCo
     if (title..title_end).any(|row| indent(rows[row]) != pad) {
         return None;
     }
-    let heading = compact_rows(&rows, title, title_end);
     let login = match stage {
         AccountCopyStage::OtherAccount => {
-            if heading != compact(OTHER_TITLE) {
+            if !eq_norm_compact_rows(&rows[title..title_end], OTHER_TITLE) {
                 return None;
             }
             // Exactly one "Logged in as" row, at the padding. Its value can wrap onto rows
@@ -307,8 +310,7 @@ pub(crate) fn read(lines: &[String], columns: Option<usize>) -> Option<AccountCo
             let logged_in: Vec<usize> = (title_end..choices_start)
                 .filter(|row| {
                     indent(rows[*row]) == pad
-                        && rows[*row][pad..]
-                            .strip_prefix(LOGIN_LABEL)
+                        && strip_prefix_ci(&rows[*row][pad..], LOGIN_LABEL)
                             .is_some_and(|rest| rest.starts_with(' '))
                 })
                 .collect();
@@ -325,10 +327,12 @@ pub(crate) fn read(lines: &[String], columns: Option<usize>) -> Option<AccountCo
             }
             login
         }
-        AccountCopyStage::ConfirmCopy => heading
-            .strip_prefix(&compact(CONFIRM_OPENS))?
-            .strip_suffix('?')?
-            .to_owned(),
+        AccountCopyStage::ConfirmCopy => {
+            let heading = compact_rows(&rows, title, title_end);
+            strip_prefix_ci(&heading, &compact(CONFIRM_OPENS))?
+                .strip_suffix('?')?
+                .to_owned()
+        }
     };
     if !plausible_login(&login)
         || (title..choices_start).any(|row| foreign_inside(rows[row]))
