@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 /// This local daemon serves verified session chapters through its person transport.
 pub const FEATURE: &str = "history-chapters-v1";
+pub const COMPLETION_FEATURE: &str = "history-turn-completion-v1";
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -15,6 +16,8 @@ pub struct ChapterQuery {
     pub task_id: String,
     pub session_id: Option<String>,
     pub expand: Option<u32>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub completion_only: bool,
 }
 
 impl ChapterQuery {
@@ -29,6 +32,7 @@ impl ChapterQuery {
         id(&self.host_id)
             && id(&self.task_id)
             && self.session_id.as_deref().is_none_or(id)
+            && (!self.completion_only || (self.session_id.is_some() && self.expand.is_none()))
             && self.expand.is_none_or(|n| (1..=8192).contains(&n))
     }
 }

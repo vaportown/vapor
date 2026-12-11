@@ -499,6 +499,10 @@ mod tests {
                 expected
             );
             assert_eq!(meta.has_feature(vapor_proto::chapters::FEATURE), expected);
+            assert_eq!(
+                meta.has_feature(vapor_proto::chapters::COMPLETION_FEATURE),
+                expected
+            );
         }
     }
 

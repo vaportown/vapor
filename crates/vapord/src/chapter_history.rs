@@ -3,6 +3,9 @@
 
 //! A person opens one task's verified chronological chapter projection.
 
+#[path = "chapter_completion.rs"]
+mod completion;
+
 use super::{Origin, refusal};
 use crate::trail::revisions::{SourceRevision, pipe, verify};
 use crate::{events_v2::Guard, state::DaemonState};
@@ -251,6 +254,9 @@ pub(super) async fn read(
     let Some(dir) = state.database_path().map(|db| history::path(&db)) else {
         return unavailable("host_unavailable");
     };
+    if query.completion_only {
+        return completion::read(&state, query, &selected, dir).await;
+    }
     let read_lane = || lane(dir.clone(), query.host_id.clone(), selected.1.clone());
     let snapshot = match read_lane().await {
         Ok(Some(v)) => v,
@@ -328,6 +334,38 @@ mod tests {
     use vapor_providers::mission_receipts::{self, Source};
 
     #[test]
+    fn completion_query_requires_a_wrapper_and_a_strict_metadata_envelope() {
+        let scope = |extra: serde_json::Value| {
+            let mut v = json!({"host_id":"host","task_id":"focus","completion_only":true});
+            v.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            serde_json::from_value::<ChapterQuery>(v)
+                .ok()
+                .is_some_and(|q| q.valid())
+        };
+        assert!(scope(json!({"session_id":"pane"})));
+        assert!(!scope(json!({})));
+        assert!(!scope(json!({"session_id":"pane","expand":1})));
+        let item = json!({"exchange_id":"e_000000000000000000000001","ended_at_ms":50});
+        let valid = |v: serde_json::Value| {
+            completion::parse(&serde_json::to_vec(&v).unwrap(), 100).is_some()
+        };
+        assert!(valid(json!({"latest_completed":null})));
+        assert!(valid(json!({"latest_completed":item})));
+        for invalid in [
+            json!({}),
+            json!({"latest_completed":null,"summary":"private"}),
+            json!({"latest_completed":{"exchange_id":"wrong","ended_at_ms":50}}),
+            json!({"latest_completed":{"exchange_id":item["exchange_id"],"ended_at_ms":101}}),
+            json!({"latest_completed":{"exchange_id":item["exchange_id"],"ended_at_ms":0}}),
+            json!({"latest_completed":{"exchange_id":item["exchange_id"],"ended_at_ms":10,"title":"private"}}),
+        ] {
+            assert!(!valid(invalid));
+        }
+    }
+
+    #[test]
     fn a_mission_resolves_only_when_all_segments_agree_with_its_current_task() {
         let tmp = tempfile::tempdir().unwrap();
         let id = "00000000-0000-4000-8000-000000000001".to_owned();
@@ -386,9 +424,10 @@ mod tests {
         let index = SearchIndex::open_history(&file, true).unwrap();
         index.history_forget(&host, &sid).unwrap();
         let app = crate::http::router(state.clone());
-        let get = |origin: &str, session: &str, token: &str| {
-            let uri =
-                format!("/v1/history/chapters?host_id={origin}&task_id=focus&session_id={session}");
+        let get = |origin: &str, session: &str, token: &str, completion: bool| {
+            let uri = format!(
+                "/v1/history/chapters?host_id={origin}&task_id=focus&session_id={session}&completion_only={completion}"
+            );
             app.clone().oneshot(
                 Request::builder()
                     .method("GET")
@@ -403,11 +442,16 @@ mod tests {
             (&host, "old", "scope_changed"),
             (&host, "pane", "withheld"),
         ] {
-            let res = get(origin, wrapper, "fixture-person").await.unwrap();
-            assert_eq!(res.status(), StatusCode::OK);
-            let body: serde_json::Value =
-                serde_json::from_slice(&to_bytes(res.into_body(), 4096).await.unwrap()).unwrap();
-            assert_eq!(body, json!({"state":"unavailable","reason":reason}));
+            for completion in [false, true] {
+                let res = get(origin, wrapper, "fixture-person", completion)
+                    .await
+                    .unwrap();
+                assert_eq!(res.status(), StatusCode::OK);
+                let body: serde_json::Value =
+                    serde_json::from_slice(&to_bytes(res.into_body(), 4096).await.unwrap())
+                        .unwrap();
+                assert_eq!(body, json!({"state":"unavailable","reason":reason}));
+            }
         }
         let session_token = state
             .tokens()
@@ -416,7 +460,10 @@ mod tests {
             .unwrap()
             .1;
         assert_eq!(
-            get(&host, "pane", &session_token).await.unwrap().status(),
+            get(&host, "pane", &session_token, true)
+                .await
+                .unwrap()
+                .status(),
             StatusCode::FORBIDDEN
         );
     }
