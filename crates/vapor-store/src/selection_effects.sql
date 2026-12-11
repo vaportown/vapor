@@ -9,6 +9,13 @@ CREATE TABLE IF NOT EXISTS _vapor_selection_effects(
     expires INTEGER NOT NULL, listed_at INTEGER, started INTEGER, settled INTEGER,
     PRIMARY KEY(host,request)
 ) WITHOUT ROWID;
+-- Optional references for financial selections. Existing Forum receipts keep their
+-- exact original schema. Older readers look up an empty quote and fail closed.
+CREATE TABLE IF NOT EXISTS _vapor_selection_marks(
+    host TEXT NOT NULL, request TEXT NOT NULL, fuel_grant TEXT NOT NULL, mark TEXT NOT NULL,
+    PRIMARY KEY(host,request)
+) WITHOUT ROWID;
+
 CREATE INDEX IF NOT EXISTS idx_selection_listing ON _vapor_selection_effects(task,listed_at) WHERE listed_at IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_selection_expiry ON _vapor_selection_effects(listed_at) WHERE listed_at IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_selection_wrapper ON _vapor_selection_effects(host,wrapper,expires,request) WHERE phase='queued';

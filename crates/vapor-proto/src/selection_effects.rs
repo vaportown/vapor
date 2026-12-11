@@ -9,7 +9,31 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SelectionSource {
-    FieldForumQuote { quote_id: String, revision: String },
+    FieldForumQuote {
+        quote_id: String,
+        revision: String,
+    },
+    ReviewedFuelMark {
+        grant_id: String,
+        mark_id: String,
+        revision: String,
+    },
+}
+
+impl SelectionSource {
+    pub fn valid(&self) -> bool {
+        use crate::session_views::opaque_id;
+        match self {
+            Self::FieldForumQuote { quote_id, revision } => {
+                request_id(quote_id) && request_id(revision)
+            }
+            Self::ReviewedFuelMark {
+                grant_id,
+                mark_id,
+                revision,
+            } => opaque_id(grant_id, "f-") && opaque_id(mark_id, "m-") && opaque_id(revision, "v-"),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -156,6 +180,7 @@ impl SelectionPreview {
 }
 
 pub const FEATURE: &str = "selection-disclosure-v1";
+pub const FUEL_FEATURE: &str = "selection-fuel-mark-disclosure-v1";
 pub const PREFIX: &str = "Vapor: ";
 pub const MAX_TYPED: usize = 500;
 pub const INBOX_REF: &str = "selection/";

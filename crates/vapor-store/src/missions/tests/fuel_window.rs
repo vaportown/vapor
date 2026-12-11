@@ -1,6 +1,9 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
+#[path = "selection_from_fuel.rs"]
+mod selection_from_fuel;
+
 use super::*;
 use vapor_proto::{fuel_views::*, session_views::*};
 

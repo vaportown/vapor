@@ -212,7 +212,9 @@ fn review_source_receiver_policy_and_consent_are_independent_at_every_boundary()
         };
         match change {
             "forget" => {
-                let SelectionSource::FieldForumQuote { quote_id, .. } = &r.source;
+                let SelectionSource::FieldForumQuote { quote_id, .. } = &r.source else {
+                    panic!("expected Forum fixture")
+                };
                 db.forget_forum_quote(HOST, quote_id).unwrap();
             }
             "swap-payer-back" | "exit" => {
@@ -403,4 +405,30 @@ fn ordinary_session_numbers_remain_readable_and_registered_values_still_win() {
     assert!(!checked_session_id(id, &|_| Ok(false)).unwrap());
     assert!(!checked_session_id("task-1797000000-secret", &safe).unwrap());
     assert!(!checked_session_id("task-1797000000-1:ghs_syntheticexample", &safe).unwrap());
+}
+
+#[test]
+fn adding_financial_references_preserves_the_original_forum_receipt() {
+    let dir = std::env::temp_dir().join(format!("selection-upgrade-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("state.db");
+    let db = VaporStore::open(&path, HOST).unwrap();
+    let person = seed(&db);
+    let review = db.prepare_selection(&person, 2, &safe, &enrolled).unwrap();
+    // The Forum-only host wrote this same journal and had no financial-reference table.
+    db.inner
+        .lock()
+        .unwrap()
+        .conn
+        .exec_batch("DROP TABLE _vapor_selection_marks")
+        .unwrap();
+    drop(db);
+    let upgraded = VaporStore::open(&path, HOST).unwrap();
+    let restored = upgraded
+        .prepare_selection(&person, 3, &safe, &enrolled)
+        .unwrap();
+    assert_eq!(restored.receipt, review.receipt);
+    assert_eq!(restored.line, review.line);
+    drop(upgraded);
+    std::fs::remove_dir_all(dir).unwrap();
 }
