@@ -16,11 +16,11 @@
 //! The decision rules live in [`vapor_core::approval`]; this module only runs the client.
 
 use std::fs;
-use std::io::Write as _;
+use std::io::{self, Write as _};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -152,24 +152,51 @@ fn run_judge_with(
     mut run: impl FnMut(&JudgeChoice, &AccountRecord, Duration) -> Result<Verdict, String>,
 ) -> Result<(Verdict, ApprovalJudge), String> {
     let mut failures = Vec::new();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
     for choice in &config.judges {
         let name = choice.provider.as_str();
         if let Some(reason) = cannot_judge(choice.provider) {
             failures.push(format!("{name}: {reason}"));
             continue;
         }
-        let mut candidates = judge_harnesses(choice.provider, accounts, session, &local).peekable();
-        if candidates.peek().is_none() {
-            failures.push(format!("{name}: no ready harness"));
+        let mut exhausted = 0;
+        let candidates: Vec<_> = judge_harnesses(choice.provider, accounts, session, &local)
+            .filter(|account| {
+                let limited = vapor_core::ranking::account_limit(account, now)
+                    || judge_family(&choice.model).is_some_and(|family| {
+                        crate::claude_usage::model_limit(account, Some(family), now)
+                    });
+                exhausted += usize::from(limited);
+                !limited
+            })
+            .collect();
+        if exhausted > 0 {
+            failures.push(format!(
+                "{name}: quota exhausted on {exhausted} ready harness{}",
+                if exhausted == 1 { "" } else { "es" }
+            ));
+        }
+        if candidates.is_empty() {
+            if exhausted == 0 {
+                failures.push(format!("{name}: no ready local harness"));
+            }
             continue;
         }
         let started = Instant::now();
-        for account in candidates {
+        let count = candidates.len();
+        for (index, account) in candidates.into_iter().enumerate() {
             let remaining = config.timeout.saturating_sub(started.elapsed());
             if remaining.is_zero() {
+                failures.push(format!("{name}: review budget expired"));
                 break;
             }
-            match run(choice, account, remaining) {
+            let remaining_candidates = u32::try_from(count - index).unwrap_or(u32::MAX);
+            let budget = remaining / remaining_candidates;
+            let attempt_started = Instant::now();
+            match run(choice, account, budget) {
                 Ok(verdict) => {
                     return Ok((
                         verdict,
@@ -180,7 +207,11 @@ fn run_judge_with(
                         },
                     ));
                 }
-                Err(e) => failures.push(format!("{name}: {e}")),
+                Err(e) => failures.push(format!(
+                    "{name}: attempt {}/{count} failed after {} ms: {e}",
+                    index + 1,
+                    attempt_started.elapsed().as_millis(),
+                )),
             }
         }
     }
@@ -191,27 +222,76 @@ fn run_judge_with(
     })
 }
 
+fn judge_family(model: &str) -> Option<&'static str> {
+    use vapor_core::mission_routing::ModelFamily;
+    match model {
+        "opus" => Some("opus"),
+        "sonnet" => Some("sonnet"),
+        "fable" => Some("fable"),
+        _ => match ModelFamily::release(model)?.0 {
+            ModelFamily::Opus => Some("opus"),
+            ModelFamily::Sonnet => Some("sonnet"),
+            ModelFamily::Fable => Some("fable"),
+            _ => None,
+        },
+    }
+}
+
 fn run_one(
     choice: &JudgeChoice,
     account: &AccountRecord,
     prompt: &str,
     timeout: Duration,
 ) -> Result<Verdict, String> {
+    let stdout = run_isolated(
+        choice.provider,
+        account,
+        None,
+        &judge_argv(&choice.model),
+        prompt,
+        timeout,
+    )?;
+    review_verdict(&stdout)
+}
+
+fn review_verdict(stdout: &[u8]) -> Result<Verdict, String> {
+    let text = std::str::from_utf8(stdout).map_err(|_| "the reviewer returned invalid UTF-8")?;
+    if serde_json::from_str::<Value>(text).is_ok_and(|envelope| {
+        envelope
+            .get("is_error")
+            .is_some_and(|value| value != &Value::Bool(false))
+    }) {
+        return Err(exit_diagnostic(stdout)
+            .unwrap_or("the reviewer reported an error")
+            .into());
+    }
+    parse_verdict(&answer_text(text))
+        .map_err(|_| "the reviewer did not return a valid verdict".into())
+}
+
+/// Run one host-selected client without exposing the prompt in argv or stderr.
+pub(crate) fn run_isolated(
+    provider: ProviderKind,
+    account: &AccountRecord,
+    route: Option<&crate::mission_routing::ModelRoute>,
+    args: &[String],
+    prompt: &str,
+    timeout: Duration,
+) -> Result<Vec<u8>, String> {
     let dir = PrivateTempDir::create()?;
     let work = dir.path().join("work");
-    fs::create_dir(&work).map_err(|e| format!("cannot create the judge's folder: {e}"))?;
-    let spec = adapter_for(choice.provider).build_spawn_spec(
-        account,
-        &work.to_string_lossy(),
-        None,
-        &[],
-    )?;
+    fs::create_dir(&work).map_err(|e| format!("cannot create the helper's folder: {e}"))?;
+    let mut spec =
+        adapter_for(provider).build_spawn_spec(account, &work.to_string_lossy(), None, &[])?;
+    if let Some(route) = route {
+        if !route.matches_account(account) {
+            return Err("The summary model's enrolled profile changed".into());
+        }
+        route.bind_spawn(&mut spec)?;
+    }
 
     let mut command = Command::new(&spec.program);
-    command
-        .args(judge_argv(&choice.model))
-        .current_dir(&work)
-        .stderr(Stdio::null());
+    command.args(args).current_dir(&work);
     for key in API_KEY_VARS {
         command.env_remove(key);
     }
@@ -222,10 +302,7 @@ fn run_one(
     if let Some(dir) = inherited_config_dir(&spec.env, std::env::var_os("CLAUDE_CONFIG_DIR")) {
         command.env("CLAUDE_CONFIG_DIR", dir);
     }
-    let stdout =
-        run_process(command, prompt, timeout).map_err(|e| e.replace("{program}", &spec.program))?;
-    let output = String::from_utf8_lossy(&stdout);
-    parse_verdict(&answer_text(&output)).map_err(|e| e.to_string())
+    run_process(command, prompt, timeout).map_err(|e| e.replace("{program}", &spec.program))
 }
 
 /// The `CLAUDE_CONFIG_DIR` a judge keeps from Vapor's own environment: the one a session
@@ -246,7 +323,12 @@ fn inherited_config_dir(
 /// Runs `command` in a process group of its own with `prompt` on stdin, and returns what
 /// it printed. When it runs past `timeout` the whole group is killed and the run fails.
 fn run_process(mut command: Command, prompt: &str, timeout: Duration) -> Result<Vec<u8>, String> {
-    vapor_os::process::own_group(command.stdin(Stdio::piped()).stdout(Stdio::piped()));
+    vapor_os::process::own_group(
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+    );
     let mut child = command
         .spawn()
         .map_err(|e| format!("cannot start `{{program}}`: {e}"))?;
@@ -263,6 +345,14 @@ fn run_process(mut command: Command, prompt: &str, timeout: Duration) -> Result<
         let _ = stdin.write_all(&input);
     });
     let stdout = child.stdout.take().ok_or("no output pipe")?;
+    let mut stderr = child.stderr.take().ok_or("no error pipe")?;
+    let (sent_diagnostic, diagnostic) = mpsc::channel();
+    thread::spawn(move || {
+        let prefix = read_bounded(&mut stderr, 8192).unwrap_or_default();
+        let _ = sent_diagnostic.send(exit_diagnostic(&prefix));
+        // Drain the rest without keeping it in memory or making a verbose child fail.
+        let _ = io::copy(&mut stderr, &mut io::sink());
+    });
     let (sent, output) = mpsc::channel();
     thread::spawn(move || {
         let _ = sent.send(read_bounded(stdout, MAX_OUTPUT_BYTES));
@@ -292,9 +382,46 @@ fn run_process(mut command: Command, prompt: &str, timeout: Duration) -> Result<
         .recv_timeout(left.max(Duration::from_secs(1)))
         .map_err(|_| "the client's output did not end".to_string())??;
     if !status.success() {
-        return Err(format!("the client exited with {status}"));
+        let reason = exit_diagnostic(&stdout).or_else(|| {
+            diagnostic
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .ok()
+                .flatten()
+        });
+        return Err(match reason {
+            Some(reason) => format!("{reason} ({status})"),
+            None => format!("the client exited with {status}"),
+        });
     }
     Ok(stdout)
+}
+
+// Child output can include terminal content and credentials. Return only fixed
+// diagnostics and only use them after a nonzero exit.
+fn exit_diagnostic(output: &[u8]) -> Option<&'static str> {
+    let output = String::from_utf8_lossy(output).to_ascii_lowercase();
+    if [
+        "rate_limit_error",
+        "hit your limit",
+        "hit your usage limit",
+        "usage limit reached",
+    ]
+    .iter()
+    .any(|phrase| output.contains(phrase))
+    {
+        Some("the reviewer reported a usage limit")
+    } else if [
+        "authentication_error",
+        "not logged in",
+        "invalid bearer token",
+    ]
+    .iter()
+    .any(|phrase| output.contains(phrase))
+    {
+        Some("the reviewer could not sign in")
+    } else {
+        None
+    }
 }
 
 /// The arguments that run Claude Code headless with no tools, MCP servers, hooks or
@@ -444,6 +571,31 @@ mod tests {
     }
 
     #[test]
+    fn a_known_exhausted_reviewer_is_skipped_and_reported() {
+        use vapor_proto::{BasisPoints, QuotaWindow, UsageSnapshot};
+        let mut exhausted = account("claude:exhausted", ProviderKind::Claude);
+        exhausted.usage = Some(UsageSnapshot {
+            weekly: Some(QuotaWindow {
+                used: BasisPoints::FULL,
+                resets_at_secs: Some(u64::MAX),
+                window_secs: 604_800,
+            }),
+            ..UsageSnapshot::default()
+        });
+        let error = run_judge_with(
+            &JudgeConfig::default(),
+            &[exhausted],
+            None,
+            |_| true,
+            |_, _, _| {
+                panic!("an exhausted reviewer must not start");
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error, "claude: quota exhausted on 1 ready harness");
+    }
+
+    #[test]
     fn judge_tries_another_login_when_the_first_fails() {
         let accounts = [
             account("claude:session", ProviderKind::Claude),
@@ -456,9 +608,10 @@ mod tests {
             &accounts,
             Some(&accounts[0].id),
             |_| true,
-            |_, account, _| {
+            |_, account, budget| {
                 tried.push(account.id.0.clone());
                 if account.id == accounts[1].id {
+                    assert!(budget <= Duration::from_secs(20));
                     return Err("weekly limit".into());
                 }
                 Ok(Verdict::Approve {
@@ -572,6 +725,34 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_reviewer_envelope_cannot_approve() {
+        let reply = br#"{"is_error":true,"structured_output":{"decision":"approve","rationale":"Would run tests"}}"#;
+        assert_eq!(
+            review_verdict(reply).unwrap_err(),
+            "the reviewer reported an error",
+        );
+        let mut invalid = reply.to_vec();
+        let position = invalid.iter().position(|byte| *byte == b'W').unwrap();
+        invalid[position] = 0xff;
+        assert_eq!(
+            review_verdict(&invalid).unwrap_err(),
+            "the reviewer returned invalid UTF-8",
+        );
+    }
+
+    #[test]
+    fn reviewer_exit_reports_only_a_fixed_diagnostic() {
+        let mut command = Command::new("sh");
+        command.args(["-c", "printf 'rate_limit_error private text' >&2; exit 1"]);
+        let error = run_process(command, "prompt", Duration::from_secs(5)).unwrap_err();
+        assert!(
+            error.starts_with("the reviewer reported a usage limit"),
+            "{error}"
+        );
+        assert!(!error.contains("private text"), "{error}");
+    }
+
+    #[test]
     fn a_judge_reads_its_prompt_from_stdin() {
         let mut command = Command::new("cat");
         command.stderr(Stdio::null());
@@ -582,6 +763,6 @@ mod tests {
     #[test]
     fn no_ready_harness_means_no_verdict() {
         let err = run_judge(&JudgeConfig::default(), &[], None, "p").unwrap_err();
-        assert!(err.contains("no ready harness"));
+        assert_eq!(err, "claude: no ready local harness");
     }
 }

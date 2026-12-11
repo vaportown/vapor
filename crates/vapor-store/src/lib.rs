@@ -61,6 +61,7 @@ use vapor_proto::{
 };
 
 mod history;
+pub use history::ChapterBinding;
 pub use history::{HistoryCursor, HistoryPage};
 
 pub use hlc::{HlcClock, normalize_device_hex16};
@@ -168,6 +169,7 @@ fn migrate(conn: &SqliteConn) -> Result<bool, String> {
     conn.exec_batch(SCHEMA_SQL)?;
     migrate_forum_clocks(conn)?;
     conn.exec_batch(include_str!("missions.sql"))?;
+    missions::migrate_price_basis(conn)?;
     conn.exec_batch(include_str!("events.sql"))?;
     conn.exec_batch(include_str!("triggers.sql"))?;
     conn.exec_batch(include_str!("landings.sql"))?;
@@ -3525,6 +3527,45 @@ mod tests {
             title_pinned: false,
             facets: BTreeMap::new(),
         }
+    }
+
+    #[test]
+    fn chapter_binding_requires_the_origin_and_a_matching_native_provider() {
+        let store = VaporStore::open_in_memory("local-host").unwrap();
+        let mut task = sample_task("task", "private instructions", 10);
+        task.host_id = Some(vapor_proto::HostId("local-host".into()));
+        task.session_id = Some(vapor_proto::SessionId("wrapper".into()));
+        let native = "00000000-0000-4000-8000-000000000001";
+        task.facets.insert(
+            vapor_proto::NATIVE_SESSION_FACET.into(),
+            serde_json::json!({"provider":"claude","id":native}),
+        );
+        store.upsert_task(&task).unwrap();
+        assert!(
+            store
+                .task_chapter_binding("elsewhere", "task")
+                .unwrap()
+                .is_none()
+        );
+        let selected = store
+            .task_chapter_binding("local-host", "task")
+            .unwrap()
+            .unwrap();
+        assert_eq!(selected.native.as_deref(), Some(native));
+        assert_eq!(selected.wrapper.as_deref(), Some("wrapper"));
+        task.facets.insert(
+            vapor_proto::NATIVE_SESSION_FACET.into(),
+            serde_json::json!({"provider":"codex","id":native}),
+        );
+        store.upsert_task(&task).unwrap();
+        assert!(
+            store
+                .task_chapter_binding("local-host", "task")
+                .unwrap()
+                .unwrap()
+                .native
+                .is_none()
+        );
     }
 
     #[test]

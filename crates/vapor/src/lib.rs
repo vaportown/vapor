@@ -17,6 +17,7 @@ pub mod daemon;
 pub mod doctor;
 pub mod event_cli;
 mod file_cli;
+mod history_cli;
 pub mod host_tty;
 pub mod land_cli;
 mod media;

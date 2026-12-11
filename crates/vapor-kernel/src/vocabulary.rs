@@ -318,6 +318,7 @@ const REQUEST_SLICE: Status = Status::NotBuilt("request keys and the start route
 pub const fn who_may_issue(command: Command) -> WhoMayIssue {
     use Command as C;
     match command {
+        C::BrowserRead | C::TurnSummarize => PERSON_ONLY,
         C::SessionStart => row(
             Yes,
             WithGrant,
@@ -444,6 +445,43 @@ fn build() -> Vec<Entry> {
     use Class::{Local, Model, Outside};
     use Command as C;
     let mut v = vec![
+        effect(
+            "browser.read",
+            C::BrowserRead,
+            Outside,
+            "browser.read",
+            &["profile", "origin"],
+            &[
+                "function", "profile", "origin", "pages", "columns", "equals",
+            ],
+            &["scope", "contract", "interrupted", "browser_unavailable"],
+        ),
+        effect(
+            "turn.summarize",
+            C::TurnSummarize,
+            Model,
+            "turn.summarize",
+            &["session_id", "exchange_id"],
+            &[
+                "session_id",
+                "exchange_id",
+                "source_revision",
+                "context",
+                "vendors",
+                "retain",
+                "max_microfuel",
+            ],
+            &[
+                "source",
+                "withheld",
+                "predecessor",
+                "capacity",
+                "budget",
+                "unqualified",
+                "usage",
+                "interrupted",
+            ],
+        ),
         effect(
             "session.start",
             C::SessionStart,

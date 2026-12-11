@@ -71,6 +71,47 @@ impl ApprovalMode {
     }
 }
 
+/// Codex's bounded native reviewer launch options.
+pub(crate) const CODEX_AUTO_REVIEW_ARGS: [&str; 6] = [
+    "--sandbox",
+    "workspace-write",
+    "--ask-for-approval",
+    "on-request",
+    "-c",
+    r#"approvals_reviewer="auto_review""#,
+];
+
+/// Give a Codex session native automatic review within the workspace sandbox
+/// when the caller has left permissions to Vapor.
+pub(crate) fn default_codex_permissions(args: &mut Vec<String>) {
+    let explicit = args
+        .iter()
+        .take_while(|arg| arg.as_str() != "--")
+        .any(|arg| {
+            let (name, value) = arg.split_once('=').unwrap_or((arg, ""));
+            let key = match name {
+                "-c" | "--config" => value.split('=').next().unwrap_or_default(),
+                _ => name.strip_prefix("-c").unwrap_or(name),
+            };
+            matches!(
+                key,
+                "approval_policy" | "sandbox_mode" | "approvals_reviewer"
+            ) || matches!(
+                name,
+                "--sandbox"
+                    | "--ask-for-approval"
+                    | "--profile"
+                    | "--approve-for-me"
+                    | "--full-auto"
+                    | "--dangerously-bypass-approvals-and-sandbox"
+            ) || (!name.starts_with("--")
+                && ["-s", "-a", "-p"].iter().any(|flag| name.starts_with(flag)))
+        });
+    if !explicit {
+        args.splice(0..0, CODEX_AUTO_REVIEW_ARGS.map(str::to_owned));
+    }
+}
+
 /// The mode Vapor runs in when nothing chooses another.
 pub const DEFAULT_MODE: ApprovalMode = ApprovalMode::Auto;
 
@@ -454,6 +495,22 @@ impl Approver {
             return step;
         }
 
+        if let Some(pending) = self.current.as_mut()
+            && matches!(pending.phase, Phase::Judging | Phase::Approving)
+            && typed_since
+                .and_then(|ago| now.checked_sub(ago))
+                .is_some_and(|at| at >= pending.first_seen)
+        {
+            pending.record.rationale = Some(
+                match pending.phase {
+                    Phase::Judging => "You took over while Vapor was reviewing the request.",
+                    _ => "You took over before Vapor submitted the approved choice.",
+                }
+                .into(),
+            );
+            pending.phase = Phase::PersonTook(now);
+        }
+
         // The request on screen is no longer the one being handled: settle the old one.
         let same = match (&self.current, reading) {
             (Some(p), Some(r)) => p.request.same_request(r),
@@ -509,15 +566,6 @@ impl Approver {
             pending.reading_since = now;
         }
 
-        // A person who typed after the request was drawn has taken it.
-        let typed_after = typed_since.is_some_and(|ago| {
-            now.checked_sub(ago)
-                .is_some_and(|at| at >= pending.first_seen)
-        });
-        if typed_after && matches!(pending.phase, Phase::Judging | Phase::Approving) {
-            pending.phase = Phase::PersonTook(now);
-            return step;
-        }
         // A request Vapor stopped acting on, still on screen long after: the person who took
         // it, or the client, left it, and it needs someone.
         let stalled = match pending.phase {
@@ -1318,6 +1366,24 @@ mod tests {
         assert_eq!(rig.at(800, Some(&r), Some(700)).keys, None);
         let done = rig.at(1_000, None, Some(900));
         assert_eq!(done.records[0].state, ApprovalState::Answered);
+        assert_eq!(
+            done.records[0].rationale.as_deref(),
+            Some("You took over while Vapor was reviewing the request."),
+        );
+    }
+
+    #[test]
+    fn a_person_can_answer_before_the_next_complete_redraw() {
+        let mut rig = Rig::new(ApprovalMode::Auto);
+        let r = request("cargo test", 0);
+        assert!(rig.at(0, Some(&r), None).judge.is_some());
+
+        let done = rig.at(100, None, Some(10));
+        assert_eq!(done.records[0].state, ApprovalState::Answered);
+        assert_eq!(
+            done.records[0].rationale.as_deref(),
+            Some("You took over while Vapor was reviewing the request."),
+        );
     }
 
     #[test]

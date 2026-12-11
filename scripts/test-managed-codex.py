@@ -31,7 +31,24 @@ const flag=name=>existsSync(join(base,name));
 export const codexProfileHomes=(_c,id)=>({work:{home:join(base,'codex-profiles',(id==='one'?'1':'2').repeat(64),'home')}});
 export const accountAllowedHere=(c,_f,id)=>id==='one'||c.bothHere===true;
 export const localCodexCapacity=async c=>({accounts:c.localCodex.profiles.map(p=>({id:p.id,usable:true})),holdBack:c.reserveLastAccount===true&&flag('anotherSpent')});
-export const inspectCodexProfileQualification=async({id})=>({qualified:!flag('expired'),custody:flag('fenced')||flag('abandoned-passive')?'needs_reconciliation':'available',accountKey:'3'.repeat(64)});
+export const inspectCodexProfileQualification=async({id})=>{
+ if(id==='one' && flag('settings-changed')) {
+   if(flag('withdraw-before-repair')) {
+     const path=configPath();
+     const config=JSON.parse(readFileSync(path));
+     config.localCodex.profiles=config.localCodex.profiles.filter(seat=>seat.id!==id);
+     writeFileSync(path,JSON.stringify(config));
+   }
+   throw Object.assign(new Error('Work settings changed'),{reason:'profile_provider_unqualified'});
+ }
+ return {qualified:!flag('expired'),custody:flag('fenced')||flag('abandoned-passive')?'needs_reconciliation':'available',accountKey:'3'.repeat(64)};
+};
+export const restoreCodexProfileConfig=flag('legacy-restore')?undefined:async({id})=>{
+ if(id!=='one' || process.argv[1]!=='observe') throw new Error('Unexpected settings repair');
+ if(flag('repair-busy')) throw Object.assign(new Error('Profile busy'),{reason:'profile_busy'});
+ if(flag('repair-fenced')) throw Object.assign(new Error('Profile fenced'),{reason:'profile_quarantined'});
+ unlinkSync(join(base,'settings-changed'));
+};
 export const qualifyCodexProfile=async options=>{
  if(flag('pauseVerify')){
    const client=await options.createClient({});
@@ -208,6 +225,33 @@ def main(binary):
         (home/'pauseVerify').unlink(); assert read('qualify',KEY)['ready']
         obs=read('observe',KEY); assert obs['usage']['five_hour']['used']==1200 and obs['usage']['weekly']['window_secs']==604800
         assert obs['payer_key']=='8'*64 and obs['plan']=='plus'
+        settings_changed = home / 'settings-changed'
+        settings_changed.touch()
+        assert read('inventory')[0]['reason']=='unavailable' and settings_changed.exists()
+        assert read('observe',FOREIGN)['reason']=='other_machine' and settings_changed.exists()
+        for flag, reason in (
+            ('legacy-restore', 'unavailable'),
+            ('repair-busy', 'busy'),
+            ('repair-fenced', 'needs_reconciliation'),
+        ):
+            (home / flag).touch()
+            blocked = read('observe', KEY)
+            assert blocked['reason'] == reason and blocked['usage'] is None
+            assert settings_changed.exists()
+            (home / flag).unlink()
+        repaired = read('observe', KEY)
+        assert repaired['usage']['weekly']['used'] == 3400 and repaired['payer_key'] == obs['payer_key']
+        assert not settings_changed.exists()
+
+        # spec[verify harness.identity.not-fungible]
+        settings_changed.touch()
+        withdrawal = home / 'withdraw-before-repair'
+        withdrawal.touch()
+        assert read('observe', KEY)['usage'] is None and settings_changed.exists()
+        settings_changed.unlink()
+        withdrawal.unlink()
+        canonical.write_text(original)
+
         for flag in ['legacyPayer','badPayer']:
             (home/flag).touch(); older=read('observe',KEY)
             assert older['usage'] and older['payer_key'] is None and older['plan'] is None

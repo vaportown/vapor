@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 //! Private, passive Trail observations. The daemon never copies transcript content.
+#[path = "trail_revisions.rs"]
+pub(crate) mod revisions;
+
 use serde_json::Value;
 use std::{path::Path, process::Stdio, time::Duration};
 use tokio::process::Command;
@@ -241,13 +244,14 @@ pub(crate) fn local_enrollment(account: &AccountRecord, host: &vapor_proto::Host
     )
 }
 
-pub(crate) fn local_ready(account: &AccountRecord, host: &vapor_proto::HostId) -> bool {
+pub(crate) fn local_ready(account: &AccountRecord, host: &vapor_proto::HostId, now: u64) -> bool {
     local_enrollment(account, host)
         && vapor_core::ranking::is_account_eligible(
             account,
             account.pinned_host.as_ref().unwrap_or(host),
             &[],
             false,
+            now,
         )
 }
 
@@ -271,6 +275,7 @@ pub(crate) async fn advise(
                 account.pinned_host.as_ref().unwrap_or(host),
                 &[],
                 false,
+                now,
             )
         {
             continue;

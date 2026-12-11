@@ -35,6 +35,7 @@ use crate::mission_panel;
 #[derive(Debug, PartialEq, Eq)]
 enum Command {
     Trail(Vec<String>),
+    History(Vec<String>),
     Event(Vec<String>),
     Trigger(Vec<String>),
     Files(Vec<String>),
@@ -64,6 +65,9 @@ enum Command {
     Version,
     Tui {
         override_graphics: Option<bool>,
+    },
+    NativeResumeWrapper {
+        task_id: String,
     },
     ModelWrapper {
         provider: ProviderKind,
@@ -184,6 +188,7 @@ where
         "-h" | "--help" | "help" => Ok(Command::Help),
         "-V" | "--version" | "version" => Ok(Command::Version),
         "tui" => parse_tui_args(iter),
+        "history" => Ok(Command::History(iter.collect())),
         "trail" => Ok(Command::Trail(iter.collect())),
         "event" | "events" => Ok(Command::Event(iter.collect())),
         "files" => Ok(Command::Files(iter.collect())),
@@ -230,6 +235,12 @@ where
         },
         "routing" => Ok(Command::Routing(iter.collect())),
         "mission" | "missions" => Ok(Command::Mission(iter.collect())),
+        "native-resume-wrapper" => match (iter.next(), iter.next()) {
+            (Some(task_id), None) if !task_id.is_empty() => {
+                Ok(Command::NativeResumeWrapper { task_id })
+            }
+            _ => Err("A native resume wrapper requires its task ID.".into()),
+        },
         "model-wrapper" => {
             let args: Vec<_> = iter.collect();
             let [provider, flag, task_id] = args.as_slice() else {
@@ -642,7 +653,8 @@ where
     })
 }
 
-/// `vapor sessions resume [<session-id>... | --all]`; with neither, list what can be resumed.
+/// `vapor sessions resume [<session-id>... | <conversation-id>... | --all]`; with neither,
+/// list what can be resumed.
 fn parse_session_resume_args<I>(iter: I) -> Result<Command, String>
 where
     I: Iterator<Item = String>,
@@ -654,7 +666,7 @@ where
             "--all" => all = true,
             flag if flag.starts_with('-') => {
                 return Err(format!(
-                    "unknown flag `{flag}` (usage: vapor sessions resume [<session-id>... | --all])"
+                    "unknown flag `{flag}` (usage: vapor sessions resume [<session-id>... | <conversation-id>... | --all])"
                 ));
             }
             _ => ids.push(arg),
@@ -1128,6 +1140,10 @@ USAGE:
   vapor dispatch --choice <auto|frontier|standard|light|family> [--ultra] [--prompt-stdin] [--json] [--host <host-id>] [--project <p>] [--cwd <dir>] [-- <prompt...>]
   vapor dispatch [--host <host-id>] [--project <p>] [--cwd <dir>] [--provider <claude|codex|agy>] <prompt...>
   vapor guide                             Print the reference for agents in a Vapor session
+  vapor history prompts --query-stdin     Search private prompts on this host
+  vapor history import --after SECONDS    Preview local prompt history imports
+  vapor history embed --next-batch        Prepare local prompts for search by meaning
+  vapor history chapters --query-stdin    Read chapters for a local session
   vapor routing --help                    Choose models for your work
   vapor mission --help                    Create and steer a project Mission
   vapor event ls | show | tail | types    Read what happened on this host, in order
@@ -1143,9 +1159,12 @@ USAGE:
   vapor trail advise --provider <codex|claude|agy> --fuel <amount> [--model ID]
   vapor sessions
   vapor sessions rename <session-id> <title...>  Pin a name; automatic renaming leaves it alone
-  vapor sessions resume [<session-id>... | --all]
+  vapor sessions resume [<session-id>... | <conversation-id>... | --all]
       Resume Claude sessions lost to a crash or reboot, in their own Rex panes, where they
       stopped. With no argument, list the sessions that can be resumed.
+      A Claude conversation id opens a conversation started outside Vapor in its own Rex
+      pane: the newest copy any Claude harness profile or ~/.claude keeps, in the folder
+      its transcript last recorded. Exit any client that runs it first.
   vapor sessions rename <session-id> --auto      Unpin: the name follows the work again
       Set VAPOR_HOST_ID to select a paired host when two hosts advertise the same session ID.
   vapor harness ls
@@ -1248,6 +1267,7 @@ pub async fn run_from_env() -> ExitCode {
 
 async fn run_command(cmd: Command) -> Result<i32, String> {
     match cmd {
+        Command::History(args) => crate::history_cli::run(&args).await,
         Command::Trail(args) => crate::trail::run(args).await,
         Command::Event(args) => crate::event_cli::run(&args).await,
         Command::Files(args) => crate::file_cli::run(&args).await,
@@ -2075,19 +2095,41 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
             mut extra_args,
         } => {
             let task_id = extract_task_flag(&mut extra_args)?;
-            run_session_command(provider, task_id, extra_args, false).await
+            run_session_command(provider, task_id, extra_args, SessionLaunch::Provider).await
+        }
+        Command::NativeResumeWrapper { task_id } => {
+            run_session_command(
+                ProviderKind::Claude,
+                Some(task_id),
+                Vec::new(),
+                SessionLaunch::NativeResume,
+            )
+            .await
         }
         Command::ModelWrapper { provider, task_id } => {
-            run_session_command(provider, Some(task_id), Vec::new(), true).await
+            run_session_command(
+                provider,
+                Some(task_id),
+                Vec::new(),
+                SessionLaunch::SelectedModel,
+            )
+            .await
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SessionLaunch {
+    Provider,
+    SelectedModel,
+    NativeResume,
 }
 
 async fn run_session_command(
     provider: ProviderKind,
     task_id: Option<String>,
     extra_args: Vec<String>,
-    require_model: bool,
+    launch: SessionLaunch,
 ) -> Result<i32, String> {
     let client = VaporClient::from_env()?;
     let spawned = Arc::new(AtomicBool::new(false));
@@ -2097,7 +2139,7 @@ async fn run_session_command(
         task_id.as_deref(),
         extra_args,
         Arc::clone(&spawned),
-        require_model,
+        launch,
     )
     .await;
     if result.is_err()
@@ -2118,7 +2160,7 @@ async fn run_provider(
     task_id: Option<&str>,
     mut extra_args: Vec<String>,
     spawned: Arc<AtomicBool>,
-    require_model: bool,
+    launch: SessionLaunch,
 ) -> Result<i32, String> {
     let handle = tokio::runtime::Handle::current();
     let autopilot = extract_autopilot_flags(&mut extra_args, |name| env::var(name).ok())?;
@@ -2126,7 +2168,9 @@ async fn run_provider(
     let cwd = env::current_dir().map_err(|e| format!("Resolve session directory: {e}"))?;
     let rex_env = RexEnv::detect();
     let mut config = RunnerConfig::new(provider, cwd.to_string_lossy().into_owned());
-    let mission_run = task_id.filter(|id| !require_model && crate::mission::is_run_id(id));
+    let mut native_resume = false;
+    let mission_run =
+        task_id.filter(|id| launch == SessionLaunch::Provider && crate::mission::is_run_id(id));
     if let Some(run) = mission_run {
         let (prompt, class, path, spare) =
             crate::mission_checkpoint::launch_context(&client, run).await?;
@@ -2151,7 +2195,11 @@ async fn run_provider(
         config.initial_prompt = Some(prompt);
     } else if let Some(tid) = task_id {
         let task = client.get_task(tid).await?;
-        if require_model
+        config.pin_initial_provider =
+            task.facets.get("vapor.initial_provider") == Some(&serde_json::Value::Bool(true));
+        config.native_auto_review =
+            task.facets.get("vapor.native_auto_review") == Some(&serde_json::Value::Bool(true));
+        if launch == SessionLaunch::SelectedModel
             && (task.provider != provider
                 || task
                     .facets
@@ -2182,6 +2230,13 @@ async fn run_provider(
             }
             config.mission_class = Some(class);
         }
+        native_resume = task.resumes_native_conversation();
+        if launch == SessionLaunch::NativeResume && !native_resume {
+            return Err("This task does not name a native Claude resume.".into());
+        }
+        if native_resume && provider != ProviderKind::Claude {
+            return Err("A native Claude resume requires the Claude provider.".into());
+        }
         match resume_from(&task)? {
             Some(resume) => {
                 // Resuming keeps the conversation on Claude, whichever account leases.
@@ -2203,6 +2258,26 @@ async fn run_provider(
             resume.id
         ));
     }
+    let host_id = env::var_os("HOME")
+        .map(PathBuf::from)
+        .and_then(|home| vapor_providers::host_identity::load_host_id(&home));
+    if native_resume && let (Some(id), Some(resume)) = (task_id, &config.resume) {
+        // Claim the task before opening the provider. If a previously timed-out
+        // Rex launch starts after its task was retired, its wrapper exits here.
+        client
+            .attach_task(
+                id,
+                &AttachTaskRequest {
+                    pid: std::process::id(),
+                    host_id: host_id.clone(),
+                    session_id: config.session_id.clone(),
+                    account_id: resume.account.clone(),
+                    rex_block: rex_env.block.clone(),
+                    native_session_id: Some(resume.id.clone()),
+                },
+            )
+            .await?;
+    }
     config.extra_args = extra_args;
     // Rex answers the provider's status-protocol query itself; elsewhere vapor does,
     // so the provider still reports working / blocked / idle.
@@ -2216,6 +2291,7 @@ async fn run_provider(
     }
     if let Some(mode) = autopilot.approvals {
         approvals.mode = mode;
+        config.native_auto_review = mode == crate::approvals::ApprovalMode::Auto;
     }
     config.approvals = approvals;
 
@@ -2290,9 +2366,6 @@ async fn run_provider(
     let register_tx = event_tx.clone();
     // Says which installation this process runs on, so only a daemon on the same
     // machine watches its pid.
-    let host_id = env::var_os("HOME")
-        .map(PathBuf::from)
-        .and_then(|home| vapor_providers::host_identity::load_host_id(&home));
     let reset_client = client.clone();
     let reset_handle = handle.clone();
     let token_client = client.clone();

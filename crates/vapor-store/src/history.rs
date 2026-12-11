@@ -51,7 +51,51 @@ fn preview(conn: &SqliteConn, id: &str, updated: u64) -> Result<Value, String> {
     Ok(result)
 }
 
+/// The small, origin-bound portion of a task record needed to find a chapter lane.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct ChapterBinding {
+    pub provider: String,
+    pub wrapper: Option<String>,
+    pub native: Option<String>,
+}
+
 impl VaporStore {
+    /// Read neither the prompt nor a transcript path. An imported record cannot
+    /// select a local native conversation by copying another host's task ID.
+    pub fn task_chapter_binding(
+        &self,
+        host: &str,
+        task_id: &str,
+    ) -> Result<Option<ChapterBinding>, String> {
+        let db = self.inner.lock().unwrap_or_else(|err| err.into_inner());
+        let device = db.clock.device_hex16();
+        let legacy =
+            (super::hlc::normalize_device_hex16(host) == device).then(|| format!("d:{device}"));
+        let rows=db.conn.query_cached(
+            "SELECT json_extract(t.record_json,'$.provider'),json_extract(t.record_json,'$.session_id'),
+                    json_extract(t.facets_json,'$.\"vapor.native_session\".id'),
+                    json_extract(t.facets_json,'$.\"vapor.native_session\".provider'),
+                    json_extract(t.record_json,'$.host_id')
+             FROM core_tasks t WHERE t.id=?1 AND t.deleted=0 AND EXISTS(
+               SELECT 1 FROM task_history_origins o WHERE o.task_rowid=t.rowid AND o.origin IN (?2,?3))",
+            &[task_id.into(),format!("h:{host}").into(),legacy.into()])?;
+        let Some(row) = rows.first() else {
+            return Ok(None);
+        };
+        if row.get_opt_string(4).as_deref().is_some_and(|h| h != host) {
+            return Ok(None);
+        }
+        let provider = row.get_string(0);
+        let native = row.get_opt_string(2).filter(|id| {
+            row.get_opt_string(3).as_deref() == Some(provider.as_str())
+                && vapor_proto::is_conversation_id(id)
+        });
+        Ok(Some(ChapterBinding {
+            provider,
+            wrapper: row.get_opt_string(1),
+            native,
+        }))
+    }
     pub fn task_history(
         &self,
         host: &str,

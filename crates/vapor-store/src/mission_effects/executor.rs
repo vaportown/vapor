@@ -95,20 +95,42 @@ impl VaporStore {
         limit: u32,
         at: u64,
     ) -> Result<Vec<MissionEffect>, String> {
+        self.ready_effects(limit, at, false, false)
+    }
+
+    pub fn ready_browser_reads(&self, limit: u32, at: u64) -> Result<Vec<MissionEffect>, String> {
+        self.ready_effects(limit, at, true, true)
+    }
+    pub fn ready_mission_reads(&self, limit: u32, at: u64) -> Result<Vec<MissionEffect>, String> {
+        self.ready_effects(limit, at, true, false)
+    }
+
+    fn ready_effects(
+        &self,
+        limit: u32,
+        at: u64,
+        background: bool,
+        browser_only: bool,
+    ) -> Result<Vec<MissionEffect>, String> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let Some(host) = inner.effects_host() else {
             return Ok(Vec::new());
         };
         let rows = inner.conn.query_cached(
             "SELECT e.mission,e.key,e.command,e.args,e.target,e.started_at,a.prompt_ref,a.project FROM mission_effects e
-             JOIN mission_actors a ON a.id=e.mission WHERE e.state='planned' AND e.class='outside' AND e.next_attempt<=?2 AND a.origin_host=?3 AND a.claim_state='held'
+             JOIN mission_actors a ON a.id=e.mission WHERE (e.state='planned' OR ((e.command='browser.read@1' AND e.state IN ('started','unknown') OR e.command='turn.summarize@1' AND e.state='started')))
+                 AND (e.command IN ('browser.read@1','turn.summarize@1'))=?5 AND (?6=0 OR e.command='browser.read@1')
+                 AND (e.class='outside' OR e.command='turn.summarize@1') AND e.next_attempt<=?2 AND a.origin_host=?3 AND a.claim_state='held'
                  AND NOT (e.command='session.stop@1' AND json_extract(e.args,'$.mode')='turn_end'
                      AND EXISTS(SELECT 1 FROM core_tasks t WHERE t.id=e.target AND t.deleted=0
                                   AND json_extract(t.record_json,'$.state') IN ('launching','working')
                                   AND EXISTS(SELECT 1 FROM task_history_origins o WHERE o.task_rowid=t.rowid
                                              AND o.origin IN ('h:'||?3,'d:'||?4))))
              ORDER BY e.created,e.mission,e.claim,e.step,e.idx LIMIT ?1",
-            &[i64::from(limit.min(32)).into(), at.into(), host.into(), crate::hlc::normalize_device_hex16(host).into()],
+            &[i64::from(limit.min(32)).into(), at.into(), host.into(), crate::hlc::normalize_device_hex16(host).into(), i64::from(background).into(),i64::from(browser_only).into()],
         )?;
         rows.iter()
             .map(|row| {

@@ -4,6 +4,16 @@
 //! Carries out only work already recorded by the mission actor at level on.
 //! A missing acknowledgement after a keyed dispatch goes through observation.
 
+#[path = "mission_browser.rs"]
+mod browser;
+#[path = "mission_digest.rs"]
+mod digest;
+enum Read {
+    Browser(vapor_store::mission_effects::browser::BrowserDispatch),
+    Digest(MissionEffect),
+    Observe(vapor_store::mission_effects::summary_policy::Pending),
+}
+
 use crate::state::{DaemonState, Keyed};
 use std::{path::Path, sync::Arc};
 use vapor_proto::{DispatchRequest, HostId, ProjectInfo, TaskState};
@@ -12,10 +22,19 @@ use vapor_store::{
     mission_effects::{LaunchRefusal, MissionEffect},
 };
 
-pub(super) async fn round(state: &DaemonState, db: &VaporStore, boot: u64) -> Result<bool, String> {
+pub(super) async fn round(
+    state: &DaemonState,
+    db: &VaporStore,
+    boot: u64,
+    reads: &mut tokio::task::JoinSet<Result<bool, String>>,
+) -> Result<bool, String> {
+    while let Some(done) = reads.try_join_next() {
+        done.map_err(|e| e.to_string())??;
+    }
+    let slots = 2u32.saturating_sub(reads.len() as u32);
     let at = DaemonState::now_secs();
     let store = db.clone();
-    let (observed, planned, stops) = crate::blocking::run(move || -> Result<_, String> {
+    let (observed, planned, stops, calls) = crate::blocking::run(move || -> Result<_, String> {
         let changed = store.observe_mission_prompts(false, at)?
             + store.observe_mission_sessions(boot, at)?
             + store.fire_mission_timers(at)?;
@@ -23,11 +42,56 @@ pub(super) async fn round(state: &DaemonState, db: &VaporStore, boot: u64) -> Re
             changed,
             store.planned_mission_effects_at(16, at)?,
             store.claim_idle_stops(at)?,
+            store
+                .ready_mission_reads(slots, at)?
+                .into_iter()
+                .filter_map(|e| {
+                    if e.command == "turn.summarize@1" {
+                        store
+                            .claim_digest(&e, at)
+                            .map(|claimed| claimed.then_some(Read::Digest(e)))
+                            .transpose()
+                    } else {
+                        store
+                            .claim_browser_read(&e, at)
+                            .map(|call| call.map(Read::Browser))
+                            .transpose()
+                    }
+                })
+                .collect::<Result<Vec<_>, _>>()?,
         ))
     })
     .await
     .map_err(|e| e.to_string())??;
-    let mut progress = observed > 0 || !stops.is_empty();
+    let mut progress = observed > 0 || !stops.is_empty() || !calls.is_empty();
+    let mut calls = calls;
+    if calls.len() < slots as usize {
+        let store = db.clone();
+        if let Some(p) = crate::blocking::run(move || store.pending_summary_policy(at))
+            .await
+            .map_err(|e| e.to_string())??
+        {
+            calls.push(Read::Observe(p));
+            progress = true;
+        }
+    }
+    for call in calls {
+        match call {
+            Read::Observe(p) => {
+                reads.spawn(crate::prompt_history::summary_policy::run(
+                    state.clone(),
+                    db.clone(),
+                    p,
+                ));
+            }
+            Read::Browser(call) => {
+                reads.spawn(browser::run(db.clone(), call));
+            }
+            Read::Digest(effect) => {
+                reads.spawn(digest::run(state.clone(), db.clone(), effect));
+            }
+        }
+    }
     for (id, seen) in stops {
         let _ = state.close_task(&id, Some(seen)).await;
     }
@@ -472,7 +536,11 @@ mod tests {
                     .status,
                 201
             );
-            assert!(round(&state, &store, 1).await.unwrap());
+            assert!(
+                round(&state, &store, 1, &mut tokio::task::JoinSet::new())
+                    .await
+                    .unwrap()
+            );
             let receipt = store
                 .mission_request("root", CommandWriter::Person, id)
                 .unwrap();

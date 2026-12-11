@@ -206,7 +206,7 @@ pub(crate) fn identifiers(text: &str) -> String {
     out
 }
 
-fn delete_doc(conn: &SqliteConn, legacy: bool, doc: &str) -> Result<(), String> {
+pub(super) fn delete_doc(conn: &SqliteConn, legacy: bool, doc: &str) -> Result<(), String> {
     if legacy {
         conn.execute_cached(
             "DELETE FROM legacy_fts WHERE rowid = (SELECT source_rowid FROM docs WHERE doc = ?1)",
@@ -274,7 +274,7 @@ fn ident_text(doc: &Document) -> String {
 /// document from `vapor.db` also gets its legacy FTS row under its rowid there, so
 /// BM25 ties order as they did in `_vapor_search_fts`, which `vapor.db` fills in the
 /// same order, and a rebuild orders them as the log did.
-fn insert(
+pub(super) fn insert(
     conn: &SqliteConn,
     legacy: bool,
     doc: &Document,

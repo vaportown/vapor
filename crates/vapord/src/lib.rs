@@ -20,6 +20,7 @@ pub mod landing;
 mod mission_commands;
 mod mission_shadow;
 mod missions;
+mod prompt_history;
 mod routing_preview;
 mod shared_pass;
 
@@ -47,6 +48,7 @@ mod tokens;
 mod trail;
 mod trigger_runs;
 mod triggers_v2;
+mod untracked;
 pub mod update;
 mod workspace_http;
 #[cfg(target_os = "macos")]

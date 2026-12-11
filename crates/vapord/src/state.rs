@@ -417,6 +417,7 @@ fn lifecycle_transitions(
 struct RuntimeNotes {
     file_upload_slots: Arc<tokio::sync::Semaphore>,
     account_import_lock: Mutex<()>,
+    conversation_resume_lock: Mutex<()>,
     native_codex_displays: RwLock<Vec<vapor_providers::native_codex_display::NativeCodexDisplay>>,
     managed_codex_displays: RwLock<(
         u64,
@@ -491,6 +492,7 @@ impl Default for RuntimeNotes {
             native_codex_displays: RwLock::default(),
             managed_codex_displays: RwLock::default(),
             account_import_lock: Mutex::default(),
+            conversation_resume_lock: Mutex::default(),
             file_upload_slots: Arc::new(tokio::sync::Semaphore::new(4)),
             trail_leases: RwLock::default(),
             trail_bindings: RwLock::default(),
@@ -569,6 +571,23 @@ struct DaemonStateInner {
     host_id: HostId,
     events: broadcast::Sender<PoolEvent>,
     state_path: Option<PathBuf>,
+}
+
+/// Whether `task` is a Claude session, launching or running, of conversation `id`: the
+/// one its client reported, or the one it was opened to resume.
+fn runs_conversation(task: &TaskRecord, id: &str) -> bool {
+    let names = |facet: &str, field: &str| {
+        task.facets
+            .get(facet)
+            .and_then(|f| f.get(field))
+            .and_then(serde_json::Value::as_str)
+            == Some(id)
+    };
+    task.provider == ProviderKind::Claude
+        && !matches!(task.state, TaskState::Exited | TaskState::Failed)
+        && (names(vapor_proto::NATIVE_SESSION_FACET, "id")
+            || names(vapor_proto::RESUME_FACET, "id")
+            || names(vapor_proto::RESUME_FACET, "from"))
 }
 
 fn derive_tasks_path(state_path: Option<&Path>) -> Option<PathBuf> {
@@ -2441,7 +2460,7 @@ impl DaemonState {
             resolved.plan.pane_label = resolved.intent.set_checked_pane_input(&checked).to_owned();
         }
         let mut plan = resolved.plan;
-        let mut provider = resolved.provider;
+        let mut provider = req.provider.unwrap_or(resolved.provider);
         let mut provider_pinned = resolved.provider_pinned;
 
         if mission.is_none()
@@ -2515,7 +2534,9 @@ impl DaemonState {
                             resolved.max_panes_per_window,
                         );
                     }
-                    if let Some(override_provider) = resp.provider {
+                    if req.provider.is_none()
+                        && let Some(override_provider) = resp.provider
+                    {
                         provider = override_provider;
                         provider_pinned = true;
                     }
@@ -2559,6 +2580,18 @@ impl DaemonState {
             }
         };
         let mut facets = keyed.map(|k| k.facets.clone()).unwrap_or_default();
+        if mission.is_none() && keyed.is_none() && forum.is_none() {
+            facets.insert(
+                "vapor.native_auto_review".into(),
+                serde_json::Value::Bool(true),
+            );
+        }
+        if req.provider.is_some() && mission.is_none() {
+            facets.insert(
+                "vapor.initial_provider".into(),
+                serde_json::Value::Bool(true),
+            );
+        }
         if let Some((run, work_class, _)) = mission {
             facets.insert(
                 "vapor.mission".into(),
@@ -2687,46 +2720,17 @@ impl DaemonState {
         }
         let plan_for_spawn = plan.clone();
         let task_id_for_spawn = task_id.clone();
-        let spawn_result = crate::blocking::run(move || match &plan_for_spawn.placement {
-            RoutePlacement::NewSession => rex_for_spawn.create_session(
-                &plan_for_spawn.session_label,
-                &plan_for_spawn.cwd,
-                &plan_for_spawn.window_label,
-                &plan_for_spawn.pane_label,
-                &task_id_for_spawn,
-                provider,
-            ),
-            RoutePlacement::NewWindow { session_id } => rex_for_spawn.create_window(
-                session_id,
-                &plan_for_spawn.cwd,
-                &plan_for_spawn.window_label,
-                &plan_for_spawn.pane_label,
-                &task_id_for_spawn,
-                provider,
-            ),
-            RoutePlacement::SplitBlock {
-                session_id,
-                window_id,
-                anchor_block_id,
-                direction,
-                replaces_anchor,
-            } => {
-                let spawned = rex_for_spawn.split_block(
-                    session_id,
-                    window_id,
-                    anchor_block_id,
-                    *direction,
-                    &plan_for_spawn.cwd,
-                    &plan_for_spawn.pane_label,
+        let native_resume = initial_record.resumes_native_conversation();
+        let spawn_result = crate::blocking::run(move || {
+            if native_resume {
+                rex_for_spawn.spawn_resumed_task(&plan_for_spawn, &task_id_for_spawn)
+            } else {
+                crate::rex_client::spawn_task(
+                    &*rex_for_spawn,
+                    &plan_for_spawn,
                     &task_id_for_spawn,
                     provider,
-                );
-                // The new pane took half of a finished one: close that one so the new pane
-                // has its whole place.
-                if *replaces_anchor && spawned.is_ok() {
-                    let _ = rex_for_spawn.close_block(session_id, anchor_block_id);
-                }
-                spawned
+                )
             }
         })
         .await
@@ -2765,8 +2769,12 @@ impl DaemonState {
                     store.upsert(rec.clone());
                     rec
                 };
-                if let Err(err) = self.persist_tasks().await {
-                    eprintln!("vapord: failed to persist vapor.db after dispatch: {err}");
+                match self.persist_tasks().await {
+                    Ok(()) if native_resume => self.restore_native_resume_label(&updated),
+                    Ok(()) => {}
+                    Err(err) => {
+                        eprintln!("vapord: failed to persist vapor.db after dispatch: {err}")
+                    }
                 }
                 self.publish_if_present(updated.clone());
                 Ok(DispatchResponse { task: updated })
@@ -2895,15 +2903,25 @@ impl DaemonState {
             task.updated_at_secs = Self::now_secs();
             // A resume that never started leaves its conversation untouched: it can be
             // resumed again.
-            if task.facets.contains_key(vapor_proto::RESUME_FACET) {
-                task.facets.insert(
-                    vapor_proto::LOST_FACET.to_owned(),
-                    serde_json::json!({"at": task.updated_at_secs}),
-                );
+            if let Some(resume) = task.facets.get(vapor_proto::RESUME_FACET) {
+                let native = resume["from"]
+                    .as_str()
+                    .filter(|from| resume["id"].as_str() == Some(*from))
+                    .map(str::to_owned);
+                // A failed adoption may have taken its staged copy back. A retry
+                // must discover the native source again instead of this record.
+                let retry = if let Some(native) = native {
+                    native
+                } else {
+                    task.facets.insert(
+                        vapor_proto::LOST_FACET.to_owned(),
+                        serde_json::json!({"at": task.updated_at_secs}),
+                    );
+                    task.id.clone()
+                };
                 task.headline = format!(
                     "Could not resume. Open its terminal for details, or try again with \
-                     `vapor sessions resume {}`",
-                    task.id
+                     `vapor sessions resume {retry}`"
                 );
             }
             db.upsert_task(&task).map_err(io::Error::other)?;
@@ -3076,10 +3094,18 @@ impl DaemonState {
     /// wrapper copies the conversation over when that is not the one it last ran on). The
     /// lost record then says which session took over. Asking again, or twice at once, for
     /// the same lost session returns the one session opened for it.
+    ///
+    /// An `id` that names no session but is a Claude conversation id opens that
+    /// conversation instead ([`Self::resume_conversation`]).
     pub async fn resume_task(&self, id: &str) -> Result<Option<TaskRecord>, DispatchError> {
-        let Some(lost) = self.get_task(id) else {
-            return Ok(None);
-        };
+        match self.get_task(id) {
+            Some(lost) => self.resume_lost(lost).await.map(Some),
+            None if vapor_proto::is_conversation_id(id) => self.resume_conversation(id).await,
+            None => Ok(None),
+        }
+    }
+
+    async fn resume_lost(&self, lost: TaskRecord) -> Result<TaskRecord, DispatchError> {
         if lost.host_id.as_ref().is_some_and(|h| h != self.host_id()) {
             return Err(DispatchError::BadRequest(
                 "resume this session on its owning host".into(),
@@ -3088,19 +3114,20 @@ impl DaemonState {
         let base = lost.id.split("-resume-").next().unwrap_or(&lost.id);
         let new_id = format!("{base}-resume-{}", lost.updated_at_secs);
         if let Some(resumed) = self.get_task(&new_id) {
-            return self.settle_resumed(&lost, resumed).await.map(Some);
+            return self.settle_resumed(&lost, resumed).await;
         }
         // Settling the lost record moves its last change, so a request after that second
         // derives another id from it: find the session by the record it resumes.
         if let Some(resumed) = self.session_resumed_from(&lost.id) {
-            return self.settle_resumed(&lost, resumed).await.map(Some);
+            return self.settle_resumed(&lost, resumed).await;
         }
         let (Some(conversation), Some(account)) =
             (lost.resumable_conversation(), lost.conversation_account())
         else {
             return Err(DispatchError::BadRequest(
                 "only a Claude session lost to a crash or reboot, whose conversation Vapor \
-                 recorded, can be resumed here; open any other Claude conversation with \
+                 recorded, can be resumed by its session id; open any other Claude \
+                 conversation with `vapor sessions resume <conversation-id>`, or with \
                  `vapor claude --resume <conversation-id>` from its folder"
                     .into(),
             ));
@@ -3158,7 +3185,236 @@ impl DaemonState {
                 _ => return Err(err),
             },
         };
-        self.settle_resumed(&lost, resumed).await.map(Some)
+        self.settle_resumed(&lost, resumed).await
+    }
+
+    /// Checks Rex for a native resume whose launch reply was lost. The wrapper
+    /// registers before starting Claude, so retiring a missing launch also
+    /// fences off a wrapper that starts after this lookup.
+    async fn reconcile_native_resume(
+        &self,
+        pending: &TaskRecord,
+    ) -> Result<Option<TaskRecord>, DispatchError> {
+        let rex = Arc::clone(&self.inner.rex_client);
+        let id = pending.id.clone();
+        let old_pane = pending
+            .rex_block
+            .clone()
+            .map(|block| crate::RexSpawnResult {
+                session_id: pending.rex_session.clone(),
+                window_id: pending.rex_window.clone(),
+                block_id: Some(block),
+            });
+        let receipt = crate::blocking::run(move || -> Result<_, String> {
+            let pane = match old_pane {
+                Some(pane) => Some(pane),
+                None => rex.find_unconfirmed_resume(&id)?,
+            };
+            if let Some(pane) = &pane
+                && let Some(block) = &pane.block_id
+                && (rex.block_exists(block)? == Some(false)
+                    || rex.block_process(&pane.session_id, block)?
+                        == Some(crate::rex_client::BlockProcess::Exited))
+            {
+                return Ok(None);
+            }
+            Ok(pane)
+        })
+        .await
+        .map_err(|error| DispatchError::Failed(error.to_string()))?
+        .map_err(DispatchError::Failed)?;
+        let Some(receipt) = receipt else {
+            self.task_launch_failed(pending.id.clone())
+                .await
+                .map_err(|error| DispatchError::Failed(error.to_string()))?;
+            return Ok(self
+                .get_task(&pending.id)
+                .filter(|task| task.state != TaskState::Failed));
+        };
+        let saved = {
+            let mut tasks = self
+                .inner
+                .tasks
+                .write()
+                .map_err(|_| DispatchError::Failed("task store lock poisoned".into()))?;
+            let Some(mut current) = tasks.get(&pending.id) else {
+                return Ok(None);
+            };
+            if current.state != TaskState::Launching
+                || current.session_id.is_some()
+                || current.rex_block.is_some()
+            {
+                return Ok((current.state != TaskState::Failed).then_some(current));
+            }
+            current.rex_session = receipt.session_id;
+            current.rex_window = receipt.window_id;
+            current.rex_block = receipt.block_id;
+            current.updated_at_secs = Self::now_secs();
+            tasks.upsert(current.clone());
+            current
+        };
+        self.persist_tasks()
+            .await
+            .map_err(|error| DispatchError::Failed(error.to_string()))?;
+        self.publish_if_present(saved.clone());
+        self.restore_native_resume_label(&saved);
+        Ok(Some(saved))
+    }
+
+    // Once the pane is recorded, replace its lookup label with the task title.
+    fn restore_native_resume_label(&self, task: &TaskRecord) {
+        if let Some(block) = task.rex_block.clone() {
+            let (session, title) = (task.rex_session.clone(), task.title.clone());
+            let rex = Arc::clone(&self.inner.rex_client);
+            crate::spawn_background(async move {
+                let _ =
+                    crate::blocking::run(move || rex.rename_block(&session, &block, &title)).await;
+            });
+        }
+    }
+
+    /// Opens a new session, in its own Rex pane, that resumes Claude conversation `id`
+    /// started outside Vapor: the newest copy any Claude profile keeps, in the folder its
+    /// transcript last recorded, on whichever Claude harness leases. `Ok(None)` when no
+    /// profile keeps it. A session lost while running the conversation is resumed as that
+    /// session, and one running it already is the answer, so asking again, or twice at
+    /// once, opens one session.
+    async fn resume_conversation(&self, id: &str) -> Result<Option<TaskRecord>, DispatchError> {
+        // Staging a transcript can change which copy discovery sees as newest. Keep
+        // the lookup, staging, and dispatch under one guard so a second request
+        // finds the session the first opened instead of adopting the staged copy.
+        let _resume = self.inner.runtime.conversation_resume_lock.lock().await;
+        let tasks = self.list_tasks();
+        if let Some(open) = tasks.iter().find(|t| runs_conversation(t, id)) {
+            if open.state == TaskState::Launching && open.session_id.is_none() {
+                if open.resumes_native_conversation() {
+                    if let Some(reconciled) = self.reconcile_native_resume(open).await? {
+                        return Ok(Some(reconciled));
+                    }
+                } else if open.rex_block.is_none() {
+                    return Err(DispatchError::BadRequest(
+                        "Rex has not confirmed the earlier launch of this conversation".into(),
+                    ));
+                } else {
+                    return Ok(Some(open.clone()));
+                }
+            } else {
+                return Ok(Some(open.clone()));
+            }
+        }
+        if let Some(lost) = tasks
+            .iter()
+            .find(|t| t.resumable_conversation() == Some(id))
+        {
+            return self.resume_lost(lost.clone()).await.map(Some);
+        }
+        let (home, conversation) = (self.effective_home_dir(), id.to_owned());
+        let hostname = vapor_providers::host_identity::local_hostname();
+        let mut accounts = self.accounts().await;
+        accounts.retain(|account| {
+            vapor_providers::host_identity::local_enrollment(
+                account,
+                Some(self.host_id()),
+                &hostname,
+            )
+        });
+        let now = Self::now_secs();
+        let found = crate::blocking::run(move || {
+            crate::untracked::locate(&home, &accounts, &conversation, now)
+        })
+        .await
+        .map_err(|e| DispatchError::Failed(format!("finding the conversation panicked: {e}")))?
+        .map_err(DispatchError::BadRequest)?;
+        let Some(found) = found else {
+            return Ok(None);
+        };
+        // Requests for the same unchanged transcript derive the same id, so only one opens.
+        // A session that ran it under this id and ended leaves the id to a later one.
+        let mut new_id = format!("resume-{id}-{}", found.modified_secs);
+        if self
+            .get_task(&new_id)
+            .is_some_and(|t| !runs_conversation(&t, id))
+        {
+            let suffix = TASK_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
+            new_id = format!("{new_id}-{now}-{suffix}");
+        }
+        let native = serde_json::json!({
+            "provider": ProviderKind::Claude, "id": id, "account_id": found.account.0,
+        });
+        let resume = serde_json::json!({
+            "from": id, "id": id, "account_id": found.account.0,
+        });
+        let record: RecordKeyed = {
+            let (state, cwd) = (self.clone(), found.cwd.clone());
+            Arc::new(move |task: &TaskRecord, _| {
+                if task.cwd != cwd || task.provider != ProviderKind::Claude {
+                    return Err(format!(
+                        "the resumed session would open in {} on {}, not {cwd} on Claude",
+                        task.cwd,
+                        task.provider.as_str()
+                    ));
+                }
+                let db = state.vapor_store().map_err(|e| e.to_string())?;
+                if db.get_task(&task.id)?.is_some() {
+                    return Ok(false);
+                }
+                db.upsert_task(task)?;
+                Ok(true)
+            })
+        };
+        let keyed = Keyed {
+            id: new_id.clone(),
+            facets: [
+                (vapor_proto::RESUME_FACET.to_owned(), resume),
+                (vapor_proto::NATIVE_SESSION_FACET.to_owned(), native),
+            ]
+            .into(),
+            record,
+            fixed_route: true,
+        };
+        let short = id.split('-').next().unwrap_or(id);
+        let request = DispatchRequest {
+            prompt: format!("Resume Claude conversation {short}"),
+            project: None,
+            cwd: Some(found.cwd),
+            provider: Some(ProviderKind::Claude),
+            host_id: None,
+        };
+        let mut launch_uncertain = false;
+        let adopted = match self.dispatch_keyed(request, None, Some(&keyed)).await {
+            Ok(response) => Ok(Some(response.task)),
+            Err(err) => match self.get_task(&new_id) {
+                Some(resumed)
+                    if runs_conversation(&resumed, id)
+                        && (resumed.rex_block.is_some() || resumed.session_id.is_some()) =>
+                {
+                    Ok(Some(resumed))
+                }
+                Some(resumed) if resumed.state == TaskState::Launching => {
+                    launch_uncertain = matches!(
+                        &err,
+                        DispatchError::Failed(reason) if crate::rex_client::rex_no_answer_error(reason)
+                    );
+                    if !launch_uncertain {
+                        self.task_launch_failed(new_id).await.map_err(|failure| {
+                            DispatchError::Failed(format!(
+                                "could not record failed resume: {failure}"
+                            ))
+                        })?;
+                    }
+                    Err(err)
+                }
+                _ => Err(err),
+            },
+        };
+        if let Some(adoption) = found.adoption {
+            if adopted.is_ok() || launch_uncertain {
+                adoption.keep();
+            } else {
+                let _ = crate::blocking::run(move || drop(adoption)).await;
+            }
+        }
+        adopted
     }
 
     /// The session opened to resume the conversation of the record `lost_id`, if any.

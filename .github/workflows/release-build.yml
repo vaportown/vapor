@@ -110,7 +110,7 @@ jobs:
           git rev-parse HEAD > "$STAGE/SOURCE_COMMIT"
           # Explicit ordering makes vapord the hardlink on both BSD and GNU tar.
           prefix="vapor-${TAG}-${TARGET}"
-          COPYFILE_DISABLE=1 tar -C dist -czf "dist/${ARCHIVE}" "$prefix/vapor" "$prefix/vapord" "$prefix/vapor-plugin-host" "$prefix/vapor-trail-0.3.1" "$prefix/LICENSE" "$prefix/README.md" "$prefix/SOURCE_COMMIT"
+          COPYFILE_DISABLE=1 tar -C dist -czf "dist/${ARCHIVE}" "$prefix/vapor" "$prefix/vapord" "$prefix/vapor-plugin-host" "$prefix/vapor-trail-0.6.1" "$prefix/LICENSE" "$prefix/README.md" "$prefix/SOURCE_COMMIT"
           rm -rf "$STAGE"
 
       - name: Smoke-test the packaged native binaries

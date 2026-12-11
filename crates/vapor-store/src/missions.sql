@@ -32,7 +32,8 @@ CREATE TABLE IF NOT EXISTS mission_runs (
     settled INTEGER NOT NULL DEFAULT 0,
     retry_count INTEGER NOT NULL DEFAULT 0,
     retry_at INTEGER NOT NULL DEFAULT 0,
-    actual INTEGER CHECK(actual >= 0)
+    actual INTEGER CHECK(actual >= 0),
+    price_basis TEXT CHECK(price_basis IS NULL OR actual IS NOT NULL)
 );
 CREATE UNIQUE INDEX IF NOT EXISTS mission_active_run ON mission_runs(mission_id) WHERE settled=0;
 CREATE INDEX IF NOT EXISTS mission_run_history ON mission_runs(host,id);

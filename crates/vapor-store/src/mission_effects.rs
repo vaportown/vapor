@@ -90,14 +90,19 @@ fn migrate_inbox(conn: &SqliteConn) -> Result<(), String> {
 
 mod admission;
 pub(crate) mod adopt;
+pub mod browser;
+pub mod digest;
 mod executor;
 pub(crate) mod local;
 mod retention;
 pub(crate) mod step;
+pub mod summary_policy;
 mod timers;
 pub use admission::{AdmissionAnswer, CommandWriter};
 pub use executor::{LaunchPolicy, LaunchRefusal, MissionEffect};
 
+#[cfg(test)]
+mod browser_tests;
 #[cfg(test)]
 mod tests;
 

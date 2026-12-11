@@ -51,7 +51,7 @@ pub(super) fn definitions() -> Value {
     let object = || json!({"type":"object"});
     let prompt = reference("Prompt");
     let opt_reason = || nullable(reference("FailureReason"));
-    json!({
+    let Value::Object(mut defs) = json!({
         "FailureReason": text(),
         "DecisionKind": text(),
         "ChoiceId": text(),
@@ -72,6 +72,10 @@ pub(super) fn definitions() -> Value {
             ("effort", text()), ("ultra", strings(&["off","small","medium","large","up","down"])), ("continue", text()),
             ("child", reference("Child")), ("permissions", reference("Permissions"))
         ]),
+        "BrowserReadPage": fields(&[("session", text()), ("path", text())], &[]),
+        "BrowserReadColumns": fields(&[("id", text()), ("filter", text()), ("amount", text())], &[]),
+        "BrowserReadArgs": fields(&[("function", text()), ("profile", text()), ("origin", text()),
+            ("pages", list(reference("BrowserReadPage"))), ("columns", reference("BrowserReadColumns")), ("equals", text())], &[]),
         "SessionPromptArgs": fields(&[("session", text()), ("text", text()), ("when", strings(&["turn_end"]))], &[]),
         "SessionStopArgs": fields(&[("session", text()), ("mode", strings(&["turn_end","now"]))], &[("reason", text())]),
         "NotifyArgs": fields(&[("kind", strings(&["report", "problem"])), ("text", text())], &[
@@ -131,5 +135,26 @@ pub(super) fn definitions() -> Value {
         ], &[]),
         "CheckReported": fields(&[("child", text()), ("verdict", strings(&["done","passed","failed","blocked"])),
             ("note", optional_text()), ("at_ms", uint())], &[])
-    })
+    }) else {
+        return Value::Null;
+    };
+    defs.insert(
+        "TurnSummarizeArgs".into(),
+        fields(
+            &[
+                ("session_id", text()),
+                ("exchange_id", text()),
+                ("source_revision", text()),
+                ("context", strings(&["session_chapter_summaries"])),
+                (
+                    "vendors",
+                    list(strings(&["claude", "codex", "antigravity"])),
+                ),
+                ("retain", strings(&["local_summaries"])),
+                ("max_microfuel", uint()),
+            ],
+            &[],
+        ),
+    );
+    Value::Object(defs)
 }
