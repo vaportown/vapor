@@ -844,6 +844,12 @@ pub(crate) async fn change(
         }
     };
     on_pool(state, move |state, db| {
+        // Every answer uses the person's local authority, including older clients.
+        if verb == "answer"
+            && let Err(denied) = crate::connections::not_from_a_session(state, peer.map(|p| p.0.0))
+        {
+            return Err(refuse(denied.into_response().status(), "answer from the local person's app"));
+        }
         let b: ChangeBody = body(&bytes, |b: &ChangeBody| &b.request_id)?;
         if let Some(host) = &b.host_id {
             if host != &state.host_id().0 {
@@ -852,11 +858,7 @@ pub(crate) async fn change(
             if verb != "answer" || b.seen_updated.is_none() {
                 return Err(bad_request("a host-bound answer names the version shown"));
             }
-            // The page guard authenticated the person bearer on this POST. Check
-            // the transport peer before allowing a local app to use that authority.
-            if let Err(denied) = crate::connections::not_from_a_session(state, peer.map(|p| p.0.0)) {
-                return Err(refuse(denied.into_response().status(), "answer from the local person's app"));
-            }
+
         }
         let row = found(db, &id)?;
         let mut answered: Option<String> = None;
@@ -967,7 +969,7 @@ mod tests {
         let task = state
             .adopt_session(AdoptSessionRequest {
                 pid: std::process::id(),
-                host_id: None,
+                host_id: Some(state.host_id().clone()),
                 session_id: SessionId(session.into()),
                 account_id: AccountId("claude:work".into()),
                 provider: ProviderKind::Claude,
@@ -979,6 +981,24 @@ mod tests {
             .await
             .unwrap();
         (state, task.id)
+    }
+
+    #[tokio::test]
+    async fn local_answer_requires_an_attributable_person_before_reading_the_form() {
+        let (state, task) = adopted("peer-check").await;
+        assert_eq!(state.get_task(&task).unwrap().pid, Some(std::process::id()));
+        let response = change(
+            State(state),
+            Extension(Writer::Person),
+            Extension(HostRule::Socket),
+            Some(Extension(axum::extract::ConnectInfo(
+                crate::http::Peer::Unknown,
+            ))),
+            Path(("unused".into(), "answer".into())),
+            Bytes::new(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
     }
 
     fn status(state: &DaemonState, session: &str, attention: Option<(AttentionKind, &str)>) {

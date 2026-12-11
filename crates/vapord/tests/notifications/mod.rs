@@ -513,9 +513,15 @@ async fn archive_and_actionable_question_admission_have_one_order() {
     let rex = std::sync::Arc::new(crate::MockRexClient::new());
     let state = DaemonState::new(Default::default(), None, None).with_rex_client(rex.clone());
     let session = SessionId("archive-admission".into());
+    // The test process is the local person. A distinct process owns the Rex block.
+    let mut wrapper = tokio::process::Command::new("cat")
+        .stdin(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
     let task = state
         .adopt_session(AdoptSessionRequest {
-            pid: std::process::id(),
+            pid: wrapper.id().unwrap(),
             host_id: Some(state.host_id().clone()),
             session_id: session.clone(),
             account_id: AccountId("claude:fixture".into()),
@@ -593,4 +599,6 @@ async fn archive_and_actionable_question_admission_have_one_order() {
     release.send(()).unwrap();
     assert_eq!(status, 409, "{response}");
     assert_eq!(history.await.unwrap().0, 200);
+    drop(wrapper.stdin.take());
+    assert!(wrapper.wait().await.unwrap().success());
 }
