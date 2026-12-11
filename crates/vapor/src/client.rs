@@ -2807,6 +2807,7 @@ async fn exchange_https(
     let mut child = tokio::process::Command::new(helper)
         .arg("--relay-stream")
         .env_clear()
+        .envs(vapor_os::process::network_helper_environment().map_err(|e| e.to_string())?)
         .kill_on_drop(true)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())

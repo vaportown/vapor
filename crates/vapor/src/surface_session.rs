@@ -42,6 +42,7 @@ async fn launch(
         .arg("--surface-session")
         .args(resource)
         .env_clear()
+        .envs(vapor_os::process::network_helper_environment()?)
         .kill_on_drop(true)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
