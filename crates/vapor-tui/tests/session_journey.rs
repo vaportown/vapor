@@ -607,14 +607,14 @@ fn discover_workspace_page_and_recover_after_removal() {
     );
     state.workspace_pages = vec![vapor_proto::WorkspacePage {
         id: "review".into(),
-        title: "Release notes".into(),
+        title: "State-space explorer".into(),
         plugin_id: "example/review".into(),
     }];
     assert!(matches!(
         state.handle_key(KeyCode::Char('4')),
         Some(TuiAction::LoadPlugins)
     ));
-    assert!(checkpoint(&state, 64, "pages.svg").contains("Release notes"));
+    assert!(checkpoint(&state, 64, "pages.svg").contains("State-space explorer"));
     let Some(TuiAction::OpenWorkspacePage(selected)) = state.handle_key(KeyCode::Enter) else {
         panic!("selectable page");
     };
@@ -625,7 +625,9 @@ fn discover_workspace_page_and_recover_after_removal() {
         }))
         .unwrap(),
     ));
-    assert!(checkpoint(&state, 64, "page.svg").contains("Status Ready"));
+    let page = checkpoint(&state, 64, "page.svg");
+    assert!(page.contains("Status Ready"));
+    assert!(page.contains("‹ Pages State-space explorer"), "{page}");
     let (selected, node) = state.workspace_page.as_mut().unwrap();
     *node = vapor_proto::ViewNode::IsolatedWebSurface {
         plugin_id: selected.plugin_id.clone(),
@@ -689,6 +691,7 @@ fn choose_with_pointer_and_recover_in_a_compact_terminal() {
     assert_eq!(state.selected_task().unwrap().id, "b");
     assert!(state.detail_open);
     let detail = checkpoint(&state, 54, "pointer-detail.svg");
+    assert!(detail.contains("‹ Sessions Session detail"), "{detail}");
     state.handle_mouse(mouse(
         M::Down(MouseButton::Left),
         3,
