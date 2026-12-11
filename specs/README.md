@@ -327,7 +327,7 @@ The same holds for these configurations, each run the same way with its module:
 Install the pinned checker and run it locally with Java on your path.
 
 ```bash
-TLA2TOOLS_JAR="$(python3 specs/tla2tools.py)" bash specs/check.sh
+jar=$(python3 specs/tla2tools.py) && TLA2TOOLS_JAR="$jar" bash specs/check.sh
 ```
 
 The installer verifies the SHA-256 of the TLA+ project's versioned Open VSX package and of its `extension/tools/tla2tools.jar` before writing `~/.local/share/tla2tools.jar`. The jar matches the original upstream build at `ee917f66`. The upstream v1.8.0 prerelease replaces its assets on subsequent builds. [Original TLC build](https://github.com/tlaplus/tlaplus/actions/runs/47610177947/job/145965117398), [upstream extension publication](https://github.com/tlaplus/vscode-tlaplus/actions/runs/47614144278/job/145970371967), [versioned package](https://open-vsx.org/extension/tlaplus/vscode-ide/2026.12.60542).
