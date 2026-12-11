@@ -7,13 +7,27 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 FAIL=0
+METADATA_JSON=""
+cleanup_verify_repo() {
+  if [[ -n "$METADATA_JSON" ]]; then
+    rm -f "$METADATA_JSON"
+  fi
+}
+trap cleanup_verify_repo EXIT
+if command -v cargo >/dev/null 2>&1; then
+  METADATA_JSON="$(mktemp)"
+  cargo metadata --manifest-path "$ROOT_DIR/Cargo.toml" --format-version 1 --no-deps > "$METADATA_JSON"
+fi
 # Python run here must not leave __pycache__ folders in the checkout.
 export PYTHONDONTWRITEBYTECODE=1
 python3 "$ROOT_DIR/scripts/generate-surface.py" --check || FAIL=1
 # 0. No compiled Python and no real home-folder path in tracked files; the test proves the check.
 python3 -I "$ROOT_DIR/scripts/test-check-tracked-files.py" || FAIL=1
 python3 -I "$ROOT_DIR/scripts/test-turn-digest-eval.py" || FAIL=1
+python3 -I "$ROOT_DIR/scripts/test-check-test-hygiene.py" >/dev/null || FAIL=1
+python3 -I "$ROOT_DIR/scripts/test-sync-budgets-from-run.py" >/dev/null || FAIL=1
 python3 -I "$ROOT_DIR/scripts/check-tracked-files.py" "$ROOT_DIR" || FAIL=1
+python3 -I "$ROOT_DIR/scripts/check-test-hygiene.py" "$ROOT_DIR" || FAIL=1
 python3 -I "$ROOT_DIR/crates/vapord/src/test_agy_login.py" || FAIL=1
 # Platform conditionals live in crates/vapor-os; elsewhere their count only falls (scripts/platform-ledger.json).
 python3 -I "$ROOT_DIR/scripts/test-check-platform-cfg.py" >/dev/null || FAIL=1
@@ -43,7 +57,7 @@ done
 # 2. Enforce zero-I/O crate boundary: vapor-proto, vapor-events, vapor-triggers, vapor-kernel, vapor-notify, vapor-core, vapor-vt, vapor-view, and vapor-device must never depend
 #    on async/network/PTY runtimes (tokio, axum, reqwest, portable-pty).
 if command -v python3 >/dev/null 2>&1 && command -v cargo >/dev/null 2>&1; then
-  cargo metadata --manifest-path "$ROOT_DIR/Cargo.toml" --format-version 1 --no-deps | python3 -c '
+  python3 -c '
 import json, sys
 data = json.load(sys.stdin)
 pure = {"vapor-proto", "vapor-events", "vapor-triggers", "vapor-kernel", "vapor-notify", "vapor-vocab", "vapor-core", "vapor-vt", "vapor-view", "vapor-device", "vapor-tls"}
@@ -60,7 +74,7 @@ if errs:
     for e in errs:
         print("FAIL:", e, file=sys.stderr)
     sys.exit(1)
-' || FAIL=1
+' < "$METADATA_JSON" || FAIL=1
 fi
 
 # 3. The daemon, the CLI, and the shipped app core never link the remote view transport:
@@ -120,7 +134,7 @@ fi
 #    Test builds open SQLite only through vapor-store's sqlite_ffi, which turns off
 #    memory statistics before the first connection (open_raw_for_tests for raw ones).
 if command -v python3 >/dev/null 2>&1 && command -v cargo >/dev/null 2>&1; then
-  cargo metadata --manifest-path "$ROOT_DIR/Cargo.toml" --format-version 1 --no-deps | python3 -c '
+  python3 -c '
 import json, re, sys
 members = {p["name"] for p in json.load(sys.stdin)["packages"]}
 budgets = json.load(open(sys.argv[1]))["budgets"]
@@ -158,7 +172,7 @@ for path, line in ((p, l) for p in sys.argv[6:] for l in open(p)):
 for e in errs:
     print("FAIL:", e, file=sys.stderr)
 sys.exit(1 if errs else 0)
-' "$ROOT_DIR/budgets.json" "$ROOT_DIR/scripts/check-view-peers.sh" "$ROOT_DIR/scripts/check-vocab.sh" "$ROOT_DIR/scripts/check-client.sh" "$ROOT_DIR/scripts/check-budgets.sh" $(git -C "$ROOT_DIR" ls-files -- 'crates/*.rs' | sed "s|^|$ROOT_DIR/|") || FAIL=1
+' "$ROOT_DIR/budgets.json" "$ROOT_DIR/scripts/check-view-peers.sh" "$ROOT_DIR/scripts/check-vocab.sh" "$ROOT_DIR/scripts/check-client.sh" "$ROOT_DIR/scripts/check-budgets.sh" $(git -C "$ROOT_DIR" ls-files -- 'crates/*.rs' | sed "s|^|$ROOT_DIR/|") < "$METADATA_JSON" || FAIL=1
 fi
 
 # 6. Tests write the scripts they run with vapor_test_support::write_executable. A file
@@ -175,13 +189,13 @@ if command -v python3 >/dev/null 2>&1; then
   python3 -I "$ROOT_DIR/scripts/check-test-scripts.py" "$ROOT_DIR" $(git -C "$ROOT_DIR" ls-files -- 'crates/*.rs') || FAIL=1
 fi
 if command -v cargo >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
-  if cargo metadata --manifest-path "$ROOT_DIR/Cargo.toml" --format-version 1 --no-deps | python3 -c '
+  if python3 -c '
 import json, sys
 bad = [p["name"] for p in json.load(sys.stdin)["packages"]
        for d in p["dependencies"] if d["name"] == "vapor-test-support" and d.get("kind") != "dev"]
 print(*bad, sep="\n")
 sys.exit(1 if bad else 0)
-' >/dev/null; then :; else
+' < "$METADATA_JSON" >/dev/null; then :; else
     echo "FAIL: a crate depends on vapor-test-support outside its dev-dependencies" >&2
     FAIL=1
   fi
@@ -192,14 +206,14 @@ fi
 #    is named here. None is yet. A missing python3 or cargo fails the check (above).
 PROGRAM_ENGINE_USERS=""
 if command -v cargo >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
-  if cargo metadata --manifest-path "$ROOT_DIR/Cargo.toml" --format-version 1 --no-deps | python3 -c '
+  if python3 -c '
 import json, sys
 allowed = set(sys.argv[1].split())
 bad = sorted({p["name"] for p in json.load(sys.stdin)["packages"]
               for d in p["dependencies"] if d["name"] == "vapor-program" and p["name"] not in allowed})
 print(*bad, sep="\n", file=sys.stderr)
 sys.exit(1 if bad else 0)
-' "$PROGRAM_ENGINE_USERS"; then :; else
+' "$PROGRAM_ENGINE_USERS" < "$METADATA_JSON"; then :; else
     echo "FAIL: a crate depends on vapor-program, which only the confined worker may use" >&2
     FAIL=1
   fi

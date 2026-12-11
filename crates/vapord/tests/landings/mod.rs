@@ -91,6 +91,7 @@ fn view(sha: &str) -> PrView {
         head_sha: sha.into(),
         labels: Vec::new(),
         auto_merge: false,
+        conflicting: false,
     }
 }
 

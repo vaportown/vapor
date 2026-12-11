@@ -1068,6 +1068,7 @@ mod tests {
     use super::*;
     use axum::http::Request;
     use serde_json::{Value, json};
+    use std::time::Duration;
     use tower::ServiceExt;
     use vapor_core::RoutingPolicy;
 
@@ -1361,8 +1362,23 @@ mod tests {
             let path =
                 std::env::temp_dir().join(format!("vapor-title-{}.sock", std::process::id()));
             let listener = tokio::net::UnixListener::bind(&path).unwrap();
+            match tokio::net::UnixStream::connect(&path).await {
+                Ok(probe) => {
+                    drop(probe);
+                    let _ = tokio::time::timeout(Duration::from_secs(10), listener.accept()).await;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                    let _ = std::fs::remove_file(&path);
+                    return;
+                }
+                Err(e) => panic!("title socket probe connect failed: {e}"),
+            }
             let server = tokio::spawn(async move {
-                let (mut conn, _) = listener.accept().await.unwrap();
+                let (mut conn, _) =
+                    tokio::time::timeout(Duration::from_secs(10), listener.accept())
+                        .await
+                        .expect("session namer socket accept timed out")
+                        .unwrap();
                 let mut request = vec![];
                 let mut buf = [0; 512];
                 while !request.ends_with(b"}") {
@@ -1387,19 +1403,25 @@ mod tests {
             .await
             .unwrap();
             });
-            assert_eq!(
-                ml_title_text(
-                    &DaemonState::new(RoutingPolicy::default(), None, None),
-                    &path,
-                    &"x".repeat(2000)
-                )
+            let title = ml_title_text(
+                &DaemonState::new(RoutingPolicy::default(), None, None),
+                &path,
+                &"x".repeat(2000),
+            )
+            .await;
+            let _ = std::fs::remove_file(&path);
+            let title = match title {
+                Ok(title) => title,
+                Err(err) => {
+                    server.abort();
+                    panic!("ml_title_text failed before connecting: {err}");
+                }
+            };
+            assert_eq!(title.as_deref(), Some("Repair the importer"));
+            tokio::time::timeout(Duration::from_secs(10), server)
                 .await
-                .unwrap()
-                .as_deref(),
-                Some("Repair the importer")
-            );
-            server.await.unwrap();
-            std::fs::remove_file(path).unwrap();
+                .expect("session namer test server timed out")
+                .unwrap();
         }
 
         #[tokio::test]
@@ -1444,8 +1466,22 @@ mod tests {
         // clock value, where the clock counts in microseconds.
         let path = std::env::temp_dir().join(format!("vml-{}-{id:x}.sock", std::process::id()));
         let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        match tokio::net::UnixStream::connect(&path).await {
+            Ok(probe) => {
+                drop(probe);
+                let _ = tokio::time::timeout(Duration::from_secs(10), listener.accept()).await;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                let _ = std::fs::remove_file(&path);
+                return;
+            }
+            Err(e) => panic!("native socket probe connect failed: {e}"),
+        }
         let server = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
+            let (mut stream, _) = tokio::time::timeout(Duration::from_secs(10), listener.accept())
+                .await
+                .expect("native socket accept timed out")
+                .unwrap();
             let mut received = Vec::new();
             let mut buf = [0; 256];
             while !received.ends_with(b"{\"inputs\":[\"hello\"]}") {
@@ -1462,9 +1498,18 @@ mod tests {
             Bytes::from_static(br#"{"inputs":["hello"]}"#),
         )
         .await;
-        server.await.unwrap();
-        std::fs::remove_file(path).unwrap();
-        let response = response.unwrap();
+        let _ = std::fs::remove_file(&path);
+        let response = match response {
+            Ok(response) => response,
+            Err(err) => {
+                server.abort();
+                panic!("ml_request failed before connecting: {err}");
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), server)
+            .await
+            .expect("native socket test server timed out")
+            .unwrap();
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(
             axum::body::to_bytes(response.into_body(), 1024)

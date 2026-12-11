@@ -1015,12 +1015,27 @@ mod tests {
         let _ = fs::remove_dir_all(&home);
     }
 
+    async fn accept_bounded(listener: &TcpListener) -> tokio::net::TcpStream {
+        tokio::time::timeout(Duration::from_secs(10), listener.accept())
+            .await
+            .expect("cloud test server timed out waiting for connection")
+            .unwrap()
+            .0
+    }
+
+    async fn join_bounded<T>(server: tokio::task::JoinHandle<T>) -> T {
+        tokio::time::timeout(Duration::from_secs(10), server)
+            .await
+            .expect("cloud test server timed out before completing")
+            .unwrap()
+    }
+
     #[tokio::test]
     async fn rejected_remote_logout_keeps_credential_for_safe_retry() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut socket = accept_bounded(&listener).await;
             let mut request = [0u8; 4096];
             let _ = socket.read(&mut request).await.unwrap();
             socket
@@ -1042,7 +1057,7 @@ mod tests {
         save_cloud_config_atomic(&cloud_config_path(&home), &cfg).unwrap();
         assert!(logout_cloud_in_home(&home).await.is_err());
         assert_eq!(load_cloud_config(&home).unwrap(), cfg);
-        server.await.unwrap();
+        join_bounded(server).await;
         let _ = fs::remove_dir_all(home);
     }
 
@@ -1074,7 +1089,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut socket = accept_bounded(&listener).await;
             let mut raw = [0u8; 4096];
             let _ = socket.read(&mut raw).await.unwrap();
             socket
@@ -1096,7 +1111,7 @@ mod tests {
         save_cloud_config_atomic(&cloud_config_path(&home), &config).unwrap();
         assert_eq!(logout_cloud_in_home(&home).await.unwrap(), 0);
         assert!(!cloud_config_path(&home).exists());
-        server.await.unwrap();
+        join_bounded(server).await;
         std::fs::remove_dir_all(home).unwrap();
     }
 
@@ -1113,7 +1128,7 @@ mod tests {
             let server = tokio::spawn(async move {
                 let requests = if kind == "ios" { 1 } else { 2 };
                 for _ in 0..requests {
-                    let (mut socket, _) = listener.accept().await.unwrap();
+                    let mut socket = accept_bounded(&listener).await;
                     let mut raw = [0u8; 4096];
                     let count = socket.read(&mut raw).await.unwrap();
                     let request = String::from_utf8_lossy(&raw[..count]);
@@ -1164,7 +1179,7 @@ mod tests {
             } else {
                 assert!(!cloud_config_path(&home).exists());
             }
-            server.await.unwrap();
+            join_bounded(server).await;
             let _ = fs::remove_dir_all(home);
         }
     }
@@ -1197,7 +1212,7 @@ mod tests {
             let mut observed_hosts = Vec::new();
             let mut pending_host = String::new();
             for _ in 0..5 {
-                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut socket = accept_bounded(&listener).await;
                 let mut request = Vec::new();
                 let header_end = loop {
                     let mut chunk = [0u8; 1024];
@@ -1250,7 +1265,7 @@ mod tests {
         let (second, _) = login_cloud_with_options(&origin, "Renamed Laptop", &home, false)
             .await
             .unwrap();
-        let observed = server.await.unwrap();
+        let observed = join_bounded(server).await;
         assert_eq!(observed, ["host-existing-install", "host-existing-install"]);
         assert_eq!(first.host_id, "host-existing-install");
         assert_eq!(second.host_id, first.host_id);
@@ -1294,7 +1309,7 @@ mod tests {
                 serde_json::json!({"status":"approved","token":"fixture-token","device":{"id":"fixture-device","hostId":"different-installation"}}),
             ];
             for body in bodies {
-                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut socket = accept_bounded(&listener).await;
                 let mut raw = [0u8; 4096];
                 let _ = socket.read(&mut raw).await.unwrap();
                 let body = body.to_string();
@@ -1313,7 +1328,7 @@ mod tests {
             load_or_create_host_id(&home).unwrap().0,
             "host-installation"
         );
-        server.await.unwrap();
+        join_bounded(server).await;
         fs::remove_dir_all(home).unwrap();
     }
 
@@ -1328,7 +1343,9 @@ mod tests {
         let revoke_counter = Arc::clone(&revoked_count);
         let server = tokio::spawn(async move {
             for _ in 0..7 {
-                let Ok((mut sock, _)) = listener.accept().await else {
+                let Ok(Ok((mut sock, _))) =
+                    tokio::time::timeout(Duration::from_secs(10), listener.accept()).await
+                else {
                     break;
                 };
                 let mut buf = vec![0u8; 4096];

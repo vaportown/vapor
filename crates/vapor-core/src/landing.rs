@@ -56,6 +56,8 @@ pub const CHECK_NAME_MAX: usize = 80;
 const MERGED_KEY: &str = "merged";
 const ADVISORY_FAILED_KEY: &str = "advisory_failed";
 const NO_CHECKS_KEY: &str = "no_checks";
+/// The detail of a landing whose pull request has merge conflicts.
+const CONFLICTING: &str = "has merge conflicts";
 /// The detail of a landing that ended because [`MAX_AGE_SECS`] passed.
 const TIMED_OUT: &str = "timed out after 24 hours";
 
@@ -129,6 +131,9 @@ pub struct PrView {
     /// The forge already holds a queued merge for this pull request.
     #[serde(default)]
     pub auto_merge: bool,
+    /// The pull request has merge conflicts with its base branch (`CONFLICTING` or `DIRTY`).
+    #[serde(default)]
+    pub conflicting: bool,
 }
 
 /// What the daemon learned since the last step.
@@ -166,6 +171,8 @@ pub enum NotifyKind {
     NoChecks,
     /// The forge refused the merge [`MERGE_ATTEMPTS`] times.
     MergeFailed,
+    /// The pull request has merge conflicts with its base branch.
+    Conflicting,
 }
 
 impl NotifyKind {
@@ -178,6 +185,7 @@ impl NotifyKind {
             Self::AdvisoryFailed => ADVISORY_FAILED_KEY,
             Self::NoChecks => NO_CHECKS_KEY,
             Self::MergeFailed => "merge_failed",
+            Self::Conflicting => "conflicting",
         }
     }
 }
@@ -214,6 +222,10 @@ pub enum Line<'a> {
     MergeFailed {
         sha: &'a str,
     },
+    /// Commit `sha` has merge conflicts with its base branch.
+    Conflicting {
+        sha: &'a str,
+    },
     Merged,
     AdvisoryFailed,
     NoChecks,
@@ -225,9 +237,11 @@ impl<'a> Line<'a> {
     pub fn parse(key: &'a str) -> Option<Self> {
         let failed = NotifyKind::Failed.as_str();
         let merge_failed = NotifyKind::MergeFailed.as_str();
+        let conflicting = NotifyKind::Conflicting.as_str();
         match key.split_once('/') {
             Some((kind, sha)) if kind == failed => Some(Self::Failed { sha }),
             Some((kind, sha)) if kind == merge_failed => Some(Self::MergeFailed { sha }),
+            Some((kind, sha)) if kind == conflicting => Some(Self::Conflicting { sha }),
             Some(_) => None,
             None => match key {
                 MERGED_KEY => Some(Self::Merged),
@@ -323,6 +337,12 @@ pub fn judge_lines(keys: &[&str], now: LandingNow<'_>) -> Vec<LineFate> {
                         }
                         Some(Line::MergeFailed { sha }) => {
                             on_head(sha) && (state.phase == LandingPhase::Checking || timed_out)
+                        }
+                        Some(Line::Conflicting { sha }) => {
+                            on_head(sha)
+                                && ((state.phase == LandingPhase::Checking
+                                    && state.detail == CONFLICTING)
+                                    || timed_out)
                         }
                         _ => true,
                     };
@@ -666,6 +686,15 @@ impl LandingState {
             return;
         }
         self.unconfirmed_failure = false;
+
+        if pr.conflicting {
+            self.stable = None;
+            self.phase = LandingPhase::Checking;
+            self.detail = CONFLICTING.to_owned();
+            let key = format!("{}/{}", NotifyKind::Conflicting.as_str(), self.head_sha);
+            self.notify(key, NotifyKind::Conflicting, out);
+            return;
+        }
 
         if checks.is_empty()
             && self.phase == LandingPhase::Checking
@@ -1014,7 +1043,8 @@ pub fn verify_step(
                 if *sha != pr.head_sha || *sha != after.head_sha || sha.is_empty() {
                     return Err("a merge was queued for a stale head commit".into());
                 }
-                if pr.state != PrState::Open || pr.draft || held || pr.auto_merge {
+                if pr.state != PrState::Open || pr.draft || held || pr.auto_merge || pr.conflicting
+                {
                     return Err("a merge was queued for a pull request that takes none".into());
                 }
                 if before.phase == Failed && before.head_sha == *sha {
@@ -1061,6 +1091,11 @@ pub fn verify_step(
                             && poll.is_some_and(|(_, checks)| checks.is_empty())
                     }
                     NotifyKind::MergeFailed => matches!(seen, Observation::MergeFailed { .. }),
+                    NotifyKind::Conflicting => {
+                        after.phase == Checking
+                            && poll
+                                .is_some_and(|(pr, _)| pr.state == PrState::Open && pr.conflicting)
+                    }
                 };
                 if !fits {
                     return Err(format!("the message {key} does not fit what was seen"));
@@ -1184,6 +1219,7 @@ mod tests {
             head_sha: sha.into(),
             labels: Vec::new(),
             auto_merge: false,
+            conflicting: false,
         }
     }
 
@@ -2246,5 +2282,53 @@ mod tests {
         go(&mut s, Observation::Cancelled, 1_030);
         assert!(!s.timed_out() && s.phase == Abandoned);
         assert_eq!(judge_lines(&[&fail_a], LandingNow::Stored(&s)), [Stale]);
+    }
+
+    #[test]
+    fn a_conflicting_pull_request_notifies_once_without_merging_or_abandoning() {
+        use LineFate::{Stale, Type};
+        let mut s = new();
+        let conflicting = PrView {
+            conflicting: true,
+            ..open(A)
+        };
+        let key = format!("conflicting/{A}");
+        // Even with passing checks or no checks past NO_CHECKS_SECS, conflicts alert once
+        // and never queue a merge or abandon as "no checks ran".
+        assert_eq!(
+            go(
+                &mut s,
+                poll(
+                    conflicting.clone(),
+                    &[check("build", Bucket::Pass)],
+                    &["build"]
+                ),
+                1_010
+            ),
+            [notify(&key, NotifyKind::Conflicting)]
+        );
+        assert_eq!((s.phase, s.detail.as_str()), (Checking, CONFLICTING));
+        assert_eq!(judge_lines(&[&key], LandingNow::Stored(&s)), [Type]);
+        assert!(
+            go(
+                &mut s,
+                poll(conflicting, &[], &[]),
+                1_010 + NO_CHECKS_SECS + 60
+            )
+            .is_empty()
+        );
+        assert_eq!((s.phase, s.detail.as_str()), (Checking, CONFLICTING));
+
+        // A rebased head commit clears the conflict state and marks the old line stale.
+        assert!(
+            go(
+                &mut s,
+                poll(open(B), &[check("build", Bucket::Pending)], &["build"]),
+                1_400
+            )
+            .is_empty()
+        );
+        assert_eq!((s.phase, s.detail.as_str()), (Checking, ""));
+        assert_eq!(judge_lines(&[&key], LandingNow::Stored(&s)), [Stale]);
     }
 }

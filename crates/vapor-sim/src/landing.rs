@@ -255,6 +255,7 @@ impl Forge {
                     Vec::new()
                 },
                 auto_merge: self.auto_merge,
+                conflicting: false,
             },
             checks,
             required,
@@ -453,7 +454,7 @@ pub fn run_landing_seed(seed: u64, faults: LandingFaults) -> LandingReport {
                             assert!(truth_fails, "seed {seed}")
                         }
                         NotifyKind::NoChecks => assert!(truth.is_empty(), "seed {seed}"),
-                        NotifyKind::MergeFailed => {}
+                        NotifyKind::MergeFailed | NotifyKind::Conflicting => {}
                     }
                     // The inbox keeps the first message under a key, as the store does.
                     if !report.inbox.contains_key(key) {
