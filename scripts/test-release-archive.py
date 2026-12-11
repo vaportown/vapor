@@ -49,6 +49,7 @@ with tempfile.TemporaryDirectory(prefix="vapor-release-") as temporary:
     actual_help = subprocess.check_output([executables[0], "--help"], text=True, timeout=10)
     assert actual_help == expected_help, "the packaged CLI commands differ from this checkout"
     if target == "x86_64-unknown-linux-gnu":
+        subprocess.run([sys.executable, "scripts/test-passive-host-health.py", str(extracted / "vapor")], check=True, timeout=20)
         subprocess.run([sys.executable, "scripts/check-linux-gnu-abi.py", *executables], check=True)
         # The static check must reject the glibc build, or it would prove nothing for musl.
         rejected = subprocess.run(["sh", "scripts/check-static-binary.sh", executables[0]], capture_output=True, text=True)
@@ -74,6 +75,8 @@ with tempfile.TemporaryDirectory(prefix="vapor-release-") as temporary:
     elif target.endswith("-linux-musl"):
         subprocess.run(["sh", "scripts/check-static-binary.sh", *executables], check=True)
     # Each CLI call has its own 12-second deadline. Allow for the full transport matrix on a hosted Mac.
+    if target == "x86_64-unknown-linux-gnu":
+        subprocess.run([sys.executable, "scripts/test-host-health-record.py", str(extracted / "vapor")], check=True, timeout=60)
     subprocess.run(["python3", "scripts/test-daemon-restart-guard.py", str(extracted / "vapor")], check=True, timeout=120)
     subprocess.run(["python3", "scripts/runtime-sizes.py", "--archive", target, str(extracted)], check=True)
     subprocess.run(["python3", "scripts/test-runtime-footprint.py", str(extracted)], check=True, timeout=90)
