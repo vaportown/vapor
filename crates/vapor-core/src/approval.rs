@@ -710,8 +710,12 @@ fn fast_allow_command(
     if segs.is_empty() || segs.len() > 8 {
         return None;
     }
-    let mut cwd = initial_cwd.to_string();
-    let safe_path = |target: &str, active_cwd: &str| -> bool {
+    // Track every possible working directory (starting with `initial_cwd` plus any `cd`
+    // target), because `cd` in a pipeline (`|`) runs in a subshell and `cd` before `;`
+    // leaves the shell in `initial_cwd` if it fails. Every path check must hold from ALL
+    // possible working directories.
+    let mut possible_cwds = vec![initial_cwd.to_string()];
+    let safe_path_from = |target: &str, active_cwd: &str| -> bool {
         if target == "/dev/null" {
             return true;
         }
@@ -726,7 +730,10 @@ fn fast_allow_command(
         }
         in_temp(&path) || (!broad_cwd && strictly_inside(&path, initial_cwd))
     };
-    let safe_workspace_dir = |target: &str, active_cwd: &str| -> Option<String> {
+    let safe_path = |target: &str, cwds: &[String]| -> bool {
+        cwds.iter().all(|active| safe_path_from(target, active))
+    };
+    let safe_workspace_dir_from = |target: &str, active_cwd: &str| -> Option<String> {
         if broad_cwd || target.is_empty() || runs_later(target, active_cwd, facts.home) {
             return None;
         }
@@ -736,6 +743,11 @@ fn fast_allow_command(
         }
         (path == initial_cwd || strictly_inside(&path, initial_cwd)).then_some(path)
     };
+    let safe_workspace_dir = |target: &str, cwds: &[String]| -> Option<Vec<String>> {
+        cwds.iter()
+            .map(|active| safe_workspace_dir_from(target, active))
+            .collect()
+    };
 
     for seg in segs {
         let raw = words(&seg);
@@ -744,7 +756,7 @@ fn fast_allow_command(
         }
         let (cmd_words, redirects) = split_redirects(&raw);
         for (input, target) in &redirects {
-            if !input && !safe_path(target, &cwd) {
+            if !input && !safe_path(target, &possible_cwds) {
                 return None;
             }
             if *input && secret_path(&target.to_ascii_lowercase(), false) {
@@ -769,9 +781,13 @@ fn fast_allow_command(
                     .map(String::as_str)
                     .collect();
                 if targets.len() == 1
-                    && let Some(resolved) = safe_workspace_dir(targets[0], &cwd)
+                    && let Some(resolved_dirs) = safe_workspace_dir(targets[0], &possible_cwds)
                 {
-                    cwd = resolved;
+                    for dir in resolved_dirs {
+                        if !possible_cwds.contains(&dir) {
+                            possible_cwds.push(dir);
+                        }
+                    }
                     true
                 } else {
                     false
@@ -827,11 +843,12 @@ fn fast_allow_command(
                         .filter(|w| !w.starts_with('-'))
                         .map(String::as_str)
                         .collect();
-                    !targets.is_empty() && targets.iter().all(|t| safe_path(t, &cwd))
+                    !targets.is_empty() && targets.iter().all(|t| safe_path(t, &possible_cwds))
                 }
             }
             "cargo" => {
-                oversight == OversightLevel::Fast && fast_allow_cargo(rest, |p| safe_path(p, &cwd))
+                oversight == OversightLevel::Fast
+                    && fast_allow_cargo(rest, |p| safe_path(p, &possible_cwds))
             }
             "rustfmt" | "tsc" | "eslint" | "biome" | "prettier" | "oxlint" | "pytest" | "mypy"
             | "ruff" | "flake8" | "black" | "jest" | "vitest" | "kani" | "xcodebuild" => {
@@ -890,7 +907,9 @@ fn fast_allow_command(
                         )
                     })
             }
-            "git" => fast_allow_git(rest, oversight, |p| safe_workspace_dir(p, &cwd).is_some()),
+            "git" => fast_allow_git(rest, oversight, |p| {
+                safe_workspace_dir(p, &possible_cwds).is_some()
+            }),
             _ => false,
         };
         if !ok {
@@ -3266,10 +3285,14 @@ mod tests {
             "ls || echo fallback",
             "ls & echo bg",
             "ls &>/tmp/out",
-            // cd escapes or broad cwd
+            // cd escapes, failed-cd `;`, pipeline subshell `|`, or broad cwd
             "cd /tmp && ls",
             "cd .. && ls",
             "cd",
+            "cd a/b/c/d | echo evil > ../../../Users/me/.zshrc",
+            "cd a/b/c/d; echo evil > ../../../Users/me/.zshrc",
+            "cd sub | echo evil > ../outside",
+            "cd a/b; cd c/d; echo evil > ../../../Users/me/.zshrc",
             // Inspection tool RCE / arbitrary file write flags
             "fd . -x sh -c evil",
             "fd . -X rm",
