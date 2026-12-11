@@ -68,3 +68,19 @@ From the local person's shell, supply the real active pass ID to `vapor field me
 The pass uses the same CLI and supplies the exact purpose in its read. A wrapped pass receives only the operations covered by its current launch and Field grants. The person can revoke the Field grant with `vapor field memory revoke --stdin` and an object containing `project` and `run_id`. Completing a pass, changing its admission or retiring its Mission withdraws the grant and advances the host witness. Once revoked, the grant stays revoked across retries and restarts. Restoring a primary database without the matching independent host witness quarantines its prior Field history until the person supplies fresh material.
 
 Each claim accepts up to eight supporting or challenging observations. Source traversal is bounded by depth and total visits. Full-text retrieval, sampled agent grading and cross-device presentation have separate delivery criteria. [Retrieval feedback](field-retrieval-grades.md)
+
+## Search reviewed evidence
+
+Use `vapor field memory search --stdin` with up to sixteen exact revision pins. The host examines two input positions per page. When the response contains `next_offset`, repeat the same request with that offset. A page can be empty even when more input positions remain. The person reads from the current local host. Inside a Mission, the pass also needs a current disclosure grant for the purpose and each returned record's complete lineage.
+
+```json
+{
+  "project": "release/guide",
+  "pins": ["claim/setup#r2", "observation/linux-check#r1"],
+  "text": "Linux",
+  "links_to": {"observation": "observation/linux-check#r1", "relation": "supports"},
+  "purpose": "Check the Linux guide on this host"
+}
+```
+
+`text` matches a literal case-insensitive substring in an observation, a claim's proposition or statement, or a withdrawal reason. `links_to` selects claims with a direct edge to the exact observation. Omit `relation` to match either supporting or challenging evidence. Both filters are optional. Supply `known_through` and `effective_at` for a historical view under current source access. Result order follows the supplied pins. Add `--markdown` after `--stdin` to print a readable report with literal source text and exact references. Searches stay on the host and create no derived index.
