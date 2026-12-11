@@ -1,0 +1,374 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+//! Explore a pinned public workflow offline and scrub its published examples.
+use crate::{TerminalGuard, ui::color};
+use crossterm::event::{self, Event, KeyCode, KeyEventKind};
+use ratatui::{
+    Frame, Terminal,
+    backend::CrosstermBackend,
+    layout::{Constraint, Layout, Rect},
+    style::{Modifier, Style},
+    text::Line,
+    widgets::{Paragraph, Wrap},
+};
+use std::{cell::Cell, io};
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
+pub use vapor_app_core::workflow_preview::catalog;
+use vapor_app_core::workflow_preview::{Example, Selection, Workflow};
+use vapor_proto::surface;
+
+#[derive(Clone, Debug)]
+pub struct WorkflowPanel {
+    workflow: &'static Workflow,
+    focus: usize,
+    history: Vec<usize>,
+    example: Option<usize>,
+    position: usize,
+    offset: u16,
+    last_offset: Cell<u16>,
+}
+
+impl WorkflowPanel {
+    pub fn from_link(link: &str) -> Option<Self> {
+        let selection = Selection::open(link)?;
+        Some(Self {
+            workflow: selection.workflow,
+            focus: selection.index,
+            history: vec![],
+            example: None,
+            position: 0,
+            offset: 0,
+            last_offset: Cell::new(0),
+        })
+    }
+
+    fn example(&self) -> Option<&Example> {
+        self.example.and_then(|i| self.workflow.examples.get(i))
+    }
+
+    pub fn lines(&self) -> Vec<String> {
+        let node = &self.workflow.steps[self.focus];
+        let mut lines = vec![format!("{} · {}", self.workflow.title, node.label.clone())];
+        if let Some(example) = self.example() {
+            lines.push(format!(
+                "Published example · {} · {}/{}",
+                example.id,
+                self.position,
+                example.observations.len()
+            ));
+            lines.push(format!(
+                "{} · {}",
+                node.label,
+                example
+                    .state(&node.id, self.position)
+                    .unwrap_or("unobserved")
+            ));
+        }
+        for (label, value) in &node.details {
+            lines.push(format!("{label}: {value}"));
+        }
+        if let Some(link) = self.workflow.link(self.focus) {
+            lines.push(link);
+        }
+        lines
+    }
+
+    fn select(&mut self, index: usize) {
+        if index == self.focus || index >= self.workflow.steps.len() {
+            return;
+        }
+        if self.history.len() == 64 {
+            self.history.remove(0);
+        }
+        self.history.push(self.focus);
+        self.focus = index;
+        self.offset = 0;
+    }
+
+    /// Returns true when the person leaves this view. This panel has no host action channel.
+    pub fn key(&mut self, key: KeyCode) -> bool {
+        match key {
+            KeyCode::Char('q') => return true,
+            KeyCode::Esc | KeyCode::Backspace => match self.history.pop() {
+                Some(index) => {
+                    self.focus = index;
+                    self.offset = 0;
+                }
+                None => return true,
+            },
+            KeyCode::Up | KeyCode::Char('k') => self.select(self.focus.saturating_sub(1)),
+            KeyCode::Down | KeyCode::Char('j') => self.select(self.focus + 1),
+            KeyCode::PageDown => {
+                self.offset = self.offset.saturating_add(4).min(self.last_offset.get())
+            }
+            KeyCode::PageUp => {
+                self.offset = self.offset.min(self.last_offset.get()).saturating_sub(4)
+            }
+            KeyCode::Tab => {
+                self.example = match self.example {
+                    None if !self.workflow.examples.is_empty() => Some(0),
+                    Some(i) if i + 1 < self.workflow.examples.len() => Some(i + 1),
+                    _ => None,
+                };
+                self.position = 0;
+                self.offset = 0;
+            }
+            KeyCode::Left | KeyCode::Char('[') => self.position = self.position.saturating_sub(1),
+            KeyCode::Right | KeyCode::Char(']') => {
+                if let Some(example) = self.example() {
+                    self.position = (self.position + 1).min(example.observations.len());
+                }
+            }
+            _ => {}
+        }
+        false
+    }
+
+    pub fn draw(&self, frame: &mut Frame<'_>) {
+        let area = frame.area();
+        let [heading, body, controls] = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Min(1),
+            Constraint::Length(1),
+        ])
+        .areas(area);
+        let ink = Style::new().fg(color(surface::PAPER));
+        frame.render_widget(
+            Paragraph::new(self.workflow.title.as_str()).style(ink.add_modifier(Modifier::BOLD)),
+            heading,
+        );
+        let details = if area.width >= 64 {
+            let [side, details] =
+                Layout::horizontal([Constraint::Percentage(32), Constraint::Fill(1)]).areas(body);
+            let rows: Vec<_> = self
+                .workflow
+                .steps
+                .iter()
+                .enumerate()
+                .map(|(i, s)| {
+                    let style = if i == self.focus {
+                        ink.bg(color(surface::SELECTION))
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        ink
+                    };
+                    Line::styled(s.label.as_str(), style)
+                })
+                .collect();
+            frame.render_widget(Paragraph::new(rows), side);
+            details
+        } else {
+            body
+        };
+        self.draw_details(frame, details);
+        let keys = if area.width >= 64 {
+            "↑↓ Step · Tab Example · ←→ Scrub · PgUp/PgDn Scroll · Esc Back · q Close"
+        } else {
+            "↑↓ Step  Tab Example  ←→ Time  q Close"
+        };
+        frame.render_widget(
+            Paragraph::new(keys).style(Style::new().fg(color(surface::MUTED))),
+            controls,
+        );
+    }
+
+    fn draw_details(&self, frame: &mut Frame<'_>, area: Rect) {
+        // The published corpus is bounded and all diagnostic information remains reachable in a narrow viewport.
+        let items = self.lines();
+        let width = usize::from(area.width.max(1));
+        let mut rows = Vec::new();
+        for item in items {
+            let mut line = String::new();
+            let mut cells = 0;
+            for character in item.graphemes(true) {
+                let advance = UnicodeWidthStr::width(character);
+                if cells + advance > width && !line.is_empty() {
+                    rows.push(Line::raw(std::mem::take(&mut line)));
+                    cells = 0;
+                }
+                line.push_str(character);
+                cells += advance;
+            }
+            rows.push(Line::raw(line));
+        }
+        let last = rows.len().saturating_sub(usize::from(area.height));
+        self.last_offset.set(last.min(usize::from(u16::MAX)) as u16);
+        let offset = self.offset.min(self.last_offset.get());
+        frame.render_widget(Paragraph::new(rows).scroll((offset, 0)), area);
+    }
+}
+
+pub fn run(mut panel: WorkflowPanel) -> io::Result<()> {
+    let _guard = TerminalGuard::enter()?;
+    let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
+    loop {
+        terminal.draw(|frame| panel.draw(frame))?;
+        if let Event::Key(event) = event::read()?
+            && event.kind != KeyEventKind::Release
+            && panel.key(event.code)
+        {
+            return Ok(());
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct LinkedWorkflows {
+    references: Vec<String>,
+    focus: usize,
+    inspecting: bool,
+    panel: Option<WorkflowPanel>,
+}
+
+impl LinkedWorkflows {
+    pub fn new(references: Vec<String>) -> Option<Self> {
+        if references.is_empty() {
+            return None;
+        }
+        let single = references.len() == 1;
+        let mut view = Self {
+            references,
+            focus: 0,
+            inspecting: false,
+            panel: None,
+        };
+        if single {
+            view.open();
+        }
+        Some(view)
+    }
+
+    fn open(&mut self) {
+        self.panel = WorkflowPanel::from_link(&self.references[self.focus]);
+        self.inspecting = true;
+    }
+
+    pub fn key(&mut self, key: KeyCode) -> bool {
+        if key == KeyCode::Char('q') {
+            return true;
+        }
+        if self.inspecting {
+            let close = match &mut self.panel {
+                Some(panel) => panel.key(key),
+                None => matches!(key, KeyCode::Esc | KeyCode::Backspace),
+            };
+            if close && self.references.len() != 1 {
+                self.inspecting = false;
+                self.panel = None;
+                return false;
+            }
+            return close;
+        }
+        match key {
+            KeyCode::Esc | KeyCode::Backspace => return true,
+            KeyCode::Up | KeyCode::Char('k') => self.focus = self.focus.saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.focus = (self.focus + 1).min(self.references.len() - 1)
+            }
+            KeyCode::Enter => self.open(),
+            _ => {}
+        }
+        false
+    }
+
+    pub fn still_listed(&self, links: &[String]) -> bool {
+        self.references == links
+    }
+
+    pub fn draw(&self, frame: &mut Frame<'_>) {
+        if let Some(panel) = &self.panel {
+            return panel.draw(frame);
+        }
+        let [head, body, foot] = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Min(1),
+            Constraint::Length(1),
+        ])
+        .areas(frame.area());
+        frame.render_widget(
+            Paragraph::new("Workflow links").style(
+                Style::new()
+                    .fg(color(surface::PAPER))
+                    .add_modifier(Modifier::BOLD),
+            ),
+            head,
+        );
+        if self.inspecting {
+            frame.render_widget(
+                Paragraph::new("This workflow revision or step is unavailable.")
+                    .wrap(Wrap { trim: false }),
+                body,
+            );
+        } else {
+            let rows: Vec<_> = self
+                .references
+                .iter()
+                .enumerate()
+                .map(|(i, link)| {
+                    let label = Selection::open(link)
+                        .map(|s| {
+                            format!("{} · {}", s.workflow.title, s.workflow.steps[s.index].label)
+                        })
+                        .unwrap_or_else(|| "Unavailable revision or step".to_owned());
+                    let style = if self.focus == i {
+                        Style::new().bg(color(surface::SELECTION))
+                    } else {
+                        Style::new()
+                    };
+                    Line::styled(label, style)
+                })
+                .collect();
+            frame.render_widget(Paragraph::new(rows), body);
+        }
+        frame.render_widget(
+            Paragraph::new("↑↓ Select  Enter Open  Esc Back")
+                .style(Style::new().fg(color(surface::MUTED))),
+            foot,
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::backend::TestBackend;
+
+    #[test]
+    fn joins_and_example_time_are_readable_and_reversible() {
+        let w = catalog()
+            .iter()
+            .find(|w| w.slug == "review-a-change")
+            .unwrap();
+        let mut panel = WorkflowPanel::from_link(&w.link(3).unwrap()).unwrap();
+        let text = panel.lines().join("\n");
+        assert!(
+            text.contains("Test succeeds")
+                && text.contains("Review succeeds")
+                && text.contains("Skip this step")
+        );
+        for key in [KeyCode::Tab, KeyCode::Tab, KeyCode::Right, KeyCode::Right] {
+            assert!(!panel.key(key));
+        }
+        assert!(
+            panel
+                .lines()
+                .iter()
+                .any(|s| s.contains("Summarize · skipped"))
+        );
+        panel.key(KeyCode::Up);
+        assert!(!panel.key(KeyCode::Esc));
+        assert_eq!(panel.focus, 3);
+        let mut terminal = Terminal::new(TestBackend::new(32, 9)).unwrap();
+        terminal.draw(|f| panel.draw(f)).unwrap();
+        assert!(
+            terminal
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .any(|c| c.symbol() == "S")
+        );
+    }
+}

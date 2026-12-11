@@ -21,7 +21,13 @@ use crate::mission_routing::MissionRoutingPreferences;
 pub struct TodayApprovals {
     pub mode: Option<String>,
     pub judges: Option<Vec<TodayJudge>>,
+    #[serde(default)]
+    pub elevated_judges: Option<Vec<TodayJudge>>,
     pub timeout_secs: Option<u64>,
+    #[serde(default)]
+    pub fast_allow: Option<bool>,
+    #[serde(default)]
+    pub local_ml: Option<bool>,
 }
 
 /// One judge in today's approvals settings file. Unknown fields are refused, as
@@ -236,6 +242,27 @@ pub fn from_today(today: &TodayConfig<'_>) -> Seeded {
             }
             if !judge.is_empty() {
                 approvals.insert("judge".into(), Value::Object(judge));
+            }
+            if file.elevated_judges.is_some() {
+                note(
+                    "approvals",
+                    "elevated_judges",
+                    "elevated_judges is read directly from approvals.json and is not seeded into the global settings layer".into(),
+                );
+            }
+            if file.fast_allow.is_some() {
+                note(
+                    "approvals",
+                    "fast_allow",
+                    "fast_allow is read directly from approvals.json and is not seeded into the global settings layer".into(),
+                );
+            }
+            if file.local_ml.is_some() {
+                note(
+                    "approvals",
+                    "local_ml",
+                    "local_ml is read directly from approvals.json and is not seeded into the global settings layer".into(),
+                );
             }
         }
     }
