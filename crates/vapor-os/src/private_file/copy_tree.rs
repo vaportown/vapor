@@ -3,7 +3,7 @@
 
 use std::ffi::{CStr, CString};
 use std::fs::File;
-use std::io::{self, Read as _, Write};
+use std::io::{self, Read as _, Seek as _, Write};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -13,7 +13,7 @@ use rustix::fs::{self, AtFlags, Dir, FileType, Mode, OFlags};
 use rustix::io::Errno;
 use sha2::{Digest as _, Sha256};
 
-use super::StagedTreeCopy;
+use super::{StagedTranscript, StagedTreeCopy};
 
 const DIR_FLAGS: OFlags = OFlags::RDONLY
     .union(OFlags::DIRECTORY)
@@ -96,28 +96,27 @@ impl Created {
                     && self.stamp.st_mtime_nsec == stamp.st_mtime_nsec))
     }
 
-    pub(super) fn take_back(self) {
+    pub(super) fn take_back(self) -> bool {
         let parent = &*self.parent;
         let name = self.name.as_c_str();
         let inspect = |name| fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW);
         if !inspect(name).is_ok_and(|stamp| self.matches(&stamp)) {
-            return;
+            return false;
         }
         let Some(digest) = self.digest else {
-            let _ = fs::unlinkat(parent, name, AtFlags::REMOVEDIR);
-            return;
+            return fs::unlinkat(parent, name, AtFlags::REMOVEDIR).is_ok();
         };
         // Move the name aside and check again before removing it. If it was
         // replaced meanwhile, restore the moved entry without replacing a new
         // name a concurrent writer may have created.
         let Ok((temp, file)) = create_temporary(parent) else {
-            return;
+            return false;
         };
         drop(file);
         let temporary = temp.as_str();
         if fs::renameat(parent, name, parent, temporary).is_err() {
             let _ = fs::unlinkat(parent, temporary, AtFlags::empty());
-            return;
+            return false;
         }
         let unchanged = fs::openat(parent, temporary, READ_FLAGS, Mode::empty())
             .ok()
@@ -129,7 +128,161 @@ impl Created {
         if unchanged || fs::linkat(parent, temporary, parent, name, AtFlags::empty()).is_ok() {
             let _ = fs::unlinkat(parent, temporary, AtFlags::empty());
         }
+        unchanged
     }
+}
+
+pub(super) struct Replacement {
+    source: File,
+    created: Option<Created>,
+    backup: Option<(CString, fs::Stat)>,
+    folders: Option<StagedTreeCopy>,
+}
+
+impl Replacement {
+    pub(super) fn keep(mut self) {
+        self.created.take();
+        if let Some(folders) = self.folders.take() {
+            folders.keep();
+        }
+    }
+}
+
+impl Drop for Replacement {
+    fn drop(&mut self) {
+        let Some(created) = self.created.take() else {
+            return;
+        };
+        if !fs::fstat(&self.source).is_ok_and(|stamp| stamp.st_nlink > 0) {
+            return;
+        }
+        let parent = Arc::clone(&created.parent);
+        let name = created.name.clone();
+        if let Some((backup, stamp)) = &self.backup
+            && !fs::statat(&*parent, backup, AtFlags::SYMLINK_NOFOLLOW)
+                .is_ok_and(|current| same_file(&current, stamp))
+        {
+            return;
+        }
+        if created.take_back()
+            && let Some((backup, _)) = &self.backup
+        {
+            let _ = restore(&parent, backup, &name);
+        }
+    }
+}
+
+fn same_file(left: &fs::Stat, right: &fs::Stat) -> bool {
+    left.st_dev == right.st_dev && left.st_ino == right.st_ino
+}
+
+fn restore(parent: &OwnedFd, backup: &CStr, name: &CStr) -> rustix::io::Result<()> {
+    fs::linkat(parent, backup, parent, name, AtFlags::empty())?;
+    fs::unlinkat(parent, backup, AtFlags::empty())
+}
+
+pub(super) fn stage_transcript(
+    mut source: File,
+    profile: &Path,
+    folders: &[&str],
+    name: &str,
+    backup: &str,
+) -> io::Result<StagedTranscript> {
+    fn component(value: &str) -> io::Result<CString> {
+        if value.is_empty() || matches!(value, "." | "..") || value.contains('/') {
+            return Err(io::Error::from(io::ErrorKind::InvalidInput));
+        }
+        Ok(CString::new(value)?)
+    }
+
+    let name = component(name)?;
+    let backup = component(backup)?;
+    let mut staged_dirs = StagedTreeCopy::default();
+    std::fs::create_dir_all(profile)?;
+    let mut parent = Arc::new(fs::open(profile, DIR_FLAGS, Mode::empty())?);
+    for folder in folders {
+        parent = open_destination(&parent, &component(folder)?, &mut staged_dirs)?;
+    }
+    let wanted = source.metadata()?.modified()?;
+    let old = match fs::openat(&*parent, &name, READ_FLAGS, Mode::empty()) {
+        Ok(old) => {
+            let old = File::from(old);
+            let metadata = old.metadata()?;
+            if !metadata.is_file() {
+                return Err(io::Error::from(io::ErrorKind::InvalidInput));
+            }
+            if metadata.modified()? >= wanted {
+                return Ok(StagedTranscript { replacement: None });
+            }
+            Some(fs::fstat(&old)?)
+        }
+        Err(Errno::NOENT) => None,
+        Err(err) => return Err(err.into()),
+    };
+    let (temp, mut output) = create_temporary(&parent)?;
+    let written = (|| -> io::Result<_> {
+        source.rewind()?;
+        let digest = copy_and_hash(&mut source, &mut output)?;
+        output.set_modified(wanted)?;
+        output.sync_all()?;
+        let stamp = fs::fstat(&output)?;
+        let mut backed_up = None;
+        if let Some(old) = old {
+            // Reserve the backup name without replacing an existing backup.
+            let (aside, slot) = create_temporary(&parent)?;
+            drop(slot);
+            let moved = move_to_backup(&parent, &name, aside.as_str(), &backup, &old);
+            if moved.is_err() {
+                // If a racing writer took the live name, preserve the displaced file.
+                let _ = fs::linkat(&*parent, aside.as_str(), &*parent, &name, AtFlags::empty())
+                    .and_then(|()| fs::unlinkat(&*parent, aside.as_str(), AtFlags::empty()));
+            }
+            moved?;
+            backed_up = Some((backup, old));
+        }
+        if let Err(err) = fs::linkat(&*parent, temp.as_str(), &*parent, &name, AtFlags::empty()) {
+            if let Some((backup, _)) = &backed_up {
+                let _ = restore(&parent, backup, &name);
+            }
+            return Err(err.into());
+        }
+        Ok((stamp, digest, backed_up))
+    })();
+    let _ = fs::unlinkat(&*parent, temp.as_str(), AtFlags::empty());
+    let (stamp, digest, backup) = written?;
+    Ok(StagedTranscript {
+        replacement: Some(Replacement {
+            source,
+            created: Some(Created {
+                parent,
+                name,
+                stamp,
+                digest: Some(digest),
+            }),
+            backup,
+            folders: Some(staged_dirs),
+        }),
+    })
+}
+
+fn move_to_backup(
+    parent: &OwnedFd,
+    name: &CStr,
+    aside: &str,
+    backup: &CStr,
+    old: &fs::Stat,
+) -> rustix::io::Result<()> {
+    if let Err(err) = fs::renameat(parent, name, parent, aside) {
+        let _ = fs::unlinkat(parent, aside, AtFlags::empty());
+        return Err(err);
+    }
+    let moved = fs::statat(parent, aside, AtFlags::SYMLINK_NOFOLLOW)?;
+    if !same_file(&moved, old) {
+        return Err(Errno::AGAIN);
+    }
+    fs::linkat(parent, aside, parent, backup, AtFlags::empty())?;
+    let _ = fs::unlinkat(parent, aside, AtFlags::empty());
+    Ok(())
 }
 
 fn open_destination(

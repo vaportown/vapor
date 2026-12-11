@@ -587,6 +587,21 @@ fn is_false(value: &bool) -> bool {
 }
 
 impl TaskRecord {
+    /// Identifies a resume initiated by a native Claude conversation ID.
+    pub fn resumes_native_conversation(&self) -> bool {
+        self.provider == ProviderKind::Claude
+            && self.facets.get(RESUME_FACET).is_some_and(|resume| {
+                resume["from"].as_str().is_some_and(|original| {
+                    is_conversation_id(original)
+                        && self
+                            .id
+                            .strip_prefix("resume-")
+                            .and_then(|suffix| suffix.strip_prefix(original))
+                            .is_some_and(|suffix| suffix.starts_with('-'))
+                })
+            })
+    }
+
     /// The Claude conversation this session ran when it was lost, if it can be resumed:
     /// its wrapper vanished (a crash, a reboot, a killed process), or a resume of it never
     /// started, rather than it exiting or being closed; and its conversation id is known.

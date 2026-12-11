@@ -48,6 +48,7 @@ mod tokens;
 mod trail;
 mod trigger_runs;
 mod triggers_v2;
+mod untracked;
 pub mod update;
 mod workspace_http;
 #[cfg(target_os = "macos")]

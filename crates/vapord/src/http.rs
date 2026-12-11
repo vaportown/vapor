@@ -873,8 +873,21 @@ async fn resume_task(
     State(state): State<DaemonState>,
     Path(id): Path<String>,
 ) -> Result<Json<vapor_proto::ResumeTaskResponse>, (StatusCode, String)> {
-    match state.resume_task(&id).await {
+    // The daemon owns a launch once it starts. Closing the request must not
+    // discard the files the wrapper needs while Rex is opening the pane.
+    let task_id = id.clone();
+    match crate::spawn_background(async move { state.resume_task(&task_id).await })
+        .await
+        .map_err(|err| internal_error(io::Error::other(err)))?
+    {
         Ok(Some(task)) => Ok(Json(vapor_proto::ResumeTaskResponse { task })),
+        Ok(None) if vapor_proto::is_conversation_id(&id) => Err((
+            StatusCode::NOT_FOUND,
+            format!(
+                "no session or Claude conversation '{id}' was found: Vapor looked in the \
+                 profile of every Claude harness and in ~/.claude"
+            ),
+        )),
         Ok(None) => Err((StatusCode::NOT_FOUND, format!("session '{id}' not found"))),
         Err(DispatchError::BadRequest(msg)) => Err((StatusCode::CONFLICT, msg)),
         Err(DispatchError::Failed(msg)) => Err((StatusCode::BAD_GATEWAY, msg)),
