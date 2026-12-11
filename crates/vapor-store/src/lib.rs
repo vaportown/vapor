@@ -35,6 +35,7 @@ pub mod sqlite_alloc;
 pub use events::{Deadline, EventFilter, SystemClock, WaitClock};
 pub use offers::{MAX_PACKAGE_BYTES, SignedPackage, SignedPluginOffer, verify_package_publisher};
 pub use plugins::{FIRST_PARTY_PUBLISHER, RegistryPreview};
+pub mod fuel_views;
 pub mod plugins;
 pub mod scrub;
 mod search_source;
@@ -177,6 +178,7 @@ fn migrate(conn: &SqliteConn) -> Result<bool, String> {
     conn.exec_batch(include_str!("session_views.sql"))?;
     conn.exec_batch(include_str!("missions.sql"))?;
     missions::migrate_price_basis(conn)?;
+    conn.exec_batch(include_str!("fuel_views.sql"))?;
     conn.exec_batch(include_str!("events.sql"))?;
     conn.exec_batch(include_str!("triggers.sql"))?;
     conn.exec_batch(include_str!("landings.sql"))?;

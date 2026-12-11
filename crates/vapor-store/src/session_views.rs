@@ -73,7 +73,7 @@ pub(super) fn checked_epoch(conn: &SqliteConn) -> Result<bool, String> {
 fn text_key(text: &str, max: usize) -> bool {
     !text.trim().is_empty() && text.len() <= max && !text.chars().any(char::is_control)
 }
-fn reader_hash(token: &str) -> String {
+pub(super) fn reader_hash(token: &str) -> String {
     hex_encode(&Sha256::digest(token.as_bytes()))
 }
 fn mode_label(mode: SessionViewMode) -> &'static str {
@@ -488,7 +488,10 @@ fn project_members(
     })
 }
 
-fn displayable(text: &str, check: &super::forum_quotes::TextCheck<'_>) -> Result<bool, String> {
+pub(super) fn displayable(
+    text: &str,
+    check: &super::forum_quotes::TextCheck<'_>,
+) -> Result<bool, String> {
     Ok(super::scrub_text_secrets(text).1 == 0 && check(text)?)
 }
 
