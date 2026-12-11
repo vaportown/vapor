@@ -42,6 +42,7 @@ Claude Code keeps the system prompt a conversation started with. A resumed conve
 - The environment variables that mark a Vapor session.
 - Each kind of text Vapor types into a session, and how to treat it.
 - `vapor land`, `vapor ask`, `vapor report`, and `vapor notification`.
+- `vapor sessions resume`, for lost sessions and for Claude conversations started outside Vapor.
 - Trails and fuel through `vapor trail`, and `vapor search`.
 - Missions, Forum, events, and triggers.
 - Vapor Browser, when it is installed.

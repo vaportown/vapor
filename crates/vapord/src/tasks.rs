@@ -326,6 +326,18 @@ impl TaskStore {
         now_secs: u64,
     ) -> Option<TaskRecord> {
         let task = self.tasks.get_mut(id)?;
+        // A native resume registers before starting Claude. The first wrapper
+        // owns the intent, and a retired intent must refuse a delayed wrapper.
+        if task.resumes_native_conversation()
+            && (matches!(task.state, TaskState::Exited | TaskState::Failed)
+                || task
+                    .session_id
+                    .as_ref()
+                    .is_some_and(|owner| owner != &req.session_id))
+        {
+            return None;
+        }
+
         // The same session registering again (after an account switch) changes whose
         // process and account it is, not what the task was last doing.
         let registering_again = task.session_id.as_ref() == Some(&req.session_id);

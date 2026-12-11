@@ -329,6 +329,113 @@ pub fn conversation_path(config_dir: &Path, cwd: &str, id: &str) -> PathBuf {
         .join(format!("{id}.jsonl"))
 }
 
+/// A copy of a Claude conversation kept in one profile, found by
+/// [`find_conversation_anywhere`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FoundConversation {
+    /// The profile (a Claude config dir) that keeps this copy.
+    pub profile: PathBuf,
+    /// The transcript: `<profile>/projects/<slug>/<id>.jsonl`.
+    pub path: PathBuf,
+    /// When the transcript was last written.
+    pub modified: SystemTime,
+}
+
+impl FoundConversation {
+    /// Reads the working directory from a regular transcript under its own profile.
+    pub fn recorded_cwd(&self) -> std::io::Result<Option<String>> {
+        self.open_with_cwd().map(|(_, cwd)| cwd)
+    }
+
+    /// Read the working directory and keep that same descriptor available for adoption.
+    pub fn open_with_cwd(&self) -> std::io::Result<(fs::File, Option<String>)> {
+        let file = open_profile_transcript(&self.profile, &self.path)?;
+        let cwd = cwd_from_transcript(file.try_clone()?)?;
+        Ok((file, cwd))
+    }
+}
+
+fn open_profile_transcript(profile: &Path, path: &Path) -> std::io::Result<fs::File> {
+    let relative = path.strip_prefix(profile).map_err(std::io::Error::other)?;
+    vapor_os::private_file::open_regular_below(profile, relative)
+}
+
+/// The newest copy of conversation `id` kept in any of `profiles`, whatever folder it
+/// ran in. Only regular files count, never a link. When two copies were last written at
+/// the same moment, the profile listed first wins.
+pub fn find_conversation_anywhere(profiles: &[PathBuf], id: &str) -> Option<FoundConversation> {
+    if !is_conversation_id(id) {
+        return None;
+    }
+    let mut best: Option<FoundConversation> = None;
+    for profile in profiles {
+        let projects = profile.join("projects");
+        if !fs::symlink_metadata(&projects).is_ok_and(|m| m.is_dir()) {
+            continue;
+        }
+        let Ok(projects) = fs::read_dir(projects) else {
+            continue;
+        };
+        for project in projects.flatten() {
+            let path = project.path().join(format!("{id}.jsonl"));
+            let Ok(modified) = open_profile_transcript(profile, &path)
+                .and_then(|file| file.metadata())
+                .and_then(|metadata| metadata.modified())
+            else {
+                continue;
+            };
+            if best.as_ref().is_none_or(|b| modified > b.modified) {
+                best = Some(FoundConversation {
+                    profile: profile.clone(),
+                    path,
+                    modified,
+                });
+            }
+        }
+    }
+    best
+}
+
+/// The folder a Claude transcript says its session last ran in: the `cwd` of the last
+/// record that has one. Reads only the end of the file (a transcript can run to hundreds
+/// of megabytes) and only each record's `cwd` field. `None` when no record near the end
+/// names an absolute folder.
+fn cwd_from_transcript(mut file: fs::File) -> std::io::Result<Option<String>> {
+    use std::io::{Read, Seek, SeekFrom};
+    /// The tail read first, then a longer one when a long record fills the first.
+    const TAILS: [u64; 2] = [256 * 1024, 4 * 1024 * 1024];
+    #[derive(serde::Deserialize)]
+    struct Record {
+        cwd: Option<String>,
+    }
+    let len = file.metadata()?.len();
+    for tail in TAILS {
+        let start = len.saturating_sub(tail);
+        file.seek(SeekFrom::Start(start))?;
+        let mut bytes = Vec::new();
+        (&mut file).take(tail).read_to_end(&mut bytes)?;
+        // A read that starts mid-file starts mid-record: skip to the first whole line.
+        let whole = if start > 0 {
+            match bytes.iter().position(|&b| b == b'\n') {
+                Some(at) => &bytes[at + 1..],
+                None => continue,
+            }
+        } else {
+            &bytes[..]
+        };
+        let found = whole.split(|&b| b == b'\n').rev().find_map(|line| {
+            serde_json::from_slice::<Record>(line)
+                .ok()?
+                .cwd
+                .filter(|cwd| Path::new(cwd).is_absolute())
+        });
+        if found.is_some() || start == 0 {
+            return Ok(found);
+        }
+    }
+    Ok(None)
+}
+
 /// What [`place_conversation`] did, so a placement nobody used can be taken back.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Placement {
@@ -933,6 +1040,36 @@ mod tests {
         list.iter().map(|s| s.to_string()).collect()
     }
 
+    fn recorded_cwd(path: &Path) -> std::io::Result<Option<String>> {
+        cwd_from_transcript(fs::File::open(path)?)
+    }
+
+    #[test]
+    fn transcript_discovery_refuses_a_project_link_and_a_replaced_transcript() {
+        let root = test_dir();
+        let profile = root.join("profile");
+        let outside = root.join("outside");
+        let id = "0f8e6c1a-aaaa-4bbb-8ccc-0123456789ab";
+        let filename = format!("{id}.jsonl");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join(&filename), r#"{"cwd":"/outside"}"#).unwrap();
+        let projects = profile.join("projects");
+        fs::create_dir_all(&projects).unwrap();
+        if vapor_os::update::symlink(&outside, &projects.join("-outside")).is_err() {
+            return;
+        }
+        assert!(find_conversation_anywhere(std::slice::from_ref(&profile), id).is_none());
+        let local = projects.join("-local");
+        fs::create_dir(&local).unwrap();
+        let path = local.join(&filename);
+        fs::write(&path, r#"{"cwd":"/local"}"#).unwrap();
+        let found = find_conversation_anywhere(&[profile], id).unwrap();
+        assert_eq!(found.recorded_cwd().unwrap().as_deref(), Some("/local"));
+        fs::remove_file(&path).unwrap();
+        vapor_os::update::symlink(&outside.join(filename), &path).unwrap();
+        assert!(found.recorded_cwd().is_err());
+    }
+
     #[test]
     fn a_command_line_names_the_conversation_it_resumes_or_pins() {
         let id = "0f8e6c1a-1111-4222-8333-444455556666";
@@ -1183,6 +1320,95 @@ mod tests {
             .unwrap()
             .set_modified(at)
             .unwrap();
+    }
+
+    #[test]
+    fn the_newest_copy_of_a_conversation_is_found_in_any_profile() {
+        let root = test_dir();
+        let (a, b, c) = (root.join("a"), root.join("b"), root.join("missing"));
+        let id = "0f8e6c1a-aaaa-4bbb-8ccc-0123456789ab";
+        let older = conversation_path(&a, "/w/one", id);
+        let newer = conversation_path(&b, "/w/two", id);
+        write_at(&older, "{}\n", 100);
+        write_at(&newer, "{}\n", 200);
+        // Another conversation, and a folder named like this one, are not this one.
+        write_at(
+            &conversation_path(&a, "/w/one", "0f8e6c1a-bbbb-4bbb-8ccc-0123456789ab"),
+            "{}\n",
+            300,
+        );
+        fs::create_dir_all(conversation_path(&a, "/w/three", id)).unwrap();
+        let profiles = [c.clone(), a.clone(), b.clone()];
+        let found = find_conversation_anywhere(&profiles, id).unwrap();
+        assert_eq!(found.profile, b);
+        assert_eq!(found.path, newer);
+        // Written at the same moment, the profile listed first wins.
+        write_at(&older, "{}\n", 200);
+        assert_eq!(
+            find_conversation_anywhere(&profiles, id).unwrap().profile,
+            a
+        );
+        assert_eq!(
+            find_conversation_anywhere(&[c], id),
+            None,
+            "a profile that does not exist holds nothing"
+        );
+        assert_eq!(
+            find_conversation_anywhere(&profiles, "0f8e6c1a-cccc-4bbb-8ccc-0123456789ab"),
+            None
+        );
+        assert_eq!(find_conversation_anywhere(&profiles, "../a"), None);
+    }
+
+    #[test]
+    fn a_transcript_names_the_folder_of_its_last_record() {
+        let root = test_dir();
+        let path = root.join("t.jsonl");
+        write_at(
+            &path,
+            concat!(
+                r#"{"type":"user","cwd":"/w/first","sessionId":"x"}"#,
+                "\n",
+                r#"{"type":"user","cwd":"/w/last","sessionId":"x"}"#,
+                "\n",
+                r#"{"type":"summary","summary":"no folder"}"#,
+                "\n",
+                r#"{"type":"user","cwd":"relative/folder"}"#,
+                "\n",
+                "not json\n",
+            ),
+            100,
+        );
+        assert_eq!(recorded_cwd(&path).unwrap().as_deref(), Some("/w/last"));
+
+        // Only the end is read: a long transcript names the folder near its end.
+        let filler = format!(
+            "{{\"type\":\"assistant\",\"text\":\"{}\"}}\n",
+            "x".repeat(1024)
+        );
+        let mut long = String::from("{\"cwd\":\"/w/start\"}\n");
+        for _ in 0..600 {
+            long.push_str(&filler);
+        }
+        long.push_str("{\"cwd\":\"/w/end\"}\n");
+        long.push_str(&filler);
+        write_at(&path, &long, 100);
+        assert_eq!(recorded_cwd(&path).unwrap().as_deref(), Some("/w/end"));
+
+        // A record longer than the first read is found by the longer one.
+        let huge = format!(
+            "{{\"cwd\":\"/w/huge\",\"text\":\"{}\"}}\n",
+            "y".repeat(300 * 1024)
+        );
+        write_at(&path, &format!("{filler}{huge}"), 100);
+        assert_eq!(recorded_cwd(&path).unwrap().as_deref(), Some("/w/huge"));
+
+        write_at(&path, "{\"type\":\"summary\"}\n", 100);
+        assert_eq!(recorded_cwd(&path).unwrap(), None);
+        // With none in the first read, the longer one reaches further back.
+        write_at(&path, &long[..long.find("{\"cwd\":\"/w/end").unwrap()], 100);
+        assert_eq!(recorded_cwd(&path).unwrap().as_deref(), Some("/w/start"));
+        assert!(recorded_cwd(&root.join("absent.jsonl")).is_err());
     }
 
     #[test]

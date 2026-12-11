@@ -1231,6 +1231,10 @@ async fn hold_unhold_and_delete_account_endpoints() {
 
 #[derive(Default)]
 struct MockRexState {
+    lose_resume_reply: Option<bool>,
+    unconfirmed_resumes: std::collections::HashMap<String, RexSpawnResult>,
+    resume_lookup_unavailable: bool,
+    reject_new_session: bool,
     inspect_launch: Option<vapor_store::VaporStore>,
     sessions: Vec<RexSessionInfo>,
     next_id: usize,
@@ -1572,6 +1576,42 @@ impl RexClient for MockRexClient {
         Ok(self.inner.lock().unwrap().sessions.clone())
     }
 
+    fn find_unconfirmed_resume(&self, task_id: &str) -> Result<Option<RexSpawnResult>, String> {
+        let state = self.inner.lock().unwrap();
+        if state.resume_lookup_unavailable {
+            return Err("Rex could not check the pane".into());
+        }
+        Ok(state.unconfirmed_resumes.get(task_id).cloned())
+    }
+
+    fn spawn_resumed_task(
+        &self,
+        plan: &vapor_core::RoutePlan,
+        task_id: &str,
+    ) -> Result<RexSpawnResult, String> {
+        let lose_reply = self.inner.lock().unwrap().lose_resume_reply.take();
+        if lose_reply == Some(false) {
+            return Err("Rex did not answer in time".into());
+        }
+        let launched = self.create_session(
+            &plan.session_label,
+            &plan.cwd,
+            &plan.window_label,
+            &plan.pane_label,
+            task_id,
+            ProviderKind::Claude,
+        )?;
+        if lose_reply == Some(true) {
+            self.inner
+                .lock()
+                .unwrap()
+                .unconfirmed_resumes
+                .insert(task_id.into(), launched);
+            return Err("Rex did not answer in time".into());
+        }
+        Ok(launched)
+    }
+
     fn create_session(
         &self,
         label: &str,
@@ -1582,6 +1622,9 @@ impl RexClient for MockRexClient {
         _provider: ProviderKind,
     ) -> Result<RexSpawnResult, String> {
         let mut st = self.inner.lock().unwrap();
+        if st.reject_new_session {
+            return Err("Rex rejected the new session".into());
+        }
         if let Some(db) = &st.inspect_launch {
             let tasks = db.list_tasks().map_err(|error| error.to_string())?;
             if !tasks
@@ -4987,6 +5030,294 @@ async fn a_session_lost_to_a_reboot_resumes_its_conversation_in_a_new_pane() {
     let ended = state.get_task(&ended.id).unwrap();
     assert_eq!(ended.state, TaskState::Failed);
     assert_eq!(ended.resumable_conversation(), None);
+    server.abort();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Writes a transcript of Claude conversation `id` that ran in `cwd` under `profile`,
+/// last written at `secs`.
+fn claude_transcript(profile: &std::path::Path, cwd: &str, id: &str, secs: u64) {
+    let path = vapor_providers::claude::conversation_path(profile, cwd, id);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &path,
+        format!("{{\"type\":\"user\",\"cwd\":\"{cwd}\",\"sessionId\":\"{id}\"}}\n"),
+    )
+    .unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(secs))
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_conversation_started_outside_vapor_resumes_by_its_id_in_a_new_pane() {
+    let mock = Arc::new(MockRexClient::new());
+    let (state, dir) = state_with_project("resume-untracked", &mock);
+    let project = dir.join("home").join("src").join("vapor");
+    let cwd = project.to_str().unwrap();
+    let conversation = "0f8e6c1a-1111-4222-8333-444455556666";
+    // Two Claude harnesses keep a copy; the second wrote to it last.
+    for (name, secs) in [("a", 100), ("b", 200)] {
+        let profile = dir.join(name);
+        claude_transcript(&profile, cwd, conversation, secs);
+        let mut account = make_account(&format!("claude:{name}"), ProviderKind::Claude);
+        account.config_dir = Some(profile.to_string_lossy().into_owned());
+        state.upsert_account(account).await.unwrap();
+    }
+
+    let (addr, server) = spawn_test_server(state.clone()).await;
+    let path = format!("/v1/tasks/{conversation}/resume");
+    let (status, body) = http_request(addr, "POST", &path, None).await;
+    assert_eq!(status, 200, "{body}");
+    let resumed = serde_json::from_str::<vapor_proto::ResumeTaskResponse>(&body)
+        .unwrap()
+        .task;
+    assert_eq!(resumed.id, format!("resume-{conversation}-200"));
+    assert_eq!(resumed.provider, ProviderKind::Claude);
+    assert_eq!(resumed.cwd, cwd, "the folder its transcript recorded");
+    assert!(resumed.rex_block.is_some(), "it opened in its own pane");
+    assert!(
+        mock.inner
+            .lock()
+            .unwrap()
+            .sessions
+            .iter()
+            .any(|s| s.cwd.as_deref() == Some(cwd)),
+        "the pane opened in the recorded folder"
+    );
+    assert_eq!(
+        resumed.facets[vapor_proto::RESUME_FACET],
+        serde_json::json!({"from": conversation, "id": conversation, "account_id": "claude:b"})
+    );
+    assert_eq!(
+        state.vapor_store().unwrap().get_task(&resumed.id).unwrap(),
+        state.get_task(&resumed.id)
+    );
+
+    // Asking again answers with the session already open for it.
+    let (status, body) = http_request(addr, "POST", &path, None).await;
+    assert_eq!(status, 200, "{body}");
+    let again = serde_json::from_str::<vapor_proto::ResumeTaskResponse>(&body).unwrap();
+    assert_eq!(again.task.id, resumed.id);
+    assert_eq!(
+        state
+            .list_tasks()
+            .iter()
+            .filter(|t| t.id.starts_with("resume-"))
+            .count(),
+        1
+    );
+
+    // A conversation no profile keeps is not found, and the answer says where Vapor looked.
+    let (status, body) = http_request(
+        addr,
+        "POST",
+        "/v1/tasks/0f8e6c1a-9999-4222-8333-444455556666/resume",
+        None,
+    )
+    .await;
+    assert_eq!(status, 404);
+    assert!(body.contains("every Claude harness"), "{body}");
+    server.abort();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn concurrent_resumes_of_a_default_profile_conversation_open_once() {
+    let mock = Arc::new(MockRexClient::new());
+    let (state, dir) = state_with_project("resume-concurrent-default", &mock);
+    let home = dir.join("home");
+    let project = home.join("src").join("vapor");
+    let cwd = project.to_str().unwrap();
+    let id = "0f8e6c1a-1111-4222-8333-444455556666";
+    claude_transcript(&home.join(".claude"), cwd, id, 100);
+    let mut account = make_account("claude:local", ProviderKind::Claude);
+    account.config_dir = Some(dir.join("local-claude").to_string_lossy().into_owned());
+    state.upsert_account(account).await.unwrap();
+    let (addr, server) = spawn_test_server(state.clone()).await;
+    let path = format!("/v1/tasks/{id}/resume");
+    let (first, second) = tokio::join!(
+        http_request(addr, "POST", &path, None),
+        http_request(addr, "POST", &path, None),
+    );
+    assert_eq!(first.0, 200, "{}", first.1);
+    assert_eq!(second.0, 200, "{}", second.1);
+    let task_id = |body: &str| {
+        serde_json::from_str::<vapor_proto::ResumeTaskResponse>(body)
+            .unwrap()
+            .task
+            .id
+    };
+    assert_eq!(task_id(&first.1), task_id(&second.1));
+    assert_eq!(
+        state
+            .list_tasks()
+            .iter()
+            .filter(|task| task.id.starts_with("resume-"))
+            .count(),
+        1
+    );
+    server.abort();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn rejected_native_resume_withdraws_the_staged_copy_and_allows_a_retry() {
+    let mock = Arc::new(MockRexClient::new());
+    mock.inner.lock().unwrap().reject_new_session = true;
+    let (state, dir) = state_with_project("resume-rejected-default", &mock);
+    let home = dir.join("home");
+    let project = home.join("src").join("vapor");
+    let cwd = project.to_str().unwrap();
+    let id = "0f8e6c1a-1111-4222-8333-444455556666";
+    claude_transcript(&home.join(".claude"), cwd, id, 100);
+    let enrolled = dir.join("local-claude");
+    let mut account = make_account("claude:local", ProviderKind::Claude);
+    account.config_dir = Some(enrolled.to_string_lossy().into_owned());
+    state.upsert_account(account).await.unwrap();
+    let (addr, server) = spawn_test_server(state.clone()).await;
+    let path = format!("/v1/tasks/{id}/resume");
+    let (status, body) = http_request(addr, "POST", &path, None).await;
+    assert_eq!(status, 502, "{body}");
+    let placed = vapor_providers::claude::conversation_path(&enrolled, cwd, id);
+    assert!(!placed.exists());
+    mock.inner.lock().unwrap().reject_new_session = false;
+    let (status, body) = http_request(addr, "POST", &path, None).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        placed.is_file(),
+        "the accepted launch retains its staged copy"
+    );
+    server.abort();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn native_resume_recovers_after_a_missing_rex_reply() {
+    for pane_opened in [false, true] {
+        let mock = Arc::new(MockRexClient::new());
+        mock.inner.lock().unwrap().lose_resume_reply = Some(pane_opened);
+        let (state, dir) = state_with_project("resume-unconfirmed", &mock);
+        let home = dir.join("home");
+        let project = home.join("src").join("vapor");
+        let cwd = project.to_str().unwrap();
+        let id = "0f8e6c1a-1111-4222-8333-444455556666";
+        claude_transcript(&home.join(".claude"), cwd, id, 100);
+        let mut account = make_account("claude:local", ProviderKind::Claude);
+        account.config_dir = Some(dir.join("local-claude").to_string_lossy().into_owned());
+        state.upsert_account(account).await.unwrap();
+        let (addr, server) = spawn_test_server(state.clone()).await;
+        let path = format!("/v1/tasks/{id}/resume");
+        let (status, body) = http_request(addr, "POST", &path, None).await;
+        assert_eq!(status, 502, "{body}");
+        let pending = state
+            .list_tasks()
+            .into_iter()
+            .find(|task| task.state == TaskState::Launching)
+            .unwrap();
+        assert!(pending.rex_block.is_none());
+
+        mock.inner.lock().unwrap().resume_lookup_unavailable = true;
+        let (status, body) = http_request(addr, "POST", &path, None).await;
+        assert_ne!(status, 200, "{body}");
+        assert_eq!(
+            state.get_task(&pending.id).unwrap().state,
+            TaskState::Launching
+        );
+        mock.inner.lock().unwrap().resume_lookup_unavailable = false;
+
+        let (status, body) = http_request(addr, "POST", &path, None).await;
+        assert_eq!(
+            status, 200,
+            "pane opened before timeout={pane_opened}: {body}"
+        );
+        let resumed: vapor_proto::ResumeTaskResponse = serde_json::from_str(&body).unwrap();
+        assert_eq!(resumed.task.id == pending.id, pane_opened);
+        assert_eq!(resumed.task.rex_block.as_deref(), Some("rex-blk-1"));
+        assert_eq!(mock.inner.lock().unwrap().sessions.len(), 1);
+
+        if pane_opened {
+            let copied = "55555555-aaaa-4222-8333-444455556666";
+            let mut owner = AttachTaskRequest {
+                pid: std::process::id(),
+                host_id: Some(state.host_id().clone()),
+                session_id: SessionId("first-wrapper".into()),
+                account_id: AccountId("claude:local".into()),
+                rex_block: Some("rex-blk-1".into()),
+                native_session_id: Some(copied.into()),
+            };
+            assert!(
+                state
+                    .attach_task(&pending.id, owner.clone())
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+            owner.session_id = SessionId("competing-wrapper".into());
+            assert!(
+                state
+                    .attach_task(&pending.id, owner)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        if !pane_opened {
+            // A wrapper from an already retired launch can reach the daemon late.
+            let req = AttachTaskRequest {
+                pid: std::process::id(),
+                host_id: Some(state.host_id().clone()),
+                session_id: SessionId("late-wrapper".into()),
+                account_id: AccountId("claude:local".into()),
+                rex_block: Some("late-block".into()),
+                native_session_id: Some(id.into()),
+            };
+            assert!(state.attach_task(&pending.id, req).await.unwrap().is_none());
+            assert_eq!(
+                state.get_task(&pending.id).unwrap().state,
+                TaskState::Failed
+            );
+        }
+        server.abort();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[tokio::test]
+async fn native_resume_retries_when_the_acknowledged_wrapper_exits_before_registering() {
+    let mock = Arc::new(MockRexClient::new());
+    let (state, dir) = state_with_project("resume-exited-before-attach", &mock);
+    let home = dir.join("home");
+    let project = home.join("src").join("vapor");
+    let id = "0f8e6c1a-1111-4222-8333-444455556666";
+    claude_transcript(&home.join(".claude"), project.to_str().unwrap(), id, 100);
+    state
+        .upsert_account(make_account("claude:local", ProviderKind::Claude))
+        .await
+        .unwrap();
+    let (addr, server) = spawn_test_server(state.clone()).await;
+    let path = format!("/v1/tasks/{id}/resume");
+    let (status, body) = http_request(addr, "POST", &path, None).await;
+    assert_eq!(status, 200, "{body}");
+    let before: vapor_proto::ResumeTaskResponse = serde_json::from_str(&body).unwrap();
+    assert!(before.task.session_id.is_none());
+    mock.inner
+        .lock()
+        .unwrap()
+        .exited
+        .push(before.task.rex_block.unwrap());
+
+    let (status, body) = http_request(addr, "POST", &path, None).await;
+    assert_eq!(status, 200, "{body}");
+    let after: vapor_proto::ResumeTaskResponse = serde_json::from_str(&body).unwrap();
+    assert_ne!(before.task.id, after.task.id);
+    assert_eq!(
+        state.get_task(&before.task.id).unwrap().state,
+        TaskState::Failed
+    );
     server.abort();
     let _ = std::fs::remove_dir_all(dir);
 }
