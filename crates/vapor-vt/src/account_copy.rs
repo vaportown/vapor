@@ -201,9 +201,9 @@ pub(crate) fn read(lines: &[String], columns: Option<usize>) -> Option<AccountCo
         return None;
     }
     let hint = compact_rows(&rows, hint_start, last + 1);
-    let stage = if hint == compact(OTHER_HINT) {
+    let stage = if hint.eq_ignore_ascii_case(&compact(OTHER_HINT)) {
         AccountCopyStage::OtherAccount
-    } else if hint == compact(CONFIRM_HINT) {
+    } else if hint.eq_ignore_ascii_case(&compact(CONFIRM_HINT)) {
         AccountCopyStage::ConfirmCopy
     } else {
         return None;
@@ -452,6 +452,25 @@ mod tests {
         );
         // Without the width nothing is known about the edge, and the reading is the same.
         assert!(read(&other_account(0), None).is_some());
+    }
+
+    #[test]
+    fn lowercase_key_hints_are_read() {
+        let mut first = other_account(0);
+        let hint = row_with(&first, "Enter to confirm");
+        first[hint] = "  enter to confirm · esc to exit".into();
+        assert_eq!(
+            reading(&first),
+            Some((AccountCopyStage::OtherAccount, LOGIN.to_string(), 0, 2, 3))
+        );
+
+        let mut second = confirm_copy(false);
+        let hint = row_with(&second, "Enter to confirm");
+        second[hint] = "  enter to confirm · esc to cancel".into();
+        assert_eq!(
+            reading(&second),
+            Some((AccountCopyStage::ConfirmCopy, LOGIN.to_string(), 1, 0, 2))
+        );
     }
 
     #[test]

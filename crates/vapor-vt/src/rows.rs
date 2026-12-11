@@ -83,6 +83,14 @@ pub(crate) fn starts_with_ci(text: &str, prefix: &str) -> bool {
         .is_some_and(|start| start.eq_ignore_ascii_case(prefix.as_bytes()))
 }
 
+/// Whether `text` ends with `suffix`, ignoring ASCII case. Allocation-free.
+pub(crate) fn ends_with_ci(text: &str, suffix: &str) -> bool {
+    text.len()
+        .checked_sub(suffix.len())
+        .filter(|&start| text.is_char_boundary(start))
+        .is_some_and(|start| text.as_bytes()[start..].eq_ignore_ascii_case(suffix.as_bytes()))
+}
+
 /// A row without the vertical edges of a box drawn around it.
 pub(crate) fn strip_box_frame(line: &str) -> &str {
     let mut s = line.trim();
@@ -242,6 +250,14 @@ mod tests {
         assert!(!starts_with_ci("GP", "gpt-"));
         // A prefix that would end inside a multi-byte character is not a match.
         assert!(!starts_with_ci("gp…", "gpt-"));
+        assert!(ends_with_ci(
+            "Enter to confirm · Esc to cancel",
+            "enter to confirm · esc to cancel"
+        ));
+        assert!(ends_with_ci("Enter to confirm · Esc to cancel", "cancel"));
+        assert!(!ends_with_ci("Enter to confirm · Esc to cancel", "esc"));
+        // A suffix that would start inside a multi-byte character is not a match.
+        assert!(!ends_with_ci("a·b", "b·b"));
     }
 
     #[test]

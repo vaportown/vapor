@@ -25,7 +25,7 @@
 
 use crate::classify::ProviderKind;
 use crate::folder_question::FolderStep;
-use crate::rows::{indent, reach};
+use crate::rows::{ends_with_ci, indent, reach, starts_with_ci};
 use crate::screen::VtScreen;
 
 /// What a client asked permission to do.
@@ -563,8 +563,8 @@ fn claude_mcp_tool(detail: &str, outside: &[String]) -> Option<McpTool> {
 fn claude(rows: &[&str], cols: usize) -> Option<ApprovalRequest> {
     let (&hint, above) = rows.split_last()?;
     let hint = hint.trim();
-    if !hint.ends_with("Esc to cancel")
-        || !(hint.starts_with("Enter to confirm") || hint.starts_with("Tab to amend"))
+    if !ends_with_ci(hint, "Esc to cancel")
+        || !(starts_with_ci(hint, "Enter to confirm") || starts_with_ci(hint, "Tab to amend"))
     {
         return None;
     }
@@ -1669,6 +1669,22 @@ mod tests {
         );
         assert_eq!((request.selected, request.choice_count), (0, 3));
         assert_eq!(request.next_step(), FolderStep::Confirm);
+    }
+
+    #[test]
+    fn claude_command_reads_lowercase_key_hints() {
+        let mut tab_rows = lines(&CLAUDE_BASH);
+        *tab_rows.last_mut().unwrap() =
+            " tab to amend · ctrl+x r to report unwanted prompt · esc to cancel".into();
+        let request = read_approval_request_lines(ProviderKind::ClaudeCode, &tab_rows, 120)
+            .expect("lowercase tab hint");
+        assert_eq!(request.kind, ApprovalKind::Command);
+
+        let mut enter_rows = lines(&CLAUDE_BASH);
+        *enter_rows.last_mut().unwrap() = " enter to confirm · esc to cancel".into();
+        let request = read_approval_request_lines(ProviderKind::ClaudeCode, &enter_rows, 120)
+            .expect("lowercase enter hint");
+        assert_eq!(request.kind, ApprovalKind::Command);
     }
 
     /// A Claude Code Bash dialog whose box holds `command`, row by row.
