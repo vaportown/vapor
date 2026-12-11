@@ -1428,8 +1428,11 @@ mod unix_e2e {
         let captured = run_blocked_handoff(&dir, ProviderKind::Claude, ANSWER_STEP, None, sink);
         let events = events.lock().unwrap();
         let statuses = handoff_statuses(&events);
+        // The replacement's limit walks the pool again; with no harness left the session
+        // reports the limit, or the paid choices if it reported them first.
         assert!(
-            matches!(statuses.as_slice(), [(SessionActivity::NeedsYou, Some(message))] if message.contains("paid usage")),
+            matches!(statuses.first(), Some((SessionActivity::NeedsYou, Some(message)))
+                if message.contains("paid usage") || message.contains("limit reached")),
             "status after the swap: {statuses:?}"
         );
         let bundle = fs::read_dir(dir.join("handoffs"))
@@ -1449,13 +1452,26 @@ mod unix_e2e {
             .lines()
             .find(|line| line.contains("AFTER_MENU="))
             .unwrap_or_else(|| panic!("the mock never reported:\n{captured}"));
+        // With no other harness left, the session parks and moves the pointer toward the
+        // choice to wait here: Down, then Enter on it. Never a key toward a paid choice.
         assert!(
-            after.contains("AFTER_MENU=[]"),
-            "a key reached the usage-credits menu: {after}"
+            [
+                "AFTER_MENU=[]",
+                "AFTER_MENU=[1b5b42]",
+                "AFTER_MENU=[1b5b420d]"
+            ]
+            .iter()
+            .any(|keys| after.contains(keys)),
+            "a key other than the way to the wait choice reached the menu: {after}"
         );
-        let blocked =
-            vapor_vt::encode_osc_7501(vapor_vt::ProgramStatus::Blocked, statuses[0].1.unwrap());
-        assert!(captured.contains(&blocked));
+        if statuses[0]
+            .1
+            .is_some_and(|message| message.contains("paid usage"))
+        {
+            let blocked =
+                vapor_vt::encode_osc_7501(vapor_vt::ProgramStatus::Blocked, statuses[0].1.unwrap());
+            assert!(captured.contains(&blocked));
+        }
         let before_exit = captured.split("AFTER_MENU=").next().unwrap();
         let last_status = before_exit.rsplit("\x1b]7501;").next().unwrap();
         assert!(
@@ -1661,14 +1677,23 @@ mod unix_e2e {
         let captured = run_blocked_handoff(&dir, provider, step, None, sink);
         let events = events.lock().unwrap();
         let statuses = handoff_statuses(&events);
+        // A limit on the replacement walks the pool again even though its handoff was held
+        // back: a limit always rotates. Any other reply leaves the session where it is.
+        let limited = reason == "usage reset" || reason == "usage limit";
         assert_eq!(
             events
                 .iter()
                 .filter(|e| matches!(e, PoolEvent::LimitHit { .. }))
                 .count(),
-            1,
-            "repeated rotation while the handoff was blocked"
+            if limited { 2 } else { 1 },
+            "walks of the pool"
         );
+        if limited {
+            assert!(
+                captured.contains("No harness has capacity"),
+                "the session did not say it waits: {captured}"
+            );
+        }
         assert!(
             matches!(statuses.first(), Some((SessionActivity::NeedsYou, Some(message))) if message.contains(reason)),
             "{statuses:?}"
@@ -3899,6 +3924,271 @@ mod unix_e2e {
         }
     }
 
+    /// The limit menu as Claude Code 2.1.341 draws it at a weekly limit with no known reset
+    /// time, with the pointer on choice `pointer` (from one).
+    fn weekly_limit_menu(pointer: usize) -> String {
+        let choices = [
+            "Stop and wait for limit to reset",
+            "Wait here, then continue automatically when the limit resets",
+            "Add funds to continue with usage credits",
+        ];
+        let rows = choices
+            .iter()
+            .enumerate()
+            .map(|(i, label)| {
+                let mark = if i + 1 == pointer { "❯" } else { " " };
+                format!(" {mark} {}. {label}", i + 1)
+            })
+            .collect::<Vec<_>>()
+            .join("\r\n");
+        format!(
+            "\x1b[2J\x1b[H You've hit your weekly limit · What do you want to do?\r\n\r\n{rows}\r\n\r\n Enter to confirm · Esc to cancel"
+        )
+    }
+
+    fn real_pty_limit_menu_yields_to_input_before_a_replacement_is_tried() {
+        limit_menu_yields_to_input(false);
+    }
+
+    fn real_pty_limit_menu_yields_to_input_during_a_split_redraw() {
+        limit_menu_yields_to_input(true);
+    }
+
+    fn limit_menu_yields_to_input(split: bool) {
+        let dir = unique_temp_dir("limit-input");
+        let menu = weekly_limit_menu(2);
+        let (first, rest) = if split {
+            menu.split_once("Enter to confirm").unwrap()
+        } else {
+            (menu.as_str(), "")
+        };
+        let menu = frame_file(&dir, "limit", first);
+        let rest = frame_file(
+            &dir,
+            "limit-rest",
+            &if split {
+                format!("Enter to confirm{rest}")
+            } else {
+                rest.to_string()
+            },
+        );
+        let received = dir.join("received");
+        let script = dir.join("claude.sh");
+        write_executable_script(
+            &script,
+            &format!(
+                "#!/bin/sh\n{WATCHDOG}\nstty raw -echo min 0 time 5\ncat '{menu}'\n\
+                 key=$(dd bs=3 count=1 2>/dev/null)\n\
+                 [ \"$key\" = \"$(printf '\\033[B')\" ] || exit 2\n\
+                 : > '{received}'\ncat '{rest}'\n\
+                 extra=$(dd bs=1 count=1 2>/dev/null | od -An -tx1)\n\
+                 if [ -n \"$extra\" ]; then printf 'UNEXPECTED_KEY=%s\\r\\n' \"$extra\"; exit 3; fi\n",
+                received = received.display(),
+            ),
+        );
+        let store = LocalPoolStore::in_memory();
+        store
+            .upsert_account(make_claude_account("claude:a", "Account A", &dir))
+            .unwrap();
+        let mut config = RunnerConfig::new(ProviderKind::Claude, dir.to_string_lossy().as_ref());
+        config.session_id = SessionId("e2e-limit-input".into());
+        config.pace = fast_pace();
+        config.handoff_dir = dir.join("handoffs");
+        let (host_tx, host_rx) = std::sync::mpsc::channel();
+        let host = SharedBuf::default();
+        let input = split.then(|| {
+            let host = host.clone();
+            let host_tx = host_tx.clone();
+            std::thread::spawn(move || {
+                let deadline = std::time::Instant::now() + Duration::from_secs(2);
+                while !host.as_string().contains("Add funds to continue") {
+                    assert!(std::time::Instant::now() < deadline, "menu was not exposed");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                host_tx.send(b"\x1b[B".to_vec()).unwrap();
+            })
+        });
+        let result = PtySessionRunner::new(config, store)
+            .with_spawn_customizer(move |_, mut spec| {
+                spec.program = script.to_string_lossy().into_owned();
+                spec
+            })
+            .with_event_callback(move |event| {
+                if !split && matches!(event, PoolEvent::LimitHit { .. }) && !received.exists() {
+                    host_tx.send(b"\x1b[B".to_vec()).unwrap();
+                    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+                    while !received.exists() {
+                        assert!(
+                            std::time::Instant::now() < deadline,
+                            "client did not read input"
+                        );
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                }
+            })
+            .run_with_writer(host.clone(), Some(host_rx))
+            .unwrap();
+        if let Some(input) = input {
+            input.join().unwrap();
+        }
+        assert_eq!(result.exit_code, 0, "captured:\n{}", host.as_string());
+    }
+
+    /// With every harness at its limit, the session answers Claude's menu with its choice
+    /// to wait here (never the paid one), waits, and walks the pool again when a limit it
+    /// saw lifts, moving to the harness that has room by then.
+    fn real_pty_waits_at_the_limit_and_moves_when_a_harness_resets() {
+        let dir = unique_temp_dir("park");
+        let store = LocalPoolStore::in_memory();
+        for (id, label) in [("a", "Account A"), ("b", "Account B")] {
+            let cfg = dir.join(format!("cfg-{id}"));
+            fs::create_dir_all(&cfg).unwrap();
+            store
+                .upsert_account(make_claude_account(&format!("claude:{id}"), label, &cfg))
+                .unwrap();
+        }
+        let first = frame_file(&dir, "menu-1", &weekly_limit_menu(1));
+        let second = frame_file(&dir, "menu-2", &weekly_limit_menu(2));
+        let waiting = frame_file(&dir, "waiting", samples::CLAUDE_LIMIT_WAIT);
+        let idle = frame_file(&dir, "idle", samples::CLAUDE_IDLE);
+        let menu = frame_file(&dir, "limit", samples::CLAUDE_LIMIT_MENU);
+        let launched = dir.join("b-launched");
+        let script_a = dir.join("mock_claude_a.sh");
+        // A walks through the menu as Claude does: Down moves the pointer, Enter on the
+        // wait choice starts the client's own wait. Any other key fails the test.
+        write_executable_script(
+            &script_a,
+            &format!(
+                "#!/bin/sh\n{WATCHDOG}\nstty raw -echo\ncat '{first}'\n\
+                 key=$(dd bs=3 count=1 2>/dev/null)\n\
+                 [ \"$key\" = \"$(printf '\\033[B')\" ] || {{ printf 'BAD_KEY_1'; exit 5; }}\n\
+                 cat '{second}'\n\
+                 key=$(dd bs=1 count=1 2>/dev/null)\n\
+                 [ \"$key\" = \"$(printf '\\r')\" ] || {{ printf 'BAD_KEY_2'; exit 6; }}\n\
+                 printf '\\033]0;CHOSE_WAIT\\007'\ncat '{waiting}'\nsleep 30\n"
+            ),
+        );
+        // B is at its limit when first launched, and has room the next time.
+        let script_b = dir.join("mock_claude_b.sh");
+        write_executable_script(
+            &script_b,
+            &format!(
+                "#!/bin/sh\n{WATCHDOG}\n\
+                 if [ ! -e '{launched}' ]; then : > '{launched}'; cat '{menu}'; sleep 30; fi\n\
+                 stty -echo\ncat '{idle}'\nIFS= read -r line\n\
+                 printf '\\033[2J\\033[HRECEIVED_HANDOFF\\r\\n'\nexit 0\n",
+                launched = launched.display(),
+            ),
+        );
+        let mut config = RunnerConfig::new(ProviderKind::Claude, dir.to_string_lossy().as_ref());
+        config.session_id = SessionId("e2e-park-1".to_string());
+        config.pace = fast_pace();
+        // The limits Vapor saw lift after a second (no meter names a reset here).
+        config.pace.rewalk_unknown = Duration::from_millis(300);
+        config.pace.rewalk_floor = Duration::from_millis(300);
+        config.pace.rewalk_ceiling = Duration::from_millis(1500);
+        config.handoff_dir = dir.join("handoffs");
+        let (a, b) = (
+            script_a.to_string_lossy().into_owned(),
+            script_b.to_string_lossy().into_owned(),
+        );
+        let host_out = SharedBuf::default();
+        let outcome = PtySessionRunner::new(config, store)
+            .with_spawn_customizer(move |account, mut spec| {
+                spec.program = if account.id.0 == "claude:a" {
+                    a.clone()
+                } else {
+                    b.clone()
+                };
+                spec
+            })
+            .run_with_writer(host_out.clone(), None)
+            .expect("session should run");
+        let captured = host_out.as_string();
+        assert!(!captured.contains("BAD_KEY"), "captured:\n{captured}");
+        assert!(captured.contains("CHOSE_WAIT"), "captured:\n{captured}");
+        assert!(
+            captured.contains("No harness has capacity"),
+            "captured:\n{captured}"
+        );
+        assert_eq!(outcome.exit_code, 0, "captured:\n{captured}");
+        assert_eq!(outcome.active_account_id, AccountId("claude:b".to_string()));
+        assert!(
+            captured.contains("RECEIVED_HANDOFF"),
+            "captured:\n{captured}"
+        );
+    }
+
+    /// When no Claude harness has room, a Codex harness takes the session: its client gets
+    /// the handoff, and none of the Claude client's options or model.
+    fn real_pty_hands_a_claude_session_to_codex_when_no_claude_harness_has_room() {
+        let dir = unique_temp_dir("cross-provider");
+        let store = LocalPoolStore::in_memory();
+        let cfg_a = dir.join("cfg-a");
+        let cfg_b = dir.join("cfg-b");
+        fs::create_dir_all(&cfg_a).unwrap();
+        fs::create_dir_all(&cfg_b).unwrap();
+        store
+            .upsert_account(make_claude_account("claude:a", "Account A", &cfg_a))
+            .unwrap();
+        let mut codex = make_claude_account("codex:b", "Codex B", &cfg_b);
+        codex.provider = ProviderKind::Codex;
+        store.upsert_account(codex).unwrap();
+        let limit = frame_file(&dir, "limit", samples::CLAUDE_LIMIT_MENU);
+        let idle = frame_file(&dir, "idle", samples::CODEX_IDLE);
+        let argv = dir.join("codex-argv");
+        let script_a = dir.join("mock_claude_a.sh");
+        write_executable_script(&script_a, &format!("#!/bin/sh\ncat '{limit}'\nsleep 30\n"));
+        let script_b = dir.join("mock_codex_b.sh");
+        write_executable_script(
+            &script_b,
+            &format!(
+                "#!/bin/sh\n{WATCHDOG}\nprintf '%s\\n' \"$@\" > '{argv}'\n\
+                 stty raw -echo\ncat '{idle}'\n{READ_HANDOFF}\n{READ_ENTER}\n\
+                 printf '\\033[2J\\033[HCODEX_RECEIVED_HANDOFF\\r\\n'\nexit 0\n",
+                argv = argv.display(),
+            ),
+        );
+        let mut config = RunnerConfig::new(ProviderKind::Claude, dir.to_string_lossy().as_ref());
+        config.session_id = SessionId("e2e-cross-provider-1".to_string());
+        config.pace = fast_pace();
+        config.handoff_dir = dir.join("handoffs");
+        config.model = Some("opus".to_string());
+        config.extra_args = vec!["--permission-mode".to_string(), "plan".to_string()];
+        config.primer = false;
+        let (a, b) = (
+            script_a.to_string_lossy().into_owned(),
+            script_b.to_string_lossy().into_owned(),
+        );
+        let host_out = SharedBuf::default();
+        let outcome = PtySessionRunner::new(config, store)
+            .with_spawn_customizer(move |account, mut spec| {
+                spec.program = if account.provider == ProviderKind::Codex {
+                    b.clone()
+                } else {
+                    a.clone()
+                };
+                spec
+            })
+            .run_with_writer(host_out.clone(), None)
+            .expect("session should run");
+        let captured = host_out.as_string();
+        assert_eq!(outcome.exit_code, 0, "captured:\n{captured}");
+        assert_eq!(outcome.active_provider, ProviderKind::Codex);
+        assert_eq!(outcome.active_account_id, AccountId("codex:b".to_string()));
+        assert!(
+            captured.contains("CODEX_RECEIVED_HANDOFF"),
+            "captured:\n{captured}"
+        );
+        let args = fs::read_to_string(&argv).unwrap();
+        assert!(
+            !args.contains("opus") && !args.contains("--permission-mode"),
+            "Claude's options reached Codex: {args:?}"
+        );
+        let receipt = &outcome.handoff_receipts[0];
+        assert_eq!(receipt.to_provider, ProviderKind::Codex);
+    }
+
     /// Every test in the timed run. The harness at the top refuses to run while a
     /// `real_pty_` function here is missing from this list and from `LONG_RUN`. It starts the tests in this
     /// order, so the list runs from slowest to fastest: a long test started last would
@@ -3919,6 +4209,7 @@ mod unix_e2e {
         real_pty_presses_an_approved_request_while_the_client_redraws_nothing,
         real_pty_redeems_one_reset_when_the_refusal_is_redrawn_in_pieces,
         real_pty_ends_a_walk_when_the_pool_offers_a_tried_harness_again,
+        real_pty_hands_a_claude_session_to_codex_when_no_claude_harness_has_room,
     ];
 
     /// Tests the timed run leaves out, as libtest leaves out an ignored test. The first
@@ -3937,6 +4228,9 @@ mod unix_e2e {
         real_pty_inbox_types_a_queued_message_at_the_empty_prompt_and_not_into_a_menu,
         real_pty_rotation_withholds_enter_while_the_replacement_is_redrawing,
         real_pty_inbox_sends_no_enter_into_a_dialog_drawn_over_the_typed_message,
+        real_pty_waits_at_the_limit_and_moves_when_a_harness_resets,
+        real_pty_limit_menu_yields_to_input_before_a_replacement_is_tried,
+        real_pty_limit_menu_yields_to_input_during_a_split_redraw,
         // About 0.7 to 1.1 s each; together about half of the timed run's PTY waiting:
         // each holds a slot through several settle windows or a full rotation.
         real_pty_rotation_passes_over_a_replacement_that_never_reaches_its_prompt,
