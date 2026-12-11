@@ -112,12 +112,13 @@ pub(crate) async fn admit(
 ) -> Result<(Vec<ModelFamily>, ProviderKind), DispatchError> {
     let home = state.effective_home_dir();
     let prefs = scoped.map(|s| s.preferences.clone());
+    let now = DaemonState::now_secs();
     let accounts = state
         .snapshot()
         .await
         .accounts
         .into_iter()
-        .filter(|a| crate::trail::local_ready(a, state.host_id()))
+        .filter(|a| crate::trail::local_ready(a, state.host_id(), now))
         .collect::<Vec<_>>();
     let policy = state.policy().clone();
     let unavailable = || DispatchError::BadRequest(NO_ELIGIBLE_MODEL.into());

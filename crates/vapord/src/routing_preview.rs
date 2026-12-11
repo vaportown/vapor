@@ -101,12 +101,13 @@ async fn preview(State(state): State<DaemonState>, Json(request): Json<Preview>)
         .await
         .map_err(|_| (StatusCode::BAD_REQUEST, "Select a project on this host"))?;
     let host = state.host_id();
+    let now = DaemonState::now_secs();
     let accounts: Vec<_> = state
         .snapshot()
         .await
         .accounts
         .into_iter()
-        .filter(|a| crate::trail::local_ready(a, host))
+        .filter(|a| crate::trail::local_ready(a, host, now))
         .collect();
     let (routes, _) = state
         .model_routes(cwd, request.work_class, accounts, false)

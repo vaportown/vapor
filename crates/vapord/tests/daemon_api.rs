@@ -2817,6 +2817,12 @@ async fn ordinary_dispatch_records_work_class_unless_a_provider_is_pinned() {
             Some(provider_rule),
             Pin(Codex),
         ),
+        (
+            "Review the architecture",
+            Some(ProviderKind::Claude),
+            Some(provider_rule),
+            Pin(ProviderKind::Claude),
+        ),
         ("Polish the headline", None, Some(pane_rule), Class("taste")),
         ("Draft release notes", None, Some(default), Pin(Antigravity)),
     ] {
@@ -2831,6 +2837,11 @@ async fn ordinary_dispatch_records_work_class_unless_a_provider_is_pinned() {
             .await
             .unwrap()
             .task;
+        assert_eq!(
+            task.facets.get("vapor.initial_provider"),
+            provider.as_ref().map(|_| &serde_json::Value::Bool(true)),
+        );
+        assert_eq!(task.facets["vapor.native_auto_review"], true);
         if prompt == "Polish the headline" {
             assert_eq!(task.title, "editorial-review");
         }
@@ -2916,7 +2927,7 @@ set_provider = "codex"
         prompt: "@vapor apply database migration".to_string(),
         project: None,
         cwd: None,
-        provider: Some(ProviderKind::Claude),
+        provider: None,
     };
     let (status, body) = http_request(
         addr,
@@ -2999,7 +3010,7 @@ timeout_secs = 5
         Some("smart-router")
     );
 
-    // POST /v1/dispatch applies the plugin's overrides.
+    // POST /v1/dispatch applies placement overrides and honors the explicit provider.
     let req = DispatchRequest {
         host_id: None,
         prompt: "@vapor fix ci lint errors".to_string(),
@@ -3017,7 +3028,7 @@ timeout_secs = 5
     assert_eq!(status, 200);
     let resp: DispatchResponse = serde_json::from_str(&body).expect("parse dispatch");
     assert_eq!(resp.task.title, "plugin-pane");
-    assert_eq!(resp.task.provider, ProviderKind::Codex);
+    assert_eq!(resp.task.provider, ProviderKind::Claude);
     assert_eq!(resp.task.cwd, alt_repo.to_string_lossy());
     assert_eq!(resp.task.headline, "Launching in ops/canary");
 

@@ -685,7 +685,19 @@ pub(crate) fn local_subscription(spec: &vapor_core::SpawnSpec, kind: ProviderKin
     }
     // A queued prompt follows "--". It can contain arbitrary prose. The primer is the
     // same in every launch, so it does not change what the launch is billed as.
-    let options = vapor_providers::primer::launch_options(kind, &spec.argv);
+    let mut options = vapor_providers::primer::launch_options(kind, &spec.argv);
+    if kind == ProviderKind::Codex {
+        // The automatic reviewer changes permission handling, not billing.
+        // The adapter may prepend the model before the generated permission options.
+        let start = match options.as_slice() {
+            ["--model" | "-m", _, ..] => 2,
+            _ => 0,
+        };
+        let reviewer = &crate::approvals::CODEX_AUTO_REVIEW_ARGS;
+        if options[start..].starts_with(reviewer) {
+            options.drain(start..start + reviewer.len());
+        }
+    }
     let mut args = options.iter().copied();
     if vapor_providers::mission_routing::metered_options(kind, args.clone()) {
         return true;
@@ -896,6 +908,42 @@ mod tests {
         assert!(!codex_subscription_rollout(&path, "another-id"));
         drop(f);
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn native_codex_review_preserves_subscription_evidence() {
+        let kind = ProviderKind::Codex;
+        for (model_args, effort) in [
+            (&[][..], &[][..]),
+            (
+                &["--model", "gpt-6.2-astra"][..],
+                &["-c", r#"model_reasoning_effort="ultra""#][..],
+            ),
+        ] {
+            let spec = |options: &[&str]| vapor_core::SpawnSpec {
+                program: "codex".into(),
+                argv: model_args
+                    .iter()
+                    .chain(options)
+                    .chain(effort)
+                    .map(|arg| (*arg).into())
+                    .collect(),
+                env: vec![],
+                cwd: "/fixture".into(),
+                initial_prompt_via_queue: true,
+            };
+            let reviewed = spec(&crate::approvals::CODEX_AUTO_REVIEW_ARGS);
+            assert_eq!(
+                local_subscription(&reviewed, kind),
+                local_subscription(&spec(&[]), kind)
+            );
+
+            let mut custom_billing = reviewed;
+            custom_billing
+                .argv
+                .extend(["-c".into(), r#"model_provider="other""#.into()]);
+            assert!(!local_subscription(&custom_billing, kind));
+        }
     }
 
     /// The primer does not change what a launch is billed as, for the launch shapes

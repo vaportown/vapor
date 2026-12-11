@@ -2195,6 +2195,10 @@ async fn run_provider(
         config.initial_prompt = Some(prompt);
     } else if let Some(tid) = task_id {
         let task = client.get_task(tid).await?;
+        config.pin_initial_provider =
+            task.facets.get("vapor.initial_provider") == Some(&serde_json::Value::Bool(true));
+        config.native_auto_review =
+            task.facets.get("vapor.native_auto_review") == Some(&serde_json::Value::Bool(true));
         if launch == SessionLaunch::SelectedModel
             && (task.provider != provider
                 || task
@@ -2287,6 +2291,7 @@ async fn run_provider(
     }
     if let Some(mode) = autopilot.approvals {
         approvals.mode = mode;
+        config.native_auto_review = mode == crate::approvals::ApprovalMode::Auto;
     }
     config.approvals = approvals;
 
