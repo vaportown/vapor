@@ -12,13 +12,15 @@ use axum::{
         ConnectInfo, DefaultBodyLimit, Request, State,
         ws::{Message, WebSocket, WebSocketUpgrade},
     },
-    http::{HeaderMap, StatusCode, header},
+    http::{HeaderMap, StatusCode, Uri, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
 use futures_util::{SinkExt, StreamExt};
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use serde::{Serialize, de::DeserializeOwned};
+use serde_json::value::RawValue;
+use std::{sync::Arc, time::Duration};
 use tokio::sync::Semaphore;
 use vapor_proto::session_views::*;
 use vapor_store::VaporStore;
@@ -30,11 +32,11 @@ static READS: Semaphore = Semaphore::const_new(32);
 
 pub(crate) fn management(state: DaemonState) -> Router<DaemonState> {
     Router::new()
-        .route("/session-views/create", post(create))
-        .route("/session-views/prepare", post(prepare))
-        .route("/session-views/admit", post(admit))
-        .route("/session-views/forget", post(forget))
-        .route("/session-views/revoke", post(revoke))
+        .route("/session-views/create", post(manage))
+        .route("/session-views/prepare", post(manage))
+        .route("/session-views/admit", post(manage))
+        .route("/session-views/forget", post(manage))
+        .route("/session-views/revoke", post(manage))
         .layer(DefaultBodyLimit::max(8192))
         .route_layer(middleware::from_fn_with_state(state, person))
 }
@@ -73,67 +75,79 @@ async fn store<T: Send + 'static>(
     .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
     .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
 }
-fn host(state: &DaemonState, requested: &str) -> Result<(), Error> {
-    if state.host_id().0 == requested {
-        Ok(())
-    } else {
-        Err(StatusCode::NOT_FOUND)
-    }
+// All five person operations share the bounded JSON extractor, blocking job and HTTP
+// handler. Keep the original JSON bytes so typed decoding still rejects duplicate fields.
+async fn manage(
+    State(state): State<DaemonState>,
+    uri: Uri,
+    Json(body): Json<Box<RawValue>>,
+) -> Result<Response, Error> {
+    crate::blocking::run(move || {
+        let database = |host: &str| {
+            if host != state.host_id().0 {
+                return Err(StatusCode::NOT_FOUND);
+            }
+            state
+                .vapor_store()
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+        };
+        match uri.path().rsplit('/').next() {
+            Some("create") => {
+                let d: CreateSessionView = decode(&body)?;
+                let value = database(&d.host_id)?.create_session_view(&d);
+                reply(value, StatusCode::BAD_REQUEST)
+            }
+            Some("prepare") => {
+                let d: PrepareSessionView = decode(&body)?;
+                let db = database(&d.host_id)?;
+                let value =
+                    state.with_forum_quote_check(|check| db.prepare_session_view(&d, check));
+                reply(value, StatusCode::NOT_FOUND)
+            }
+            Some("admit") => {
+                let d: AdmitSessionView = decode(&body)?;
+                let db = database(&d.host_id)?;
+                let applied = state
+                    .with_forum_quote_check(|check| db.admit_session_view(&d, check))
+                    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+                if !applied {
+                    return Err(StatusCode::CONFLICT);
+                }
+                Ok(Json(SessionViewApplied { applied }).into_response())
+            }
+            Some("forget") => {
+                let d: ForgetSessionViewRow = decode(&body)?;
+                let applied = database(&d.host_id)?
+                    .forget_session_view_row(&d)
+                    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+                Ok(Json(SessionViewApplied { applied }).into_response())
+            }
+            Some("revoke") => {
+                let d: RevokeSessionView = decode(&body)?;
+                let applied = database(&d.host_id)?
+                    .revoke_session_view(&d)
+                    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+                Ok(Json(SessionViewApplied { applied }).into_response())
+            }
+            _ => Err(StatusCode::NOT_FOUND),
+        }
+    })
+    .await
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
 }
 
-async fn create(
-    State(state): State<DaemonState>,
-    Json(d): Json<CreateSessionView>,
-) -> Result<Json<SessionViewProfile>, Error> {
-    host(&state, &d.host_id)?;
-    store(state, move |_, db| db.create_session_view(&d))
-        .await?
-        .map(Json)
-        .ok_or(StatusCode::BAD_REQUEST)
+fn decode<T: DeserializeOwned>(body: &RawValue) -> Result<T, Error> {
+    serde_json::from_str(body.get()).map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)
 }
-async fn prepare(
-    State(state): State<DaemonState>,
-    Json(d): Json<PrepareSessionView>,
-) -> Result<Json<PreparedSessionView>, Error> {
-    host(&state, &d.host_id)?;
-    store(state, move |state, db| {
-        state.with_forum_quote_check(|check| db.prepare_session_view(&d, check))
-    })
-    .await?
-    .map(Json)
-    .ok_or(StatusCode::NOT_FOUND)
-}
-async fn admit(
-    State(state): State<DaemonState>,
-    Json(d): Json<AdmitSessionView>,
-) -> Result<Json<SessionViewApplied>, Error> {
-    host(&state, &d.host_id)?;
-    if !store(state, move |state, db| {
-        state.with_forum_quote_check(|check| db.admit_session_view(&d, check))
-    })
-    .await?
-    {
-        return Err(StatusCode::CONFLICT);
-    }
-    Ok(Json(SessionViewApplied { applied: true }))
-}
-async fn forget(
-    State(state): State<DaemonState>,
-    Json(d): Json<ForgetSessionViewRow>,
-) -> Result<Json<SessionViewApplied>, Error> {
-    host(&state, &d.host_id)?;
-    Ok(Json(SessionViewApplied {
-        applied: store(state, move |_, db| db.forget_session_view_row(&d)).await?,
-    }))
-}
-async fn revoke(
-    State(state): State<DaemonState>,
-    Json(d): Json<RevokeSessionView>,
-) -> Result<Json<SessionViewApplied>, Error> {
-    host(&state, &d.host_id)?;
-    Ok(Json(SessionViewApplied {
-        applied: store(state, move |_, db| db.revoke_session_view(&d)).await?,
-    }))
+
+fn reply<T: Serialize>(
+    value: Result<Option<T>, String>,
+    missing: Error,
+) -> Result<Response, Error> {
+    let value = value
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+        .ok_or(missing)?;
+    Ok(Json(value).into_response())
 }
 
 pub(crate) fn readers(rule: HostRule) -> Router<DaemonState> {
@@ -170,18 +184,28 @@ async fn current(
     state: &DaemonState,
     token: &Arc<str>,
     request: SessionViewRequest,
+    confirm_cursor: bool,
 ) -> Result<SessionViewResult, Error> {
     if request.host_id != state.host_id().0 {
         return Ok(SessionViewResult::Unavailable);
     }
     let token = token.clone();
     store(state.clone(), move |state, db| {
-        state.with_forum_quote_check(|check| db.read_session_view(&request, &token, check))
+        state.with_forum_quote_check(|check| {
+            let page = db.read_session_view(&request, &token, check)?;
+            if confirm_cursor
+                && let SessionViewResult::Snapshot { cursor, .. } = &page
+                && !db.session_view_cursor_current(&request, &token, cursor)?
+            {
+                return Err("view changed before delivery".into());
+            }
+            Ok(page)
+        })
     })
     .await
 }
-/// A completed store read may have been delayed on the blocking executor. Retire it if
-/// today's grant, view generation, or returnable labels no longer permit this frame.
+/// A completed store read may have been delayed on the blocking executor. Re-read the
+/// whole bounded set under current label policy before the final cursor/authority check.
 async fn confirm(
     state: &DaemonState,
     token: &Arc<str>,
@@ -191,28 +215,14 @@ async fn confirm(
     if candidate == SessionViewResult::Unavailable {
         return Ok(candidate);
     }
-    let key = request.clone();
-    let auth = token.clone();
-    store(state.clone(), move |state, db| {
-        state.with_forum_quote_check(|check| {
-            // Re-read the bounded set under the latest registered-label policy: even the
-            // total may depend on an alias outside the originally returned page.
-            let result = db.read_session_view(&key, &auth, check)?;
-            if let SessionViewResult::Snapshot { cursor, .. } = &result
-                && !db.session_view_cursor_current(&key, &auth, cursor)?
-            {
-                return Err("view changed before delivery".into());
-            }
-            Ok(result)
-        })
-    })
-    .await
+    current(state, token, request.clone(), true).await
 }
 async fn read(
     State(state): State<DaemonState>,
     headers: HeaderMap,
-    Json(request): Json<SessionViewRequest>,
+    Json(body): Json<Box<RawValue>>,
 ) -> Result<Json<SessionViewResult>, Error> {
+    let request: SessionViewRequest = decode(&body)?;
     if !request.valid() {
         return Err(StatusCode::BAD_REQUEST);
     }
@@ -220,7 +230,7 @@ async fn read(
         .try_acquire()
         .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
     let token = Arc::from(credential(&headers).ok_or(StatusCode::UNAUTHORIZED)?);
-    let result = current(&state, &token, request.clone()).await?;
+    let result = current(&state, &token, request.clone(), false).await?;
     Ok(Json(confirm(&state, &token, &request, result).await?))
 }
 async fn upgrade(
@@ -249,6 +259,7 @@ async fn upgrade(
         }))
 }
 struct Subscription {
+    id: String,
     request: SessionViewRequest,
     delivered: Option<String>,
 }
@@ -256,7 +267,6 @@ async fn deliver(
     socket: &mut WebSocket,
     state: &DaemonState,
     token: &Arc<str>,
-    id: &str,
     sub: &mut Subscription,
 ) -> Result<bool, ()> {
     // Flush the previous frame before capturing the next authorized page. There is no
@@ -265,7 +275,7 @@ async fn deliver(
         .await
         .map_err(|_| ())?
         .map_err(|_| ())?;
-    let candidate = current(state, token, sub.request.clone())
+    let candidate = current(state, token, sub.request.clone(), false)
         .await
         .map_err(|_| ())?;
     if matches!(&candidate,SessionViewResult::Snapshot{cursor,..} if sub.delivered.as_ref()==Some(cursor))
@@ -295,7 +305,7 @@ async fn deliver(
         false
     };
     let json = serde_json::to_string(&SessionViewFrame {
-        subscription: id.into(),
+        subscription: sub.id.clone(),
         result,
     })
     .map_err(|_| ())?;
@@ -309,7 +319,7 @@ async fn deliver(
     Ok(alive)
 }
 async fn stream(mut ws: WebSocket, state: DaemonState, token: Arc<str>) {
-    let mut subscribed = BTreeMap::<String, Subscription>::new();
+    let mut subscribed = Vec::<Subscription>::new();
     let mut tick = tokio::time::interval(READ_INTERVAL);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last_interest = tokio::time::Instant::now();
@@ -334,16 +344,16 @@ async fn stream(mut ws: WebSocket, state: DaemonState, token: Arc<str>) {
                     Ok(SessionViewCommand::Subscribe { subscription, request })
                         if identifier(&subscription) && request.valid()
                             && subscribed.len() < MAX_SUBSCRIPTIONS
-                            && !subscribed.contains_key(&subscription) => {
-                        let mut item = Subscription { request, delivered: None };
-                        match deliver(&mut ws, &state, &token, &subscription, &mut item).await {
-                            Ok(true) => { subscribed.insert(subscription, item); }
+                            && !subscribed.iter().any(|s| s.id == subscription) => {
+                        let mut item = Subscription { id: subscription, request, delivered: None };
+                        match deliver(&mut ws, &state, &token, &mut item).await {
+                            Ok(true) => { subscribed.push(item); }
                             Ok(false) => {}
                             Err(()) => break,
                         }
                     }
                     Ok(SessionViewCommand::Unsubscribe { subscription }) if identifier(&subscription) => {
-                        subscribed.remove(&subscription);
+                        subscribed.retain(|s| s.id != subscription);
                     }
                     _ => break,
                 }
@@ -351,15 +361,14 @@ async fn stream(mut ws: WebSocket, state: DaemonState, token: Arc<str>) {
             _ = tick.tick() => {
                 if subscribed.is_empty() && last_interest.elapsed() >= Duration::from_secs(10) { break; }
                 if !subscribed.is_empty() { last_interest = tokio::time::Instant::now(); }
-                let mut withdrawn = Vec::new();
-                for (id, subscription) in &mut subscribed {
-                    match deliver(&mut ws, &state, &token, id, subscription).await {
-                        Ok(true) => {}
-                        Ok(false) => withdrawn.push(id.clone()),
+                let mut index = 0;
+                while let Some(sub) = subscribed.get_mut(index) {
+                    match deliver(&mut ws, &state, &token, sub).await {
+                        Ok(true) => index += 1,
+                        Ok(false) => { subscribed.remove(index); }
                         Err(()) => return,
                     }
                 }
-                for id in withdrawn { subscribed.remove(&id); }
             }
         }
     }
@@ -397,6 +406,80 @@ mod tests {
         let status = response.status();
         let bytes = to_bytes(response.into_body(), 16384).await.unwrap();
         (status, serde_json::from_slice(&bytes).unwrap_or_default())
+    }
+
+    #[tokio::test]
+    async fn management_preserves_the_typed_json_envelope_before_applying_an_operation() {
+        let person = "fixture-person";
+        let state = DaemonState::new(Default::default(), None, None)
+            .with_host_id(HostId("isolated-host".into()));
+        let app = crate::http::router_with_auth(state, Some(person.into()));
+        let create = r#"{"host_id":"isolated-host","project":"p","instance_id":"panel"}"#;
+        let oversized = format!(r#"{{"host_id":"{}"}}"#, "a".repeat(8192));
+        for (path, content_type, body, expected) in [
+            (
+                "create",
+                "application/json; charset=utf-8",
+                create,
+                StatusCode::OK,
+            ),
+            ("create", "text/plain", create, StatusCode::FORBIDDEN),
+            ("create", "application/json", "{", StatusCode::BAD_REQUEST),
+            (
+                "create",
+                "application/json",
+                oversized.as_str(),
+                StatusCode::PAYLOAD_TOO_LARGE,
+            ),
+            (
+                "create",
+                "application/json",
+                r#"{"host_id":"x","host_id":"isolated-host","project":"p","instance_id":"panel"}"#,
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (
+                "create",
+                "application/json",
+                r#"{"host_id":"foreign","project":"p","instance_id":"panel"}"#,
+                StatusCode::NOT_FOUND,
+            ),
+            (
+                "prepare",
+                "application/json",
+                create,
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (
+                "admit",
+                "application/json",
+                create,
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (
+                "forget",
+                "application/json",
+                create,
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (
+                "revoke",
+                "application/json",
+                create,
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+        ] {
+            let request = HttpRequest::post(format!("/v2/session-views/{path}"))
+                .header("host", "localhost")
+                .header("authorization", format!("Bearer {person}"))
+                .header("content-type", content_type)
+                .body(Body::from(body.to_owned()))
+                .unwrap();
+            assert_eq!(
+                app.clone().oneshot(request).await.unwrap().status(),
+                expected,
+                "{path}"
+            );
+        }
     }
 
     #[tokio::test]

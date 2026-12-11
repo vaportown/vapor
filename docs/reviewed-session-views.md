@@ -8,4 +8,6 @@ Each local profile belongs to one host, one grant and one installation of the Se
 
 ## Restoring the host
 
-The host keeps an independent authority stamp beside its store in `vapor.db.session-views`. Normal restarts preserve reviewed views. If only the database or the stamp is restored, a mismatch retires old grants and source receipts before new profiles can be issued. Restoring both files from the same earlier backup can replay a previous grant. During a full host restore, keep the daemon stopped and omit the old stamp so that the restored host requires a new review before it serves these views.
+The host keeps an independent authority stamp beside its store in `vapor.db.session-views`. Normal restarts preserve reviewed views. Restoring only the database or only the stamp invalidates old grants and source receipts if the stamps disagree. Restoring a matching database and witness from the same backup can revive grants withdrawn after that backup. The host cannot detect this coordinated rollback.
+
+During a full restore, stop all processes that open the host database. Restore the product database consistently, including its own SQLite journal files as required. Before reopening Vapor, omit or move aside the restored `vapor.db.session-views` and its SQLite sidecars (`-wal`, `-shm`, or `-journal` if present). On first open the host creates a fresh stamp and discards old grants and live source receipts. The person can review eligible restored rows as saved snapshots. Newly created host sessions can be reviewed as live rows.

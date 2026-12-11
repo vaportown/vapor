@@ -190,7 +190,9 @@ fn database_rollback_and_missing_external_witness_fail_closed_but_clean_restart_
     let p = prepare(&db, &g, "first", SessionViewMode::Live).unwrap();
     assert!(admit(&db, &g, &p));
     drop(db);
+    let witness = dir.join("store.db.session-views");
     let saved_bytes = std::fs::read(&path).unwrap();
+    let saved_witness = std::fs::read(&witness).unwrap();
     let db = VaporStore::open(&path, HOST).unwrap();
     assert_eq!(rows(read(&db, &g, 0, None)).1, [p.row]);
     assert!(
@@ -201,7 +203,7 @@ fn database_rollback_and_missing_external_witness_fail_closed_but_clean_restart_
         .unwrap()
     );
     drop(db);
-    std::fs::write(&path, saved_bytes).unwrap();
+    std::fs::write(&path, &saved_bytes).unwrap();
     let db = VaporStore::open(&path, HOST).unwrap();
     assert_eq!(read(&db, &g, 0, None), SessionViewResult::Unavailable);
     let fresh = grant(&db);
@@ -209,6 +211,21 @@ fn database_rollback_and_missing_external_witness_fail_closed_but_clean_restart_
     std::fs::remove_file(dir.join("store.db.session-views")).unwrap();
     let db = VaporStore::open(&path, HOST).unwrap();
     assert_eq!(read(&db, &fresh, 0, None), SessionViewResult::Unavailable);
+    drop(db);
+    // Restoring the matching older pair is indistinguishable from that installation.
+    // A full restore must exclude the backed-up witness *before* opening the store.
+    std::fs::write(&path, &saved_bytes).unwrap();
+    std::fs::write(&witness, &saved_witness).unwrap();
+    let db = VaporStore::open(&path, HOST).unwrap();
+    assert_eq!(rows(read(&db, &g, 0, None)).1.len(), 1);
+    drop(db);
+
+    std::fs::rename(&witness, dir.join("offline-backup-witness")).unwrap();
+    let db = VaporStore::open(&path, HOST).unwrap();
+    assert_eq!(read(&db, &g, 0, None), SessionViewResult::Unavailable);
+    let new_grant = grant(&db);
+    assert!(prepare(&db, &new_grant, "first", SessionViewMode::Live).is_none());
+    assert!(prepare(&db, &new_grant, "first", SessionViewMode::Saved).is_some());
     drop(db);
     std::fs::remove_dir_all(dir).unwrap();
 }
