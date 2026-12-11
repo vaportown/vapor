@@ -211,14 +211,9 @@ fn ready(
         &[request.grant_id.as_str().into()],
     )?[0]
         .get_u64(0) as usize;
-    if expected == 0
-        || expected > MAX_MEMBERS
-        || p.members != expected
-        || proof(&p.series) != p.preview
-    {
-        return Ok(false);
-    }
-    Ok(true)
+    Ok((1..=MAX_MEMBERS).contains(&expected)
+        && p.members == expected
+        && proof(&p.series) == p.preview)
 }
 
 impl VaporStore {
