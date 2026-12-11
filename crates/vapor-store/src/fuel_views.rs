@@ -24,9 +24,10 @@ const SELECT_VIEW: &str = "SELECT f.start,f.width,f.buckets,f.salt,g.project,f.p
     FROM _vapor_fuel_views f CROSS JOIN _vapor_view_grants g
     WHERE f.id=?1 AND g.id=f.parent AND g.host=?2 AND
     ((?3 IS NOT NULL AND f.receipt=?3) OR (f.receipt IS NULL AND ((?4 IS NOT NULL AND f.credential_hash=?4) OR (?5 AND f.credential_hash IS NULL))))";
-const SOURCES: &str = "SELECT m.id,m.revision,w.reviewed_revision,m.name,m.project_label,r.started,r.actual,s.incarnation
+const SOURCES: &str = "SELECT m.id,m.revision,w.reviewed_revision,m.name,m.project_label,r.started,r.actual,s.incarnation,v.revision
     FROM _vapor_fuel_members w CROSS JOIN _vapor_fuel_views f CROSS JOIN _vapor_view_members m
     CROSS JOIN _vapor_view_sources s CROSS JOIN _vapor_fuel_births b CROSS JOIN mission_runs r
+    LEFT JOIN _vapor_fuel_prices v ON v.task=r.id
     WHERE w.view=?1 AND f.id=w.view AND m.id=w.member AND m.grant_id=f.parent AND m.receipt IS NULL
       AND s.task=m.task AND s.incarnation=m.incarnation AND s.live=1 AND s.project=?2
       AND b.task=s.task AND b.incarnation=s.incarnation AND r.id=b.task AND r.host=?3 AND r.launch_claimed=1
@@ -132,6 +133,9 @@ fn project(
         // Changing row order or status alone does not change the financial source content.
         bin.digest.update(row.get_string(0).as_bytes());
         bin.digest.update(row.get_string(7).as_bytes());
+        if let Some(price_revision) = row.get_opt_string(8) {
+            bin.digest.update(price_revision.as_bytes());
+        }
         match &row.0[6] {
             SqlVal::Int(actual) if *actual >= 0 => {
                 bin.digest.update(&[1]);
@@ -301,15 +305,26 @@ impl VaporStore {
         if normalize_device_hex16(&request.host_id) != db.clock.device_hex16() {
             return Ok(None);
         }
-        db.conn.with_tx(|tx|{
-            if !checked_epoch(tx)? {return Ok(None)}
-            if !tx.query_cached("SELECT 1 FROM _vapor_fuel_paired WHERE view=?1", &[request.grant_id.as_str().into()])?.is_empty() || !ready(tx,request,check)? { return Ok(None); }
-            let mut random=[0;32];
-            SystemRandom::new().fill(&mut random).map_err(|_|"Fuel credential unavailable")?;
-            let credential=format!("vapor-fuel-{}",hex_encode(&random));
-            tx.execute_cached("UPDATE _vapor_fuel_views SET receipt=NULL,preview=NULL,credential_hash=?2 WHERE id=?1",
-               &[request.grant_id.as_str().into(),reader_hash(&credential).into()])?;
-            Ok(Some(FuelViewProfile{version:1,host_id:request.host_id.clone(),grant_id:request.grant_id.clone(),credential}))
+        db.conn.with_tx(|tx| {
+            if !checked_epoch(tx)? {
+                return Ok(None);
+            }
+            let grant = request.grant_id.as_str();
+            let paired = tx.query_cached("SELECT 1 FROM _vapor_fuel_paired WHERE view=?1", &[grant.into()])?;
+            if !paired.is_empty() || !ready(tx,request,check)? {return Ok(None);}
+            let mut random = [0; 32];
+            SystemRandom::new().fill(&mut random).map_err(|_| "Fuel credential unavailable")?;
+            let credential = format!("vapor-fuel-{}", hex_encode(&random));
+            tx.execute_cached(
+                "UPDATE _vapor_fuel_views SET receipt=NULL,preview=NULL,credential_hash=?2 WHERE id=?1",
+                &[grant.into(), reader_hash(&credential).into()],
+            )?;
+            Ok(Some(FuelViewProfile {
+                version: 1,
+                host_id: request.host_id.clone(),
+                grant_id: request.grant_id.clone(),
+                credential,
+            }))
         })
     }
 
@@ -358,9 +373,20 @@ impl VaporStore {
         if normalize_device_hex16(&request.host_id) != db.clock.device_hex16() {
             return Ok(false);
         }
-        db.conn.with_tx(|tx|Ok(checked_epoch(tx)? && tx.execute_cached(
-          "DELETE FROM _vapor_fuel_views WHERE id=?1 AND parent IN (SELECT id FROM _vapor_view_grants WHERE id=_vapor_fuel_views.parent AND host=?2)",
-          &[request.grant_id.as_str().into(),request.host_id.as_str().into()])?==1))
+        db.conn.with_tx(|tx| {
+            if !checked_epoch(tx)? {
+                return Ok(false);
+            }
+            let removed = tx.execute_cached(
+                "DELETE FROM _vapor_fuel_views WHERE id=?1 AND parent IN
+                 (SELECT id FROM _vapor_view_grants WHERE id=_vapor_fuel_views.parent AND host=?2)",
+                &[
+                    request.grant_id.as_str().into(),
+                    request.host_id.as_str().into(),
+                ],
+            )?;
+            Ok(removed == 1)
+        })
     }
 }
 
@@ -384,10 +410,10 @@ pub(super) fn resolve_mark_in_snapshot(
     if !checked_epoch(conn)? {
         return Ok(None);
     }
-    let row=conn.query_cached(
+    let row = conn.query_cached(
             "SELECT f.credential_hash FROM _vapor_fuel_views f JOIN _vapor_view_grants g ON g.id=f.parent
              WHERE f.id=?1 AND g.host=?2 AND g.project=?3 AND f.receipt IS NULL AND f.credential_hash IS NOT NULL",
-            &[reference.grant_id.as_str().into(),reference.host_id.as_str().into(),reference.project.as_str().into()],
+            &[reference.grant_id.as_str().into(), reference.host_id.as_str().into(), reference.project.as_str().into()],
         )?;
     let Some(grant) = row.first() else {
         return Ok(None);
