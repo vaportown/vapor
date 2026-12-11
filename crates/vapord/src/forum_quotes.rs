@@ -14,7 +14,7 @@ use serde::Deserialize;
 use std::sync::Arc;
 use vapor_store::{
     VaporStore,
-    forum_quotes::{QuoteSelection, QuoteSource, QuoteWrite},
+    forum_quotes::{QuoteScope, QuoteSelection, QuoteSource, QuoteWrite},
 };
 
 pub(crate) fn routes(state: DaemonState) -> Router<DaemonState> {
@@ -107,6 +107,7 @@ struct Search {
     q: String,
     before: Option<i64>,
     request_id: Option<String>,
+    origin_session_id: Option<String>,
 }
 async fn search(
     State(state): State<DaemonState>,
@@ -116,12 +117,21 @@ async fn search(
     let host = request.host_id.clone();
     with_store(state, &host, move |state, db| {
         state.with_forum_quote_check(|check| {
-            db.forum_quotes_checked(
+            let scope = match (
+                request.request_id.as_deref(),
+                request.origin_session_id.as_deref(),
+            ) {
+                (None, None) => QuoteScope::Project,
+                (Some(id), None) => QuoteScope::Request(id),
+                (None, Some(id)) => QuoteScope::OriginSession(id),
+                (Some(_), Some(_)) => return Ok(None),
+            };
+            db.scoped_forum_quotes_checked(
                 &request.host_id,
                 &request.project,
                 &request.q,
                 request.before,
-                request.request_id.as_deref(),
+                scope,
                 check,
             )
         })
@@ -189,7 +199,7 @@ mod tests {
         let host = &state.host_id().0;
         let key = "0123456789abcdef0123456789abcdef";
         let mut selection = json!({"request_id":key,"host_id":host,"post_id":post.id,"thread_id":thread.id,"project":"books",
-          "surface":{"view_id":"forum","instance_id":"shipped-forum","revision":1,"component_id":"post-body"},
+          "surface":{"field":{"kind":"session","id":"reading-session"},"view_id":"forum","instance_id":"shipped-forum","revision":1,"component_id":"post-body"},
           "body_sha256":format!("{:x}",Sha256::digest(source)),"start_utf8":2,"end_utf8":7,"comment":"Annotated here"});
         let query = json!({"host_id":host,"project":"books","q":"café"});
         let deletion = json!({"host_id":host,"request_id":key});
@@ -263,6 +273,40 @@ mod tests {
             assert_eq!(value["items"].as_array().unwrap().len(), expected);
             assert_eq!(value["next_before"], Value::Null);
         }
+        let origin =
+            json!({"host_id":host,"project":"books","origin_session_id":"reading-session"});
+        let reply = app
+            .clone()
+            .oneshot(req("search", "owner-fixture", &origin))
+            .await
+            .unwrap();
+        assert_eq!(reply.status(), StatusCode::OK);
+        let page: Value =
+            serde_json::from_slice(&to_bytes(reply.into_body(), 64 * 1024).await.unwrap()).unwrap();
+        assert_eq!(page["items"].as_array().unwrap().len(), 1);
+        for change in [json!({"origin_session_id":""}), json!({"request_id":key})] {
+            let mut invalid = origin.clone();
+            invalid
+                .as_object_mut()
+                .unwrap()
+                .extend(change.as_object().unwrap().clone());
+            assert_eq!(
+                app.clone()
+                    .oneshot(req("search", "owner-fixture", &invalid))
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::BAD_REQUEST
+            );
+        }
+        assert_eq!(
+            app.clone()
+                .oneshot(req("search", &token, &origin))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
         let mut wrong = query.clone();
         wrong["host_id"] = "unknown-host".into();
         assert_eq!(
