@@ -86,6 +86,8 @@ fn actor_io_timeout(method: &str, path: &str) -> Duration {
         ("GET", "/v1/history/prompts") if query.split('&').any(|param| param == "hybrid=true") => {
             Duration::from_secs(70)
         }
+        // PR shepherd sweeps query GitHub for every tracked pull request.
+        ("POST", "/v1/prs/sweep") => Duration::from_secs(60),
         _ => IO_TIMEOUT,
     }
 }
@@ -2264,6 +2266,181 @@ impl VaporClient {
         }
         serde_json::from_slice(&resp.body)
             .map_err(|e| format!("invalid inbox JSON from vapord: {e}"))
+    }
+
+    /// Claims the next inbox message that fits the wrapper's current delivery readiness
+    /// (`GET /v1/sessions/{id}/inbox?readiness=...&supports_btw=...`).
+    pub async fn session_inbox_with_readiness(
+        &self,
+        session: &str,
+        readiness: vapor_proto::SessionDeliveryState,
+        supports_btw: bool,
+    ) -> Result<Option<vapor_proto::InboxMessage>, String> {
+        let Some(ep) = self.endpoint.as_ref().filter(|ep| ep.is_local()) else {
+            return Ok(None);
+        };
+        let path = format!(
+            "{}?readiness={}&supports_btw={supports_btw}",
+            inbox_path(session, None),
+            readiness.as_str()
+        );
+        let resp = self.req_async(ep, "GET", &path, None).await?;
+        if resp.status != 200 {
+            return Err(format!("vapord inbox returned HTTP {}", resp.status));
+        }
+        serde_json::from_slice(&resp.body)
+            .map_err(|e| format!("invalid inbox JSON from vapord: {e}"))
+    }
+
+    /// Sends a courteous message to a running session (`POST /v1/sessions/{id}/messages`).
+    pub async fn send_session_message(
+        &self,
+        session: &str,
+        request: &vapor_proto::SendSessionMessageRequest,
+    ) -> Result<vapor_proto::SendSessionMessageResponse, String> {
+        let ep = self
+            .endpoint
+            .as_ref()
+            .filter(|ep| ep.is_local())
+            .ok_or_else(|| "session messaging requires a local vapord".to_owned())?;
+        let body = serde_json::to_vec(request)
+            .map_err(|e| format!("failed to serialize session message: {e}"))?;
+        let path = format!("/v1/sessions/{}/messages", encode_path_segment(session));
+        let resp = self.req_async(ep, "POST", &path, Some(&body)).await?;
+        if resp.status != 200 {
+            let detail = String::from_utf8_lossy(&resp.body);
+            return Err(format!(
+                "vapord session message returned HTTP {}: {}",
+                resp.status,
+                detail.trim()
+            ));
+        }
+        serde_json::from_slice(&resp.body)
+            .map_err(|e| format!("invalid session message response from vapord: {e}"))
+    }
+
+    /// Replies back to the session that asked a correlated question
+    /// (`POST /v1/messages/{correlation_id}/reply`).
+    pub async fn reply_session_message(
+        &self,
+        correlation_id: &str,
+        request: &vapor_proto::ReplySessionMessageRequest,
+    ) -> Result<vapor_proto::SendSessionMessageResponse, String> {
+        let ep = self
+            .endpoint
+            .as_ref()
+            .filter(|ep| ep.is_local())
+            .ok_or_else(|| "session messaging requires a local vapord".to_owned())?;
+        let body = serde_json::to_vec(request)
+            .map_err(|e| format!("failed to serialize session reply: {e}"))?;
+        let path = format!("/v1/messages/{}/reply", encode_path_segment(correlation_id));
+        let resp = self.req_async(ep, "POST", &path, Some(&body)).await?;
+        if resp.status != 200 {
+            let detail = String::from_utf8_lossy(&resp.body);
+            return Err(format!(
+                "vapord session reply returned HTTP {}: {}",
+                resp.status,
+                detail.trim()
+            ));
+        }
+        serde_json::from_slice(&resp.body)
+            .map_err(|e| format!("invalid session reply response from vapord: {e}"))
+    }
+
+    /// Lists every pull request tracked by the daemon's PR shepherd (`GET /v1/prs`).
+    pub async fn list_tracked_prs(&self) -> Result<Vec<vapor_proto::TrackedPrRecord>, String> {
+        let ep = self
+            .endpoint
+            .as_ref()
+            .filter(|ep| ep.is_local())
+            .ok_or_else(|| "pull request tracking requires a local vapord".to_owned())?;
+        let resp = self.req_async(ep, "GET", "/v1/prs", None).await?;
+        if resp.status != 200 {
+            let detail = String::from_utf8_lossy(&resp.body);
+            return Err(format!(
+                "vapord list prs returned HTTP {}: {}",
+                resp.status,
+                detail.trim()
+            ));
+        }
+        serde_json::from_slice(&resp.body)
+            .map_err(|e| format!("invalid tracked pull requests JSON from vapord: {e}"))
+    }
+
+    /// Registers or updates a tracked pull request (`POST /v1/prs/track`).
+    pub async fn track_pr(
+        &self,
+        request: &vapor_proto::RegisterTrackedPrRequest,
+    ) -> Result<vapor_proto::TrackedPrRecord, String> {
+        let ep = self
+            .endpoint
+            .as_ref()
+            .filter(|ep| ep.is_local())
+            .ok_or_else(|| "pull request tracking requires a local vapord".to_owned())?;
+        let body = serde_json::to_vec(request)
+            .map_err(|e| format!("failed to serialize tracked pull request: {e}"))?;
+        let resp = self
+            .req_async(ep, "POST", "/v1/prs/track", Some(&body))
+            .await?;
+        if resp.status != 200 {
+            let detail = String::from_utf8_lossy(&resp.body);
+            return Err(format!(
+                "vapord track pr returned HTTP {}: {}",
+                resp.status,
+                detail.trim()
+            ));
+        }
+        serde_json::from_slice(&resp.body)
+            .map_err(|e| format!("invalid tracked pull request JSON from vapord: {e}"))
+    }
+
+    /// Removes a tracked pull request (`DELETE /v1/prs/{id}`).
+    pub async fn untrack_pr(&self, id: &str) -> Result<bool, String> {
+        let ep = self
+            .endpoint
+            .as_ref()
+            .filter(|ep| ep.is_local())
+            .ok_or_else(|| "pull request tracking requires a local vapord".to_owned())?;
+        let path = format!("/v1/prs/{}", encode_path_segment(id));
+        let resp = self.req_async(ep, "DELETE", &path, None).await?;
+        match resp.status {
+            204 => Ok(true),
+            404 => Ok(false),
+            code => {
+                let detail = String::from_utf8_lossy(&resp.body);
+                Err(format!(
+                    "vapord untrack pr returned HTTP {code}: {}",
+                    detail.trim()
+                ))
+            }
+        }
+    }
+
+    /// Triggers an immediate pull request shepherd sweep (`POST /v1/prs/sweep`).
+    pub async fn sweep_tracked_prs(
+        &self,
+        request: &vapor_proto::SweepTrackedPrsRequest,
+    ) -> Result<vapor_proto::SweepTrackedPrsResponse, String> {
+        let ep = self
+            .endpoint
+            .as_ref()
+            .filter(|ep| ep.is_local())
+            .ok_or_else(|| "pull request tracking requires a local vapord".to_owned())?;
+        let body = serde_json::to_vec(request)
+            .map_err(|e| format!("failed to serialize pr sweep request: {e}"))?;
+        let resp = self
+            .req_async(ep, "POST", "/v1/prs/sweep", Some(&body))
+            .await?;
+        if resp.status != 200 {
+            let detail = String::from_utf8_lossy(&resp.body);
+            return Err(format!(
+                "vapord pr sweep returned HTTP {}: {}",
+                resp.status,
+                detail.trim()
+            ));
+        }
+        serde_json::from_slice(&resp.body)
+            .map_err(|e| format!("invalid pr sweep response from vapord: {e}"))
     }
 
     /// Reports what became of a claimed message

@@ -1,0 +1,239 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+//! Pure delivery etiquette for courteous session messaging: decides when a
+//! queued message may be typed into a wrapped session, whether to route it
+//! through `/btw` side-chat, and how to attach bidirectional reply handles.
+
+use vapor_proto::{MessageDeliveryMode, SessionDeliveryState};
+
+/// Decision taken when a wrapper session polls for its next inbox message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeliveryDecision {
+    /// Type and submit on the main turn prompt.
+    DeliverMain,
+    /// Type as a non-interrupting `/btw` side question.
+    DeliverBtw,
+    /// Leave queued until the session reaches a courteous delivery window.
+    Defer,
+}
+
+/// Decides whether a message with `mode` can be delivered right now given the
+/// session's current `state` and whether the harness supports `/btw` side-chat.
+///
+/// Etiquette invariants:
+/// - `HumanActive` (human typing a draft or reviewing an approval) always defers.
+/// - `MainTurn` never interrupts `ActivelyWorking`; it delivers at `IdlePrompt`
+///   or `TurnDoneBackgroundRunning`.
+/// - `BtwSideChat` delivers via `/btw` during `IdlePrompt`,
+///   `TurnDoneBackgroundRunning`, and `ActivelyWorking` when supported so the
+///   recipient can answer without derailing its active plan. When `/btw` is not
+///   supported, it falls back to `MainTurn` etiquette.
+/// - `UrgentInterrupt` delivers in every non-human-active state.
+#[must_use]
+pub const fn can_deliver(
+    mode: MessageDeliveryMode,
+    state: SessionDeliveryState,
+    supports_btw: bool,
+) -> DeliveryDecision {
+    if matches!(state, SessionDeliveryState::HumanActive) {
+        return DeliveryDecision::Defer;
+    }
+    match mode {
+        MessageDeliveryMode::MainTurn => match state {
+            SessionDeliveryState::IdlePrompt | SessionDeliveryState::TurnDoneBackgroundRunning => {
+                DeliveryDecision::DeliverMain
+            }
+            SessionDeliveryState::ActivelyWorking | SessionDeliveryState::HumanActive => {
+                DeliveryDecision::Defer
+            }
+        },
+        MessageDeliveryMode::BtwSideChat => {
+            if supports_btw {
+                DeliveryDecision::DeliverBtw
+            } else {
+                match state {
+                    SessionDeliveryState::IdlePrompt
+                    | SessionDeliveryState::TurnDoneBackgroundRunning => {
+                        DeliveryDecision::DeliverMain
+                    }
+                    SessionDeliveryState::ActivelyWorking | SessionDeliveryState::HumanActive => {
+                        DeliveryDecision::Defer
+                    }
+                }
+            }
+        }
+        MessageDeliveryMode::UrgentInterrupt => DeliveryDecision::DeliverMain,
+    }
+}
+
+/// Decorates `text` with optional sender attribution and a bidirectional reply
+/// command so the asked session can message the asker back cleanly.
+#[must_use]
+pub fn format_courteous_message(
+    text: &str,
+    from_session: Option<&str>,
+    correlation_id: Option<&str>,
+    expects_reply: bool,
+) -> String {
+    let body = text.trim();
+    let mut out = String::new();
+    if let Some(sender) = from_session.map(str::trim).filter(|s| !s.is_empty()) {
+        out.push_str("[from ");
+        out.push_str(sender);
+        out.push_str("] ");
+    }
+    out.push_str(body);
+    if expects_reply && let Some(corr) = correlation_id.map(str::trim).filter(|c| !c.is_empty()) {
+        if !out.ends_with(['.', '?', '!']) {
+            out.push('.');
+        }
+        out.push_str(" Reply with: vapor msg reply ");
+        out.push_str(corr);
+        out.push_str(" \"<answer>\"");
+    }
+    out
+}
+
+/// Formats a sanitized one-line inbox payload for typing into the harness PTY.
+///
+/// For `MessageDeliveryMode::BtwSideChat`, prefixes `/btw ` so harnesses route
+/// the message into a side question instead of hijacking the main turn.
+#[must_use]
+pub fn format_wrapper_prompt(prefix: &str, line: &str, mode: MessageDeliveryMode) -> String {
+    let trimmed = line.trim();
+    match mode {
+        MessageDeliveryMode::BtwSideChat => {
+            if trimmed.starts_with("/btw ") {
+                trimmed.to_owned()
+            } else {
+                format!("/btw {prefix}{trimmed}")
+            }
+        }
+        MessageDeliveryMode::MainTurn | MessageDeliveryMode::UrgentInterrupt => {
+            format!("{prefix}{trimmed}")
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    #[test]
+    fn human_active_always_defers_every_mode() {
+        for mode in [
+            MessageDeliveryMode::MainTurn,
+            MessageDeliveryMode::BtwSideChat,
+            MessageDeliveryMode::UrgentInterrupt,
+        ] {
+            for supports_btw in [false, true] {
+                assert_eq!(
+                    can_deliver(mode, SessionDeliveryState::HumanActive, supports_btw),
+                    DeliveryDecision::Defer
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn turn_done_background_running_accepts_main_and_btw() {
+        assert_eq!(
+            can_deliver(
+                MessageDeliveryMode::MainTurn,
+                SessionDeliveryState::TurnDoneBackgroundRunning,
+                true
+            ),
+            DeliveryDecision::DeliverMain
+        );
+        assert_eq!(
+            can_deliver(
+                MessageDeliveryMode::BtwSideChat,
+                SessionDeliveryState::TurnDoneBackgroundRunning,
+                true
+            ),
+            DeliveryDecision::DeliverBtw
+        );
+    }
+
+    #[test]
+    fn actively_working_defers_main_turn_but_allows_btw_side_chat() {
+        assert_eq!(
+            can_deliver(
+                MessageDeliveryMode::MainTurn,
+                SessionDeliveryState::ActivelyWorking,
+                true
+            ),
+            DeliveryDecision::Defer
+        );
+        assert_eq!(
+            can_deliver(
+                MessageDeliveryMode::BtwSideChat,
+                SessionDeliveryState::ActivelyWorking,
+                true
+            ),
+            DeliveryDecision::DeliverBtw
+        );
+        assert_eq!(
+            can_deliver(
+                MessageDeliveryMode::BtwSideChat,
+                SessionDeliveryState::ActivelyWorking,
+                false
+            ),
+            DeliveryDecision::Defer
+        );
+    }
+
+    #[test]
+    fn courteous_message_formats_sender_and_reply_command() {
+        let msg = format_courteous_message(
+            "Did the schema migration land",
+            Some("sess-asker"),
+            Some("corr-42"),
+            true,
+        );
+        assert_eq!(
+            msg,
+            "[from sess-asker] Did the schema migration land. Reply with: vapor msg reply corr-42 \"<answer>\""
+        );
+        assert_eq!(
+            format_wrapper_prompt("Vapor: ", &msg, MessageDeliveryMode::BtwSideChat),
+            format!("/btw Vapor: {msg}")
+        );
+        assert_eq!(
+            format_wrapper_prompt(
+                "Vapor: ",
+                "/btw already prefixed",
+                MessageDeliveryMode::BtwSideChat
+            ),
+            "/btw already prefixed"
+        );
+    }
+
+    proptest! {
+        #[test]
+        fn actively_working_never_delivers_main_turn_and_human_active_never_delivers(
+            mode_idx in 0u8..3,
+            state_idx in 0u8..4,
+            supports_btw in any::<bool>(),
+        ) {
+            let mode = match mode_idx {
+                0 => MessageDeliveryMode::MainTurn,
+                1 => MessageDeliveryMode::BtwSideChat,
+                _ => MessageDeliveryMode::UrgentInterrupt,
+            };
+            let state = SessionDeliveryState::from_u8(state_idx);
+            let decision = can_deliver(mode, state, supports_btw);
+            if state == SessionDeliveryState::HumanActive {
+                prop_assert_eq!(decision, DeliveryDecision::Defer);
+            }
+            if state == SessionDeliveryState::ActivelyWorking && mode == MessageDeliveryMode::MainTurn {
+                prop_assert_eq!(decision, DeliveryDecision::Defer);
+            }
+            if decision == DeliveryDecision::DeliverBtw {
+                prop_assert!(supports_btw && mode == MessageDeliveryMode::BtwSideChat);
+            }
+        }
+    }
+}

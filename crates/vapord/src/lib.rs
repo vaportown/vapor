@@ -24,6 +24,7 @@ mod missions;
 mod prompt_history;
 mod routing_preview;
 mod shared_pass;
+pub mod shepherd;
 
 #[cfg(test)]
 mod forum_search_fixture;

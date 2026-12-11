@@ -29,6 +29,7 @@ pub mod notifications;
 mod offers;
 mod registry_store;
 pub mod replication;
+pub mod shepherd;
 #[cfg(target_env = "musl")]
 pub mod sqlite_alloc;
 pub use events::{Deadline, EventFilter, SystemClock, WaitClock};
@@ -181,6 +182,7 @@ fn migrate(conn: &SqliteConn) -> Result<bool, String> {
     conn.exec_batch(include_str!("notifications.sql"))?;
     conn.exec_batch(include_str!("definitions.sql"))?;
     conn.exec_batch(include_str!("harness_health.sql"))?;
+    conn.exec_batch(include_str!("shepherd.sql"))?;
     facets::restore_older_client_records(conn)?;
     rewrite_queued_sent_forms(conn)?;
     let fts5_enabled = conn.exec_batch(FTS5_SQL).is_ok();

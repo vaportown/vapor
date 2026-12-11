@@ -12,7 +12,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -26,7 +26,7 @@ use vapor_proto::{
     AccountId, AccountReadiness, AccountRecord, AcquireLeaseRequest, ApprovalState, AttentionKind,
     ClaimResetResponse, ClaimResetStatus, HandoffReceipt, HostId, InboxMessage, LeaseToken,
     ModelTier, NativeSessionCopy, NativeSessionCopyOutcome, PoolEvent, ProviderKind, QueuedPrompt,
-    SessionActivity, SessionId, SwapEpoch,
+    SessionActivity, SessionDeliveryState, SessionId, SwapEpoch,
 };
 use vapor_providers::claude_auth::StatusLogin;
 use vapor_providers::conversation::session_conversation;
@@ -46,8 +46,8 @@ use vapor_vt::{
 
 use crate::approvals::{ApprovalSettings, Approver, LastScreen, SessionFacts};
 use crate::autopilot::{
-    AccountCopier, Continuation, ContinueAction, FolderAnswerer, Inbox, InboxAction, Observed,
-    Pace, Status, StatusTracker, TermModes,
+    AccountCopier, Continuation, ContinueAction, FolderAnswerer, INBOX_PERSON_QUIET_MS, Inbox,
+    InboxAction, Observed, Pace, Status, StatusTracker, TermModes,
 };
 use crate::host_tty::{self, RawModeGuard, TermSize};
 use crate::title::TitleWatch;
@@ -1540,6 +1540,8 @@ struct InboxLink {
     settle: Box<dyn Fn(String, &'static str) + Send + Sync>,
     /// Set while the session would take a message.
     idle: Arc<AtomicBool>,
+    /// Four-state delivery readiness for courteous `/btw` vs main-turn claims.
+    readiness: Option<Arc<AtomicU8>>,
 }
 
 /// The session's inbox for as long as its loop runs. When the loop is left, by the
@@ -1603,6 +1605,9 @@ impl Drop for InboxAtExit<'_> {
             return;
         };
         link.idle.store(false, Ordering::Relaxed);
+        if let Some(readiness) = &link.readiness {
+            readiness.store(SessionDeliveryState::HumanActive.to_u8(), Ordering::Relaxed);
+        }
         while let Ok(message) = link.messages.try_recv() {
             self.inbox.offer(message);
         }
@@ -1835,6 +1840,29 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             messages,
             settle: Box::new(settle),
             idle,
+            readiness: None,
+        });
+        self
+    }
+
+    /// Like [`Self::with_inbox`], and also publishes 4-state delivery readiness so the
+    /// daemon can deliver `/btw` side-chat messages while a turn is active without
+    /// interrupting main-turn work.
+    pub fn with_inbox_readiness<F>(
+        mut self,
+        messages: mpsc::Receiver<InboxMessage>,
+        settle: F,
+        idle: Arc<AtomicBool>,
+        readiness: Arc<AtomicU8>,
+    ) -> Self
+    where
+        F: Fn(String, &'static str) + Send + Sync + 'static,
+    {
+        self.inbox = Some(InboxLink {
+            messages,
+            settle: Box::new(settle),
+            idle,
+            readiness: Some(readiness),
         });
         self
     }
@@ -2702,6 +2730,26 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     },
                     InboxAction::Settled { id, outcome } => (link.settle)(id, outcome),
                     InboxAction::Nothing => {}
+                }
+                let person_quiet = seen
+                    .last_typed_ms
+                    .is_none_or(|at| seen.now_ms.saturating_sub(at) > INBOX_PERSON_QUIET_MS);
+                let delivery_state = if !seen.at_empty_prompt
+                    || !seen.clear_to_submit
+                    || !person_quiet
+                    || inbox.holding()
+                {
+                    SessionDeliveryState::HumanActive
+                } else if seen.working {
+                    SessionDeliveryState::ActivelyWorking
+                } else {
+                    SessionDeliveryState::IdlePrompt
+                };
+                if let Some(readiness) = &link.readiness {
+                    let encoded = delivery_state.to_u8();
+                    if readiness.load(Ordering::Relaxed) != encoded {
+                        readiness.store(encoded, Ordering::Relaxed);
+                    }
                 }
                 let idle = seen.at_empty_prompt && seen.clear_to_submit && !inbox.holding();
                 if link.idle.load(Ordering::Relaxed) != idle {
@@ -6155,10 +6203,7 @@ case "$line" in *json*) exit 0 ;; *) exit 1 ;; esac
         // reported, and the session never says it would take one.
         let (inbox_tx, inbox_rx) = mpsc::channel();
         inbox_tx
-            .send(InboxMessage {
-                id: "landing/1/merged".into(),
-                text: "json".into(),
-            })
+            .send(InboxMessage::simple("landing/1/merged", "json"))
             .unwrap();
         let inbox_settled = Arc::new(Mutex::new(Vec::new()));
         let inbox_sink = Arc::clone(&inbox_settled);
@@ -6173,14 +6218,7 @@ case "$line" in *json*) exit 0 ;; *) exit 1 ;; esac
             .unwrap();
         assert_eq!(*inbox_settled.lock().unwrap(), []);
         assert!(!inbox_idle.load(Ordering::Relaxed));
-        assert!(
-            inbox_tx
-                .send(InboxMessage {
-                    id: "x".into(),
-                    text: "y".into()
-                })
-                .is_err()
-        );
+        assert!(inbox_tx.send(InboxMessage::simple("x", "y")).is_err());
         assert_eq!(outcome.swap_epoch, SwapEpoch(1));
         assert_eq!(outcome.exit_code, 0);
         assert_eq!(outcome.active_provider, ProviderKind::Antigravity);

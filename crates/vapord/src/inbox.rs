@@ -27,16 +27,30 @@
 //! are typed as one line.
 
 use std::io;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use axum::{
     Json,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::StatusCode,
 };
-use vapor_proto::{InboxMessage, InboxSettle, TaskState};
-use vapor_store::landings::InboxPut;
+use serde::Deserialize;
+use vapor_core::messaging::{DeliveryDecision, can_deliver, format_courteous_message};
+use vapor_proto::{
+    InboxMessage, InboxSettle, MessageDeliveryMode, ReplySessionMessageRequest,
+    SendSessionMessageRequest, SendSessionMessageResponse, SessionDeliveryState, TaskState,
+};
+use vapor_store::landings::{InboxPut, InboxRow};
+use vapor_store::shepherd::InboxMessageMeta;
 
 use crate::DaemonState;
+
+static MSG_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn next_correlation_id(now_secs: u64) -> String {
+    let seq = MSG_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("m-{now_secs:x}-{seq}")
+}
 
 /// The longest text a message keeps, in characters.
 const MAX_TEXT: usize = 1_000;
@@ -196,17 +210,214 @@ impl DaemonState {
         stored
     }
 
-    fn claim_session_message(&self, wrapper_session: &str) -> io::Result<Option<InboxMessage>> {
+    /// Resolves a live (non-exited, non-failed) session by either its record id or wrapper session id.
+    pub(crate) fn resolve_live_session(&self, id_or_wrapper: &str) -> Option<(String, String)> {
+        if let Some(task) = self.get_task(id_or_wrapper)
+            && !matches!(task.state, TaskState::Exited | TaskState::Failed)
+            && let Some(wrapper) = task.session_id
+        {
+            return Some((task.id, wrapper.0));
+        }
+        self.list_tasks().into_iter().find_map(|task| {
+            let wrapper = task.session_id?;
+            if wrapper.0 == id_or_wrapper
+                && !matches!(task.state, TaskState::Exited | TaskState::Failed)
+            {
+                Some((task.id, wrapper.0))
+            } else {
+                None
+            }
+        })
+    }
+
+    /// Queues a message with messaging v2 delivery etiquette and correlation metadata.
+    pub fn queue_session_message_with_meta(
+        &self,
+        session_id_or_wrapper: &str,
+        key: &str,
+        text: &str,
+        meta: InboxMessageMeta,
+    ) -> io::Result<Queued> {
+        let text = one_line(text);
+        if !valid_key(key) || text.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a session message needs a key and a line of text",
+            ));
+        }
+        let Some((record_id, wrapper)) = self.resolve_live_session(session_id_or_wrapper) else {
+            return Ok(Queued::NoSession);
+        };
+        let now = Self::now_secs();
+        let put = InboxPut {
+            id: key,
+            session: &record_id,
+            wrapper_session: &wrapper,
+            text: &text,
+            source: key.split('/').next().unwrap_or(key),
+        };
+        let db = self.vapor_store()?;
+        let added = db.inbox_put(&put, now).map_err(io::Error::other)?;
+        if added {
+            let mut stored_meta = meta;
+            stored_meta.message_id = key.to_owned();
+            stored_meta.created = now;
+            db.inbox_meta_put(&stored_meta, now)
+                .map_err(io::Error::other)?;
+            Ok(Queued::Queued)
+        } else {
+            Ok(Queued::AlreadyQueued)
+        }
+    }
+
+    /// Queues a courteous message for `session_id_or_wrapper` (`POST /v1/sessions/{id}/messages`).
+    pub fn send_courteous_message(
+        &self,
+        session_id_or_wrapper: &str,
+        req: SendSessionMessageRequest,
+    ) -> io::Result<SendSessionMessageResponse> {
+        let now = Self::now_secs();
+        let corr = req
+            .correlation_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|c| !c.is_empty() && c.len() <= 64 && !c.chars().any(char::is_control))
+            .map(str::to_owned)
+            .unwrap_or_else(|| next_correlation_id(now));
+        let key = format!("msg/{corr}/{}", MSG_SEQ.fetch_add(1, Ordering::Relaxed));
+        let formatted = format_courteous_message(
+            &req.text,
+            req.from_session.as_deref(),
+            Some(&corr),
+            req.expects_reply,
+        );
+        let meta = InboxMessageMeta {
+            message_id: key.clone(),
+            from_session: req.from_session.clone(),
+            correlation_id: Some(corr.clone()),
+            delivery_mode: req.delivery_mode,
+            expects_reply: req.expects_reply,
+            reply_to_id: None,
+            created: now,
+        };
+        let queued =
+            self.queue_session_message_with_meta(session_id_or_wrapper, &key, &formatted, meta)?;
+        Ok(SendSessionMessageResponse {
+            id: key,
+            correlation_id: corr,
+            queued: matches!(queued, Queued::Queued),
+            delivery_mode: req.delivery_mode,
+        })
+    }
+
+    /// Routes a reply back to the original asker identified by `correlation_id`.
+    pub fn reply_courteous_message(
+        &self,
+        correlation_id: &str,
+        req: ReplySessionMessageRequest,
+    ) -> Result<SendSessionMessageResponse, (StatusCode, String)> {
+        let db = self.vapor_store().map_err(store_error)?;
+        let Some(orig) = db
+            .inbox_meta_by_correlation(correlation_id)
+            .map_err(store_error)?
+        else {
+            return Err((
+                StatusCode::NOT_FOUND,
+                format!("no message found for correlation id {correlation_id}"),
+            ));
+        };
+        let Some(target) = orig.from_session else {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!("message {correlation_id} has no sender session to reply to"),
+            ));
+        };
+        let now = Self::now_secs();
+        let key = format!(
+            "reply/{correlation_id}/{}",
+            MSG_SEQ.fetch_add(1, Ordering::Relaxed)
+        );
+        let formatted = format_courteous_message(
+            &format!("[reply {correlation_id}] {}", req.text.trim()),
+            req.from_session.as_deref(),
+            Some(correlation_id),
+            false,
+        );
+        let meta = InboxMessageMeta {
+            message_id: key.clone(),
+            from_session: req.from_session,
+            correlation_id: Some(correlation_id.to_owned()),
+            delivery_mode: req.delivery_mode,
+            expects_reply: false,
+            reply_to_id: Some(orig.message_id),
+            created: now,
+        };
+        let queued = self
+            .queue_session_message_with_meta(&target, &key, &formatted, meta)
+            .map_err(|err| (StatusCode::BAD_REQUEST, err.to_string()))?;
+        if matches!(queued, Queued::NoSession) {
+            return Err((
+                StatusCode::GONE,
+                format!("asking session {target} is no longer live"),
+            ));
+        }
+        Ok(SendSessionMessageResponse {
+            id: key,
+            correlation_id: correlation_id.to_owned(),
+            queued: matches!(queued, Queued::Queued),
+            delivery_mode: req.delivery_mode,
+        })
+    }
+
+    pub(crate) fn claim_session_message(
+        &self,
+        wrapper_session: &str,
+        readiness: SessionDeliveryState,
+        supports_btw: bool,
+    ) -> io::Result<Option<InboxMessage>> {
         self.note_inbox_reader(wrapper_session);
-        let claimed = self
-            .vapor_store()?
-            .inbox_claim_with(
-                wrapper_session,
-                Self::now_secs(),
-                crate::landing::plan_inbox,
-            )
+        let db = self.vapor_store()?;
+        // Preload modes before entering `inbox_claim_with` so the planner closure
+        // never re-locks the SQLite mutex.
+        let modes = db
+            .inbox_meta_modes_for_wrapper(wrapper_session)
             .map_err(io::Error::other)?;
-        Ok(claimed.map(|(id, text)| InboxMessage { id, text }))
+        let claimed = db
+            .inbox_claim_with(wrapper_session, Self::now_secs(), |waiting, landing| {
+                // Keep only messages whose delivery mode is courteous for the wrapper's
+                // current readiness state; deferred messages remain safely queued.
+                let mut deliverable: Vec<InboxRow> = Vec::with_capacity(waiting.len());
+                for row in waiting {
+                    let mode = modes
+                        .get(&row.id)
+                        .copied()
+                        .unwrap_or(MessageDeliveryMode::MainTurn);
+                    if can_deliver(mode, readiness, supports_btw) != DeliveryDecision::Defer {
+                        deliverable.push(row.clone());
+                    }
+                }
+                if deliverable.is_empty() {
+                    return Ok(Default::default());
+                }
+                crate::landing::plan_inbox(&deliverable, landing)
+            })
+            .map_err(io::Error::other)?;
+        let Some((id, text)) = claimed else {
+            return Ok(None);
+        };
+        let meta = db
+            .inbox_meta_get(&id)
+            .map_err(io::Error::other)?
+            .unwrap_or_default();
+        Ok(Some(InboxMessage {
+            id,
+            text,
+            from_session: meta.from_session,
+            correlation_id: meta.correlation_id,
+            delivery_mode: meta.delivery_mode,
+            expects_reply: meta.expects_reply,
+            reply_to_id: meta.reply_to_id,
+        }))
     }
 
     fn settle_session_message(
@@ -225,17 +436,76 @@ fn store_error(err: impl std::fmt::Display) -> (StatusCode, String) {
     (StatusCode::INTERNAL_SERVER_ERROR, err.to_string())
 }
 
-/// `GET /v1/sessions/{id}/inbox`: claims the next message for wrapper session
-/// `id` and answers with it, or with `null` when none waits or one is being typed.
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct InboxClaimQuery {
+    #[serde(default)]
+    readiness: Option<String>,
+    #[serde(default)]
+    supports_btw: Option<bool>,
+}
+
+/// `GET /v1/sessions/{id}/inbox`: claims the next deliverable message for wrapper
+/// session `id` respecting its reported readiness state, or `null` when none is due.
 pub(crate) async fn claim(
     State(state): State<DaemonState>,
     Path(session): Path<String>,
+    Query(query): Query<InboxClaimQuery>,
 ) -> Result<Json<Option<InboxMessage>>, (StatusCode, String)> {
-    crate::blocking::run(move || state.claim_session_message(&session))
+    let readiness = query
+        .readiness
+        .as_deref()
+        .and_then(SessionDeliveryState::parse)
+        .unwrap_or(SessionDeliveryState::IdlePrompt);
+    let supports_btw = query.supports_btw.unwrap_or(false);
+    crate::blocking::run(move || state.claim_session_message(&session, readiness, supports_btw))
         .await
         .map_err(store_error)?
         .map(Json)
         .map_err(store_error)
+}
+
+/// `POST /v1/sessions/{id}/messages`: queues a courteous message for a live session.
+pub(crate) async fn send_message(
+    State(state): State<DaemonState>,
+    Path(session): Path<String>,
+    Json(body): Json<SendSessionMessageRequest>,
+) -> Result<Json<SendSessionMessageResponse>, (StatusCode, String)> {
+    if body.text.trim().is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "message text must not be empty".to_owned(),
+        ));
+    }
+    let response = crate::blocking::run(move || state.send_courteous_message(&session, body))
+        .await
+        .map_err(store_error)?
+        .map_err(|err| (StatusCode::BAD_REQUEST, err.to_string()))?;
+    if !response.queued {
+        return Err((
+            StatusCode::NOT_FOUND,
+            "target session is not running or has no wrapper".to_owned(),
+        ));
+    }
+    Ok(Json(response))
+}
+
+/// `POST /v1/messages/{correlation_id}/reply`: replies back to the asking session.
+pub(crate) async fn reply_message(
+    State(state): State<DaemonState>,
+    Path(correlation_id): Path<String>,
+    Json(body): Json<ReplySessionMessageRequest>,
+) -> Result<Json<SendSessionMessageResponse>, (StatusCode, String)> {
+    if body.text.trim().is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "reply text must not be empty".to_owned(),
+        ));
+    }
+    let response =
+        crate::blocking::run(move || state.reply_courteous_message(&correlation_id, body))
+            .await
+            .map_err(store_error)??;
+    Ok(Json(response))
 }
 
 /// `POST /v1/sessions/{id}/inbox/{message}`: records what became of a message the
@@ -530,5 +800,110 @@ mod tests {
         let local = crate::http::router(state);
         let (_, body) = call(&local, get("/v1/sessions/wrapper-1/inbox")).await;
         assert!(body.contains(KEY), "{body}");
+    }
+
+    #[tokio::test]
+    async fn courteous_btw_message_delivers_while_working_and_reply_routes_back_to_asker() {
+        let (state, _asker_rec) = adopted("wrapper-asker").await;
+        let _target_rec = state
+            .adopt_session(AdoptSessionRequest {
+                native_session_id: None,
+                pid: std::process::id(),
+                host_id: Some(state.host_id().clone()),
+                session_id: SessionId("wrapper-target".into()),
+                account_id: AccountId("claude:work".into()),
+                provider: ProviderKind::Claude,
+                cwd: "/work/project".into(),
+                rex_session: None,
+                rex_block: None,
+            })
+            .await
+            .unwrap()
+            .id;
+        let router = crate::http::router(state.clone());
+
+        // Queue a MainTurn message first, then a BtwSideChat question expecting a reply.
+        let (status, _) = call(
+            &router,
+            post(
+                "/v1/sessions/wrapper-target/messages",
+                r#"{"text":"Do this after your current turn.","delivery_mode":"main_turn","from_session":"wrapper-asker"}"#,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (status, send_body) = call(
+            &router,
+            post(
+                "/v1/sessions/wrapper-target/messages",
+                r#"{"text":"Quick status check on PR #290?","delivery_mode":"btw_side_chat","from_session":"wrapper-asker","expects_reply":true}"#,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{send_body}");
+        let sent: SendSessionMessageResponse = serde_json::from_str(&send_body).unwrap();
+        assert!(sent.queued);
+        let corr = sent.correlation_id;
+        assert!(!corr.is_empty());
+
+        // While actively_working with /btw support, only the BtwSideChat message is claimed;
+        // the earlier MainTurn message remains deferred.
+        let (status, claimed_body) = call(
+            &router,
+            get("/v1/sessions/wrapper-target/inbox?readiness=actively_working&supports_btw=true"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{claimed_body}");
+        let claimed: InboxMessage = serde_json::from_str(&claimed_body).unwrap();
+        assert_eq!(claimed.delivery_mode, MessageDeliveryMode::BtwSideChat);
+        assert_eq!(claimed.correlation_id.as_deref(), Some(corr.as_str()));
+        assert!(claimed.text.contains("vapor msg reply"));
+
+        // Wrapper settles the delivered /btw message.
+        let encoded_id = claimed.id.replace('/', "%2F");
+        let (status, _) = call(
+            &router,
+            post(
+                &format!("/v1/sessions/wrapper-target/inbox/{encoded_id}"),
+                r#"{"outcome":"sent"}"#,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+
+        // Target replies via correlation_id; reply routes back to wrapper-asker.
+        let (status, reply_body) = call(
+            &router,
+            post(
+                &format!("/v1/messages/{corr}/reply"),
+                r#"{"text":"PR #290 is green and queued.","from_session":"wrapper-target","delivery_mode":"btw_side_chat"}"#,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{reply_body}");
+        let reply_resp: SendSessionMessageResponse = serde_json::from_str(&reply_body).unwrap();
+        assert!(reply_resp.queued);
+
+        let (status, asker_inbox) = call(
+            &router,
+            get("/v1/sessions/wrapper-asker/inbox?readiness=actively_working&supports_btw=true"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{asker_inbox}");
+        let asker_msg: InboxMessage = serde_json::from_str(&asker_inbox).unwrap();
+        assert!(asker_msg.text.contains("PR #290 is green and queued."));
+        assert_eq!(asker_msg.from_session.as_deref(), Some("wrapper-target"));
+
+        // Once target becomes idle_prompt, the deferred MainTurn message is finally delivered.
+        let (status, idle_body) = call(
+            &router,
+            get("/v1/sessions/wrapper-target/inbox?readiness=idle_prompt&supports_btw=true"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{idle_body}");
+        let main_msg: InboxMessage = serde_json::from_str(&idle_body).unwrap();
+        assert_eq!(main_msg.delivery_mode, MessageDeliveryMode::MainTurn);
+        assert!(main_msg.text.contains("Do this after your current turn."));
     }
 }

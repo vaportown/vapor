@@ -956,7 +956,7 @@ impl Continuation {
 // ---------------------------------------------------------------------------
 
 /// A message is typed only once the person's last keystroke is older than this.
-const INBOX_PERSON_QUIET_MS: u64 = 3_000;
+pub const INBOX_PERSON_QUIET_MS: u64 = 3_000;
 /// The longest line typed, in characters, [`INBOX_PREFIX`] included. A client shows a
 /// longer paste as a placeholder, not as text: the composer would never be seen to
 /// hold the message, and the placeholder would sit in it.
@@ -1082,6 +1082,10 @@ fn is_format_char(ch: char) -> bool {
 /// which opens a client's file picker. The daemon sends one line already; an escape
 /// sequence must never reach the client from here whatever it sent.
 fn inbox_line(text: &str) -> String {
+    inbox_line_with_limit(text, INBOX_MAX_TEXT)
+}
+
+fn inbox_line_with_limit(text: &str, max_chars: usize) -> String {
     let mut out = String::new();
     let mut count = 0;
     let mut gap = false;
@@ -1093,7 +1097,7 @@ fn inbox_line(text: &str) -> String {
         if ch == '@' || is_format_char(ch) {
             continue;
         }
-        if count + usize::from(gap && count > 0) >= INBOX_MAX_TEXT {
+        if count + usize::from(gap && count > 0) >= max_chars {
             break;
         }
         if gap && count > 0 {
@@ -1130,13 +1134,30 @@ impl Inbox {
             Some(None) => {}
             None => {
                 self.remember(&message.id);
-                let line = inbox_line(&message.text);
+                let line = if matches!(
+                    message.delivery_mode,
+                    vapor_proto::MessageDeliveryMode::BtwSideChat
+                ) {
+                    inbox_line_with_limit(&message.text, INBOX_MAX_TEXT.saturating_sub(5))
+                } else {
+                    inbox_line(&message.text)
+                };
                 if line.is_empty() {
                     self.settle(message.id, INBOX_EMPTY);
                 } else {
+                    let formatted = vapor_core::messaging::format_wrapper_prompt(
+                        INBOX_PREFIX,
+                        &line,
+                        message.delivery_mode,
+                    );
                     self.waiting.push_back(InboxMessage {
                         id: message.id,
-                        text: format!("{INBOX_PREFIX}{line}"),
+                        text: formatted,
+                        from_session: message.from_session,
+                        correlation_id: message.correlation_id,
+                        delivery_mode: message.delivery_mode,
+                        expects_reply: message.expects_reply,
+                        reply_to_id: message.reply_to_id,
                     });
                 }
             }
@@ -1259,9 +1280,15 @@ impl Inbox {
         if let Some(typing) = &mut self.typing {
             // With a few milliseconds to spare, as for the continue sentence: the two
             // times come from clocks read at different instants.
+            let allows_while_working = matches!(
+                typing.message.delivery_mode,
+                vapor_proto::MessageDeliveryMode::BtwSideChat
+                    | vapor_proto::MessageDeliveryMode::UrgentInterrupt
+            );
             let person_typed_since = last_typed_ms
                 .is_some_and(|at| at.saturating_add(TYPED_SLACK_MS) >= typing.typed_ms);
-            let may_enter = !person_typed_since && clear_to_submit && !working;
+            let may_enter =
+                !person_typed_since && clear_to_submit && (!working || allows_while_working);
             let outcome = match typing.step {
                 InboxStep::Enter if !may_enter => InboxSettle::LEFT_IN_EDITOR,
                 InboxStep::Enter if now < typing.enter_due => return InboxAction::Nothing,
@@ -1279,7 +1306,7 @@ impl Inbox {
                     self.unconfirmed = Some(InboxWrite::Enter);
                     return InboxAction::Type(b"\r".to_vec());
                 }
-                InboxStep::Started { .. } if working => InboxSettle::SENT,
+                InboxStep::Started { .. } if working && !allows_while_working => InboxSettle::SENT,
                 InboxStep::Started { until } if now < until => return InboxAction::Nothing,
                 InboxStep::Started { .. } => {
                     if draft_shown(&typing.message.text) {
@@ -1294,9 +1321,9 @@ impl Inbox {
                             return InboxAction::Type(b"\r".to_vec());
                         }
                         InboxSettle::LEFT_IN_EDITOR
-                    } else if at_empty_prompt && !person_typed_since {
+                    } else if (at_empty_prompt || allows_while_working) && !person_typed_since {
                         // The client took the message and its turn was over before it
-                        // was seen.
+                        // was seen, or handled a /btw side-chat while working.
                         InboxSettle::SENT
                     } else {
                         INBOX_UNCONFIRMED
@@ -1311,7 +1338,14 @@ impl Inbox {
                 None => InboxAction::Nothing,
             };
         }
-        if !at_empty_prompt || !clear_to_submit || working {
+        let next_allows_working = self.waiting.front().is_some_and(|m| {
+            matches!(
+                m.delivery_mode,
+                vapor_proto::MessageDeliveryMode::BtwSideChat
+                    | vapor_proto::MessageDeliveryMode::UrgentInterrupt
+            )
+        });
+        if !at_empty_prompt || !clear_to_submit || (working && !next_allows_working) {
             self.idle_since = None;
             return InboxAction::Nothing;
         }
@@ -2450,10 +2484,7 @@ mod tests {
     const INBOX_TYPED: &str = "Vapor: Check lint failed.";
 
     fn message(id: &str, text: &str) -> InboxMessage {
-        InboxMessage {
-            id: id.to_string(),
-            text: text.to_string(),
-        }
+        InboxMessage::simple(id, text)
     }
 
     /// An empty prompt nobody has typed at, `after` past `start`.
@@ -2578,10 +2609,10 @@ mod tests {
             let start = Instant::now();
             let mut inbox = Inbox::new(Pace::default());
             inbox.remember(INBOX_ID);
-            inbox.waiting.push_back(InboxMessage {
-                id: INBOX_ID.to_string(),
-                text: format!("{INBOX_PREFIX}{}", holding(point)),
-            });
+            inbox.waiting.push_back(InboxMessage::simple(
+                INBOX_ID,
+                format!("{INBOX_PREFIX}{}", holding(point)),
+            ));
             assert_eq!(
                 blind(&mut inbox, quiet(start, Duration::ZERO)),
                 InboxAction::Nothing
@@ -3169,6 +3200,56 @@ mod tests {
         assert_eq!(
             blind(&mut inbox, quiet(start, entered + Duration::from_secs(60))),
             InboxAction::Nothing
+        );
+    }
+
+    #[test]
+    fn btw_side_chat_is_prefixed_with_slash_btw_and_delivers_while_working() {
+        let start = Instant::now();
+        let mut inbox = Inbox::new(Pace::default());
+        let mut msg = InboxMessage::simple("msg/btw-1", "Quick status check?");
+        msg.delivery_mode = vapor_proto::MessageDeliveryMode::BtwSideChat;
+        inbox.offer(msg);
+
+        // Even while the agent is actively working, an empty prompt with no human input
+        // lets /btw side-chat type after idle_settle.
+        let working_empty = |after: Duration| Observed {
+            now: start + after,
+            now_ms: INBOX_AT_MS + u64::try_from(after.as_millis()).unwrap(),
+            at_empty_prompt: true,
+            working: true,
+            last_typed_ms: None,
+            clear_to_submit: true,
+        };
+        assert_eq!(
+            blind(&mut inbox, working_empty(Duration::ZERO)),
+            InboxAction::Nothing
+        );
+        let expected = "/btw Vapor: Quick status check?";
+        assert_eq!(
+            blind(&mut inbox, working_empty(IDLE_SETTLE)),
+            InboxAction::Type(expected.as_bytes().to_vec())
+        );
+
+        let working_draft = Observed {
+            at_empty_prompt: false,
+            ..working_empty(IDLE_SETTLE + ENTER_DELAY)
+        };
+        assert_eq!(
+            inbox.tick(working_draft, &TermModes::default(), &mut |text| {
+                assert_eq!(text, expected);
+                true
+            }),
+            enter()
+        );
+        // After answer_grace, when the draft is gone, /btw settles SENT.
+        assert_eq!(
+            inbox.tick(
+                working_empty(IDLE_SETTLE + ENTER_DELAY + ANSWER_GRACE),
+                &TermModes::default(),
+                &mut |_| false
+            ),
+            settled("msg/btw-1", InboxSettle::SENT)
         );
     }
 }
