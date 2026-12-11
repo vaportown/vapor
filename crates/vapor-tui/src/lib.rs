@@ -16,6 +16,7 @@ pub mod sessions_view;
 pub mod surface_feed;
 pub mod ui;
 pub mod voice;
+pub mod workflow_view;
 mod workspace;
 
 use std::io::{self, Stdout, Write};
@@ -357,6 +358,14 @@ fn handle_event(
     event: Event,
     releases: bool,
 ) -> Vec<TuiAction> {
+    if state.workflows.is_some() {
+        if let Event::Key(key) = event
+            && key.kind == KeyEventKind::Press
+        {
+            state.handle_modified_key(key.code, key.modifiers);
+        }
+        return Vec::new();
+    }
     let composer = state.editor == vapor_app_core::InputMode::Composer;
     match event {
         Event::Mouse(mouse) if !state.voice.recording() => {

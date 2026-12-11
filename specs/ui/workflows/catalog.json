@@ -1,0 +1,480 @@
+[
+  {
+    "edges": [
+      {
+        "source": "release",
+        "target": "check",
+        "condition": "Release arrives succeeds"
+      },
+      {
+        "source": "check",
+        "target": "wait",
+        "condition": "Check the guide returns needs-decision = false"
+      },
+      {
+        "source": "check",
+        "target": "ask",
+        "condition": "Check the guide returns needs-decision = true"
+      }
+    ],
+    "id": "vapor-examples/release-guide",
+    "slug": "check-a-guide",
+    "revision": "1cad9c42b556bca1b446eb54de8f2602ef2a7e3412d56d906942e0023d375626",
+    "title": "Check a guide after each release",
+    "steps": [
+      {
+        "id": "release",
+        "label": "Release arrives",
+        "details": [
+          [
+            "Work",
+            "Read a mailbox event"
+          ],
+          [
+            "Role",
+            "host (host)"
+          ],
+          [
+            "Next",
+            "Check the guide when Release arrives succeeds"
+          ],
+          [
+            "Wait for",
+            "Event · release.published"
+          ],
+          [
+            "Input",
+            "source.release.id"
+          ],
+          [
+            "Permission",
+            "Read source.release.id for host"
+          ]
+        ]
+      },
+      {
+        "id": "check",
+        "label": "Check the guide",
+        "details": [
+          [
+            "Work",
+            "Run a Mission pass"
+          ],
+          [
+            "Role",
+            "checker (agent)"
+          ],
+          [
+            "Start after all",
+            "Release arrives succeeds"
+          ],
+          [
+            "If a prerequisite fails",
+            "Pause this step"
+          ],
+          [
+            "Next",
+            "Wait for release when Check the guide returns needs-decision = false"
+          ],
+          [
+            "Next",
+            "Wait for answer when Check the guide returns needs-decision = true"
+          ],
+          [
+            "Input",
+            "source.release.id"
+          ],
+          [
+            "Input",
+            "source.guide.exercise"
+          ],
+          [
+            "Output",
+            "needs-decision (boolean)"
+          ],
+          [
+            "Permission",
+            "Disclose source.release.id for checker"
+          ],
+          [
+            "Permission",
+            "Disclose source.guide.exercise for checker"
+          ]
+        ]
+      },
+      {
+        "id": "wait",
+        "label": "Wait for release",
+        "details": [
+          [
+            "Work",
+            "Checkpoint the Mission"
+          ],
+          [
+            "Role",
+            "host (host)"
+          ],
+          [
+            "Start after all",
+            "Check the guide returns needs-decision = false"
+          ],
+          [
+            "If a prerequisite fails",
+            "Pause this step"
+          ],
+          [
+            "Wait for",
+            "Event · release.published"
+          ],
+          [
+            "Permission",
+            "Request mission.checkpoint for host"
+          ],
+          [
+            "Proposed effect",
+            "save-wake · mission.checkpoint"
+          ]
+        ]
+      },
+      {
+        "id": "ask",
+        "label": "Wait for answer",
+        "details": [
+          [
+            "Work",
+            "Checkpoint the Mission"
+          ],
+          [
+            "Role",
+            "host (host)"
+          ],
+          [
+            "Start after all",
+            "Check the guide returns needs-decision = true"
+          ],
+          [
+            "If a prerequisite fails",
+            "Pause this step"
+          ],
+          [
+            "Wait for",
+            "Answer to the linked Forum question"
+          ],
+          [
+            "Permission",
+            "Request forum.ask for host"
+          ],
+          [
+            "Permission",
+            "Request mission.checkpoint for host"
+          ],
+          [
+            "Proposed effect",
+            "question · forum.ask"
+          ],
+          [
+            "Proposed effect",
+            "save-wake · mission.checkpoint"
+          ]
+        ]
+      }
+    ],
+    "examples": [
+      {
+        "id": "exercise-passed",
+        "observations": [
+          [
+            "release",
+            "ok"
+          ],
+          [
+            "check",
+            "ok"
+          ]
+        ],
+        "outcomes": {
+          "wait": "ready",
+          "ask": "excluded"
+        }
+      },
+      {
+        "id": "needs-a-decision",
+        "observations": [
+          [
+            "release",
+            "ok"
+          ],
+          [
+            "check",
+            "ok"
+          ]
+        ],
+        "outcomes": {
+          "wait": "excluded",
+          "ask": "ready"
+        }
+      }
+    ]
+  },
+  {
+    "edges": [
+      {
+        "source": "build",
+        "target": "tests",
+        "condition": "Build succeeds"
+      },
+      {
+        "source": "build",
+        "target": "review",
+        "condition": "Build succeeds"
+      },
+      {
+        "source": "tests",
+        "target": "summarize",
+        "condition": "Test succeeds"
+      },
+      {
+        "source": "review",
+        "target": "summarize",
+        "condition": "Review succeeds"
+      }
+    ],
+    "id": "vapor-examples/software-handoff",
+    "slug": "review-a-change",
+    "revision": "f90992d54b63112be830b17e1f7dfdf5627a9dfbb6e1928622d33752dcd5a17d",
+    "title": "Review a change",
+    "steps": [
+      {
+        "id": "build",
+        "label": "Build",
+        "details": [
+          [
+            "Work",
+            "Perform a program task"
+          ],
+          [
+            "Role",
+            "worker (agent)"
+          ],
+          [
+            "Next",
+            "Test when Build succeeds"
+          ],
+          [
+            "Next",
+            "Review when Build succeeds"
+          ],
+          [
+            "Wait for",
+            "Program entry · task.done"
+          ],
+          [
+            "Permission",
+            "Request session.start@1 for worker"
+          ],
+          [
+            "Proposed effect",
+            "start · session.start@1"
+          ],
+          [
+            "Program limit",
+            "2 concurrent tasks"
+          ],
+          [
+            "Program effect",
+            "notify@1 on all tasks terminal"
+          ],
+          [
+            "Program effect",
+            "decision.ask@1 on cyclic input"
+          ]
+        ]
+      },
+      {
+        "id": "tests",
+        "label": "Test",
+        "details": [
+          [
+            "Work",
+            "Perform a program task"
+          ],
+          [
+            "Role",
+            "worker (agent)"
+          ],
+          [
+            "Start after all",
+            "Build succeeds"
+          ],
+          [
+            "If a prerequisite fails",
+            "Skip this step"
+          ],
+          [
+            "Next",
+            "Summarize when Test succeeds"
+          ],
+          [
+            "Wait for",
+            "Program entry · task.done"
+          ],
+          [
+            "Permission",
+            "Request session.start@1 for worker"
+          ],
+          [
+            "Proposed effect",
+            "start · session.start@1"
+          ],
+          [
+            "Program limit",
+            "2 concurrent tasks"
+          ],
+          [
+            "Program effect",
+            "notify@1 on all tasks terminal"
+          ],
+          [
+            "Program effect",
+            "decision.ask@1 on cyclic input"
+          ]
+        ]
+      },
+      {
+        "id": "review",
+        "label": "Review",
+        "details": [
+          [
+            "Work",
+            "Perform a program task"
+          ],
+          [
+            "Role",
+            "worker (agent)"
+          ],
+          [
+            "Start after all",
+            "Build succeeds"
+          ],
+          [
+            "If a prerequisite fails",
+            "Skip this step"
+          ],
+          [
+            "Next",
+            "Summarize when Review succeeds"
+          ],
+          [
+            "Wait for",
+            "Program entry · task.done"
+          ],
+          [
+            "Permission",
+            "Request session.start@1 for worker"
+          ],
+          [
+            "Proposed effect",
+            "start · session.start@1"
+          ],
+          [
+            "Program limit",
+            "2 concurrent tasks"
+          ],
+          [
+            "Program effect",
+            "notify@1 on all tasks terminal"
+          ],
+          [
+            "Program effect",
+            "decision.ask@1 on cyclic input"
+          ]
+        ]
+      },
+      {
+        "id": "summarize",
+        "label": "Summarize",
+        "details": [
+          [
+            "Work",
+            "Perform a program task"
+          ],
+          [
+            "Role",
+            "worker (agent)"
+          ],
+          [
+            "Start after all",
+            "Test succeeds and Review succeeds"
+          ],
+          [
+            "If a prerequisite fails",
+            "Skip this step"
+          ],
+          [
+            "Wait for",
+            "Program entry · task.done"
+          ],
+          [
+            "Permission",
+            "Request session.start@1 for worker"
+          ],
+          [
+            "Proposed effect",
+            "start · session.start@1"
+          ],
+          [
+            "Program limit",
+            "2 concurrent tasks"
+          ],
+          [
+            "Program effect",
+            "notify@1 on all tasks terminal"
+          ],
+          [
+            "Program effect",
+            "decision.ask@1 on cyclic input"
+          ]
+        ]
+      }
+    ],
+    "examples": [
+      {
+        "id": "both-checks-pass",
+        "observations": [
+          [
+            "build",
+            "ok"
+          ],
+          [
+            "review",
+            "ok"
+          ],
+          [
+            "tests",
+            "ok"
+          ]
+        ],
+        "outcomes": {
+          "summarize": "ready"
+        }
+      },
+      {
+        "id": "test-fails",
+        "observations": [
+          [
+            "build",
+            "ok"
+          ],
+          [
+            "tests",
+            "failed"
+          ]
+        ],
+        "outcomes": {
+          "review": "ready",
+          "summarize": "skipped"
+        }
+      }
+    ]
+  }
+]
