@@ -40,8 +40,9 @@ use vapor_vt::screen::TerminalStatusEvent;
 use vapor_vt::{
     AccountCopyQuestion, AntigravityState, ApprovalRequest, CAPABILITY_REPLY, ClaudeCodeState,
     CodexState, FolderQuestion, LimitedModel, ProgramStatus, ScreenClassification, StatusFrame,
-    VtScreen, classify, claude_limited_model, encode_osc_7501, offers_paid_usage,
-    read_account_copy_question, read_approval_request, read_folder_question, shows_draft,
+    VtScreen, classify, classify_lines, claude_limited_model, encode_osc_7501, offers_paid_usage,
+    read_account_copy_question_lines, read_approval_request_lines, read_folder_question_lines,
+    shows_draft,
 };
 
 use crate::approvals::{ApprovalSettings, Approver, LastScreen, SessionFacts};
@@ -237,6 +238,7 @@ fn output_after_exit(rx: &mpsc::Receiver<PtyEvent>, wait: Duration) -> (Vec<Vec<
     loop {
         match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
             Ok(PtyEvent::Output(chunk)) => chunks.push(chunk),
+            Ok(PtyEvent::Wake) => {}
             Ok(PtyEvent::Eof) | Err(mpsc::RecvTimeoutError::Disconnected) => {
                 return (chunks, true);
             }
@@ -667,6 +669,8 @@ pub struct SessionOutcome {
 
 enum PtyEvent {
     Output(Vec<u8>),
+    /// Wakes the session loop immediately when an off-thread approval verdict arrives.
+    Wake,
     Eof,
 }
 
@@ -678,6 +682,7 @@ struct LivePty {
     writer: SharedPtyWriter,
     child: Box<dyn Child + Send + Sync>,
     rx: mpsc::Receiver<PtyEvent>,
+    wake_tx: mpsc::Sender<PtyEvent>,
     screen: VtScreen,
     account: AccountRecord,
     provider: ProviderKind,
@@ -692,6 +697,8 @@ struct LivePty {
     last_change: Instant,
     /// A digest of the visible text, to tell when it changed.
     screen_digest: u64,
+    /// The screen epoch at which `screen_digest` was last computed.
+    digest_epoch: u64,
     /// Whether this client has started reporting native status.
     native_status: bool,
     reported: Option<ReportedStatuses>,
@@ -875,6 +882,7 @@ impl LivePty {
             .map_err(|e| format!("failed to take PTY writer: {e}"))?;
 
         let (tx, rx) = mpsc::channel();
+        let wake_tx = tx.clone();
         #[cfg(all(test, unix))]
         let gate = tests::READER_GATE.with(|gate| gate.borrow_mut().take());
         std::thread::spawn(move || {
@@ -931,6 +939,7 @@ impl LivePty {
             writer: Arc::new(Mutex::new(writer)),
             child,
             rx,
+            wake_tx,
             screen: VtScreen::new(
                 usize::from(rows.max(1)),
                 usize::from(cols.max(1)),
@@ -944,6 +953,7 @@ impl LivePty {
             last_output: Instant::now(),
             last_change: Instant::now(),
             screen_digest: 0,
+            digest_epoch: 0,
             native_status: false,
             reported: None,
             screen_reset: false,
@@ -1077,15 +1087,19 @@ impl LivePty {
                 }
             }
         }
-        let digest = {
-            use std::hash::{Hash as _, Hasher as _};
-            let mut hasher = std::collections::hash_map::DefaultHasher::new();
-            self.screen.grid().hash(&mut hasher);
-            hasher.finish()
-        };
-        if digest != self.screen_digest {
-            self.screen_digest = digest;
-            self.last_change = self.last_output;
+        let epoch = self.screen.screen_epoch();
+        if epoch != self.digest_epoch {
+            self.digest_epoch = epoch;
+            let digest = {
+                use std::hash::{Hash as _, Hasher as _};
+                let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                self.screen.grid().hash(&mut hasher);
+                hasher.finish()
+            };
+            if digest != self.screen_digest {
+                self.screen_digest = digest;
+                self.last_change = self.last_output;
+            }
         }
         reported
     }
@@ -1393,6 +1407,7 @@ impl LivePty {
                         .map_err(|e| format!("failed to write host output: {e}"))?;
                     self.absorb(&chunk, answer_query);
                 }
+                Ok(PtyEvent::Wake) => {}
                 Ok(PtyEvent::Eof) | Err(mpsc::RecvTimeoutError::Disconnected) => {
                     return Ok(done(self));
                 }
@@ -2122,10 +2137,45 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         // The client's window title names what the session is working on.
         let mut titles = TitleWatch::new(self.config.pace.title_report_pause);
         // Requests for permission: judged off this thread, answered here.
-        let judges = &self.config.approvals.judges;
+        let session_oversight = || -> vapor_core::approval::OversightLevel {
+            let uses_oss = self.config.extra_args.iter().any(|arg| {
+                arg == "--oss" || arg == "--local-provider" || arg.starts_with("--local-provider=")
+            });
+            if uses_oss {
+                return vapor_core::approval::OversightLevel::Elevated;
+            }
+            let routed = self
+                .mission_route
+                .borrow()
+                .as_ref()
+                .map(|r| r.model.clone());
+            let arg_model = self
+                .config
+                .extra_args
+                .windows(2)
+                .find_map(|pair| {
+                    matches!(pair[0].as_str(), "--model" | "-m").then(|| pair[1].as_str())
+                })
+                .or_else(|| {
+                    self.config
+                        .extra_args
+                        .iter()
+                        .find_map(|a| a.strip_prefix("--model="))
+                });
+            let active_model = routed
+                .as_deref()
+                .or(self.config.model.as_deref())
+                .or(arg_model);
+            if active_model.is_none() && self.config.tier == ModelTier::Hydrogen {
+                return vapor_core::approval::OversightLevel::Elevated;
+            }
+            vapor_core::approval::oversight_for_model(active_model)
+        };
+        let mut oversight = session_oversight();
+        let effective_judges = self.config.approvals.judges.effective_for(oversight);
         // Each judge gets its own time; past all of them, and a margin, the person decides.
-        let judge_deadline = judges.timeout
-            * u32::try_from(judges.judges.len().max(1)).unwrap_or(1)
+        let judge_deadline = effective_judges.timeout
+            * u32::try_from(effective_judges.judges.len().max(1)).unwrap_or(1)
             + Duration::from_secs(15);
         // Dropped when the session is over, however this function is left.
         let mut approver = ApproverAtExit {
@@ -2134,9 +2184,25 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 self.config.session_id.clone(),
                 self.config.pace,
             )
-            .with_judge_deadline(judge_deadline),
+            .with_judge_deadline(judge_deadline)
+            .with_fast_allow(self.config.approvals.fast_allow && self.judge.is_none())
+            .with_oversight(oversight),
             on_event: self.on_event.clone(),
         };
+        if approver.handles_requests() && self.judge.is_none() && self.spawn_customizer.is_none() {
+            let transport = Arc::clone(&self.transport);
+            let judges = effective_judges.clone();
+            let session_account = active.account.id.clone();
+            std::thread::spawn(move || {
+                if let Ok(accounts) = transport.list_accounts() {
+                    vapor_providers::judge::prewarm_judge(
+                        &judges,
+                        &accounts,
+                        Some(&session_account),
+                    );
+                }
+            });
+        }
         let (judged_tx, judged_rx) = mpsc::channel::<(String, JudgeResult)>();
         let mut facts = SessionFacts {
             cwd: self.config.cwd.clone(),
@@ -2269,6 +2335,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         emit_osc(&mut host_out, status, msg, &mut last_osc_status)?;
                     }
                 }
+                Ok(PtyEvent::Wake) => {}
                 Ok(PtyEvent::Eof) => {
                     let code = active
                         .child
@@ -2432,6 +2499,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     if let Some(record) = approver.client_exited(now_secs(), LastScreen::Unread) {
                         self.emit_event(PoolEvent::ApprovalUpdated(record));
                     }
+                    oversight = session_oversight();
+                    approver.set_oversight(oversight);
                     park = None;
                     limit_input = None;
                     last_work_input = input_before_walk;
@@ -2591,23 +2660,32 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 }
                 if let Some((approval_id, prompt)) = step.judge {
                     let transport = Arc::clone(&self.transport);
-                    let judges = self.config.approvals.judges.clone();
+                    let judges = self.config.approvals.judges.effective_for(oversight);
                     let judge = self.judge.clone();
                     let session_account = active.account.id.clone();
                     let done = judged_tx.clone();
+                    let wake = active.wake_tx.clone();
                     std::thread::spawn(move || {
                         let result = match judge {
                             Some(judge) => judge(&prompt),
-                            None => transport.list_accounts().and_then(|accounts| {
-                                vapor_providers::judge::run_judge(
+                            None => match transport.list_accounts() {
+                                Ok(accounts) => vapor_providers::judge::run_judge(
                                     &judges,
                                     &accounts,
                                     Some(&session_account),
                                     &prompt,
+                                ),
+                                Err(err) => vapor_providers::judge::run_judge(
+                                    &judges,
+                                    &[],
+                                    Some(&session_account),
+                                    &prompt,
                                 )
-                            }),
+                                .map_err(|_| err),
+                            },
                         };
                         let _ = done.send((approval_id, result));
+                        let _ = wake.send(PtyEvent::Wake);
                     });
                 }
                 for record in step.records {
@@ -2673,10 +2751,12 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 None if let Some(question) = question_waits => {
                     tracker.set_hold(Some(Status::needs_you(AttentionKind::Permission, question)))
                 }
-                None if approval_waits.is_some() => tracker.set_hold(Some(Status::needs_you(
-                    AttentionKind::Permission,
-                    approval_waits.clone().unwrap_or_default(),
-                ))),
+                None if approval_waits.is_some() => {
+                    tracker.set_hold_immediate(Some(Status::needs_you(
+                        AttentionKind::Permission,
+                        approval_waits.clone().unwrap_or_default(),
+                    )))
+                }
                 // Not while the screen is waiting to be redrawn at a new width: the
                 // question is unreadable then, not gone.
                 Some(AttentionKind::Permission)
@@ -3908,6 +3988,7 @@ fn wait_for_replacement_admission(
                 rep.absorb(&chunk, true);
                 view = ScreenView::read(rep);
             }
+            Ok(PtyEvent::Wake) => {}
             Ok(PtyEvent::Eof) | Err(mpsc::RecvTimeoutError::Disconnected) => {
                 return AdmissionResult::TimedOut;
             }
@@ -3972,13 +4053,34 @@ impl Default for ScreenView {
 impl ScreenView {
     fn read(pty: &LivePty) -> Self {
         let provider = to_vt_provider(pty.provider);
-        let classification = classify(provider, &pty.screen);
+        if !pty.screen.frame_complete() || !pty.screen.drawn_since_resize() {
+            let classification = match provider {
+                vapor_vt::ProviderKind::ClaudeCode => {
+                    ScreenClassification::ClaudeCode(ClaudeCodeState::Unknown)
+                }
+                vapor_vt::ProviderKind::Codex => ScreenClassification::Codex(CodexState::Unknown),
+                vapor_vt::ProviderKind::Antigravity => {
+                    ScreenClassification::Antigravity(AntigravityState::Unknown)
+                }
+            };
+            return Self {
+                classification,
+                folder_question: None,
+                approval: None,
+                account_copy: None,
+                at_empty_prompt: false,
+            };
+        }
+        let lines = pty.screen.visible_lines();
+        let cols = pty.screen.cols();
+        let classification =
+            classify_lines(provider, &lines, Some(cols), Some(pty.screen.cursor()));
         Self {
             classification,
-            folder_question: read_folder_question(provider, &pty.screen),
-            approval: read_approval_request(provider, &pty.screen),
+            folder_question: read_folder_question_lines(provider, &lines, cols),
+            approval: read_approval_request_lines(provider, &lines, cols),
             account_copy: (pty.provider == ProviderKind::Claude)
-                .then(|| read_account_copy_question(&pty.screen))
+                .then(|| read_account_copy_question_lines(&lines, cols))
                 .flatten(),
             at_empty_prompt: is_admitted_state(classification),
         }

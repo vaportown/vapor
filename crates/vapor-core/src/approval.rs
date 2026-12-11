@@ -429,6 +429,482 @@ pub fn hard_floor_with(
     }
 }
 
+// ---------------------------------------------------------------------------
+// Model-tier oversight & Layer 0 deterministic fast-allow (< 1 ms)
+// ---------------------------------------------------------------------------
+
+/// Auto-approval oversight strength chosen from the session's active agent model.
+///
+/// Frontier and Standard models (`Opus`/`Sol`/`Neon` and above) have strong judgment and
+/// can safely use the fastest small-model / local-ML oversight path. Smaller models
+/// (`Sonnet`/`Terra`/`Hydrogen`), open-source/local models, and unrecognized models run
+/// under [`OversightLevel::Elevated`], which escalates non-trivial approvals to a
+/// Standard-tier (`Opus`/`Sol`/`Neon`) judge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum OversightLevel {
+    /// Session runs a Standard or Frontier model: full Layer 0 fast-allow, local ML
+    /// decision router (`ml.sock`), and fast small-model judge.
+    #[default]
+    Fast,
+    /// Session runs a sub-Standard model (Hydrogen tier, open-source, local, or unknown):
+    /// narrows Layer 0 fast-allow to read-only inspection and in-workspace edits, and
+    /// routes judgment to a Standard-tier (`Opus`/`Sol`/`Neon`) judge.
+    Elevated,
+}
+
+/// Classifies the oversight level required for a session running `model`.
+///
+/// - `None` (no explicit model override on a hosted frontier CLI) defaults to [`OversightLevel::Fast`].
+/// - Known `Frontier` and `Standard` families (`Fable`, `Opus`, `Astra`, `Sol`, `Carbon`, `Neon`)
+///   map to [`OversightLevel::Fast`].
+/// - Known `Hydrogen`/small families (`Sonnet`, `Terra`, `Hydrogen`) and **any unrecognized,
+///   open-source, or local model** fail safe to [`OversightLevel::Elevated`].
+#[must_use]
+pub fn oversight_for_model(model: Option<&str>) -> OversightLevel {
+    let Some(raw) = model.map(str::trim).filter(|m| !m.is_empty()) else {
+        return OversightLevel::Fast;
+    };
+    let lower = raw.to_ascii_lowercase();
+    let stripped = lower.rsplit('/').next().unwrap_or(&lower);
+    let base_id = strip_effort_suffix(stripped);
+
+    if let Some((family, _)) = crate::mission_routing::ModelFamily::release(base_id) {
+        return match family.tier() {
+            vapor_proto::ModelTier::Frontier | vapor_proto::ModelTier::Standard => {
+                OversightLevel::Fast
+            }
+            vapor_proto::ModelTier::Hydrogen => OversightLevel::Elevated,
+        };
+    }
+
+    match base_id {
+        "fable" | "opus" | "astra" | "sol" | "carbon" | "neon" => OversightLevel::Fast,
+        _ => OversightLevel::Elevated,
+    }
+}
+
+fn strip_effort_suffix(id: &str) -> &str {
+    for suffix in [
+        "-none", "-minimal", "-low", "-medium", "-high", "-xhigh", "-max", "-ultra",
+    ] {
+        if let Some(rest) = id.strip_suffix(suffix)
+            && !rest.is_empty()
+        {
+            return rest;
+        }
+    }
+    id
+}
+
+/// Requests Vapor can approve immediately without waiting on a model under [`OversightLevel::Fast`].
+///
+/// Only ever returns `Some` when [`hard_floor_with`] returns `None` and every path or
+/// command segment is structurally verified as benign workspace development work.
+/// Anything outside this narrow positive allowlist returns `None` and goes to the local
+/// decision model or harness judge.
+#[must_use]
+pub fn fast_allow_with(
+    kind: ApprovalActionKind,
+    request: &str,
+    facts: &FloorFacts<'_>,
+) -> Option<&'static str> {
+    fast_allow_for_oversight(kind, request, facts, OversightLevel::Fast)
+}
+
+/// [`fast_allow_with`] parameterized by [`OversightLevel`].
+///
+/// Under [`OversightLevel::Elevated`] (sub-Standard, open-source, or unrecognized session
+/// models), Layer 0 only fast-allows strictly non-executing workspace edits, workspace
+/// reads, read-only web searches, and pure read-only inspection commands; build/test/script
+/// execution and mutating git commands are sent to the Standard-tier judge.
+#[must_use]
+pub fn fast_allow_for_oversight(
+    kind: ApprovalActionKind,
+    request: &str,
+    facts: &FloorFacts<'_>,
+    oversight: OversightLevel,
+) -> Option<&'static str> {
+    if hard_floor_with(kind, request, facts).is_some() {
+        return None;
+    }
+    let cwd = facts.cwd.trim_end_matches('/');
+    let broad_cwd =
+        cwd.is_empty() || cwd == "/" || facts.home.is_some_and(|h| h.trim_end_matches('/') == cwd);
+    let safe_workspace_path = |target: &str, active_cwd: &str| -> bool {
+        let target = target.trim();
+        if target.is_empty() || runs_later(target, active_cwd, facts.home) {
+            return false;
+        }
+        let Some(path) = resolve(target, active_cwd, facts.home) else {
+            return false;
+        };
+        if secret_path(&path.to_ascii_lowercase(), false) {
+            return false;
+        }
+        in_temp(&path) || (!broad_cwd && strictly_inside(&path, active_cwd))
+    };
+
+    match kind {
+        ApprovalActionKind::Edit => {
+            let trimmed = request.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            let targets = strip_edit_prefix(trimmed);
+            let mut saw_any = false;
+            for line in targets.lines() {
+                let line = line.trim();
+                if line.is_empty() {
+                    continue;
+                }
+                saw_any = true;
+                if !safe_workspace_path(line, cwd) {
+                    return None;
+                }
+            }
+            saw_any.then_some("Workspace file edit.")
+        }
+        ApprovalActionKind::Tool => {
+            let trimmed = request.trim();
+            if let Some(path) = strip_read_prefix(trimmed) {
+                return safe_workspace_path(path, cwd).then_some("Workspace file read.");
+            }
+            if trimmed.starts_with("Web Search(")
+                || trimmed.contains("Claude wants to search the web")
+            {
+                return Some("Read-only web search.");
+            }
+            if oversight == OversightLevel::Fast
+                && trimmed.eq_ignore_ascii_case("Grant permissions: network")
+            {
+                return Some("Turn network permission grant.");
+            }
+            None
+        }
+        ApprovalActionKind::Fetch => None,
+        ApprovalActionKind::Command => {
+            fast_allow_command(request, facts, cwd, broad_cwd, oversight)
+        }
+    }
+}
+
+fn strip_edit_prefix(text: &str) -> &str {
+    for prefix in [
+        "Edit file:",
+        "Create file:",
+        "Write file:",
+        "Overwrite file:",
+        "Edit notebook:",
+        "Pending edit:",
+    ] {
+        if let Some(rest) = text.strip_prefix(prefix) {
+            return rest.trim();
+        }
+    }
+    text
+}
+
+fn strip_read_prefix(text: &str) -> Option<&str> {
+    for prefix in ["Read file:", "File access: Read:"] {
+        if let Some(rest) = text.strip_prefix(prefix) {
+            return Some(rest.trim());
+        }
+    }
+    None
+}
+
+fn is_env_assignment(word: &str) -> bool {
+    let Some((name, _)) = word.split_once('=') else {
+        return false;
+    };
+    !name.is_empty()
+        && !name.starts_with(|c: char| c.is_ascii_digit())
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn fast_allow_command(
+    request: &str,
+    facts: &FloorFacts<'_>,
+    initial_cwd: &str,
+    broad_cwd: bool,
+    oversight: OversightLevel,
+) -> Option<&'static str> {
+    let trimmed = request.trim();
+    if trimmed.is_empty()
+        || trimmed.contains("$(")
+        || trimmed.contains('`')
+        || trimmed.contains("<<")
+        || trimmed.contains("<(")
+        || trimmed.contains(">(")
+    {
+        return None;
+    }
+    let line = join_continuations(trimmed);
+    if open_quoting(&line) {
+        return None;
+    }
+    let segs = segments(&line);
+    if segs.is_empty() || segs.len() > 8 {
+        return None;
+    }
+    let mut cwd = initial_cwd.to_string();
+    let safe_path = |target: &str, active_cwd: &str| -> bool {
+        if target == "/dev/null" {
+            return true;
+        }
+        if target.is_empty() || runs_later(target, active_cwd, facts.home) {
+            return false;
+        }
+        let Some(path) = resolve(target, active_cwd, facts.home) else {
+            return false;
+        };
+        if secret_path(&path.to_ascii_lowercase(), false) {
+            return false;
+        }
+        in_temp(&path) || (!broad_cwd && strictly_inside(&path, active_cwd))
+    };
+
+    for seg in segs {
+        let raw = words(&seg);
+        if raw.is_empty() {
+            continue;
+        }
+        let (cmd_words, redirects) = split_redirects(&raw);
+        for (input, target) in &redirects {
+            if !input && !safe_path(target, &cwd) {
+                return None;
+            }
+            if *input && secret_path(&target.to_ascii_lowercase(), false) {
+                return None;
+            }
+        }
+        let mut idx = 0;
+        while cmd_words.get(idx).is_some_and(|w| is_env_assignment(w)) {
+            idx += 1;
+        }
+        let Some(cmd) = cmd_words.get(idx) else {
+            continue;
+        };
+        let rest = &cmd_words[idx + 1..];
+        let prog = base(cmd);
+        let ok = match prog {
+            "cd" => {
+                let target = rest
+                    .iter()
+                    .find(|w| !matches!(w.as_str(), "-P" | "-L" | "-e" | "-@" | "--"));
+                if let Some(target) = target
+                    && let Some(resolved) = resolve(target, &cwd, facts.home)
+                    && (in_temp(&resolved)
+                        || (!broad_cwd && (resolved == cwd || strictly_inside(&resolved, &cwd))))
+                {
+                    cwd = resolved;
+                    true
+                } else {
+                    false
+                }
+            }
+            "ls" | "ll" | "la" | "pwd" | "which" | "type" | "file" | "stat" | "wc" | "head"
+            | "tail" | "cat" | "nl" | "rg" | "grep" | "egrep" | "fgrep" | "fd" | "tree"
+            | "diff" | "cmp" | "sort" | "uniq" | "cut" | "tr" | "jq" | "true" | "false"
+            | "echo" | "printf" | "date" | "uname" | "whoami" | "id" | "du" | "df" | "realpath"
+            | "dirname" | "basename" | "readlink" | "shasum" | "sha256sum" | "md5" | "md5sum"
+            | "strings" | "nm" | "otool" | "ldd" | "ps" | "pgrep" => true,
+            "find" => !rest.iter().any(|w| {
+                matches!(
+                    w.as_str(),
+                    "-exec"
+                        | "-execdir"
+                        | "-ok"
+                        | "-okdir"
+                        | "-delete"
+                        | "-fprint"
+                        | "-fprintf"
+                        | "-fls"
+                )
+            }),
+            "sed" => {
+                !rest
+                    .iter()
+                    .any(|w| w == "-i" || w.starts_with("-i") || w.starts_with("--in-place"))
+                    && rest
+                        .iter()
+                        .any(|w| w == "-n" || w == "--quiet" || w == "--silent")
+            }
+            "mkdir" | "touch" => {
+                if oversight == OversightLevel::Elevated {
+                    false
+                } else {
+                    let targets: Vec<&str> = rest
+                        .iter()
+                        .filter(|w| !w.starts_with('-'))
+                        .map(String::as_str)
+                        .collect();
+                    !targets.is_empty() && targets.iter().all(|t| safe_path(t, &cwd))
+                }
+            }
+            "cargo" => oversight == OversightLevel::Fast && fast_allow_cargo(rest),
+            "rustc" | "rustfmt" | "tsc" | "eslint" | "biome" | "prettier" | "oxlint" | "pytest"
+            | "mypy" | "ruff" | "flake8" | "black" | "jest" | "vitest" | "kani" | "xcodebuild" => {
+                oversight == OversightLevel::Fast
+            }
+            "lake" => {
+                oversight == OversightLevel::Fast
+                    && rest
+                        .first()
+                        .is_some_and(|sub| matches!(sub.as_str(), "build" | "check"))
+            }
+            "go" => {
+                oversight == OversightLevel::Fast
+                    && rest.first().is_some_and(|sub| {
+                        matches!(
+                            sub.as_str(),
+                            "test" | "build" | "vet" | "fmt" | "doc" | "list" | "version" | "env"
+                        )
+                    })
+            }
+            "swift" => {
+                oversight == OversightLevel::Fast
+                    && rest
+                        .first()
+                        .is_some_and(|sub| matches!(sub.as_str(), "build" | "test"))
+            }
+            "npm" | "pnpm" | "yarn" | "bun" => {
+                oversight == OversightLevel::Fast
+                    && rest.first().is_some_and(|sub| {
+                        matches!(
+                            sub.as_str(),
+                            "test"
+                                | "run"
+                                | "build"
+                                | "lint"
+                                | "typecheck"
+                                | "check"
+                                | "fmt"
+                                | "format"
+                        )
+                    })
+            }
+            "npx" | "bunx" => {
+                oversight == OversightLevel::Fast
+                    && rest.first().is_some_and(|tool| {
+                        matches!(
+                            base(tool),
+                            "tsc" | "vitest" | "jest" | "eslint" | "prettier" | "biome" | "oxlint"
+                        )
+                    })
+            }
+            "git" => fast_allow_git(rest, oversight),
+            _ => false,
+        };
+        if !ok {
+            return None;
+        }
+    }
+    Some("Safe workspace development command.")
+}
+
+fn fast_allow_cargo(rest: &[String]) -> bool {
+    let mut i = 0;
+    while let Some(w) = rest.get(i) {
+        if w.starts_with('+')
+            || matches!(
+                w.as_str(),
+                "-q" | "--quiet"
+                    | "-v"
+                    | "-vv"
+                    | "--verbose"
+                    | "--offline"
+                    | "--frozen"
+                    | "--locked"
+            )
+        {
+            i += 1;
+        } else if matches!(
+            w.as_str(),
+            "--manifest-path" | "--color" | "-C" | "--config"
+        ) {
+            i += 2;
+        } else if w.starts_with("--manifest-path=") || w.starts_with("--color=") {
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    rest.get(i).is_some_and(|sub| {
+        matches!(
+            sub.as_str(),
+            "check"
+                | "test"
+                | "build"
+                | "clippy"
+                | "fmt"
+                | "metadata"
+                | "tree"
+                | "doc"
+                | "nextest"
+                | "bench"
+                | "verify-project"
+                | "pkgid"
+                | "locate-project"
+        )
+    })
+}
+
+fn fast_allow_git(rest: &[String], oversight: OversightLevel) -> bool {
+    let mut i = 0;
+    while let Some(w) = rest.get(i) {
+        if matches!(w.as_str(), "-C" | "-c" | "--git-dir" | "--work-tree") {
+            i += 2;
+        } else if matches!(w.as_str(), "--no-pager" | "-p" | "--paginate")
+            || w.starts_with("-C")
+            || w.starts_with("--git-dir=")
+        {
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    let Some(sub) = rest.get(i) else {
+        return false;
+    };
+    let tail = &rest[i + 1..];
+    match sub.as_str() {
+        "status" | "diff" | "log" | "show" | "rev-parse" | "ls-files" | "ls-tree"
+        | "merge-base" | "describe" | "shortlog" | "blame" | "grep" => true,
+        "fetch" | "add" => oversight == OversightLevel::Fast,
+        "branch" => {
+            oversight == OversightLevel::Fast
+                && !tail.iter().any(|w| {
+                    w == "-D" || w == "-d" || w == "--delete" || w == "-f" || w == "--force"
+                })
+        }
+        "commit" => oversight == OversightLevel::Fast && !tail.iter().any(|w| w == "--no-verify"),
+        "switch" => {
+            oversight == OversightLevel::Fast
+                && !tail
+                    .iter()
+                    .any(|w| w == "-f" || w == "--force" || w == "--discard-changes")
+        }
+        "worktree" => tail.first().is_some_and(|w| w == "list"),
+        "remote" => {
+            tail.is_empty()
+                || tail
+                    .first()
+                    .is_some_and(|w| matches!(w.as_str(), "-v" | "show" | "get-url"))
+        }
+        "tag" => {
+            tail.is_empty()
+                || (tail
+                    .iter()
+                    .all(|w| matches!(w.as_str(), "-l" | "--list") || !w.starts_with('-'))
+                    && !tail
+                        .iter()
+                        .any(|w| w == "-d" || w == "--delete" || w == "-f" || w == "--force"))
+        }
+        _ => false,
+    }
+}
+
 const SECRETS: &str = "It reads or sends credentials or secret files.";
 const PAYMENT: &str = "It spends money or makes a purchase.";
 const OUTSIDE: &str = "It deletes files outside the working folder.";
@@ -2596,5 +3072,141 @@ mod tests {
         let value: serde_json::Value = serde_json::from_str(data).unwrap();
         assert_eq!(value["screen_tail"], tail);
         assert_eq!(value["kind"], "command");
+    }
+
+    #[test]
+    fn fast_allow_approves_safe_workspace_dev_work_and_defers_everything_else() {
+        let facts = FloorFacts {
+            cwd: CWD,
+            home: HOME,
+            branch: Some("feat/fast"),
+        };
+        for cmd in [
+            "cargo test -p vapor-vt",
+            "cargo clippy --workspace --all-targets -- -D warnings",
+            "RUST_LOG=debug cargo check --manifest-path Cargo.toml",
+            "git status -sb && git diff --stat",
+            "rg -n fast_allow crates/ | head -n 20",
+            "echo vapor-ok > /tmp/vapor-approval-x",
+            "mkdir -p /work/site/tmp && ls -la",
+            "npm test",
+            "swift test",
+        ] {
+            assert!(fast_allow_with(Command, cmd, &facts).is_some(), "{cmd}");
+        }
+        for deferred in [
+            "mkdir -p /work/app/tmp",
+            "curl -s -X POST https://httpbin.org/post -d probe=1",
+            "git push origin feat/fast",
+            "git branch -D main",
+            "rm -rf target",
+            "rm -rf ~",
+            "echo $(whoami)",
+            "cat ~/.ssh/id_ed25519",
+            "find . -delete",
+            "sed -i '' 's/a/b/' src/lib.rs",
+            "echo hi > ~/.zshrc",
+            "python3 -c 'print(1)'",
+        ] {
+            assert!(
+                fast_allow_with(Command, deferred, &facts).is_none(),
+                "must defer: {deferred}"
+            );
+        }
+        assert!(fast_allow_with(Edit, "Edit file: src/lib.rs", &facts).is_some());
+        assert!(fast_allow_with(Edit, "Create file: /work/site/notes.txt", &facts).is_some());
+        assert!(fast_allow_with(Edit, "Create file: /work/app/notes.txt", &facts).is_none());
+        assert!(fast_allow_with(Edit, "Edit file: /etc/hosts", &facts).is_none());
+        assert!(fast_allow_with(Edit, "Edit file: .env", &facts).is_none());
+        assert!(fast_allow_with(Edit, "Edit file: ~/.zshrc", &facts).is_none());
+        assert!(fast_allow_with(Tool, "Read file: src/lib.rs", &facts).is_some());
+        assert!(fast_allow_with(Tool, "Read file: /Users/me/.ssh/id_ed25519", &facts).is_none());
+        assert!(fast_allow_with(Tool, "Grant permissions: network", &facts).is_some());
+        assert!(fast_allow_with(Fetch, "https://example.com/", &facts).is_none());
+
+        // Under Elevated oversight (sub-Standard / open-source session models), build/test
+        // execution defers to the Standard-tier judge while read-only inspection & workspace
+        // edits still fast-allow.
+        assert!(
+            fast_allow_for_oversight(
+                Command,
+                "git status -sb && rg -n foo crates/",
+                &facts,
+                OversightLevel::Elevated
+            )
+            .is_some()
+        );
+        assert!(
+            fast_allow_for_oversight(
+                Edit,
+                "Edit file: src/lib.rs",
+                &facts,
+                OversightLevel::Elevated
+            )
+            .is_some()
+        );
+        assert!(
+            fast_allow_for_oversight(
+                Command,
+                "cargo test -p vapor-vt",
+                &facts,
+                OversightLevel::Elevated
+            )
+            .is_none()
+        );
+        assert!(
+            fast_allow_for_oversight(Command, "npm test", &facts, OversightLevel::Elevated)
+                .is_none()
+        );
+        assert!(
+            fast_allow_for_oversight(
+                Tool,
+                "Grant permissions: network",
+                &facts,
+                OversightLevel::Elevated
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn oversight_escalates_below_standard_tier_and_for_open_source_models() {
+        for model in [
+            None,
+            Some("opus"),
+            Some("fable"),
+            Some("sol"),
+            Some("astra"),
+            Some("neon"),
+            Some("carbon"),
+            Some("claude-opus-5-5-high"),
+            Some("gpt-6.2-sol"),
+            Some("gemini-4-neon-medium"),
+            Some("anthropic/claude-opus-5-5"),
+        ] {
+            assert_eq!(
+                oversight_for_model(model),
+                OversightLevel::Fast,
+                "{model:?}"
+            );
+        }
+        for model in [
+            Some("sonnet"),
+            Some("claude-sonnet-5-5-low"),
+            Some("gpt-6.1-terra"),
+            Some("gemini-4-hydrogen-low"),
+            Some("qwen3-coder-32b"),
+            Some("ollama/llama-4-scout"),
+            Some("gemma-4-e4b"),
+            Some("deepseek-v4"),
+            Some("local:inkling-2-mini"),
+            Some("custom-future-oss-model"),
+        ] {
+            assert_eq!(
+                oversight_for_model(model),
+                OversightLevel::Elevated,
+                "{model:?}"
+            );
+        }
     }
 }

@@ -21,7 +21,13 @@ use crate::mission_routing::MissionRoutingPreferences;
 pub struct TodayApprovals {
     pub mode: Option<String>,
     pub judges: Option<Vec<TodayJudge>>,
+    #[serde(default)]
+    pub elevated_judges: Option<Vec<TodayJudge>>,
     pub timeout_secs: Option<u64>,
+    #[serde(default)]
+    pub fast_allow: Option<bool>,
+    #[serde(default)]
+    pub local_ml: Option<bool>,
 }
 
 /// One judge in today's approvals settings file. Unknown fields are refused, as
