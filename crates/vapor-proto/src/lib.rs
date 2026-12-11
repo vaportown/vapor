@@ -18,7 +18,7 @@ pub mod session_views;
 pub mod surface;
 
 pub use messaging_shepherd::{
-    MessageDeliveryMode, PrFollowupObligation, RegisterTrackedPrRequest,
+    ForgeKind, MessageDeliveryMode, PrFollowupObligation, RegisterTrackedPrRequest,
     ReplySessionMessageRequest, RevivalPacket, SendSessionMessageRequest,
     SendSessionMessageResponse, SessionDeliveryState, SweepTrackedPrsRequest,
     SweepTrackedPrsResponse, TrackedPrAction, TrackedPrKind, TrackedPrRecord,

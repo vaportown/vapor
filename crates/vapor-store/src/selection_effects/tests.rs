@@ -273,6 +273,45 @@ fn review_source_receiver_policy_and_consent_are_independent_at_every_boundary()
 }
 
 #[test]
+fn losing_the_witness_seals_a_journal_even_after_its_last_session_was_removed() {
+    let dir = std::env::temp_dir().join(format!("selection-orphan-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("main.db");
+    let db = VaporStore::open(&path, HOST).unwrap();
+    let request = seed(&db);
+    let preview = db.prepare_selection(&request, 4, &safe, &enrolled).unwrap();
+    db.confirm_selection(&confirm(&request, &preview), 4, &safe, &enrolled)
+        .unwrap();
+    assert!(
+        db.receive_selection(HOST, WRAPPER, &presence(), 5, &safe, &enrolled)
+            .unwrap()
+            .is_some()
+    );
+    assert!(db.remove_task(&request.recipient.task_id, 5).unwrap());
+    {
+        let db = db.inner.lock().unwrap();
+        let rows = db.conn.query(
+            "SELECT 1 WHERE NOT EXISTS(SELECT 1 FROM _vapor_view_sources)
+                AND NOT EXISTS(SELECT 1 FROM _vapor_view_grants)
+                AND EXISTS(SELECT 1 FROM _vapor_selection_effects WHERE phase='outcome_unknown' AND settled IS NULL)",
+            &[],
+        ).unwrap();
+        assert_eq!(rows.len(), 1);
+    }
+    drop(db);
+    std::fs::remove_file(dir.join("main.db.session-views")).unwrap();
+    let db = VaporStore::open(&path, HOST).unwrap();
+    let observation = SettleSelection {
+        request_id: request.request_id,
+        observation: WrapperObservation::Submitted,
+    };
+    let settlement = db.settle_selection(HOST, WRAPPER, &observation, 6, &enrolled);
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
+    assert_eq!(settlement.err(), Some(Refusal::Unavailable));
+}
+
+#[test]
 fn database_only_restore_preserves_uncertainty_and_cannot_reopen_a_closed_observation() {
     let dir = std::env::temp_dir().join(format!("selection-restore-{}", std::process::id()));
     std::fs::create_dir(&dir).unwrap();
@@ -402,6 +441,9 @@ fn killed_writer_before_and_after_external_input_cannot_release_the_passage_twic
 fn ordinary_session_numbers_remain_readable_and_registered_values_still_win() {
     let id = "task-1797000000-1";
     assert!(checked_session_id(id, &safe).unwrap());
+    assert!(checked_session_id("task-0-0", &safe).unwrap());
+    assert!(!checked_session_id("task-00000000000000000001-0007", &safe).unwrap());
+    assert!(!checked_session_id("task-1797000000-01", &safe).unwrap());
     assert!(!checked_session_id(id, &|_| Ok(false)).unwrap());
     assert!(!checked_session_id("task-1797000000-secret", &safe).unwrap());
     assert!(!checked_session_id("task-1797000000-1:ghs_syntheticexample", &safe).unwrap());
