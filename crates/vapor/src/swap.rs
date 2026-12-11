@@ -4,6 +4,9 @@
 //! In-place PTY swap engine (`PtySessionRunner`) driving `portable-pty`,
 //! `vapor-vt`, `vapor-core::InPlaceRotation`, and `vapor-providers`.
 
+mod program_status;
+use program_status::ReportedStatuses;
+
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, VecDeque};
@@ -688,9 +691,9 @@ struct LivePty {
     last_change: Instant,
     /// A digest of the visible text, to tell when it changed.
     screen_digest: u64,
-    /// The client reports its own status (`OSC 7501`), and this is its latest report.
+    /// Whether this client has started reporting native status.
     native_status: bool,
-    reported: Option<Status>,
+    reported: Option<ReportedStatuses>,
     /// A failed handoff remains actionable across idle reports and partial redraws.
     blocked_handoff: Option<BlockedHandoff>,
     /// Enters Vapor has written to this client.
@@ -1033,7 +1036,30 @@ impl LivePty {
     fn absorb(&mut self, chunk: &[u8], answer_query: bool) -> bool {
         self.last_output = Instant::now();
         self.modes.feed(chunk);
-        self.screen.feed(chunk);
+        let mut reported = false;
+        // A single PTY read can hold more reports than the screen's bounded polling queue.
+        // Drain at OSC terminators, retaining parser state across reads and split ST sequences.
+        for part in chunk.split_inclusive(|b| matches!(b, 0x07 | b'\\')) {
+            self.screen.feed(part);
+            for frame in self.screen.take_status_frames() {
+                match frame {
+                    StatusFrame::Query => {
+                        if answer_query {
+                            let _ = self.write_bytes(CAPABILITY_REPLY.as_bytes());
+                        }
+                    }
+                    StatusFrame::Report(report) => {
+                        reported = true;
+                        self.reported.get_or_insert_default().update(report);
+                    }
+                    StatusFrame::Clear { id } => {
+                        reported = true;
+                        self.reported.get_or_insert_default().clear(id.as_deref());
+                    }
+                }
+            }
+        }
+        self.native_status |= reported;
         let digest = {
             use std::hash::{Hash as _, Hasher as _};
             let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -1044,34 +1070,14 @@ impl LivePty {
             self.screen_digest = digest;
             self.last_change = self.last_output;
         }
-        let mut reported = false;
-        for frame in self.screen.take_status_frames() {
-            match frame {
-                StatusFrame::Query => {
-                    if answer_query {
-                        let _ = self.write_bytes(CAPABILITY_REPLY.as_bytes());
-                    }
-                }
-                StatusFrame::Report(report) => {
-                    reported = true;
-                    self.native_status = true;
-                    self.reported = Some(Status::from_report(&report));
-                }
-                StatusFrame::Clear { .. } => {
-                    reported = true;
-                    self.native_status = true;
-                    self.reported = Some(Status::idle());
-                }
-            }
-        }
         reported
     }
 
     fn supervision_status(&mut self, view: &ScreenView) -> Option<Status> {
+        let reported = self.reported.as_ref().map(ReportedStatuses::current);
         if let Some(blocked) = &self.blocked_handoff {
             let screen_status = screen_status(view.classification);
-            let working = self
-                .reported
+            let working = reported
                 .as_ref()
                 .or(screen_status.as_ref())
                 .is_some_and(|s| s.activity == SessionActivity::Working);
@@ -1084,11 +1090,11 @@ impl LivePty {
                 && !shows_draft(to_vt_provider(self.provider), &self.screen)
             {
                 self.blocked_handoff = None;
-                return self.reported.clone().or(screen_status);
+                return reported.or(screen_status);
             }
             return Some(Status::needs_you(blocked.kind, blocked.message.clone()));
         }
-        self.reported.clone().or_else(|| {
+        reported.or_else(|| {
             if self.native_status {
                 None
             } else {
@@ -5502,6 +5508,63 @@ mod tests {
             Some((original.into(), Some(copy.into())))
         );
         assert_eq!(found.poll(start + COPY_WATCH_FOR, &cwd, every), None);
+    }
+
+    #[test]
+    // spec[verify notification.needs-you.detected]
+    fn named_status_clear_preserves_an_unrelated_question() {
+        let dir = tempfile::tempdir().unwrap();
+        let question = "\x1b]7501;state=blocked:kind=question:id=checks/ask:msg=Q29uZmlybT8=\x07";
+        let busy = "\x1b]7501;state=working:id=jobs\x07";
+        let burst = format!("{question}{}", busy.repeat(24));
+        let waiting = Status::needs_you(AttentionKind::Question, "Confirm?");
+        let steps = [
+            (burst.as_str(), waiting.clone()),
+            ("\x1b]7501;state=clear:id=check\x07", waiting.clone()),
+            ("\x1b]7501;state=clear:id=jobs\x07", waiting.clone()),
+            (question, waiting.clone()),
+            ("\x1b]7501;state=working\x07", waiting),
+            ("\x1b]7501;state=clear:id=checks\x07", Status::working()),
+            ("\x1b]7501;state=clear\x07", Status::idle()),
+        ];
+        let file = dir.path().join("reports");
+        let wire = steps
+            .iter()
+            .map(|(frame, _)| *frame)
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(&file, wire).unwrap();
+        let account = codex_account("codex:fixture", "codex:fixture", dir.path(), false);
+        let spec = SpawnSpec {
+            program: "/bin/cat".into(),
+            argv: vec![file.to_string_lossy().into_owned()],
+            env: vec![],
+            cwd: dir.path().to_string_lossy().into_owned(),
+            initial_prompt_via_queue: false,
+        };
+        let mut pty = LivePty::spawn(
+            &spec,
+            account,
+            ProviderKind::Codex,
+            24,
+            80,
+            &SessionId("scoped-status".into()),
+            None,
+        )
+        .unwrap();
+        let mut wire = Vec::new();
+        while let PtyEvent::Output(chunk) = pty.rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+            wire.extend(chunk);
+        }
+        pty.kill_and_reap();
+        let actual: Vec<_> = wire
+            .split(|byte| *byte == b'\n')
+            .map(|chunk| {
+                pty.absorb(chunk, false);
+                pty.supervision_status(&ScreenView::default()).unwrap()
+            })
+            .collect();
+        assert_eq!(actual, steps.map(|(_, expected)| expected));
     }
 
     #[test]

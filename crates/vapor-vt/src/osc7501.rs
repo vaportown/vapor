@@ -182,11 +182,12 @@ pub fn parse_osc_7501_payload(payload: &[u8]) -> Option<StatusFrame> {
         let Some((key, value)) = field.split_once('=') else {
             continue;
         };
-        match key {
+        let value = value.trim_ascii();
+        match key.trim_ascii() {
             "state" => state = Some(value),
             "app" => app = clean_token(value),
             "kind" => kind = BlockedKind::parse(value),
-            "id" => id = Some(clean_token(value)).filter(|v| !v.is_empty()),
+            "id" => id = Some(value),
             "progress" => {
                 progress = value
                     .parse::<u32>()
@@ -199,6 +200,10 @@ pub fn parse_osc_7501_payload(payload: &[u8]) -> Option<StatusFrame> {
         }
     }
 
+    if id.is_some_and(|value| !valid_status_id(value)) {
+        return None;
+    }
+    let id = id.map(str::to_owned);
     let state = state?;
     if state == "clear" {
         return Some(StatusFrame::Clear { id });
@@ -220,6 +225,7 @@ pub fn parse_osc_7501_payload(payload: &[u8]) -> Option<StatusFrame> {
 }
 
 /// Encodes `report` as an `OSC 7501` sequence terminated with ST (`ESC \`).
+/// An invalid record ID produces no output.
 #[must_use]
 pub fn encode_status_report(report: &StatusReport) -> String {
     let mut out = String::with_capacity(64);
@@ -230,14 +236,12 @@ pub fn encode_status_report(report: &StatusReport) -> String {
         out.push_str(":app=");
         out.push_str(&app);
     }
-    if let Some(id) = report
-        .id
-        .as_deref()
-        .map(clean_token)
-        .filter(|v| !v.is_empty())
-    {
+    if let Some(id) = &report.id {
+        if !valid_status_id(id) {
+            return String::new();
+        }
         out.push_str(":id=");
-        out.push_str(&id);
+        out.push_str(id);
     }
     if report.state == ProgramStatus::Blocked
         && let Some(kind) = report.kind
@@ -277,6 +281,19 @@ pub fn encode_status_report(report: &StatusReport) -> String {
 #[must_use]
 pub fn encode_osc_7501(status: ProgramStatus, message: &str) -> String {
     encode_status_report(&StatusReport::from_vapor(status, message))
+}
+
+// Record paths are identities. Dropping a slash or truncating a segment would address a
+// different record, and treating an invalid clear as root would erase the whole pane.
+fn valid_status_id(id: &str) -> bool {
+    id.len() <= 128
+        && id.split('/').enumerate().all(|(level, segment)| {
+            level < 8
+                && (1..=32).contains(&segment.len())
+                && segment
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'+' | b'-'))
+        })
 }
 
 fn clean_token(raw: &str) -> String {
@@ -458,6 +475,54 @@ mod tests {
         };
         assert_eq!(report.kind, Some(BlockedKind::Auth));
         assert_eq!(report.message.as_deref(), Some("Sign in required"));
+    }
+
+    #[test]
+    fn named_status_ids_preserve_hierarchy_and_never_alias_the_root() {
+        let raw = b"state=blocked:kind=question:id=worker/review";
+        let Some(StatusFrame::Report(report)) = parse_osc_7501_payload(raw) else {
+            panic!("expected valid report")
+        };
+        assert_eq!(report.id.as_deref(), Some("worker/review"));
+        assert!(encode_status_report(&report).contains(":id=worker/review"));
+        let path = [
+            "a".repeat(32),
+            "b".repeat(32),
+            "c".repeat(32),
+            "d".repeat(29),
+        ]
+        .join("/");
+        assert_eq!(path.len(), 128);
+        assert_eq!(
+            parse_osc_7501_payload(format!("state=clear: id = {path} ").as_bytes()),
+            Some(StatusFrame::Clear {
+                id: Some(path.clone())
+            })
+        );
+        assert_eq!(
+            parse_osc_7501_payload(format!("state=clear:id={path}e").as_bytes()),
+            None
+        );
+        let mut invalid = report;
+        invalid.id = Some("broken//path".into());
+        assert!(encode_status_report(&invalid).is_empty());
+        for id in [
+            "",
+            "/",
+            "a//b",
+            "/a",
+            "a/",
+            "a#b",
+            "a/b/c/d/e/f/g/h/i",
+            &"a".repeat(33),
+        ] {
+            for state in ["blocked", "clear"] {
+                assert_eq!(
+                    parse_osc_7501_payload(format!("state={state}:id={id}").as_bytes()),
+                    None
+                );
+            }
+        }
     }
 
     #[test]
