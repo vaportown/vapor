@@ -26,7 +26,7 @@
     "crates/vapor/src/client.rs": 22,
     "crates/vapor/src/cloud.rs": 9,
     "crates/vapor/src/command.rs": 1,
-    "crates/vapor/src/daemon.rs": 19,
+    "crates/vapor/src/daemon.rs": 18,
     "crates/vapor/src/host_tty.rs": 3,
     "crates/vapor/src/lib.rs": 1,
     "crates/vapor/src/media.rs": 1,

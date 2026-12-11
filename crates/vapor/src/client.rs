@@ -2943,7 +2943,7 @@ async fn send_prepared_http(
             .await
             .map_err(Into::into);
     }
-    let stream = plain_stream(endpoint, connect_timeout, false).await?;
+    let stream = plain_stream(endpoint, connect_timeout, false, None).await?;
     tokio::time::timeout(io_timeout, exchange_http_async(stream, &raw_req))
         .await
         .map_err(|_| "HTTP request timed out".to_string())?
@@ -2957,6 +2957,7 @@ async fn plain_stream(
     endpoint: &DaemonEndpoint,
     limit: Duration,
     local_only: bool,
+    managed_pid: Option<u32>,
 ) -> Result<Box<dyn DaemonStream>, RequestFailure> {
     match endpoint {
         DaemonEndpoint::Tcp {
@@ -2982,6 +2983,28 @@ async fn plain_stream(
                     .to_owned()
                     .into());
             }
+            if let Some(pid) = managed_pid {
+                let peer = stream.peer_addr().map_err(|_| unverified_service())?;
+                let local = stream.local_addr().map_err(|_| unverified_service())?;
+                if !peer.ip().is_loopback() || !local.ip().is_loopback() {
+                    return Err(unverified_service().into());
+                }
+                // A successful connect can precede accept() on the service.
+                let owned = tokio::task::spawn_blocking(move || {
+                    for _ in 0..4 {
+                        if vapor_os::peer::owns_loopback_connection(pid, peer, local) {
+                            return true;
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    false
+                })
+                .await
+                .map_err(|_| unverified_service())?;
+                if !owned {
+                    return Err(unverified_service().into());
+                }
+            }
             Ok(Box::new(stream))
         }
         #[cfg(unix)]
@@ -2995,9 +3018,47 @@ async fn plain_stream(
                 .await
                 .map_err(|_| format!("connect timeout to socket {}", path.display()))?
                 .map_err(RequestFailure::Connect)?;
+            if let Some(pid) = managed_pid
+                && stream
+                    .peer_cred()
+                    .ok()
+                    .and_then(|cred| cred.pid())
+                    .and_then(|value| u32::try_from(value).ok())
+                    != Some(pid)
+            {
+                return Err(unverified_service().into());
+            }
             Ok(Box::new(stream))
         }
     }
+}
+
+fn unverified_service() -> String {
+    "could not verify the local endpoint belongs to the managed vapord process".into()
+}
+
+/// Issues a read only on a connection whose peer is the service manager's process.
+/// The request, including any local daemon credential, follows the identity check.
+pub(crate) async fn managed_service_get(
+    endpoint: &DaemonEndpoint,
+    pid: u32,
+    path: &str,
+) -> Result<HttpResponse, String> {
+    if !endpoint.is_local() || endpoint.is_tls() {
+        return Err(unverified_service());
+    }
+    let stream = plain_stream(endpoint, CONNECT_TIMEOUT, true, Some(pid))
+        .await
+        .map_err(RequestFailure::message)?;
+    let token = std::env::var(AUTH_TOKEN_ENV).ok().map(Zeroizing::new);
+    let bearer = token.as_ref().map(|s| s.trim()).filter(|s| !s.is_empty());
+    validate_http_request("GET", path, bearer)?;
+    let request = Zeroizing::new(build_http_request(
+        endpoint, "GET", path, None, bearer, None,
+    ));
+    tokio::time::timeout(IO_TIMEOUT, exchange_http_async(stream, &request))
+        .await
+        .map_err(|_| "managed daemon read timed out".to_string())?
 }
 
 pub(crate) async fn local_stream(
@@ -3006,7 +3067,7 @@ pub(crate) async fn local_stream(
     if !endpoint.is_local() {
         return Err("File commands require the local daemon.".into());
     }
-    plain_stream(endpoint, CONNECT_TIMEOUT, true)
+    plain_stream(endpoint, CONNECT_TIMEOUT, true, None)
         .await
         .map_err(RequestFailure::message)
 }
