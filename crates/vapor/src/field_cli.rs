@@ -104,13 +104,18 @@ impl MemoryRequest {
     }
 }
 
+mod selection;
+
 pub(crate) async fn run(args: &[String]) -> Result<i32, String> {
-    let usage = "usage: vapor field quotes (prepare|save|search|forget) --stdin\n       vapor field memory (grant|revoke|write|read) --stdin";
+    let usage = "usage: vapor field {quotes (prepare|save|search|forget) | memory (grant|revoke|write|read) | selection (prepare|confirm|status|cancel)} --stdin";
     let [kind, op, input] = args else {
         return Err(usage.into());
     };
     if input != "--stdin" {
         return Err(usage.into());
+    }
+    if kind == "selection" {
+        return selection::run(op).await;
     }
     let (path, purpose) = match (kind.as_str(), op.as_str()) {
         ("quotes", "prepare") => ("/v1/field/forum-quotes/prepare", "Forum quotes"),

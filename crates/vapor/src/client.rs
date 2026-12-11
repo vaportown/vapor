@@ -2320,6 +2320,47 @@ impl VaporClient {
             .map_err(|e| format!("invalid inbox JSON from vapord: {e}"))
     }
 
+    pub(crate) async fn receive_selection(
+        &self,
+        session: &str,
+        presence: &vapor_proto::selection_effects::SelectionPresence,
+    ) -> Result<Option<vapor_proto::InboxMessage>, String> {
+        use vapor_proto::selection_effects::*;
+        if !self.endpoint.as_ref().is_some_and(DaemonEndpoint::is_local) {
+            return Ok(None);
+        }
+        let Some(token) = self.reports.wrapper_token_for(session).await else {
+            return Ok(None);
+        };
+        let body = serde_json::to_vec(presence).map_err(|_| "invalid selection receiver")?;
+        let (status, body) = self
+            .v2_send(
+                "POST",
+                "/v2/selection-effects/receive",
+                Some(&body),
+                Some(&token),
+                IO_TIMEOUT,
+            )
+            .await?;
+        if status != 200 {
+            return Ok(None);
+        }
+        let Some(answer) = serde_json::from_slice::<Option<ClaimedSelection>>(&body)
+            .map_err(|_| "invalid selection response")?
+        else {
+            return Ok(None);
+        };
+        if !request_id(&answer.request_id) || answer.binding != presence.binding {
+            return Ok(None);
+        }
+        let mut m = vapor_proto::InboxMessage::simple(
+            format!("{INBOX_REF}{}", answer.request_id),
+            answer.passage,
+        );
+        m.selection_binding = Some(answer.binding);
+        Ok(Some(m))
+    }
+
     async fn guarded_local_json<T: serde::de::DeserializeOwned>(
         &self,
         method: &str,
@@ -2479,6 +2520,42 @@ impl VaporClient {
         let Some(ep) = self.endpoint.as_ref().filter(|ep| ep.is_local()) else {
             return Ok(());
         };
+        if let Some(id) = message.strip_prefix(vapor_proto::selection_effects::INBOX_REF) {
+            use vapor_proto::selection_effects::{SettleSelection, WrapperObservation};
+            let token = self
+                .reports
+                .wrapper_token_for(session)
+                .await
+                .ok_or("no current wrapper enrollment")?;
+            let observation = match outcome {
+                vapor_proto::InboxSettle::SENT => WrapperObservation::Submitted,
+                crate::autopilot::INBOX_REFUSED | crate::autopilot::INBOX_EMPTY => {
+                    WrapperObservation::Untyped
+                }
+                _ => WrapperObservation::Uncertain,
+            };
+            let body = serde_json::to_vec(&SettleSelection {
+                request_id: id.to_owned(),
+                observation,
+            })
+            .map_err(|_| "invalid selection settlement")?;
+            let (status, _) = self
+                .v2_send(
+                    "POST",
+                    "/v2/selection-effects/settle",
+                    Some(&body),
+                    Some(&token),
+                    IO_TIMEOUT,
+                )
+                .await?;
+            return if status == 200 {
+                Ok(())
+            } else {
+                Err(format!(
+                    "vapord selection settlement returned HTTP {status}"
+                ))
+            };
+        }
         let body = serde_json::to_vec(&vapor_proto::InboxSettle {
             outcome: outcome.to_owned(),
         })
