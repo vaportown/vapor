@@ -20,7 +20,7 @@ const ACCENT: Color = color(surface::ACCENT);
 const MUTED: Color = color(surface::MUTED);
 const ALERT: Color = color(surface::ERROR);
 
-fn block(title: &str) -> Block<'_> {
+fn block<'a>(title: impl Into<Line<'a>>) -> Block<'a> {
     Block::default()
         .title(title)
         .borders(Borders::ALL)
@@ -153,7 +153,7 @@ pub(crate) fn menu_items(state: &TuiState) -> Vec<(String, String)> {
     out
 }
 
-fn back_title(frame: &mut Frame, state: &TuiState, area: Rect, title: &str, label: &str) {
+fn back_block<'a>(state: &TuiState, area: Rect, title: &'a str, label: &'a str) -> Block<'a> {
     let target = Rect::new(
         area.x.saturating_add(1),
         area.y,
@@ -169,26 +169,20 @@ fn back_title(frame: &mut Frame, state: &TuiState, area: Rect, title: &str, labe
     } else {
         Style::default().fg(ACCENT)
     };
-    frame.render_widget(Paragraph::new(label).style(style), target);
-    let name = Rect::new(
-        target.right().saturating_add(1),
-        area.y,
-        area.right()
-            .saturating_sub(target.right().saturating_add(2)),
-        1,
-    )
-    .intersection(area);
-    frame.render_widget(Paragraph::new(title), name);
+    block(Line::from(vec![
+        Span::styled(label, style),
+        Span::raw(" "),
+        Span::styled(title, Style::default().fg(INK)),
+    ]))
 }
 
 fn plugins(frame: &mut Frame, area: Rect, state: &TuiState) {
     if let Some((page, node)) = &state.workspace_page {
         let title: String = page.title.chars().filter(|c| !c.is_control()).collect();
-        let panel = block(&title);
+        let panel = back_block(state, area, &title, "‹ Pages");
         let body = panel.inner(area);
         frame.render_widget(panel, area);
         state.record(body, WidgetId::PageBody);
-        back_title(frame, state, area, &title, "‹ Pages");
         let text: String = caption(node, "")
             .chars()
             .filter(|ch| *ch == '\n' || !ch.is_control())
@@ -802,7 +796,7 @@ fn sessions(frame: &mut Frame, area: Rect, state: &TuiState) {
             format!("Sessions / {}", state.sessions.query)
         };
         let list = List::new(lines)
-            .block(block(&title))
+            .block(block(title.as_str()))
             .highlight_style(Style::default().bg(color(surface::SELECTION)).fg(INK));
         let mut cursor = ListState::default()
             .with_selected(selected)
@@ -858,7 +852,11 @@ fn sessions(frame: &mut Frame, area: Rect, state: &TuiState) {
         body.push('\n');
         body.push_str(&footer);
     }
-    let border = block("Session detail");
+    let border = if list_area.is_none() {
+        back_block(state, detail_area, "Session detail", "‹ Sessions")
+    } else {
+        block("Session detail")
+    };
     let inner = border.inner(detail_area);
     frame.render_widget(border, detail_area);
     let text = Rect {
@@ -875,9 +873,6 @@ fn sessions(frame: &mut Frame, area: Rect, state: &TuiState) {
             Rect::new(inner.x, text.bottom(), inner.width, graphic_height),
             node,
         );
-    }
-    if list_area.is_none() {
-        back_title(frame, state, detail_area, "Session detail", "‹ Sessions");
     }
 }
 
