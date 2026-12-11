@@ -38,8 +38,13 @@ fn row_to_event(row: &SqlRow) -> Option<HarnessHealthEvent> {
 }
 
 impl VaporStore {
-    /// Records one harness health or quota-yield event and prunes stale rows older than 30 days.
-    pub fn record_harness_health_event(&self, event: &HarnessHealthEvent) -> Result<(), String> {
+    /// Records one harness health or quota-yield event and prunes stale rows older than 30 days
+    /// relative to `prune_now_secs`.
+    pub fn record_harness_health_event_at(
+        &self,
+        event: &HarnessHealthEvent,
+        prune_now_secs: u64,
+    ) -> Result<(), String> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.conn.execute(
             "INSERT INTO harness_health_events (account_id, provider, recorded_at_secs, kind, value)
@@ -52,7 +57,7 @@ impl VaporStore {
                 SqlVal::from(event.value),
             ],
         )?;
-        let prune_before = event.recorded_at_secs.saturating_sub(HEALTH_RETENTION_SECS);
+        let prune_before = prune_now_secs.saturating_sub(HEALTH_RETENTION_SECS);
         if prune_before > 0 {
             let _ = guard.conn.execute(
                 "DELETE FROM harness_health_events WHERE recorded_at_secs < ?1",
@@ -62,7 +67,12 @@ impl VaporStore {
         Ok(())
     }
 
-    /// Loads harness health events recorded at or after `since_secs` in chronological order.
+    /// Records one harness health or quota-yield event and prunes stale rows older than 30 days.
+    pub fn record_harness_health_event(&self, event: &HarnessHealthEvent) -> Result<(), String> {
+        self.record_harness_health_event_at(event, event.recorded_at_secs)
+    }
+
+    /// Loads the newest harness health events recorded at or after `since_secs` in chronological order.
     pub fn load_harness_health_events(
         &self,
         since_secs: u64,
@@ -72,17 +82,19 @@ impl VaporStore {
             "SELECT account_id, provider, recorded_at_secs, kind, value
              FROM harness_health_events
              WHERE recorded_at_secs >= ?1
-             ORDER BY recorded_at_secs ASC, id ASC
+             ORDER BY recorded_at_secs DESC, id DESC
              LIMIT ?2",
             &[
                 SqlVal::from(since_secs),
                 SqlVal::from(MAX_HEALTH_EVENTS_PER_QUERY as i64),
             ],
         )?;
-        Ok(rows.iter().filter_map(row_to_event).collect())
+        let mut events: Vec<HarnessHealthEvent> = rows.iter().filter_map(row_to_event).collect();
+        events.reverse();
+        Ok(events)
     }
 
-    /// Loads harness health events for one harness recorded at or after `since_secs`.
+    /// Loads the newest harness health events for one harness recorded at or after `since_secs`.
     pub fn load_harness_health_events_for(
         &self,
         account_id: &AccountId,
@@ -93,7 +105,7 @@ impl VaporStore {
             "SELECT account_id, provider, recorded_at_secs, kind, value
              FROM harness_health_events
              WHERE account_id = ?1 AND recorded_at_secs >= ?2
-             ORDER BY recorded_at_secs ASC, id ASC
+             ORDER BY recorded_at_secs DESC, id DESC
              LIMIT ?3",
             &[
                 SqlVal::from(account_id.0.as_str()),
@@ -101,7 +113,9 @@ impl VaporStore {
                 SqlVal::from(MAX_HEALTH_EVENTS_PER_QUERY as i64),
             ],
         )?;
-        Ok(rows.iter().filter_map(row_to_event).collect())
+        let mut events: Vec<HarnessHealthEvent> = rows.iter().filter_map(row_to_event).collect();
+        events.reverse();
+        Ok(events)
     }
 }
 

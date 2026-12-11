@@ -16,8 +16,8 @@
 //!   for the harness's registered email and a single enabled `Continue` or `Allow` button
 //!   when the page displays that same email.
 //! - If sign-in, 2FA, or a passkey is needed, an interactive switch brings the Vapor
-//!   Browser window forward with a clear banner; an automatic switch closes the tab and
-//!   reports `sign_in = true` so `vapord` opens a `needs_you` record.
+//!   Browser window forward with an instructional banner; an automatic switch closes
+//!   the tab and reports `sign_in = true` so `vapord` opens a `needs_you` record.
 
 use crate::browser::{BrowserTransport, TabGuard};
 use serde::{Deserialize, Serialize};
@@ -53,6 +53,14 @@ static SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Abstract driver for switching a host-exclusive login slot on any provider.
 pub trait SlotAuthDriver: Send + Sync {
+    /// Checks Vapor Browser reachability and profile readiness before signing out.
+    fn preflight(
+        &self,
+        browser: &dyn BrowserTransport,
+        target: &SlotSwitchTarget<'_>,
+    ) -> Result<(), SwitchFailure> {
+        preflight(browser, target)
+    }
     /// Signs out of the host's currently active exclusive slot.
     fn sign_out(&self, home_dir: &Path) -> Result<(), String>;
     /// Completes browser-backed sign-in for `target` through `browser`.
@@ -158,22 +166,28 @@ pub enum GooglePageState {
     Refused(String),
 }
 
+fn is_exact_loopback_origin(origin: &str) -> bool {
+    origin == "http://127.0.0.1"
+        || origin.starts_with("http://127.0.0.1:")
+        || origin == "http://localhost"
+        || origin.starts_with("http://localhost:")
+}
+
 /// Pure classifier for one Google OAuth page snapshot.
 #[must_use]
 pub fn classify_google_page(obs: &GooglePageObservation, expected_email: &str) -> GooglePageState {
     let expected = expected_email.trim().to_ascii_lowercase();
-    if obs.is_success_page {
-        return GooglePageState::Success;
-    }
     if obs.origin.is_empty() {
         return GooglePageState::Loading;
     }
+    if is_exact_loopback_origin(&obs.origin) {
+        return GooglePageState::Success;
+    }
     if obs.origin != GOOGLE_ACCOUNTS_ORIGIN {
-        if obs.origin.starts_with("http://127.0.0.1") || obs.origin.starts_with("http://localhost")
-        {
-            return GooglePageState::Success;
-        }
         return GooglePageState::Loading;
+    }
+    if obs.is_success_page {
+        return GooglePageState::Success;
     }
     if obs.is_challenge_page {
         return GooglePageState::SignInRequired;
@@ -182,12 +196,14 @@ pub fn classify_google_page(obs: &GooglePageObservation, expected_email: &str) -
         return GooglePageState::SignInRequired;
     }
 
-    let normalized_emails: Vec<String> = obs
+    let mut normalized_emails: Vec<String> = obs
         .emails
         .iter()
         .map(|e| e.trim().to_ascii_lowercase())
         .filter(|e| !e.is_empty())
         .collect();
+    normalized_emails.sort();
+    normalized_emails.dedup();
     let matches_expected = normalized_emails.iter().filter(|e| **e == expected).count();
 
     let lower_path = obs.path.to_ascii_lowercase();
@@ -212,7 +228,7 @@ pub fn classify_google_page(obs: &GooglePageObservation, expected_email: &str) -
         if normalized_emails.is_empty() {
             return GooglePageState::Loading;
         }
-        if matches_expected == 0 {
+        if normalized_emails.len() != 1 || matches_expected != 1 {
             return GooglePageState::WrongEmail;
         }
         let matching_buttons: Vec<&PageButton> = obs
@@ -233,7 +249,7 @@ pub fn classify_google_page(obs: &GooglePageObservation, expected_email: &str) -
         return GooglePageState::Loading;
     }
 
-    if matches_expected == 1 {
+    if normalized_emails.len() == 1 && matches_expected == 1 {
         let matching_buttons: Vec<&PageButton> = obs
             .buttons
             .iter()
@@ -341,8 +357,16 @@ pub fn allow_google_consent_js(expected_email: &str) -> String {
   if (location.origin !== '{GOOGLE_ACCOUNTS_ORIGIN}') return false;
   const normalize = (s) => (s || '').replace(/\s+/g, ' ').trim();
   const expected = {email};
-  const body = normalize(document.body ? document.body.innerText : '').toLowerCase();
-  if (!body.includes(expected)) return false;
+  const body = normalize(document.body ? document.body.innerText : '');
+  const emails = new Set();
+  for (const el of document.querySelectorAll('[data-identifier], [data-email]')) {{
+    const val = (el.getAttribute('data-identifier') || el.getAttribute('data-email') || '').trim().toLowerCase();
+    if (val.includes('@')) emails.add(val);
+  }}
+  const re = /\b([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{{2,}})\b/g;
+  let m;
+  while ((m = re.exec(body)) !== null) emails.add(m[1].toLowerCase());
+  if (emails.size !== 1 || !emails.has(expected)) return false;
   const isVisible = (el) => {{
     const style = window.getComputedStyle(el);
     if (!style || style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
@@ -422,6 +446,7 @@ pub fn drive_google_oauth<T: BrowserTransport + ?Sized, P: AgyLoginProcess + ?Si
     let mut chose_account = false;
     let mut consented_at: Option<Instant> = None;
     let mut sign_in_shown = false;
+    let mut loading_since: Option<Instant> = None;
 
     loop {
         if let Some(success) = process.try_wait() {
@@ -462,7 +487,7 @@ pub fn drive_google_oauth<T: BrowserTransport + ?Sized, P: AgyLoginProcess + ?Si
 
         match state {
             GooglePageState::Success => {
-                // OAuth callback landed; wait for the CLI process to settle and save state.
+                loading_since = None;
             }
             GooglePageState::WrongEmail => {
                 return Err(SwitchFailure::sign_in(WRONG_GOOGLE_SIGN_IN));
@@ -471,6 +496,7 @@ pub fn drive_google_oauth<T: BrowserTransport + ?Sized, P: AgyLoginProcess + ?Si
                 return Err(SwitchFailure::new(reason));
             }
             GooglePageState::SignInRequired => {
+                loading_since = None;
                 if !target.interactive {
                     return Err(SwitchFailure::sign_in(SIGNED_OUT_PROFILE));
                 }
@@ -484,6 +510,7 @@ pub fn drive_google_oauth<T: BrowserTransport + ?Sized, P: AgyLoginProcess + ?Si
                 }
             }
             GooglePageState::ChooseAccount => {
+                loading_since = None;
                 if !chose_account {
                     let clicked = client
                         .eval_js(&tab, &select_google_account_js(target.email), deadline)
@@ -496,6 +523,7 @@ pub fn drive_google_oauth<T: BrowserTransport + ?Sized, P: AgyLoginProcess + ?Si
                 }
             }
             GooglePageState::ConsentReady => {
+                loading_since = None;
                 let clicked = client
                     .eval_js(&tab, &allow_google_consent_js(target.email), deadline)
                     .ok()
@@ -505,7 +533,14 @@ pub fn drive_google_oauth<T: BrowserTransport + ?Sized, P: AgyLoginProcess + ?Si
                     consented_at = Some(now);
                 }
             }
-            GooglePageState::ConsentDisabled | GooglePageState::Loading => {}
+            GooglePageState::ConsentDisabled | GooglePageState::Loading => {
+                let since = *loading_since.get_or_insert(now);
+                if !sign_in_shown && now.saturating_duration_since(since) >= PAGE_TIMEOUT {
+                    return Err(SwitchFailure::new(
+                        "The Google sign-in page did not become ready within 30 seconds.",
+                    ));
+                }
+            }
         }
 
         client.sleep(PAGE_POLL);
@@ -525,8 +560,13 @@ pub fn validate_google_oauth_url(raw: &str) -> Result<String, String> {
 const LOGOUT_PY: &str = r#"
 import errno, fcntl, os, pty, select, signal, struct, subprocess, sys, tempfile, termios, time
 binary = sys.argv[1]
+def stop_group(pid, sig):
+    try:
+        os.killpg(pid, sig)
+    except (PermissionError, ProcessLookupError):
+        pass
 with tempfile.TemporaryDirectory(prefix="vapor-agy-logout-") as d:
-    env = {k: os.environ[k] for k in ("HOME","PATH","USER","LOGNAME","SHELL","LANG","LC_ALL","TMPDIR") if k in os.environ}
+    env = {k: os.environ[k] for k in ("HOME","PATH","USER","LOGNAME","SHELL","LANG","LC_ALL","TMPDIR","XDG_RUNTIME_DIR","DBUS_SESSION_BUS_ADDRESS","XDG_CONFIG_HOME","XDG_STATE_HOME") if k in os.environ}
     env.update(TERM="xterm-256color", AGY_CLI_DISABLE_AUTO_UPDATE="true")
     master, slave = pty.openpty()
     child = None
@@ -555,11 +595,11 @@ with tempfile.TemporaryDirectory(prefix="vapor-agy-logout-") as d:
                 time.sleep(0.3)
                 break
         if child.poll() is None:
-            os.killpg(child.pid, signal.SIGTERM)
+            stop_group(child.pid, signal.SIGTERM)
             try:
                 child.wait(timeout=3)
             except subprocess.TimeoutExpired:
-                os.killpg(child.pid, signal.SIGKILL)
+                stop_group(child.pid, signal.SIGKILL)
                 child.wait(timeout=2)
     finally:
         if slave is not None:
@@ -569,7 +609,13 @@ with tempfile.TemporaryDirectory(prefix="vapor-agy-logout-") as d:
 
 const LOGIN_PY: &str = r#"
 import errno, fcntl, json, os, pty, re, select, shlex, signal, struct, subprocess, sys, tempfile, termios, time
-binary, url_file, done_file = sys.argv[1], sys.argv[2], sys.argv[3]
+binary, url_file, done_file, pid_file = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+os.umask(0o077)
+def stop_group(pid, sig):
+    try:
+        os.killpg(pid, sig)
+    except (PermissionError, ProcessLookupError):
+        pass
 CALLBACK = """
 import json, os, re, sys, tempfile
 try:
@@ -587,13 +633,15 @@ except Exception:
 with tempfile.TemporaryDirectory(prefix="vapor-agy-login-") as d:
     cb = shlex.join([sys.executable, "-I", "-c", CALLBACK, done_file])
     settings = json.dumps({"statusLine": {"enabled": True, "type": "command", "command": cb}})
-    env = {k: os.environ[k] for k in ("HOME","PATH","USER","LOGNAME","SHELL","LANG","LC_ALL","TMPDIR","BROWSER") if k in os.environ}
+    env = {k: os.environ[k] for k in ("HOME","PATH","USER","LOGNAME","SHELL","LANG","LC_ALL","TMPDIR","BROWSER","XDG_RUNTIME_DIR","DBUS_SESSION_BUS_ADDRESS","XDG_CONFIG_HOME","XDG_STATE_HOME") if k in os.environ}
     env.update(TERM="xterm-256color", AGY_CLI_DISABLE_AUTO_UPDATE="true")
     master, slave = pty.openpty()
     child = None
     try:
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 100, 0, 0))
         child = subprocess.Popen([binary, "--settings", settings], cwd=d, env=env, stdin=slave, stdout=slave, stderr=slave, start_new_session=True)
+        with open(pid_file, "w") as pf:
+            pf.write(str(child.pid))
         os.close(slave); slave = None
         buf = ""
         url_re = re.compile(r"https://accounts\.google\.com/[^\s\x1b\"'<>]+")
@@ -612,7 +660,8 @@ with tempfile.TemporaryDirectory(prefix="vapor-agy-login-") as d:
                         m = url_re.search(buf)
                         if m:
                             tmp = url_file + ".part"
-                            with open(tmp, "w") as f:
+                            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                            with os.fdopen(fd, "w") as f:
                                 f.write(m.group(0))
                             os.replace(tmp, url_file)
                 except OSError as e:
@@ -620,11 +669,11 @@ with tempfile.TemporaryDirectory(prefix="vapor-agy-login-") as d:
                         raise
                     break
         if child.poll() is None:
-            os.killpg(child.pid, signal.SIGTERM)
+            stop_group(child.pid, signal.SIGTERM)
             try:
                 child.wait(timeout=3)
             except subprocess.TimeoutExpired:
-                os.killpg(child.pid, signal.SIGKILL)
+                stop_group(child.pid, signal.SIGKILL)
                 child.wait(timeout=2)
         sys.exit(0 if os.path.exists(done_file) else 1)
     finally:
@@ -638,6 +687,7 @@ pub struct CliAgyLogin {
     child: Option<Child>,
     dir: PathBuf,
     done_file: PathBuf,
+    pid_file: PathBuf,
     exited: Option<bool>,
 }
 
@@ -654,11 +704,19 @@ impl CliAgyLogin {
             .map_err(|e| format!("Vapor could not create a private folder for sign-in: {e}"))?;
         let url_file = dir.join("url");
         let done_file = dir.join("done.json");
-        let helper = dir.join("browser");
+        let pid_file = dir.join("agy.pid");
+        let mut login = Self {
+            child: None,
+            dir,
+            done_file,
+            pid_file,
+            exited: None,
+        };
+        let helper = login.dir.join("browser");
         let quoted = |p: &Path| format!("'{}'", p.to_string_lossy().replace('\'', r"'\''"));
         let script = format!(
             "#!/bin/sh\numask 077\nprintf '%s' \"$1\" > {part} && mv {part} {url}\n",
-            part = quoted(&dir.join("url.part")),
+            part = quoted(&login.dir.join("url.part")),
             url = quoted(&url_file),
         );
         write_helper(&helper, &script)?;
@@ -667,23 +725,19 @@ impl CliAgyLogin {
         command
             .args(["-I", "-c", LOGIN_PY, bin])
             .arg(&url_file)
-            .arg(&done_file)
+            .arg(&login.done_file)
+            .arg(&login.pid_file)
             .env("HOME", home_dir)
             .env("BROWSER", &helper)
-            .current_dir(&dir)
+            .current_dir(&login.dir)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         let child = vapor_os::process::own_group(&mut command)
             .spawn()
             .map_err(|e| format!("Vapor could not start Antigravity sign-in: {e}"))?;
-
-        Ok(Self {
-            child: Some(child),
-            dir,
-            done_file,
-            exited: None,
-        })
+        login.child = Some(child);
+        Ok(login)
     }
 
     /// Waits for the Google OAuth URL captured via `$BROWSER` or PTY output and removes it.
@@ -723,6 +777,11 @@ impl AgyLoginProcess for CliAgyLogin {
 
 impl Drop for CliAgyLogin {
     fn drop(&mut self) {
+        if let Ok(raw_pid) = fs::read_to_string(&self.pid_file)
+            && let Ok(agy_pid) = raw_pid.trim().parse::<u32>()
+        {
+            let _ = vapor_os::process::kill_group(agy_pid);
+        }
         if let Some(mut child) = self.child.take() {
             if self.exited.is_none() && matches!(child.try_wait(), Ok(None)) {
                 let _ = vapor_os::process::kill_group(child.id());
@@ -761,7 +820,7 @@ impl SlotAuthDriver for AgySlotAuthDriver {
         if status.success() {
             Ok(())
         } else {
-            Err("Antigravity logout did not complete cleanly.".into())
+            Err("Antigravity logout did not finish.".into())
         }
     }
 
@@ -1034,5 +1093,9 @@ mod tests {
     fn rejects_non_google_oauth_urls() {
         assert!(validate_google_oauth_url("https://accounts.google.com/o/oauth2/auth").is_ok());
         assert!(validate_google_oauth_url("https://example.com/phish").is_err());
+        assert!(is_exact_loopback_origin("http://127.0.0.1:41234"));
+        assert!(is_exact_loopback_origin("http://localhost:8080"));
+        assert!(!is_exact_loopback_origin("http://localhost.evil.com"));
+        assert!(!is_exact_loopback_origin("http://127.0.0.1.evil.com"));
     }
 }

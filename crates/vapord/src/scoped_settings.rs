@@ -422,24 +422,38 @@ impl DaemonState {
     ) -> Result<(Result<Vec<ModelRoute>, String>, Option<Arc<Snapshot>>), String> {
         let scoped = self.scoped_snapshot().await;
         let base_orders = scoped.as_ref().map(|s| s.preferences.clone());
-        let orders = if pressure == vapor_proto::FuelPressureBand::Abundant {
-            base_orders
-        } else {
-            let mut prefs = base_orders.unwrap_or_default();
-            let modulated = vapor_core::fuel_governor::modulate_family_order(
-                prefs.order(class),
-                class,
-                pressure,
-            );
-            prefs = vapor_core::mission_routing::MissionRoutingPreferences::fixed_order(modulated);
-            Some(prefs)
-        };
         #[cfg(test)]
         if let Some(fake) = self.scoped_notes().fake_routes.lock().unwrap().clone() {
+            let orders = if pressure == vapor_proto::FuelPressureBand::Abundant {
+                base_orders
+            } else {
+                let prefs = base_orders.unwrap_or_default();
+                let modulated = vapor_core::fuel_governor::modulate_family_order(
+                    prefs.order(class),
+                    class,
+                    pressure,
+                );
+                Some(vapor_core::mission_routing::MissionRoutingPreferences::fixed_order(modulated))
+            };
             return Ok((fake(class, orders.as_ref()), scoped));
         }
         let home = self.effective_home_dir();
         let routes = crate::blocking::run(move || {
+            let orders = if pressure == vapor_proto::FuelPressureBand::Abundant {
+                base_orders
+            } else {
+                let prefs = match base_orders {
+                    Some(prefs) => prefs,
+                    None => vapor_providers::mission_routing::load_preferences(&home)
+                        .unwrap_or_default(),
+                };
+                let modulated = vapor_core::fuel_governor::modulate_family_order(
+                    prefs.order(class),
+                    class,
+                    pressure,
+                );
+                Some(vapor_core::mission_routing::MissionRoutingPreferences::fixed_order(modulated))
+            };
             let resolve = |refresh| {
                 vapor_providers::mission_routing::resolve_ordered(
                     &home,

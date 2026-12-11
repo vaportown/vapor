@@ -2,13 +2,11 @@
 
 Vapor manages concurrent-profile harnesses (Claude Code and Codex) alongside host-exclusive login harnesses (such as Antigravity) in one pool. When the last standing harness nears exhaustion before the next quota reset, Vapor protects an interactive reserve and steps routine and complex routing down to mid-tier models.
 
-```console
-$ vapor harness add --id antigravity:work --provider agy --label "Work AGY" \
-    --email work@example.com --browser-profile antigravity:work
-$ vapor harness switch antigravity:work
-Switching exclusive login slot to `antigravity:work` via Vapor Browser...
-Switched from `antigravity:personal` to `antigravity:work` (work@example.com).
-$ vapor harness health
+```sh
+vapor harness add --id antigravity:work --provider agy --label "Work AGY" \
+  --email work@example.com --browser-profile antigravity:work
+vapor harness switch antigravity:work
+vapor harness health
 ```
 
 ## Host-exclusive login slots

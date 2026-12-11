@@ -235,10 +235,9 @@ pub fn evaluate_pool_horizon(
 }
 
 fn effective_remaining_bps(acc: &AccountRecord, now_secs: u64) -> u16 {
-    if let AccountReadiness::Limited { resets_at_secs, .. } = &acc.readiness {
-        if resets_at_secs.is_some_and(|r| r <= now_secs) {
-            return BasisPoints::FULL.0;
-        }
+    if let AccountReadiness::Limited { resets_at_secs, .. } = &acc.readiness
+        && !resets_at_secs.is_some_and(|r| r <= now_secs)
+    {
         return 0;
     }
     let Some(usage) = &acc.usage else {
@@ -317,11 +316,19 @@ pub fn modulate_family_order(
             within_cap.push(family);
         }
     }
-    // Always append lighter fallback families in canonical order if none of the owner's
-    // preferred families sat at or below the cap, so conservation actually saves fuel.
+    // Append lighter fallback families when none of the owner's preferred families sit at
+    // or below the cap, keeping the owner's chosen providers first.
     if within_cap.is_empty() {
+        let preferred_providers: Vec<ProviderKind> = order.iter().map(|f| f.provider()).collect();
         for fallback in default_conservation_families(cap) {
-            within_cap.push(*fallback);
+            if preferred_providers.contains(&fallback.provider()) {
+                within_cap.push(*fallback);
+            }
+        }
+        if within_cap.is_empty() {
+            for fallback in default_conservation_families(cap) {
+                within_cap.push(*fallback);
+            }
         }
     }
     within_cap

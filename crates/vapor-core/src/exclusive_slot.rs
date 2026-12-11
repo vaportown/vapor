@@ -61,14 +61,10 @@ pub fn active_slot_account<'a>(
         return Some(explicit);
     }
     // Backward compatibility: a single legacy enrollment without slot metadata is active.
-    if local.len() == 1 {
+    if local.len() == 1 && ExclusiveSlotMeta::from_record(local[0]).is_none() {
         return Some(local[0]);
     }
-    local
-        .iter()
-        .copied()
-        .find(|acc| acc.readiness == AccountReadiness::Ready)
-        .or_else(|| local.first().copied())
+    None
 }
 
 /// Resolves a local exclusive-slot harness by observed lowercase email address.
@@ -116,6 +112,16 @@ pub fn plan_slot_switch(
         };
     }
 
+    // Never plan another switch while a local harness on this slot is already transitioning.
+    if local.iter().any(|acc| {
+        ExclusiveSlotMeta::from_record(acc)
+            .is_some_and(|meta| meta.state == ExclusiveSlotState::Switching)
+    }) {
+        return SlotSwitchPlan::WaitForReset {
+            earliest_reset_secs: None,
+        };
+    }
+
     let active = active_slot_account(&local, provider, host_id);
     if let Some(current) = active
         && !is_exhausted_without_reset(current, now_secs)
@@ -140,6 +146,7 @@ pub fn plan_slot_switch(
             && !matches!(acc.readiness, AccountReadiness::Held { .. })
             && !ExclusiveSlotMeta::from_record(acc)
                 .is_some_and(|meta| meta.state == ExclusiveSlotState::Switching)
+            && ExclusiveSlotMeta::email_for(acc).is_some()
             && has_available_or_reset_quota(acc, now_secs)
     });
 
@@ -153,23 +160,21 @@ pub fn plan_slot_switch(
         };
     };
 
-    if let Some(current) = active {
-        let live_on_slot = leases
-            .iter()
-            .filter(|lease| {
-                lease.provider == provider
-                    && lease.host_id == *host_id
-                    && lease.expires_at_secs > now_secs
-            })
-            .count() as u32;
-        let active_count = live_on_slot.max(current.active_sessions);
-        if active_count > 0 {
-            return SlotSwitchPlan::DrainRequired {
-                active_account_id: current.id.clone(),
-                target_account_id: target.id.clone(),
-                active_lease_count: active_count,
-            };
-        }
+    let live_on_slot = leases
+        .iter()
+        .filter(|lease| {
+            lease.provider == provider
+                && lease.host_id == *host_id
+                && lease.expires_at_secs > now_secs
+        })
+        .count() as u32;
+    let active_count = live_on_slot.max(active.map_or(0, |a| a.active_sessions));
+    if active_count > 0 {
+        return SlotSwitchPlan::DrainRequired {
+            active_account_id: active_id.unwrap_or_else(|| target.id.clone()),
+            target_account_id: target.id.clone(),
+            active_lease_count: active_count,
+        };
     }
 
     SlotSwitchPlan::SwitchTo {
@@ -226,22 +231,23 @@ fn is_exhausted_without_reset(acc: &AccountRecord, now_secs: u64) -> bool {
 }
 
 fn has_available_or_reset_quota(acc: &AccountRecord, now_secs: u64) -> bool {
+    let windows_ok = |usage: &vapor_proto::UsageSnapshot| {
+        let window_ok = |window: Option<&vapor_proto::QuotaWindow>| {
+            window.is_none_or(|w| {
+                w.used < BasisPoints::FULL
+                    || w.resets_at_secs.is_some_and(|reset| reset <= now_secs)
+            })
+        };
+        window_ok(usage.five_hour.as_ref()) && window_ok(usage.weekly.as_ref())
+    };
     match &acc.readiness {
         AccountReadiness::Held { .. } => false,
         AccountReadiness::Limited { resets_at_secs, .. } => {
             resets_at_secs.is_some_and(|reset| reset <= now_secs)
+                && acc.usage.as_ref().is_none_or(windows_ok)
         }
         AccountReadiness::SignedOut | AccountReadiness::Ready => {
-            let Some(usage) = &acc.usage else {
-                return true;
-            };
-            let window_ok = |window: Option<&vapor_proto::QuotaWindow>| {
-                window.is_none_or(|w| {
-                    w.used < BasisPoints::FULL
-                        || w.resets_at_secs.is_some_and(|reset| reset <= now_secs)
-                })
-            };
-            window_ok(usage.five_hour.as_ref()) && window_ok(usage.weekly.as_ref())
+            acc.usage.as_ref().is_none_or(windows_ok)
         }
     }
 }

@@ -849,7 +849,14 @@ impl DaemonState {
                         })?;
                         ledger.restore_token_watermark(watermark);
                     }
-                    for account in snapshot.accounts {
+                    for mut account in snapshot.accounts {
+                        if let Some(mut meta) =
+                            vapor_proto::ExclusiveSlotMeta::from_record(&account)
+                            && meta.state == vapor_proto::ExclusiveSlotState::Switching
+                        {
+                            meta.state = vapor_proto::ExclusiveSlotState::Parked;
+                            meta.apply_to_record(&mut account);
+                        }
                         ledger.upsert_account(account);
                     }
                     ledger.restore_leases(snapshot.leases, Self::now_secs());
@@ -5178,11 +5185,19 @@ impl DaemonState {
         let now = Self::now_secs();
         let horizon = self.pool_fuel_horizon(Some(req.provider)).await;
         let strategy = self.drain_strategy();
+        let accounts_for_health: Vec<AccountRecord> = {
+            let ledger = self.inner.ledger.read().await;
+            ledger.accounts().cloned().collect()
+        };
+        let state_for_health = self.clone();
+        let health = crate::blocking::run(move || {
+            state_for_health.load_health_summaries(&accounts_for_health, now)
+        })
+        .await
+        .unwrap_or_default();
         let (lease, lifted) = {
             let mut ledger = self.inner.ledger.write().await;
             let lifted = ledger.expire_limits(now);
-            let all_accounts: Vec<AccountRecord> = ledger.accounts().cloned().collect();
-            let health = self.load_health_summaries(&all_accounts, now);
             let acquired = ledger.acquire_with_governor(
                 &req,
                 now,
@@ -5261,6 +5276,12 @@ impl DaemonState {
                 token: lease.token,
                 session_id: lease.session_id,
             });
+            if lease.provider.concurrency_mode()
+                == vapor_proto::ProviderConcurrency::ExclusiveHostSlot
+            {
+                self.maybe_auto_switch_exclusive_slot(Self::now_secs())
+                    .await;
+            }
             Ok(true)
         } else {
             Ok(false)

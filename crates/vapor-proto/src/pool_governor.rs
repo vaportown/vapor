@@ -103,7 +103,7 @@ impl ExclusiveSlotMeta {
 )]
 #[serde(rename_all = "snake_case")]
 pub enum DrainStrategy {
-    /// Prefer draining one active harness cleanly before touching reserve harnesses.
+    /// Prefer draining one active harness before touching reserve harnesses.
     #[default]
     SequentialDrain,
     /// Spread new sessions across healthy harnesses with fewest active sessions.

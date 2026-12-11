@@ -228,8 +228,11 @@ pub fn health_rank_key(
     let untouched_reserve = match strategy {
         DrainStrategy::SequentialDrain => {
             let has_usage = account.usage.as_ref().is_some_and(|u| {
-                u.five_hour.as_ref().is_some_and(|w| w.used.0 > 0)
-                    || u.weekly.as_ref().is_some_and(|w| w.used.0 > 0)
+                let active_window = |w: &vapor_proto::QuotaWindow| {
+                    w.used.0 > 0 && w.resets_at_secs.is_none_or(|reset| reset > now_secs)
+                };
+                u.five_hour.as_ref().is_some_and(active_window)
+                    || u.weekly.as_ref().is_some_and(active_window)
             });
             let active_slot = ExclusiveSlotMeta::from_record(account)
                 .is_some_and(|m| m.state == vapor_proto::ExclusiveSlotState::Active);
@@ -244,8 +247,8 @@ pub fn health_rank_key(
     HealthAwareRankKey {
         degraded,
         demoted_5h,
-        bucket: base.bucket,
         untouched_reserve,
+        bucket: base.bucket,
         health_tier: Reverse(health_tier),
         base,
     }

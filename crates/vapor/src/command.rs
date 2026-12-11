@@ -1675,14 +1675,15 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                 active_frontier_sessions: 0,
                 supports_images: matches!(provider, ProviderKind::Claude | ProviderKind::Codex),
             };
-            if provider.concurrency_mode() == vapor_proto::ProviderConcurrency::ExclusiveHostSlot
-                || email.is_some()
-                || browser_profile.is_some()
-            {
+            if provider.concurrency_mode() == vapor_proto::ProviderConcurrency::ExclusiveHostSlot {
+                let target_host = record.pinned_host.as_ref();
                 let has_active_peer = client.snapshot().await.ok().is_some_and(|snap| {
                     snap.accounts.iter().any(|acc| {
                         acc.provider == provider
                             && acc.id != record.id
+                            && (target_host.is_none()
+                                || acc.pinned_host.as_ref() == target_host
+                                || acc.host_id.as_ref() == target_host)
                             && vapor_proto::ExclusiveSlotMeta::from_record(acc)
                                 .is_none_or(|m| m.state == vapor_proto::ExclusiveSlotState::Active)
                     })
