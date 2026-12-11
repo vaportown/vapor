@@ -22,7 +22,7 @@ const HELP: &str = "Open a reviewed Sessions view.
   vapor sessions view read PROFILE
 
 Create takes a JSON object with host_id, project, and instance_id. It writes a private profile.
-Prepare takes task_id, mode (live or saved), and optional name and project_label.
+Prepare takes session_id, mode (live or saved), and optional name and project_label.
 Review the returned row, then pass its receipt to admit. Forget takes row_id.
 Open shows the view in the terminal. An optional Vapor UI v1 document chooses the visible columns.
 Read prints the current authorized page as JSON.";
@@ -155,7 +155,8 @@ fn management_body(op: &str, reader: &SessionViewProfile, bytes: &[u8]) -> Resul
     #[derive(Deserialize, Serialize)]
     #[serde(deny_unknown_fields)]
     struct Prepare {
-        task_id: String,
+        #[serde(rename(serialize = "task_id"), alias = "task_id")]
+        session_id: String,
         mode: SessionViewMode,
         name: Option<String>,
         project_label: Option<String>,
@@ -385,6 +386,21 @@ mod tests {
             grant_id: "grant".into(),
             credential: String::new(),
         };
+        let stable = management_body(
+            "prepare",
+            &reader,
+            br#"{"session_id":"session-one","mode":"live"}"#,
+        )
+        .unwrap();
+        assert_eq!(stable["task_id"], "session-one");
+        assert!(
+            management_body(
+                "prepare",
+                &reader,
+                br#"{"session_id":"a","task_id":"b","mode":"live"}"#
+            )
+            .is_err()
+        );
         for (op, bytes) in [
             (
                 "prepare",
