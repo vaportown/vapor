@@ -187,7 +187,8 @@ pub fn parse_osc_7501_payload(payload: &[u8]) -> Option<StatusFrame> {
             "state" => state = Some(value),
             "app" => app = clean_token(value),
             "kind" => kind = BlockedKind::parse(value),
-            "id" => id = Some(value),
+            "id" if valid_status_id(value) => id = Some(value),
+            "id" => return None,
             "progress" => {
                 progress = value
                     .parse::<u32>()
@@ -200,9 +201,6 @@ pub fn parse_osc_7501_payload(payload: &[u8]) -> Option<StatusFrame> {
         }
     }
 
-    if id.is_some_and(|value| !valid_status_id(value)) {
-        return None;
-    }
     let id = id.map(str::to_owned);
     let state = state?;
     if state == "clear" {
@@ -522,6 +520,21 @@ mod tests {
                     None
                 );
             }
+        }
+    }
+
+    #[test]
+    fn repeated_ids_use_the_last_path_and_reject_any_invalid_path() {
+        let clear =
+            |fields: &str| parse_osc_7501_payload(format!("state=clear:{fields}").as_bytes());
+        assert_eq!(
+            clear("id=first:id=second"),
+            Some(StatusFrame::Clear {
+                id: Some("second".into())
+            })
+        );
+        for fields in ["id=broken//path:id=valid", "id=valid:id=broken//path"] {
+            assert_eq!(clear(fields), None);
         }
     }
 
