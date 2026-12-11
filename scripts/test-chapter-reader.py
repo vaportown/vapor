@@ -15,7 +15,7 @@ from urllib.parse import urlencode
 UnixHTTP = runpy.run_path(str(Path(__file__).with_name("test-trail.py")))["UnixHTTP"]
 
 
-def run(binaries):
+def run(binaries, completion_reader=None):
     trail, = binaries.glob("vapor-trail-*")
     with tempfile.TemporaryDirectory(prefix="vc-") as temporary:
         home = Path(temporary).resolve()
@@ -49,6 +49,7 @@ def run(binaries):
 
             meta = api("GET", "/v2/meta")
             assert "history-chapters-v1" in [feature["name"] for feature in meta["features"]]
+            assert "history-turn-completion-v1" in [feature["name"] for feature in meta["features"]]
             host = meta["host"]
             native = "00000000-0000-4000-8000-000000000001"
             transcript = home / ".claude" / "projects" / "sample" / (native + ".jsonl")
@@ -61,7 +62,7 @@ def run(binaries):
                     if role == "assistant":
                         msg.update(id="reply" + str(i), model="claude-sonnet-4-6",
                                    stop_reason="end_turn", content=[{"type":"text","text":"Synthetic reply."}])
-                    rows.append({"type":role, "timestamp":f"2026-10-01T12:00:0{i}.000Z",
+                    rows.append({"type":role, "timestamp":f"2001-01-01T12:00:0{i}.000Z",
                                  "sessionId": native, "uuid":f"r{i}", "message":msg})
             transcript.write_text("".join(json.dumps(row)+"\n" for row in rows))
             subprocess.run([trail,"sync","--claude",transcript],env=env,
@@ -87,8 +88,31 @@ def run(binaries):
             assert expanded["latest_turn"] is None
             assert all(t["exchange_id"].startswith("e_") for t in turns)
             assert "Synthetic source sentence" not in json.dumps(expanded)
+            query = {"completion_only":"true"}
+            if completion_reader is None:
+                # A newer packaged helper must provide working receipts. Taking the
+                # expectation from its help output would mask a missing capability.
+                completion_reader = trail.name not in {"vapor-trail-0.6.0","vapor-trail-0.6.1"}
+            completion = read(**query)
+            if completion_reader:
+                assert completion == {"state":"ready","host_id":host,"task_id":task["id"],
+                    "session_id":"synthetic-wrapper","trail_session_id":expanded["trail_session_id"],
+                    "latest_completed":{"exchange_id":turns[-1]["exchange_id"],"ended_at_ms":978350403000}}, completion
+                # A successful completion during the same open wrapper comes from the
+                # appended native bytes, without a second sync or any process exit.
+                later = [rows[0] | {"uuid":"later","timestamp":"2001-01-01T12:00:04Z"},
+                         rows[1] | {"uuid":"answer","timestamp":"2001-01-01T12:00:05Z"}]
+                with transcript.open("a") as source:
+                    source.writelines(json.dumps(row)+"\n" for row in later)
+                next_receipt = read(**query)["latest_completed"]
+                assert next_receipt["ended_at_ms"] == 978350405000 and next_receipt["exchange_id"] != turns[-1]["exchange_id"]
+            else:
+                assert completion == {"state":"unavailable","reason":"source_unavailable"}, completion
+            assert read(host_id="other", **query) == {"state":"unavailable","reason":"scope_changed"}
+            assert read(session_id="old", **query) == {"state":"unavailable","reason":"scope_changed"}
             api("POST","/v1/history/forget",{"session_id":expanded["trail_session_id"]})
             assert read() == {"state":"unavailable","reason":"withheld"}
+            assert read(**query) == {"state":"unavailable","reason":"withheld"}
             print("Verified person-authenticated live task linkage, compact and expanded chapters, scope changes, and withdrawal.")
         finally:
             daemon.terminate()
@@ -96,4 +120,4 @@ def run(binaries):
 
 
 if __name__ == "__main__":
-    run(Path(sys.argv[1]).resolve())
+    run(Path(sys.argv[1]).resolve(), True if "--require-completion" in sys.argv[2:] else None)

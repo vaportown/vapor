@@ -2,7 +2,7 @@
   "description": "Code-enforced test-time & hot-path performance budgets for vaportown/vapor. CI fails on regression and prints ratchet hints when headroom exceeds 20%.",
   "ratchetHeadroomRatio": 0.2,
   "trailExecutableMiB": 6.0,
-  "trailExecutableNote": "Largest pinned Vapor Trail binary in any release archive. v0.3.1: 5,473,984 bytes on x86_64 musl, 5,204,496 on x86_64 GNU Linux, 4,617,904 on ARM64 musl, 4,185,600 on Apple silicon (v0.3.0: 5,204,496 on x86_64 GNU Linux, 4,476,504 on ARM64 musl, 4,185,600 on Apple silicon). Trail 0.6.1 sizes are 5,439,856 bytes on x86_64-unknown-linux-gnu, 4,351,200 bytes on aarch64-apple-darwin, 5,711,552 bytes on x86_64-unknown-linux-musl, 4,814,512 bytes on aarch64-unknown-linux-musl.",
+  "trailExecutableNote": "Largest pinned Vapor Trail binary in any release archive. v0.3.1: 5,473,984 bytes on x86_64 musl, 5,204,496 on x86_64 GNU Linux, 4,617,904 on ARM64 musl, 4,185,600 on Apple silicon (v0.3.0: 5,204,496 on x86_64 GNU Linux, 4,476,504 on ARM64 musl, 4,185,600 on Apple silicon). Trail 0.6.2 sizes are 5,453,296 bytes on x86_64-unknown-linux-gnu, 4,367,728 bytes on aarch64-apple-darwin, 5,727,936 bytes on x86_64-unknown-linux-musl, 4,814,512 bytes on aarch64-unknown-linux-musl.",
   "budgets": {
     "workspace_test_ms": {
       "max": 10000,

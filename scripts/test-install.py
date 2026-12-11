@@ -69,7 +69,7 @@ with tempfile.TemporaryDirectory(prefix="vapor-install-test-") as temporary:
         shutil.copy2(cli_binary.with_name("vapor-plugin-host"), payload / "vapor-plugin-host")
     else:
         executable(payload / "vapor", f"#!/bin/sh\nprintf 'vapor {version}\\n'\n")
-    companion = "vapor-trail-0.6.1"
+    companion = "vapor-trail-0.6.2"
     (payload / companion).write_bytes(b"fixture companion")
     expected_names = {"vapor", "vapord", companion, ".vapor-install.user-owned"}
     if cli_binary:
@@ -88,7 +88,7 @@ archive = payload / name
 # Stored gzip still exercises real extraction and checksums; release
 # compression ratio is not part of this inode/state regression.
 with tarfile.open(archive, "w:gz", compresslevel=0) as package:
-    for binary in ("vapor", "vapord", "vapor-plugin-host", "vapor-trail-0.6.1"):
+    for binary in ("vapor", "vapord", "vapor-plugin-host", "vapor-trail-0.6.2"):
         if (payload / binary).exists():
             package.add(payload / binary, arcname=f"{directory}/{binary}")
 checksum = hashlib.sha256(archive.read_bytes()).hexdigest()

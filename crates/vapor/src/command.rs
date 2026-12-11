@@ -36,6 +36,7 @@ use crate::mission_panel;
 enum Command {
     Trail(Vec<String>),
     History(Vec<String>),
+    Field(Vec<String>),
     Event(Vec<String>),
     Trigger(Vec<String>),
     Files(Vec<String>),
@@ -191,6 +192,7 @@ where
         "-V" | "--version" | "version" => Ok(Command::Version),
         "tui" => parse_tui_args(iter),
         "history" => Ok(Command::History(iter.collect())),
+        "field" => Ok(Command::Field(iter.collect())),
         "trail" => Ok(Command::Trail(iter.collect())),
         "event" | "events" => Ok(Command::Event(iter.collect())),
         "files" => Ok(Command::Files(iter.collect())),
@@ -1169,6 +1171,7 @@ USAGE:
   vapor dispatch --choice <auto|frontier|standard|light|family> [--ultra] [--prompt-stdin] [--json] [--host <host-id>] [--project <p>] [--cwd <dir>] [-- <prompt...>]
   vapor dispatch [--host <host-id>] [--project <p>] [--cwd <dir>] [--provider <claude|codex|agy>] <prompt...>
   vapor guide                             Print the reference for agents in a Vapor session
+  vapor field quotes (prepare|save|search|forget) --stdin   Manage personal selections on this host
   vapor history prompts --query-stdin     Search private prompts on this host
   vapor history import --after SECONDS    Preview local prompt history imports
   vapor history embed --next-batch        Prepare local prompts for search by meaning
@@ -1297,6 +1300,7 @@ pub async fn run_from_env() -> ExitCode {
 async fn run_command(cmd: Command) -> Result<i32, String> {
     match cmd {
         Command::History(args) => crate::history_cli::run(&args).await,
+        Command::Field(args) => crate::field_cli::run(&args).await,
         Command::Trail(args) => crate::trail::run(args).await,
         Command::Event(args) => crate::event_cli::run(&args).await,
         Command::Files(args) => crate::file_cli::run(&args).await,
@@ -1435,11 +1439,11 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                                 .block_on(client.forum_page(project, state.forum_thread.as_deref()))
                             {
                                 Ok(page) => {
-                                    state.forum = Some(page);
+                                    state.set_forum_page(Some(page));
                                     state.status_message = None;
                                 }
                                 Err(error) => {
-                                    state.forum = None;
+                                    state.set_forum_page(None);
                                     state.status_message = Some(error);
                                 }
                             }

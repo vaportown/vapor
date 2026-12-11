@@ -14,6 +14,7 @@
     "naming",
     "onboarding",
     "placement",
+    "platform",
     "plugin",
     "routing",
     "search",
@@ -14792,6 +14793,32 @@
       "version": 1,
       "was": []
     },
+    "platform.tier.one-table": {
+      "applies": [
+        "spec",
+        "core",
+        "tui",
+        "mac",
+        "ios",
+        "browser",
+        "web"
+      ],
+      "critical": false,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/platforms.md",
+      "hash": "sha256:80f259615617c4ba5a0a3722b4025dcced7546c6993983e1126f1cd88c1b2d38",
+      "line": 3,
+      "note": [],
+      "replaced-by": null,
+      "source": "owner 2026-12-10",
+      "status": "accepted",
+      "text": "Vapor MUST keep one central matrix of features and platforms, with the evidence for each qualified capability and the requested coverage that still needs a check.",
+      "version": 1,
+      "was": []
+    },
     "plugin.capability.query": {
       "applies": [
         "core",
@@ -26132,6 +26159,80 @@
       "version": 1,
       "was": []
     },
+    "ui.appearance.system": {
+      "applies": [
+        "ui",
+        "mac",
+        "ios",
+        "tui"
+      ],
+      "critical": false,
+      "editorial": [],
+      "evidence": [
+        "test",
+        "journey"
+      ],
+      "file": "behaviour/vapor-ui.md",
+      "hash": "sha256:5fe2564fc4738418e85406e51677ff524d6f8589bbb6195f56e7d851d9fc1e52",
+      "line": 356,
+      "note": [],
+      "replaced-by": null,
+      "source": "owner 2026-12-10",
+      "status": "accepted",
+      "text": "An app MUST follow system appearance on first use and let the person choose an appearance in Settings.",
+      "version": 1,
+      "was": []
+    },
+    "ui.button.group-label": {
+      "applies": [
+        "ui",
+        "mac",
+        "ios",
+        "web",
+        "browser"
+      ],
+      "critical": false,
+      "editorial": [],
+      "evidence": [
+        "test",
+        "journey"
+      ],
+      "file": "behaviour/vapor-ui.md",
+      "hash": "sha256:6b05ef05aa18573cb0d47f0b1c75232c33653a3dc4f45279167c6cb2f3c9110b",
+      "line": 384,
+      "note": [],
+      "replaced-by": null,
+      "source": "owner 2026-12-10",
+      "status": "accepted",
+      "text": "Buttons MUST pair an icon with a text label only when the icon helps a person tell nearby buttons apart. Back uses a leading chevron beside its label.",
+      "version": 1,
+      "was": []
+    },
+    "ui.button.icon": {
+      "applies": [
+        "ui",
+        "mac",
+        "ios",
+        "web",
+        "browser"
+      ],
+      "critical": false,
+      "editorial": [],
+      "evidence": [
+        "test",
+        "journey"
+      ],
+      "file": "behaviour/vapor-ui.md",
+      "hash": "sha256:5a95d67bfabca923b1622a5c038374096be1339b50fed7dd254bdd598158c777",
+      "line": 377,
+      "note": [],
+      "replaced-by": null,
+      "source": "owner 2026-12-10",
+      "status": "accepted",
+      "text": "An icon button MUST use a recognizable action icon, a generous hit target and a short action tooltip shown on hover or, on touch screens, on long press.",
+      "version": 1,
+      "was": []
+    },
     "ui.catalog.daemon-version": {
       "applies": [
         "core",
@@ -26220,6 +26321,30 @@
       "version": 1,
       "was": []
     },
+    "ui.chip.palette-roles": {
+      "applies": [
+        "ui",
+        "mac",
+        "ios",
+        "tui",
+        "web"
+      ],
+      "critical": false,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/vapor-ui.md",
+      "hash": "sha256:958bebb67938b496df4b03b44b02a06a1d7be8744748c92a809597314a3a8bc7",
+      "line": 405,
+      "note": [],
+      "replaced-by": null,
+      "source": "owner 2026-12-10",
+      "status": "accepted",
+      "text": "The project palette MUST start with a colour distinct from status and provider colours, such as purple, and prioritise distinct colours as further projects appear.",
+      "version": 1,
+      "was": []
+    },
     "ui.chip.project-colour": {
       "applies": [
         "ui",
@@ -26240,6 +26365,30 @@
       "source": "owner 2026-12-08",
       "status": "accepted",
       "text": "Each project MUST have a colour chip from a palette of visually distinct colours, assigned so that the most distinct colours are used first.",
+      "version": 1,
+      "was": []
+    },
+    "ui.chip.project-label": {
+      "applies": [
+        "ui",
+        "mac",
+        "ios",
+        "tui",
+        "web"
+      ],
+      "critical": false,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/vapor-ui.md",
+      "hash": "sha256:bbdd298eb4035894351b9661049a76a9f14499ed33256c7265552d0ae17a0985",
+      "line": 398,
+      "note": [],
+      "replaced-by": null,
+      "source": "owner 2026-12-10",
+      "status": "accepted",
+      "text": "A project chip MUST show the project name in small regular-weight lowercase type. When a multiword name needs shortening, its label MUST elide the middle and preserve enough of the name to distinguish nearby projects when space allows.",
       "version": 1,
       "was": []
     },
@@ -26382,6 +26531,31 @@
       "version": 1,
       "was": []
     },
+    "ui.design.site-and-app": {
+      "applies": [
+        "ui",
+        "web",
+        "mac",
+        "ios",
+        "tui",
+        "browser"
+      ],
+      "critical": false,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/vapor-ui.md",
+      "hash": "sha256:9a4e2b062960aa9a380b86513ec9d85225c6961dacbbf2547b206a9f9d4f07e3",
+      "line": 349,
+      "note": [],
+      "replaced-by": null,
+      "source": "owner 2026-12-10",
+      "status": "accepted",
+      "text": "The public site and app surfaces MUST use the same shared tokens for appearance, typography, status, project colours and provider marks.",
+      "version": 1,
+      "was": []
+    },
     "ui.edit.origin-from-token": {
       "applies": [
         "core"
@@ -26463,6 +26637,148 @@
       "version": 1,
       "was": []
     },
+    "ui.model.choices": {
+      "applies": [
+        "ui",
+        "mac",
+        "ios",
+        "tui",
+        "core"
+      ],
+      "critical": false,
+      "editorial": [],
+      "evidence": [
+        "test",
+        "journey"
+      ],
+      "file": "behaviour/vapor-app.md",
+      "hash": "sha256:48384843556bb6c36c39e7ea355c21333d4682aa7974ea3e4f1ce570c62ab25c",
+      "line": 515,
+      "note": [],
+      "replaced-by": null,
+      "source": "owner 2026-12-10",
+      "status": "accepted",
+      "text": "The selector MUST show Auto, Frontier, Standard and Light in that order. Auto follows routing rules. Each tier uses the routing rules to select an eligible model in that tier.",
+      "version": 1,
+      "was": []
+    },
+    "ui.model.detail": {
+      "applies": [
+        "ui",
+        "mac",
+        "ios",
+        "tui"
+      ],
+      "critical": false,
+      "editorial": [],
+      "evidence": [
+        "test",
+        "journey"
+      ],
+      "file": "behaviour/vapor-app.md",
+      "hash": "sha256:d82afe874268a3dbbbc858272ef05e8ae6ef06936ab3ee0a68c994effbf0a92d",
+      "line": 529,
+      "note": [],
+      "replaced-by": null,
+      "source": "owner 2026-12-10",
+      "status": "accepted",
+      "text": "Right Arrow on a model tier MUST open its model list. A person using touch MUST be able to open the same list with a trailing chevron.",
+      "version": 1,
+      "was": []
+    },
+    "ui.model.device-choice": {
+      "applies": [
+        "ui",
+        "mac",
+        "ios",
+        "tui"
+      ],
+      "critical": false,
+      "editorial": [],
+      "evidence": [
+        "test",
+        "journey"
+      ],
+      "file": "behaviour/vapor-app.md",
+      "hash": "sha256:50ebe7384752d9ca1cdbf1658021ccaf017591b26ac9ee8d17a5313e85e1b6d8",
+      "line": 543,
+      "note": [],
+      "replaced-by": null,
+      "source": "owner 2026-12-10",
+      "status": "accepted",
+      "text": "A device MUST remember its most recent model choice and Ultra setting for the next prompt on that device.",
+      "version": 1,
+      "was": []
+    },
+    "ui.model.families": {
+      "applies": [
+        "ui",
+        "mac",
+        "ios",
+        "tui",
+        "core"
+      ],
+      "critical": false,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/vapor-app.md",
+      "hash": "sha256:f9aaf41f7f857f0ea179b2fcf1e31534e336e1c4a94872774aa139c2b701c9a8",
+      "line": 522,
+      "note": [],
+      "replaced-by": null,
+      "source": "owner 2026-12-10",
+      "status": "accepted",
+      "text": "The selector MUST offer Fable, Astra and Carbon under Frontier, Opus, Neon and Sol under Standard, and Sonnet, Terra and Hydrogen under Light.",
+      "version": 1,
+      "was": []
+    },
+    "ui.model.open": {
+      "applies": [
+        "mac",
+        "ios"
+      ],
+      "critical": false,
+      "editorial": [],
+      "evidence": [
+        "test",
+        "journey"
+      ],
+      "file": "behaviour/vapor-app.md",
+      "hash": "sha256:444efe4bc0210e6c203d53fa5196af96939f0088829db9c211eac0fbc37e5116",
+      "line": 508,
+      "note": [],
+      "replaced-by": null,
+      "source": "owner 2026-12-10",
+      "status": "accepted",
+      "text": "Command-/ MUST open the model selector on an Apple keyboard, including an attached tablet keyboard.",
+      "version": 1,
+      "was": []
+    },
+    "ui.model.ultra-footer": {
+      "applies": [
+        "ui",
+        "mac",
+        "ios"
+      ],
+      "critical": false,
+      "editorial": [],
+      "evidence": [
+        "test",
+        "journey"
+      ],
+      "file": "behaviour/vapor-app.md",
+      "hash": "sha256:646297ec7931a8b2ab37fd45fdd322e92a8a265732411799079190db14dbe96d",
+      "line": 536,
+      "note": [],
+      "replaced-by": null,
+      "source": "owner 2026-12-10",
+      "status": "accepted",
+      "text": "The model selector MUST show an Ultra switch in its footer. Command-period MUST toggle that switch while the selector is open on an Apple keyboard.",
+      "version": 1,
+      "was": []
+    },
     "ui.motion.no-layout": {
       "applies": [
         "mac",
@@ -26523,6 +26839,74 @@
       "source": "owner 2026-12-08",
       "status": "accepted",
       "text": "Changes to numbers and bar lengths MUST animate unless the person has asked the system to reduce motion.",
+      "version": 1,
+      "was": []
+    },
+    "ui.navigation.compact-detail": {
+      "applies": [
+        "ui",
+        "mac",
+        "ios"
+      ],
+      "critical": false,
+      "editorial": [],
+      "evidence": [
+        "test",
+        "journey"
+      ],
+      "file": "behaviour/vapor-app.md",
+      "hash": "sha256:58552d04f4d172da09b1c6596f08567a1b0c4dedb7a923e35f6684fe62db7797",
+      "line": 471,
+      "note": [],
+      "replaced-by": null,
+      "source": "owner 2026-12-10",
+      "status": "accepted",
+      "text": "At wide sizes, the app MUST show the session list and selected detail side by side. At compact sizes it MUST push into the detail and support the platform back gesture on touch screens.",
+      "version": 1,
+      "was": []
+    },
+    "ui.navigation.field-shortcut": {
+      "applies": [
+        "mac",
+        "ios"
+      ],
+      "critical": false,
+      "editorial": [],
+      "evidence": [
+        "test",
+        "journey"
+      ],
+      "file": "behaviour/vapor-app.md",
+      "hash": "sha256:a0edb6ebd5d84cf6e0d53100f9970f1e10c9674bbf6c8f1747c13a82cdada5a5",
+      "line": 499,
+      "note": [],
+      "replaced-by": null,
+      "source": "owner 2026-12-10",
+      "status": "accepted",
+      "text": "Command-J MUST toggle the selected session or mission’s Field or Forum panel on an Apple keyboard, including an attached tablet keyboard. The panel MUST appear beside details when space allows and below them at narrower widths.",
+      "version": 1,
+      "was": []
+    },
+    "ui.navigation.touch-sheets": {
+      "applies": [
+        "ui",
+        "mac",
+        "ios"
+      ],
+      "critical": false,
+      "editorial": [],
+      "evidence": [
+        "test",
+        "journey"
+      ],
+      "file": "behaviour/vapor-app.md",
+      "hash": "sha256:4be7f98b6b9c1483a950b0b74d7dda606df99254c975609be0240bdf78f9ec4b",
+      "line": 478,
+      "note": [],
+      "replaced-by": null,
+      "source": "owner 2026-12-10",
+      "status": "accepted",
+      "text": "Mobile surfaces SHOULD present menus and temporary control panels in bottom sheets within reach of the lower half of the screen.",
       "version": 1,
       "was": []
     },
@@ -26609,6 +26993,30 @@
       "source": "decisions/0503-agent-edits-are-proposals.md",
       "status": "proposed",
       "text": "The daemon MUST refuse to apply a proposal, turn on live edits, reset a region or page, or delete a view for a caller that holds a session or plugin token.",
+      "version": 1,
+      "was": []
+    },
+    "ui.provider.marks": {
+      "applies": [
+        "ui",
+        "mac",
+        "ios",
+        "tui",
+        "web"
+      ],
+      "critical": false,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/vapor-ui.md",
+      "hash": "sha256:209d8f3e89ea5e6d26f641bb47b16e3311d2dc0e1997b5591e65053e9652e26e",
+      "line": 370,
+      "note": [],
+      "replaced-by": null,
+      "source": "owner 2026-12-10",
+      "status": "accepted",
+      "text": "Where a surface identifies a provider by its mark, it MUST use the shared provider icon and colour for Claude (orange), Codex (blue) or Antigravity (blue-violet).",
       "version": 1,
       "was": []
     },
@@ -26820,6 +27228,29 @@
       "version": 1,
       "was": []
     },
+    "ui.row.context-actions": {
+      "applies": [
+        "ui",
+        "mac",
+        "ios"
+      ],
+      "critical": false,
+      "editorial": [],
+      "evidence": [
+        "test",
+        "journey"
+      ],
+      "file": "behaviour/vapor-app.md",
+      "hash": "sha256:099cec54949e0577e53c51e8beb82fa8cd12f9696bc3b8177e9dd68efdd2e887",
+      "line": 485,
+      "note": [],
+      "replaced-by": null,
+      "source": "owner 2026-12-10",
+      "status": "accepted",
+      "text": "A dense session list MUST reveal its action button on hover on desktop and offer the same actions by right-click. On touch screens, it MUST offer swipe actions and long press to open the full menu in a bottom sheet.",
+      "version": 1,
+      "was": []
+    },
     "ui.screens.fixed": {
       "applies": [
         "mac",
@@ -26896,6 +27327,54 @@
       "version": 1,
       "was": []
     },
+    "ui.settings.findability": {
+      "applies": [
+        "ui",
+        "mac",
+        "ios",
+        "tui"
+      ],
+      "critical": false,
+      "editorial": [],
+      "evidence": [
+        "test",
+        "journey"
+      ],
+      "file": "behaviour/vapor-app.md",
+      "hash": "sha256:bc0a171df25113b769139c25ff5ceb6fca872fc1a21e49daf76649c7b6b16f00",
+      "line": 492,
+      "note": [],
+      "replaced-by": null,
+      "source": "owner 2026-12-10",
+      "status": "accepted",
+      "text": "Settings MUST explain each option, put commonly used choices first and group advanced options separately.",
+      "version": 1,
+      "was": []
+    },
+    "ui.status.colours": {
+      "applies": [
+        "ui",
+        "mac",
+        "ios",
+        "tui",
+        "web"
+      ],
+      "critical": false,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/vapor-ui.md",
+      "hash": "sha256:1ce9db8c381fbfd862d0d01107dda1c08933ad69a02730149f9cfb451c00e9ec",
+      "line": 363,
+      "note": [],
+      "replaced-by": null,
+      "source": "owner 2026-12-10",
+      "status": "accepted",
+      "text": "Status colours MUST use blue for neutral, green for success, yellow for warning and red for error.",
+      "version": 1,
+      "was": []
+    },
     "ui.surfaces.shared": {
       "applies": [
         "ui",
@@ -26921,6 +27400,30 @@
       "source": "owner 2026-12-07",
       "status": "accepted",
       "text": "Every Vapor surface, including the menu bar, the Mac app, the terminal UI, the iOS app, Vapor Browser, and the surfaces of later Vapor products, MUST take its tokens and shared components from vapor-ui.",
+      "version": 1,
+      "was": []
+    },
+    "ui.type.weight": {
+      "applies": [
+        "ui",
+        "mac",
+        "ios",
+        "tui",
+        "web"
+      ],
+      "critical": false,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/vapor-ui.md",
+      "hash": "sha256:7da53f443b2adea2c428fdd449c33f22cab8475040e886a391d8866f8211e371",
+      "line": 391,
+      "note": [],
+      "replaced-by": null,
+      "source": "owner 2026-12-10",
+      "status": "accepted",
+      "text": "Dense lists MUST use regular weight by default. They SHOULD reserve heavier type for emphasis and may use lighter type for large text.",
       "version": 1,
       "was": []
     },

@@ -7,6 +7,7 @@
 mod support;
 
 mod event_log;
+mod forum_quotes;
 mod landings;
 mod long_run;
 mod notifications;

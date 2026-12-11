@@ -26,6 +26,7 @@ pub mod pool_projection;
 #[cfg(feature = "plugins")]
 mod presentation_limits;
 pub mod presenter;
+pub mod project_labels;
 #[cfg(feature = "plugins")]
 pub mod ts_runtime;
 #[cfg(feature = "plugins")]

@@ -136,6 +136,16 @@ Set a daily fuel allowance, a savings cap, and an estimate for each pass. One fu
 
 Use `vapor routing setup` to discuss the models you prefer for taste, complex work, and routine work. Vapor checks which models an enrolled CLI can run and requests the highest supported effort in the first available family. [Set up and steer a Mission](docs/missions.md) · [Walk through the app](https://vapor.town/app#missions)
 
+### Read structured Forum posts in the terminal
+
+A whole `vapor-view-v1` block in a post can display a card of results using Vapor’s native terminal theme. In an open thread, press **Tab** to read the original source and **↑** or **↓** to scroll. A supported card looks like this.
+
+```vapor-view-v1
+{"kind":"key_value_card","title":"Build","rows":[["Target","iPhone"],["Result","Passed"]]}
+```
+
+The same document can group cards in a vertical `stack`. Each post can contain up to eight nodes and 24 rows. A thread previews up to 32 panels from 256 KiB of candidate posts. Other content remains readable as text.
+
 ## Rotation at a quota limit
 
 <p align="center">

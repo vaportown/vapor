@@ -3,7 +3,6 @@
 
 use crate::client::{DEFAULT_DAEMON_URL, VaporClient, encode_path_segment};
 use std::io::Read;
-use std::path::PathBuf;
 use vapor_search::history;
 
 fn input(cap: u64) -> Result<Vec<u8>, String> {
@@ -94,21 +93,7 @@ pub(crate) async fn run(args: &[String]) -> Result<i32, String> {
         println!("{IMPORT_HELP}");
         return Ok(0);
     }
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .ok_or("HOME is not set")?;
-    // The person's local token must never be sent to an endpoint chosen by input.
-    if std::env::var("VAPOR_DAEMON_URL")
-        .is_ok_and(|v| v.trim_end_matches('/') != DEFAULT_DAEMON_URL)
-    {
-        return Err("Prompt history runs on the default local Vapor host".into());
-    }
-    if ["VAPOR_SESSION_TOKEN", "VAPOR_SESSION_ID", "VAPOR_TASK_ID"]
-        .iter()
-        .any(|key| std::env::var_os(key).is_some())
-    {
-        return Err("Prompt history requires the person's local client".into());
-    }
+    let home = crate::client::local_person_home("Prompt history")?;
     if let ["import", options @ ..] = args.as_slice() {
         return run_import(options);
     }
