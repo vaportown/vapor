@@ -1,0 +1,389 @@
+#!/usr/bin/env python3
+# Copyright 2026 XTE Industries LLC
+# SPDX-License-Identifier: FSL-1.1-MIT
+
+"""Exercise one Forum selection on the local host and a real wrapper with a synthetic child."""
+
+import argparse
+import contextlib
+import hashlib
+import http.client
+import json
+import os
+from pathlib import Path
+import signal
+import socket
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+
+PASSAGE = "Recommended tide table"
+ADJACENT = "Private unselected source."
+
+# A real PTY child draws the provider's empty prompt, echoes its draft, and records
+# every Enter. There is no external client, inference, credential or outbound access.
+CHILD = r"""
+import os, select, sys, time, tty
+from pathlib import Path
+if "app-server" in sys.argv:
+    sys.exit(1)
+home = Path(os.environ["HOME"])
+assert Path.cwd() == home / "project"
+tty.setraw(0)
+def screen(line, heading="• Done."):
+    frame = "\x1b[2J\x1b[H" + heading + "\r\n\r\n› " + line + "\r\n\r\n  GPT-6.2-Astra high · ~/work\r\n  ← for agents · ? for shortcuts"
+    os.write(1, frame.encode())
+screen("Ask Codex to do anything")
+(home / "child-ready").touch()
+line = ""
+while True:
+    if not select.select([0], [], [], .25)[0]:
+        continue
+    data = os.read(0, 1024)
+    if not data:
+        break
+    with (home / "input").open("ab") as out:
+        out.write(data)
+    for char in data.decode():
+        if char in "\r\n":
+            with (home / "turns").open("a") as out:
+                out.write(line + "\n")
+            line = ""
+            screen("Ask Codex to do anything", "• Working (12s • esc to interrupt)")
+            time.sleep(.8)
+            screen("Ask Codex to do anything")
+        else:
+            line += char
+    if line:
+        screen(line)
+"""
+
+
+class UnixHost(http.client.HTTPConnection):
+    def __init__(self, path):
+        super().__init__("localhost", timeout=3)
+        self.path = path
+
+    def connect(self):
+        self.sock = socket.socket(socket.AF_UNIX)
+        self.sock.settimeout(3)
+        self.sock.connect(str(self.path))
+
+
+def wait_for(action, description, seconds=30):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        result = action()
+        if result:
+            return result
+        time.sleep(0.05)
+    raise RuntimeError(description)
+
+
+@contextlib.contextmanager
+def process(command, directory, environment):
+    child = subprocess.Popen(
+        command,
+        cwd=directory,
+        env=environment,
+        start_new_session=True,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        yield child
+    finally:
+        if child.poll() is None:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(child.pid, signal.SIGTERM)
+            try:
+                child.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                os.killpg(child.pid, signal.SIGKILL)
+                child.wait()
+
+
+def check_namespace(parent_namespace):
+    # Default-port person commands can run only in a separate Linux net namespace
+    # containing loopback alone. The default mode uses a unique Unix socket on other hosts.
+    if (
+        sys.platform != "linux"
+        or parent_namespace <= 0
+        or os.stat("/proc/self/ns/net").st_ino == parent_namespace
+    ):
+        raise RuntimeError("--person-cli requires its own Linux network namespace")
+    devices = {
+        line.split(":")[0].strip()
+        for line in Path("/proc/net/dev").read_text().splitlines()[2:]
+    }
+    if devices != {"lo"}:
+        raise RuntimeError("the personal CLI fixture needs loopback alone")
+
+
+def run(directory, parent_namespace):
+    person_cli = parent_namespace is not None
+    if person_cli:
+        check_namespace(parent_namespace)
+    vapor, daemon = [directory / name for name in ("vapor", "vapord")]
+    with tempfile.TemporaryDirectory(prefix="vapor-selection-") as temporary:
+        home = Path(temporary).resolve()
+        config, profile, project, shim = (
+            home / ".config/vapor",
+            home / "profile",
+            home / "project",
+            home / "bin",
+        )
+        for path in (config, profile, project, shim):
+            path.mkdir(parents=True, mode=0o700)
+        (config / "host-id").write_text("fixture-host\n")
+        (config / "host-id").chmod(0o600)
+        fake = shim / "codex"
+        fake.write_text(f"#!{sys.executable}\n" + CHILD)
+        fake.chmod(0o700)
+        # The host creates the genuine local task and launch incarnation. This isolated
+        # Rex fixture records placement; the test starts the resulting ordinary wrapper.
+        rex = shim / "rex"
+        rex.write_text(
+            "#!/bin/sh\ncase \" $* \" in *' session ls '*) echo '[]';; *) echo '{}';; esac\n"
+        )
+        rex.chmod(0o700)
+        endpoint = home / "host.sock"
+        environment = {
+            "HOME": str(home),
+            "PATH": str(shim) + os.pathsep + os.defpath,
+            "TERM": "xterm",
+            "TMPDIR": temporary,
+            "TRAIL_DB": str(home / "trail.db"),
+            "VAPOR_CODEX_BIN": str(fake),
+            "VAPOR_TELEMETRY": "0",
+        }
+        command = [
+            daemon,
+            "--state",
+            config / "pool.json",
+            "--probe-interval-secs",
+            "0",
+        ]
+        if not person_cli:
+            environment["VAPOR_DAEMON_URL"] = "unix://" + str(endpoint)
+            command += ["--socket", endpoint]
+
+        def request(route, body=None, bearer=None):
+            conn = (
+                http.client.HTTPConnection("127.0.0.1", 7845, timeout=3)
+                if person_cli
+                else UnixHost(endpoint)
+            )
+            headers = {"Content-Type": "application/json"}
+            if bearer:
+                headers["Authorization"] = "Bearer " + bearer
+            try:
+                conn.request(
+                    "GET" if body is None else "POST",
+                    route,
+                    None if body is None else json.dumps(body),
+                    headers,
+                )
+                reply = conn.getresponse()
+                raw = reply.read()
+                return reply.status, json.loads(raw) if raw[:1] in (
+                    b"{",
+                    b"[",
+                    b"n",
+                ) else None
+            finally:
+                conn.close()
+
+        with process(command, project, environment):
+            token = wait_for(
+                lambda: next(
+                    (
+                        path.read_text().strip()
+                        for path in (
+                            home / ".local/share/vapor/local-token",
+                            config / "local-token",
+                        )
+                        if path.exists()
+                    ),
+                    None,
+                ),
+                "private daemon did not start",
+            )
+            status, meta = request("/v2/meta")
+            assert status == 200 and "selection-disclosure-v1" in {
+                f["name"] for f in meta["features"]
+            }
+            scope = {"host_id": meta["host"], "project": "demo"}
+            account = {
+                "id": "codex:fixture",
+                "provider": "codex",
+                "label": "Fixture",
+                "config_dir": str(profile),
+                "readiness": "ready",
+                "active_sessions": 0,
+                "active_frontier_sessions": 0,
+                "supports_images": True,
+            }
+            assert request("/v1/accounts", account, token)[0] in (200, 201)
+            status, launched = request(
+                "/v1/dispatch",
+                {
+                    **scope,
+                    "cwd": str(project),
+                    "prompt": "Synthetic setup",
+                    "provider": "codex",
+                },
+                token,
+            )
+            assert status == 200, ("disposable session setup", status, launched)
+            target = launched["task"]["id"]
+            scope["project"] = launched["task"]["project"]
+
+            def field(group, verb, body):
+                if person_cli:
+                    answer = subprocess.run(
+                        [vapor, "field", group, verb, "--stdin"],
+                        env=environment,
+                        cwd=project,
+                        input=json.dumps(body),
+                        text=True,
+                        capture_output=True,
+                        timeout=6,
+                    )
+                    return (
+                        (200, json.loads(answer.stdout))
+                        if answer.returncode == 0
+                        else (400, None)
+                    )
+                prefix = (
+                    "/v1/field/forum-quotes/"
+                    if group == "quotes"
+                    else "/v2/selection-effects/"
+                )
+                return request(prefix + verb, body, token)
+
+            body = PASSAGE + ". " + ADJACENT
+            status, post = request(
+                "/v1/forum/posts?project=" + scope["project"],
+                {"title": "Maps", "author_label": "Reader", "body_md": body},
+                token,
+            )
+            assert status == 200
+            source = {
+                **scope,
+                "post_id": post["id"],
+                "thread_id": post["thread_id"],
+                "body_sha256": hashlib.sha256(body.encode()).hexdigest(),
+            }
+            status, revision = field("quotes", "prepare", source)
+            assert status == 200
+            quote = "1" * 32
+            assert (
+                field(
+                    "quotes",
+                    "save",
+                    {
+                        **source,
+                        **revision,
+                        "request_id": quote,
+                        "surface": {
+                            "view_id": "forum",
+                            "instance_id": "desk",
+                            "revision": 1,
+                            "component_id": "post",
+                        },
+                        "start_utf8": 0,
+                        "end_utf8": len(PASSAGE.encode()),
+                        "comment": "",
+                    },
+                )[0]
+                == 200
+            )
+            key = {"host_id": scope["host_id"], "request_id": "2" * 32}
+            review = {
+                **scope,
+                **key,
+                "source": {
+                    "kind": "field_forum_quote",
+                    "quote_id": quote,
+                    "revision": revision["source_revision"],
+                },
+                "recipient": {"session_id": target},
+            }
+            assert field("selection", "prepare", review)[0] != 200
+            with process(
+                [
+                    vapor,
+                    "codex",
+                    "--task",
+                    target,
+                    "--no-primer",
+                    "--no-auto-approve",
+                    "--no-auto-continue",
+                    "--approvals",
+                    "off",
+                ],
+                project,
+                environment,
+            ):
+                wait_for(
+                    (home / "child-ready").exists, "synthetic recipient did not start"
+                )
+                preview = wait_for(
+                    lambda: field("selection", "prepare", review)[1],
+                    "wrapper did not enroll",
+                )
+                assert preview["line"] == "Vapor: " + PASSAGE
+                assert preview["destination"]["payer"] == "codex:fixture"
+                assert not (home / "input").exists()
+                consent = {
+                    **key,
+                    "receipt": preview["receipt"],
+                    "operation": "disclose_to_existing_model",
+                }
+                assert field("selection", "confirm", consent)[1]["phase"] == "queued"
+                wait_for(
+                    lambda: field("selection", "status", key)[1]["phase"]
+                    == "delivered",
+                    "missing wrapper settlement",
+                )
+                assert field("selection", "confirm", consent)[1]["phase"] == "delivered"
+                assert (home / "turns").read_text().splitlines() == [
+                    "Vapor: " + PASSAGE
+                ]
+                assert ADJACENT.encode() not in (home / "input").read_bytes()
+    print(
+        "The reviewed Field selection reached exactly one existing wrapper turn; replay returned its original disposition."
+    )
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "package",
+        type=Path,
+        help="extracted binary directory or verified release archive",
+    )
+    parser.add_argument(
+        "--person-cli",
+        type=int,
+        metavar="PARENT_NETNS_INODE",
+        help="exercise the personal CLI after unshare; supply the calling network namespace inode",
+    )
+    args = parser.parse_args()
+    package = args.package.resolve()
+    if package.is_dir():
+        run(package, args.person_cli)
+    else:
+        with tempfile.TemporaryDirectory(prefix="vapor-selection-package-") as folder:
+            with tarfile.open(package) as archive:
+                archive.extractall(folder, filter="data")
+            (directory,) = Path(folder).iterdir()
+            run(directory, args.person_cli)
+
+
+if __name__ == "__main__":
+    main()
