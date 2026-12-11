@@ -4,9 +4,11 @@
 //! A local, versioned request parked by its originating Mission pass.
 use super::*;
 
-pub(super) const PREFIX: &str = "vapor.request.v1.";
+// The slash is outside the grammar of every ordinary Mission event key,
+// including those persisted by hosts predating private mailbox waits.
+pub(super) const PREFIX: &str = "vapor.request.v1/";
 
-fn parts(key: &str) -> Result<(&str, u64), String> {
+pub(super) fn parts(key: &str) -> Result<(&str, u64), String> {
     let bad = || "invalid Mission mailbox reference".to_owned();
     let (id, version) = key
         .strip_prefix(PREFIX)
@@ -113,7 +115,7 @@ pub(super) fn reserved_continuation(
     let Some(id) = run else { return Ok(false) };
     let rows = db.query_cached(
         "SELECT 1 FROM mission_runs WHERE id=?1 AND host=?2 AND launch_claimed=0 AND settled=0
-        AND json_extract(admission,'$.brief.wake.key') GLOB 'vapor.request.v1.*'",
+        AND json_extract(admission,'$.brief.wake.key') GLOB 'vapor.request.v1/*'",
         &[id.into(), host.into()],
     )?;
     Ok(!rows.is_empty())

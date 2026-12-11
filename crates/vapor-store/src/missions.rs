@@ -1147,7 +1147,12 @@ impl VaporStore {
         {
             return Err("invalid Mission checkpoint".into());
         }
-        validate_wake(&checkpoint.next_wake)?;
+        match &checkpoint.next_wake {
+            MissionWake::Event { key } if key.starts_with(request_wait::PREFIX) => {
+                request_wait::parts(key)?;
+            }
+            wake => validate_wake(wake)?,
+        }
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if guard.clock.device_hex16() != super::normalize_device_hex16(host) {
             return Err("Mission run belongs to another host".into());
