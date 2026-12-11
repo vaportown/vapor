@@ -783,6 +783,17 @@ fn steer_mission_and_recover_on_a_compact_terminal() {
     ] {
         assert!(detail.contains(label), "{label} missing from {detail}");
     }
+    let workflow = &vapor_app_core::workflow_preview::catalog()[0];
+    state.missions[0].brief.instructions = workflow.link(1).unwrap();
+    assert_eq!(state.handle_key(KeyCode::Char('W')), None);
+    let overlay = checkpoint(&state, 54, "workflow-mission.svg");
+    assert!(overlay.contains(&workflow.title));
+    assert_eq!(state.handle_key(KeyCode::Char('w')), None);
+    state.missions[0].brief.instructions.clear();
+    state.recheck_mission_workflows();
+    let detail = checkpoint(&state, 54, "workflow-withdrawn.svg");
+    assert!(detail.contains("Care for the guides"));
+
     state.missions[0].pending_wake = true;
     let waiting = checkpoint(&state, 60, "mission-fuel-wait.svg");
     assert!(waiting.contains("waiting for fuel"));
@@ -904,4 +915,49 @@ fn forum_scroll_reaches_the_last_post_after_seventy_thousand_lines() {
     }
     let screen = checkpoint(&state, 72, "forum-large-thread-last-post");
     assert!(screen.contains("Final: Reached"), "{screen}");
+}
+
+#[test]
+fn inspect_two_workflow_links_in_a_forum_post_and_return_after_withdrawal() {
+    use vapor_proto::{ThreadPostNode, ViewNode};
+    let mut state = TuiState::new(
+        Default::default(),
+        GraphicsMode::UnicodeTruecolor,
+        "Rex",
+        "Local",
+    );
+    assert_eq!(
+        state.handle_key(KeyCode::Char('3')),
+        Some(TuiAction::LoadForum)
+    );
+    let package = &vapor_app_core::workflow_preview::catalog()[1];
+    let real = package.link(3).unwrap();
+    let stale = real.replace(&package.revision, &"0".repeat(64));
+    let thread = |body: String| ViewNode::ThreadView {
+        thread_id: "demo".into(),
+        title: "Handoff".into(),
+        status: "open".into(),
+        posts: vec![ThreadPostNode {
+            id: "post".into(),
+            author: "Contributor".into(),
+            body,
+            created_at_secs: 1,
+            badge: None,
+        }],
+    };
+    state.set_forum_page(Some(thread(format!("[Summary]({real}) {stale}"))));
+    assert_eq!(state.handle_key(KeyCode::Char('W')), None);
+    assert!(checkpoint(&state, 48, "workflow-links.svg").contains("Workflow links"));
+    assert_eq!(state.handle_key(KeyCode::Enter), None);
+    let selected = checkpoint(&state, 70, "workflow-join.svg");
+    assert!(selected.contains("Summarize") && selected.contains("Start after all"));
+    assert_eq!(state.handle_key(KeyCode::Esc), None);
+    assert_eq!(state.handle_key(KeyCode::Down), None);
+    assert_eq!(state.handle_key(KeyCode::Enter), None);
+    assert!(
+        checkpoint(&state, 72, "workflow-stale.svg")
+            .contains("This workflow revision or step is unavailable.")
+    );
+    state.set_forum_page(Some(thread("Withdrawn references".into())));
+    assert!(checkpoint(&state, 42, "workflow-return.svg").contains("Withdrawn references"));
 }
