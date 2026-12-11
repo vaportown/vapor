@@ -106,12 +106,13 @@ def process(command, directory, environment):
                 child.wait()
 
 
-def check_namespace():
+def check_namespace(parent_namespace):
     # Default-port person commands can run only in a separate Linux net namespace
     # containing loopback alone. The default mode uses a unique Unix socket on other hosts.
     if (
         sys.platform != "linux"
-        or os.stat("/proc/self/ns/net").st_ino == os.stat("/proc/1/ns/net").st_ino
+        or parent_namespace <= 0
+        or os.stat("/proc/self/ns/net").st_ino == parent_namespace
     ):
         raise RuntimeError("--person-cli requires its own Linux network namespace")
     devices = {
@@ -122,9 +123,10 @@ def check_namespace():
         raise RuntimeError("the personal CLI fixture needs loopback alone")
 
 
-def run(directory, person_cli):
+def run(directory, parent_namespace):
+    person_cli = parent_namespace is not None
     if person_cli:
-        check_namespace()
+        check_namespace(parent_namespace)
     vapor, daemon = [directory / name for name in ("vapor", "vapord")]
     with tempfile.TemporaryDirectory(prefix="vapor-selection-") as temporary:
         home = Path(temporary).resolve()
@@ -367,8 +369,9 @@ def main():
     )
     parser.add_argument(
         "--person-cli",
-        action="store_true",
-        help="exercise the personal CLI in a private Linux network namespace",
+        type=int,
+        metavar="PARENT_NETNS_INODE",
+        help="exercise the personal CLI after unshare; supply the calling network namespace inode",
     )
     args = parser.parse_args()
     package = args.package.resolve()
