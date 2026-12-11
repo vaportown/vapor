@@ -42,7 +42,7 @@ pub(crate) fn begin(args: &[String]) -> Run {
         signed_in_before: false,
         prior_user: None,
     };
-    if command == "telemetry" {
+    if matches!(command, "telemetry" | "workflow") {
         return run;
     }
     let Some(recorder) = telemetry::init(App::Cli) else {
@@ -64,7 +64,7 @@ impl Run {
     /// Records the run: the first-run notice when due, `command_run`,
     /// `app_daily_active`, and sign-in or sign-out. Writes local files only.
     pub(crate) fn finish(self, outcome: Outcome) {
-        if self.command == "telemetry" {
+        if matches!(self.command, "telemetry" | "workflow") {
             return;
         }
         let Some(recorder) = telemetry::global() else {
@@ -164,6 +164,7 @@ pub(crate) fn command_name(args: &[String]) -> &'static str {
         "-h" | "--help" | "help" => "help",
         "-V" | "--version" | "version" => "version",
         "tui" => "tui",
+        "workflow" => "workflow",
         "trail" => "trail",
         "event" | "events" => "event",
         "trigger" | "triggers" => "trigger",

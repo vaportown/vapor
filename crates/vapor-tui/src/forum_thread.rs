@@ -49,6 +49,7 @@ struct Layout {
 pub(crate) struct ThreadView {
     parts: Vec<Part>,
     pub(crate) has_panels: bool,
+    pub(crate) workflow_links: Vec<String>,
     pub(crate) source: bool,
     pub(crate) offset: Cell<usize>,
     layout: RefCell<Option<Layout>>,
@@ -63,7 +64,20 @@ impl ThreadView {
         }];
         let mut remaining_bytes: usize = 256 * 1024;
         let mut remaining_panels = 32;
+        let mut link_bytes = 256 * 1024;
+        let mut workflow_links = Vec::new();
         for post in posts {
+            if workflow_links.len() < 8 && post.body.len() <= link_bytes {
+                link_bytes -= post.body.len();
+                for link in vapor_app_core::workflow_preview::links(&post.body) {
+                    if !workflow_links.contains(&link) {
+                        workflow_links.push(link);
+                    }
+                    if workflow_links.len() == 8 {
+                        break;
+                    }
+                }
+            }
             parts.push(Part {
                 role: Role::Author,
                 source: crate::forum_panel::clean(&post.author, false),
@@ -91,6 +105,7 @@ impl ThreadView {
         Self {
             parts,
             has_panels: remaining_panels < 32,
+            workflow_links,
             source: false,
             offset: Cell::new(0),
             layout: RefCell::new(None),

@@ -8,3 +8,4 @@ cc 886b067b7d48efc62e453e3e5e5051d90a1b8974d0a68f49007545b8cc1db202 # shrinks to
 cc edfb4e822f914bdcc58b1924f01dab8a7ea6f6230ccff0863350fb884e66fdb5 # shrinks to kept = false, ops = [Message(0), Step(0), Message(0), Move(0), Step(0)]
 cc ec72af7ab8ce1992aa2b2e10985c88bd6bcd0835b4b7dcaea308695bed88e9be # shrinks to kept = true, ops = [Message(1), Step(1), Lost(true), Step(1)]
 cc af5d9ad32b71bac5af71708425f11db7accdb58ef178ed9fa89ab94f4c3518e8 # shrinks to kept = false, ops = [Message(1), Message(0), Step(0), Step(1), StartAll, Continue]
+cc 369bdd827ae8a57ee4bf958722c1f077c7d62a33fa955bfe3d127ba62c8f7c5b # shrinks to kept = false, ops = [Message(1), Step(1), StartAll, End(1), Step(1), Time(120), Step(1), Settle(2)]

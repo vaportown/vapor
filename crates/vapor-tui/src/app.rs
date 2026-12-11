@@ -68,6 +68,7 @@ pub struct TuiState {
     pub detail_open: bool,
     forum: Option<ViewNode>,
     pub(crate) forum_view: Option<crate::forum_thread::ThreadView>,
+    pub(crate) workflows: Option<crate::workflow_view::LinkedWorkflows>,
     pub forum_thread: Option<String>,
     pub forum_selection: usize,
     pub(crate) forum_index: crate::workspace::ForumIndexScroll,
@@ -127,6 +128,7 @@ impl TuiState {
             detail_open: false,
             forum: None,
             forum_view: None,
+            workflows: None,
             forum_thread: None,
             forum_selection: 0,
             forum_index: Default::default(),
@@ -327,7 +329,36 @@ impl TuiState {
         if !matches!(page, Some(ViewNode::SectionList { .. })) {
             self.forum_index = Default::default();
         }
+        if self.workspace == WorkspaceTab::Forum
+            && self.workflows.as_ref().is_some_and(|open| {
+                !self
+                    .forum_view
+                    .as_ref()
+                    .is_some_and(|view| same && open.still_listed(&view.workflow_links))
+            })
+        {
+            self.workflows = None;
+        }
         self.forum = page;
+    }
+
+    /// A refreshed Mission may withdraw or replace the brief that opened this overlay.
+    pub fn recheck_mission_workflows(&mut self) {
+        if self.workspace == WorkspaceTab::Missions
+            && self.workflows.as_ref().is_some_and(|opened| {
+                !self.mission_detail
+                    || !self
+                        .missions
+                        .get(self.mission_selection)
+                        .is_some_and(|mission| {
+                            opened.still_listed(&vapor_app_core::workflow_preview::links(
+                                &mission.brief.instructions,
+                            ))
+                        })
+            })
+        {
+            self.workflows = None;
+        }
     }
 
     pub fn forum_page(&self) -> Option<&ViewNode> {
@@ -377,6 +408,31 @@ impl TuiState {
         key: KeyCode,
         modifiers: KeyModifiers,
     ) -> Option<TuiAction> {
+        if let Some(open) = &mut self.workflows {
+            if open.key(key) {
+                self.workflows = None;
+            }
+            return None;
+        }
+        if self.editor == InputMode::Normal
+            && (modifiers - KeyModifiers::SHIFT).is_empty()
+            && key == KeyCode::Char('W')
+        {
+            let links = match self.workspace {
+                WorkspaceTab::Forum => self.forum_view.as_ref().map(|v| v.workflow_links.clone()),
+                WorkspaceTab::Missions if self.mission_detail => self
+                    .missions
+                    .get(self.mission_selection)
+                    .map(|m| vapor_app_core::workflow_preview::links(&m.brief.instructions)),
+                _ => None,
+            };
+            if let Some(links) = links
+                && !links.is_empty()
+            {
+                self.workflows = crate::workflow_view::LinkedWorkflows::new(links);
+                return None;
+            }
+        }
         if self.editor == InputMode::Composer
             && let KeyCode::F(key) = key
         {
