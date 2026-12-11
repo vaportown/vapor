@@ -6,6 +6,21 @@
 
 use serde_json::Value;
 
+/// Host-minted task identifiers end their fixed prefix in the generic bearer marker.
+pub(crate) fn is_host_task_id(value: &str) -> bool {
+    let decimal = |part: &str| {
+        !part.is_empty()
+            && (part == "0" || !part.starts_with('0'))
+            && part.len() <= 20
+            && part.bytes().all(|byte| byte.is_ascii_digit())
+            && part.parse::<u64>().is_ok()
+    };
+    value
+        .strip_prefix("task-")
+        .and_then(|rest| rest.split_once('-'))
+        .is_some_and(|(time, sequence)| decimal(time) && decimal(sequence))
+}
+
 const REDACTED: &str = "[REDACTED]";
 
 const SENSITIVE_FIELD_NAMES: &[&str] = &[

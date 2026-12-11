@@ -1563,6 +1563,8 @@ struct CopyTakenBack {
 
 /// Where the session gets the daemon's messages for it, and reports what became of them.
 struct InboxLink {
+    selection_recipient:
+        Option<Arc<Mutex<Option<vapor_proto::selection_effects::SelectionBinding>>>>,
     messages: mpsc::Receiver<InboxMessage>,
     settle: Box<dyn Fn(String, &'static str) + Send + Sync>,
     /// Set while the session would take a message.
@@ -2008,6 +2010,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         F: Fn(String, &'static str) + Send + Sync + 'static,
     {
         self.inbox = Some(InboxLink {
+            selection_recipient: None,
             messages,
             settle: Box::new(settle),
             idle,
@@ -2032,12 +2035,23 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         F: Fn(String, &'static str) + Send + Sync + 'static,
     {
         self.inbox = Some(InboxLink {
+            selection_recipient: None,
             messages,
             settle: Box::new(settle),
             idle,
             readiness: Some(readiness),
             supports_btw: Some(supports_btw),
         });
+        self
+    }
+
+    pub(crate) fn with_selection_recipient(
+        mut self,
+        recipient: Arc<Mutex<Option<vapor_proto::selection_effects::SelectionBinding>>>,
+    ) -> Self {
+        if let Some(link) = &mut self.inbox {
+            link.selection_recipient = Some(recipient)
+        }
         self
     }
 
@@ -2977,6 +2991,23 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 // else: a dialog drawn over it would take Enter as its answer.
                 let mut draft_shown =
                     |text: &str| view.approval.is_none() && active.shows_prompt(text);
+                let child = active.child.process_id().unwrap_or(0);
+                if let Some(slot) = &link.selection_recipient {
+                    let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+                    if slot.as_ref().is_none_or(|b| {
+                        b.child_pid != child
+                            || b.provider != active.provider
+                            || b.payer != active.account.id.0
+                    }) {
+                        *slot = Some(vapor_proto::selection_effects::SelectionBinding {
+                            pid: std::process::id(),
+                            child_pid: child,
+                            provider: active.provider,
+                            payer: active.account.id.0.clone(),
+                        });
+                    }
+                }
+                inbox.verify_selection_recipient(child, active.provider, &active.account.id.0);
                 match inbox.tick(inbox_seen, &active.modes, &mut draft_shown) {
                     InboxAction::Type(bytes) => match active.send_turn(&bytes) {
                         Ok(true) => {}
