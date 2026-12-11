@@ -292,21 +292,38 @@ impl VaporStore {
         project: &str,
         query: &str,
         before: Option<i64>,
+        request_id: Option<&str>,
         check: &TextCheck<'_>,
     ) -> Result<Option<QuotePage>, String> {
-        if !valid_project(project) || query.len() > 256 || before.is_some_and(|n| n <= 0) {
+        if !valid_project(project)
+            || query.len() > 256
+            || before.is_some_and(|n| n <= 0)
+            || request_id
+                .is_some_and(|id| !valid_request_id(id) || !query.is_empty() || before.is_some())
+        {
             return Ok(None);
         }
         let term = query.trim().to_lowercase();
         let locked = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut args = vec![
+            project.into(),
+            before.unwrap_or(i64::MAX).into(),
+            ((WINDOW + 1) as i64).into(),
+            host.into(),
+        ];
+        let id_filter = if let Some(id) = request_id {
+            args.push(id.into());
+            " AND q.request_id=?5"
+        } else {
+            ""
+        };
         let rows = locked.conn.query_cached(
-            "SELECT q.seq,q.request_id,q.post_id,q.thread_id,q.project,q.body_sha256,q.byte_start,q.byte_end,q.comment,p.body,q.surface_json,q.source_revision
+            &format!("SELECT q.seq,q.request_id,q.post_id,q.thread_id,q.project,q.body_sha256,q.byte_start,q.byte_end,q.comment,p.body,q.surface_json,q.source_revision
              FROM _vapor_forum_quotes q JOIN plugin_forum__posts p ON p.id=q.post_id
              AND p.hlc=q.source_clock AND p.project=q.project AND p.thread_id=q.thread_id
              JOIN plugin_forum__threads t ON t.id=p.thread_id AND t.project=p.project
              JOIN _vapor_quote_sources r ON r.post_id=p.id AND r.thread_id=t.id AND r.revision=q.source_revision
-             WHERE q.project=?1 AND q.seq<?2 AND q.host_id=?4 AND length(CAST(p.body AS BLOB))<=262144 ORDER BY q.seq DESC LIMIT ?3",
-            &[project.into(),before.unwrap_or(i64::MAX).into(),((WINDOW+1) as i64).into(),host.into()])?;
+             WHERE q.project=?1 AND q.seq<?2 AND q.host_id=?4 {id_filter} AND length(CAST(p.body AS BLOB))<=262144 ORDER BY q.seq DESC LIMIT ?3"), &args)?;
         let mut page = QuotePage::default();
         if rows.len() > WINDOW {
             page.next_before = Some(rows[WINDOW - 1].get_i64(0));
@@ -371,7 +388,7 @@ mod tests {
             query: &str,
             before: Option<i64>,
         ) -> Result<Option<QuotePage>, String> {
-            self.forum_quotes_checked(host, project, query, before, &|_| Ok(true))
+            self.forum_quotes_checked(host, project, query, before, None, &|_| Ok(true))
         }
     }
 

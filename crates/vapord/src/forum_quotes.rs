@@ -106,6 +106,7 @@ struct Search {
     #[serde(default)]
     q: String,
     before: Option<i64>,
+    request_id: Option<String>,
 }
 async fn search(
     State(state): State<DaemonState>,
@@ -120,6 +121,7 @@ async fn search(
                 &request.project,
                 &request.q,
                 request.before,
+                request.request_id.as_deref(),
                 check,
             )
         })
@@ -317,6 +319,19 @@ mod tests {
             serde_json::from_slice(&to_bytes(get.into_body(), 64 * 1024).await.unwrap()).unwrap();
         assert_eq!(result["items"][0]["text"], "café");
         assert_eq!(result["items"][0]["selection"], selection);
+        for (id, expected) in [(key, 1), ("ffffffffffffffffffffffffffffffff", 0)] {
+            let exact = json!({"host_id":host,"project":"books","request_id":id});
+            let response = app
+                .clone()
+                .oneshot(req("search", "owner-fixture", &exact))
+                .await
+                .unwrap();
+            let value: Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), 64 * 1024).await.unwrap())
+                    .unwrap();
+            assert_eq!(value["items"].as_array().unwrap().len(), expected);
+            assert_eq!(value["next_before"], Value::Null);
+        }
         let mut wrong = query.clone();
         wrong["host_id"] = "unknown-host".into();
         assert_eq!(

@@ -140,7 +140,9 @@ async fn forum_quotes_recheck_the_whole_post_and_personal_metadata_after_registr
             .is_success()
     );
     let page = state
-        .with_forum_quote_check(|check| db.forum_quotes_checked("desk", "books", "", None, check))
+        .with_forum_quote_check(|check| {
+            db.forum_quotes_checked("desk", "books", "", None, None, check)
+        })
         .unwrap()
         .unwrap();
     assert!(page.items.is_empty());
