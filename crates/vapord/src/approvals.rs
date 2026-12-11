@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 use futures_util::future::BoxFuture;
 use tokio::process::Command;
 use tokio::sync::mpsc;
+use vapor_events::Trust;
 use vapor_proto::{ApprovalRecord, ApprovalState};
 
 /// Requests kept per session.
@@ -44,9 +45,15 @@ impl Default for ApprovalHistory {
     }
 }
 
+#[derive(Clone)]
+struct ObservedApproval {
+    receipt: ApprovalRecord,
+    trust: Trust,
+}
+
 #[derive(Default)]
 struct History {
-    sessions: BTreeMap<String, VecDeque<ApprovalRecord>>,
+    sessions: BTreeMap<String, VecDeque<ObservedApproval>>,
     /// Session ids, the one changed longest ago first.
     order: VecDeque<String>,
 }
@@ -89,25 +96,47 @@ impl ApprovalHistory {
         *queue = Some(tx);
     }
 
-    /// Keeps `record` as the newest copy of its request, unless it would reopen a request
-    /// that is settled: a `Reviewing` report never replaces a final record. A later final
-    /// report does. Returns whether the record was kept.
-    pub(crate) fn record(&self, record: &ApprovalRecord) -> bool {
+    /// Records a new request or a change of state. A wrapper's first confirmed answer
+    /// wins, even if session closure reached the daemon before that answer.
+    pub(crate) fn record_from(&self, record: &ApprovalRecord, trust: Trust) -> bool {
         let Ok(mut history) = self.inner.lock() else {
             return false;
         };
-        if record.state == ApprovalState::Reviewing
-            && history
-                .sessions
-                .get(&record.session_id.0)
-                .is_some_and(|list| {
-                    list.iter()
-                        .any(|r| r.approval_id == record.approval_id && r.state.is_final())
-                })
-        {
-            return false;
-        }
         let session = record.session_id.0.clone();
+        let list = history.sessions.entry(session.clone()).or_default();
+        if let Some(existing) = list
+            .iter_mut()
+            .find(|r| r.receipt.approval_id == record.approval_id)
+        {
+            use ApprovalState::{Answered, Approved, Escalated, Reviewing, Withdrawn};
+            if existing.trust == Trust::Internal && trust != Trust::Internal {
+                return false;
+            }
+            // A legacy pane observation cannot settle a newer wrapper's authenticated report.
+            let authenticated_replacement =
+                existing.trust != Trust::Internal && trust == Trust::Internal;
+            let advances = matches!(
+                (existing.receipt.state, record.state),
+                (Reviewing, Escalated | Withdrawn | Answered | Approved)
+                    | (Escalated, Withdrawn | Answered | Approved)
+                    | (Withdrawn, Answered | Approved)
+            );
+            if !authenticated_replacement && !advances {
+                return false;
+            }
+            *existing = ObservedApproval {
+                receipt: record.clone(),
+                trust,
+            };
+        } else {
+            list.push_back(ObservedApproval {
+                receipt: record.clone(),
+                trust,
+            });
+            if list.len() > PER_SESSION {
+                list.pop_front();
+            }
+        }
         history.order.retain(|id| *id != session);
         history.order.push_back(session.clone());
         while history.order.len() > SESSIONS {
@@ -115,26 +144,19 @@ impl ApprovalHistory {
                 history.sessions.remove(&oldest);
             }
         }
-        let list = history.sessions.entry(session).or_default();
-        if let Some(existing) = list
-            .iter_mut()
-            .find(|r| r.approval_id == record.approval_id)
-        {
-            *existing = record.clone();
-        } else {
-            list.push_back(record.clone());
-            while list.len() > PER_SESSION {
-                list.pop_front();
-            }
-        }
         true
+    }
+
+    #[cfg(test)]
+    fn record(&self, record: &ApprovalRecord) -> bool {
+        self.record_from(record, Trust::Internal)
     }
 
     /// Marks the open requests of the session a wrapper ran as `session_id`, those under
     /// review and those left to a person, as withdrawn at `now_secs`, for a session that
     /// ended or whose process is gone: no one can answer them in that client. Returns the
-    /// records it changed. Final records are left as they are; a later final report of the
-    /// same request replaces the withdrawn copy, and a later `Reviewing` one does not.
+    /// records it changed. Final records are left as they are; the first answer reported by its
+    /// wrapper supersedes the withdrawal.
     pub(crate) fn settle_open(&self, session_id: &str, now_secs: u64) -> Vec<ApprovalRecord> {
         let Ok(mut history) = self.inner.lock() else {
             return Vec::new();
@@ -143,6 +165,7 @@ impl ApprovalHistory {
             return Vec::new();
         };
         list.iter_mut()
+            .map(|r| &mut r.receipt)
             .filter(|r| !r.state.is_final())
             .map(|r| {
                 r.state = ApprovalState::Withdrawn;
@@ -158,7 +181,7 @@ impl ApprovalHistory {
             .lock()
             .ok()
             .and_then(|history| history.sessions.get(session_id).cloned())
-            .map(Vec::from)
+            .map(|list| list.into_iter().map(|observed| observed.receipt).collect())
             .unwrap_or_default()
     }
 }
@@ -287,6 +310,30 @@ mod tests {
         assert_eq!(list[0].state, ApprovalState::Approved);
         assert_eq!(list[1].approval_id, "s/2");
         assert!(history.for_session("other").is_empty());
+    }
+
+    #[test]
+    fn a_replay_cannot_reopen_a_withdrawal_or_replace_the_first_answer() {
+        use ApprovalState::{Answered, Approved, Escalated, Reviewing, Withdrawn};
+        for (first, competing) in [(Answered, Approved), (Approved, Answered)] {
+            let history = ApprovalHistory::default();
+            assert!(history.record(&record("s", 1, Escalated)));
+            assert!(!history.record(&record("s", 1, Reviewing)));
+            assert!(history.record(&record("s", 2, Escalated)));
+            history.settle_open("s", 50);
+            assert!(!history.record(&record("s", 1, Escalated)));
+            let mut answer = record("s", 1, first);
+            answer.decided_at_secs = Some(40);
+            assert!(history.record(&answer));
+            for state in [first, competing, Withdrawn, Escalated, Reviewing] {
+                let mut replay = record("s", 1, state);
+                replay.decided_at_secs = Some(60);
+                assert!(!history.record(&replay), "{first:?} then {state:?}");
+            }
+            assert_eq!(history.for_session("s")[0], answer);
+            assert_eq!(history.for_session("s")[1].state, Withdrawn);
+            assert!(history.record(&record("other", 1, Escalated)));
+        }
     }
 
     #[test]

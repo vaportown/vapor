@@ -4307,7 +4307,9 @@ mod tests {
             serde_json::from_str(include_str!("../../vapor-proto/fixtures/v1.json")).unwrap();
         let mut end = fixtures["pool_events"]["session_ended"].clone();
         end["session_id"] = json!("wrapper-depth");
-        let (seq, record) = state.emit_report(serde_json::from_value(end).unwrap(), "report-depth");
+        let (seq, record) = state
+            .emit_report(serde_json::from_value(end).unwrap(), "report-depth")
+            .unwrap();
         assert_eq!(record.as_deref(), Some(key.as_str()));
         let report = event_at(&state, seq.unwrap());
         assert_eq!(report.cause, firing.recorded);
@@ -4721,7 +4723,7 @@ mod tests {
                 // wrapper attached to, so the event is about the wrapper's own session.
                 "removed" => {
                     assert!(state.dismiss_task(&key).await.unwrap());
-                    let (seq, filed) = state.emit_report(end, "wrapper-removed-end");
+                    let (seq, filed) = state.emit_report(end, "wrapper-removed-end").unwrap();
                     assert_eq!(filed, None);
                     assert_eq!(event_at(&state, seq.unwrap()).cause, None);
                 }

@@ -1664,7 +1664,7 @@ pub(crate) mod tests {
                     cwd: "/w".into(),
                     started_at_secs: 1,
                 };
-                state.emit_report(started, "report/table/r1")
+                state.emit_report(started, "report/table/r1").unwrap()
             })
         };
         held_at(&state, "tasks");
