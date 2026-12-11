@@ -46,3 +46,12 @@ END;
 CREATE TRIGGER IF NOT EXISTS fuel_view_admitted AFTER UPDATE OF credential_hash ON _vapor_fuel_views BEGIN
     UPDATE _vapor_view_epoch SET stamp=lower(hex(randomblob(16))) WHERE slot=1;
 END;
+
+-- No local display bearer exists for a paired grant, including while its preview is pending.
+CREATE TABLE IF NOT EXISTS _vapor_fuel_paired(
+    view TEXT PRIMARY KEY, issuer TEXT NOT NULL, audience TEXT NOT NULL, account_id TEXT NOT NULL,
+    host_device_id TEXT NOT NULL, device_id TEXT NOT NULL
+) WITHOUT ROWID;
+CREATE TRIGGER IF NOT EXISTS fuel_paired_gone AFTER DELETE ON _vapor_fuel_views BEGIN
+    DELETE FROM _vapor_fuel_paired WHERE view=OLD.id;
+END;
