@@ -30,9 +30,10 @@ use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use axum::{
-    Json,
+    Json, Router,
     extract::{Path, Query, State},
     http::StatusCode,
+    routing::post,
 };
 use serde::Deserialize;
 use vapor_core::messaging::{DeliveryDecision, can_deliver, format_courteous_message};
@@ -275,15 +276,20 @@ impl DaemonState {
         &self,
         session_id_or_wrapper: &str,
         req: SendSessionMessageRequest,
-    ) -> io::Result<SendSessionMessageResponse> {
+    ) -> Result<SendSessionMessageResponse, (StatusCode, String)> {
         let now = Self::now_secs();
-        let corr = req
-            .correlation_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|c| !c.is_empty() && c.len() <= 64 && !c.chars().any(char::is_control))
-            .map(str::to_owned)
-            .unwrap_or_else(|| next_correlation_id(now));
+        let corr = match req.correlation_id.as_deref().map(str::trim) {
+            Some(raw) if !raw.is_empty() => {
+                if !valid_correlation_id(raw) {
+                    return Err((
+                        StatusCode::BAD_REQUEST,
+                        "correlation_id must be 1 to 64 ASCII [A-Za-z0-9._-] characters".to_owned(),
+                    ));
+                }
+                raw.to_owned()
+            }
+            _ => next_correlation_id(now),
+        };
         let key = format!("msg/{corr}/{}", MSG_SEQ.fetch_add(1, Ordering::Relaxed));
         let formatted = format_courteous_message(
             &req.text,
@@ -300,8 +306,15 @@ impl DaemonState {
             reply_to_id: None,
             created: now,
         };
-        let queued =
-            self.queue_session_message_with_meta(session_id_or_wrapper, &key, &formatted, meta)?;
+        let queued = self
+            .queue_session_message_with_meta(session_id_or_wrapper, &key, &formatted, meta)
+            .map_err(io_error_status)?;
+        if matches!(queued, Queued::NoSession) {
+            return Err((
+                StatusCode::NOT_FOUND,
+                "target session is not running or has no wrapper".to_owned(),
+            ));
+        }
         Ok(SendSessionMessageResponse {
             id: key,
             correlation_id: corr,
@@ -316,6 +329,12 @@ impl DaemonState {
         correlation_id: &str,
         req: ReplySessionMessageRequest,
     ) -> Result<SendSessionMessageResponse, (StatusCode, String)> {
+        if !valid_correlation_id(correlation_id) {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "correlation_id must be 1 to 64 ASCII [A-Za-z0-9._-] characters".to_owned(),
+            ));
+        }
         let db = self.vapor_store().map_err(store_error)?;
         let Some(orig) = db
             .inbox_meta_by_correlation(correlation_id)
@@ -354,7 +373,7 @@ impl DaemonState {
         };
         let queued = self
             .queue_session_message_with_meta(&target, &key, &formatted, meta)
-            .map_err(|err| (StatusCode::BAD_REQUEST, err.to_string()))?;
+            .map_err(io_error_status)?;
         if matches!(queued, Queued::NoSession) {
             return Err((
                 StatusCode::GONE,
@@ -409,12 +428,19 @@ impl DaemonState {
             .inbox_meta_get(&id)
             .map_err(io::Error::other)?
             .unwrap_or_default();
+        // When the wrapper does not support `/btw`, downgrade `BtwSideChat` to `MainTurn`
+        // so the wrapper types a standard `Vapor: ` prompt instead of prefixing `/btw `.
+        let effective_mode = match can_deliver(meta.delivery_mode, readiness, supports_btw) {
+            DeliveryDecision::DeliverMain => MessageDeliveryMode::MainTurn,
+            DeliveryDecision::DeliverBtw => MessageDeliveryMode::BtwSideChat,
+            DeliveryDecision::Defer => meta.delivery_mode,
+        };
         Ok(Some(InboxMessage {
             id,
             text,
             from_session: meta.from_session,
             correlation_id: meta.correlation_id,
-            delivery_mode: meta.delivery_mode,
+            delivery_mode: effective_mode,
             expects_reply: meta.expects_reply,
             reply_to_id: meta.reply_to_id,
         }))
@@ -464,6 +490,30 @@ pub(crate) async fn claim(
         .map_err(store_error)
 }
 
+/// Validates a caller-supplied correlation identifier: 1..=64 ASCII `[A-Za-z0-9._-]`.
+fn valid_correlation_id(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= 64
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+fn io_error_status(err: io::Error) -> (StatusCode, String) {
+    let code = if err.kind() == io::ErrorKind::InvalidInput {
+        StatusCode::BAD_REQUEST
+    } else {
+        StatusCode::INTERNAL_SERVER_ERROR
+    };
+    (code, err.to_string())
+}
+
+/// Guarded local-only routes for courteous cross-session messaging.
+pub(crate) fn messaging_routes() -> Router<DaemonState> {
+    Router::new()
+        .route("/v1/sessions/{id}/messages", post(send_message))
+        .route("/v1/messages/{correlation_id}/reply", post(reply_message))
+}
 /// `POST /v1/sessions/{id}/messages`: queues a courteous message for a live session.
 pub(crate) async fn send_message(
     State(state): State<DaemonState>,
@@ -478,14 +528,7 @@ pub(crate) async fn send_message(
     }
     let response = crate::blocking::run(move || state.send_courteous_message(&session, body))
         .await
-        .map_err(store_error)?
-        .map_err(|err| (StatusCode::BAD_REQUEST, err.to_string()))?;
-    if !response.queued {
-        return Err((
-            StatusCode::NOT_FOUND,
-            "target session is not running or has no wrapper".to_owned(),
-        ));
-    }
+        .map_err(store_error)??;
     Ok(Json(response))
 }
 
@@ -796,10 +839,26 @@ mod tests {
         assert_eq!(claim.0, StatusCode::NOT_FOUND);
         let settle = post("/v1/sessions/wrapper-1/inbox/k", r#"{"outcome":"sent"}"#);
         assert_eq!(call(&relay, settle).await.0, StatusCode::NOT_FOUND);
+        let msg_req = post(
+            "/v1/sessions/wrapper-1/messages",
+            r#"{"text":"hello","delivery_mode":"btw_side_chat"}"#,
+        );
+        assert_eq!(call(&relay, msg_req).await.0, StatusCode::NOT_FOUND);
+        let reply_req = post("/v1/messages/corr-1/reply", r#"{"text":"ok"}"#);
+        assert_eq!(call(&relay, reply_req).await.0, StatusCode::NOT_FOUND);
         // The message is still there for the local wrapper.
         let local = crate::http::router(state);
         let (_, body) = call(&local, get("/v1/sessions/wrapper-1/inbox")).await;
         assert!(body.contains(KEY), "{body}");
+    }
+
+    fn post_guarded(path: &str, body: &str, token: &str) -> Request<Body> {
+        Request::post(path)
+            .header("host", "127.0.0.1:7845")
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {token}"))
+            .body(Body::from(body.to_owned()))
+            .unwrap()
     }
 
     #[tokio::test]
@@ -820,14 +879,39 @@ mod tests {
             .await
             .unwrap()
             .id;
-        let router = crate::http::router(state.clone());
+        let token = "test-local-token";
+        let router = crate::http::router_with_auth(state.clone(), Some(token.to_owned()));
+
+        // Guarded messaging routes reject unauthenticated requests.
+        let (unauth_status, _) = call(
+            &router,
+            post(
+                "/v1/sessions/wrapper-target/messages",
+                r#"{"text":"blocked","delivery_mode":"btw_side_chat"}"#,
+            ),
+        )
+        .await;
+        assert_eq!(unauth_status, StatusCode::UNAUTHORIZED);
+
+        // Invalid correlation_id is rejected with 400.
+        let (bad_corr, _) = call(
+            &router,
+            post_guarded(
+                "/v1/sessions/wrapper-target/messages",
+                r#"{"text":"hi","correlation_id":"bad; rm -rf /"}"#,
+                token,
+            ),
+        )
+        .await;
+        assert_eq!(bad_corr, StatusCode::BAD_REQUEST);
 
         // Queue a MainTurn message first, then a BtwSideChat question expecting a reply.
         let (status, _) = call(
             &router,
-            post(
+            post_guarded(
                 "/v1/sessions/wrapper-target/messages",
                 r#"{"text":"Do this after your current turn.","delivery_mode":"main_turn","from_session":"wrapper-asker"}"#,
+                token,
             ),
         )
         .await;
@@ -835,9 +919,10 @@ mod tests {
 
         let (status, send_body) = call(
             &router,
-            post(
+            post_guarded(
                 "/v1/sessions/wrapper-target/messages",
                 r#"{"text":"Quick status check on PR #290?","delivery_mode":"btw_side_chat","from_session":"wrapper-asker","expects_reply":true}"#,
+                token,
             ),
         )
         .await;
@@ -851,7 +936,12 @@ mod tests {
         // the earlier MainTurn message remains deferred.
         let (status, claimed_body) = call(
             &router,
-            get("/v1/sessions/wrapper-target/inbox?readiness=actively_working&supports_btw=true"),
+            Request::get(
+                "/v1/sessions/wrapper-target/inbox?readiness=actively_working&supports_btw=true",
+            )
+            .header("authorization", format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap(),
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{claimed_body}");
@@ -864,9 +954,10 @@ mod tests {
         let encoded_id = claimed.id.replace('/', "%2F");
         let (status, _) = call(
             &router,
-            post(
+            post_guarded(
                 &format!("/v1/sessions/wrapper-target/inbox/{encoded_id}"),
                 r#"{"outcome":"sent"}"#,
+                token,
             ),
         )
         .await;
@@ -875,9 +966,10 @@ mod tests {
         // Target replies via correlation_id; reply routes back to wrapper-asker.
         let (status, reply_body) = call(
             &router,
-            post(
+            post_guarded(
                 &format!("/v1/messages/{corr}/reply"),
                 r#"{"text":"PR #290 is green and queued.","from_session":"wrapper-target","delivery_mode":"btw_side_chat"}"#,
+                token,
             ),
         )
         .await;
@@ -885,20 +977,32 @@ mod tests {
         let reply_resp: SendSessionMessageResponse = serde_json::from_str(&reply_body).unwrap();
         assert!(reply_resp.queued);
 
+        // When supports_btw=false and session is idle, BtwSideChat downgrades to MainTurn.
         let (status, asker_inbox) = call(
             &router,
-            get("/v1/sessions/wrapper-asker/inbox?readiness=actively_working&supports_btw=true"),
+            Request::get(
+                "/v1/sessions/wrapper-asker/inbox?readiness=idle_prompt&supports_btw=false",
+            )
+            .header("authorization", format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap(),
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{asker_inbox}");
         let asker_msg: InboxMessage = serde_json::from_str(&asker_inbox).unwrap();
+        assert_eq!(asker_msg.delivery_mode, MessageDeliveryMode::MainTurn);
         assert!(asker_msg.text.contains("PR #290 is green and queued."));
         assert_eq!(asker_msg.from_session.as_deref(), Some("wrapper-target"));
 
         // Once target becomes idle_prompt, the deferred MainTurn message is finally delivered.
         let (status, idle_body) = call(
             &router,
-            get("/v1/sessions/wrapper-target/inbox?readiness=idle_prompt&supports_btw=true"),
+            Request::get(
+                "/v1/sessions/wrapper-target/inbox?readiness=idle_prompt&supports_btw=true",
+            )
+            .header("authorization", format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap(),
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{idle_body}");

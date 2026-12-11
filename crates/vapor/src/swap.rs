@@ -1542,6 +1542,52 @@ struct InboxLink {
     idle: Arc<AtomicBool>,
     /// Four-state delivery readiness for courteous `/btw` vs main-turn claims.
     readiness: Option<Arc<AtomicU8>>,
+    /// Whether the currently active provider harness supports `/btw` side-chat.
+    supports_btw: Option<Arc<AtomicBool>>,
+}
+
+/// Computes the inbox observation and courteous delivery state from the wrapper's
+/// current screen and status tracker so `/btw` side-chat can poll and deliver while
+/// the agent is working at a free composer without disturbing an active human draft
+/// or dialog.
+#[allow(clippy::too_many_arguments)]
+fn compute_inbox_readiness(
+    seen: Observed,
+    view_at_empty_prompt: bool,
+    frame_complete: bool,
+    no_dialogs_or_block: bool,
+    tracker_idle: bool,
+    tracker_working: bool,
+    inbox_holding: bool,
+    has_readiness_channel: bool,
+) -> (Observed, SessionDeliveryState, bool) {
+    let inbox_seen = Observed {
+        at_empty_prompt: view_at_empty_prompt
+            && frame_complete
+            && (tracker_idle || tracker_working),
+        clear_to_submit: no_dialogs_or_block && (tracker_idle || tracker_working),
+        ..seen
+    };
+    let person_quiet = inbox_seen
+        .last_typed_ms
+        .is_none_or(|at| inbox_seen.now_ms.saturating_sub(at) > INBOX_PERSON_QUIET_MS);
+    let delivery_state = if !inbox_seen.at_empty_prompt
+        || !inbox_seen.clear_to_submit
+        || !person_quiet
+        || inbox_holding
+    {
+        SessionDeliveryState::HumanActive
+    } else if inbox_seen.working {
+        SessionDeliveryState::ActivelyWorking
+    } else {
+        SessionDeliveryState::IdlePrompt
+    };
+    let poll_ready = if has_readiness_channel {
+        delivery_state != SessionDeliveryState::HumanActive
+    } else {
+        seen.at_empty_prompt && seen.clear_to_submit && !inbox_holding
+    };
+    (inbox_seen, delivery_state, poll_ready)
 }
 
 /// The session's inbox for as long as its loop runs. When the loop is left, by the
@@ -1841,19 +1887,21 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             settle: Box::new(settle),
             idle,
             readiness: None,
+            supports_btw: None,
         });
         self
     }
 
-    /// Like [`Self::with_inbox`], and also publishes 4-state delivery readiness so the
-    /// daemon can deliver `/btw` side-chat messages while a turn is active without
-    /// interrupting main-turn work.
+    /// Like [`Self::with_inbox`], and also publishes 4-state delivery readiness and
+    /// active-provider `/btw` capability so the daemon can deliver `/btw` side-chat
+    /// messages while a turn is active without interrupting main-turn work.
     pub fn with_inbox_readiness<F>(
         mut self,
         messages: mpsc::Receiver<InboxMessage>,
         settle: F,
         idle: Arc<AtomicBool>,
         readiness: Arc<AtomicU8>,
+        supports_btw: Arc<AtomicBool>,
     ) -> Self
     where
         F: Fn(String, &'static str) + Send + Sync + 'static,
@@ -1863,6 +1911,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             settle: Box::new(settle),
             idle,
             readiness: Some(readiness),
+            supports_btw: Some(supports_btw),
         });
         self
     }
@@ -2711,18 +2760,35 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 while let Ok(message) = link.messages.try_recv() {
                     inbox.offer(message);
                 }
-                // Never while the continue sentence waits for its Enter, or on the way out.
-                let seen = Observed {
-                    clear_to_submit: seen.clear_to_submit
-                        && !continuation.typing()
-                        && !exit_requested,
-                    ..seen
-                };
+                if let Some(supports_btw) = &link.supports_btw {
+                    let cap = active.provider.supports_btw();
+                    if supports_btw.load(Ordering::Relaxed) != cap {
+                        supports_btw.store(cap, Ordering::Relaxed);
+                    }
+                }
+                let no_dialogs_or_block = view.folder_question.is_none()
+                    && view.account_copy.is_none()
+                    && view.approval.is_none()
+                    && osc_status_for_screen(view.classification) != Some(ProgramStatus::Blocked)
+                    && tracker.hold_kind().is_none()
+                    && rotation.phase() == RotationPhase::Running
+                    && !continuation.typing()
+                    && !exit_requested;
+                let (inbox_seen, _, _) = compute_inbox_readiness(
+                    seen,
+                    view.at_empty_prompt,
+                    active.screen.frame_complete() && rotation.phase() == RotationPhase::Running,
+                    no_dialogs_or_block,
+                    tracker.is_idle(),
+                    tracker.is_working(),
+                    inbox.holding(),
+                    link.readiness.is_some(),
+                );
                 // Enter goes in only while the composer shows the message and nothing
                 // else: a dialog drawn over it would take Enter as its answer.
                 let mut draft_shown =
                     |text: &str| view.approval.is_none() && active.shows_prompt(text);
-                match inbox.tick(seen, &active.modes, &mut draft_shown) {
+                match inbox.tick(inbox_seen, &active.modes, &mut draft_shown) {
                     InboxAction::Type(bytes) => match active.send_turn(&bytes) {
                         Ok(true) => {}
                         Ok(false) => inbox.withheld(),
@@ -2731,29 +2797,24 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     InboxAction::Settled { id, outcome } => (link.settle)(id, outcome),
                     InboxAction::Nothing => {}
                 }
-                let person_quiet = seen
-                    .last_typed_ms
-                    .is_none_or(|at| seen.now_ms.saturating_sub(at) > INBOX_PERSON_QUIET_MS);
-                let delivery_state = if !seen.at_empty_prompt
-                    || !seen.clear_to_submit
-                    || !person_quiet
-                    || inbox.holding()
-                {
-                    SessionDeliveryState::HumanActive
-                } else if seen.working {
-                    SessionDeliveryState::ActivelyWorking
-                } else {
-                    SessionDeliveryState::IdlePrompt
-                };
+                let (_, delivery_state, poll_ready) = compute_inbox_readiness(
+                    seen,
+                    view.at_empty_prompt,
+                    active.screen.frame_complete() && rotation.phase() == RotationPhase::Running,
+                    no_dialogs_or_block,
+                    tracker.is_idle(),
+                    tracker.is_working(),
+                    inbox.holding(),
+                    link.readiness.is_some(),
+                );
                 if let Some(readiness) = &link.readiness {
                     let encoded = delivery_state.to_u8();
                     if readiness.load(Ordering::Relaxed) != encoded {
                         readiness.store(encoded, Ordering::Relaxed);
                     }
                 }
-                let idle = seen.at_empty_prompt && seen.clear_to_submit && !inbox.holding();
-                if link.idle.load(Ordering::Relaxed) != idle {
-                    link.idle.store(idle, Ordering::Relaxed);
+                if link.idle.load(Ordering::Relaxed) != poll_ready {
+                    link.idle.store(poll_ready, Ordering::Relaxed);
                 }
             }
 
@@ -6900,5 +6961,59 @@ esac
         let lease = runner.acquire_provider_default(req).unwrap().unwrap();
         assert_eq!(lease.account_id, AccountId("claude:room".into()));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn actively_working_at_empty_composer_polls_and_types_btw_side_chat() {
+        let start = Instant::now();
+        let pace = Pace::default();
+        let mut inbox = Inbox::new(pace);
+        let mut btw = InboxMessage::simple("msg/btw-live", "Status on PR #295?");
+        btw.delivery_mode = vapor_proto::MessageDeliveryMode::BtwSideChat;
+        inbox.offer(btw);
+
+        // Simulate swap.rs when tracker.is_working() == true (so tracker.is_idle() == false),
+        // which makes base `seen.at_empty_prompt` and `seen.clear_to_submit` false, while the
+        // composer itself is physically empty and no dialog is open.
+        let make_working = |after: Duration| {
+            let base_seen = Observed {
+                now: start + after,
+                now_ms: 10_000 + u64::try_from(after.as_millis()).unwrap(),
+                at_empty_prompt: false,
+                working: true,
+                last_typed_ms: None,
+                clear_to_submit: false,
+            };
+            compute_inbox_readiness(base_seen, true, true, true, false, true, false, true)
+        };
+
+        let (seen0, state0, poll0) = make_working(Duration::ZERO);
+        assert_eq!(state0, SessionDeliveryState::ActivelyWorking);
+        assert!(poll0, "wrapper must poll /inbox for /btw while working");
+        assert_eq!(
+            inbox.tick(seen0, &TermModes::default(), &mut |_| false),
+            InboxAction::Nothing
+        );
+
+        let (seen1, _, _) = make_working(pace.idle_settle);
+        assert_eq!(
+            inbox.tick(seen1, &TermModes::default(), &mut |_| false),
+            InboxAction::Type(b"/btw Vapor: Status on PR #295?".to_vec())
+        );
+
+        // When an approval dialog is open (no_dialogs_or_block = false), readiness drops to
+        // HumanActive and polling stops.
+        let base_blocked = Observed {
+            now: start + Duration::from_secs(5),
+            now_ms: 15_000,
+            at_empty_prompt: false,
+            working: true,
+            last_typed_ms: None,
+            clear_to_submit: false,
+        };
+        let (_, blocked_state, blocked_poll) =
+            compute_inbox_readiness(base_blocked, true, true, false, false, true, false, true);
+        assert_eq!(blocked_state, SessionDeliveryState::HumanActive);
+        assert!(!blocked_poll);
     }
 }

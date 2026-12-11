@@ -262,6 +262,8 @@ pub struct TrackedPrRecord {
     pub last_action: TrackedPrAction,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_notified_key: Option<String>,
+    #[serde(default)]
+    pub last_review_notified_at: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub followup: Option<PrFollowupObligation>,
     pub created_at_secs: u64,
@@ -287,6 +289,8 @@ pub struct RegisterTrackedPrRequest {
 /// handle a pull request event so the agent evaluates current relevance first.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RevivalPacket {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub event_key: String,
     pub repo: String,
     pub pr: u64,
     pub url: String,

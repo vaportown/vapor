@@ -1,5 +1,6 @@
 -- Additive host-local tables for courteous session messaging metadata
--- (session_inbox_meta) and pull request shepherding (tracked_prs).
+-- (session_inbox_meta), pull request shepherding (tracked_prs), and durable
+-- revival packets (pr_revivals).
 -- Older daemons ignore these tables cleanly, and session_inbox's own schema
 -- remains untouched for mission_effects compatibility.
 CREATE TABLE IF NOT EXISTS session_inbox_meta (
@@ -30,9 +31,22 @@ CREATE TABLE IF NOT EXISTS tracked_prs (
     state TEXT NOT NULL DEFAULT 'open',
     last_action TEXT NOT NULL DEFAULT 'none',
     last_notified_key TEXT,
+    last_review_notified_at INTEGER NOT NULL DEFAULT 0,
     followup_json TEXT,
     created_at_secs INTEGER NOT NULL,
     updated_at_secs INTEGER NOT NULL,
     UNIQUE(host, repo, pr)
 );
 CREATE INDEX IF NOT EXISTS tracked_prs_host_state ON tracked_prs(host, state, updated_at_secs);
+
+CREATE TABLE IF NOT EXISTS pr_revivals (
+    event_key TEXT PRIMARY KEY,
+    host TEXT NOT NULL,
+    repo TEXT NOT NULL,
+    pr INTEGER NOT NULL CHECK(pr > 0),
+    packet_json TEXT NOT NULL,
+    created_at_secs INTEGER NOT NULL,
+    acked_at_secs INTEGER
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS pr_revivals_host_open
+    ON pr_revivals(host, acked_at_secs, created_at_secs);

@@ -68,7 +68,8 @@ pub const fn can_deliver(
 }
 
 /// Decorates `text` with optional sender attribution and a bidirectional reply
-/// command so the asked session can message the asker back cleanly.
+/// command placed ahead of the body so wrapper line truncation never drops the
+/// reply handle.
 #[must_use]
 pub fn format_courteous_message(
     text: &str,
@@ -77,21 +78,34 @@ pub fn format_courteous_message(
     expects_reply: bool,
 ) -> String {
     let body = text.trim();
+    let sender = from_session.map(str::trim).filter(|s| !s.is_empty());
+    let corr = if expects_reply {
+        correlation_id.map(str::trim).filter(|c| !c.is_empty())
+    } else {
+        None
+    };
     let mut out = String::new();
-    if let Some(sender) = from_session.map(str::trim).filter(|s| !s.is_empty()) {
-        out.push_str("[from ");
-        out.push_str(sender);
-        out.push_str("] ");
+    match (sender, corr) {
+        (Some(sender), Some(corr)) => {
+            out.push_str("[from ");
+            out.push_str(sender);
+            out.push_str(" | reply: vapor msg reply ");
+            out.push_str(corr);
+            out.push_str(" \"<answer>\"] ");
+        }
+        (Some(sender), None) => {
+            out.push_str("[from ");
+            out.push_str(sender);
+            out.push_str("] ");
+        }
+        (None, Some(corr)) => {
+            out.push_str("[reply: vapor msg reply ");
+            out.push_str(corr);
+            out.push_str(" \"<answer>\"] ");
+        }
+        (None, None) => {}
     }
     out.push_str(body);
-    if expects_reply && let Some(corr) = correlation_id.map(str::trim).filter(|c| !c.is_empty()) {
-        if !out.ends_with(['.', '?', '!']) {
-            out.push('.');
-        }
-        out.push_str(" Reply with: vapor msg reply ");
-        out.push_str(corr);
-        out.push_str(" \"<answer>\"");
-    }
     out
 }
 
@@ -195,7 +209,7 @@ mod tests {
         );
         assert_eq!(
             msg,
-            "[from sess-asker] Did the schema migration land. Reply with: vapor msg reply corr-42 \"<answer>\""
+            "[from sess-asker | reply: vapor msg reply corr-42 \"<answer>\"] Did the schema migration land"
         );
         assert_eq!(
             format_wrapper_prompt("Vapor: ", &msg, MessageDeliveryMode::BtwSideChat),

@@ -1321,7 +1321,10 @@ impl Inbox {
                             return InboxAction::Type(b"\r".to_vec());
                         }
                         InboxSettle::LEFT_IN_EDITOR
-                    } else if (at_empty_prompt || allows_while_working) && !person_typed_since {
+                    } else if (at_empty_prompt || allows_while_working)
+                        && clear_to_submit
+                        && !person_typed_since
+                    {
                         // The client took the message and its turn was over before it
                         // was seen, or handled a /btw side-chat while working.
                         InboxSettle::SENT

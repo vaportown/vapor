@@ -2574,21 +2574,24 @@ async fn run_provider(
         let readiness = Arc::new(AtomicU8::new(
             vapor_proto::SessionDeliveryState::HumanActive.to_u8(),
         ));
+        let supports_btw = Arc::new(AtomicBool::new(config.provider.supports_btw()));
         let (messages, held) = std::sync::mpsc::channel();
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
         let client = client.clone();
         let session = config.session_id.0.clone();
         let poll_readiness = Arc::clone(&readiness);
+        let poll_btw = Arc::clone(&supports_btw);
         let fetch = move || {
             let (client, session) = (client.clone(), session.clone());
             let state =
                 vapor_proto::SessionDeliveryState::from_u8(poll_readiness.load(Ordering::Relaxed));
+            let btw = poll_btw.load(Ordering::Relaxed);
             async move {
                 if state == vapor_proto::SessionDeliveryState::HumanActive {
                     return Ok(None);
                 }
                 client
-                    .session_inbox_with_readiness(&session, state, true)
+                    .session_inbox_with_readiness(&session, state, btw)
                     .await
             }
         };
@@ -2607,12 +2610,20 @@ async fn run_provider(
             stopped,
             lost,
         ));
-        (poller, stop, held, idle, readiness, event_tx.clone())
+        (
+            poller,
+            stop,
+            held,
+            idle,
+            readiness,
+            supports_btw,
+            event_tx.clone(),
+        )
     });
     let (inbox_poller, inbox_link) = match inbox {
-        Some((poller, stop, held, idle, readiness, settle_tx)) => (
+        Some((poller, stop, held, idle, readiness, supports_btw, settle_tx)) => (
             Some((poller, stop)),
-            Some((held, idle, readiness, settle_tx)),
+            Some((held, idle, readiness, supports_btw, settle_tx)),
         ),
         None => (None, None),
     };
@@ -2661,7 +2672,7 @@ async fn run_provider(
                 let session = token_session.clone();
                 move || token_client.session_token_for(&session)
             });
-        if let Some((held, idle, readiness, settle_tx)) = inbox_link {
+        if let Some((held, idle, readiness, supports_btw, settle_tx)) = inbox_link {
             runner = runner.with_inbox_readiness(
                 held,
                 move |id, outcome| {
@@ -2669,6 +2680,7 @@ async fn run_provider(
                 },
                 idle,
                 readiness,
+                supports_btw,
             );
         }
         if let Some(tid) = attach_task_id {

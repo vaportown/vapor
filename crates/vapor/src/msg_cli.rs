@@ -71,10 +71,17 @@ fn parse_send(args: &[String]) -> Result<Plan, String> {
     let mut expects_reply = false;
     let mut from_session = None;
     let mut json = false;
+    let mut after_sep = false;
     let mut positional = Vec::new();
     let mut i = 0;
     while i < args.len() {
+        if after_sep {
+            positional.push(args[i].clone());
+            i += 1;
+            continue;
+        }
         match args[i].as_str() {
+            "--" => after_sep = true,
             "-h" | "--help" => return Ok(Plan::Help),
             "--mode" => {
                 i += 1;
@@ -124,10 +131,17 @@ fn parse_reply(args: &[String]) -> Result<Plan, String> {
     let mut mode = MessageDeliveryMode::BtwSideChat;
     let mut from_session = None;
     let mut json = false;
+    let mut after_sep = false;
     let mut positional = Vec::new();
     let mut i = 0;
     while i < args.len() {
+        if after_sep {
+            positional.push(args[i].clone());
+            i += 1;
+            continue;
+        }
         match args[i].as_str() {
+            "--" => after_sep = true,
             "-h" | "--help" => return Ok(Plan::Help),
             "--mode" => {
                 i += 1;
@@ -316,6 +330,19 @@ mod tests {
                 correlation_id: "corr-123".into(),
                 text: "All green.".into(),
                 mode: MessageDeliveryMode::BtwSideChat,
+                from_session: None,
+                json: false,
+            }
+        );
+
+        let with_dashes = parse(&vec_s(&["send", "sess-1", "--", "-v", "flag", "worked"])).unwrap();
+        assert_eq!(
+            with_dashes,
+            Plan::Send {
+                session: "sess-1".into(),
+                text: "-v flag worked".into(),
+                mode: MessageDeliveryMode::BtwSideChat,
+                expects_reply: false,
                 from_session: None,
                 json: false,
             }

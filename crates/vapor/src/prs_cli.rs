@@ -15,18 +15,28 @@ const HELP: &str = "Track and babysit open internal and external pull requests i
   vapor prs list [--json]
   vapor prs track <url | owner/repo#number> [--external] [--session <id>]
                   [--followup-repo <owner/repo>] [--followup-goal <text>] [--followup-ref <ref>] [--json]
-  vapor prs untrack <id> [--json]
+  vapor prs untrack <id | owner/repo#number> [--json]
   vapor prs sweep [--discover-owner <org>] [--discover-author <user>] [--stale-hours <hours>] [--json]
+  vapor prs revivals [--json]
+  vapor prs ack <event-key> [--json]
 
 vapord sweeps tracked pull requests in the background, alerts live owning sessions
-courteously via `/btw` when checks fail, conflicts appear, or reviewers reply, emits
-ground-truth revival packets when the original session ended, and triggers optional
-follow-up obligations once an external or internal pull request merges.";
+(via `/btw` for review feedback and staleness, or main-turn for conflicts, failed
+checks, and post-merge follow-ups), persists ground-truth revival packets when the
+original session ended, and triggers optional follow-up obligations once a tracked
+pull request merges.";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Plan {
     Help,
     List {
+        json: bool,
+    },
+    Revivals {
+        json: bool,
+    },
+    Ack {
+        event_key: String,
         json: bool,
     },
     Track {
@@ -101,6 +111,20 @@ fn parse(args: &[String]) -> Result<Plan, String> {
             }
             Ok(Plan::List { json })
         }
+        "revivals" => {
+            let mut json = false;
+            for arg in &args[1..] {
+                match arg.as_str() {
+                    "--json" => json = true,
+                    "-h" | "--help" => return Ok(Plan::Help),
+                    other => {
+                        return Err(format!("unknown flag `{other}` for `vapor prs revivals`"));
+                    }
+                }
+            }
+            Ok(Plan::Revivals { json })
+        }
+        "ack" => parse_ack(&args[1..]),
         "track" => parse_track(&args[1..]),
         "untrack" | "rm" => parse_untrack(&args[1..]),
         "sweep" => parse_sweep(&args[1..]),
@@ -108,6 +132,28 @@ fn parse(args: &[String]) -> Result<Plan, String> {
             "unknown `vapor prs` subcommand `{other}`. Run `vapor prs --help`."
         )),
     }
+}
+
+fn parse_ack(args: &[String]) -> Result<Plan, String> {
+    let mut event_key = None;
+    let mut json = false;
+    for arg in args {
+        match arg.as_str() {
+            "-h" | "--help" => return Ok(Plan::Help),
+            "--json" => json = true,
+            flag if flag.starts_with('-') => {
+                return Err(format!("unknown flag `{flag}` for `vapor prs ack`"));
+            }
+            raw => {
+                if event_key.is_some() {
+                    return Err("specify one revival event key".to_owned());
+                }
+                event_key = Some(raw.to_owned());
+            }
+        }
+    }
+    let event_key = event_key.ok_or_else(|| "usage: vapor prs ack <event-key>".to_owned())?;
+    Ok(Plan::Ack { event_key, json })
 }
 
 fn parse_track(args: &[String]) -> Result<Plan, String> {
@@ -144,11 +190,13 @@ fn parse_track(args: &[String]) -> Result<Plan, String> {
             }
             "--followup-goal" => {
                 i += 1;
-                followup_goal = Some(
-                    args.get(i)
-                        .ok_or_else(|| "--followup-goal requires text".to_owned())?
-                        .clone(),
-                );
+                let value = args
+                    .get(i)
+                    .ok_or_else(|| "--followup-goal requires text".to_owned())?;
+                if value.trim().is_empty() {
+                    return Err("--followup-goal must not be empty".to_owned());
+                }
+                followup_goal = Some(value.trim().to_owned());
             }
             "--followup-ref" => {
                 i += 1;
@@ -213,13 +261,15 @@ fn parse_untrack(args: &[String]) -> Result<Plan, String> {
             }
             raw => {
                 if id.is_some() {
-                    return Err("specify one tracked pull request id".to_owned());
+                    return Err(
+                        "specify one tracked pull request id or owner/repo#number".to_owned()
+                    );
                 }
                 id = Some(raw.to_owned());
             }
         }
     }
-    let id = id.ok_or_else(|| "usage: vapor prs untrack <id>".to_owned())?;
+    let id = id.ok_or_else(|| "usage: vapor prs untrack <id | owner/repo#number>".to_owned())?;
     Ok(Plan::Untrack { id, json })
 }
 
@@ -256,6 +306,9 @@ fn parse_sweep(args: &[String]) -> Result<Plan, String> {
                 let hours = value
                     .parse::<u64>()
                     .map_err(|_| format!("invalid --stale-hours `{value}`"))?;
+                if hours == 0 {
+                    return Err("--stale-hours must be a positive integer".to_owned());
+                }
                 stale_after_secs = Some(hours.saturating_mul(3600));
             }
             "--json" => json = true,
@@ -310,8 +363,8 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
                 return Ok(0);
             }
             println!(
-                "{:<28} {:<9} {:<8} {:<10} {:<18} FOLLOWUP",
-                "PR", "KIND", "STATE", "FLAGS", "ACTION"
+                "{:<18} {:<28} {:<9} {:<8} {:<10} {:<18} FOLLOWUP",
+                "ID", "PR", "KIND", "STATE", "FLAGS", "ACTION"
             );
             for rec in records {
                 let pr_col = format!("{}#{}", rec.repo, rec.pr);
@@ -340,9 +393,51 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
                     None => "-".to_owned(),
                 };
                 println!(
-                    "{pr_col:<28} {kind:<9} {:<8} {flags_str:<10} {action:<18} {followup}",
-                    rec.state
+                    "{:<18} {pr_col:<28} {kind:<9} {:<8} {flags_str:<10} {action:<18} {followup}",
+                    rec.id, rec.state
                 );
+            }
+            Ok(0)
+        }
+        Plan::Revivals { json } => {
+            let client = VaporClient::from_env()?;
+            let revivals = client.list_pr_revivals().await?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&revivals).map_err(|e| e.to_string())?
+                );
+                return Ok(0);
+            }
+            if revivals.is_empty() {
+                println!("No pending pull request revival packets.");
+                return Ok(0);
+            }
+            for packet in revivals {
+                println!(
+                    "[{}] {}#{} ({}) key={}\n  {}",
+                    packet.action.as_str(),
+                    packet.repo,
+                    packet.pr,
+                    packet.url,
+                    packet.event_key,
+                    packet.evaluation_prompt
+                );
+            }
+            Ok(0)
+        }
+        Plan::Ack { event_key, json } => {
+            let client = VaporClient::from_env()?;
+            let acked = client.ack_pr_revival(&event_key).await?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({ "event_key": event_key, "acknowledged": acked })
+                );
+            } else if acked {
+                println!("Acknowledged revival packet {event_key}.");
+            } else {
+                println!("Revival packet `{event_key}` was not found or already acknowledged.");
             }
             Ok(0)
         }
@@ -466,7 +561,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_track_with_external_followup() {
+    fn parses_track_with_external_followup_and_rejects_empty_goal() {
         let plan = parse(&vec_s(&[
             "track",
             "ystreet/turn-proto#121",
@@ -496,10 +591,22 @@ mod tests {
                 json: false,
             }
         );
+
+        assert!(
+            parse(&vec_s(&[
+                "track",
+                "ystreet/turn-proto#121",
+                "--followup-repo",
+                "vaportown/vapor",
+                "--followup-goal",
+                "   ",
+            ]))
+            .is_err()
+        );
     }
 
     #[test]
-    fn parses_sweep_options() {
+    fn parses_sweep_revivals_ack_and_rejects_zero_stale_hours() {
         let plan = parse(&vec_s(&[
             "sweep",
             "--discover-owner",
@@ -518,6 +625,18 @@ mod tests {
                 discover_author: Some("hraness".into()),
                 stale_after_secs: Some(24 * 3600),
                 json: true,
+            }
+        );
+        assert!(parse(&vec_s(&["sweep", "--stale-hours", "0"])).is_err());
+        assert_eq!(
+            parse(&vec_s(&["revivals", "--json"])).unwrap(),
+            Plan::Revivals { json: true }
+        );
+        assert_eq!(
+            parse(&vec_s(&["ack", "shepherd/pr-1/conflict/abc"])).unwrap(),
+            Plan::Ack {
+                event_key: "shepherd/pr-1/conflict/abc".into(),
+                json: false,
             }
         );
     }

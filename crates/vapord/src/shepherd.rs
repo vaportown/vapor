@@ -7,6 +7,7 @@
 //! revival packets when the originating session exited, and triggers linked
 //! post-merge follow-up obligations.
 
+use std::collections::HashSet;
 use std::future::Future;
 use std::pin::Pin;
 use std::process::Stdio;
@@ -14,18 +15,20 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use axum::{
-    Json,
+    Json, Router,
     extract::{Path as UrlPath, State},
     http::StatusCode,
+    routing::{delete, get, post},
 };
 use serde_json::Value;
 use vapor_core::landing::{PrState, valid_repo};
 use vapor_core::shepherd::{
-    DEFAULT_STALE_AFTER_SECS, PrLiveObservation, ShepherdEffect, evaluate_tracked_pr,
+    DEFAULT_STALE_AFTER_SECS, PrLiveObservation, ShepherdEffect, build_revival_packet,
+    evaluate_tracked_pr,
 };
 use vapor_proto::{
-    RegisterTrackedPrRequest, SweepTrackedPrsRequest, SweepTrackedPrsResponse, TrackedPrAction,
-    TrackedPrKind, TrackedPrRecord,
+    RegisterTrackedPrRequest, RevivalPacket, SweepTrackedPrsRequest, SweepTrackedPrsResponse,
+    TrackedPrAction, TrackedPrKind, TrackedPrRecord,
 };
 use vapor_store::shepherd::InboxMessageMeta;
 
@@ -33,6 +36,48 @@ use crate::DaemonState;
 
 const GH_TIMEOUT: Duration = Duration::from_secs(20);
 const DEFAULT_SHEPHERD_INTERVAL_SECS: u64 = 15 * 60;
+const MAX_CONCURRENT_INSPECTS: usize = 4;
+
+fn valid_github_login(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    !trimmed.is_empty()
+        && trimmed.len() <= 39
+        && !trimmed.starts_with('-')
+        && !trimmed.ends_with('-')
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+fn valid_github_pr_url(raw: &str) -> bool {
+    raw.starts_with("https://github.com/")
+        && !raw.chars().any(|ch| ch.is_control() || ch.is_whitespace())
+        && raw.len() <= 256
+}
+
+fn parse_env_logins(name: &str) -> Vec<String> {
+    std::env::var(name)
+        .ok()
+        .map(|raw| {
+            raw.split(',')
+                .map(str::trim)
+                .filter(|s| valid_github_login(s))
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Guarded local-only routes for pull request shepherding and revival packets.
+pub(crate) fn routes() -> Router<DaemonState> {
+    Router::new()
+        .route("/v1/prs", get(list_prs))
+        .route("/v1/prs/track", post(track_pr))
+        .route("/v1/prs/{id}", delete(untrack_pr))
+        .route("/v1/prs/sweep", post(sweep_prs))
+        .route("/v1/prs/revivals", get(list_revivals))
+        .route("/v1/prs/revivals/{event_key}/ack", post(ack_revival))
+}
 const MAX_TRACKED_LIST: usize = 200;
 
 static PR_ID_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -300,7 +345,11 @@ impl ShepherdForge for GhShepherdForge {
     ) -> ShepherdFuture<'a, Vec<DiscoveredPr>> {
         Box::pin(async move {
             let mut found = Vec::new();
-            if let Some(owner) = owner.filter(|s| !s.trim().is_empty()) {
+            let mut seen: HashSet<(String, u64)> = HashSet::new();
+            if let Some(owner) = owner.map(str::trim).filter(|s| !s.is_empty()) {
+                if !valid_github_login(owner) {
+                    return Err(format!("invalid GitHub owner `{owner}`"));
+                }
                 let out = run_gh(&[
                     "search",
                     "prs",
@@ -314,9 +363,16 @@ impl ShepherdForge for GhShepherdForge {
                     "repository,number,url,isDraft,author",
                 ])
                 .await?;
-                found.extend(parse_search_results(&out, TrackedPrKind::Internal)?);
+                for item in parse_search_results(&out, TrackedPrKind::Internal)? {
+                    if seen.insert((item.repo.clone(), item.pr)) {
+                        found.push(item);
+                    }
+                }
             }
-            if let Some(author) = author.filter(|s| !s.trim().is_empty()) {
+            if let Some(author) = author.map(str::trim).filter(|s| !s.is_empty()) {
+                if !valid_github_login(author) {
+                    return Err(format!("invalid GitHub author `{author}`"));
+                }
                 let out = run_gh(&[
                     "search",
                     "prs",
@@ -330,7 +386,11 @@ impl ShepherdForge for GhShepherdForge {
                     "repository,number,url,isDraft,author",
                 ])
                 .await?;
-                found.extend(parse_search_results(&out, TrackedPrKind::External)?);
+                for item in parse_search_results(&out, TrackedPrKind::External)? {
+                    if seen.insert((item.repo.clone(), item.pr)) {
+                        found.push(item);
+                    }
+                }
             }
             Ok(found)
         })
@@ -353,7 +413,15 @@ impl DaemonState {
         let url = if req.url.trim().is_empty() {
             format!("https://github.com/{repo}/pull/{}", req.pr)
         } else {
-            req.url.trim().to_owned()
+            let trimmed = req.url.trim();
+            if !valid_github_pr_url(trimmed) {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "url must be a valid https://github.com/ URL without control characters"
+                        .to_owned(),
+                ));
+            }
+            trimmed.to_owned()
         };
         let now = Self::now_secs();
         let record = TrackedPrRecord {
@@ -370,6 +438,7 @@ impl DaemonState {
             state: "open".to_owned(),
             last_action: TrackedPrAction::None,
             last_notified_key: None,
+            last_review_notified_at: 0,
             followup: req.followup,
             created_at_secs: now,
             updated_at_secs: now,
@@ -378,6 +447,44 @@ impl DaemonState {
             .vapor_store()
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
         db.tracked_pr_upsert(&self.host_id().0, &record)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))
+    }
+
+    /// Inserts a discovered pull request without clobbering any existing tracked record.
+    fn insert_discovered_pr(&self, item: DiscoveredPr) -> Result<bool, (StatusCode, String)> {
+        if !valid_repo(&item.repo) || item.pr == 0 {
+            return Ok(false);
+        }
+        let repo = item.repo.to_ascii_lowercase();
+        let url = if valid_github_pr_url(item.url.trim()) {
+            item.url.trim().to_owned()
+        } else {
+            format!("https://github.com/{repo}/pull/{}", item.pr)
+        };
+        let now = Self::now_secs();
+        let record = TrackedPrRecord {
+            id: next_pr_id(now),
+            repo,
+            pr: item.pr,
+            url,
+            kind: item.kind,
+            origin_session: None,
+            head_sha: String::new(),
+            is_draft: false,
+            conflicting: false,
+            checks_failed: false,
+            state: "open".to_owned(),
+            last_action: TrackedPrAction::None,
+            last_notified_key: None,
+            last_review_notified_at: 0,
+            followup: None,
+            created_at_secs: now,
+            updated_at_secs: now,
+        };
+        let db = self
+            .vapor_store()
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        db.tracked_pr_insert_if_missing(&self.host_id().0, &record)
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))
     }
 
@@ -390,7 +497,25 @@ impl DaemonState {
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))
     }
 
-    /// Removes a tracked pull request by id.
+    /// Lists unacknowledged revival packets persisted by the PR shepherd.
+    pub fn list_pr_revivals(&self) -> Result<Vec<RevivalPacket>, (StatusCode, String)> {
+        let db = self
+            .vapor_store()
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        db.pr_revivals_list(&self.host_id().0, MAX_TRACKED_LIST)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))
+    }
+
+    /// Marks a persisted revival packet acknowledged by `event_key`.
+    pub fn ack_pr_revival(&self, event_key: &str) -> Result<bool, (StatusCode, String)> {
+        let db = self
+            .vapor_store()
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        db.pr_revival_ack(&self.host_id().0, event_key, Self::now_secs())
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))
+    }
+
+    /// Removes a tracked pull request by id or `owner/repo#number`.
     pub fn untrack_pr(&self, id: &str) -> Result<bool, (StatusCode, String)> {
         let db = self
             .vapor_store()
@@ -405,6 +530,31 @@ impl DaemonState {
         forge: &dyn ShepherdForge,
         req: SweepTrackedPrsRequest,
     ) -> Result<SweepTrackedPrsResponse, (StatusCode, String)> {
+        if let Some(owner) = req
+            .discover_owner
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && !valid_github_login(owner)
+        {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!("invalid discover_owner `{owner}`"),
+            ));
+        }
+        if let Some(author) = req
+            .discover_author
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && !valid_github_login(author)
+        {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!("invalid discover_author `{author}`"),
+            ));
+        }
+
         let mut response = SweepTrackedPrsResponse::default();
         if req.discover_owner.is_some() || req.discover_author.is_some() {
             let discovered = forge
@@ -414,87 +564,174 @@ impl DaemonState {
                 )
                 .await
                 .map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
-            for item in discovered {
-                let _ = self.track_pr(RegisterTrackedPrRequest {
-                    repo: item.repo,
-                    pr: item.pr,
-                    url: item.url,
-                    kind: item.kind,
-                    origin_session: None,
-                    followup: None,
-                })?;
-                response.discovered += 1;
-            }
+            let state = self.clone();
+            let newly_inserted = crate::blocking::run(move || {
+                let mut seen: HashSet<(String, u64)> = HashSet::new();
+                let mut count = 0usize;
+                // Process Internal items before External so owned-org PRs are never
+                // misclassified as external when both owner and author are supplied.
+                let mut ordered = discovered;
+                ordered.sort_by_key(|item| match item.kind {
+                    TrackedPrKind::Internal => 0u8,
+                    TrackedPrKind::External => 1u8,
+                });
+                for item in ordered {
+                    if !seen.insert((item.repo.to_ascii_lowercase(), item.pr)) {
+                        continue;
+                    }
+                    if state.insert_discovered_pr(item)? {
+                        count += 1;
+                    }
+                }
+                Ok::<usize, (StatusCode, String)>(count)
+            })
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
+            response.discovered = newly_inserted;
         }
 
         let stale_after = req.stale_after_secs.unwrap_or(DEFAULT_STALE_AFTER_SECS);
-        let tracked = self.list_tracked_prs()?;
+        let state_for_list = self.clone();
+        let tracked = crate::blocking::run(move || state_for_list.list_tracked_prs())
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
         let now = Self::now_secs();
 
-        for mut record in tracked {
-            // Skip closed PRs and already-merged PRs whose follow-up already fired (or had none).
-            let done_merged = record.state == "merged"
-                && record
-                    .followup
-                    .as_ref()
-                    .is_none_or(|f| f.triggered_at_secs.is_some());
-            if record.state == "closed" || done_merged {
-                continue;
-            }
-            let Ok(obs) = forge.inspect_pr(&record.repo, record.pr).await else {
-                continue;
-            };
-            response.checked += 1;
-            let origin_live = record
-                .origin_session
-                .as_deref()
-                .is_some_and(|s| self.resolve_live_session(s).is_some());
-            let effects = evaluate_tracked_pr(&mut record, &obs, origin_live, now, stale_after);
-            for effect in effects {
-                match effect {
-                    ShepherdEffect::NotifyLiveSession {
-                        session_id,
-                        key,
-                        mode,
-                        text,
-                    } => {
-                        let meta = InboxMessageMeta {
-                            message_id: key.clone(),
-                            from_session: Some("pr-shepherd".to_owned()),
-                            correlation_id: Some(key.clone()),
-                            delivery_mode: mode,
-                            expects_reply: false,
-                            reply_to_id: None,
-                            created: now,
-                        };
-                        if let Ok(crate::inbox::Queued::Queued) =
-                            self.queue_session_message_with_meta(&session_id, &key, &text, meta)
-                        {
-                            response.notifications_queued += 1;
-                        }
-                    }
-                    ShepherdEffect::EmitRevival { packet } => {
-                        response.revivals.push(packet);
-                    }
-                    ShepherdEffect::TriggerFollowup { .. } => {
-                        response.followups_triggered += 1;
-                    }
+        // Filter to active tracked PRs and inspect them in bounded parallel batches.
+        let active_records: Vec<TrackedPrRecord> = tracked
+            .into_iter()
+            .filter(|record| {
+                let done_merged = record.state == "merged"
+                    && record
+                        .followup
+                        .as_ref()
+                        .is_none_or(|f| f.triggered_at_secs.is_some());
+                record.state != "closed" && !done_merged
+            })
+            .collect();
+
+        let mut inspected: Vec<(TrackedPrRecord, PrLiveObservation)> = Vec::new();
+        for chunk in active_records.chunks(MAX_CONCURRENT_INSPECTS) {
+            let futs = chunk.iter().map(|rec| forge.inspect_pr(&rec.repo, rec.pr));
+            let results = futures_util::future::join_all(futs).await;
+            for (rec, res) in chunk.iter().cloned().zip(results) {
+                if let Ok(obs) = res {
+                    inspected.push((rec, obs));
                 }
             }
-            if let Ok(db) = self.vapor_store() {
-                let _ = db.tracked_pr_save(&record);
-            }
         }
+
+        let state_for_apply = self.clone();
+        let apply_result = crate::blocking::run(move || {
+            let host = state_for_apply.host_id().0.clone();
+            let db = state_for_apply
+                .vapor_store()
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            let mut checked = 0usize;
+            let mut notifications_queued = 0usize;
+            let mut followups_triggered = 0usize;
+            let mut revivals = Vec::new();
+
+            for (mut record, obs) in inspected {
+                checked += 1;
+                let origin_live = record
+                    .origin_session
+                    .as_deref()
+                    .is_some_and(|s| state_for_apply.resolve_live_session(s).is_some());
+                let effects = evaluate_tracked_pr(&mut record, &obs, origin_live, now, stale_after);
+                let mut all_delivered = true;
+
+                for effect in effects {
+                    match effect {
+                        ShepherdEffect::NotifyLiveSession {
+                            session_id,
+                            key,
+                            mode,
+                            text,
+                        } => {
+                            let meta = InboxMessageMeta {
+                                message_id: key.clone(),
+                                from_session: Some("pr-shepherd".to_owned()),
+                                correlation_id: Some(key.clone()),
+                                delivery_mode: mode,
+                                expects_reply: false,
+                                reply_to_id: None,
+                                created: now,
+                            };
+                            match state_for_apply.queue_session_message_with_meta(
+                                &session_id,
+                                &key,
+                                &text,
+                                meta,
+                            ) {
+                                Ok(crate::inbox::Queued::Queued) => {
+                                    notifications_queued += 1;
+                                }
+                                Ok(crate::inbox::Queued::AlreadyQueued) => {}
+                                Ok(crate::inbox::Queued::NoSession) | Err(_) => {
+                                    // Live session vanished or refused key: fall back to a
+                                    // durable revival packet instead of dropping the event.
+                                    let packet = build_revival_packet(
+                                        &record,
+                                        record.last_action,
+                                        key,
+                                        text,
+                                    );
+                                    if db.pr_revival_put(&host, &packet, now).is_ok() {
+                                        revivals.push(packet);
+                                    } else {
+                                        all_delivered = false;
+                                    }
+                                }
+                            }
+                        }
+                        ShepherdEffect::EmitRevival { packet } => {
+                            if db.pr_revival_put(&host, &packet, now).is_ok() {
+                                revivals.push(packet);
+                            } else {
+                                all_delivered = false;
+                            }
+                        }
+                        ShepherdEffect::TriggerFollowup { .. } => {
+                            followups_triggered += 1;
+                        }
+                    }
+                }
+
+                // Persist updated deduplication/trigger markers only once every
+                // emitted effect was durably queued or stored in `pr_revivals`.
+                if all_delivered {
+                    let _ = db.tracked_pr_save(&record);
+                }
+            }
+            Ok::<_, (StatusCode, String)>((
+                checked,
+                notifications_queued,
+                followups_triggered,
+                revivals,
+            ))
+        })
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
+
+        response.checked = apply_result.0;
+        response.notifications_queued = apply_result.1;
+        response.followups_triggered = apply_result.2;
+        response.revivals = apply_result.3;
         Ok(response)
     }
 
     /// Spawns the background PR shepherd loop (default 15-minute cadence).
     /// Set `VAPOR_PR_SHEPHERD_INTERVAL_SECS=0` to disable automatic background sweeps.
+    /// Optional `VAPOR_PR_SHEPHERD_OWNERS` and `VAPOR_PR_SHEPHERD_AUTHORS` (comma-separated)
+    /// enable automatic open pull request discovery on each sweep.
     pub fn spawn_pr_shepherd_supervisor(&self) -> tokio::task::JoinHandle<()> {
         let interval_secs = std::env::var("VAPOR_PR_SHEPHERD_INTERVAL_SECS")
             .ok()
             .and_then(|v| v.parse::<u64>().ok())
             .unwrap_or(DEFAULT_SHEPHERD_INTERVAL_SECS);
+        let owners = parse_env_logins("VAPOR_PR_SHEPHERD_OWNERS");
+        let authors = parse_env_logins("VAPOR_PR_SHEPHERD_AUTHORS");
         let state = self.clone();
         tokio::spawn(async move {
             if interval_secs == 0 {
@@ -507,14 +744,31 @@ impl DaemonState {
             let forge = GhShepherdForge;
             loop {
                 ticker.tick().await;
-                let has_tracked = state
-                    .list_tracked_prs()
-                    .map(|list| !list.is_empty())
+                if owners.is_empty() && authors.is_empty() {
+                    let state_check = state.clone();
+                    let has_tracked = crate::blocking::run(move || {
+                        state_check
+                            .list_tracked_prs()
+                            .map(|list| !list.is_empty())
+                            .unwrap_or(false)
+                    })
+                    .await
                     .unwrap_or(false);
-                if has_tracked {
-                    let _ = state
-                        .sweep_tracked_prs_with(&forge, SweepTrackedPrsRequest::default())
-                        .await;
+                    if has_tracked {
+                        let _ = state
+                            .sweep_tracked_prs_with(&forge, SweepTrackedPrsRequest::default())
+                            .await;
+                    }
+                } else {
+                    let pairs = owners.len().max(authors.len());
+                    for idx in 0..pairs {
+                        let req = SweepTrackedPrsRequest {
+                            discover_owner: owners.get(idx).cloned(),
+                            discover_author: authors.get(idx).cloned(),
+                            stale_after_secs: None,
+                        };
+                        let _ = state.sweep_tracked_prs_with(&forge, req).await;
+                    }
                 }
             }
         })
@@ -529,6 +783,34 @@ pub(crate) async fn list_prs(
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
     Ok(Json(prs))
+}
+
+/// `GET /v1/prs/revivals`
+pub(crate) async fn list_revivals(
+    State(state): State<DaemonState>,
+) -> Result<Json<Vec<RevivalPacket>>, (StatusCode, String)> {
+    let revivals = crate::blocking::run(move || state.list_pr_revivals())
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
+    Ok(Json(revivals))
+}
+
+/// `POST /v1/prs/revivals/{event_key}/ack`
+pub(crate) async fn ack_revival(
+    State(state): State<DaemonState>,
+    UrlPath(event_key): UrlPath<String>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let acked = crate::blocking::run(move || state.ack_pr_revival(&event_key))
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
+    if acked {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err((
+            StatusCode::NOT_FOUND,
+            "unknown or already acknowledged revival packet".to_owned(),
+        ))
+    }
 }
 
 /// `POST /v1/prs/track`
@@ -751,5 +1033,111 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(sweep2.followups_triggered, 1);
+    }
+
+    #[tokio::test]
+    async fn ended_session_persists_durable_revival_and_discovery_preserves_internal_kind() {
+        use axum::{body::Body, http::Request};
+        use tower::ServiceExt;
+
+        struct DiscoveringForge {
+            discovered: Vec<DiscoveredPr>,
+            observations: HashMap<(String, u64), PrLiveObservation>,
+        }
+        impl ShepherdForge for DiscoveringForge {
+            fn inspect_pr<'a>(
+                &'a self,
+                repo: &'a str,
+                pr: u64,
+            ) -> ShepherdFuture<'a, PrLiveObservation> {
+                let key = (repo.to_ascii_lowercase(), pr);
+                let obs = self
+                    .observations
+                    .get(&key)
+                    .cloned()
+                    .ok_or_else(|| format!("missing {repo}#{pr}"));
+                Box::pin(async move { obs })
+            }
+            fn discover_prs<'a>(
+                &'a self,
+                _owner: Option<&'a str>,
+                _author: Option<&'a str>,
+            ) -> ShepherdFuture<'a, Vec<DiscoveredPr>> {
+                let items = self.discovered.clone();
+                Box::pin(async move { Ok(items) })
+            }
+        }
+
+        let state = DaemonState::new(Default::default(), None, None);
+        // Relay never serves /v1/prs*.
+        let relay = crate::http::relay_router(state.clone());
+        let resp = relay
+            .oneshot(Request::get("/v1/prs").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+        // Discovery returning the same owned-org PR as both External and Internal keeps Internal
+        // and counts it once, and subsequent sweeps count 0 new discoveries.
+        let mut observations = HashMap::new();
+        observations.insert(
+            ("vaportown/vapor".to_owned(), 295),
+            PrLiveObservation {
+                state: PrState::Open,
+                is_draft: false,
+                head_sha: "abc1234".into(),
+                conflicting: true,
+                failed_check: None,
+                latest_external_activity_at: None,
+                latest_external_author: None,
+                latest_external_excerpt: None,
+                updated_at_secs: 1_796_954_833,
+            },
+        );
+        let forge = DiscoveringForge {
+            discovered: vec![
+                DiscoveredPr {
+                    repo: "vaportown/vapor".into(),
+                    pr: 295,
+                    url: "https://github.com/vaportown/vapor/pull/295".into(),
+                    is_draft: false,
+                    kind: TrackedPrKind::External,
+                },
+                DiscoveredPr {
+                    repo: "vaportown/vapor".into(),
+                    pr: 295,
+                    url: "https://github.com/vaportown/vapor/pull/295".into(),
+                    is_draft: false,
+                    kind: TrackedPrKind::Internal,
+                },
+            ],
+            observations,
+        };
+        let req = SweepTrackedPrsRequest {
+            discover_owner: Some("vaportown".into()),
+            discover_author: Some("hraness".into()),
+            stale_after_secs: None,
+        };
+        let first = state
+            .sweep_tracked_prs_with(&forge, req.clone())
+            .await
+            .unwrap();
+        assert_eq!(first.discovered, 1);
+        assert_eq!(first.revivals.len(), 1);
+
+        let list = state.list_tracked_prs().unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].kind, TrackedPrKind::Internal);
+
+        // Revival packet is durably stored in pr_revivals and can be listed & acked.
+        let pending = state.list_pr_revivals().unwrap();
+        assert_eq!(pending.len(), 1);
+        assert!(!pending[0].event_key.is_empty());
+        assert!(state.ack_pr_revival(&pending[0].event_key).unwrap());
+        assert!(state.list_pr_revivals().unwrap().is_empty());
+
+        // Second sweep does not over-count discovered PRs.
+        let second = state.sweep_tracked_prs_with(&forge, req).await.unwrap();
+        assert_eq!(second.discovered, 0);
     }
 }

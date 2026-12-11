@@ -5,7 +5,8 @@
 //! (`session_inbox_meta`) and tracked pull requests (`tracked_prs`).
 
 use vapor_proto::{
-    MessageDeliveryMode, PrFollowupObligation, TrackedPrAction, TrackedPrKind, TrackedPrRecord,
+    MessageDeliveryMode, PrFollowupObligation, RevivalPacket, TrackedPrAction, TrackedPrKind,
+    TrackedPrRecord,
 };
 
 use super::VaporStore;
@@ -54,7 +55,7 @@ fn parse_meta_row(row: &SqlRow) -> InboxMessageMeta {
 
 fn parse_tracked_pr_row(row: &SqlRow) -> TrackedPrRecord {
     let followup = row
-        .get_opt_string(13)
+        .get_opt_string(14)
         .and_then(|json| serde_json::from_str::<PrFollowupObligation>(&json).ok());
     TrackedPrRecord {
         id: row.get_string(0),
@@ -70,15 +71,16 @@ fn parse_tracked_pr_row(row: &SqlRow) -> TrackedPrRecord {
         state: row.get_string(10),
         last_action: TrackedPrAction::parse(&row.get_string(11)).unwrap_or_default(),
         last_notified_key: row.get_opt_string(12),
+        last_review_notified_at: u64::try_from(row.get_i64(13)).unwrap_or(0),
         followup,
-        created_at_secs: u64::try_from(row.get_i64(14)).unwrap_or(0),
-        updated_at_secs: u64::try_from(row.get_i64(15)).unwrap_or(0),
+        created_at_secs: u64::try_from(row.get_i64(15)).unwrap_or(0),
+        updated_at_secs: u64::try_from(row.get_i64(16)).unwrap_or(0),
     }
 }
 
 const TRACKED_PR_COLS: &str = "id, repo, pr, url, kind, origin_session, head_sha, is_draft, \
-    conflicting, checks_failed, state, last_action, last_notified_key, followup_json, \
-    created_at_secs, updated_at_secs";
+    conflicting, checks_failed, state, last_action, last_notified_key, last_review_notified_at, \
+    followup_json, created_at_secs, updated_at_secs";
 
 impl VaporStore {
     /// Persists messaging v2 metadata for an inbox message id and prunes rows older than 7 days.
@@ -201,32 +203,17 @@ impl VaporStore {
                 .map(serde_json::to_string)
                 .transpose()
                 .map_err(|e| format!("failed to serialize followup obligation: {e}"))?;
+            // Preserve live sweep state when re-tracking an existing pull request.
             conn.execute(
                 "UPDATE tracked_prs
-                 SET url = ?2, kind = ?3, origin_session = ?4, head_sha = ?5, is_draft = ?6,
-                     conflicting = ?7, checks_failed = ?8, state = ?9, last_action = ?10,
-                     last_notified_key = ?11, followup_json = ?12, updated_at_secs = ?13
+                 SET url = ?2, kind = ?3, origin_session = ?4, followup_json = ?5,
+                     updated_at_secs = ?6
                  WHERE id = ?1",
                 &[
                     SqlVal::Text(current.id.clone()),
                     SqlVal::Text(record.url.clone()),
                     SqlVal::Text(record.kind.as_str().to_owned()),
                     merged_origin.map_or(SqlVal::Null, SqlVal::Text),
-                    SqlVal::Text(if record.head_sha.is_empty() {
-                        current.head_sha
-                    } else {
-                        record.head_sha.clone()
-                    }),
-                    SqlVal::Int(i64::from(record.is_draft)),
-                    SqlVal::Int(i64::from(record.conflicting)),
-                    SqlVal::Int(i64::from(record.checks_failed)),
-                    SqlVal::Text(record.state.clone()),
-                    SqlVal::Text(record.last_action.as_str().to_owned()),
-                    record
-                        .last_notified_key
-                        .clone()
-                        .or(current.last_notified_key)
-                        .map_or(SqlVal::Null, SqlVal::Text),
                     merged_followup_json.map_or(SqlVal::Null, SqlVal::Text),
                     SqlVal::Int(i64::try_from(record.updated_at_secs).unwrap_or(i64::MAX)),
                 ],
@@ -243,9 +230,9 @@ impl VaporStore {
         conn.execute(
             "INSERT INTO tracked_prs
              (id, host, repo, pr, url, kind, origin_session, head_sha, is_draft, conflicting,
-              checks_failed, state, last_action, last_notified_key, followup_json,
-              created_at_secs, updated_at_secs)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+              checks_failed, state, last_action, last_notified_key, last_review_notified_at,
+              followup_json, created_at_secs, updated_at_secs)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
             &[
                 SqlVal::Text(record.id.clone()),
                 SqlVal::Text(host.to_owned()),
@@ -267,6 +254,7 @@ impl VaporStore {
                     .last_notified_key
                     .clone()
                     .map_or(SqlVal::Null, SqlVal::Text),
+                SqlVal::Int(i64::try_from(record.last_review_notified_at).unwrap_or(i64::MAX)),
                 followup_json.map_or(SqlVal::Null, SqlVal::Text),
                 SqlVal::Int(i64::try_from(record.created_at_secs).unwrap_or(i64::MAX)),
                 SqlVal::Int(i64::try_from(record.updated_at_secs).unwrap_or(i64::MAX)),
@@ -282,6 +270,58 @@ impl VaporStore {
             .ok_or_else(|| "tracked pull request disappeared after insert".to_owned())
     }
 
+    /// Inserts a newly discovered pull request only if `(host, repo, pr)` is not yet tracked.
+    /// Returns `true` if a new row was inserted, `false` if already tracked (never clobbers).
+    pub fn tracked_pr_insert_if_missing(
+        &self,
+        host: &str,
+        record: &TrackedPrRecord,
+    ) -> Result<bool, String> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = &guard.conn;
+        let repo = record.repo.to_ascii_lowercase();
+        let followup_json = record
+            .followup
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|e| format!("failed to serialize followup obligation: {e}"))?;
+        let inserted = conn.execute(
+            "INSERT OR IGNORE INTO tracked_prs
+             (id, host, repo, pr, url, kind, origin_session, head_sha, is_draft, conflicting,
+              checks_failed, state, last_action, last_notified_key, last_review_notified_at,
+              followup_json, created_at_secs, updated_at_secs)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+            &[
+                SqlVal::Text(record.id.clone()),
+                SqlVal::Text(host.to_owned()),
+                SqlVal::Text(repo),
+                SqlVal::Int(i64::try_from(record.pr).unwrap_or(i64::MAX)),
+                SqlVal::Text(record.url.clone()),
+                SqlVal::Text(record.kind.as_str().to_owned()),
+                record
+                    .origin_session
+                    .clone()
+                    .map_or(SqlVal::Null, SqlVal::Text),
+                SqlVal::Text(record.head_sha.clone()),
+                SqlVal::Int(i64::from(record.is_draft)),
+                SqlVal::Int(i64::from(record.conflicting)),
+                SqlVal::Int(i64::from(record.checks_failed)),
+                SqlVal::Text(record.state.clone()),
+                SqlVal::Text(record.last_action.as_str().to_owned()),
+                record
+                    .last_notified_key
+                    .clone()
+                    .map_or(SqlVal::Null, SqlVal::Text),
+                SqlVal::Int(i64::try_from(record.last_review_notified_at).unwrap_or(i64::MAX)),
+                followup_json.map_or(SqlVal::Null, SqlVal::Text),
+                SqlVal::Int(i64::try_from(record.created_at_secs).unwrap_or(i64::MAX)),
+                SqlVal::Int(i64::try_from(record.updated_at_secs).unwrap_or(i64::MAX)),
+            ],
+        )?;
+        Ok(inserted > 0)
+    }
+
     /// Saves the updated sweep state of an existing tracked pull request by `id`.
     pub fn tracked_pr_save(&self, record: &TrackedPrRecord) -> Result<(), String> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -295,8 +335,8 @@ impl VaporStore {
         conn.execute(
             "UPDATE tracked_prs
              SET head_sha = ?2, is_draft = ?3, conflicting = ?4, checks_failed = ?5,
-                 state = ?6, last_action = ?7, last_notified_key = ?8, followup_json = ?9,
-                 updated_at_secs = ?10
+                 state = ?6, last_action = ?7, last_notified_key = ?8,
+                 last_review_notified_at = ?9, followup_json = ?10, updated_at_secs = ?11
              WHERE id = ?1",
             &[
                 SqlVal::Text(record.id.clone()),
@@ -310,6 +350,7 @@ impl VaporStore {
                     .last_notified_key
                     .clone()
                     .map_or(SqlVal::Null, SqlVal::Text),
+                SqlVal::Int(i64::try_from(record.last_review_notified_at).unwrap_or(i64::MAX)),
                 followup_json.map_or(SqlVal::Null, SqlVal::Text),
                 SqlVal::Int(i64::try_from(record.updated_at_secs).unwrap_or(i64::MAX)),
             ],
@@ -340,15 +381,105 @@ impl VaporStore {
         Ok(rows.iter().map(parse_tracked_pr_row).collect())
     }
 
-    /// Deletes a tracked pull request by `id` for `host`. Returns `true` if a row was removed.
-    pub fn tracked_pr_delete(&self, host: &str, id: &str) -> Result<bool, String> {
+    /// Deletes a tracked pull request by `id` or `owner/repo#number` for `host`.
+    /// Returns `true` if a row was removed.
+    pub fn tracked_pr_delete(&self, host: &str, id_or_ref: &str) -> Result<bool, String> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let conn = &guard.conn;
         let removed = conn.execute(
             "DELETE FROM tracked_prs WHERE host = ?1 AND id = ?2",
-            &[SqlVal::Text(host.to_owned()), SqlVal::Text(id.to_owned())],
+            &[
+                SqlVal::Text(host.to_owned()),
+                SqlVal::Text(id_or_ref.to_owned()),
+            ],
         )?;
-        Ok(removed > 0)
+        if removed > 0 {
+            return Ok(true);
+        }
+        if let Some((repo, num)) = id_or_ref.rsplit_once('#')
+            && let Ok(pr) = num.parse::<i64>()
+            && pr > 0
+        {
+            let by_ref = conn.execute(
+                "DELETE FROM tracked_prs WHERE host = ?1 AND repo = ?2 AND pr = ?3",
+                &[
+                    SqlVal::Text(host.to_owned()),
+                    SqlVal::Text(repo.to_ascii_lowercase()),
+                    SqlVal::Int(pr),
+                ],
+            )?;
+            return Ok(by_ref > 0);
+        }
+        Ok(false)
+    }
+
+    /// Durably stores a [`RevivalPacket`] keyed by `packet.event_key` so background
+    /// sweeps never drop revival packets or post-merge follow-up obligations.
+    pub fn pr_revival_put(
+        &self,
+        host: &str,
+        packet: &RevivalPacket,
+        now: u64,
+    ) -> Result<bool, String> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = &guard.conn;
+        let event_key = if packet.event_key.is_empty() {
+            format!("revival/{}/{}/{}", packet.repo, packet.pr, now)
+        } else {
+            packet.event_key.clone()
+        };
+        let packet_json = serde_json::to_string(packet)
+            .map_err(|e| format!("failed to serialize revival packet: {e}"))?;
+        let inserted = conn.execute(
+            "INSERT OR IGNORE INTO pr_revivals
+             (event_key, host, repo, pr, packet_json, created_at_secs, acked_at_secs)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL)",
+            &[
+                SqlVal::Text(event_key),
+                SqlVal::Text(host.to_owned()),
+                SqlVal::Text(packet.repo.to_ascii_lowercase()),
+                SqlVal::Int(i64::try_from(packet.pr).unwrap_or(i64::MAX)),
+                SqlVal::Text(packet_json),
+                SqlVal::Int(i64::try_from(now).unwrap_or(i64::MAX)),
+            ],
+        )?;
+        Ok(inserted > 0)
+    }
+
+    /// Lists unacknowledged [`RevivalPacket`]s for `host`, oldest first.
+    pub fn pr_revivals_list(&self, host: &str, limit: usize) -> Result<Vec<RevivalPacket>, String> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = &guard.conn;
+        let rows = conn.query(
+            "SELECT packet_json FROM pr_revivals
+             WHERE host = ?1 AND acked_at_secs IS NULL
+             ORDER BY created_at_secs ASC
+             LIMIT ?2",
+            &[
+                SqlVal::Text(host.to_owned()),
+                SqlVal::Int(i64::try_from(limit).unwrap_or(200)),
+            ],
+        )?;
+        Ok(rows
+            .iter()
+            .filter_map(|row| serde_json::from_str::<RevivalPacket>(&row.get_string(0)).ok())
+            .collect())
+    }
+
+    /// Marks a persisted [`RevivalPacket`] acknowledged by `event_key`.
+    pub fn pr_revival_ack(&self, host: &str, event_key: &str, now: u64) -> Result<bool, String> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = &guard.conn;
+        let updated = conn.execute(
+            "UPDATE pr_revivals SET acked_at_secs = ?3
+             WHERE host = ?1 AND event_key = ?2 AND acked_at_secs IS NULL",
+            &[
+                SqlVal::Text(host.to_owned()),
+                SqlVal::Text(event_key.to_owned()),
+                SqlVal::Int(i64::try_from(now).unwrap_or(i64::MAX)),
+            ],
+        )?;
+        Ok(updated > 0)
     }
 }
 
@@ -396,6 +527,7 @@ mod tests {
             state: "open".into(),
             last_action: TrackedPrAction::None,
             last_notified_key: None,
+            last_review_notified_at: 0,
             followup: Some(PrFollowupObligation {
                 target_repo: "vaportown/vapor".into(),
                 goal: "Bump turn-proto crate".into(),

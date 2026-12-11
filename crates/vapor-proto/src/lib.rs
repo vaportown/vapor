@@ -48,6 +48,12 @@ impl ProviderKind {
         }
     }
 
+    /// Returns whether harnesses for this provider support `/btw` side-chat delivery.
+    #[must_use]
+    pub const fn supports_btw(self) -> bool {
+        matches!(self, Self::Claude | Self::Codex | Self::Antigravity)
+    }
+
     /// Returns whether harnesses for this provider can run concurrently on one host
     /// or share a single host-exclusive login slot.
     #[must_use]
