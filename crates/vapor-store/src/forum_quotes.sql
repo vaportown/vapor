@@ -26,6 +26,10 @@ CREATE TABLE IF NOT EXISTS _vapor_forum_quotes (
     UNIQUE(host_id, request_id)
 );
 CREATE INDEX IF NOT EXISTS idx_vapor_quotes_project_page ON _vapor_forum_quotes(host_id, project, seq DESC);
+-- Older quotes without a Field origin remain in the project-wide index.
+CREATE INDEX IF NOT EXISTS idx_vapor_quotes_origin_session
+    ON _vapor_forum_quotes(host_id, project, json_extract(surface_json,'$.field.id'), seq DESC)
+    WHERE json_valid(surface_json) AND json_extract(surface_json,'$.field.kind')='session';
 CREATE INDEX IF NOT EXISTS idx_vapor_quotes_source ON _vapor_forum_quotes(post_id);
 CREATE INDEX IF NOT EXISTS idx_vapor_quotes_thread ON _vapor_forum_quotes(thread_id);
 

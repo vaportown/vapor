@@ -100,17 +100,28 @@ fn valid_project(project: &str) -> bool {
         && !project.chars().any(char::is_control)
 }
 
+fn valid_field_id(id: &str) -> bool {
+    !id.trim().is_empty() && id.len() <= 256 && !id.chars().any(char::is_control)
+}
+
+/// Capture provenance on a local person's quote, independent of access to a session.
+pub enum QuoteScope<'a> {
+    Project,
+    Request(&'a str),
+    OriginSession(&'a str),
+}
+
 impl QuoteSelection {
     pub fn valid(&self) -> bool {
         !self.host_id.is_empty()
             && self.host_id.len() <= 256
             && !self.host_id.chars().any(char::is_control)
             && self.surface.revision > 0
-            && self.surface.field.as_ref().is_none_or(|field| {
-                !field.id.trim().is_empty()
-                    && field.id.len() <= 256
-                    && !field.id.chars().any(char::is_control)
-            })
+            && self
+                .surface
+                .field
+                .as_ref()
+                .is_none_or(|field| valid_field_id(&field.id))
             && [
                 &self.surface.view_id,
                 &self.surface.instance_id,
@@ -295,11 +306,30 @@ impl VaporStore {
         request_id: Option<&str>,
         check: &TextCheck<'_>,
     ) -> Result<Option<QuotePage>, String> {
+        self.scoped_forum_quotes_checked(
+            host,
+            project,
+            query,
+            before,
+            request_id.map_or(QuoteScope::Project, QuoteScope::Request),
+            check,
+        )
+    }
+
+    pub fn scoped_forum_quotes_checked(
+        &self,
+        host: &str,
+        project: &str,
+        query: &str,
+        before: Option<i64>,
+        scope: QuoteScope<'_>,
+        check: &TextCheck<'_>,
+    ) -> Result<Option<QuotePage>, String> {
         if !valid_project(project)
             || query.len() > 256
             || before.is_some_and(|n| n <= 0)
-            || request_id
-                .is_some_and(|id| !valid_request_id(id) || !query.is_empty() || before.is_some())
+            || matches!(scope, QuoteScope::Request(id) if !valid_request_id(id) || !query.is_empty() || before.is_some())
+            || matches!(scope, QuoteScope::OriginSession(id) if !valid_field_id(id))
         {
             return Ok(None);
         }
@@ -311,11 +341,17 @@ impl VaporStore {
             ((WINDOW + 1) as i64).into(),
             host.into(),
         ];
-        let id_filter = if let Some(id) = request_id {
-            args.push(id.into());
-            " AND q.request_id=?5"
-        } else {
-            ""
+        let id_filter = match scope {
+            QuoteScope::Project => "",
+            QuoteScope::Request(id) => {
+                args.push(id.into());
+                " AND q.request_id=?5"
+            }
+            QuoteScope::OriginSession(id) => {
+                args.push(id.into());
+                " AND json_valid(q.surface_json) AND json_extract(q.surface_json,'$.field.kind')='session'
+                  AND json_extract(q.surface_json,'$.field.id')=?5"
+            }
         };
         let rows = locked.conn.query_cached(
             &format!("SELECT q.seq,q.request_id,q.post_id,q.thread_id,q.project,q.body_sha256,q.byte_start,q.byte_end,q.comment,p.body,q.surface_json,q.source_revision
@@ -625,6 +661,87 @@ mod tests {
                 QuoteWrite::Conflict
             );
         }
+    }
+
+    #[test]
+    fn originating_session_pages_by_recorded_kind_and_id_before_matching_text() {
+        let db = VaporStore::open_in_memory("desk").unwrap();
+        let mut selection = fixture(&db);
+        let session = "réading";
+        for i in 0..=WINDOW {
+            selection.request_id = format!("{i:032x}");
+            selection.surface.field = Some(FieldOrigin {
+                kind: FieldKind::Session,
+                id: session.into(),
+            });
+            assert_eq!(db.save_forum_quote(&selection).unwrap(), QuoteWrite::Saved);
+        }
+        for (i, origin) in [
+            None,
+            Some(FieldOrigin {
+                kind: FieldKind::Mission,
+                id: session.into(),
+            }),
+            Some(FieldOrigin {
+                kind: FieldKind::Session,
+                id: "re\u{301}ading".into(),
+            }),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            selection.request_id = format!("{:032x}", WINDOW + 1 + i);
+            selection.surface.field = origin;
+            assert_eq!(db.save_forum_quote(&selection).unwrap(), QuoteWrite::Saved);
+        }
+        let search = |host, project, q, before| {
+            db.scoped_forum_quotes_checked(
+                host,
+                project,
+                q,
+                before,
+                QuoteScope::OriginSession(session),
+                &|_| Ok(true),
+            )
+            .unwrap()
+            .unwrap()
+        };
+        let first = search("desk", "books", "SECOND", None);
+        assert_eq!(first.items.len(), WINDOW);
+        assert!(first.items.iter().all(|q| {
+            q.selection
+                .surface
+                .field
+                .as_ref()
+                .is_some_and(|f| f.kind == FieldKind::Session && f.id == session)
+        }));
+        let before = first.next_before.unwrap();
+        let second = search("desk", "books", "café", Some(before));
+        assert_eq!(second.items.len(), 1);
+        assert_eq!(second.items[0].selection.request_id, format!("{:032x}", 0));
+        assert!(second.next_before.is_none());
+        let miss = search("desk", "books", "no match", None);
+        assert!(miss.items.is_empty());
+        assert_eq!(miss.next_before, Some(before));
+        assert!(search("other-host", "books", "", None).items.is_empty());
+        assert!(search("desk", "other-project", "", None).items.is_empty());
+        let hidden = db
+            .scoped_forum_quotes_checked(
+                "desk",
+                "books",
+                "",
+                None,
+                QuoteScope::OriginSession(session),
+                &|s| Ok(!s.contains("First café")),
+            )
+            .unwrap()
+            .unwrap();
+        assert!(hidden.items.is_empty());
+        db.inner.lock().unwrap().conn.execute(
+            "INSERT OR REPLACE INTO plugin_forum__posts SELECT * FROM plugin_forum__posts WHERE id=?1",
+            &[selection.post_id.as_str().into()],
+        ).unwrap();
+        assert!(search("desk", "books", "", None).items.is_empty());
     }
 
     #[test]
