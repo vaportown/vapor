@@ -213,6 +213,9 @@ mod template {
             .get_or_init(|| {
                 let empty = SqliteConn::open_in_memory()?;
                 let fts5_enabled = migrate(&empty)?;
+                // Paired-view tables live in the primary database. Each restored copy
+                // still opens its own witness and initializes a distinct authority.
+                empty.exec_batch(super::session_views::PAIRED_SCHEMA)?;
                 Ok(Mutex::new((empty, fts5_enabled)))
             })
             .as_ref()
