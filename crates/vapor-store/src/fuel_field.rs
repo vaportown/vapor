@@ -3,6 +3,8 @@
 
 //! A device-local Field citation. Preparing it keeps the comment in volatile memory.
 //! Reading or confirming the citation resolves its original mark in the same snapshot.
+pub mod wire;
+
 use super::forum_quotes::{
     FieldKind, QuoteSurface, TextCheck, valid_field_id, valid_project, valid_request_id,
 };
