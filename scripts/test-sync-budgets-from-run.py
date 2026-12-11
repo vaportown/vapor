@@ -72,15 +72,59 @@ class TestSyncBudgetsFromRun(unittest.TestCase):
             },
             note_suffix="Synced from CI run 42",
         )
-        self.assertEqual(cfg["budgets"]["vapor_bin_mb"]["max"], 4.63)
+        self.assertEqual(cfg["budgets"]["vapor_bin_mb"]["max"], 4.75)
         self.assertEqual(cfg["budgets"]["vapord_bin_mb"]["max"], 7.700)
-        self.assertEqual(cfg["budgets"]["runtime_image_mb"]["max"], 12.275)
-        self.assertEqual(cfg["budgets"]["installed_executables_mb"]["max"], 18.28)
-        self.assertEqual(cfg["releaseTargets"]["x86_64-unknown-linux-gnu"]["imageMiB"], 12.285)
-        self.assertEqual(cfg["releaseTargets"]["x86_64-unknown-linux-gnu"]["executablesMiB"], 18.275)
+        self.assertEqual(cfg["budgets"]["runtime_image_mb"]["max"], 12.5)
+        self.assertEqual(cfg["budgets"]["installed_executables_mb"]["max"], 18.5)
+        self.assertEqual(cfg["releaseTargets"]["x86_64-unknown-linux-gnu"]["imageMiB"], 12.5)
+        self.assertEqual(cfg["releaseTargets"]["x86_64-unknown-linux-gnu"]["executablesMiB"], 18.5)
         self.assertEqual(cfg["releaseTargets"]["aarch64-apple-darwin"]["imageMiB"], 11.00)
         self.assertIn("Synced from CI run 42", cfg["budgets"]["vapor_bin_mb"]["note"])
         self.assertEqual(len(changes), 5)
+
+    def test_release_ratchet_tightens_all_entries_to_0_01_mib_steps(self) -> None:
+        cfg = {
+            "budgets": {
+                "vapor_bin_mb": {"max": 4.75, "note": "Base."},
+                "vapord_bin_mb": {"max": 7.75, "note": "Base."},
+                "runtime_image_mb": {"max": 12.5, "note": "Base."},
+                "installed_executables_mb": {"max": 18.5, "note": "Base."},
+            },
+            "releaseTargets": {
+                "x86_64-unknown-linux-gnu": {"imageMiB": 12.5, "executablesMiB": 18.5, "note": "Base."},
+                "aarch64-apple-darwin": {"imageMiB": 10.25, "executablesMiB": 15.5, "note": "Base."},
+                "x86_64-unknown-linux-musl": {"imageMiB": 13.75, "executablesMiB": 21.0, "note": "Base."},
+                "aarch64-unknown-linux-musl": {"imageMiB": 11.5, "executablesMiB": 17.75, "note": "Base."},
+            },
+        }
+        changes = MOD.apply_measurements(
+            cfg,
+            fast_metrics={"vapor_bin_mb": 4.620300293},
+            archive_sizes={"aarch64-apple-darwin": (10485760, 15728640)},
+            headroom_mib=0.01,
+            step_mib=0.01,
+            sync_all=True,
+        )
+        self.assertEqual(cfg["budgets"]["vapor_bin_mb"]["max"], 4.64)
+        self.assertEqual(cfg["releaseTargets"]["aarch64-apple-darwin"]["imageMiB"], 10.01)
+        self.assertEqual(cfg["releaseTargets"]["aarch64-apple-darwin"]["executablesMiB"], 15.01)
+        self.assertEqual(len(changes), 3)
+
+    def test_rejects_invalid_step_and_headroom_values(self) -> None:
+        for bad_step in (0.0, -0.25, float("nan"), float("inf")):
+            with self.assertRaises(ValueError):
+                MOD.ceil_mib(4.62, 0.05, bad_step)
+        for bad_headroom in (-0.01, float("nan"), float("inf")):
+            with self.assertRaises(ValueError):
+                MOD.ceil_mib(4.62, bad_headroom, 0.25)
+        for bad_argv in (
+            ["--run", "1", "--step", "0"],
+            ["--run", "1", "--step", "-0.25"],
+            ["--run", "1", "--headroom", "-0.1"],
+        ):
+            with self.assertRaises(SystemExit) as ctx:
+                MOD.main(bad_argv)
+            self.assertEqual(ctx.exception.code, 2)
 
 
 if __name__ == "__main__":
