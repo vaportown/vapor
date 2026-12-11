@@ -8,6 +8,8 @@
 //! live `PoolEvent`s as `pool_event` frames, and executes incoming `rpc_request` frames
 //! directly against `vapord`'s in-process Axum `Router`.
 
+pub(crate) mod paired;
+
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -159,6 +161,8 @@ fn percent_encode_query(raw: &str) -> String {
 
 #[derive(Debug, Serialize)]
 struct HostHelloMessage<'a> {
+    #[serde(rename = "sessionViewFeatures", skip_serializing_if = "Vec::is_empty")]
+    session_view_features: Vec<&'static str>,
     #[serde(rename = "type")]
     kind: &'static str,
     #[serde(rename = "hostId")]
@@ -504,6 +508,26 @@ pub async fn run_relay_session(
                             state.sync_wake().notify_one();
                             continue;
                         }
+                        // Wait for the socket before reading an authorized page for delivery.
+                        if text.len() <= 8192
+                            && let Ok(incoming) = serde_json::from_str::<paired::Incoming>(&text)
+                        {
+                            use futures_util::Sink;
+                            let deadline = Duration::from_secs(2);
+                            let ready = std::future::poll_fn(|cx| {
+                                std::pin::Pin::new(&mut ws_tx).poll_ready(cx)
+                            });
+                            if !matches!(tokio::time::timeout(deadline, ready).await, Ok(Ok(()))) {
+                                return RelaySessionOutcome::Disconnected("paired reader stalled".into());
+                            }
+                            if let Some(reply) = paired::answer(state, cfg, incoming).await {
+                                let sending = ws_tx.send(Message::Text(reply.into()));
+                                if !matches!(tokio::time::timeout(deadline, sending).await, Ok(Ok(()))) {
+                                    return RelaySessionOutcome::Disconnected("paired reader unavailable".into());
+                                }
+                            }
+                            continue;
+                        }
                         if let Some(reply) = handle_incoming_text(&rpc_router, &text).await
                             && let Err(err) = ws_tx.send(Message::Text(reply.into())).await
                         {
@@ -537,6 +561,7 @@ async fn encode_host_hello(
 ) -> Result<String, serde_json::Error> {
     let snapshot = state.snapshot().await;
     let hello = HostHelloMessage {
+        session_view_features: paired::features(state, cfg).await,
         kind: "host_hello",
         host_id: &cfg.host_id,
         host_name: &cfg.host_name,
@@ -900,6 +925,7 @@ mod tests {
         let mut project: ProjectInfo = serde_json::from_value(v1["project_info"].clone()).unwrap();
         project.host_id = Some(HostId("mac-studio".to_string()));
         let hello = HostHelloMessage {
+            session_view_features: Vec::new(),
             kind: "host_hello",
             host_id: "mac-studio",
             host_name: "Mac Studio",
