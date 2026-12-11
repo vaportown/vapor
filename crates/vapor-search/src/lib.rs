@@ -33,6 +33,7 @@
 //! companions, not at the state folder, which may itself be a link. Both need write
 //! access to that folder.
 
+pub mod history;
 mod legacy;
 mod query;
 pub mod ranking;

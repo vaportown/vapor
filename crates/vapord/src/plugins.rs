@@ -1314,17 +1314,24 @@ pub fn wire_word<T: Serialize>(value: &T) -> String {
 /// Reads a `name_task` answer: `{"title": "..."}`, `{}` to keep the current name, or plain
 /// text whose first non-empty line is the title. `Ok(None)` keeps the current name.
 pub fn parse_name_answer(stdout: &str) -> Result<Option<String>, String> {
+    Ok(name_answer_text(stdout)?
+        .as_deref()
+        .and_then(vapor_core::tidy_title))
+}
+
+/// Decode the chosen text before registered-value checks and display truncation.
+pub(crate) fn name_answer_text(stdout: &str) -> Result<Option<String>, String> {
     let trimmed = stdout.trim();
     if trimmed.is_empty() {
         return Ok(None);
     }
     if !trimmed.starts_with('{') {
-        return Ok(vapor_core::tidy_title(trimmed));
+        return Ok(Some(trimmed.to_owned()));
     }
     let value: serde_json::Value = parse_json_response(trimmed)?;
     match value.get("title") {
         None | Some(serde_json::Value::Null) => Ok(None),
-        Some(serde_json::Value::String(title)) => Ok(vapor_core::tidy_title(title)),
+        Some(serde_json::Value::String(title)) => Ok(Some(title.clone())),
         Some(_) => Err("`title` must be a string".to_string()),
     }
 }

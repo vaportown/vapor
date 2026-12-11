@@ -3,6 +3,9 @@
 
 //! Shared daemon state, atomic JSON persistence, lease reaper, and reset-hook dispatch.
 
+pub(crate) mod archive;
+
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -26,7 +29,7 @@ use vapor_proto::{
     ProviderKind, TaskOrigin, TaskRecord, TaskState,
 };
 
-use crate::plugins::{PluginRegistry, default_plugins_dir, parse_name_answer, task_env, wire_word};
+use crate::plugins::{PluginRegistry, default_plugins_dir, name_answer_text, task_env, wire_word};
 use crate::rex_client::{
     BlockProcess, CliRexClient, RexClient, block_missing_error, locate_focus_target,
 };
@@ -45,6 +48,32 @@ pub enum TaskControlError {
     /// Rex refused or could not be reached.
     Rex(String),
     Store(io::Error),
+}
+
+/// Lives inside the blocking Rex worker even if the HTTP caller disconnects.
+struct PaneControl {
+    store: Arc<StdRwLock<TaskStore>>,
+    block: Option<String>,
+    archive_task: Option<String>,
+}
+
+impl Drop for PaneControl {
+    fn drop(&mut self) {
+        if let Ok(mut store) = self.store.write() {
+            if let Some(block) = &self.block {
+                store.controlling_panes.remove(block);
+            }
+            if let Some(task) = &self.archive_task {
+                store.archiving_sessions.remove(task);
+            }
+        }
+    }
+}
+
+fn changed_pane() -> TaskControlError {
+    TaskControlError::Conflict(
+        "this session or its Rex pane changed: look again before controlling it".into(),
+    )
 }
 
 /// A process may have started this long after the task was last heard from and still be
@@ -212,7 +241,8 @@ pub enum RemoveAccountStateError {
 
 /// Writes a keyed dispatch's session record durably, answering `false` when a
 /// record already holds the key.
-pub(crate) type RecordKeyed = Arc<dyn Fn(&TaskRecord) -> Result<bool, String> + Send + Sync>;
+pub(crate) type RecordKeyed =
+    Arc<dyn Fn(&TaskRecord, &[ProjectInfo]) -> Result<bool, String> + Send + Sync>;
 
 /// A dispatch whose session record carries a caller's key: its id derives from the
 /// key, and `record` writes it durably, with the key, before the launch, on the
@@ -289,6 +319,44 @@ struct NamingNote {
     /// Most recent automatic evaluation, including a newer terminal-title signal.
     auto_generation: u64,
     art_generation: u64,
+    /// At most one delayed redaction retry for this task. New signals update its work.
+    name_retry: Option<PendingNameRetry>,
+}
+
+#[derive(Debug, Clone)]
+struct PendingNameRetry {
+    timer: Arc<()>,
+    epoch: (u64, u64),
+    reason: &'static str,
+}
+
+impl NamingNote {
+    /// Return a new timer only if no existing timer can run this evaluation.
+    fn queue_retry(&mut self, epoch: (u64, u64), reason: &'static str) -> Option<Arc<()>> {
+        if (self.rename_epoch, self.auto_generation) != epoch {
+            return None;
+        }
+        if let Some(pending) = &mut self.name_retry {
+            pending.epoch = epoch;
+            pending.reason = reason;
+            return None;
+        }
+        let timer = Arc::new(());
+        self.name_retry = Some(PendingNameRetry {
+            timer: timer.clone(),
+            epoch,
+            reason,
+        });
+        Some(timer)
+    }
+
+    fn take_retry(&mut self, timer: &Arc<()>) -> Option<&'static str> {
+        // Removing a task drops its note. An older timer cannot take a new task's work.
+        let pending = self
+            .name_retry
+            .take_if(|pending| Arc::ptr_eq(&pending.timer, timer))?;
+        (pending.epoch == (self.rename_epoch, self.auto_generation)).then_some(pending.reason)
+    }
 }
 
 /// How a task last looked to plugins, to tell what changed.
@@ -347,6 +415,7 @@ fn lifecycle_transitions(
 }
 
 struct RuntimeNotes {
+    file_upload_slots: Arc<tokio::sync::Semaphore>,
     account_import_lock: Mutex<()>,
     conversation_resume_lock: Mutex<()>,
     native_codex_displays: RwLock<Vec<vapor_providers::native_codex_display::NativeCodexDisplay>>,
@@ -397,6 +466,8 @@ struct RuntimeNotes {
     focus_requests: AtomicU64,
     /// The `routing.scoped` switch and what it last read.
     scoped: crate::scoped_settings::ScopedNotes,
+    /// The `connections` switch and the secret store once it is opened.
+    connections: crate::connections::ConnectionNotes,
 }
 
 /// The session Rex was last asked to show, and what it answered.
@@ -422,6 +493,7 @@ impl Default for RuntimeNotes {
             managed_codex_displays: RwLock::default(),
             account_import_lock: Mutex::default(),
             conversation_resume_lock: Mutex::default(),
+            file_upload_slots: Arc::new(tokio::sync::Semaphore::new(4)),
             trail_leases: RwLock::default(),
             trail_bindings: RwLock::default(),
             database: StdMutex::default(),
@@ -454,18 +526,19 @@ impl Default for RuntimeNotes {
             focus_turn: Mutex::default(),
             focus_requests: AtomicU64::new(0),
             scoped: crate::scoped_settings::ScopedNotes::from_env(),
+            connections: crate::connections::ConnectionNotes::from_env(),
         }
     }
 }
 
 /// Input of the `name_task` capability.
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 struct NameTaskPluginRequest<'a> {
-    action: &'static str,
+    action: Cow<'a, str>,
     /// Why a name is asked for now: created, terminal_title, idle or unpinned.
-    reason: &'a str,
-    task: &'a TaskRecord,
-    signals: &'a NameSignals,
+    reason: Cow<'a, str>,
+    task: Cow<'a, TaskRecord>,
+    signals: Cow<'a, NameSignals>,
 }
 
 /// The name a task falls back to when nothing better is known: its prompt's slug, or its
@@ -936,6 +1009,11 @@ impl DaemonState {
     /// The event log's in-memory notes: the latest position and the local token.
     pub(crate) fn event_log(&self) -> &crate::events_v2::EventLogNotes {
         &self.inner.runtime.event_log
+    }
+
+    /// All listeners for this daemon share one bound on concurrent blocking file writers.
+    pub(crate) fn file_upload_slots(&self) -> Arc<tokio::sync::Semaphore> {
+        Arc::clone(&self.inner.runtime.file_upload_slots)
     }
 
     /// The landing supervisor's in-memory notes.
@@ -1417,13 +1495,17 @@ impl DaemonState {
                     note.flush_scheduled = false;
                 }
             }
-            state.auto_name_task(&task_id, reason).await;
+            state.auto_name_task(&task_id, reason, None).await;
         });
     }
 
-    /// The name the namer gives `task` now: a `name_task` plugin's answer, or the built-in
-    /// namer's when there is no such plugin or it failed. `None` keeps the current name.
-    async fn propose_task_name(&self, task: &TaskRecord, reason: &str) -> NameTaskOutput {
+    /// Give the helper a checked copy. Keep the underlying session and its identity
+    /// intact. Check the answer against the current registrations after the await.
+    async fn propose_task_name(
+        &self,
+        task: &TaskRecord,
+        reason: &str,
+    ) -> io::Result<NameTaskOutput> {
         let signals = NameSignals {
             terminal_title: self.terminal_title_of(&task.id),
             prompt: task.prompt.clone(),
@@ -1431,31 +1513,94 @@ impl DaemonState {
             headline: task.headline.clone(),
             state: wire_word(&task.state),
         };
-        let request = NameTaskPluginRequest {
-            action: "name_task",
-            reason,
-            task,
-            signals: &signals,
+        let mut request = NameTaskPluginRequest {
+            action: Cow::Borrowed("name_task"),
+            reason: Cow::Borrowed(reason),
+            task: Cow::Borrowed(task),
+            signals: Cow::Borrowed(&signals),
         };
-        if let Ok(payload) = serde_json::to_string(&request) {
+        let context = if self.connections_on() {
+            let checked = self
+                .checked_name_data(serde_json::to_value(&request)?)
+                .await?;
+            request = serde_json::from_value(checked.clone()).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "The name request could not be checked.",
+                )
+            })?;
+            Some(checked)
+        } else {
+            None
+        };
+        let mut answer = self.name_from_helpers(&request, context).await?;
+        if reason == "unpinned" && answer.title.is_none() {
+            answer.title = Some(base_title(&request.task));
+        }
+        if self.connections_on() {
+            let data = self
+                .checked_name_data(serde_json::to_value(answer)?)
+                .await?;
+            return Ok(serde_json::from_value(data)?);
+        }
+        Ok(answer)
+    }
+
+    async fn checked_tidy_name(&self, raw: String) -> io::Result<Option<String>> {
+        let raw = self.checked_name_text(raw).await?;
+        match tidy_title(&raw) {
+            Some(clean) if clean != raw => self.checked_name_text(clean).await.map(Some),
+            other => Ok(other),
+        }
+    }
+
+    async fn name_from_helpers(
+        &self,
+        request: &NameTaskPluginRequest<'_>,
+        checked_context: Option<serde_json::Value>,
+    ) -> io::Result<NameTaskOutput> {
+        let task = request.task.as_ref();
+        let signals = request.signals.as_ref();
+        let reason = request.reason.as_ref();
+        // Preserve the checked field order in the actual hook input.
+        let payload = match &checked_context {
+            Some(context) => serde_json::to_string(context),
+            None => serde_json::to_string(request),
+        };
+        if let Ok(payload) = payload {
             let mut env = task_env(task);
             env.push((
                 "VAPOR_TERMINAL_TITLE".to_string(),
                 signals.terminal_title.clone().unwrap_or_default(),
             ));
             env.push(("VAPOR_NAME_REASON".to_string(), reason.to_string()));
+            if self.connections_on() {
+                // Environment conversion removes NULs and limits byte length.
+                // Check the actual strings that will be given to the hook.
+                let fields: BTreeMap<_, _> = env.into_iter().collect();
+                let checked = self
+                    .checked_name_data(serde_json::to_value(fields)?)
+                    .await?;
+                env = serde_json::from_value::<BTreeMap<String, String>>(checked)?
+                    .into_iter()
+                    .collect();
+            }
             match self
                 .inner
                 .plugins
                 .invoke_raw_action("name_task", payload, env, Some(NAME_TASK_PLUGIN_TIMEOUT))
                 .await
             {
-                Some(Ok((plugin, stdout))) => match parse_name_answer(&stdout) {
-                    Ok(title) => {
-                        return NameTaskOutput {
+                Some(Ok((plugin, stdout))) => match name_answer_text(&stdout) {
+                    Ok(raw) => {
+                        let title = match raw {
+                            Some(raw) => self.checked_tidy_name(raw).await?,
+                            None => None,
+                        };
+                        return Ok(NameTaskOutput {
                             title,
                             ..Default::default()
-                        };
+                        });
                     }
                     Err(err) => {
                         let err = format!("plugin '{plugin}' gave an unusable name: {err}");
@@ -1470,7 +1615,7 @@ impl DaemonState {
             }
         }
         if let Ok(db) = self.vapor_store()
-            && let Ok(context) = serde_json::to_value(request)
+            && let Some(context) = checked_context.or_else(|| serde_json::to_value(request).ok())
         {
             let result = crate::blocking::run(move || {
                 let mut answer = crate::plugin_host::plugin_name(&db, context)?.unwrap_or_default();
@@ -1500,76 +1645,124 @@ impl DaemonState {
             if let Ok(mut answer) = result {
                 if answer.use_local_title
                     && !signals.prompt.trim().is_empty()
-                    && builtin_session_name(&signals).is_none()
+                    && builtin_session_name(signals).is_none()
                     && (reason == "unpinned"
                         || task.title.is_empty()
                         || task.title == base_title(task))
                 {
                     let socket = self.effective_home_dir().join(".local/state/vapor/ml.sock");
-                    if let Some(title) =
-                        crate::workspace_http::ml_title(&socket, &signals.prompt).await
+                    if let Some(raw) =
+                        crate::workspace_http::ml_title_text(self, &socket, &signals.prompt).await?
                     {
-                        answer.title = Some(title);
+                        let checked = self.checked_name_text(raw).await?;
+                        let unquoted = checked.trim().trim_matches('"');
+                        if !unquoted.chars().any(char::is_control)
+                            && let Some(title) = self.checked_tidy_name(unquoted.to_owned()).await?
+                        {
+                            answer.title = Some(title);
+                        }
                     }
                 }
-                answer.title = answer.title.or_else(|| builtin_session_name(&signals));
-                return answer;
+                answer.title = answer.title.or_else(|| builtin_session_name(signals));
+                return Ok(answer);
             }
         }
-        NameTaskOutput {
-            title: builtin_session_name(&signals),
+        Ok(NameTaskOutput {
+            title: builtin_session_name(signals),
             ..Default::default()
-        }
+        })
+    }
+
+    fn defer_auto_name(
+        &self,
+        task_id: &str,
+        reason: &'static str,
+        epoch: (u64, u64),
+        delay: Duration,
+    ) {
+        let timer = {
+            let mut notes = self
+                .inner
+                .runtime
+                .naming
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let Some(note) = notes.get_mut(task_id) else {
+                return;
+            };
+            let Some(timer) = note.queue_retry(epoch, reason) else {
+                return;
+            };
+            timer
+        };
+
+        let state = self.clone();
+        let task_id = task_id.to_owned();
+        spawn_background(async move {
+            tokio::time::sleep(delay).await;
+            let next_delay = (delay * 2).min(Duration::from_secs(60));
+            state
+                .auto_name_task(&task_id, reason, Some((timer, next_delay)))
+                .await;
+        });
     }
 
     /// Renames a task to follow its work, unless a person pinned its name. At most one
     /// automatic rename per task every [`AUTO_RENAME_INTERVAL`]; a change that comes sooner
     /// is applied when the interval is up.
-    async fn auto_name_task(&self, task_id: &str, reason: &'static str) {
+    async fn auto_name_task(
+        &self,
+        task_id: &str,
+        mut reason: &'static str,
+        retry: Option<(Arc<()>, Duration)>,
+    ) {
         let Some(task) = self.get_task(task_id) else {
             return;
         };
-        if task.title_pinned {
-            return;
-        }
-        let wait = match self.inner.runtime.naming.lock() {
-            Ok(mut naming) => {
-                let note = naming.entry(task_id.to_string()).or_default();
+        let epoch = {
+            let Ok(mut notes) = self.inner.runtime.naming.lock() else {
+                return;
+            };
+            let note = notes.entry(task_id.to_owned()).or_default();
+            if let Some((timer, _)) = &retry {
+                let Some(latest_reason) = note.take_retry(timer) else {
+                    return;
+                };
+                reason = latest_reason;
+            }
+            if task.title_pinned {
+                return;
+            }
+            if retry.is_none()
+                && let Some(last) = note.last_auto_rename
+            {
                 let interval = Duration::from_millis(
                     self.inner
                         .runtime
                         .auto_rename_interval_ms
                         .load(Ordering::Relaxed),
                 );
-                let wait = note
-                    .last_auto_rename
-                    .map(|at| interval.saturating_sub(at.elapsed()))
-                    .filter(|wait| !wait.is_zero());
-                match wait {
-                    Some(_) if note.flush_scheduled => return,
-                    Some(wait) => {
+                let wait = interval.saturating_sub(last.elapsed());
+                if !wait.is_zero() {
+                    if !note.flush_scheduled {
                         note.flush_scheduled = true;
-                        Some(wait)
+                        self.schedule_auto_name(task_id.to_owned(), reason, wait);
                     }
-                    None => None,
+                    return;
                 }
             }
-            Err(_) => return,
-        };
-        if let Some(wait) = wait {
-            self.schedule_auto_name(task_id.to_string(), reason, wait);
-            return;
-        }
-
-        let epoch = {
-            let Ok(mut notes) = self.inner.runtime.naming.lock() else {
-                return;
-            };
-            let note = notes.entry(task_id.to_owned()).or_default();
             note.auto_generation = note.auto_generation.wrapping_add(1);
             (note.rename_epoch, note.auto_generation)
         };
-        let answer = self.propose_task_name(&task, reason).await;
+        let answer = match self.propose_task_name(&task, reason).await {
+            Ok(answer) => answer,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                let delay = retry.map_or(Duration::from_secs(1), |(_, delay)| delay);
+                self.defer_auto_name(task_id, reason, epoch, delay);
+                return;
+            }
+            Err(_) => return,
+        };
         let renamed = {
             let Ok(mut store) = self.inner.tasks.write() else {
                 return;
@@ -1598,9 +1791,7 @@ impl DaemonState {
                 .iter()
                 .any(|(key, value)| current.facets.get(key) != Some(value));
             let owns_art = answer.facets.contains_key("session-art");
-            let generate_art = !owns_art
-                && (changed_title
-                    || (answer.use_local_icon && !current.facets.contains_key("session-art")));
+            let generate_art = !owns_art && !current.facets.contains_key("session-art");
             if !changed_title && !changed_facets && !generate_art {
                 return;
             }
@@ -1615,12 +1806,7 @@ impl DaemonState {
             if changed {
                 store.upsert(current.clone());
             }
-            (
-                current,
-                generate_art.then_some(answer.use_local_icon),
-                changed_title,
-                changed,
-            )
+            (current, generate_art, changed_title, changed)
         };
         let (renamed, generate_art, title_changed, changed) = renamed;
         if changed && !self.publish_if_present(renamed.clone()) {
@@ -1631,13 +1817,8 @@ impl DaemonState {
     }
 
     /// Persists a renamed task, relabels its Rex pane and refreshes requested art.
-    async fn after_rename(
-        &self,
-        task: TaskRecord,
-        generate_art: Option<bool>,
-        title_changed: bool,
-    ) {
-        let generation = generate_art.map(|allow_model| {
+    async fn after_rename(&self, task: TaskRecord, generate_art: bool, title_changed: bool) {
+        let generation = generate_art.then(|| {
             let mut notes = self
                 .inner
                 .runtime
@@ -1646,123 +1827,133 @@ impl DaemonState {
                 .unwrap_or_else(|e| e.into_inner());
             let note = notes.entry(task.id.clone()).or_default();
             note.art_generation = note.art_generation.wrapping_add(1);
-            (allow_model, note.art_generation)
+            note.art_generation
         });
         if let Err(err) = self.persist_tasks().await {
             eprintln!("vapord: failed to persist vapor.db after a rename: {err}");
         }
         if title_changed {
-            self.relabel_rex_block(&task);
+            let state = self.clone();
+            let renamed = task.clone();
+            spawn_background(async move { state.relabel_rex_block(&renamed).await });
         }
-        if let Some((allow_model, generation)) = generation {
+        if let Some(generation) = generation {
             let state = self.clone();
             spawn_background(async move {
-                state.update_art(task, allow_model, generation).await;
+                state.update_art(task, generation).await;
             });
         }
     }
 
-    async fn update_art(&self, task: TaskRecord, allow_model: bool, generation: u64) {
+    async fn update_art(&self, task: TaskRecord, generation: u64) {
         let Ok(db) = self.vapor_store() else { return };
-        let seed = format!("{}:{}", task.project, task.title);
-        let art = if allow_model
-            && let Some(art) = crate::workspace_http::ml_icon(
-                &self.effective_home_dir().join(".local/state/vapor/ml.sock"),
-                &seed,
-                &task.title,
-            )
-            .await
-        {
-            art
-        } else {
-            let db = db.clone();
-            let Ok(Ok(art)) = crate::blocking::run(move || {
-                crate::plugin_host::generate_procedural_art(&db, seed)
-            })
-            .await
-            else {
-                return;
-            };
-            art
+        let render_db = db.clone();
+        let id = task.id.clone();
+        let Ok(Ok(art)) = crate::blocking::run(move || {
+            crate::plugin_host::generate_procedural_art(&render_db, id, 128, None)
+        })
+        .await
+        else {
+            return;
         };
         let state = self.clone();
-        // Take the same cache-before-SQLite lock order used by persist_tasks/merge_remote_tasks.
-        // The generated bytes remain unreferenced until the task's update wins.
-        let committed = crate::blocking::run(move || {
-            let mut tasks = state.inner.tasks.write().ok()?;
-            let mut current = tasks.get(&task.id)?;
-            let notes = state.inner.runtime.naming.lock().ok()?;
-            if notes.get(&task.id)?.art_generation != generation
-                || current.title != task.title
-                || current.project != task.project
-                || current.title_pinned != task.title_pinned
-                || current.facets.get("session-art") != task.facets.get("session-art")
-            {
-                return None;
-            }
-            let facet = art.store(&db, current.facets.get("session-art")).ok()?;
-            current.facets.insert("session-art".into(), facet);
-            tasks.upsert(current.clone());
-            drop(notes);
-            drop(tasks);
-            state.publish_if_present(current);
-            Some(())
-        })
-        .await;
-        if !matches!(committed, Ok(Some(()))) {
-            return;
-        }
-        if let Err(error) = self.persist_tasks().await {
+        let committed =
+            crate::blocking::run(move || state.commit_art(&db, &task, generation, art)).await;
+        if matches!(committed, Ok(Some(())))
+            && let Err(error) = self.persist_tasks().await
+        {
             eprintln!("vapord: session art persistence failed: {error}");
         }
+    }
+
+    fn commit_art(
+        &self,
+        db: &vapor_store::VaporStore,
+        task: &TaskRecord,
+        generation: u64,
+        art: crate::plugin_host::GeneratedArt,
+    ) -> Option<()> {
+        // Use the cache-before-SQLite lock order of persist_tasks and merge_remote_tasks.
+        let mut tasks = self.inner.tasks.write().ok()?;
+        let mut current = tasks.get(&task.id)?;
+        let notes = self.inner.runtime.naming.lock().ok()?;
+        if notes.get(&task.id)?.art_generation != generation
+            || current.facets.get("session-art") != task.facets.get("session-art")
+        {
+            return None;
+        }
+        let facet = art.store(db, current.facets.get("session-art")).ok()?;
+        current.facets.insert("session-art".into(), facet);
+        tasks.upsert(current.clone());
+        drop(notes);
+        drop(tasks);
+        self.publish_if_present(current);
+        Some(())
     }
 
     /// Gives a dispatched task's Rex pane a label that follows its title. Best effort, and
     /// only for panes the daemon made: a pane a person opened keeps the label they see.
     /// Window labels are left alone, since routing finds a task's group by them.
-    fn relabel_rex_block(&self, task: &TaskRecord) {
-        if task.origin != TaskOrigin::Dispatch
-            || task.rex_block.is_none()
-            || task.host_id.as_ref().is_some_and(|id| id != self.host_id())
-        {
+    pub(crate) async fn relabel_rex_block(&self, task: &TaskRecord) {
+        let owned = |record: &TaskRecord| {
+            record.origin == TaskOrigin::Dispatch
+                && record
+                    .host_id
+                    .as_ref()
+                    .is_none_or(|id| id == self.host_id())
+        };
+        if !owned(task) || task.rex_block.is_none() {
             return;
         }
-        if tokio::runtime::Handle::try_current().is_err() {
+        let _guard = self.inner.runtime.relabel_lock.lock().await;
+        let Some(latest) = self.get_task(&task.id).filter(&owned) else {
             return;
-        }
+        };
+        let Some(block_id) = latest.rex_block.clone() else {
+            return;
+        };
+        let Ok(slug) = self.checked_name_text(make_pane_slug(&latest.title)).await else {
+            return;
+        };
         let state = self.clone();
-        let task_id = task.id.clone();
-        spawn_background(async move {
-            let _guard = state.inner.runtime.relabel_lock.lock().await;
-            let Some(latest) = state.get_task(&task_id) else {
-                return;
+        let rex = Arc::clone(&self.inner.rex_client);
+        let _ = crate::blocking::run(move || {
+            // The registry read, blocking worker, or Rex lookup may have yielded to
+            // a newer title, ownership change, removal or replacement of this pane.
+            let current = || {
+                state.get_task(&latest.id).is_some_and(|now| {
+                    now.origin == latest.origin
+                        && now.host_id == latest.host_id
+                        && now.title == latest.title
+                        && now.rex_session == latest.rex_session
+                        && now.rex_window == latest.rex_window
+                        && now.rex_block == latest.rex_block
+                })
             };
-            let Some(block_id) = latest.rex_block.clone() else {
+            if !current() {
                 return;
-            };
-            let slug = make_pane_slug(&latest.title);
-            let rex = Arc::clone(&state.inner.rex_client);
-            let _ = crate::blocking::run(move || {
-                if !latest.rex_session.is_empty()
-                    && rex
-                        .rename_block(&latest.rex_session, &block_id, &slug)
-                        .is_ok()
-                {
-                    return;
-                }
-                let sessions = rex.list_sessions().unwrap_or_default();
-                let target = locate_focus_target(
-                    &sessions,
-                    &latest.rex_session,
-                    latest.rex_window.as_deref(),
-                    Some(block_id.as_str()),
-                );
-                if let (Some(session), Some(block)) = (target.session_id, target.block_id) {
-                    let _ = rex.rename_block(&session, &block, &slug);
-                }
-            })
-            .await;
-        });
+            }
+            if !latest.rex_session.is_empty()
+                && rex
+                    .rename_block(&latest.rex_session, &block_id, &slug)
+                    .is_ok()
+            {
+                return;
+            }
+            let sessions = rex.list_sessions().unwrap_or_default();
+            let target = locate_focus_target(
+                &sessions,
+                &latest.rex_session,
+                latest.rex_window.as_deref(),
+                Some(block_id.as_str()),
+            );
+            if let (Some(session), Some(block)) = (target.session_id, target.block_id)
+                && current()
+            {
+                let _ = rex.rename_block(&session, &block, &slug);
+            }
+        })
+        .await;
     }
 
     /// Pins `title` as the task's name, or with `None` (or a blank title) unpins it and
@@ -1772,7 +1963,6 @@ impl DaemonState {
         id: &str,
         title: Option<&str>,
     ) -> io::Result<Option<TaskRecord>> {
-        let pinned = title.and_then(tidy_title);
         let Some(task) = self.get_task(id) else {
             return Ok(None);
         };
@@ -1787,20 +1977,21 @@ impl DaemonState {
             note.rename_epoch = note.rename_epoch.wrapping_add(1);
             note.rename_epoch
         };
+        let pinned = match title {
+            Some(text) if self.connections_on() => self.checked_tidy_name(text.to_owned()).await?,
+            _ => title.and_then(tidy_title),
+        };
         let answer = match &pinned {
             Some(title) => NameTaskOutput {
                 title: Some(title.clone()),
-                use_local_icon: true,
                 ..Default::default()
             },
             None => {
                 let mut unpinned = task.clone();
                 unpinned.title_pinned = false;
-                self.propose_task_name(&unpinned, "unpinned").await
+                self.propose_task_name(&unpinned, "unpinned").await?
             }
         };
-        let generate_art =
-            (!answer.facets.contains_key("session-art")).then_some(answer.use_local_icon);
         let renamed = {
             let mut store = self
                 .inner
@@ -1810,20 +2001,20 @@ impl DaemonState {
             let Some(mut current) = store.get(id) else {
                 return Ok(None);
             };
-            if pinned.is_none() {
-                let latest_epoch = self
-                    .inner
-                    .runtime
-                    .naming
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get(id)
-                    .map(|n| n.rename_epoch);
-                if latest_epoch != Some(epoch) {
-                    return Ok(Some(current));
-                }
+            let latest_epoch = self
+                .inner
+                .runtime
+                .naming
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(id)
+                .map(|n| n.rename_epoch);
+            if latest_epoch != Some(epoch) {
+                return Ok(Some(current));
             }
-            current.title = answer.title.unwrap_or_else(|| base_title(&task));
+            if let Some(title) = answer.title {
+                current.title = title;
+            }
             current.facets.extend(answer.facets);
             current.title_pinned = pinned.is_some();
             current.updated_at_secs = Self::now_secs();
@@ -1834,7 +2025,8 @@ impl DaemonState {
         // The rename was written. If the record was removed since, only the publish and
         // the follow-up work are skipped; the caller still gets the record as written.
         if self.publish_if_present(renamed.clone()) {
-            self.after_rename(renamed.clone(), generate_art, true).await;
+            let needs_art = !renamed.facets.contains_key("session-art");
+            self.after_rename(renamed.clone(), needs_art, true).await;
         }
         Ok(Some(renamed))
     }
@@ -2040,6 +2232,39 @@ impl DaemonState {
         self.dispatch_with_run(req, None).await
     }
 
+    pub(crate) async fn dispatch_routed(
+        &self,
+        req: vapor_proto::dispatch::RoutedDispatchRequest,
+    ) -> Result<DispatchResponse, DispatchError> {
+        let choice = req.route.choice;
+        let dispatch = DispatchRequest {
+            prompt: req.prompt,
+            project: req.project,
+            host_id: req.host_id,
+            cwd: req.cwd,
+            provider: None,
+        };
+        let selection = (choice != vapor_proto::dispatch::ModelChoice::Auto).then_some(choice);
+        self.dispatch_checked(dispatch, None, None, None, selection)
+            .await
+    }
+
+    pub(crate) async fn dispatch_forum(
+        &self,
+        id: &str,
+        confirmed: vapor_proto::ForumDispatchRequest,
+    ) -> Result<DispatchResponse, DispatchError> {
+        let req = DispatchRequest {
+            prompt: format!("The person asked for this in Forum: run `vapor forum show post/{id}`"),
+            host_id: Some(confirmed.host_id.clone()),
+            cwd: Some(confirmed.cwd.clone()),
+            project: Some(confirmed.project.clone()),
+            provider: None,
+        };
+        self.dispatch_checked(req, None, None, Some(&confirmed), None)
+            .await
+    }
+
     pub(crate) async fn dispatch_with_run(
         &self,
         req: DispatchRequest,
@@ -2065,6 +2290,21 @@ impl DaemonState {
         )>,
         keyed: Option<&Keyed>,
     ) -> Result<DispatchResponse, DispatchError> {
+        self.dispatch_checked(req, mission, keyed, None, None).await
+    }
+
+    async fn dispatch_checked(
+        &self,
+        req: DispatchRequest,
+        mission: Option<(
+            &vapor_proto::missions::MissionRun,
+            vapor_proto::missions::WorkClass,
+            Option<&crate::scoped_settings::Snapshot>,
+        )>,
+        keyed: Option<&Keyed>,
+        forum: Option<&vapor_proto::ForumDispatchRequest>,
+        selection: Option<vapor_proto::dispatch::ModelChoice>,
+    ) -> Result<DispatchResponse, DispatchError> {
         if req
             .host_id
             .as_ref()
@@ -2074,8 +2314,10 @@ impl DaemonState {
                 "dispatch targets a different host".to_string(),
             ));
         }
-        let prompt = req.prompt.trim().to_string();
-        let (_at_project, prompt_body) = extract_at_project(&prompt);
+        vapor_core::dispatch::check_direct_prompt(&req.prompt)
+            .map_err(DispatchError::BadRequest)?;
+        let prompt = req.prompt.trim();
+        let (_at_project, prompt_body) = extract_at_project(prompt);
         if prompt.is_empty() || prompt_body.trim().is_empty() {
             return Err(DispatchError::BadRequest(
                 "prompt must not be empty".to_string(),
@@ -2126,6 +2368,24 @@ impl DaemonState {
             crate::blocking::run(move || scan_src_git_repos(&home_for_scan, &host_for_scan))
                 .await
                 .unwrap_or_default();
+        if let Some(confirmed) = forum {
+            // The menu catalogue deduplicates names. Reject two places with the
+            // same name before that projection can discard one of them.
+            let name = &confirmed.project;
+            let ambiguous_scan = scanned.iter().any(|p| {
+                p.info.name.eq_ignore_ascii_case(name)
+                    && (p.info.name != *name || p.info.path != confirmed.cwd)
+            });
+            let ambiguous_session = rex_sessions.iter().any(|s| {
+                s.label.eq_ignore_ascii_case(name)
+                    && s.cwd.as_deref().is_some_and(|cwd| cwd != confirmed.cwd)
+            });
+            if ambiguous_scan || ambiguous_session {
+                return Err(DispatchError::BadRequest(
+                    "The project name resolves to more than one folder.".into(),
+                ));
+            }
+        }
         let known_projects = merge_projects_with_rex(scanned, &rex_sessions, &host_id);
 
         let fixed_route = keyed.is_some_and(|k| k.fixed_route);
@@ -2157,7 +2417,7 @@ impl DaemonState {
             }
         }
         let mut resolved = resolve_dispatch_with_config(
-            &prompt,
+            prompt,
             req.project.as_deref(),
             validated_cwd,
             req.provider,
@@ -2179,7 +2439,7 @@ impl DaemonState {
                 .await
         {
             resolved = resolve_dispatch_with_config(
-                &prompt,
+                prompt,
                 req.project.as_deref(),
                 validated_cwd,
                 req.provider,
@@ -2191,6 +2451,14 @@ impl DaemonState {
             );
         }
 
+        if self.connections_on() {
+            let source = resolved.intent.pane_label_input(prompt_body).to_owned();
+            let checked = self
+                .checked_name_text(source)
+                .await
+                .map_err(|error| DispatchError::Failed(error.to_string()))?;
+            resolved.plan.pane_label = resolved.intent.set_checked_pane_input(&checked).to_owned();
+        }
         let mut plan = resolved.plan;
         let mut provider = resolved.provider;
         let mut provider_pinned = resolved.provider_pinned;
@@ -2206,7 +2474,7 @@ impl DaemonState {
             let accounts = self.snapshot().await.accounts;
             let plugin_req = RouteDispatchPluginRequest {
                 action: "route_dispatch",
-                prompt: &prompt,
+                prompt,
                 explicit_project: req.project.as_deref(),
                 explicit_cwd: validated_cwd,
                 provider,
@@ -2233,6 +2501,13 @@ impl DaemonState {
                             "vapord: route_dispatch plugin '{plugin_name}' returned unavailable cwd; ignoring cwd override"
                         );
                         resp.cwd = None;
+                    }
+                    if let Some(label) = resp.pane_label.take() {
+                        resp.pane_label = Some(
+                            self.checked_name_text(label)
+                                .await
+                                .map_err(|error| DispatchError::Failed(error.to_string()))?,
+                        );
                     }
                     let base_intent = resolved.intent.clone();
                     let target_bucket = resp
@@ -2272,6 +2547,27 @@ impl DaemonState {
                 None => {}
             }
         }
+        if let Some(confirmed) = forum {
+            let matches = known_projects.iter().any(|p| {
+                p.host_id.as_ref() == Some(&confirmed.host_id)
+                    && p.name == confirmed.project
+                    && p.path == confirmed.cwd
+            });
+            if !matches
+                || !Path::new(&confirmed.cwd).is_absolute()
+                || plan.project != confirmed.project
+                || plan.cwd != confirmed.cwd
+            {
+                return Err(DispatchError::BadRequest(
+                    "The project folder or its routing has changed.".into(),
+                ));
+            }
+        }
+        // Formatting or an override can assemble a fresh match across punctuation.
+        plan.pane_label = self
+            .checked_name_text(plan.pane_label)
+            .await
+            .map_err(|error| DispatchError::Failed(error.to_string()))?;
         let now = Self::now_secs();
         let task_id = match (mission, keyed) {
             (Some((run, _, _)), _) => run.id.clone(),
@@ -2291,30 +2587,57 @@ impl DaemonState {
             );
         }
 
-        // A mission's launch read the model route's family orders; any other dispatch
-        // read placement.
+        // A classified dispatch uses the same version for placement and the wrapper's
+        // model order. An explicitly pinned provider uses placement alone.
         let settings_record = match (mission, &scoped) {
             (Some((_, _, Some(read))), _) => {
                 Some(read.record(&[vapor_core::settings::CLASS_ORDERS_KEY]))
             }
-            (None, Some(read)) => Some(read.record(&vapor_core::settings::PLACEMENT_KEYS)),
+            (None, Some(read)) => {
+                let mut keys = vapor_core::settings::PLACEMENT_KEYS.to_vec();
+                if !provider_pinned || selection.is_some() {
+                    keys.push(vapor_core::settings::CLASS_ORDERS_KEY);
+                }
+                Some(read.record(&keys))
+            }
             _ => None,
         };
         if let Some(record) = settings_record {
             facets.insert(crate::scoped_settings::SETTINGS_FACET.into(), record);
         }
 
-        if mission.is_none() && !provider_pinned {
-            let work_class = vapor_core::mission_routing::classify(&prompt);
-            facets.insert(
-                "vapor.routing".into(),
-                serde_json::json!({"work_class":work_class}),
-            );
+        if mission.is_none() && (!provider_pinned || selection.is_some()) {
+            let work_class = vapor_core::mission_routing::classify(prompt);
+            let mut routing = serde_json::json!({"work_class":work_class});
+            if let Some(choice) = selection {
+                let (order, initial_provider) = crate::model_dispatch::admit(
+                    self,
+                    PathBuf::from(&plan.cwd),
+                    work_class,
+                    choice,
+                    provider_pinned.then_some(provider),
+                    scoped.as_deref(),
+                )
+                .await?;
+                provider = initial_provider;
+                routing["choice"] = serde_json::json!(choice);
+                routing["family_order"] = serde_json::json!(order);
+            }
+            facets.insert("vapor.routing".into(), routing);
         }
 
+        let rex_for_spawn = Arc::clone(&self.inner.rex_client);
+        let rex_for_spawn = if selection.is_some() {
+            crate::blocking::run(move || rex_for_spawn.for_selected_model())
+                .await
+                .map_err(|_| DispatchError::Failed("Could not check the session wrapper.".into()))?
+                .map_err(DispatchError::BadRequest)?
+        } else {
+            rex_for_spawn
+        };
         let initial_record = TaskRecord {
             id: task_id.clone(),
-            prompt,
+            prompt: req.prompt,
             title: plan.pane_label.clone(),
             provider,
             cwd: plan.cwd.clone(),
@@ -2358,7 +2681,7 @@ impl DaemonState {
             // The store's transaction runs on the blocking pool, never on this
             // worker.
             let (record, initial) = (Arc::clone(&keyed.record), initial_record.clone());
-            let written = crate::blocking::run(move || record(&initial))
+            let written = crate::blocking::run(move || record(&initial, &known_projects))
                 .await
                 .map_err(|e| DispatchError::Failed(format!("writing the record failed: {e}")))?;
             if !written.map_err(DispatchError::Failed)? {
@@ -2381,12 +2704,9 @@ impl DaemonState {
                 DispatchError::Failed(format!("cannot save task before Rex launch: {error}"))
             })?;
         }
-        let rex_for_spawn = Arc::clone(&self.inner.rex_client);
         let plan_for_spawn = plan.clone();
         let task_id_for_spawn = task_id.clone();
-        let native_resume = keyed
-            .and_then(|keyed| keyed.facets.get(vapor_proto::RESUME_FACET))
-            .is_some_and(|resume| resume.get("from") == resume.get("id"));
+        let native_resume = initial_record.resumes_native_conversation();
         let spawn_result = crate::blocking::run(move || {
             if native_resume {
                 rex_for_spawn.spawn_resumed_task(&plan_for_spawn, &task_id_for_spawn)
@@ -2420,6 +2740,9 @@ impl DaemonState {
                     let mut store = self.inner.tasks.write().map_err(|_| {
                         DispatchError::Failed("task store lock poisoned".to_string())
                     })?;
+                    store
+                        .allow_pane_registration(spawned.block_id.as_deref(), Some(&task_id))
+                        .map_err(|e| DispatchError::Failed(e.to_string()))?;
                     let mut rec = store.get(&task_id).unwrap_or(initial_record);
                     rec.rex_session = spawned.session_id;
                     if spawned.window_id.is_some() {
@@ -2432,8 +2755,12 @@ impl DaemonState {
                     store.upsert(rec.clone());
                     rec
                 };
-                if let Err(err) = self.persist_tasks().await {
-                    eprintln!("vapord: failed to persist vapor.db after dispatch: {err}");
+                match self.persist_tasks().await {
+                    Ok(()) if native_resume => self.restore_native_resume_label(&updated),
+                    Ok(()) => {}
+                    Err(err) => {
+                        eprintln!("vapord: failed to persist vapor.db after dispatch: {err}")
+                    }
                 }
                 self.publish_if_present(updated.clone());
                 Ok(DispatchResponse { task: updated })
@@ -2615,6 +2942,9 @@ impl DaemonState {
                 .tasks
                 .write()
                 .map_err(|_| io::Error::other("task store lock poisoned"))?;
+            if req.host_id.as_ref().is_none_or(|h| h == self.host_id()) {
+                store.allow_pane_registration(req.rex_block.as_deref(), Some(id))?;
+            }
             store.attach(id, &req, Some(&self.inner.host_id), active_tier, now)
         };
 
@@ -2638,13 +2968,35 @@ impl DaemonState {
                 .find(|l| l.session_id == req.session_id)
                 .map(|l| l.tier)
         };
-        let task = {
+        let task = loop {
+            let title = self
+                .inner
+                .tasks
+                .read()
+                .map_err(|_| io::Error::other("task store lock poisoned"))?
+                .adoption_title(&req);
+            let checked = self.checked_name_text(title.clone()).await?;
             let mut store = self
                 .inner
                 .tasks
                 .write()
                 .map_err(|_| io::Error::other("task store lock poisoned"))?;
-            store.adopt(&req, Some(self.inner.host_id.clone()), active_tier, now)
+            // A rename or re-adoption while checking must keep its current title.
+            if store.adoption_title(&req) == title {
+                if req.host_id.as_ref().is_none_or(|h| h == self.host_id())
+                    && !store.controlling_panes.is_empty()
+                {
+                    let prior = store.id_for_session(&req.session_id.0);
+                    store.allow_pane_registration(req.rex_block.as_deref(), prior.as_deref())?;
+                }
+                break store.adopt_with_title(
+                    &req,
+                    Some(self.inner.host_id.clone()),
+                    active_tier,
+                    now,
+                    checked,
+                );
+            }
         };
         self.persist_tasks().await?;
         self.publish_if_present(task.clone());
@@ -2774,7 +3126,7 @@ impl DaemonState {
         });
         let record: RecordKeyed = {
             let (state, cwd) = (self.clone(), lost.cwd.clone());
-            Arc::new(move |task: &TaskRecord| {
+            Arc::new(move |task: &TaskRecord, _| {
                 // The conversation lives under its folder and runs on Claude: a launch
                 // anywhere else could not find it.
                 if task.cwd != cwd || task.provider != ProviderKind::Claude {
@@ -2822,6 +3174,91 @@ impl DaemonState {
         self.settle_resumed(&lost, resumed).await
     }
 
+    /// Checks Rex for a native resume whose launch reply was lost. The wrapper
+    /// registers before starting Claude, so retiring a missing launch also
+    /// fences off a wrapper that starts after this lookup.
+    async fn reconcile_native_resume(
+        &self,
+        pending: &TaskRecord,
+    ) -> Result<Option<TaskRecord>, DispatchError> {
+        let rex = Arc::clone(&self.inner.rex_client);
+        let id = pending.id.clone();
+        let old_pane = pending
+            .rex_block
+            .clone()
+            .map(|block| crate::RexSpawnResult {
+                session_id: pending.rex_session.clone(),
+                window_id: pending.rex_window.clone(),
+                block_id: Some(block),
+            });
+        let receipt = crate::blocking::run(move || -> Result<_, String> {
+            let pane = match old_pane {
+                Some(pane) => Some(pane),
+                None => rex.find_unconfirmed_resume(&id)?,
+            };
+            if let Some(pane) = &pane
+                && let Some(block) = &pane.block_id
+                && (rex.block_exists(block)? == Some(false)
+                    || rex.block_process(&pane.session_id, block)?
+                        == Some(crate::rex_client::BlockProcess::Exited))
+            {
+                return Ok(None);
+            }
+            Ok(pane)
+        })
+        .await
+        .map_err(|error| DispatchError::Failed(error.to_string()))?
+        .map_err(DispatchError::Failed)?;
+        let Some(receipt) = receipt else {
+            self.task_launch_failed(pending.id.clone())
+                .await
+                .map_err(|error| DispatchError::Failed(error.to_string()))?;
+            return Ok(self
+                .get_task(&pending.id)
+                .filter(|task| task.state != TaskState::Failed));
+        };
+        let saved = {
+            let mut tasks = self
+                .inner
+                .tasks
+                .write()
+                .map_err(|_| DispatchError::Failed("task store lock poisoned".into()))?;
+            let Some(mut current) = tasks.get(&pending.id) else {
+                return Ok(None);
+            };
+            if current.state != TaskState::Launching
+                || current.session_id.is_some()
+                || current.rex_block.is_some()
+            {
+                return Ok((current.state != TaskState::Failed).then_some(current));
+            }
+            current.rex_session = receipt.session_id;
+            current.rex_window = receipt.window_id;
+            current.rex_block = receipt.block_id;
+            current.updated_at_secs = Self::now_secs();
+            tasks.upsert(current.clone());
+            current
+        };
+        self.persist_tasks()
+            .await
+            .map_err(|error| DispatchError::Failed(error.to_string()))?;
+        self.publish_if_present(saved.clone());
+        self.restore_native_resume_label(&saved);
+        Ok(Some(saved))
+    }
+
+    // Once the pane is recorded, replace its lookup label with the task title.
+    fn restore_native_resume_label(&self, task: &TaskRecord) {
+        if let Some(block) = task.rex_block.clone() {
+            let (session, title) = (task.rex_session.clone(), task.title.clone());
+            let rex = Arc::clone(&self.inner.rex_client);
+            crate::spawn_background(async move {
+                let _ =
+                    crate::blocking::run(move || rex.rename_block(&session, &block, &title)).await;
+            });
+        }
+    }
+
     /// Opens a new session, in its own Rex pane, that resumes Claude conversation `id`
     /// started outside Vapor: the newest copy any Claude profile keeps, in the folder its
     /// transcript last recorded, on whichever Claude harness leases. `Ok(None)` when no
@@ -2835,15 +3272,21 @@ impl DaemonState {
         let _resume = self.inner.runtime.conversation_resume_lock.lock().await;
         let tasks = self.list_tasks();
         if let Some(open) = tasks.iter().find(|t| runs_conversation(t, id)) {
-            if open.state == TaskState::Launching
-                && open.rex_block.is_none()
-                && open.session_id.is_none()
-            {
-                return Err(DispatchError::BadRequest(
-                    "Rex has not confirmed the earlier launch of this conversation".into(),
-                ));
+            if open.state == TaskState::Launching && open.session_id.is_none() {
+                if open.resumes_native_conversation() {
+                    if let Some(reconciled) = self.reconcile_native_resume(open).await? {
+                        return Ok(Some(reconciled));
+                    }
+                } else if open.rex_block.is_none() {
+                    return Err(DispatchError::BadRequest(
+                        "Rex has not confirmed the earlier launch of this conversation".into(),
+                    ));
+                } else {
+                    return Ok(Some(open.clone()));
+                }
+            } else {
+                return Ok(Some(open.clone()));
             }
-            return Ok(Some(open.clone()));
         }
         if let Some(lost) = tasks
             .iter()
@@ -2889,7 +3332,7 @@ impl DaemonState {
         });
         let record: RecordKeyed = {
             let (state, cwd) = (self.clone(), found.cwd.clone());
-            Arc::new(move |task: &TaskRecord| {
+            Arc::new(move |task: &TaskRecord, _| {
                 if task.cwd != cwd || task.provider != ProviderKind::Claude {
                     return Err(format!(
                         "the resumed session would open in {} on {}, not {cwd} on Claude",
@@ -2993,6 +3436,36 @@ impl DaemonState {
         Ok(resumed)
     }
 
+    fn reserve_pane_control(
+        &self,
+        expected: &TaskRecord,
+        archive: bool,
+        allow: impl FnOnce(&TaskRecord) -> bool,
+    ) -> Result<PaneControl, TaskControlError> {
+        let mut tasks =
+            self.inner.tasks.write().map_err(|_| {
+                TaskControlError::Store(io::Error::other("task store lock poisoned"))
+            })?;
+        let block = expected.rex_block.as_ref().ok_or_else(changed_pane)?;
+        if !tasks
+            .current_pane_owner(expected, self.host_id())
+            .is_some_and(allow)
+            || (archive && tasks.archiving_sessions.contains(&expected.id))
+            || !tasks.controlling_panes.insert(block.clone())
+        {
+            return Err(changed_pane());
+        }
+        let archive_task = archive.then(|| expected.id.clone());
+        if let Some(id) = &archive_task {
+            tasks.archiving_sessions.insert(id.clone());
+        }
+        Ok(PaneControl {
+            archive_task,
+            store: self.inner.tasks.clone(),
+            block: Some(block.clone()),
+        })
+    }
+
     /// Closes a session's pane in Rex and lists the session as closed. A working session is
     /// stopped first, never closed out from under itself. A session that already ended
     /// only has its leftover pane closed. `Ok(None)` when there is no such task.
@@ -3008,6 +3481,16 @@ impl DaemonState {
         let Some(task) = self.get_task(id) else {
             return Ok(None);
         };
+        self.close_selected(task, expected_updated_at, false).await
+    }
+
+    async fn close_selected(
+        &self,
+        task: TaskRecord,
+        expected_updated_at: Option<u64>,
+        verify_archive: bool,
+    ) -> Result<Option<TaskRecord>, TaskControlError> {
+        let id = task.id.as_str();
         if expected_updated_at.is_some_and(|seen| seen != task.updated_at_secs) {
             return Err(TaskControlError::Conflict(
                 "this session changed since it was shown: look again before closing it".into(),
@@ -3038,39 +3521,62 @@ impl DaemonState {
                 "this session runs in a terminal outside Rex: close it there".into(),
             ));
         };
-        // Last look before acting: a session that started working again stays open.
-        let latest = self
-            .get_task(id)
-            .ok_or_else(|| TaskControlError::Conflict("this session is no longer listed".into()))?;
-        if latest.updated_at_secs != task.updated_at_secs
-            || !matches!(latest.state, TaskState::Idle | TaskState::Waiting)
-        {
-            return Err(TaskControlError::Conflict(
-                "this session changed since it was shown: look again before closing it".into(),
-            ));
-        }
-        {
-            {
-                let rex = Arc::clone(&self.inner.rex_client);
-                // Block ids are unique across Rex, so no session scope: a stale session
-                // would make Rex answer "not found" for a pane that is still open.
-                crate::blocking::run(move || match rex.close_block("", &block) {
-                    Err(err) if block_missing_error(&err) => Ok(()),
-                    other => other,
-                })
-                .await
-                .map_err(|e| TaskControlError::Rex(format!("closing the pane failed: {e}")))?
-                .map_err(TaskControlError::Rex)?;
+        let state = self.clone();
+        let expected = task.clone();
+        let _control = crate::blocking::run(move || {
+            let control = state.reserve_pane_control(&expected, verify_archive, |now| {
+                now.updated_at_secs == expected.updated_at_secs
+                    && matches!(now.state, TaskState::Idle | TaskState::Waiting)
+            })?;
+            if verify_archive {
+                state.check_archive_questions(&expected)?;
+                // A previous close may have reached Rex before the wire broke.
+                // A definite absence is enough to finish without a second close.
+                if state.archive_pane_gone(&block)? {
+                    return Ok(control);
+                }
+                state.check_archive_owner(&expected, &block, |now| {
+                    matches!(now.state, TaskState::Idle | TaskState::Waiting)
+                        && now.updated_at_secs == expected.updated_at_secs
+                        && now.attention.is_none()
+                })?;
             }
-        }
-        let closed = self
-            .inner
-            .tasks
-            .write()
-            .map_err(|_| TaskControlError::Store(io::Error::other("task store lock poisoned")))?
-            .close(id, CLOSED_FROM_VAPOR, Self::now_secs());
-        let Some(closed) = closed else {
-            return Ok(self.get_task(id));
+            // Block ids are unique across Rex, including when its session was renamed.
+            match state.inner.rex_client.close_block("", &block) {
+                Err(err) if block_missing_error(&err) => Ok(()),
+                other => other.map_err(TaskControlError::Rex),
+            }?;
+            if verify_archive && !state.archive_pane_gone(&block)? {
+                return Err(TaskControlError::Conflict(
+                    "Rex has not confirmed that the pane closed. The session remains visible."
+                        .into(),
+                ));
+            }
+            Ok::<_, TaskControlError>(control)
+        })
+        .await
+        .map_err(|e| TaskControlError::Rex(format!("closing the pane failed: {e}")))??;
+        let closed = {
+            let mut tasks = self.inner.tasks.write().map_err(|_| {
+                TaskControlError::Store(io::Error::other("task store lock poisoned"))
+            })?;
+            let now = tasks
+                .current_pane_owner(&task, self.host_id())
+                .ok_or_else(changed_pane)?;
+            // Rex could have answered after the task attached to a new wrapper,
+            // or after the reaper already observed this pane's close.
+            if matches!(now.state, TaskState::Exited | TaskState::Failed) {
+                return Ok(Some(now.clone()));
+            }
+            if !matches!(now.state, TaskState::Idle | TaskState::Waiting)
+                || (verify_archive
+                    && (now.attention.is_some() || now.updated_at_secs != task.updated_at_secs))
+            {
+                return Err(changed_pane());
+            }
+            tasks
+                .close(id, CLOSED_FROM_VAPOR, Self::now_secs())
+                .ok_or_else(changed_pane)?
         };
         self.publish_if_present(closed.clone());
         self.persist_tasks()
@@ -3085,6 +3591,14 @@ impl DaemonState {
         let Some(task) = self.get_task(id) else {
             return Ok(None);
         };
+        self.stop_selected(task, false).await
+    }
+
+    async fn stop_selected(
+        &self,
+        task: TaskRecord,
+        verify_archive: bool,
+    ) -> Result<Option<TaskRecord>, TaskControlError> {
         if task.host_id.as_ref().is_some_and(|h| h != self.host_id()) {
             return Err(TaskControlError::Conflict(
                 "stop this session on its owning host".into(),
@@ -3100,17 +3614,32 @@ impl DaemonState {
                 "this session runs in a terminal outside Rex: stop it there".into(),
             ));
         };
-        let rex = Arc::clone(&self.inner.rex_client);
-        crate::blocking::run(move || rex.send_key("", &block, "escape"))
-            .await
-            .map_err(|e| TaskControlError::Rex(format!("stopping the session failed: {e}")))?
-            .map_err(|err| {
-                TaskControlError::Rex(if block_missing_error(&err) {
-                    "that session's pane is no longer open in Rex".into()
-                } else {
-                    err
-                })
+        let state = self.clone();
+        let expected = task.clone();
+        crate::blocking::run(move || {
+            let _control = state.reserve_pane_control(&expected, false, |now| {
+                matches!(now.state, TaskState::Launching | TaskState::Working)
             })?;
+            if verify_archive {
+                state.check_archive_owner(&expected, &block, |now| {
+                    now.updated_at_secs == expected.updated_at_secs
+                        && matches!(now.state, TaskState::Launching | TaskState::Working)
+                })?;
+            }
+            state
+                .inner
+                .rex_client
+                .send_key("", &block, "escape")
+                .map_err(|err| {
+                    TaskControlError::Rex(if block_missing_error(&err) {
+                        "that session's pane is no longer open in Rex".into()
+                    } else {
+                        err
+                    })
+                })
+        })
+        .await
+        .map_err(|e| TaskControlError::Rex(format!("stopping the session failed: {e}")))??;
         Ok(Some(task))
     }
 
@@ -3621,6 +4150,10 @@ impl DaemonState {
 
     pub(crate) fn runtime_scoped(&self) -> &crate::scoped_settings::ScopedNotes {
         &self.inner.runtime.scoped
+    }
+
+    pub(crate) fn runtime_connections(&self) -> &crate::connections::ConnectionNotes {
+        &self.inner.runtime.connections
     }
 
     pub(crate) fn auto_claim_flag(&self) -> &std::sync::atomic::AtomicBool {
@@ -4995,6 +5528,26 @@ fn cap_listed_projects(mut projects: Vec<ProjectInfo>) -> Vec<ProjectInfo> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_name_retry_coalesces_new_signals_and_cannot_outlive_a_pin_or_task() {
+        let mut note = NamingNote::default();
+        let timer = note.queue_retry((0, 0), "created").unwrap();
+        note.auto_generation = 1;
+        assert!(note.queue_retry((0, 1), "terminal_title").is_none());
+        // A late failure from the first request must not replace the newer reason.
+        assert!(note.queue_retry((0, 0), "created").is_none());
+        assert_eq!(note.take_retry(&timer), Some("terminal_title"));
+
+        let old = note.queue_retry((0, 1), "idle").unwrap();
+        note.rename_epoch = 1;
+        assert_eq!(note.take_retry(&old), None);
+
+        let mut replacement = NamingNote::default();
+        let current = replacement.queue_retry((0, 0), "created").unwrap();
+        assert_eq!(replacement.take_retry(&old), None);
+        assert_eq!(replacement.take_retry(&current), Some("created"));
+    }
+
     #[tokio::test]
     async fn managed_directory_label_is_private_across_import_snapshot_probe_and_events() {
         use axum::{
@@ -5427,19 +5980,21 @@ mod tests {
         assert!(!started_after_task(u64::MAX, 0, now));
     }
 
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn delayed_icon_preserves_a_newer_session_facet_without_storing_stale_bytes() {
-        use axum::{Json, Router, routing::post};
-        use base64::Engine;
-        use tokio::sync::Notify;
-        let root = std::path::Path::new("/tmp").join(format!("vapor-art-{}", std::process::id()));
-        std::fs::create_dir(&root).unwrap();
-        let socket_dir = root.join(".local/state/vapor");
-        std::fs::create_dir_all(&socket_dir).unwrap();
-        let state = DaemonState::new(Default::default(), None, None).with_home_dir(root.clone());
-        let task:TaskRecord=serde_json::from_value(serde_json::json!({"id":"art","prompt":"fixture","title":"Example","provider":"codex","cwd":"project","project":"project","rex_session":"test","state":"working","headline":"Test","created_at_secs":1,"updated_at_secs":1})).unwrap();
-        state.inner.tasks.write().unwrap().upsert(task.clone());
+    #[test]
+    fn delayed_icon_preserves_a_newer_session_facet_without_storing_stale_bytes() {
+        let state = DaemonState::new(Default::default(), None, None);
+        let task: TaskRecord = serde_json::from_value(serde_json::json!({
+            "id":"art","prompt":"fixture","title":"Example","provider":"codex","cwd":"project",
+            "project":"project","rex_session":"test","state":"working","headline":"Test",
+            "created_at_secs":1,"updated_at_secs":1
+        }))
+        .unwrap();
+        let replacement = serde_json::json!({"fallback_glyph":"X","accent_hex":"#123456"});
+        let mut updated = task.clone();
+        updated
+            .facets
+            .insert("session-art".into(), replacement.clone());
+        state.inner.tasks.write().unwrap().upsert(updated);
         state
             .inner
             .runtime
@@ -5449,51 +6004,18 @@ mod tests {
             .entry(task.id.clone())
             .or_default()
             .art_generation = 1;
-        let started = Arc::new(Notify::new());
-        let resume = Arc::new(Notify::new());
-        let image =
-            vapor_app_core::generate_procedural_icon_png("stale fixture", None, 128).unwrap();
-        let result = serde_json::json!({"sha256":image.sha256,"width":128,"height":128,"generator":"delayed fixture","png_base64":base64::engine::general_purpose::STANDARD.encode(image.png_bytes)});
-        let (received, answered) = (started.clone(), resume.clone());
-        let service = Router::new().route(
-            "/v1/ml/icon",
-            post(move || async move {
-                received.notify_one();
-                answered.notified().await;
-                Json(result)
-            }),
-        );
-        let listener = tokio::net::UnixListener::bind(socket_dir.join("ml.sock")).unwrap();
-        let server = tokio::spawn(async move { axum::serve(listener, service).await.unwrap() });
-        let pending_state = state.clone();
-        let original = task.clone();
-        let pending =
-            tokio::spawn(async move { pending_state.update_art(original, true, 1).await });
-        tokio::time::timeout(Duration::from_secs(5), started.notified())
-            .await
-            .unwrap();
-        let replacement = serde_json::json!({"fallback_glyph":"X","accent_hex":"#123456"});
-        let mut updated = task.clone();
-        updated
-            .facets
-            .insert("session-art".into(), replacement.clone());
-        state.inner.tasks.write().unwrap().upsert(updated);
-        resume.notify_one();
-        pending.await.unwrap();
+        let image = vapor_app_core::generate_procedural_icon_png(&task.id, None, 128).unwrap();
+        let db = state.vapor_store().unwrap();
+        let art = crate::plugin_host::GeneratedArt {
+            data: image.png_bytes,
+            facet: serde_json::json!({"generator":"procedural"}),
+        };
+        assert!(state.commit_art(&db, &task, 1, art).is_none());
         assert_eq!(
             state.get_task(&task.id).unwrap().facets["session-art"],
             replacement
         );
-        assert!(
-            state
-                .vapor_store()
-                .unwrap()
-                .get_blob(&image.sha256)
-                .unwrap()
-                .is_none()
-        );
-        server.abort();
-        std::fs::remove_dir_all(root).unwrap();
+        assert!(db.get_blob(&image.sha256).unwrap().is_none());
     }
 
     fn unique_test_dir(label: &str) -> PathBuf {

@@ -55,9 +55,13 @@ Every key and every leaf is named by its JSON pointer, in `set_by` and everywher
 
 An empty object is a leaf of its own, so `set_by` names a layer for it too. An unknown key, a value of the wrong type, and a key written at a scope that may not set it are returned as problems, each with its layer and JSON pointer. The resolver ignores that layer's value and keeps reading the others.
 
+## File admission
+
+The global `files.max_file_bytes` setting accepts 1 through 1,073,741,824 bytes and defaults to 1 GiB. File uploads use the verified global definition and check its version before committing. An oversize upload reports the size and cap. For an unfinished stream, the size is a lower bound.
+
 ## Settings that spend
 
-36 of the 43 keys are spend-bearing: a different value can cost more fuel or more subscription quota, or reach a provider that does. For each, the key table names which direction is wider, for example a higher effort, a lower threshold, a reordered model list, a different working folder, or approvals moving from `review` to `auto`. `wider` compares one key's values and fails closed: a value of the wrong type, a word it does not know, and a number it cannot compare are all wider.
+37 of the 44 keys are spend-bearing. A change can increase fuel, storage, or subscription quota usage, or reach a provider that does. For each, the key table names which direction is wider, for example a higher effort, a lower threshold, a reordered model list, a different working folder, or approvals moving from `review` to `auto`. `wider` compares one key's values and fails closed: a value of the wrong type, a word it does not know, and a number it cannot compare are all wider.
 
 `compare_definition` compares the resolved settings before and after a change to a mission's own definition (the mission and child layers) and marks each widening. `compare_start` does the same for the settings a rule passes when it starts a session, so the start arguments are judged exactly as the mission's own settings are. A key that the compared layers newly set counts as wider, unless the new value is the narrowest the key can take; a deadline set where there was none is narrower, since no deadline is the widest value.
 
@@ -77,7 +81,7 @@ With the switch on, each dispatch and each mission's model choice first carries 
 
 No retention applies yet: every version is kept, so while the switch carries the files, versions grow by one with each save that changes them. A later part adds retention.
 
-Two more limits hold until commands that write the definition exist. A version from another writer that cannot be read (its settings do not resolve to a placement or a family order) falls back to the files it replaced. And the session wrapper picks a mission's model, inside the harness the definition chose, from `mission-routing.json`; that choice must read the resolved orders, or a mission must fall back while another writer's version is the newest and its record must say so, before any such command ships.
+An unreadable version from another writer falls back to the files for a new dispatch. Once dispatch records a version, the session wrapper asks the local daemon for that version’s family orders at `GET /v1/routing/launch/{id}` and keeps them across login rotations. A missing recorded version stops launch. A session admitted without a settings record, and a wrapper running against a daemon from before this endpoint, use the preferences file.
 
 Placement reads `placement.buckets`, `placement.rules`, `placement.default_provider`, and `placement.max_panes_per_window`, and the mission model route reads `route.class_orders`, from the definition's resolved settings. Only the global layer applies: the seeding leaves the project sections and hook points at their defaults, and no mission has a definition yet. A test over a generated corpus of dispatches checks that both readings give the same bucket, Rex session, window, pane, and provider, and the same family order for every work class.
 

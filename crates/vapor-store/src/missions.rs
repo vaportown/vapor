@@ -29,6 +29,51 @@ pub struct StoredMissionRun {
     pub retry_count: u32,
     pub retry_at_secs: u64,
     pub actual_microfuel: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub price_basis: Option<String>,
+}
+
+/// Trail's measured charge and the catalog it used. Earlier Trail versions
+/// supplied only the charge, so that catalog remains unknown.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MeasuredFuel {
+    microfuel: i64,
+    price_basis: Option<String>,
+}
+
+impl MeasuredFuel {
+    /// Accept catalog identifiers as opaque, printable names across Trail versions.
+    pub fn new(microfuel: i64, price_basis: Option<String>) -> Result<Self, String> {
+        if microfuel < 0 {
+            return Err("negative Mission usage".into());
+        }
+        if price_basis.as_ref().is_some_and(|id| {
+            id.is_empty() || id.len() > 128 || !id.bytes().all(|b| b.is_ascii_graphic())
+        }) {
+            return Err("invalid Mission price basis".into());
+        }
+        Ok(Self {
+            microfuel,
+            price_basis,
+        })
+    }
+}
+
+pub(crate) fn migrate_price_basis(conn: &SqliteConn) -> Result<(), String> {
+    if conn
+        .query(
+            "SELECT 1 FROM pragma_table_info('mission_runs') WHERE name='price_basis'",
+            &[],
+        )?
+        .is_empty()
+    {
+        // Another host process may open the same store between the query and ALTER.
+        match conn.exec_batch("ALTER TABLE mission_runs ADD COLUMN price_basis TEXT CHECK(price_basis IS NULL OR actual IS NOT NULL)") {
+            Err(error) if error.contains("duplicate column") => {}
+            other => other?,
+        }
+    }
+    Ok(())
 }
 
 #[derive(Serialize, Deserialize)]
@@ -778,7 +823,14 @@ impl VaporStore {
                 return Err("Mission launch session ID already exists".into());
             }
             let stamp = guard.stamp(task.updated_at_secs.saturating_mul(1000))?;
-            super::write_task(conn, guard.fts5_enabled, stamp, task, 0)?;
+            super::write_task(
+                conn,
+                guard.fts5_enabled,
+                stamp,
+                task,
+                0,
+                guard.mission_shadow_host.as_deref(),
+            )?;
             conn.execute(
                 "UPDATE mission_runs SET launch_claimed=1,retry_at=0,retry_count=0 WHERE id=?1",
                 &[id.into()],
@@ -804,7 +856,7 @@ fn page_limit(limit: usize) -> Result<SqlVal, String> {
     Ok((limit as i64).into())
 }
 
-const RUN_COLS: &str = "id,mission_id,reserve,started,launch_claimed,checkpoint,settled,actual,brief_generation,admission,retry_count,retry_at";
+const RUN_COLS: &str = "id,mission_id,reserve,started,launch_claimed,checkpoint,settled,actual,brief_generation,admission,retry_count,retry_at,price_basis";
 fn run_value(row: &SqlRow) -> Result<StoredMissionRun, String> {
     let actual = row.0.get(7).and_then(SqlVal::as_i64);
     Ok(StoredMissionRun {
@@ -821,6 +873,7 @@ fn run_value(row: &SqlRow) -> Result<StoredMissionRun, String> {
         checkpoint: row.get_opt_string(5).map(|s| decode(&s)).transpose()?,
         estimated_settlement: row.get_i64(6) != 0 && actual.is_none(),
         actual_microfuel: actual,
+        price_basis: row.get_opt_string(12),
     })
 }
 fn run_row(db: &SqliteConn, host: &str, id: &str) -> Result<Option<SqlRow>, String> {
@@ -1104,9 +1157,23 @@ impl VaporStore {
         actual_microfuel: Option<i64>,
         now: u64,
     ) -> Result<Mission, String> {
-        if actual_microfuel.is_some_and(|v| v < 0) {
-            return Err("negative Mission usage".into());
-        }
+        let receipt = actual_microfuel
+            .map(|value| MeasuredFuel::new(value, None))
+            .transpose()?;
+        self.mission_settle_receipt(host, id, receipt, now)
+    }
+
+    /// Keep the catalog supplied by the receipt that first settled the measured charge.
+    // spec[impl fuel.price.basis]
+    pub fn mission_settle_receipt(
+        &self,
+        host: &str,
+        id: &str,
+        receipt: Option<MeasuredFuel>,
+        now: u64,
+    ) -> Result<Mission, String> {
+        let actual_microfuel = receipt.as_ref().map(|r| r.microfuel);
+        let price_basis = receipt.and_then(|r| r.price_basis);
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if guard.clock.device_hex16() != super::normalize_device_hex16(host) {
             return Err("Mission run belongs to another host".into());
@@ -1116,7 +1183,8 @@ impl VaporStore {
             let run = run_value(&row)?;
             let mut s = require(db, host, &run.run.mission_id, now)?;
             if let Some(measured) = run.actual_microfuel {
-                if actual_microfuel.is_some_and(|v| v != measured) {
+                if actual_microfuel.is_some_and(|v| v != measured)
+                    || run.price_basis.as_ref().zip(price_basis.as_ref()).is_some_and(|(stored, incoming)| stored != incoming) {
                     return Err("Mission settlement conflict".into());
                 }
                 return Ok(s.mission);
@@ -1140,8 +1208,8 @@ impl VaporStore {
             }
             db.execute("UPDATE mission_capacity_holds SET finished_at=coalesce(finished_at,?2) WHERE run_id=?1", &[id.into(),now.into()])?;
             db.execute(
-                "UPDATE mission_runs SET actual=?2,settled=1,retry_at=0,retry_count=0 WHERE id=?1",
-                &[id.into(), actual_microfuel.map_or(SqlVal::Null, Into::into)],
+                "UPDATE mission_runs SET actual=?2,price_basis=?3,settled=1,retry_at=0,retry_count=0 WHERE id=?1",
+                &[id.into(), actual_microfuel.map_or(SqlVal::Null, Into::into), price_basis.into()],
             )?;
             if run.estimated_settlement && !settlement::replay(db,&mut s,id)? {
                 // Only development snapshots from before financial journaling

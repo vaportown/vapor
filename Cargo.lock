@@ -1506,6 +1506,47 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3632ebbd0c5c3637ba1a40bdf8288f2cb9d2268e73441a69d5fc73d7cfbaa87c"
 
 [[package]]
+name = "icu_normalizer"
+version = "2.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "404a3b8c486f205c87fe7f23ab6894d84a4ad76d6e4671ae1981ba7def87c599"
+dependencies = [
+ "icu_collections",
+ "icu_normalizer_data",
+ "icu_properties",
+ "icu_provider",
+ "smallvec",
+ "zerovec",
+]
+
+[[package]]
+name = "icu_normalizer_data"
+version = "2.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "20f0088bfb7441f7a37fa0c9e20cb1e9cba1cac6b9ce8cd2a6dc44294f8e8cbc"
+
+[[package]]
+name = "icu_properties"
+version = "2.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2ea83d991c56158f7cf898bf86436c1dfe7c07ee82fe88951f2695c9f37a379f"
+dependencies = [
+ "displaydoc",
+ "icu_collections",
+ "icu_locale_core",
+ "icu_properties_data",
+ "icu_provider",
+ "zerotrie",
+ "zerovec",
+]
+
+[[package]]
+name = "icu_properties_data"
+version = "2.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b98f29af82d02b163fe50161388350e743bb3107cc8e8c2f7314cb505faddfcf"
+
+[[package]]
 name = "icu_provider"
 version = "2.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1550,6 +1591,27 @@ name = "ident_case"
 version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b9e0384b61958566e926dc50660321d12159025e767c18e043daf26b70104c39"
+
+[[package]]
+name = "idna"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3b0875f23caa03898994f6ddc501886a45c7d3d62d04d2d90788d47be1b1e4de"
+dependencies = [
+ "idna_adapter",
+ "smallvec",
+ "utf8_iter",
+]
+
+[[package]]
+name = "idna_adapter"
+version = "1.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cb68373c0d6620ef8105e855e7745e18b0d00d3bdb07fb532e434244cdb9a714"
+dependencies = [
+ "icu_normalizer",
+ "icu_properties",
+]
 
 [[package]]
 name = "indexmap"
@@ -4171,6 +4233,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
 
 [[package]]
+name = "url"
+version = "2.5.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f00cd2407bb42c0ef17be88d4cf020f5cceffd121665bac9b8b9493a369b3b1a"
+dependencies = [
+ "form_urlencoded",
+ "idna",
+ "percent-encoding",
+ "serde",
+]
+
+[[package]]
 name = "utf8_iter"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4187,17 +4261,27 @@ checksum = "3a3b425286980a367278453f3b6d28cdcb134b574e5a35824a6ff5eebad50bb6"
 
 [[package]]
 name = "vapor"
-version = "0.7.10"
+version = "0.7.15"
 dependencies = [
+ "futures-util",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "libc",
  "portable-pty",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
  "tokio",
  "vapor-core",
  "vapor-events",
+ "vapor-files",
+ "vapor-os",
  "vapor-proto",
  "vapor-providers",
+ "vapor-search",
+ "vapor-store",
  "vapor-telemetry",
  "vapor-test-support",
  "vapor-tui",
@@ -4207,7 +4291,7 @@ dependencies = [
 
 [[package]]
 name = "vapor-app-core"
-version = "0.7.10"
+version = "0.7.15"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -4247,8 +4331,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "vapor-client"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "vapor-events",
+ "vapor-store",
+ "vapor-vocab",
+]
+
+[[package]]
 name = "vapor-core"
-version = "0.7.10"
+version = "0.7.15"
 dependencies = [
  "proptest",
  "serde",
@@ -4258,7 +4355,7 @@ dependencies = [
 
 [[package]]
 name = "vapor-device"
-version = "0.7.10"
+version = "0.7.15"
 dependencies = [
  "proptest",
  "ring",
@@ -4267,7 +4364,7 @@ dependencies = [
 
 [[package]]
 name = "vapor-events"
-version = "0.7.10"
+version = "0.7.15"
 dependencies = [
  "proptest",
  "serde",
@@ -4276,8 +4373,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "vapor-files"
+version = "0.7.15"
+dependencies = [
+ "ring",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "vapor-os",
+ "vapor-store",
+]
+
+[[package]]
 name = "vapor-kernel"
-version = "0.7.10"
+version = "0.7.15"
 dependencies = [
  "proptest",
  "serde",
@@ -4286,8 +4396,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "vapor-library"
+version = "0.7.15"
+dependencies = [
+ "percent-encoding",
+ "proptest",
+ "url",
+]
+
+[[package]]
 name = "vapor-notify"
-version = "0.7.10"
+version = "0.7.15"
 dependencies = [
  "proptest",
  "serde",
@@ -4297,18 +4416,22 @@ dependencies = [
 
 [[package]]
 name = "vapor-os"
-version = "0.7.10"
+version = "0.7.15"
 dependencies = [
+ "base64 0.22.1",
  "landlock",
  "libc",
+ "rand 0.9.5",
+ "rusqlite",
  "rustix 1.1.6",
  "seccompiler",
  "sha2 0.10.9",
+ "zeroize",
 ]
 
 [[package]]
 name = "vapor-program"
-version = "0.7.10"
+version = "0.7.15"
 dependencies = [
  "cc",
  "proptest",
@@ -4320,7 +4443,7 @@ dependencies = [
 
 [[package]]
 name = "vapor-proto"
-version = "0.7.10"
+version = "0.7.15"
 dependencies = [
  "serde",
  "serde_json",
@@ -4328,7 +4451,7 @@ dependencies = [
 
 [[package]]
 name = "vapor-providers"
-version = "0.7.10"
+version = "0.7.15"
 dependencies = [
  "libc",
  "proptest",
@@ -4344,26 +4467,31 @@ dependencies = [
 
 [[package]]
 name = "vapor-runtime"
-version = "0.7.10"
+version = "0.7.15"
 dependencies = [
  "vapor",
+ "vapor-os",
  "vapord",
 ]
 
 [[package]]
 name = "vapor-search"
-version = "0.7.10"
+version = "0.7.15"
 dependencies = [
  "proptest",
+ "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
+ "vapor-os",
  "vapor-proto",
  "vapor-store",
+ "vapor-telemetry",
 ]
 
 [[package]]
 name = "vapor-sim"
-version = "0.7.10"
+version = "0.7.15"
 dependencies = [
  "crossterm",
  "rand 0.9.5",
@@ -4384,25 +4512,27 @@ dependencies = [
 
 [[package]]
 name = "vapor-store"
-version = "0.7.10"
+version = "0.7.15"
 dependencies = [
  "base64 0.22.1",
  "fips204",
+ "http",
  "libmimalloc-sys",
  "proptest",
  "ring",
- "rusqlite",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "vapor-events",
+ "vapor-kernel",
  "vapor-notify",
+ "vapor-os",
  "vapor-proto",
 ]
 
 [[package]]
 name = "vapor-telemetry"
-version = "0.7.10"
+version = "0.7.15"
 dependencies = [
  "proptest",
  "serde",
@@ -4413,14 +4543,14 @@ dependencies = [
 
 [[package]]
 name = "vapor-test-support"
-version = "0.7.10"
+version = "0.7.15"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "vapor-tls"
-version = "0.7.10"
+version = "0.7.15"
 dependencies = [
  "fips203",
  "ring",
@@ -4431,7 +4561,7 @@ dependencies = [
 
 [[package]]
 name = "vapor-triggers"
-version = "0.7.10"
+version = "0.7.15"
 dependencies = [
  "proptest",
  "serde_json",
@@ -4440,7 +4570,7 @@ dependencies = [
 
 [[package]]
 name = "vapor-tui"
-version = "0.7.10"
+version = "0.7.15"
 dependencies = [
  "base64 0.22.1",
  "crossterm",
@@ -4449,16 +4579,21 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "shell-words",
  "signal-hook",
+ "tempfile",
  "tiny-skia",
+ "unicode-segmentation",
+ "unicode-width 0.2.0",
  "vapor-app-core",
  "vapor-core",
+ "vapor-os",
  "vapor-proto",
 ]
 
 [[package]]
 name = "vapor-update"
-version = "0.7.10"
+version = "0.7.15"
 dependencies = [
  "base64 0.22.1",
  "fips204",
@@ -4472,7 +4607,7 @@ dependencies = [
 
 [[package]]
 name = "vapor-view"
-version = "0.7.10"
+version = "0.7.15"
 dependencies = [
  "base64 0.22.1",
  "proptest",
@@ -4492,7 +4627,7 @@ dependencies = [
 
 [[package]]
 name = "vapor-view-peers"
-version = "0.7.10"
+version = "0.7.15"
 dependencies = [
  "proptest",
  "rand 0.9.5",
@@ -4508,16 +4643,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "vapor-vocab"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "vapor-vt"
-version = "0.7.10"
+version = "0.7.15"
 dependencies = [
  "proptest",
 ]
 
 [[package]]
 name = "vapord"
-version = "0.7.10"
+version = "0.7.15"
 dependencies = [
+ "aho-corasick",
  "axum",
  "base64 0.22.1",
  "futures-util",
@@ -4526,6 +4670,7 @@ dependencies = [
  "hyper-util",
  "nix",
  "proptest",
+ "ring",
  "rusqlite",
  "rustls",
  "serde",
@@ -4539,6 +4684,8 @@ dependencies = [
  "vapor-app-core",
  "vapor-core",
  "vapor-events",
+ "vapor-files",
+ "vapor-kernel",
  "vapor-notify",
  "vapor-os",
  "vapor-proto",

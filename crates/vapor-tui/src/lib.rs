@@ -5,7 +5,9 @@
 
 pub mod app;
 pub(crate) mod canvas;
+pub mod compose;
 mod dictation;
+mod external_editor;
 pub mod graphics;
 mod pointer;
 pub mod surface_feed;
@@ -154,6 +156,12 @@ pub(crate) struct ExitSignals {
     ids: Vec<signal_hook::SigId>,
 }
 
+fn terminal_exit_signals() -> impl Iterator<Item = i32> {
+    vapor_os::process::terminal_hangup_signal()
+        .into_iter()
+        .chain([signal_hook::consts::SIGTERM])
+}
+
 /// Whether the signals' default action (ending the process) runs, which is the case
 /// whenever no terminal interface is watching. signal-hook keeps its handler installed once
 /// registered, so the default comes back through this flag rather than through `SIG_DFL`.
@@ -162,7 +170,7 @@ fn default_armed() -> &'static std::sync::Arc<std::sync::atomic::AtomicBool> {
         std::sync::OnceLock::new();
     ARMED.get_or_init(|| {
         let armed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
-        for signal in [signal_hook::consts::SIGHUP, signal_hook::consts::SIGTERM] {
+        for signal in terminal_exit_signals() {
             let _ = signal_hook::flag::register_conditional_default(signal, armed.clone());
         }
         armed
@@ -171,11 +179,10 @@ fn default_armed() -> &'static std::sync::Arc<std::sync::atomic::AtomicBool> {
 
 impl ExitSignals {
     pub(crate) fn watch() -> io::Result<Self> {
-        use signal_hook::consts::{SIGHUP, SIGTERM};
         default_armed().store(false, std::sync::atomic::Ordering::SeqCst);
         let received = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let mut ids = Vec::new();
-        for signal in [SIGHUP, SIGTERM] {
+        for signal in terminal_exit_signals() {
             ids.push(signal_hook::flag::register_usize(
                 signal,
                 received.clone(),
@@ -222,7 +229,7 @@ where
     U: FnMut(&mut TuiState),
 {
     let mut recorder = dictation::VoiceDriver::new(Box::new(dictation::app_helper));
-    let _guard = TerminalGuard::enter()?;
+    let mut guard = TerminalGuard::enter()?;
     let backend = CrosstermBackend::new(io::stdout());
     let mut terminal: Terminal<CrosstermBackend<Stdout>> = Terminal::new(backend)?;
 
@@ -250,13 +257,26 @@ where
     let mut last_refresh = Instant::now();
     let mut kitty_overlay = None;
     let mut previous_link = None;
-    let releases = _guard.key_releases;
 
     while !state.should_quit && signals.received().is_none() {
         // Time the loop spends on other work is not time a held key could have repeated.
         let busy = Instant::now();
         apply_updates(&mut state);
         state.voice_stall(busy.elapsed());
+        if std::mem::take(&mut state.external_editor_requested)
+            && state.editor == vapor_app_core::InputMode::Composer
+        {
+            drop(guard);
+            let edited = external_editor::edit(&state.draft);
+            guard = TerminalGuard::enter()?;
+            kitty_overlay = None;
+            previous_link = None;
+            terminal.clear()?;
+            match edited {
+                Ok(text) => state.replace_composer_text(&text),
+                Err(err) => state.status_message = Some(err.to_string()),
+            }
+        }
         render_synchronized_frame(
             &mut terminal,
             &state,
@@ -273,10 +293,13 @@ where
         while ready && !state.should_quit {
             let event = event::read()?;
             let busy = Instant::now();
-            for action in handle_event(&mut state, &mut recorder, event, releases) {
+            for action in handle_event(&mut state, &mut recorder, event, guard.key_releases) {
                 on_tick_or_action(Some(action), &mut state);
             }
             state.voice_stall(busy.elapsed());
+            if state.external_editor_requested {
+                break;
+            }
             ready = event::poll(Duration::ZERO)?;
         }
         // Voice decides that a hold ended only after every pending key was read.

@@ -15,6 +15,9 @@ use super::VaporStore;
 use crate::events::insert;
 use crate::sqlite_ffi::{SqlRow, SqlVal, SqliteConn};
 
+// The same active/snoozed person requests counted by every surface, scoped by session for Archive.
+const NEEDS_PERSON: &str = "state <> 'resolved' AND kind = 'needs_you' AND urgency <> 'passive'";
+
 const COLUMNS: &str = "id, key, kind, need, origin, signal, urgency, session, mission, harness, \
     title, body, detail, request, refs, grp, state, snoozed_until, resolution, count, round, \
     remind_at, opened, updated";
@@ -470,7 +473,7 @@ pub struct ListQuery {
 /// Opens a record, or updates the unresolved record with its key, in the caller's
 /// transaction. Returns the record and whether it is new.
 #[inline(never)]
-fn open_in(
+pub(crate) fn open_in(
     conn: &SqliteConn,
     w: &Write<'_>,
     new_id: &str,
@@ -517,6 +520,15 @@ fn open_in(
     write(conn, &row, true, w.now)?;
     record(conn, &row, &["notification.opened"], Extra::default(), w)?;
     Ok((row, true))
+}
+
+/// Clears this internal problem after its tracked condition is observed resolved.
+pub(crate) fn clear_in(conn: &SqliteConn, w: &Write<'_>, key: &str) -> Result<(), String> {
+    if let Some(row) = unresolved(conn, key)? {
+        step_in(conn, w, row, &Step::Resolve(Reason::Cleared))?
+            .map_err(|_| "an unresolved record refused to resolve".to_owned())?;
+    }
+    Ok(())
 }
 
 /// Applies one step to a record in the caller's transaction.
@@ -653,12 +665,21 @@ impl VaporStore {
         Ok(guard
             .conn
             .query(
-                "SELECT COUNT(*) FROM notifications WHERE state <> 'resolved' \
-                 AND kind = 'needs_you' AND urgency <> 'passive'",
+                &format!("SELECT COUNT(*) FROM notifications WHERE {NEEDS_PERSON}"),
                 &[],
             )?
             .first()
             .map_or(0, |row| row.get_u64(0)))
+    }
+
+    /// Whether this session still has an unresolved request for the person.
+    pub fn session_needs_you(&self, session: &str) -> Result<bool, String> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let rows = guard.conn.query(
+            &format!("SELECT 1 FROM notifications WHERE session = ?1 AND {NEEDS_PERSON} LIMIT 1"),
+            &[session.into()],
+        )?;
+        Ok(!rows.is_empty())
     }
 
     /// Every session that names an unresolved record.
@@ -1095,6 +1116,9 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(db.needs_you_count().unwrap(), 2);
+        assert!(db.session_needs_you("s1").unwrap());
+        assert!(db.session_needs_you("s2").unwrap());
+        assert!(!db.session_needs_you("s3").unwrap());
         // Acknowledged and snoozed records are open, and count.
         db.notification_step(w(t(1), None), "ntf_1", &Step::Acknowledge)
             .unwrap()
@@ -1115,6 +1139,11 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(db.needs_you_count().unwrap(), 1);
+        assert!(
+            !db.session_needs_you("s1").unwrap(),
+            "the report and passive follow-up remain"
+        );
+        assert!(db.session_needs_you("s2").unwrap());
         let only_s1 = db
             .notifications(&ListQuery {
                 session: Some("s1".into()),

@@ -1,0 +1,40 @@
+name: Windows host qualification
+on:
+  workflow_dispatch:
+  workflow_call:
+permissions:
+  contents: read
+jobs:
+  windows:
+    name: Shared Rust behaviors on Windows x86-64
+    runs-on: windows-2025
+    timeout-minutes: 25
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+      - name: Test the production routing and wire crates
+        run: cargo test --locked -p vapor-core -p vapor-proto --lib
+      - name: Test provider enrollment and private login requirements
+        run: cargo test --locked -p vapor-providers --test onboarding --test private_login
+      - name: Render the terminal session journeys on Windows
+        run: cargo test --locked -p vapor-tui --test session_journey
+      - name: Build and start the Windows CLI and daemon version commands
+        shell: pwsh
+        run: |
+          cargo build --locked -p vapor -p vapord --bins
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $metadata = cargo metadata --no-deps --locked --format-version 1 | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          foreach ($name in @('vapor', 'vapord')) {
+            $package = $metadata.packages | Where-Object name -eq $name
+            $output = & ".\target\debug\$name.exe" --version
+            if ($LASTEXITCODE -ne 0 -or $output -ne "$name $($package.version)") {
+              throw "The $name executable did not report its workspace version."
+            }
+            Write-Host $output
+          }

@@ -572,6 +572,7 @@ pub fn spawn_retention(state: DaemonState) -> tokio::task::JoinHandle<()> {
                 state.event_log().keep_sessions(&records);
             }
             let closing = state.event_log().closing.subscribe();
+            let file_state = state.clone();
             let pruned = crate::blocking::run(move || {
                 // Shutdown does not wait for a long run: it stops between batches.
                 let stop = || *closing.borrow();
@@ -591,6 +592,11 @@ pub fn spawn_retention(state: DaemonState) -> tokio::task::JoinHandle<()> {
                         &stop,
                     )
                     .map_err(|e| format!("report id retention failed: {e}")),
+                    db.prune_mission_journal_until(at / 1000, &stop)
+                        .map_err(|e| format!("mission journal retention failed: {e}")),
+                    crate::files::maintenance(&file_state)
+                        .map(|()| 0)
+                        .map_err(|e| format!("file retention failed: {e}")),
                     crate::notifications_v2::prune_text(&db, at, &stop)
                         .map_err(|e| format!("notification retention failed: {e}")),
                 ]
@@ -680,6 +686,42 @@ pub(crate) fn refusal(
     auth_token: Option<&str>,
     issued: &dyn Fn(&str) -> Option<Writer>,
 ) -> Result<Option<Writer>, Refused> {
+    check_page_headers(rule, method, headers)?;
+    if matches!(*method, Method::GET | Method::HEAD) {
+        return Ok(None);
+    }
+    if rule == HostRule::Relay {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "this route does not accept changes through Cloud Relay",
+        ));
+    }
+    bearer_writer(headers, token, auth_token, issued).map(Some)
+}
+
+pub(crate) fn check_page_headers(
+    rule: HostRule,
+    method: &Method,
+    headers: &HeaderMap,
+) -> Result<(), Refused> {
+    check_transport_headers(rule, headers)?;
+    let header = |name: &str| headers.get(name).map(|v| v.to_str().unwrap_or("\u{0}"));
+    if matches!(*method, Method::POST | Method::PUT | Method::PATCH) {
+        let json = header("content-type").is_some_and(|value| {
+            value
+                .split(';')
+                .next()
+                .is_some_and(|media| media.trim().eq_ignore_ascii_case("application/json"))
+        });
+        if !json {
+            return Err((StatusCode::FORBIDDEN, "send Content-Type: application/json"));
+        }
+    }
+    Ok(())
+}
+
+/// HTTP origin and Host guards shared with the one binary upload endpoint.
+pub(crate) fn check_transport_headers(rule: HostRule, headers: &HeaderMap) -> Result<(), Refused> {
     let header = |name: &str| headers.get(name).map(|v| v.to_str().unwrap_or("\u{0}"));
     let forbidden = (StatusCode::FORBIDDEN, "web pages cannot reach this route");
     if headers.contains_key(ORIGIN) {
@@ -700,27 +742,19 @@ pub(crate) fn refusal(
     if !host_allowed(rule, host) {
         return Err(forbidden);
     }
-    if matches!(*method, Method::GET | Method::HEAD) {
-        return Ok(None);
-    }
-    if matches!(*method, Method::POST | Method::PUT | Method::PATCH) {
-        let json = header("content-type").is_some_and(|value| {
-            value
-                .split(';')
-                .next()
-                .is_some_and(|media| media.trim().eq_ignore_ascii_case("application/json"))
-        });
-        if !json {
-            return Err((StatusCode::FORBIDDEN, "send Content-Type: application/json"));
-        }
-    }
-    if rule == HostRule::Relay {
-        return Err((
-            StatusCode::FORBIDDEN,
-            "this route does not accept changes through Cloud Relay",
-        ));
-    }
-    let presented = header("authorization").and_then(|v| v.strip_prefix("Bearer "));
+    Ok(())
+}
+
+fn bearer_writer(
+    headers: &HeaderMap,
+    token: Option<&str>,
+    auth_token: Option<&str>,
+    issued: &dyn Fn(&str) -> Option<Writer>,
+) -> Result<Writer, Refused> {
+    let presented = headers
+        .get("authorization")
+        .and_then(|header| header.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "));
     let matches = |expected: Option<&str>| {
         expected
             .filter(|expected| !expected.trim().is_empty())
@@ -728,12 +762,35 @@ pub(crate) fn refusal(
             .is_some_and(|(e, p)| crate::http::constant_time_eq(e.as_bytes(), p.as_bytes()))
     };
     if matches(token) || matches(auth_token) {
-        return Ok(Some(Writer::Person));
+        return Ok(Writer::Person);
     }
-    presented.and_then(issued).map(Some).ok_or((
+    presented.and_then(issued).ok_or((
         StatusCode::UNAUTHORIZED,
         "send the local token from the daemon's local-token file",
     ))
+}
+
+impl Guard {
+    pub(crate) fn daemon_state(&self) -> &DaemonState {
+        &self.state
+    }
+
+    pub(crate) fn authenticated_writer(&self, headers: &HeaderMap) -> Result<Writer, Refused> {
+        bearer_writer(
+            headers,
+            self.state.event_log().local_token().as_deref(),
+            self.auth_token.as_deref().map(String::as_str),
+            &|presented| self.state.tokens().resolve(presented),
+        )
+    }
+
+    fn new(state: DaemonState, rule: HostRule, token: Option<String>) -> Arc<Self> {
+        Arc::new(Self {
+            rule,
+            state,
+            auth_token: token.filter(|token| !token.trim().is_empty()).map(Arc::new),
+        })
+    }
 }
 
 async fn page_guard(State(guard): State<Arc<Guard>>, req: Request, next: Next) -> Response {
@@ -782,8 +839,21 @@ pub(crate) fn routes(
         .merge(crate::triggers_v2::routes())
         // So do the notification routes.
         .merge(crate::notifications_v2::routes())
+        // So do the connection routes, which also check the `connections` switch.
+        .merge(crate::connections::routes())
         .fallback(not_found);
-    guarded(routes, state, rule, auth_token)
+    let guard = Guard::new(state, rule, auth_token);
+    let routes = if matches!(rule, HostRule::Socket | HostRule::Loopback(_)) {
+        routes.merge(crate::mission_commands::routes().layer(axum::Extension(guard.clone())))
+    } else {
+        routes
+    };
+    let routes = routes.layer(middleware::from_fn_with_state(guard.clone(), page_guard));
+    if matches!(rule, HostRule::Socket | HostRule::Loopback(_)) {
+        routes.merge(crate::files::routes(guard, rule))
+    } else {
+        routes
+    }
 }
 
 /// Puts `routes` behind the page guard: a request from a web page is refused,
@@ -795,14 +865,22 @@ pub(crate) fn guarded(
     rule: HostRule,
     auth_token: Option<String>,
 ) -> Router<DaemonState> {
-    let guard = Arc::new(Guard {
-        rule,
-        state,
-        auth_token: auth_token
-            .filter(|token| !token.trim().is_empty())
-            .map(Arc::new),
-    });
+    let guard = Guard::new(state, rule, auth_token);
     routes.layer(middleware::from_fn_with_state(guard, page_guard))
+}
+
+/// Runs the page and host checks and supplies the credential checker to
+/// read handlers that also require an authenticated principal.
+pub(crate) fn guarded_read(
+    routes: Router<DaemonState>,
+    state: DaemonState,
+    rule: HostRule,
+    auth_token: Option<String>,
+) -> Router<DaemonState> {
+    let guard = Guard::new(state, rule, auth_token);
+    routes
+        .layer(axum::Extension(guard.clone()))
+        .layer(middleware::from_fn_with_state(guard, page_guard))
 }
 
 async fn not_found() -> Response {
@@ -842,7 +920,10 @@ async fn log_position(state: &DaemonState) -> Result<(String, u64), String> {
     .map_err(|e| e.to_string())?
 }
 
-async fn meta(State(state): State<DaemonState>) -> Json<Meta> {
+async fn meta(
+    State(state): State<DaemonState>,
+    axum::Extension(rule): axum::Extension<HostRule>,
+) -> Json<Meta> {
     let (lost, last_lost) = state.event_log().lost();
     let (id, head) = log_position(&state).await.unwrap_or_default();
     let mut meta = Meta::for_host(
@@ -864,20 +945,57 @@ async fn meta(State(state): State<DaemonState>) -> Json<Meta> {
             levels: Vec::new(),
         });
     }
+    if rule != HostRule::Remote {
+        meta.features.push(vapor_events::Feature {
+            name: vapor_proto::dispatch::MODEL_SELECTION_FEATURE.into(),
+            levels: Vec::new(),
+        });
+    }
+    if matches!(rule, HostRule::Socket | HostRule::Loopback(_)) {
+        for name in [
+            vapor_proto::chapters::FEATURE,
+            vapor_proto::search::HISTORY_HYBRID_FEATURE,
+        ] {
+            meta.features.push(vapor_events::Feature {
+                name: name.into(),
+                levels: Vec::new(),
+            });
+        }
+    }
     for spec in &mut meta.event_types {
         spec.emitted = state.records_event_type(&spec.name);
     }
     // What a client gates on beside the event log: renaming sessions, discovering local
     // sign-ins, and self-update with its restart policy.
-    for name in ["rename", "account-discovery", "update"] {
+    for name in [
+        "rename",
+        "account-discovery",
+        "update",
+        "confirmed-session-archive",
+    ] {
         meta.features.push(vapor_events::Feature {
             name: name.to_owned(),
             levels: Vec::new(),
         });
     }
+    if state
+        .vapor_store()
+        .is_ok_and(|db| db.mission_shadow_enabled())
+    {
+        meta.features.push(vapor_events::Feature {
+            name: "missions".into(),
+            levels: vec!["shadow".into()],
+        });
+    }
     if state.routing_scoped() {
         meta.features.push(vapor_events::Feature {
             name: crate::scoped_settings::ROUTING_SCOPED_FEATURE.to_owned(),
+            levels: Vec::new(),
+        });
+    }
+    if state.connections_on() {
+        meta.features.push(vapor_events::Feature {
+            name: crate::connections::CONNECTIONS_FEATURE.to_owned(),
             levels: Vec::new(),
         });
     }

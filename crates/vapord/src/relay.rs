@@ -680,6 +680,10 @@ pub async fn execute_rpc(
                     .bytes()
                     .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
         }
+        ("GET", ["", "v1", "forum", "posts", id])
+        | ("POST", ["", "v1", "forum", "posts", id, "dispatch"]) => {
+            vapor_proto::valid_forum_post_id(id)
+        }
         ("GET", ["", "v1", "missions"]) | ("POST", ["", "v1", "missions", "commands"]) => true,
         ("GET", ["", "v1", "missions", id] | ["", "v1", "missions", id, "passes"]) => {
             !id.is_empty()
@@ -708,8 +712,15 @@ pub async fn execute_rpc(
             sha.len() == 64 && sha.bytes().all(|c| c.is_ascii_hexdigit())
         }
         ("POST", ["", "v1", "dispatch" | "probe"]) => true,
+        ("POST", ["", "v1", "tasks", id, "archive"]) => {
+            !id.is_empty()
+                && body
+                    .as_ref()
+                    .and_then(|value| value["host_id"].as_str())
+                    .is_some_and(|host| !host.trim().is_empty())
+        }
         // What this host serves. The event log itself is not readable through the relay.
-        ("GET", ["", "v2", "meta"]) => true,
+        ("GET", ["", "v2", "meta"]) | ("POST", ["", "v2", "dispatch"]) => true,
         ("POST", ["", "v1", "accounts", id, "hold" | "unhold" | "claim-reset"])
         | ("DELETE", ["", "v1", "accounts", id])
         | ("POST", ["", "v1", "tasks", id, "focus" | "rename" | "close" | "stop"])

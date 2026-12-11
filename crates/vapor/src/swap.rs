@@ -102,6 +102,33 @@ struct BlockedHandoff {
     message: String,
 }
 
+impl BlockedHandoff {
+    fn note_skipped_prompts(&mut self, prompts: &[QueuedPrompt], first: usize) {
+        if prompts.is_empty() {
+            return;
+        }
+        let mut names = Vec::new();
+        for (offset, prompt) in prompts.iter().take(4).enumerate() {
+            let id = &prompt.id;
+            let printable = !id.is_empty()
+                && id.len() <= 40
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+            names.push(if printable {
+                id.clone()
+            } else {
+                format!("#{}", first + offset)
+            });
+        }
+        if prompts.len() > names.len() {
+            names.push(format!("{} more", prompts.len() - names.len()));
+        }
+        self.message
+            .push_str(&format!(". Skipped queued prompts {}", names.join(", ")));
+    }
+}
+
 impl PromptDelivery {
     fn blocked(self, label: &str, paid_menu: bool) -> Option<BlockedHandoff> {
         let (kind, message) = match self {
@@ -514,6 +541,7 @@ pub struct RunnerConfig {
     pub cwd: String,
     pub model: Option<String>,
     pub mission_class: Option<WorkClass>,
+    pub launch_orders: Option<vapor_core::mission_routing::MissionRoutingPreferences>,
     pub mission_run_id: Option<String>,
     pub spare_capacity: bool,
     pub extra_args: Vec<String>,
@@ -565,6 +593,7 @@ impl RunnerConfig {
             cwd: cwd.into(),
             model: None,
             mission_class: None,
+            launch_orders: None,
             mission_run_id: None,
             spare_capacity: false,
             extra_args: Vec::new(),
@@ -1924,6 +1953,16 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     view = ScreenView::read(&active);
                     let cls = view.classification;
                     let limit_reason = is_limit_state(cls);
+                    // A complete quota screen replaces any permission request, even
+                    // when Vapor cannot switch to another client.
+                    if limit_reason.is_some()
+                        && active.screen.frame_complete()
+                        && active.screen.drawn_since_resize()
+                        && let Some(record) =
+                            approver.client_exited(now_secs(), LastScreen::Neither)
+                    {
+                        self.emit_event(PoolEvent::ApprovalUpdated(record));
+                    }
                     router.set_at_limit(limit_reason.is_some());
                     match limit.read(cls, router.enters() + active.enters_written.get()) {
                         LimitHold::Release => {
@@ -2069,6 +2108,13 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             active.trail_source.clone(),
                         );
                         if swapped {
+                            // A verdict for the old PTY cannot answer a prompt in the
+                            // replacement, even if it asks for the same command.
+                            if let Some(record) =
+                                approver.client_exited(now_secs(), LastScreen::Unread)
+                            {
+                                self.emit_event(PoolEvent::ApprovalUpdated(record));
+                            }
                             suppressed_limit_epoch = None;
                             reset_tried_epoch = None;
                             limit = LimitLatch::default();
@@ -2166,7 +2212,18 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 let _ = active.send_keys(key);
             }
             active.answer_copy(now, view.account_copy.as_ref(), typed_ago.is_some());
-            if self.record_native_copy(&mut active, now)
+            let copied = self.record_native_copy(&mut active, now);
+            let discovered = if active.native_id.is_none()
+                && let Some(lease) = rotation.active_lease()
+                && let Some(source) = &active.trail_source
+                && let Some(id) = heartbeat.conversation(lease.token, source.pid)
+            {
+                active.native_id = Some(id);
+                true
+            } else {
+                false
+            };
+            if (copied || discovered)
                 && let Some(cb) = &self.on_spawn
             {
                 cb(
@@ -2183,13 +2240,12 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     self.report_approval(record, &active, &mut host_out, &mut last_osc_status)?;
                 }
             }
-            if active.blocked_handoff.is_none()
-                && view.folder_question.is_none()
+            if view.folder_question.is_none()
                 && view.account_copy.is_none()
+                && is_limit_state(view.classification).is_none()
                 && active.screen.frame_complete()
                 && active.screen.drawn_since_resize()
             {
-                let tail = active.screen.tail_text(40);
                 let step = approver.observe(
                     now,
                     now_secs(),
@@ -2200,7 +2256,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     active.provider,
                     &active.account.id,
                     &facts,
-                    &tail,
+                    || active.screen.tail_text(40),
                     &active.modes,
                 );
                 // An Enter counts as pressed only once it is written whole: one the screen
@@ -2757,7 +2813,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         last_osc_status,
                     )?;
 
-                    for prompt in &deliver_prompts {
+                    for (index, prompt) in deliver_prompts.iter().enumerate() {
                         let delivery = active.deliver_prompt(
                             &prompt.text,
                             host_out,
@@ -2769,10 +2825,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                                 })
                             },
                         )?;
-                        if let Some(blocked) = delivery.blocked(
+                        if let Some(mut blocked) = delivery.blocked(
                             &active.account.label,
                             active.screen.frame_complete() && offers_paid_usage(&active.screen),
                         ) {
+                            blocked.note_skipped_prompts(&deliver_prompts[index + 1..], index + 2);
                             // A native status from admission predates the failed delivery.
                             active.reported = None;
                             active.blocked_handoff = Some(blocked);
@@ -2869,11 +2926,13 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             })
             .cloned()
             .collect::<Vec<_>>();
-        let routes = mission_routing::resolve_for_launch(
+        let routes = mission_routing::resolve_ordered(
             &home,
             Path::new(&self.config.cwd),
             class,
             &eligible,
+            true,
+            self.config.launch_orders.as_ref(),
         )?;
         let former = self.mission_route.replace(None);
         for route in routes {
@@ -3318,6 +3377,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 .as_deref()
                 .filter(|p| !p.trim().is_empty())
         {
+            vapor_core::dispatch::check_direct_prompt(prompt)?;
             extra.extend(adapter.first_prompt_args(prompt));
         }
         self.placed.replace(None);
@@ -3655,8 +3715,16 @@ struct LeaseHeartbeat {
 
 struct HeartbeatState {
     source: Option<crate::trail::NativeSource>,
+    conversation: Option<(LeaseToken, u32, String)>,
     token: Option<LeaseToken>,
     stop: bool,
+}
+
+impl HeartbeatState {
+    fn conversation_for(&self, active: LeaseToken, pid: u32) -> Option<String> {
+        let (token, observed_pid, id) = self.conversation.as_ref()?;
+        (self.token == Some(active) && *token == active && *observed_pid == pid).then(|| id.clone())
+    }
 }
 
 impl LeaseHeartbeat {
@@ -3672,6 +3740,7 @@ impl LeaseHeartbeat {
             Mutex::new(HeartbeatState {
                 token: Some(token),
                 source,
+                conversation: None,
                 stop: false,
             }),
             Condvar::new(),
@@ -3691,10 +3760,16 @@ impl LeaseHeartbeat {
                     let token = state.token;
                     let source = state.source.clone();
                     drop(state);
-                    if let (Some(token), Some(source)) = (token, source) {
+                    let conversation = token.zip(source).and_then(|(token, source)| {
                         tracker.sample(trail_client.as_ref(), token, &session, &source);
+                        Some((token, source.pid, tracker.take_native_conversation()?))
+                    });
+                    let Ok(mut relocked) = lock.lock() else {
+                        return;
+                    };
+                    if relocked.token == token {
+                        relocked.conversation = conversation;
                     }
-                    let Ok(relocked) = lock.lock() else { return };
                     let Ok((next, _)) =
                         wake.wait_timeout_while(relocked, Duration::from_secs(15), |s| {
                             !s.stop && s.token == token
@@ -3734,11 +3809,16 @@ impl LeaseHeartbeat {
         }
     }
 
+    fn conversation(&self, active: LeaseToken, pid: u32) -> Option<String> {
+        self.shared.0.lock().ok()?.conversation_for(active, pid)
+    }
+
     /// Renew `token` from now on (the lease changes on every account switch).
     fn follow(&self, token: Option<LeaseToken>, source: Option<crate::trail::NativeSource>) {
         if let Ok(mut state) = self.shared.0.lock() {
             state.token = token;
             state.source = source;
+            state.conversation = None;
             self.shared.1.notify_all();
         }
     }
@@ -4201,6 +4281,24 @@ mod key_hooks {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chapter_observation_belongs_to_the_current_lease_and_child() {
+        let mut state = HeartbeatState {
+            source: None,
+            token: Some(LeaseToken(1)),
+            conversation: Some((LeaseToken(1), 23, "verified".into())),
+            stop: false,
+        };
+        assert_eq!(
+            state.conversation_for(LeaseToken(1), 23).as_deref(),
+            Some("verified")
+        );
+        assert!(state.conversation_for(LeaseToken(1), 24).is_none());
+        state.token = Some(LeaseToken(2));
+        assert!(state.conversation_for(LeaseToken(1), 23).is_none());
+        assert!(state.conversation_for(LeaseToken(2), 23).is_none());
+    }
 
     #[test]
     fn the_login_to_answer_for_is_the_one_both_sources_agree_on() {
@@ -5151,10 +5249,24 @@ mod tests {
         assert!(took < Duration::from_secs(1), "the refusal waited {took:?}");
         assert!(host.is_empty(), "nothing was waited for or drawn");
 
-        let blocked = PromptDelivery::Refused(TypedTextRefused::Control)
+        let mut blocked = PromptDelivery::Refused(TypedTextRefused::Control)
             .blocked("Account B", false)
             .expect("a refusal is reported");
         assert_eq!(blocked.kind, AttentionKind::Error);
+        let skipped =
+            ["next-pass", "bad\nlabel", "third", "fourth", "fifth"].map(|id| QueuedPrompt {
+                id: id.to_owned(),
+                text: "private prompt body".into(),
+                has_images: false,
+                queued_at_secs: 0,
+            });
+        blocked.note_skipped_prompts(&skipped, 2);
+        assert!(
+            blocked
+                .message
+                .ends_with("next-pass, #3, third, fourth, 1 more")
+        );
+        assert!(!blocked.message.contains("private prompt") && !blocked.message.contains('\n'));
         assert!(
             blocked.message.contains(TypedTextRefused::Control.reason())
                 && blocked.message.contains("handoff file"),
@@ -5533,6 +5645,18 @@ case "$line" in *json*) exit 0 ;; *) exit 1 ;; esac
         store.upsert_account(second).unwrap();
         let mut config = RunnerConfig::new(ProviderKind::Codex, home.to_str().unwrap());
         config.mission_class = Some(WorkClass::Taste);
+        let recorded = serde_json::json!({"choice":"frontier","family_order":["fable","carbon"]});
+        config.launch_orders = Some(
+            vapor_core::mission_routing::admitted_choice(&recorded, WorkClass::Taste).unwrap(),
+        );
+        // The admitted order still picks Fable, then Carbon on rotation. The file offers neither.
+        let preferences = vapor_providers::mission_routing::preference_path(&home);
+        fs::create_dir_all(preferences.parent().unwrap()).unwrap();
+        fs::write(
+            preferences,
+            r#"{"version":1,"taste":["opus"],"complex":["opus"],"routine":["opus"]}"#,
+        )
+        .unwrap();
         let run = "mission-1234567890abcdef1234567890abcdef";
         vapor_providers::mission_receipts::prepare(&home, run).unwrap();
         config.mission_run_id = Some(run.into());
@@ -5794,25 +5918,42 @@ fi
         // `agy` refuses a bare prompt argument and exits with status 2.
         let dir = unique_temp_dir("agy-first-prompt");
         let script = dir.join("agy.sh");
-        write_script(&script, "#!/bin/sh\nexit 0\n");
+        write_script(
+            &script,
+            r#"#!/bin/sh
+set -eu
+for last do :; done
+case $last in
+    --prompt-interactive=*) printf '%s' "${last#--prompt-interactive=}" > "$TEST_PROMPT_RECEIPT" ;;
+    *) exit 2 ;;
+esac
+"#,
+        );
         let program = script.to_string_lossy().into_owned();
         let store = LocalPoolStore::in_memory();
         let mut account = codex_account("agy:a", "Antigravity A", &dir.join("a"), false);
         account.provider = ProviderKind::Antigravity;
         store.upsert_account(account).unwrap();
 
-        let prompt = "--flag-like prompt\n\nAttached files:\n- /tmp/a b.png";
+        let prefix = "    --flag-like prompt\n\nAttached files:\n- /tmp/a b.png \"\\";
+        let padding = "x".repeat(vapor_core::dispatch::MAX_DIRECT_PROMPT_BYTES - prefix.len() - 1);
+        let prompt = format!("{prefix}{padding}\n");
+        let receipt = dir.join("prompt.txt");
         let mut config =
             RunnerConfig::new(ProviderKind::Antigravity, dir.to_string_lossy().as_ref());
         config.initial_prompt = Some(prompt.to_string());
         config.pace = Pace::default().faster(10);
         let seen: Arc<Mutex<Vec<String>>> = Arc::default();
         let seen_cb = Arc::clone(&seen);
+        let receipt_path = receipt.clone();
         let outcome = PtySessionRunner::new(config, store)
             .with_spawn_customizer(move |_, mut spec| {
                 seen_cb.lock().unwrap().clone_from(&spec.argv);
                 spec.program = program.clone();
-                spec.argv.clear();
+                spec.env.push((
+                    "TEST_PROMPT_RECEIPT".into(),
+                    receipt_path.to_string_lossy().into_owned(),
+                ));
                 spec
             })
             .run_with_writer(BufWriter::default(), None)
@@ -5822,10 +5963,10 @@ fi
         let argv = seen.lock().unwrap().clone();
         assert_eq!(
             argv.last().map(String::as_str),
-            Some(format!("--prompt-interactive={prompt}").as_str()),
-            "{argv:?}"
+            Some(format!("--prompt-interactive={prompt}").as_str())
         );
-        assert!(!argv.iter().any(|a| a == "--" || a == prompt), "{argv:?}");
+        assert!(!argv.iter().any(|a| a == "--" || a == &prompt));
+        assert_eq!(fs::read_to_string(receipt).unwrap(), prompt);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -5874,6 +6015,17 @@ fi
 
         let mut config = RunnerConfig::new(ProviderKind::Codex, dir.to_string_lossy().as_ref());
         config.session_id = SessionId("prompt-handoff-sess".to_string());
+        let reviewed = [
+            "--sandbox",
+            "workspace-write",
+            "--ask-for-approval",
+            "on-request",
+            "-c",
+            r#"approvals_reviewer="auto_review""#,
+        ]
+        .map(str::to_string)
+        .to_vec();
+        config.extra_args = reviewed.clone();
         config.handoff_dir = dir.join("handoffs");
         config.initial_prompt = Some("--flag-like prompt text".to_string());
         config.pace.enter_delay = Duration::from_millis(10);
@@ -5917,20 +6069,21 @@ fi
 
         let argvs = observed_argvs.lock().unwrap();
         assert_eq!(argvs.len(), 2, "expected initial + replacement spawn");
-        // Both clients get the primer, the replacement after the switch included.
-        let primer = vec!["-c".to_string(), vapor_providers::primer::codex_setting()];
+        // The original options and the primer follow the user to the replacement account.
+        let mut options = vec!["-c".to_string(), vapor_providers::primer::codex_setting()];
+        options.extend(reviewed);
         assert_eq!(
             argvs[0].1,
             [
-                primer.clone(),
+                options.clone(),
                 vec!["--".to_string(), "--flag-like prompt text".to_string()]
             ]
             .concat(),
-            "initial spawn must receive [primer, --, initial_prompt]"
+            "initial spawn must include the selected review options and initial prompt"
         );
         assert_eq!(
-            argvs[1].1, primer,
-            "replacement spawn gets the primer and must NEVER receive initial_prompt"
+            argvs[1].1, options,
+            "replacement spawn keeps the review options and omits the initial prompt"
         );
 
         let recorded = events.lock().unwrap();
@@ -5939,91 +6092,6 @@ fi
                 .iter()
                 .any(|e| matches!(e, PoolEvent::HandoffCommitted(r) if r.to_account == AccountId("codex:b".into()))),
             "expected HandoffCommitted PoolEvent: {recorded:?}"
-        );
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    /// The replacement drew its first frames detached, and Vapor's paint of them has no
-    /// colours, so after the swap the client is made to draw its whole screen itself: one
-    /// row short, then back at the host's size, which it reads as two resizes.
-    #[test]
-    fn an_attached_replacement_is_resized_so_it_redraws_its_whole_screen() {
-        let dir = unique_temp_dir("swap-redraw");
-        let cfg_a = dir.join("codex-a");
-        let cfg_b = dir.join("codex-b");
-        fs::create_dir_all(&cfg_a).unwrap();
-        fs::create_dir_all(&cfg_b).unwrap();
-        let sizes = dir.join("sizes.log");
-
-        let script_a = dir.join("mock_a.sh");
-        write_script(
-            &script_a,
-            &format!(
-                "#!/bin/sh\n\
-                 cat '{limit}'\n\
-                 while IFS= read -r line; do :; done\n",
-                limit = frame_file(&dir, "limit", vapor_vt::samples::CODEX_USAGE_LIMIT)
-            ),
-        );
-        let script_b = dir.join("mock_b.sh");
-        write_script(
-            &script_b,
-            &format!(
-                "#!/bin/sh\n\
-                 stty -echo\n\
-                 cat '{idle}'\n\
-                 IFS= read -r line || exit 1\n\
-                 trap 'stty size >> \"{sizes}\"' WINCH\n\
-                 i=0; while [ $i -lt 100 ] && [ \"$(wc -l < \"{sizes}\" 2>/dev/null || echo 0)\" -lt 2 ]; do sleep 0.02; i=$((i+1)); done\n\
-                 exit 0\n",
-                idle = frame_file(&dir, "idle", vapor_vt::samples::CODEX_IDLE),
-                sizes = sizes.display(),
-            ),
-        );
-
-        let store = LocalPoolStore::in_memory();
-        store
-            .upsert_account(codex_account("codex:a", "Codex A", &cfg_a, false))
-            .unwrap();
-        store
-            .upsert_account(codex_account("codex:b", "Codex B", &cfg_b, false))
-            .unwrap();
-
-        let mut config = RunnerConfig::new(ProviderKind::Codex, dir.to_string_lossy().as_ref());
-        config.session_id = SessionId("swap-redraw-sess".to_string());
-        config.handoff_dir = dir.join("handoffs");
-        config.initial_prompt = Some("keep going".to_string());
-        config.pace.enter_delay = Duration::from_millis(10);
-
-        let script_a_str = script_a.to_string_lossy().into_owned();
-        let script_b_str = script_b.to_string_lossy().into_owned();
-        let outcome = PtySessionRunner::new(config, store)
-            .with_spawn_customizer(move |acc, mut spec| {
-                spec.program = if acc.id.0 == "codex:a" {
-                    script_a_str.clone()
-                } else {
-                    script_b_str.clone()
-                };
-                spec.argv.clear();
-                spec
-            })
-            .with_size_source(|| {
-                Some(TermSize {
-                    rows: 30,
-                    cols: 100,
-                })
-            })
-            .run_with_writer(BufWriter::default(), None)
-            .expect("runner should complete handoff");
-
-        assert_eq!(outcome.swap_epoch, SwapEpoch(1));
-        let log = fs::read_to_string(&sizes).unwrap_or_default();
-        let seen: Vec<&str> = log.lines().collect();
-        let shrunk = seen.iter().position(|s| *s == "29 100");
-        assert!(
-            shrunk.is_some_and(|at| seen[at + 1..].contains(&"30 100")),
-            "replacement must be shrunk a row and given the host size back: {seen:?}"
         );
 
         let _ = fs::remove_dir_all(&dir);

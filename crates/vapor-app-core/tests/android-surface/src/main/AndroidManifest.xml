@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Copyright 2026 XTE Industries LLC
+     SPDX-License-Identifier: FSL-1.1-MIT -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application android:allowBackup="false" android:label="Vapor SDK fixture" />
+    <instrumentation android:name=".SurfaceRuntime" android:targetPackage="town.vapor.qa.surface" />
+</manifest>

@@ -1,0 +1,863 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+use super::*;
+use crate::tests::sample_task;
+use proptest::prelude::*;
+use std::path::PathBuf;
+use vapor_proto::HostId;
+
+const HOST: &str = "aabbccddeeff0123";
+
+pub(crate) struct Fixture(PathBuf);
+impl Fixture {
+    pub(crate) fn new() -> Self {
+        let dir =
+            std::env::temp_dir().join(format!("vapor-mission-shadow-{}", mint_id(1).unwrap()));
+        std::fs::create_dir(&dir).unwrap();
+        Self(dir)
+    }
+    pub(crate) fn path(&self) -> PathBuf {
+        self.0.join("vapor.db")
+    }
+    fn store(&self) -> VaporStore {
+        VaporStore::open(&self.path(), HOST).unwrap()
+    }
+    fn worker(&self) -> ShadowWorker {
+        ShadowWorker::open(&self.path(), HOST).unwrap()
+    }
+}
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn count(conn: &SqliteConn, table: &str) -> u64 {
+    conn.query(&format!("SELECT count(*) FROM {table}"), &[])
+        .unwrap()[0]
+        .get_u64(0)
+}
+fn member(conn: &SqliteConn, id: &str) -> (String, u64) {
+    let r = conn
+        .query(
+            "SELECT mission,generation FROM mission_children
+                WHERE child='session/'||?1",
+            &[id.into()],
+        )
+        .unwrap();
+    (r[0].get_string(0), r[0].get_u64(1))
+}
+fn drain(worker: &ShadowWorker) {
+    while worker.route_batch().unwrap() > 0 {}
+    while worker.step_one().unwrap() {}
+}
+
+#[test]
+// spec[verify mission.record.legacy-untouched]
+fn first_flush_is_atomic_and_shadow_never_changes_wire_records_or_events() {
+    let file = Fixture::new();
+    let db = file.store();
+    let worker = file.worker();
+    let task = sample_task("first", "synthetic", 100);
+    let baseline = VaporStore::open_in_memory(HOST).unwrap();
+    baseline.upsert_task_fenced(&task, 0, 200).unwrap();
+    assert!(!table_exists(&worker.conn, "mission_actors").unwrap());
+    db.enable_mission_shadow(HOST).unwrap();
+    worker
+        .conn
+        .exec_batch(
+            "CREATE TRIGGER interrupt_stay BEFORE INSERT ON mission_child_stays BEGIN SELECT
+        RAISE(ABORT,'interrupted'); END;",
+        )
+        .unwrap();
+    assert!(db.upsert_task_fenced(&task, 0, 200).is_err());
+    assert!(db.get_task("first").unwrap().is_none());
+    for table in [
+        "mission_actors",
+        "mission_children",
+        "mission_child_stays",
+        "mission_mailbox",
+        "_vapor_outbox",
+    ] {
+        assert_eq!(count(&worker.conn, table), 0, "{table}");
+    }
+    worker
+        .conn
+        .exec_batch("DROP TRIGGER interrupt_stay")
+        .unwrap();
+    db.upsert_task_fenced(&task, 0, 200).unwrap();
+    assert_eq!(
+        db.get_task("first").unwrap(),
+        baseline.get_task("first").unwrap()
+    );
+    assert_eq!(
+        db.pending_outbox_ops(20).unwrap(),
+        baseline.pending_outbox_ops(20).unwrap()
+    );
+    drain(&worker);
+    assert_eq!(count(&worker.conn, "events"), 0);
+    assert_eq!(count(&worker.conn, "mission_steps"), 1);
+    drop(db);
+    let reopened = file.store();
+    reopened
+        .upsert_task(&sample_task("off", "again", 100))
+        .unwrap();
+    assert_eq!(count(&worker.conn, "mission_actors"), 1);
+}
+
+#[test]
+// spec[verify mission.ephemeral.lifetime]
+fn plan_repair_continuations_and_retention_are_local_and_idempotent() {
+    let file = Fixture::new();
+    let db = file.store();
+    let worker = file.worker();
+    let mut v1 = sample_task("old-pass", "test", 10);
+    v1.facets
+        .insert("vapor.mission".into(), json!({"mission_id":"missing"}));
+    db.upsert_task(&v1).unwrap();
+    let mut distant = sample_task("foreign", "test", 10);
+    distant.host_id = Some(HostId("other-host".into()));
+    db.upsert_task(&distant).unwrap();
+    let mut ended = sample_task("ended", "test", 10);
+    ended.state = TaskState::Exited;
+    db.upsert_task(&ended).unwrap();
+    let mut first = sample_task("first", "test", 12);
+    first.state = TaskState::Failed;
+    first
+        .facets
+        .insert(vapor_proto::LOST_FACET.into(), json!({"at":12}));
+    db.upsert_task(&first).unwrap();
+    let before = migration_plan(&file.path(), HOST).unwrap();
+    assert_eq!(
+        (before.sessions, before.v1_passes, before.to_create),
+        (3, 1, 2)
+    );
+    assert_eq!(before.anomalies, ["old-pass"]);
+    assert!(!table_exists(&worker.conn, "mission_actors").unwrap());
+    db.enable_mission_shadow(HOST).unwrap();
+    assert!(worker.repair_batch(0).unwrap().is_some());
+    assert!(worker.repair_batch(0).unwrap().is_none());
+    let (mission, generation) = member(&worker.conn, "first");
+    assert_eq!(generation, 1);
+    let mut next = sample_task("continued", "test", 18);
+    next.facets
+        .insert(vapor_proto::RESUME_FACET.into(), json!({"from":"first"}));
+    db.upsert_task(&next).unwrap();
+    assert_eq!(member(&worker.conn, "continued"), (mission.clone(), 2));
+    assert!(worker.repair_batch(0).unwrap().is_none());
+    assert_eq!(count(&worker.conn, "mission_child_stays"), 3);
+    let ended_status = worker
+        .conn
+        .query(
+            "SELECT status,outcome FROM mission_actors a JOIN mission_child_stays s
+        ON s.mission=a.id WHERE s.child='session/ended'",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(
+        (ended_status[0].get_string(0), ended_status[0].get_string(1)),
+        ("ended".into(), "finished".into())
+    );
+    db.remove_task("first", 20).unwrap();
+    assert_eq!(member(&worker.conn, "continued"), (mission, 2));
+    db.remove_task("continued", 21).unwrap();
+    assert_eq!(count(&worker.conn, "mission_actors"), 1);
+    assert_eq!(migration_plan(&file.path(), HOST).unwrap().to_create, 0);
+}
+
+fn event(conn: &SqliteConn, kind: &str, data: serde_json::Value) {
+    conn.execute(
+        "INSERT INTO events(source,type,class,time,received,host,subject,session,trust,data)
+        VALUES('vapord',?1,'state',1000,1000,?2,'session/a','a','host',?3)",
+        &[kind.into(), HOST.into(), data.to_string().into()],
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_restart_replays_admitted_entries_and_separates_repeated_pause_transitions() {
+    let file = Fixture::new();
+    let db = file.store();
+    db.enable_mission_shadow(HOST).unwrap();
+    let worker = file.worker();
+    db.upsert_task(&sample_task("a", "synthetic", 1)).unwrap();
+    for (kind, data) in [
+        ("session.started", json!({})),
+        ("session.activity.changed", json!({"needs_you":"question"})),
+        ("session.activity.changed", json!({"needs_you":null})),
+        (
+            "session.activity.changed",
+            json!({"needs_you":"permission"}),
+        ),
+        ("session.ended", json!({"exit_code":0})),
+    ] {
+        event(&worker.conn, kind, data);
+    }
+    while worker.route_batch().unwrap() > 0 {}
+    drop(worker);
+    let worker = file.worker();
+    drain(&worker);
+    assert_eq!(count(&worker.conn, "mission_steps"), 6);
+    assert_eq!(count(&worker.conn, "events"), 5);
+    let steps = worker
+        .conn
+        .query(
+            "SELECT step,entry_key,claim FROM mission_steps ORDER BY step",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(steps[2].get_string(1), "child/main/paused/log/2");
+    assert_eq!(steps[4].get_string(1), "child/main/paused/log/4");
+    for (i, row) in steps.iter().enumerate() {
+        assert_eq!(row.get_u64(0), i as u64 + 1);
+        assert_eq!(row.get_u64(2), 1);
+    }
+    assert_eq!(
+        worker
+            .conn
+            .query("SELECT status FROM mission_actors", &[])
+            .unwrap()[0]
+            .get_string(0),
+        "ended"
+    );
+    worker
+        .conn
+        .execute(
+            "UPDATE event_cursors SET seq=0 WHERE consumer='kernel'",
+            &[],
+        )
+        .unwrap();
+    drain(&worker);
+    assert_eq!(count(&worker.conn, "mission_steps"), 6);
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(8))]
+    #[test]
+    // spec[verify mission.child.one-parent]
+    fn each_session_has_one_parent_across_retries_removal_and_restarts(
+        ops in prop::collection::vec((0u8..4, 0u8..5), 1..20)
+    ) {
+        let file = Fixture::new();
+        let mut db = file.store();
+        db.enable_mission_shadow(HOST).unwrap();
+        let worker = file.worker();
+        for (record, operation) in ops {
+            let id = format!("record-{record}");
+            match operation {
+                0 => db.upsert_task(&sample_task(&id, "fixture", 10)).unwrap(),
+                1 => {
+                    let mut task = sample_task(&id, "fixture", 10);
+                    task.state = TaskState::Exited;
+                    db.upsert_task(&task).unwrap();
+                }
+                2 => { db.remove_task(&id, 11).unwrap(); }
+                3 => {
+                    drop(db);
+                    db = file.store();
+                    db.enable_mission_shadow(HOST).unwrap();
+                }
+                _ => { worker.repair_batch(0).unwrap(); }
+            }
+            let missions = count(&worker.conn, "mission_actors");
+            prop_assert_eq!(missions, count(&worker.conn, "mission_children"));
+            prop_assert_eq!(missions, count(&worker.conn, "mission_child_stays"));
+            prop_assert_eq!(missions, db.list_tasks().unwrap().len() as u64);
+        }
+    }
+}
+
+/// Measure the startup repair on an indexed prior-format database. Preparing the
+/// released-shaped records and checking their resulting memberships are outside the timer.
+#[test]
+#[cfg(not(debug_assertions))]
+fn repair_ten_thousand_existing_sessions() {
+    let fixture = Fixture::new();
+    let db = fixture.store();
+    let worker = fixture.worker();
+    let mut task = sample_task("s1", "synthetic session", 1);
+    task.host_id = Some(HostId(HOST.to_owned()));
+    let record = serde_json::to_string(&task).unwrap();
+    worker
+        .conn
+        .execute(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1
+        FROM n WHERE i<10000) INSERT INTO core_tasks(id,record_json,hlc,updated_at_secs) SELECT
+        's'||i,json_set(?1,'$.id','s'||i),'0',1 FROM n",
+            &[record.into()],
+        )
+        .unwrap();
+    assert_eq!(
+        migration_plan(&fixture.path(), HOST).unwrap().to_create,
+        10000
+    );
+    db.enable_mission_shadow(HOST).unwrap();
+    let start = std::time::Instant::now();
+    let mut cursor = 0;
+    while let Some(next) = worker.repair_batch(cursor).unwrap() {
+        cursor = next;
+    }
+    let elapsed = start.elapsed();
+    assert_eq!(count(&worker.conn, "mission_child_stays"), 10000);
+    check_metric("mission_backfill_10000_ms", elapsed.as_secs_f64() * 1000.0);
+}
+
+#[test]
+fn a_changed_snapshot_and_an_interrupted_step_leave_the_entry_pending() {
+    let file = Fixture::new();
+    let db = file.store();
+    db.enable_mission_shadow(HOST).unwrap();
+    db.upsert_task(&sample_task("a", "test", 1)).unwrap();
+    let worker = file.worker();
+    let prepared = PendingStep::oldest(&worker.conn, false, HOST)
+        .unwrap()
+        .unwrap();
+    worker
+        .conn
+        .execute("UPDATE mission_actors SET revision=revision+1", &[])
+        .unwrap();
+    assert!(!worker.conn.with_tx(|conn| prepared.commit(conn)).unwrap());
+    assert_eq!(count(&worker.conn, "mission_steps"), 0);
+    worker.conn.exec_batch("CREATE TRIGGER interrupt_commit BEFORE INSERT ON mission_steps BEGIN SELECT RAISE(ABORT,
+        'interrupted'); END;").unwrap();
+    assert!(worker.step_one().is_err());
+    let row = worker
+        .conn
+        .query(
+            "SELECT a.revision,a.step,b.state FROM mission_actors a
+        JOIN mission_mailbox b ON b.mission=a.id",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(
+        (row[0].get_u64(0), row[0].get_u64(1), row[0].get_string(2)),
+        (1, 0, "pending".into())
+    );
+    worker
+        .conn
+        .exec_batch("DROP TRIGGER interrupt_commit")
+        .unwrap();
+    assert!(file.worker().step_one().unwrap());
+    assert!(!file.worker().step_one().unwrap());
+    assert_eq!(count(&worker.conn, "mission_steps"), 1);
+}
+
+#[cfg(not(debug_assertions))]
+fn check_metric(name: &str, measured: f64) {
+    let budgets: serde_json::Value =
+        serde_json::from_str(include_str!("../../../budgets.json")).unwrap();
+    let limit = budgets["budgets"][name]["max"].as_f64().unwrap();
+    println!("PERF_METRIC {name}={measured:.2}");
+    assert!(measured <= limit, "{name} {measured:.2} exceeds {limit:.2}");
+}
+
+/// Measures the work shadow actually performs. Producing a full group of events on
+/// a second handle also captures writer contention independently of route time.
+#[cfg(not(debug_assertions))]
+#[test]
+fn shadow_route_delivery_and_steps_at_scale() {
+    use std::sync::Barrier;
+    use std::time::Instant;
+    fn percentile(mut samples: Vec<f64>) -> f64 {
+        samples.sort_by(f64::total_cmp);
+        samples[samples.len() * 95 / 100]
+    }
+    fn run() -> [f64; 4] {
+        let file = Fixture::new();
+        let store = file.store();
+        store.enable_mission_shadow(HOST).unwrap();
+        let worker = file.worker();
+        for i in 0..200 {
+            store
+                .upsert_task(&sample_task(&format!("s{i}"), "synthetic", 0))
+                .unwrap();
+        }
+        drain(&worker);
+        let emit = |conn: &SqliteConn, i: u64, kind: &str, needs: bool| {
+            let id = format!("s{}", i % 200);
+            conn.execute_cached("INSERT INTO events(source,type,class,time,received,host,subject,session,trust,data)
+                VALUES('vapord',?1,'state',?2,?2,?3,?4,?5,'host',?6)",
+                &[kind.into(),i.into(),HOST.into(),format!("session/{id}").into(),id.into(),
+                  json!({"needs_you": if needs{Some("question")}else{None}}).to_string().into()]).unwrap();
+        };
+        // A fact with no matching child work still advances the log cursor.
+        for i in 0..2000 {
+            emit(&worker.conn, i, "session.updated", false);
+        }
+        let mut routes = Vec::new();
+        loop {
+            let start = Instant::now();
+            let count = worker.route_batch().unwrap();
+            if count == 0 {
+                break;
+            }
+            routes.push(start.elapsed().as_secs_f64() * 1e6 / count as f64);
+        }
+        let mut deliveries = Vec::new();
+        let mut steps = Vec::new();
+        for i in 0..2000 {
+            emit(
+                &worker.conn,
+                i,
+                "session.activity.changed",
+                (i / 200) % 2 == 0,
+            );
+        }
+        loop {
+            let start = Instant::now();
+            let count = worker.route_batch().unwrap();
+            if count == 0 {
+                break;
+            }
+            deliveries.push(start.elapsed().as_secs_f64() * 1e6 / count as f64);
+        }
+        loop {
+            let start = Instant::now();
+            if !worker.step_one().unwrap() {
+                break;
+            }
+            steps.push(start.elapsed().as_secs_f64() * 1e6);
+        }
+        assert_eq!(steps.len(), 2000);
+        // Start the appender and reader together. The reader uses a separate connection
+        // and runs to the producer's final durable event, exercising actual WAL contention.
+        let start = Barrier::new(2);
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let writes = std::thread::scope(|scope| {
+            let other = file.worker();
+            let start_ref = &start;
+            let done_ref = &done;
+            let reader = scope.spawn(move || {
+                start_ref.wait();
+                loop {
+                    let n = other.route_batch().unwrap();
+                    let step = other.step_one().unwrap();
+                    if n == 0 && !step {
+                        if done_ref.load(std::sync::atomic::Ordering::Acquire) {
+                            break;
+                        }
+                        std::thread::yield_now();
+                    }
+                }
+            });
+            start.wait();
+            let mut samples = Vec::new();
+            for i in 0..2000 {
+                let begin = Instant::now();
+                emit(
+                    &worker.conn,
+                    i,
+                    "session.activity.changed",
+                    (i / 200) % 2 == 0,
+                );
+                samples.push(begin.elapsed().as_secs_f64() * 1e6);
+            }
+            done.store(true, std::sync::atomic::Ordering::Release);
+            reader.join().unwrap();
+            samples
+        });
+        [
+            percentile(routes),
+            percentile(deliveries),
+            percentile(steps),
+            percentile(writes),
+        ]
+    }
+    let mut fastest = [f64::INFINITY; 4];
+    for _ in 0..3 {
+        for (best, reading) in fastest.iter_mut().zip(run()) {
+            *best = best.min(reading);
+        }
+    }
+    for (metric, reading) in [
+        "mission_route_us_p95",
+        "mission_deliver_us_p95",
+        "mission_step_us_p95",
+        "event_append_contended_us_p95",
+    ]
+    .into_iter()
+    .zip(fastest)
+    {
+        check_metric(metric, reading);
+    }
+}
+
+#[test]
+fn a_continuation_advances_past_history_and_late_events_keep_the_old_generation() {
+    let file = Fixture::new();
+    let db = file.store();
+    db.enable_mission_shadow(HOST).unwrap();
+    let worker = file.worker();
+    db.upsert_task(&sample_task("a", "first", 1)).unwrap();
+    let (mission, _) = member(&worker.conn, "a");
+    for generation in 1..=3 {
+        let key = format!("child/main/started/g{generation}");
+        worker.conn.execute("INSERT INTO mission_mailbox(mission,lane,key,kind,source,issuer,subject,body,first_at,last_at,state)
+             VALUES(?1,'normal',?2,'child.started','child','kernel','session/a','{}',1,1,'done')",&[mission.as_str().into(),key.into()]).unwrap();
+    }
+    let mut next = sample_task("b", "next", 2);
+    next.facets
+        .insert(vapor_proto::RESUME_FACET.into(), json!({"from":"a"}));
+    db.upsert_task(&next).unwrap();
+    assert_eq!(member(&worker.conn, "b"), (mission.clone(), 4));
+    event(&worker.conn, "session.ended", json!({"exit_code":0}));
+    drain(&worker);
+    let row=worker.conn.query("SELECT c.child,c.status,a.status FROM mission_actors a JOIN mission_children c ON c.mission=a.id WHERE a.id=?1",&[mission.into()]).unwrap();
+    assert_eq!(
+        (
+            row[0].get_string(0),
+            row[0].get_string(1),
+            row[0].get_string(2)
+        ),
+        ("session/b".into(), "running".into(), "active".into())
+    );
+    assert_eq!(
+        worker
+            .conn
+            .query(
+                "SELECT generation FROM mission_child_stays WHERE child='session/a'",
+                &[]
+            )
+            .unwrap()[0]
+            .get_u64(0),
+        1
+    );
+    assert!(
+        worker
+            .conn
+            .query(
+                "SELECT 1 FROM mission_steps WHERE entry_key='child/main/exited/g1'",
+                &[]
+            )
+            .unwrap()
+            .len()
+            == 1
+    );
+}
+
+#[test]
+fn invalid_entry_retries_then_pauses_only_its_mission() {
+    let file = Fixture::new();
+    let db = file.store();
+    db.enable_mission_shadow(HOST).unwrap();
+    for id in ["broken", "healthy"] {
+        db.upsert_task(&sample_task(id, "synthetic", 1)).unwrap();
+    }
+    let worker = file.worker();
+    let (mission, _) = member(&worker.conn, "broken");
+    worker
+        .conn
+        .execute(
+            "UPDATE mission_mailbox SET body='invalid' WHERE mission=?1",
+            &[mission.as_str().into()],
+        )
+        .unwrap();
+    drain(&worker);
+    let journal = worker
+        .conn
+        .query(
+            "SELECT count(*),count(step),min(outcome) FROM mission_step_aborts WHERE mission=?1",
+            &[mission.as_str().into()],
+        )
+        .unwrap();
+    assert_eq!(
+        (
+            journal[0].get_u64(0),
+            journal[0].get_u64(1),
+            journal[0].get_string(2)
+        ),
+        (3, 0, "aborted".into())
+    );
+    let entry = worker.conn.query("SELECT a.status,b.state,b.reason,a.step FROM mission_actors a JOIN mission_mailbox b ON b.mission=a.id WHERE a.id=?1", &[mission.into()]).unwrap();
+    assert_eq!(
+        (
+            entry[0].get_string(0),
+            entry[0].get_string(1),
+            entry[0].get_string(2),
+            entry[0].get_u64(3)
+        ),
+        ("paused".into(), "dropped".into(), "step_failed".into(), 0)
+    );
+    assert_eq!(count(&worker.conn, "mission_steps"), 1);
+}
+
+#[test]
+fn a_lost_session_is_uncertain_until_its_own_terminal_report() {
+    let file = Fixture::new();
+    let db = file.store();
+    db.enable_mission_shadow(HOST).unwrap();
+    let mut task = sample_task("a", "synthetic", 1);
+    db.upsert_task(&task).unwrap();
+    task.state = TaskState::Failed;
+    task.updated_at_secs += 1;
+    task.facets
+        .insert(vapor_proto::LOST_FACET.into(), json!({"at":2}));
+    db.upsert_task(&task).unwrap();
+    let worker = file.worker();
+    for _ in 0..2 {
+        event(&worker.conn, "session.updated", json!({"state":"failed"}));
+    }
+    drain(&worker);
+    let child = worker
+        .conn
+        .query("SELECT status FROM mission_children", &[])
+        .unwrap();
+    assert_eq!(child[0].get_string(0), "lost");
+    let actor = worker
+        .conn
+        .query("SELECT status FROM mission_actors", &[])
+        .unwrap();
+    assert_eq!(actor[0].get_string(0), "active");
+    assert_eq!(count(&worker.conn, "mission_steps"), 2);
+    event(&worker.conn, "session.ended", json!({"exit_code":0}));
+    drain(&worker);
+    let actor = worker
+        .conn
+        .query("SELECT status FROM mission_actors", &[])
+        .unwrap();
+    assert_eq!(actor[0].get_string(0), "ended");
+}
+
+#[test]
+fn reenabling_shadow_retires_tombstoned_memberships() {
+    let file = Fixture::new();
+    let db = file.store();
+    db.enable_mission_shadow(HOST).unwrap();
+    db.upsert_task(&sample_task("removed", "synthetic", 1))
+        .unwrap();
+    drop(db);
+    let db = file.store();
+    db.remove_task("removed", 12).unwrap();
+    let worker = file.worker();
+    assert_eq!(count(&worker.conn, "mission_actors"), 1);
+    db.enable_mission_shadow(HOST).unwrap();
+    let mut cursor = 0;
+    while let Some(next) = worker.repair_batch(cursor).unwrap() {
+        cursor = next;
+    }
+    assert_eq!(count(&worker.conn, "mission_actors"), 0);
+}
+
+#[test]
+fn a_new_continuation_adopts_unrepaired_ancestors_in_reverse_insertion_order() {
+    let file = Fixture::new();
+    let db = file.store();
+    let continuation = |id: &str, predecessor: &str, at| {
+        let mut task = sample_task(id, "synthetic", at);
+        task.facets.insert(
+            vapor_proto::RESUME_FACET.into(),
+            json!({"from":predecessor}),
+        );
+        task
+    };
+    db.upsert_task(&continuation("branch", "original", 2))
+        .unwrap();
+    db.upsert_task(&sample_task("original", "synthetic", 1))
+        .unwrap();
+    db.enable_mission_shadow(HOST).unwrap();
+    db.upsert_task(&continuation("current", "branch", 3))
+        .unwrap();
+    let worker = file.worker();
+    let (mission, generation) = member(&worker.conn, "current");
+    assert_eq!(generation, 3);
+    assert!(worker.repair_batch(0).unwrap().is_none());
+    let stays = worker
+        .conn
+        .query(
+            "SELECT child,generation FROM mission_child_stays WHERE mission=?1 ORDER BY generation",
+            &[mission.into()],
+        )
+        .unwrap();
+    let history = stays
+        .iter()
+        .map(|r| (r.get_string(0), r.get_u64(1)))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        history,
+        [
+            ("session/original".into(), 1),
+            ("session/branch".into(), 2),
+            ("session/current".into(), 3)
+        ]
+    );
+    db.remove_task("current", 4).unwrap();
+    let removed = worker
+        .conn
+        .query(
+            "SELECT status,pid,generation FROM mission_children WHERE child='session/current'",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(
+        (
+            removed[0].get_string(0),
+            removed[0].get_opt_string(1),
+            removed[0].get_u64(2)
+        ),
+        ("lost".into(), None, 3)
+    );
+    db.upsert_task(&continuation("again", "original", 5))
+        .unwrap();
+    assert_eq!(member(&worker.conn, "again").1, 4);
+    db.remove_task("again", 6).unwrap();
+    assert_eq!(count(&worker.conn, "mission_actors"), 1);
+    db.remove_task("original", 5).unwrap();
+    db.remove_task("branch", 6).unwrap();
+    assert_eq!(count(&worker.conn, "mission_actors"), 0);
+}
+
+#[test]
+fn a_bad_record_or_event_does_not_hide_valid_later_work() {
+    let file = Fixture::new();
+    let db = file.store();
+    for name in ["odd", "a"] {
+        db.upsert_task(&sample_task(name, "synthetic", 1)).unwrap();
+    }
+    let worker = file.worker();
+    worker
+        .conn
+        .execute(
+            "UPDATE core_tasks SET record_json=json_set(record_json,'$.state','future_state') WHERE id='odd'",
+            &[],
+        )
+        .unwrap();
+    db.enable_mission_shadow(HOST).unwrap();
+    let mut cursor = 0;
+    while let Some(next) = worker.repair_batch(cursor).unwrap() {
+        cursor = next;
+    }
+    assert_eq!(count(&worker.conn, "mission_actors"), 1);
+    let plan = migration_plan(&file.path(), HOST).unwrap();
+    assert_eq!(plan.anomalies, ["odd"]);
+    event(&worker.conn, "session.started", json!({}));
+    worker
+        .conn
+        .execute("UPDATE events SET data='invalid'", &[])
+        .unwrap();
+    event(&worker.conn, "session.ended", json!({"exit_code":null}));
+    drain(&worker);
+    assert_eq!(
+        worker
+            .conn
+            .query("SELECT status FROM mission_children", &[])
+            .unwrap()[0]
+            .get_string(0),
+        "running"
+    );
+    event(&worker.conn, "session.ended", json!({"exit_code":17}));
+    drain(&worker);
+    assert_eq!(
+        worker
+            .conn
+            .query("SELECT outcome FROM mission_actors", &[])
+            .unwrap()[0]
+            .get_string(0),
+        "failed"
+    );
+}
+
+#[test]
+fn interrupted_bulk_repair_commits_no_partial_membership_and_retries_cleanly() {
+    let file = Fixture::new();
+    let store = file.store();
+    for id in ["a", "b", "c"] {
+        store.upsert_task(&sample_task(id, "synthetic", 1)).unwrap();
+    }
+    store.enable_mission_shadow(HOST).unwrap();
+    let worker = file.worker();
+    worker
+        .conn
+        .exec_batch(
+            "CREATE TRIGGER fail_bulk_stay BEFORE INSERT ON mission_child_stays
+        WHEN NEW.child='session/b' BEGIN SELECT RAISE(ABORT,'synthetic interruption'); END",
+        )
+        .unwrap();
+    assert!(worker.repair_batch(0).is_err());
+    for table in [
+        "mission_actors",
+        "mission_children",
+        "mission_child_stays",
+        "mission_mailbox",
+    ] {
+        assert_eq!(count(&worker.conn, table), 0);
+    }
+    worker
+        .conn
+        .exec_batch("DROP TRIGGER fail_bulk_stay")
+        .unwrap();
+    worker.repair_batch(0).unwrap();
+    for table in [
+        "mission_actors",
+        "mission_children",
+        "mission_child_stays",
+        "mission_mailbox",
+    ] {
+        assert_eq!(count(&worker.conn, table), 3);
+    }
+    assert!(worker.repair_batch(0).unwrap().is_none());
+}
+
+#[test]
+fn downgraded_shadow_preserves_newer_commands_and_steps_only_its_builtin_entries() {
+    let file = Fixture::new();
+    let store = file.store();
+    store.enable_mission_shadow(HOST).unwrap();
+    store
+        .upsert_task(&sample_task("first", "synthetic", 1))
+        .unwrap();
+    let worker = file.worker();
+    let (mission, _) = member(&worker.conn, "first");
+    worker.conn.execute("INSERT INTO mission_mailbox(mission,lane,key,kind,source,issuer,subject,body,first_at,last_at)
+        VALUES(?1,'normal','req/future','command','command','person','session/first','{}',2,2)",
+        &[mission.into()]).unwrap();
+    store
+        .upsert_task(&sample_task("later", "synthetic", 3))
+        .unwrap();
+    drain(&worker);
+    assert_eq!(count(&worker.conn, "mission_steps"), 2);
+    let rows = worker
+        .conn
+        .query(
+            "SELECT state,attempts FROM mission_mailbox WHERE key='req/future'",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(
+        (rows[0].get_string(0), rows[0].get_u64(1)),
+        ("pending".into(), 0)
+    );
+}
+
+#[test]
+fn deleting_the_last_session_from_an_upgraded_journal_preserves_its_live_receipt() {
+    let file = Fixture::new();
+    let store = file.store();
+    store.enable_mission_shadow(HOST).unwrap();
+    let worker = file.worker();
+    store
+        .upsert_task(&sample_task("child", "synthetic", 1))
+        .unwrap();
+    drain(&worker);
+    let (mission, _) = member(&worker.conn, "child");
+    worker
+        .conn
+        .exec_batch(
+            "CREATE TABLE fixture_outcomes(mission TEXT,state TEXT);
+         CREATE VIEW mission_history_holds AS
+             SELECT mission FROM fixture_outcomes WHERE state='unknown';",
+        )
+        .unwrap();
+    worker
+        .conn
+        .execute(
+            "INSERT INTO fixture_outcomes VALUES(?1,'unknown')",
+            &[mission.as_str().into()],
+        )
+        .unwrap();
+    store.remove_task("child", 3).unwrap();
+    assert_eq!(count(&worker.conn, "mission_child_stays"), 0);
+    assert_eq!(count(&worker.conn, "mission_steps"), 1);
+    let owner=worker.conn.query("SELECT c.status FROM mission_children c JOIN mission_actors a ON a.id=c.mission WHERE a.id=?1", &[mission.into()]).unwrap();
+    assert_eq!(owner[0].get_string(0), "lost");
+}

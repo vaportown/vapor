@@ -148,8 +148,8 @@ fn the_table_is_consistent() {
             }
         }
     }
-    assert_eq!(KEYS.len(), 43);
-    assert_eq!(KEYS.iter().filter(|k| k.spend_bearing).count(), 36);
+    assert_eq!(KEYS.len(), 44);
+    assert_eq!(KEYS.iter().filter(|k| k.spend_bearing).count(), 37);
 }
 
 // spec[verify definition.scopes]
@@ -503,6 +503,7 @@ fn golden_rows() -> Vec<(&'static str, Value, &'static str, bool, bool, char)> {
         ("manager.wakes", json!(["mission.started", "child.exited", "child.stalled", "child.deadline",
                                  "timer.fired", "decision.answered", "mailbox.overflow"]), "GM", true, false, 'R'),
         ("limits.max_parallel", json!(4), "GPM", true, false, 'R'),
+        ("files.max_file_bytes", json!(1i64 << 30), "G", true, false, 'R'),
         ("limits.unattended", json!(8), "G", true, false, 'R'),
         ("limits.starts_per_hour", json!(12), "GPM", true, false, 'R'),
         ("limits.max_restarts", json!(3), "GPM", true, false, 'R'),
@@ -620,6 +621,7 @@ fn wider_both_ways_for_every_spend_bearing_leaf() {
         ("manager.mode", json!("none"), json!("judge"), false),
         ("manager.wakes", json!(["child.exited"]), json!(["child.exited", "timer.fired"]), false),
         ("limits.max_parallel", json!(2), json!(3), false),
+        ("files.max_file_bytes", json!(1000), json!(1001), false),
         ("limits.unattended", json!(8), json!(9), false),
         ("limits.starts_per_hour", json!(12), json!(13), false),
         ("limits.max_restarts", json!(3), json!(4), false),

@@ -1,0 +1,12 @@
+Summarize this completed turn in one short line (up to 40 words).
+Decide whether the turn starts a new chapter by the objective it advances.
+A continuation on another provider can advance the same objective. Return the
+running summary for the chapter this turn belongs to (up to 120 words). Keep
+the latest completed chapter separate from the chapter in progress.
+Use done for completed work, partial for progress, asked for a decision from
+the person, stuck for a blocker, failed for an unsuccessful attempt, or answered
+when the person requested an answer. In asks, copy the exact question text
+from the response for each outstanding decision that needs the person. A retry
+already queued by Vapor needs no answer. Return one JSON object with turn_summary
+and chapter_summary as strings, starts_chapter as a boolean, outcome as a string,
+and asks as a list of quoted strings.

@@ -658,6 +658,124 @@ mod unix_e2e {
         assert_eq!(json_files.len(), 1, "expected 1 staged handoff JSON file");
     }
 
+    fn real_pty_resizes_the_attached_replacement_for_a_full_redraw() {
+        use std::process::{Command, Stdio};
+        use vapor::host_tty::TermSize;
+
+        fn size_of(tty: &fs::File) -> String {
+            let size = Command::new("stty")
+                .arg("size")
+                .stdin(Stdio::from(tty.try_clone().unwrap()))
+                .output()
+                .unwrap();
+            assert!(size.status.success(), "stty output: {size:?}");
+            String::from_utf8(size.stdout).unwrap().trim().to_owned()
+        }
+
+        let dir = unique_temp_dir("swap-redraw");
+        let config_a = dir.join("codex-a");
+        let config_b = dir.join("codex-b");
+        fs::create_dir(&config_a).unwrap();
+        fs::create_dir(&config_b).unwrap();
+        let tty_path = dir.join("replacement.tty");
+        let restored = dir.join("restored.fifo");
+        assert!(
+            Command::new("mkfifo")
+                .arg(&restored)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let restored = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(restored)
+            .unwrap();
+
+        let script_a = dir.join("mock_a.sh");
+        let limit = frame_file(&dir, "limit", samples::CODEX_USAGE_LIMIT);
+        write_executable_script(
+            &script_a,
+            &format!("#!/bin/sh\n{WATCHDOG}\ncat '{limit}'\nwhile IFS= read -r line; do :; done\n"),
+        );
+        let script_b = dir.join("mock_b.sh");
+        let idle = frame_file(&dir, "idle", samples::CODEX_IDLE);
+        write_executable_script(
+            &script_b,
+            &format!(
+                "#!/bin/sh\n{WATCHDOG}\n\
+             stty -echo\n\
+             tty > replacement.tty || exit 1\n\
+             cat '{idle}'\n\
+             IFS= read -r handoff || exit 2\n\
+             IFS= read -r ready < restored.fifo || exit 3\n\
+             [ \"$ready\" = restored ] && [ \"$(stty size)\" = '30 100' ]\n",
+            ),
+        );
+
+        let store = LocalPoolStore::in_memory();
+        for (id, label, path) in [
+            ("codex:a", "Codex A", &config_a),
+            ("codex:b", "Codex B", &config_b),
+        ] {
+            let mut account = make_claude_account(id, label, path);
+            account.provider = ProviderKind::Codex;
+            store.upsert_account(account).unwrap();
+        }
+        let mut config = RunnerConfig::new(ProviderKind::Codex, dir.to_string_lossy().as_ref());
+        config.session_id = SessionId("swap-redraw-sess".into());
+        config.handoff_dir = dir.join("handoffs");
+        config.initial_prompt = Some("keep going".into());
+        config.pace = fast_pace();
+
+        let tty = Arc::new(Mutex::new(None::<fs::File>));
+        let tty_at_handoff = Arc::clone(&tty);
+        let host_out = SharedBuf::default();
+        let outcome = PtySessionRunner::new(config, store)
+            .with_spawn_customizer(move |account, mut spec| {
+                let script = if account.id.0 == "codex:a" {
+                    &script_a
+                } else {
+                    &script_b
+                };
+                spec.program = script.to_string_lossy().into_owned();
+                spec.argv.clear();
+                spec
+            })
+            .with_handoff_callback(move |_| {
+                // The wrapper has shrunk the PTY and has yet to return to the loop
+                // that restores it. The kernel size is independent of when B runs.
+                let path = fs::read_to_string(&tty_path).unwrap();
+                let slave = fs::File::open(path.trim()).unwrap();
+                assert_eq!(size_of(&slave), "29 100", "size at handoff");
+                *tty_at_handoff.lock().unwrap() = Some(slave);
+            })
+            .with_size_source(move || {
+                let mut slave = tty.lock().unwrap();
+                if slave
+                    .as_ref()
+                    .is_some_and(|slave| size_of(slave) == "30 100")
+                {
+                    (&restored).write_all(b"restored\n").unwrap();
+                    slave.take();
+                }
+                Some(TermSize {
+                    rows: 30,
+                    cols: 100,
+                })
+            })
+            .run_with_writer(host_out.clone(), None)
+            .expect("runner should complete handoff");
+
+        assert_eq!(outcome.swap_epoch, SwapEpoch(1));
+        assert_eq!(
+            outcome.exit_code,
+            0,
+            "fixture output: {}",
+            host_out.as_string()
+        );
+    }
+
     /// Claude's model-limit menu as Claude Code 2.1.340 draws it, naming the model.
     fn fable_limit_menu() -> String {
         let menu = samples::CLAUDE_LIMIT_MENU.replace(
@@ -2680,6 +2798,72 @@ mod unix_e2e {
         );
     }
 
+    fn real_pty_rejudges_an_approval_after_the_quota_dialog() {
+        let dir = unique_temp_dir("approval-quota");
+        let question = frame_file(&dir, "approval", samples::CLAUDE_COMMAND_APPROVAL);
+        let limit = frame_file(&dir, "limit", samples::CLAUDE_LIMIT_MENU);
+        let first = dir.join("first-request");
+        let withdrawn = dir.join("withdrawn");
+        let second = dir.join("second-request");
+        let script = dir.join("claude.sh");
+        write_executable_script(
+            &script,
+            &format!(
+                "#!/bin/sh\n{WATCHDOG}\nstty -icanon -echo min 0 time 1\n\
+                 cat '{question}'\n\
+                 for i in $(seq 100); do [ -f '{first}' ] && break; sleep 0.01; done\n\
+                 [ -f '{first}' ] || exit 1\n\
+                 cat '{limit}'\n\
+                 for i in $(seq 100); do [ -f '{withdrawn}' ] && break; sleep 0.01; done\n\
+                 cat '{question}'\n\
+                 for i in $(seq 100); do [ -f '{second}' ] && exit 0; sleep 0.01; done\n\
+                 exit 2\n",
+                first = first.display(),
+                withdrawn = withdrawn.display(),
+                second = second.display(),
+            ),
+        );
+        let store = LocalPoolStore::in_memory();
+        store
+            .upsert_account(make_claude_account("claude:a", "Account A", &dir))
+            .unwrap();
+        let mut config =
+            RunnerConfig::new(ProviderKind::Claude, dir.to_string_lossy().into_owned());
+        config.session_id = SessionId("e2e-approval-quota".into());
+        config.cols = 200;
+        config.pace = fast_pace();
+        config.approvals.mode = ApprovalMode::Auto;
+        let host_out = SharedBuf::default();
+        let outcome = PtySessionRunner::new(config, store)
+            .with_spawn_customizer(move |_, mut spec| {
+                spec.program = script.to_string_lossy().into_owned();
+                spec
+            })
+            .with_judge(|_| Err("No verdict.".into()))
+            .with_event_callback(move |event| {
+                if let PoolEvent::ApprovalUpdated(record) = event {
+                    let marker = match record.state {
+                        ApprovalState::Reviewing if !first.exists() => &first,
+                        ApprovalState::Reviewing => &second,
+                        ApprovalState::Withdrawn if !withdrawn.exists() => &withdrawn,
+                        _ => return,
+                    };
+                    fs::write(marker, record.approval_id).unwrap();
+                }
+            })
+            .run_with_writer(host_out.clone(), None)
+            .unwrap();
+        assert_eq!(outcome.exit_code, 0, "captured:\n{}", host_out.as_string());
+        assert_eq!(
+            fs::read_to_string(dir.join("first-request")).unwrap(),
+            fs::read_to_string(dir.join("withdrawn")).unwrap()
+        );
+        assert_ne!(
+            fs::read_to_string(dir.join("first-request")).unwrap(),
+            fs::read_to_string(dir.join("second-request")).unwrap()
+        );
+    }
+
     // Regression: under an MCP tool approval Codex writes empty frames many times a
     // second, so its output never went quiet, and an approved request was never pressed.
     fn real_pty_presses_an_approved_request_while_the_client_redraws_nothing() {
@@ -3720,12 +3904,8 @@ mod unix_e2e {
     /// order, so the list runs from slowest to fastest: a long test started last would
     /// keep the binary running after the others finish.
     pub(crate) const TRIALS: &[crate::harness::Trial] = trials![
-        real_pty_rotation_resumes_a_reopened_session_on_the_next_harness,
         real_pty_refuses_a_fork_named_by_something_else_than_a_session_id,
-        real_pty_continues_a_turn_that_failed_transiently_and_only_once,
         real_pty_rotates_in_place_on_usage_limit_and_delivers_handoff,
-        real_pty_rotation_keeps_an_unknown_response_unconfirmed,
-        real_pty_rotation_sends_no_more_keys_into_a_different_draft,
         real_pty_types_nothing_when_auto_continue_is_off,
         real_pty_rotation_leaves_a_new_question_alone_before_first_enter,
         real_pty_rotation_sends_no_key_into_a_paid_usage_menu,
@@ -3734,6 +3914,7 @@ mod unix_e2e {
         real_pty_answers_the_launch_folder_question_for_its_own_folder,
         real_pty_leaves_a_question_about_another_folder_and_reports_it_needs_you,
         real_pty_approves_a_harmless_command_with_one_enter,
+        real_pty_rejudges_an_approval_after_the_quota_dialog,
         real_pty_inbox_reports_a_message_in_hand_when_the_terminal_closes,
         real_pty_presses_an_approved_request_while_the_client_redraws_nothing,
         real_pty_redeems_one_reset_when_the_refusal_is_redrawn_in_pieces,
@@ -3769,5 +3950,12 @@ mod unix_e2e {
         real_pty_answers_the_replacements_folder_question_with_arrow_then_enter,
         real_pty_rotation_reports_the_paid_choice_returned_after_enter,
         real_pty_rotation_reports_a_codex_refusal_after_enter,
+        real_pty_resizes_the_attached_replacement_for_a_full_redraw,
+        // The four slowest left in the timed run, 0.6 to 0.8 s each of settle windows and
+        // pacing waits, moved when the timed run neared its budget again.
+        real_pty_continues_a_turn_that_failed_transiently_and_only_once,
+        real_pty_rotation_sends_no_more_keys_into_a_different_draft,
+        real_pty_rotation_keeps_an_unknown_response_unconfirmed,
+        real_pty_rotation_resumes_a_reopened_session_on_the_next_harness,
     ];
 }

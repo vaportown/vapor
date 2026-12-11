@@ -1,0 +1,61 @@
+# Copyright 2026 XTE Industries LLC
+# SPDX-License-Identifier: FSL-1.1-MIT
+
+import copy
+import json
+import runpy
+import unittest
+from pathlib import Path
+
+EVAL = runpy.run_path(str(Path(__file__).with_name("eval-turn-digests.py")))
+
+
+class TurnDigestEvaluation(unittest.TestCase):
+    def setUp(self):
+        self.cases = json.loads(EVAL["CASES"].read_text())
+        self.outputs = {
+            c["id"]: {**copy.deepcopy(c["expected"]), "turn_summary": "Finished the check.",
+                      "chapter_summary": "The check completed and its result is available."}
+            for c in self.cases
+        }
+
+    def test_requests_expose_only_the_context_available_at_the_turn(self):
+        requests = list(EVAL["requests"](self.cases))
+        self.assertEqual(len(requests), 10)
+        self.assertEqual({c["expected"]["outcome"] for c in self.cases}, EVAL["OUTCOMES"])
+        for request in requests:
+            self.assertEqual(set(request["input"]), {"turn", "previous_chapter", "current_chapter", "request", "response"})
+            self.assertNotIn("expected", request)
+        self.assertTrue(requests[3]["input"]["previous_chapter"])
+
+    def test_two_compulsory_openings_do_not_inflate_boundary_accuracy(self):
+        score = EVAL["evaluate"](self.cases, self.outputs)
+        self.assertEqual(score["chapter_decisions"], 8)
+        self.assertEqual(score["boundaries_correct"], 8)
+        self.assertEqual(score["asks_matched"], 2)
+        self.outputs["guide.2"]["starts_chapter"] = True
+        self.outputs["guide.3"]["asks"] = []
+        self.outputs["review.2"]["asks"] = ["Vapor has queued the retry."]
+        score = EVAL["evaluate"](self.cases, self.outputs)
+        self.assertEqual(score["boundaries_correct"], 7)
+        self.assertEqual((score["false_asks"], score["missed_asks"]), (1, 1))
+        self.assertEqual(score["failed_cases"], ["guide.2", "guide.3", "review.2"])
+
+    def test_incomplete_set_or_invented_question_fails_before_scoring(self):
+        with self.assertRaises(ValueError):
+            EVAL["evaluate"](self.cases, {})
+        self.outputs["review.3"]["asks"] = ["Approve a purchase?"]
+        with self.assertRaises(ValueError):
+            EVAL["evaluate"](self.cases, self.outputs)
+
+    def test_invalid_summary_or_first_boundary_is_rejected(self):
+        for key, value in (("turn_summary", "long " * 41), ("chapter_summary", "first\nsecond"),
+                           ("starts_chapter", False), ("starts_chapter", 1)):
+            outputs = copy.deepcopy(self.outputs)
+            outputs["guide.1"][key] = value
+            with self.assertRaises(ValueError):
+                EVAL["evaluate"](self.cases, outputs)
+
+
+if __name__ == "__main__":
+    unittest.main()

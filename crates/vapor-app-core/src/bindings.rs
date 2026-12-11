@@ -17,6 +17,7 @@ pub enum SurfaceError {
 #[derive(uniffi::Object)]
 pub struct SurfaceCore {
     store: AppCoreStore,
+    #[cfg(feature = "plugins")]
     device_id: String,
 }
 
@@ -29,8 +30,46 @@ impl SurfaceCore {
             None => AppCoreStore::new_in_memory(&device_id),
         }
         .map_err(|message| SurfaceError::Invalid { message })?;
-        Ok(Arc::new(Self { store, device_id }))
+        Ok(Arc::new(Self {
+            store,
+            #[cfg(feature = "plugins")]
+            device_id,
+        }))
     }
+    pub fn update_tasks(&self, json: String) -> Result<(), SurfaceError> {
+        let records = serde_json::from_str(&json).map_err(|e| SurfaceError::Invalid {
+            message: e.to_string(),
+        })?;
+        self.store
+            .replace_tasks(records)
+            .map_err(|message| SurfaceError::Invalid { message })
+    }
+    pub fn apply_event(&self, json: String) -> Result<(), SurfaceError> {
+        self.store
+            .apply_event_json(&json)
+            .map_err(|message| SurfaceError::Invalid { message })
+    }
+    pub fn search(&self, query: String) {
+        self.store.set_search_query(query)
+    }
+    pub fn select(&self, id: Option<String>) {
+        self.store.select_task(id)
+    }
+    pub fn sessions(&self, width: f32) -> Result<String, SurfaceError> {
+        serde_json::to_string(
+            &self
+                .store
+                .present_sessions(ViewportClass::from_width_pt(width)),
+        )
+        .map_err(|e| SurfaceError::Invalid {
+            message: e.to_string(),
+        })
+    }
+}
+
+#[cfg(feature = "plugins")]
+#[uniffi::export]
+impl SurfaceCore {
     pub fn stage_signed_package(
         &self,
         bytes: Vec<u8>,
@@ -62,19 +101,6 @@ impl SurfaceCore {
     ) -> Result<String, SurfaceError> {
         self.review_signed_package(&id, &sha256, Some(&approval_token))
     }
-    pub fn update_tasks(&self, json: String) -> Result<(), SurfaceError> {
-        let records = serde_json::from_str(&json).map_err(|e| SurfaceError::Invalid {
-            message: e.to_string(),
-        })?;
-        self.store
-            .replace_tasks(records)
-            .map_err(|message| SurfaceError::Invalid { message })
-    }
-    pub fn apply_event(&self, json: String) -> Result<(), SurfaceError> {
-        self.store
-            .apply_event_json(&json)
-            .map_err(|message| SurfaceError::Invalid { message })
-    }
     pub fn evaluate_slot(
         &self,
         slot: String,
@@ -103,27 +129,12 @@ impl SurfaceCore {
             message: e.to_string(),
         })
     }
-    pub fn search(&self, query: String) {
-        self.store.set_search_query(query)
-    }
-    pub fn select(&self, id: Option<String>) {
-        self.store.select_task(id)
-    }
-    pub fn sessions(&self, width: f32) -> Result<String, SurfaceError> {
-        serde_json::to_string(
-            &self
-                .store
-                .present_sessions(ViewportClass::from_width_pt(width)),
-        )
-        .map_err(|e| SurfaceError::Invalid {
-            message: e.to_string(),
-        })
-    }
 }
 
 fn invalid(message: String) -> SurfaceError {
     SurfaceError::Invalid { message }
 }
+#[cfg(feature = "plugins")]
 impl SurfaceCore {
     fn review_signed_package(
         &self,
@@ -168,7 +179,7 @@ impl SurfaceCore {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "plugins"))]
 mod registry_tests {
     use super::*;
     #[test]

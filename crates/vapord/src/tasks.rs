@@ -25,6 +25,10 @@ pub const TRIGGER_FACET: &str = "vapor.trigger";
 pub struct TaskStore {
     tasks: BTreeMap<String, TaskRecord>,
     dirty: BTreeSet<String>,
+    pub(crate) controlling_panes: BTreeSet<String>,
+    /// Archive has accepted these sessions for confirmed closure. A new question
+    /// must be admitted before that decision, or get an explicit conflict.
+    pub(crate) archiving_sessions: BTreeSet<String>,
     /// The running sessions a trigger started, by record id.
     started: BTreeSet<String>,
     freed: Option<Arc<Notify>>,
@@ -100,6 +104,14 @@ fn note(
     }
 }
 
+fn adoption_folder(cwd: &str) -> String {
+    Path::new(cwd.trim_end_matches('/'))
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| cwd.to_owned())
+}
+
 impl TaskStore {
     /// Creates an empty `TaskStore`.
     pub fn new() -> Self {
@@ -121,6 +133,8 @@ impl TaskStore {
         Ok(Self {
             tasks,
             dirty: BTreeSet::new(),
+            controlling_panes: BTreeSet::new(),
+            archiving_sessions: BTreeSet::new(),
             started,
             freed: None,
         })
@@ -237,6 +251,62 @@ impl TaskStore {
         self.tasks.get(id).cloned()
     }
 
+    /// Matches the local wrapper and pane that a control request observed. A
+    /// second live claimant makes the target ambiguous until one session ends.
+    pub(crate) fn current_pane_owner(
+        &self,
+        expected: &TaskRecord,
+        host: &HostId,
+    ) -> Option<&TaskRecord> {
+        let current = self.tasks.get(&expected.id)?;
+        let block = expected
+            .rex_block
+            .as_deref()
+            .filter(|b| !b.trim().is_empty())?;
+        if current.host_id.as_ref().is_some_and(|h| h != host)
+            || current.host_id != expected.host_id
+            || current.origin != expected.origin
+            || current.session_id != expected.session_id
+            || current.pid != expected.pid
+            || current.rex_session != expected.rex_session
+            || current.rex_window != expected.rex_window
+            || current.rex_block != expected.rex_block
+            || self.tasks.values().any(|other| {
+                other.id != expected.id
+                    && other.host_id.as_ref().is_none_or(|h| h == host)
+                    && other.rex_block.as_deref() == Some(block)
+                    && !matches!(other.state, TaskState::Exited | TaskState::Failed)
+            })
+        {
+            return None;
+        }
+        Some(current)
+    }
+
+    /// A wrapper may move to another block while Rex acts on the old one. It
+    /// cannot register a new owner of that same block until the action returns.
+    pub(crate) fn allow_pane_registration(
+        &self,
+        block: Option<&str>,
+        existing: Option<&str>,
+    ) -> io::Result<()> {
+        if self.controlling_panes.is_empty() {
+            return Ok(());
+        }
+        let target = block.map(str::trim).filter(|b| !b.is_empty()).or_else(|| {
+            existing
+                .and_then(|id| self.tasks.get(id))
+                .and_then(|task| task.rex_block.as_deref())
+        });
+        if target.is_some_and(|block| self.controlling_panes.contains(block)) {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "Rex is controlling this pane; retry registration",
+            ));
+        }
+        Ok(())
+    }
+
     /// Inserts or replaces a task, and marks it for persistence.
     pub fn upsert(&mut self, task: TaskRecord) {
         self.dirty.insert(task.id.clone());
@@ -256,6 +326,18 @@ impl TaskStore {
         now_secs: u64,
     ) -> Option<TaskRecord> {
         let task = self.tasks.get_mut(id)?;
+        // A native resume registers before starting Claude. The first wrapper
+        // owns the intent, and a retired intent must refuse a delayed wrapper.
+        if task.resumes_native_conversation()
+            && (matches!(task.state, TaskState::Exited | TaskState::Failed)
+                || task
+                    .session_id
+                    .as_ref()
+                    .is_some_and(|owner| owner != &req.session_id))
+        {
+            return None;
+        }
+
         // The same session registering again (after an account switch) changes whose
         // process and account it is, not what the task was last doing.
         let registering_again = task.session_id.as_ref() == Some(&req.session_id);
@@ -296,6 +378,15 @@ impl TaskStore {
         Some(task.clone())
     }
 
+    /// The name that adoption would publish, including a retained or pinned title.
+    pub(crate) fn adoption_title(&self, req: &AdoptSessionRequest) -> String {
+        self.tasks
+            .values()
+            .find(|task| task.session_id.as_ref() == Some(&req.session_id))
+            .map(|task| task.title.clone())
+            .unwrap_or_else(|| adoption_folder(&req.cwd))
+    }
+
     /// Registers (or refreshes) the task for a session a person started in their own
     /// terminal. Idempotent per session: an account switch re-adopts the same task.
     pub fn adopt(
@@ -304,6 +395,18 @@ impl TaskStore {
         host_id: Option<HostId>,
         tier: Option<ModelTier>,
         now_secs: u64,
+    ) -> TaskRecord {
+        let title = self.adoption_title(req);
+        self.adopt_with_title(req, host_id, tier, now_secs, title)
+    }
+
+    pub(crate) fn adopt_with_title(
+        &mut self,
+        req: &AdoptSessionRequest,
+        host_id: Option<HostId>,
+        tier: Option<ModelTier>,
+        now_secs: u64,
+        title: String,
     ) -> TaskRecord {
         let clean = |value: &Option<String>| {
             value
@@ -317,6 +420,7 @@ impl TaskStore {
             .values_mut()
             .find(|t| t.session_id.as_ref() == Some(&req.session_id))
         {
+            task.title = title;
             task.pid = watched_pid(req.pid, req.host_id.as_ref(), host_id.as_ref());
             task.account_id = Some(req.account_id.clone());
             task.provider = req.provider;
@@ -343,18 +447,13 @@ impl TaskStore {
             return task.clone();
         }
 
-        let folder = Path::new(req.cwd.trim_end_matches('/'))
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .filter(|name| !name.is_empty())
-            .unwrap_or_else(|| req.cwd.clone());
         let task = TaskRecord {
             id: format!("session-{}", req.session_id.0),
             prompt: String::new(),
-            title: folder.clone(),
+            title,
             provider: req.provider,
             cwd: req.cwd.clone(),
-            project: folder,
+            project: adoption_folder(&req.cwd),
             rex_session: clean(&req.rex_session).unwrap_or_default(),
             rex_window: None,
             rex_block: clean(&req.rex_block),

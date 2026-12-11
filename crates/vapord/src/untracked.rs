@@ -27,8 +27,8 @@ pub(crate) struct Untracked {
 /// An unenrolled profile's files long enough to start the wrapper. A rejected
 /// launch takes back only files that still match what Vapor staged.
 pub(crate) struct Adoption {
-    files: claude::StagedTreeCopy,
     transcript: vapor_os::private_file::StagedTranscript,
+    files: claude::StagedTreeCopy,
 }
 
 impl Adoption {
@@ -130,6 +130,9 @@ pub(crate) fn locate(
                      resume it on"
                 ));
             };
+            // Once the transcript appears, a restarted daemon can discover it in this
+            // profile. Stage the files it refers to before publishing the transcript.
+            let files = claude::stage_conversation_files(&found.profile, target, &cwd, id, id)?;
             let transcript = vapor_os::private_file::stage_transcript(
                 source,
                 target,
@@ -138,8 +141,7 @@ pub(crate) fn locate(
                 &format!("{id}.jsonl.before-resume-{now_secs}"),
             )
             .map_err(|err| format!("cannot stage conversation {id}: {err}"))?;
-            let files = claude::stage_conversation_files(&found.profile, target, &cwd, id, id)?;
-            (first.id.clone(), Some(Adoption { files, transcript }))
+            (first.id.clone(), Some(Adoption { transcript, files }))
         }
     };
     Ok(Some(Untracked {

@@ -11,11 +11,16 @@ mod approvals;
 mod auto_claim;
 mod blocking;
 mod claude_login;
+mod connections;
 pub mod events_v2;
+mod files;
 pub mod http;
 pub mod inbox;
 pub mod landing;
+mod mission_commands;
+mod mission_shadow;
 mod missions;
+mod prompt_history;
 mod routing_preview;
 mod shared_pass;
 
@@ -24,6 +29,7 @@ mod forum_search_fixture;
 mod local_auth;
 #[cfg(test)]
 mod long_run;
+mod model_dispatch;
 mod notifications_v2;
 pub mod plugin_host;
 pub mod plugins;

@@ -298,7 +298,9 @@ fn claude_offers(value: &Value) -> Vec<Offer> {
             let o = offer(ProviderKind::Claude, id, effort, id)?;
             matches!(
                 (alias, o.family),
-                ("fable", ModelFamily::Fable) | ("opus", ModelFamily::Opus)
+                ("fable", ModelFamily::Fable)
+                    | ("opus", ModelFamily::Opus)
+                    | ("sonnet", ModelFamily::Sonnet)
             )
             .then_some(o)
         })
@@ -674,6 +676,7 @@ fn resolve_using(
             let limited = match o.family {
                 ModelFamily::Fable => claude_usage::model_limit(a, Some("fable"), now),
                 ModelFamily::Opus => claude_usage::model_limit(a, Some("opus"), now),
+                ModelFamily::Sonnet => claude_usage::model_limit(a, Some("sonnet"), now),
                 _ => false,
             };
             if order.contains(&o.family) && !limited && seen.insert(o.family) {

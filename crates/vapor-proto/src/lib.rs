@@ -4,6 +4,8 @@
 //! Canonical wire and domain types shared across Vapor crates (`vapor-core`,
 //! `vapor-providers`, `vapord`, `vapor`, and `vapor-sim`).
 
+pub mod chapters;
+pub mod dispatch;
 pub mod missions;
 
 pub mod search;
@@ -585,6 +587,21 @@ fn is_false(value: &bool) -> bool {
 }
 
 impl TaskRecord {
+    /// Identifies a resume initiated by a native Claude conversation ID.
+    pub fn resumes_native_conversation(&self) -> bool {
+        self.provider == ProviderKind::Claude
+            && self.facets.get(RESUME_FACET).is_some_and(|resume| {
+                resume["from"].as_str().is_some_and(|original| {
+                    is_conversation_id(original)
+                        && self
+                            .id
+                            .strip_prefix("resume-")
+                            .and_then(|suffix| suffix.strip_prefix(original))
+                            .is_some_and(|suffix| suffix.starts_with('-'))
+                })
+            })
+    }
+
     /// The Claude conversation this session ran when it was lost, if it can be resumed:
     /// its wrapper vanished (a crash, a reboot, a killed process), or a resume of it never
     /// started, rather than it exiting or being closed; and its conversation id is known.
@@ -1181,7 +1198,7 @@ pub struct NameTaskOutput {
     /// Requests a local text model title when the invoking device grants llm.local.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub use_local_title: bool,
-    /// Requests a stored 128px icon from the device's image.icon provider.
+    /// Legacy plugin request for session art. Built-in avatars are drawn from the session ID.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub use_local_icon: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1711,7 +1728,27 @@ pub struct ForumThread {
     pub updated_at_secs: u64,
 }
 
-/// First-party `@vapor/forum` post record.
+/// Whether an identifier can be addressed as one Forum post path segment.
+#[must_use]
+pub fn valid_forum_post_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+/// The coordinates the person confirmed before starting a session from a post.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ForumDispatchRequest {
+    pub host_id: HostId,
+    pub thread_id: String,
+    pub project: String,
+    pub cwd: String,
+}
+
+/// A post with its original author and the project of its thread.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ForumPost {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]

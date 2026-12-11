@@ -23,6 +23,7 @@ const HELP: &str = "Give a project continuing attention.
   vapor mission passes <id> [--after RUN_ID]
   vapor mission ask-question --text QUESTION
   vapor mission edit <id> --brief-stdin
+  vapor mission migrate --plan --implicit
   vapor mission wake|pause|resume|end <id>
   vapor mission signal <id> <event-key> <event-id>
   vapor mission grant <id> <fuel>
@@ -31,11 +32,14 @@ const HELP: &str = "Give a project continuing attention.
   vapor mission share <pool-id> <daily-fuel> <revision> [mission-id=weight ...]
   vapor mission checkpoint --json-stdin
   vapor mission command --json-stdin
+  vapor mission start --json-stdin
+  vapor mission command <mission-id> --json-stdin
+  vapor mission request <mission-id|root> <request-id>
 
 Set VAPOR_HOST_ID when selecting a paired host. The command form accepts a
 MissionCommand with a request ID and expected revision for repeatable writes.";
 
-fn read_json<T: DeserializeOwned>() -> Result<T, String> {
+fn read_input_bytes() -> Result<Vec<u8>, String> {
     let mut bytes = Vec::new();
     io::stdin()
         .lock()
@@ -45,7 +49,11 @@ fn read_json<T: DeserializeOwned>() -> Result<T, String> {
     if bytes.len() > 65536 {
         return Err("Mission input exceeds 64 KiB.".into());
     }
-    serde_json::from_slice(&bytes).map_err(|e| format!("Invalid Mission input: {e}"))
+    Ok(bytes)
+}
+
+fn read_json<T: DeserializeOwned>() -> Result<T, String> {
+    serde_json::from_slice(&read_input_bytes()?).map_err(|e| format!("Invalid Mission input: {e}"))
 }
 
 fn amount(s: &str) -> Result<i64, String> {
@@ -246,9 +254,98 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
         println!("{HELP}");
         return Ok(0);
     }
+    if cmd == "migrate" {
+        let flags = &args[1..];
+        if flags.len() != 2
+            || !flags.iter().any(|s| s == "--plan")
+            || !flags.iter().any(|s| s == "--implicit")
+        {
+            return Err("usage: vapor mission migrate --plan --implicit".into());
+        }
+        let home = std::env::var_os("HOME")
+            .map(std::path::PathBuf::from)
+            .ok_or("HOME is not set")?;
+        let plan = implicit_plan(&home)?;
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&plan).map_err(|e| e.to_string())?
+        );
+        return Ok(0);
+    }
     let client = VaporClient::from_env()?;
-    let host = std::env::var("VAPOR_HOST_ID").ok();
+    let host = std::env::var_os("VAPOR_HOST_ID")
+        .map(|id| {
+            id.into_string()
+                .map_err(|_| "The selected host id is invalid.")
+        })
+        .transpose()?;
     let tail = args.get(1..).unwrap_or_default();
+    use crate::client::encode_path_segment;
+    let actor_path = match (cmd, tail) {
+        ("start", [flag]) if flag == "--json-stdin" => Some("/v2/missions".to_owned()),
+        ("command", [id, flag]) if flag == "--json-stdin" => {
+            Some(format!("/v2/missions/{}/commands", encode_path_segment(id)))
+        }
+        ("request", [id, rid]) => Some(format!(
+            "/v2/missions/{}/requests/{}",
+            encode_path_segment(id),
+            encode_path_segment(rid)
+        )),
+        _ => None,
+    };
+    if let Some(mut path) = actor_path {
+        if !client.endpoint().is_some_and(|e| e.is_local()) {
+            return Err("Run this command on the mission's host.".into());
+        }
+        if let Some(host) = &host {
+            path.push_str("?host_id=");
+            path.push_str(&encode_path_segment(host));
+        }
+        let session = std::env::var_os(crate::swap::SESSION_ID_ENV)
+            .map(|id| {
+                id.into_string()
+                    .map_err(|_| "The wrapper's session id is invalid.")
+            })
+            .transpose()?;
+        let token = crate::client::session_token_from_env();
+        if session.is_none()
+            && (std::env::var_os("VAPOR_ACCOUNT_ID").is_some()
+                || (std::env::var_os("VAPOR_SESSION_TOKEN").is_some() && token.is_none()))
+        {
+            return Err(
+                "The wrapper's session id is unavailable. Resume the session to refresh it.".into(),
+            );
+        }
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let local_token = || {
+            crate::trigger_cli::write_token(
+                true,
+                None,
+                std::env::var("VAPOR_AUTH_TOKEN").ok(),
+                home.as_deref(),
+            )
+        };
+        let body = if cmd == "request" {
+            None
+        } else {
+            Some(read_input_bytes()?)
+        };
+        let answer = client
+            .actor_request(
+                if body.is_some() { "POST" } else { "GET" },
+                &path,
+                body.as_deref(),
+                token.as_deref(),
+                session.as_deref(),
+                local_token,
+            )
+            .await?;
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&answer).map_err(|e| e.to_string())?
+        );
+        return Ok(0);
+    }
     if matches!(cmd, "pool" | "share") {
         use vapor_proto::missions::{MissionFuelPool, MissionPoolCommand};
         let (id, options) = tail.split_first().ok_or(HELP)?;
@@ -645,6 +742,19 @@ pub async fn routing(args: &[String]) -> Result<i32, String> {
         _ => return Err(ROUTING_HELP.into()),
     }
     Ok(0)
+}
+
+/// The local dry run never starts a daemon, creates a host identity or opens for writing.
+pub(crate) fn implicit_plan(
+    home: &std::path::Path,
+) -> Result<vapor_store::mission_shadow::ImplicitMissionPlan, String> {
+    let path = vapor_store::default_vapor_db_path(home);
+    if !path.try_exists().map_err(|e| e.to_string())? {
+        return Ok(Default::default());
+    }
+    let host = vapor_providers::host_identity::load_host_id(home)
+        .ok_or("the local installation identity is unavailable")?;
+    vapor_store::mission_shadow::migration_plan(&path, &host.0)
 }
 
 #[cfg(test)]

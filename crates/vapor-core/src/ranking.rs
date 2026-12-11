@@ -184,7 +184,7 @@ pub fn is_account_eligible(
 }
 
 /// Returns `true` if `account` may accept an additional `ModelTier::Frontier` session.
-pub(crate) fn can_use_frontier(account: &AccountRecord, policy: &RoutingPolicy) -> bool {
+pub fn can_use_frontier(account: &AccountRecord, policy: &RoutingPolicy) -> bool {
     if account.active_frontier_sessions >= policy.frontier_sessions_per_account {
         return false;
     }

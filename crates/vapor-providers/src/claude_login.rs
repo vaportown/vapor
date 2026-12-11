@@ -21,10 +21,8 @@
 use crate::browser::{BrowserTransport, TabGuard};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::fs::{self, DirBuilder};
+use std::fs;
 use std::io::Write;
-use std::os::unix::fs::DirBuilderExt;
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -332,9 +330,7 @@ impl CliLogin {
             SEQ.fetch_add(1, Ordering::Relaxed),
             rand::random::<u64>()
         ));
-        DirBuilder::new()
-            .mode(0o700)
-            .create(&dir)
+        vapor_os::private_file::create_dir(&dir, false)
             .map_err(|e| format!("Vapor could not create a private folder for the sign-in: {e}"))?;
         let mut login = Self {
             child: None,
@@ -349,15 +345,16 @@ impl CliLogin {
             url = quoted(&login.dir.join("url")),
         );
         write_helper(&helper, &script)?;
-        let child = Command::new(bin)
+        let mut command = Command::new(bin);
+        command
             .args(["auth", "login", "--claudeai", "--email", email])
             .env("CLAUDE_CONFIG_DIR", profile)
             .env("BROWSER", &helper)
             .current_dir(&login.dir)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .process_group(0)
+            .stderr(Stdio::null());
+        let child = vapor_os::process::own_group(&mut command)
             .spawn()
             .map_err(|e| format!("Vapor could not start Claude Code: {e}"))?;
         login.child = Some(child);
@@ -438,13 +435,7 @@ impl Drop for CliLogin {
     fn drop(&mut self) {
         if let Some(mut child) = self.child.take() {
             if self.exited.is_none() && matches!(child.try_wait(), Ok(None)) {
-                if let Ok(pid) = i32::try_from(child.id()) {
-                    // The login runs in its own process group; stop all of it.
-                    // SAFETY: signalling a process group this login started.
-                    unsafe {
-                        libc::kill(-pid, libc::SIGKILL);
-                    }
-                }
+                let _ = vapor_os::process::kill_group(child.id());
                 let _ = child.kill();
             }
             let _ = child.wait();

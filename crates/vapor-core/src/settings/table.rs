@@ -148,7 +148,9 @@ pub const EFFORTS: &[&str] = &["minimal", "low", "medium", "high", "xhigh", "max
 /// Ultra mode sizes, narrowest first.
 pub const SIZES: &[&str] = &["small", "medium", "large"];
 /// Model families today's routing knows.
-pub const FAMILIES: &[&str] = &["fable", "opus", "astra", "carbon", "sol", "neon"];
+pub const FAMILIES: &[&str] = &[
+    "fable", "opus", "astra", "carbon", "sol", "neon", "sonnet", "terra", "hydrogen",
+];
 
 const EFFORT: Shape = Shape::Word(EFFORTS);
 const SECS: Shape = Shape::Int {
@@ -756,6 +758,21 @@ pub const KEYS: &[Key] = &[
         || json!(4),
         Wider::Higher,
     ),
+    Key {
+        name: "files.max_file_bytes",
+        path: &["files", "max_file_bytes"],
+        about: "Maximum size in bytes of one file admitted on this device.",
+        shape: Shape::Int {
+            min: 1,
+            max: 1 << 30,
+        },
+        default: Some(|| json!(1i64 << 30)),
+        scopes: G,
+        session_person_only: false,
+        spend_bearing: true,
+        merge: Merge::Replace,
+        wider: Wider::Higher,
+    },
     Key {
         name: "limits.unattended",
         path: &["limits", "unattended"],

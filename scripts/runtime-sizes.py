@@ -16,6 +16,11 @@ def programs(stage):
             raise ValueError(f"expected a regular release file at {path}")
     if not cli.samefile(daemon) or cli.samefile(helper):
         raise ValueError("the two command names must share one inode and the plugin host must be separate")
+    # A release never carries the test builds' in-memory secret store: its run-time
+    # flag exists only in builds with vapor-os's test-store feature.
+    for path in (cli, helper):
+        if b"VAPOR_TEST_SECRET_STORE" in path.read_bytes():
+            raise ValueError(f"{path.name} was built with the test secret store")
     return cli, helper
 
 

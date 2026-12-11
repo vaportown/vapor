@@ -99,26 +99,26 @@ fn cannot_judge(provider: ProviderKind) -> Option<&'static str> {
 
 /// The harness a judge runs on for `provider`: a ready one enrolled on this host, other
 /// than `session` when there is another. `local` says whether a harness is enrolled here.
-fn harness_for<'a>(
+fn judge_harnesses<'a>(
     provider: ProviderKind,
     accounts: &'a [AccountRecord],
-    session: Option<&AccountId>,
-    local: impl Fn(&AccountRecord) -> bool,
-) -> Option<&'a AccountRecord> {
-    let ready = |account: &&AccountRecord| {
+    session: Option<&'a AccountId>,
+    local: &'a impl Fn(&AccountRecord) -> bool,
+) -> impl Iterator<Item = &'a AccountRecord> {
+    let ready = move |account: &&AccountRecord| {
         account.provider == provider
             && matches!(account.readiness, AccountReadiness::Ready)
             && local(account)
     };
-    accounts
-        .iter()
-        .filter(ready)
-        .find(|account| Some(&account.id) != session)
-        .or_else(|| accounts.iter().find(ready))
+    let eligible = accounts.iter().filter(ready);
+    eligible
+        .clone()
+        .filter(move |account| Some(&account.id) != session)
+        .chain(eligible.filter(move |account| Some(&account.id) == session))
 }
 
-/// Asks each configured judge in turn until one answers with a verdict. `session` is the
-/// harness the session runs on, which judges only when no other harness can.
+/// Tries each configured judge in order, sharing its timeout across eligible harnesses.
+/// The session’s own harness comes last for each judge.
 ///
 /// # Errors
 /// Every judge failed: it cannot run without tools, has no ready harness, failed, timed
@@ -135,6 +135,22 @@ pub fn run_judge(
     let local = |account: &AccountRecord| {
         crate::host_identity::local_enrollment(account, installation.as_ref(), &hostname)
     };
+    run_judge_with(
+        config,
+        accounts,
+        session,
+        local,
+        |choice, account, timeout| run_one(choice, account, prompt, timeout),
+    )
+}
+
+fn run_judge_with(
+    config: &JudgeConfig,
+    accounts: &[AccountRecord],
+    session: Option<&AccountId>,
+    local: impl Fn(&AccountRecord) -> bool,
+    mut run: impl FnMut(&JudgeChoice, &AccountRecord, Duration) -> Result<Verdict, String>,
+) -> Result<(Verdict, ApprovalJudge), String> {
     let mut failures = Vec::new();
     for choice in &config.judges {
         let name = choice.provider.as_str();
@@ -142,22 +158,30 @@ pub fn run_judge(
             failures.push(format!("{name}: {reason}"));
             continue;
         }
-        let Some(account) = harness_for(choice.provider, accounts, session, local) else {
+        let mut candidates = judge_harnesses(choice.provider, accounts, session, &local).peekable();
+        if candidates.peek().is_none() {
             failures.push(format!("{name}: no ready harness"));
             continue;
-        };
-        match run_one(choice, account, prompt, config.timeout) {
-            Ok(verdict) => {
-                return Ok((
-                    verdict,
-                    ApprovalJudge {
-                        provider: choice.provider,
-                        model: choice.model.clone(),
-                        account_id: account.id.clone(),
-                    },
-                ));
+        }
+        let started = Instant::now();
+        for account in candidates {
+            let remaining = config.timeout.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                break;
             }
-            Err(e) => failures.push(format!("{name}: {e}")),
+            match run(choice, account, remaining) {
+                Ok(verdict) => {
+                    return Ok((
+                        verdict,
+                        ApprovalJudge {
+                            provider: choice.provider,
+                            model: choice.model.clone(),
+                            account_id: account.id.clone(),
+                        },
+                    ));
+                }
+                Err(e) => failures.push(format!("{name}: {e}")),
+            }
         }
     }
     Err(if failures.is_empty() {
@@ -173,21 +197,40 @@ fn run_one(
     prompt: &str,
     timeout: Duration,
 ) -> Result<Verdict, String> {
+    let stdout = run_isolated(
+        choice.provider,
+        account,
+        None,
+        &judge_argv(&choice.model),
+        prompt,
+        timeout,
+    )?;
+    parse_verdict(&answer_text(&String::from_utf8_lossy(&stdout))).map_err(|e| e.to_string())
+}
+
+/// Run one host-selected client without exposing the prompt in argv or stderr.
+pub(crate) fn run_isolated(
+    provider: ProviderKind,
+    account: &AccountRecord,
+    route: Option<&crate::mission_routing::ModelRoute>,
+    args: &[String],
+    prompt: &str,
+    timeout: Duration,
+) -> Result<Vec<u8>, String> {
     let dir = PrivateTempDir::create()?;
     let work = dir.path().join("work");
-    fs::create_dir(&work).map_err(|e| format!("cannot create the judge's folder: {e}"))?;
-    let spec = adapter_for(choice.provider).build_spawn_spec(
-        account,
-        &work.to_string_lossy(),
-        None,
-        &[],
-    )?;
+    fs::create_dir(&work).map_err(|e| format!("cannot create the helper's folder: {e}"))?;
+    let mut spec =
+        adapter_for(provider).build_spawn_spec(account, &work.to_string_lossy(), None, &[])?;
+    if let Some(route) = route {
+        if !route.matches_account(account) {
+            return Err("The summary model's enrolled profile changed".into());
+        }
+        route.bind_spawn(&mut spec)?;
+    }
 
     let mut command = Command::new(&spec.program);
-    command
-        .args(judge_argv(&choice.model))
-        .current_dir(&work)
-        .stderr(Stdio::null());
+    command.args(args).current_dir(&work).stderr(Stdio::null());
     for key in API_KEY_VARS {
         command.env_remove(key);
     }
@@ -198,10 +241,7 @@ fn run_one(
     if let Some(dir) = inherited_config_dir(&spec.env, std::env::var_os("CLAUDE_CONFIG_DIR")) {
         command.env("CLAUDE_CONFIG_DIR", dir);
     }
-    let stdout =
-        run_process(command, prompt, timeout).map_err(|e| e.replace("{program}", &spec.program))?;
-    let output = String::from_utf8_lossy(&stdout);
-    parse_verdict(&answer_text(&output)).map_err(|e| e.to_string())
+    run_process(command, prompt, timeout).map_err(|e| e.replace("{program}", &spec.program))
 }
 
 /// The `CLAUDE_CONFIG_DIR` a judge keeps from Vapor's own environment: the one a session
@@ -388,9 +428,13 @@ mod tests {
         ];
         let own = AccountId("claude:work".into());
         let here = |_: &AccountRecord| true;
-        let chosen = harness_for(ProviderKind::Claude, &accounts, Some(&own), here).unwrap();
+        let chosen = judge_harnesses(ProviderKind::Claude, &accounts, Some(&own), &here)
+            .next()
+            .unwrap();
         assert_eq!(chosen.id.0, "claude:home");
-        let alone = harness_for(ProviderKind::Claude, &accounts[..1], Some(&own), here).unwrap();
+        let alone = judge_harnesses(ProviderKind::Claude, &accounts[..1], Some(&own), &here)
+            .next()
+            .unwrap();
         assert_eq!(alone.id.0, "claude:work");
     }
 
@@ -404,9 +448,43 @@ mod tests {
         let own = AccountId("claude:work".into());
         let local =
             |a: &AccountRecord| crate::host_identity::local_enrollment(a, None, "this-host");
-        let chosen = harness_for(ProviderKind::Claude, &accounts, Some(&own), local).unwrap();
+        let chosen = judge_harnesses(ProviderKind::Claude, &accounts, Some(&own), &local)
+            .next()
+            .unwrap();
         assert_eq!(chosen.id.0, "claude:work");
-        assert!(harness_for(ProviderKind::Claude, &accounts[..1], None, local).is_none());
+        assert!(
+            judge_harnesses(ProviderKind::Claude, &accounts[..1], None, &local)
+                .next()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn judge_tries_another_login_when_the_first_fails() {
+        let accounts = [
+            account("claude:session", ProviderKind::Claude),
+            account("claude:limited", ProviderKind::Claude),
+            account("claude:available", ProviderKind::Claude),
+        ];
+        let mut tried = Vec::new();
+        let (_, judge) = run_judge_with(
+            &JudgeConfig::default(),
+            &accounts,
+            Some(&accounts[0].id),
+            |_| true,
+            |_, account, _| {
+                tried.push(account.id.0.clone());
+                if account.id == accounts[1].id {
+                    return Err("weekly limit".into());
+                }
+                Ok(Verdict::Approve {
+                    rationale: "A test command.".into(),
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(tried, ["claude:limited", "claude:available"]);
+        assert_eq!(judge.account_id, accounts[2].id);
     }
 
     #[test]

@@ -5,8 +5,11 @@
 //! first-party `.ts` plugins (`@vapor/bonsai-namer`, `@vapor/forum`), procedural `128×128` icons,
 //! and C-ABI / Swift FFI surface for `vapor-tui`, `Vapor.app`, and `VaporIOS`.
 
+#[cfg(feature = "surface")]
 uniffi::setup_scaffolding!();
+#[cfg(feature = "surface")]
 pub mod bindings;
+#[cfg(feature = "plugins")]
 pub mod builtin_plugins;
 pub mod ffi;
 pub mod icons;
@@ -17,45 +20,56 @@ pub use network_session::{
     SurfaceHttpReply, SurfaceRequestOptions, SurfaceSession, surface_request,
     surface_request_with_options,
 };
+#[cfg(feature = "surface")]
 pub mod mobile_replica;
 pub mod pool_projection;
+#[cfg(feature = "plugins")]
 mod presentation_limits;
 pub mod presenter;
+#[cfg(feature = "plugins")]
 pub mod ts_runtime;
+#[cfg(feature = "plugins")]
 pub mod ts_strip;
 /// The remote view transport for the Mac and iPhone viewers. Off by default: the
 /// framework links it only when built with the `view` feature, and no FFI export
 /// uses it yet.
 #[cfg(feature = "view")]
 pub use vapor_view as view;
+#[cfg(feature = "plugins")]
 pub mod wasm_compute;
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
+#[cfg(feature = "plugins")]
 use serde_json::Value;
+#[cfg(feature = "plugins")]
+use vapor_proto::{ForumSnapshot, NameTaskOutput, ViewNode};
 use vapor_proto::{
-    ForumSnapshot, HostId, NameTaskOutput, PoolEvent, PoolSnapshot, ProjectInfo, TaskRecord,
-    ThemeTokens, ViewNode, ViewportClass,
+    HostId, PoolEvent, PoolSnapshot, ProjectInfo, TaskRecord, ThemeTokens, ViewportClass,
 };
 use vapor_store::VaporStore;
 
+#[cfg(feature = "plugins")]
 pub use builtin_plugins::{BONSAI_NAMER_TS, FORUM_PLUGIN_TS};
 pub use icons::{
-    ProceduralIcon, SESSION_FALLBACK_GLYPHS, generate_procedural_icon_png, parse_hex_rgba,
-    render_canvas2d_pixmap,
+    AvatarKind, ProceduralIcon, SESSION_FALLBACK_GLYPHS, generate_identity_icon_png,
+    generate_procedural_icon_png, parse_hex_rgba, render_canvas2d_pixmap,
 };
 pub use presenter::{
     FoldedProjectGroup, InputMode, KeyIntent, KeyStroke, PresentedSessionRow,
     PresentedSessionSection, SessionBrowser, SessionBucket, SessionPresentation, WorkspaceTab,
     fold_project_worktrees, resolve_key_intent,
 };
+#[cfg(feature = "plugins")]
 pub use ts_runtime::{
     DEFAULT_MAX_MEMORY_BYTES, DEFAULT_SLOT_FUEL, DEFAULT_SLOT_TIMEOUT, PluginFailure,
     TsPluginEngine, TsSandboxLimits, compose_slot_advice,
 };
+#[cfg(feature = "plugins")]
 pub use ts_strip::strip_typescript;
 pub use vapor_proto::{WorkspacePage, valid_workspace_page_id};
+#[cfg(feature = "plugins")]
 pub use wasm_compute::WasmComputeInstance;
 
 struct CoreInner {
@@ -63,6 +77,7 @@ struct CoreInner {
     snapshot: PoolSnapshot,
     projects: Vec<ProjectInfo>,
     browser: SessionBrowser,
+    #[cfg(feature = "plugins")]
     ts_engine: TsPluginEngine,
 }
 
@@ -94,12 +109,16 @@ impl AppCoreStore {
 
     /// Wraps an existing [`VaporStore`] and initializes built-in `.ts` plugins (`@vapor/bonsai-namer`, `@vapor/forum`).
     pub fn from_store(db: VaporStore) -> Result<Self, String> {
-        let mut ts_engine = TsPluginEngine::new();
-        ts_engine.register_ts_plugin("@vapor/bonsai-namer", BONSAI_NAMER_TS)?;
-        ts_engine.register_ts_plugin("@vapor/forum", FORUM_PLUGIN_TS)?;
-        for plugin in db.list_registered_plugins()? {
-            ts_engine.register_installed_plugin(&plugin)?;
-        }
+        #[cfg(feature = "plugins")]
+        let ts_engine = {
+            let mut ts_engine = TsPluginEngine::new();
+            ts_engine.register_ts_plugin("@vapor/bonsai-namer", BONSAI_NAMER_TS)?;
+            ts_engine.register_ts_plugin("@vapor/forum", FORUM_PLUGIN_TS)?;
+            for plugin in db.list_registered_plugins()? {
+                ts_engine.register_installed_plugin(&plugin)?;
+            }
+            ts_engine
+        };
 
         Ok(Self {
             db,
@@ -108,6 +127,7 @@ impl AppCoreStore {
                 projects: Vec::new(),
                 live_tasks: None,
                 browser: SessionBrowser::new(),
+                #[cfg(feature = "plugins")]
                 ts_engine,
             })),
         })
@@ -192,16 +212,7 @@ impl AppCoreStore {
     /// Ensures `task.facets["session-art"]` and its `128×128` PNG blob in `_vapor_blobs` exist.
     pub fn ensure_session_art(&self, task: &mut TaskRecord) -> Result<(), String> {
         if !task.facets.contains_key("session-art") {
-            let seed = format!(
-                "{}:{}",
-                task.project,
-                if task.title.is_empty() {
-                    &task.id
-                } else {
-                    &task.title
-                }
-            );
-            let icon = generate_procedural_icon_png(&seed, None, 128)?;
+            let icon = generate_procedural_icon_png(&task.id, None, 128)?;
             let sha = self
                 .db
                 .put_blob("image/png", &icon.png_bytes, task.updated_at_secs)?;
@@ -275,7 +286,10 @@ impl AppCoreStore {
         };
         browser.present(tasks, viewport)
     }
+}
 
+#[cfg(feature = "plugins")]
+impl AppCoreStore {
     /// Registers or hot-reloads a TypeScript plugin (`definePlugin({ ... })`).
     pub fn register_ts_plugin(&self, id: &str, ts_source: &str) -> Result<(), String> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -310,25 +324,16 @@ impl AppCoreStore {
             let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             guard.ts_engine.evaluate_name_task(ctx_json)?
         };
-        if let Some(ref res) = out
-            && let Some(art) = res.facets.get("session-art")
-            && art.get("icon_sha256").and_then(Value::as_str).is_some()
+        if let Some(sha) = out
+            .as_ref()
+            .and_then(|res| res.facets.get("session-art"))
+            .and_then(|art| art["icon_sha256"].as_str())
+            && let Some(id) = ctx_json.pointer("/task/id").and_then(Value::as_str)
+            && let Ok(icon) = generate_procedural_icon_png(id, None, 128)
+            && sha == icon.sha256
         {
-            let task = ctx_json.get("task");
-            let proj = task
-                .and_then(|t| t.get("project"))
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let title_or_id = res
-                .title
-                .as_deref()
-                .or_else(|| task.and_then(|t| t.get("title")).and_then(Value::as_str))
-                .or_else(|| task.and_then(|t| t.get("id")).and_then(Value::as_str))
-                .unwrap_or("session");
-            let seed = format!("{proj}:{title_or_id}");
-            if let Ok(icon) = generate_procedural_icon_png(&seed, None, 128) {
-                let _ = self.db.put_blob("image/png", &icon.png_bytes, 0);
-            }
+            // A storage error must not discard the title that the namer supplied.
+            let _ = self.db.put_blob("image/png", &icon.png_bytes, 0);
         }
         Ok(out)
     }
@@ -379,11 +384,12 @@ mod tests {
     use super::*;
     use std::collections::BTreeMap;
     use std::ffi::CString;
+    #[cfg(feature = "plugins")]
     use std::time::Duration;
-    use vapor_proto::{
-        AttentionKind, ForumDecisionStatus, ForumQuestionAudience, ProviderKind, TaskAttention,
-        TaskOrigin, TaskState, UiSlotId,
-    };
+    use vapor_proto::{AttentionKind, ProviderKind, TaskAttention, TaskOrigin, TaskState};
+
+    #[cfg(feature = "plugins")]
+    use vapor_proto::{ForumDecisionStatus, ForumQuestionAudience, UiSlotId};
 
     fn mk_task(id: &str, title: &str, state: TaskState, updated: u64) -> TaskRecord {
         TaskRecord {
@@ -446,6 +452,19 @@ mod tests {
     }
 
     #[test]
+    fn session_art_follows_the_id_through_renames_and_distinguishes_matching_titles() {
+        let core = AppCoreStore::new_in_memory("test-dev").unwrap();
+        let art = |id, title| {
+            let mut task = mk_task(id, title, TaskState::Working, 100);
+            core.ensure_session_art(&mut task).unwrap();
+            task.facets.remove("session-art").unwrap()
+        };
+        assert_eq!(art("t-1", "First"), art("t-1", "Renamed"));
+        assert_ne!(art("t-1", "First"), art("t-2", "First"));
+    }
+
+    #[cfg(feature = "plugins")]
+    #[test]
     fn bonsai_namer_and_around_slot_lens_wrap_default_slot_in_icon_tile() {
         let core = AppCoreStore::new_in_memory("test-dev").unwrap();
         let mut task = mk_task("t-1", "vapor", TaskState::Working, 100);
@@ -492,6 +511,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "plugins")]
     #[test]
     fn forum_ts_plugin_renders_sections_threads_and_owner_badge() {
         let core = AppCoreStore::new_in_memory("test-dev").unwrap();
@@ -541,6 +561,7 @@ mod tests {
         assert!(matches!(thread_node, ViewNode::ThreadView { .. }));
     }
 
+    #[cfg(feature = "plugins")]
     #[test]
     fn ts_sandbox_enforces_fuel_cap_memory_cap_zero_io_and_wasi_free_wasm() {
         // 1. Infinite loop killed by instruction fuel cap.

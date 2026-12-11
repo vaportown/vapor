@@ -9,22 +9,63 @@
 //!
 //! - [`host`]: the operating system's version and the administrator's managed settings.
 //! - [`paths`]: the folders Vapor keeps its configuration, data, state, and caches in.
+//! - [`peer`]: which local process is on the other end of a connection, and whose
+//!   descendant it is.
 //! - [`private_file`]: files and folders only the person running Vapor can read.
 //! - [`process`]: whether a process is alive and how old it is, process groups, waiting
 //!   on a child's output, and the watchdog that ends a helper past its limits.
 //! - [`sandbox`]: confining a helper under a named profile before it runs.
+//! - `secrets` (feature `secrets`): the connection store and the type that holds a
+//!   secret in memory.
 //! - [`update`]: the release target of this build, links swapped in one step, and
 //!   replacing this process with a new program.
 //!
 //! A function that cannot answer on a platform says so (`None`, or an
 //! [`std::io::ErrorKind::Unsupported`] error); it never guesses.
 
+/// SQLite for this host, with the native library selected in this crate's manifest.
+#[cfg(feature = "sqlite")]
+pub use rusqlite;
+
+pub mod embedding_power;
 pub mod host;
+pub mod import_file;
+pub mod object_dir;
 pub mod paths;
+pub mod peer;
 pub mod private_file;
 pub mod process;
 pub mod sandbox;
+#[cfg(any(test, feature = "secrets"))]
+pub mod secrets;
 pub mod update;
+
+/// Runs a descriptor ownership fixture without other tests forking while it owns
+/// a socket or a lock. A child can inherit both until exec closes its descriptors.
+#[cfg(all(test, unix))]
+fn isolated_ownership_test(fixture: impl FnOnce()) {
+    const CHILD: &str = "VAPOR_OS_OWNERSHIP_TEST";
+    const COMPLETED: i32 = 42;
+    let thread = std::thread::current();
+    let name = thread.name().expect("libtest names its test threads");
+    if std::env::var(CHILD).as_deref() == Ok(name) {
+        fixture();
+        std::process::exit(COMPLETED);
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name, "--test-threads=1", "--nocapture"])
+        .env(CHILD, name)
+        .output()
+        .unwrap();
+    // A libtest invocation matching zero tests exits successfully as well.
+    assert_eq!(
+        output.status.code(),
+        Some(COMPLETED),
+        "{name} did not complete: {}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
 
 /// The error every interface returns where this platform has no answer.
 #[cfg_attr(unix, allow(dead_code))]

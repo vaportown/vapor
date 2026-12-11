@@ -315,6 +315,8 @@ pub fn draw(frame: &mut Frame, area: Rect, state: &TuiState) {
         InputMode::Normal => {}
         mode => {
             let width = area.width.saturating_sub(4).min(72);
+            let inner_width = width.saturating_sub(2);
+            let mut caret = None;
             let text: Text<'static> = match mode {
                 InputMode::ContextMenu => Text::from(
                     menu_items(state)
@@ -333,7 +335,13 @@ pub fn draw(frame: &mut Frame, area: Rect, state: &TuiState) {
                         .collect::<Vec<_>>()
                         .join("\n"),
                 ),
-                InputMode::Composer => composer_text(state, width),
+                InputMode::Composer => {
+                    state.composer_width.set(inner_width);
+                    let (text, at) =
+                        composer_text(state, inner_width, area.height.saturating_sub(2).min(10));
+                    caret = Some(at);
+                    text
+                }
                 _ => Text::from(state.draft.clone()),
             };
             // Voice lines wrap, so they count by the rows they take; other text keeps its
@@ -416,45 +424,83 @@ pub fn draw(frame: &mut Frame, area: Rect, state: &TuiState) {
                     .block(frame_block),
                 rect,
             );
+            if let Some((x, y)) = caret
+                && x < rect.width.saturating_sub(2)
+                && y < rect.height.saturating_sub(2)
+                && !state.voice.recording()
+            {
+                frame.set_cursor_position((rect.x + 1 + x, rect.y + 1 + y));
+            }
         }
     }
 }
 
-/// The composer's body. With no recording and no voice line it is the same text as before
-/// voice existed; otherwise the words heard so far are drawn dimmed at the cursor (or, past
-/// a minute of speech, as a one-line caption) and never become part of the draft until a pause.
-fn composer_text(state: &TuiState, width: u16) -> Text<'static> {
-    let blocks = [
-        projected(state, "", S::COMPOSER_CHIPS, ""),
-        state.draft.clone(),
-        draft_action_hints(state),
-        projected(state, "", S::COMPOSER_TOOLS, ""),
-    ];
-    let voice = &state.voice;
-    if !voice.recording() && voice.notice.is_none() {
-        return Text::from(
-            blocks
-                .into_iter()
-                .filter(|s| !s.is_empty())
-                .collect::<Vec<_>>()
-                .join("\n"),
-        );
-    }
+/// Use the logical block's tone on every wrapped row, with its Markdown markers still visible.
+fn composer_line(text: String, tone: crate::compose::LineTone, starts_line: bool) -> Line<'static> {
+    use crate::compose::LineTone;
     let dim = Style::default().fg(MUTED).add_modifier(Modifier::DIM);
-    let [chips, draft, hints, tools] = blocks;
-    let mut lines: Vec<Line<'static>> = Vec::new();
+    match tone {
+        LineTone::Code => Line::styled(text, dim),
+        LineTone::Heading if starts_line => {
+            let first = text.trim_start_matches(' ');
+            let marker_end = text.len() - first.trim_start_matches('#').len();
+            let (marker, rest) = text.split_at(marker_end);
+            Line::from(vec![
+                Span::styled(marker.to_owned(), dim),
+                Span::styled(
+                    rest.to_owned(),
+                    Style::default().add_modifier(Modifier::BOLD),
+                ),
+            ])
+        }
+        LineTone::Heading => Line::styled(text, Style::default().add_modifier(Modifier::BOLD)),
+        LineTone::Plain => Line::from(text),
+    }
+}
+
+/// The visible wrapped body plus the surrounding plugin and dictation rows.
+fn composer_text(state: &TuiState, width: u16, height: u16) -> (Text<'static>, (u16, u16)) {
+    let chips = projected(state, "", S::COMPOSER_CHIPS, "");
+    let hints = draft_action_hints(state);
+    let tools = projected(state, "", S::COMPOSER_TOOLS, "");
+    let voice = &state.voice;
+    let dim = Style::default().fg(MUTED).add_modifier(Modifier::DIM);
+    let mut lines = Vec::new();
     if !chips.is_empty() {
         lines.extend(Text::from(chips).lines);
     }
-    let mut body = Text::from(draft.clone()).lines;
-    if draft.ends_with('\n') {
-        body.push(Line::default());
-    }
+    let reserved = lines.len()
+        + hints.lines().count()
+        + tools.lines().count()
+        + usize::from(voice.notice.is_some());
+    let available = usize::from(height).saturating_sub(reserved).max(1) as u16;
+    let view = state.composer.view(&state.draft, width, available);
+    let caret = (
+        view.caret.0,
+        view.caret
+            .1
+            .saturating_add(lines.len().min(u16::MAX as usize) as u16),
+    );
+    let mut body: Vec<_> = view
+        .lines
+        .into_iter()
+        .zip(view.tones)
+        .zip(view.source_offsets)
+        .map(|((text, tone), at)| {
+            let starts_line = at == 0 || state.draft.as_bytes().get(at - 1) == Some(&b'\n');
+            composer_line(text, tone, starts_line)
+        })
+        .collect();
     let caption =
         voice.phase == voice::VoicePhase::Listening && voice.piece() > voice::CAPTION_AFTER;
     let mut anchor = Vec::new();
     if voice.recording() && !voice.live.is_empty() && !caption {
-        let gap = if draft.is_empty() || draft.ends_with(char::is_whitespace) {
+        let at = state.composer.cursor().min(state.draft.len());
+        let gap = if state
+            .draft
+            .get(..at)
+            .is_none_or(|before| before.is_empty() || before.ends_with(char::is_whitespace))
+        {
             ""
         } else {
             " "
@@ -464,11 +510,31 @@ fn composer_text(state: &TuiState, width: u16) -> Text<'static> {
     if voice.phase == voice::VoicePhase::Listening {
         anchor.push(Span::styled("▍", Style::default().fg(ACCENT)));
     }
-    if let Some(last) = body.last_mut() {
-        last.spans.extend(anchor);
+    if !anchor.is_empty()
+        && let Some(line) = body.get_mut(usize::from(view.caret.1))
+    {
+        use unicode_segmentation::UnicodeSegmentation;
+        use unicode_width::UnicodeWidthStr;
+        let contents = line.to_string();
+        let mut col = 0;
+        let split = contents
+            .grapheme_indices(true)
+            .find_map(|(i, g)| {
+                if col >= usize::from(view.caret.0) {
+                    Some(i)
+                } else {
+                    col += g.width();
+                    None
+                }
+            })
+            .unwrap_or(contents.len());
+        let (before, after) = contents.split_at(split);
+        line.spans = vec![Span::raw(before.to_owned())];
+        line.spans.extend(anchor);
+        line.spans.push(Span::raw(after.to_owned()));
     }
     lines.extend(body);
-    let room = usize::from(width.saturating_sub(2));
+    let room = usize::from(width);
     if caption && width >= 30 && !voice.live.is_empty() {
         let chars: Vec<char> = voice.live.chars().collect();
         let line = if chars.len() > room {
@@ -487,7 +553,7 @@ fn composer_text(state: &TuiState, width: u16) -> Text<'static> {
     if let Some(notice) = &voice.notice {
         lines.push(Line::styled(notice.clone(), Style::default().fg(MUTED)));
     }
-    Text::from(lines)
+    (Text::from(lines), caret)
 }
 
 /// The voice row in the composer's bottom border: a glyph and a word for each state,

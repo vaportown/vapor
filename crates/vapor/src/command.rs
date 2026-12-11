@@ -35,12 +35,20 @@ use crate::mission_panel;
 #[derive(Debug, PartialEq, Eq)]
 enum Command {
     Trail(Vec<String>),
+    History(Vec<String>),
     Event(Vec<String>),
     Trigger(Vec<String>),
+    Files(Vec<String>),
     Notification(Vec<String>),
+    Connection(Vec<String>),
     Ask(Vec<String>),
     Report(Vec<String>),
     Land(Vec<String>),
+    ForumShow {
+        id: String,
+        location_only: bool,
+    },
+    ForumStart(String),
     /// `vapor guide`: the reference for an agent working in a Vapor session.
     Guide,
     Mission(Vec<String>),
@@ -57,6 +65,13 @@ enum Command {
     Version,
     Tui {
         override_graphics: Option<bool>,
+    },
+    NativeResumeWrapper {
+        task_id: String,
+    },
+    ModelWrapper {
+        provider: ProviderKind,
+        task_id: String,
     },
     RunProvider {
         provider: ProviderKind,
@@ -133,6 +148,11 @@ enum Command {
         title: Option<String>,
     },
     RexStatus,
+    RoutedDispatch {
+        request: vapor_proto::dispatch::RoutedDispatchRequest,
+        prompt_stdin: bool,
+        json: bool,
+    },
     Dispatch {
         project: Option<String>,
         cwd: Option<String>,
@@ -168,13 +188,46 @@ where
         "-h" | "--help" | "help" => Ok(Command::Help),
         "-V" | "--version" | "version" => Ok(Command::Version),
         "tui" => parse_tui_args(iter),
+        "history" => Ok(Command::History(iter.collect())),
         "trail" => Ok(Command::Trail(iter.collect())),
         "event" | "events" => Ok(Command::Event(iter.collect())),
+        "files" => Ok(Command::Files(iter.collect())),
         "trigger" | "triggers" => Ok(Command::Trigger(iter.collect())),
         "notification" | "notifications" => Ok(Command::Notification(iter.collect())),
+        "connection" | "connections" => Ok(Command::Connection(iter.collect())),
         "ask" => Ok(Command::Ask(iter.collect())),
         "report" => Ok(Command::Report(iter.collect())),
         "land" => Ok(Command::Land(iter.collect())),
+        "forum" => {
+            let usage = "usage: vapor forum show post/<id> [--json | --location-json] or vapor forum start post/<id> --json-stdin";
+            let action = iter.next().ok_or(usage)?;
+            let reference = iter.next().ok_or(usage)?;
+            let id = reference
+                .strip_prefix("post/")
+                .filter(|id| vapor_proto::valid_forum_post_id(id))
+                .ok_or(usage)?;
+            if action == "start"
+                && iter.next().as_deref() == Some("--json-stdin")
+                && iter.next().is_none()
+            {
+                return Ok(Command::ForumStart(id.to_owned()));
+            }
+            if action != "show" {
+                return Err(usage.into());
+            }
+            let location_only = match iter.next().as_deref() {
+                None | Some("--json") => false,
+                Some("--location-json") => true,
+                _ => return Err(usage.into()),
+            };
+            if iter.next().is_some() {
+                return Err(usage.into());
+            }
+            Ok(Command::ForumShow {
+                id: id.to_owned(),
+                location_only,
+            })
+        }
         "guide" => match iter.next().as_deref() {
             None => Ok(Command::Guide),
             Some("-h" | "--help") => Ok(Command::Help),
@@ -182,6 +235,25 @@ where
         },
         "routing" => Ok(Command::Routing(iter.collect())),
         "mission" | "missions" => Ok(Command::Mission(iter.collect())),
+        "native-resume-wrapper" => match (iter.next(), iter.next()) {
+            (Some(task_id), None) if !task_id.is_empty() => {
+                Ok(Command::NativeResumeWrapper { task_id })
+            }
+            _ => Err("A native resume wrapper requires its task ID.".into()),
+        },
+        "model-wrapper" => {
+            let args: Vec<_> = iter.collect();
+            let [provider, flag, task_id] = args.as_slice() else {
+                return Err("A selected-model wrapper requires a provider and a task.".into());
+            };
+            if flag != "--task" || task_id.is_empty() {
+                return Err("Missing selected-model task.".into());
+            }
+            Ok(Command::ModelWrapper {
+                provider: parse_provider(provider)?,
+                task_id: task_id.clone(),
+            })
+        }
         "claude" => Ok(Command::RunProvider {
             provider: ProviderKind::Claude,
             extra_args: iter.collect(),
@@ -783,6 +855,10 @@ where
     let mut cwd: Option<String> = None;
     let mut provider: Option<ProviderKind> = None;
     let mut host_id: Option<HostId> = None;
+    let mut choice = None;
+    let mut ultra = false;
+    let mut prompt_stdin = false;
+    let mut json = false;
     let mut prompt_parts: Vec<String> = Vec::new();
     let mut parsing_flags = true;
 
@@ -800,6 +876,28 @@ where
                 }
                 "--cwd" => {
                     cwd = Some(next_flag_value(&mut iter, "--cwd")?);
+                    continue;
+                }
+                "--choice" => {
+                    let raw = next_flag_value(&mut iter, "--choice")?;
+                    choice = Some(
+                        serde_json::from_value::<vapor_proto::dispatch::ModelChoice>(
+                            serde_json::Value::String(raw),
+                        )
+                        .map_err(|_| "Unknown model choice.")?,
+                    );
+                    continue;
+                }
+                "--ultra" => {
+                    ultra = true;
+                    continue;
+                }
+                "--json" => {
+                    json = true;
+                    continue;
+                }
+                "--prompt-stdin" => {
+                    prompt_stdin = true;
                     continue;
                 }
                 "--provider" => {
@@ -822,6 +920,30 @@ where
         prompt_parts.push(arg);
     }
 
+    if choice.is_some() || ultra || prompt_stdin || json {
+        if provider.is_some() {
+            return Err("Choose either a provider or a model route.".into());
+        }
+        if prompt_stdin != prompt_parts.is_empty() {
+            return Err(
+                "Supply the prompt once, after the flags or through --prompt-stdin.".into(),
+            );
+        }
+        return Ok(Command::RoutedDispatch {
+            request: vapor_proto::dispatch::RoutedDispatchRequest {
+                project,
+                cwd,
+                host_id,
+                prompt: prompt_parts.join(" "),
+                route: vapor_proto::dispatch::DispatchRoute {
+                    choice: choice.unwrap_or(vapor_proto::dispatch::ModelChoice::Auto),
+                    ultra,
+                },
+            },
+            prompt_stdin,
+            json,
+        });
+    }
     let prompt = prompt_parts.join(" ").trim().to_string();
     if prompt.is_empty() {
         return Err("missing `<prompt...>` for `vapor dispatch`".to_string());
@@ -1015,16 +1137,24 @@ USAGE:
       --approvals auto has a judge on one of your other harnesses decide, and allows it
       once when the judge does; review asks you, with what the judge would do; off
       asks you without a judge. Set it in ~/.config/vapor/approvals.json or VAPOR_APPROVALS.
+  vapor dispatch --choice <auto|frontier|standard|light|family> [--ultra] [--prompt-stdin] [--json] [--host <host-id>] [--project <p>] [--cwd <dir>] [-- <prompt...>]
   vapor dispatch [--host <host-id>] [--project <p>] [--cwd <dir>] [--provider <claude|codex|agy>] <prompt...>
   vapor guide                             Print the reference for agents in a Vapor session
+  vapor history prompts --query-stdin     Search private prompts on this host
+  vapor history import --after SECONDS    Preview local prompt history imports
+  vapor history embed --next-batch        Prepare local prompts for search by meaning
+  vapor history chapters --query-stdin    Read chapters for a local session
   vapor routing --help                    Choose models for your work
   vapor mission --help                    Create and steer a project Mission
   vapor event ls | show | tail | types    Read what happened on this host, in order
+  vapor files --help                      Add, read, and restore local files
   vapor trigger --help                    Run actions when events happen on this host
   vapor notification --help               Read and answer what needs you on this host
   vapor ask <question...>                 From a session: ask the person and wait for the answer
   vapor report <title...> [--problem]     From a session: leave the person a report
   vapor land [<number|url>] [--no-merge]  Hand a pushed pull request to vapord to watch and merge
+  vapor forum show post/<id>              Read an attributed Forum post on its host
+  vapor forum start post/<id> --json-stdin  Start a session in the confirmed Forum project
   vapor trail [ARGS...]                   Run Vapor Trail on this machine
   vapor trail advise --provider <codex|claude|agy> --fuel <amount> [--model ID]
   vapor sessions
@@ -1093,6 +1223,10 @@ ENVIRONMENT:
 #[tokio::main]
 pub async fn run_from_env() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
+    // A daemon may probe a co-installed wrapper before creating a task.
+    if args == ["model-wrapper", "--probe"] {
+        return ExitCode::SUCCESS;
+    }
     #[cfg(unix)]
     if args
         .first()
@@ -1133,13 +1267,32 @@ pub async fn run_from_env() -> ExitCode {
 
 async fn run_command(cmd: Command) -> Result<i32, String> {
     match cmd {
+        Command::History(args) => crate::history_cli::run(&args).await,
         Command::Trail(args) => crate::trail::run(args).await,
         Command::Event(args) => crate::event_cli::run(&args).await,
+        Command::Files(args) => crate::file_cli::run(&args).await,
         Command::Trigger(args) => crate::trigger_cli::run(&args).await,
         Command::Notification(args) => crate::notification_cli::run(&args).await,
+        Command::Connection(args) => crate::connection_cli::run(&args).await,
         Command::Ask(args) => crate::notification_cli::run_ask(&args).await,
         Command::Report(args) => crate::notification_cli::run_report(&args).await,
         Command::Land(args) => crate::land_cli::run(&args).await,
+        Command::ForumStart(id) => {
+            let result = crate::client::start_forum_session(&id).await?;
+            println!(
+                "{}",
+                serde_json::to_string(&result).map_err(|e| e.to_string())?
+            );
+            Ok(0)
+        }
+        Command::ForumShow { id, location_only } => {
+            let result = crate::client::read_forum_post(&id, location_only).await?;
+            println!(
+                "{}",
+                serde_json::to_string(&result).map_err(|e| e.to_string())?
+            );
+            Ok(0)
+        }
         Command::Guide => {
             print!("{GUIDE}");
             Ok(0)
@@ -1810,6 +1963,28 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
             println!("{output}");
             Ok(0)
         }
+        Command::RoutedDispatch {
+            mut request,
+            prompt_stdin,
+            json,
+        } => {
+            use std::io::Read;
+            if prompt_stdin {
+                const MAX_PROMPT_BYTES: usize = 1024 * 1024;
+                let mut bytes = Vec::new();
+                std::io::stdin()
+                    .lock()
+                    .take((MAX_PROMPT_BYTES + 1) as u64)
+                    .read_to_end(&mut bytes)
+                    .map_err(|_| "Could not read the prompt.")?;
+                if bytes.len() > MAX_PROMPT_BYTES {
+                    return Err("Keep the prompt within 1 MiB.".into());
+                }
+                request.prompt =
+                    String::from_utf8(bytes).map_err(|_| "The prompt must be UTF-8.")?;
+            }
+            crate::client::dispatch_with_route(&request, json).await
+        }
         Command::Dispatch {
             project,
             cwd,
@@ -1919,29 +2094,64 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
             provider,
             mut extra_args,
         } => {
-            let client = VaporClient::from_env()?;
             let task_id = extract_task_flag(&mut extra_args)?;
-            let spawned = Arc::new(AtomicBool::new(false));
-            let result = run_provider(
-                client.clone(),
-                provider,
-                task_id.as_deref(),
-                extra_args,
-                Arc::clone(&spawned),
+            run_session_command(provider, task_id, extra_args, SessionLaunch::Provider).await
+        }
+        Command::NativeResumeWrapper { task_id } => {
+            run_session_command(
+                ProviderKind::Claude,
+                Some(task_id),
+                Vec::new(),
+                SessionLaunch::NativeResume,
             )
-            .await;
-            if result.is_err()
-                && !spawned.load(Ordering::Relaxed)
-                && let Some(id) = task_id
-                    .as_deref()
-                    .filter(|id| !crate::mission::is_run_id(id))
-                && let Err(error) = client.task_launch_failed(id).await
-            {
-                eprintln!("vapor: could not report the launch failure: {error}");
-            }
-            result
+            .await
+        }
+        Command::ModelWrapper { provider, task_id } => {
+            run_session_command(
+                provider,
+                Some(task_id),
+                Vec::new(),
+                SessionLaunch::SelectedModel,
+            )
+            .await
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SessionLaunch {
+    Provider,
+    SelectedModel,
+    NativeResume,
+}
+
+async fn run_session_command(
+    provider: ProviderKind,
+    task_id: Option<String>,
+    extra_args: Vec<String>,
+    launch: SessionLaunch,
+) -> Result<i32, String> {
+    let client = VaporClient::from_env()?;
+    let spawned = Arc::new(AtomicBool::new(false));
+    let result = run_provider(
+        client.clone(),
+        provider,
+        task_id.as_deref(),
+        extra_args,
+        Arc::clone(&spawned),
+        launch,
+    )
+    .await;
+    if result.is_err()
+        && !spawned.load(Ordering::Relaxed)
+        && let Some(id) = task_id
+            .as_deref()
+            .filter(|id| !crate::mission::is_run_id(id))
+        && let Err(error) = client.task_launch_failed(id).await
+    {
+        eprintln!("vapor: could not report the launch failure: {error}");
+    }
+    result
 }
 
 async fn run_provider(
@@ -1950,6 +2160,7 @@ async fn run_provider(
     task_id: Option<&str>,
     mut extra_args: Vec<String>,
     spawned: Arc<AtomicBool>,
+    launch: SessionLaunch,
 ) -> Result<i32, String> {
     let handle = tokio::runtime::Handle::current();
     let autopilot = extract_autopilot_flags(&mut extra_args, |name| env::var(name).ok())?;
@@ -1957,7 +2168,9 @@ async fn run_provider(
     let cwd = env::current_dir().map_err(|e| format!("Resolve session directory: {e}"))?;
     let rex_env = RexEnv::detect();
     let mut config = RunnerConfig::new(provider, cwd.to_string_lossy().into_owned());
-    let mission_run = task_id.filter(|id| crate::mission::is_run_id(id));
+    let mut native_resume = false;
+    let mission_run =
+        task_id.filter(|id| launch == SessionLaunch::Provider && crate::mission::is_run_id(id));
     if let Some(run) = mission_run {
         let (prompt, class, path, spare) =
             crate::mission_checkpoint::launch_context(&client, run).await?;
@@ -1968,6 +2181,13 @@ async fn run_provider(
                     .into(),
             );
         }
+        config.launch_orders = match client.launch_orders(run, false).await {
+            Ok(orders) => orders,
+            Err(err) => {
+                crate::mission_checkpoint::wrapper_finished(run, false)?;
+                return Err(err);
+            }
+        };
         config.mission_class = Some(class);
         config.spare_capacity = spare;
         config.session_id = vapor_proto::SessionId(run.to_owned());
@@ -1975,15 +2195,43 @@ async fn run_provider(
         config.initial_prompt = Some(prompt);
     } else if let Some(tid) = task_id {
         let task = client.get_task(tid).await?;
-        if let Some(class) = task
-            .facets
-            .get("vapor.routing")
-            .and_then(|v| v.get("work_class"))
+        if launch == SessionLaunch::SelectedModel
+            && (task.provider != provider
+                || task
+                    .facets
+                    .get("vapor.routing")
+                    .and_then(|route| route.get("choice"))
+                    .is_none())
         {
-            config.mission_class = Some(
-                serde_json::from_value(class.clone())
-                    .map_err(|_| "Unknown work class in dispatched session")?,
-            );
+            return Err("The selected model could not be confirmed for this task.".into());
+        }
+        if let Some(routing) = task.facets.get("vapor.routing").filter(|routing| {
+            ["work_class", "choice", "family_order"]
+                .iter()
+                .any(|key| routing.get(key).is_some())
+        }) {
+            let class: vapor_proto::missions::WorkClass = serde_json::from_value(
+                routing
+                    .get("work_class")
+                    .cloned()
+                    .ok_or("Missing dispatched work class")?,
+            )
+            .map_err(|_| "Unknown work class in dispatched session")?;
+            if routing.get("choice").is_some() || routing.get("family_order").is_some() {
+                config.launch_orders = Some(vapor_core::mission_routing::admitted_choice(
+                    routing, class,
+                )?);
+            } else if task.facets.contains_key("vapor.settings") {
+                config.launch_orders = client.launch_orders(tid, true).await?;
+            }
+            config.mission_class = Some(class);
+        }
+        native_resume = task.resumes_native_conversation();
+        if launch == SessionLaunch::NativeResume && !native_resume {
+            return Err("This task does not name a native Claude resume.".into());
+        }
+        if native_resume && provider != ProviderKind::Claude {
+            return Err("A native Claude resume requires the Claude provider.".into());
         }
         match resume_from(&task)? {
             Some(resume) => {
@@ -2005,6 +2253,26 @@ async fn run_provider(
              Remove it and start the session again.",
             resume.id
         ));
+    }
+    let host_id = env::var_os("HOME")
+        .map(PathBuf::from)
+        .and_then(|home| vapor_providers::host_identity::load_host_id(&home));
+    if native_resume && let (Some(id), Some(resume)) = (task_id, &config.resume) {
+        // Claim the task before opening the provider. If a previously timed-out
+        // Rex launch starts after its task was retired, its wrapper exits here.
+        client
+            .attach_task(
+                id,
+                &AttachTaskRequest {
+                    pid: std::process::id(),
+                    host_id: host_id.clone(),
+                    session_id: config.session_id.clone(),
+                    account_id: resume.account.clone(),
+                    rex_block: rex_env.block.clone(),
+                    native_session_id: Some(resume.id.clone()),
+                },
+            )
+            .await?;
     }
     config.extra_args = extra_args;
     // Rex answers the provider's status-protocol query itself; elsewhere vapor does,
@@ -2093,9 +2361,6 @@ async fn run_provider(
     let register_tx = event_tx.clone();
     // Says which installation this process runs on, so only a daemon on the same
     // machine watches its pid.
-    let host_id = env::var_os("HOME")
-        .map(PathBuf::from)
-        .and_then(|home| vapor_providers::host_identity::load_host_id(&home));
     let reset_client = client.clone();
     let reset_handle = handle.clone();
     let token_client = client.clone();
@@ -3035,6 +3300,31 @@ mod tests {
     }
 
     #[test]
+    fn forum_show_accepts_one_post_reference_and_an_optional_projection() {
+        for (args, location_only) in [
+            (vec!["forum", "show", "post/p_123"], false),
+            (vec!["forum", "show", "post/p_123", "--json"], false),
+            (vec!["forum", "show", "post/p_123", "--location-json"], true),
+        ] {
+            assert_eq!(
+                parse_args(vec_s(&args)).unwrap(),
+                Command::ForumShow {
+                    id: "p_123".into(),
+                    location_only
+                }
+            );
+        }
+        for args in [
+            vec!["forum", "show", "p_123"],
+            vec!["forum", "show", "post/"],
+            vec!["forum", "show", "post/nested/id"],
+            vec!["forum", "show", "post/p_123", "--json", "extra"],
+        ] {
+            assert!(parse_args(vec_s(&args)).is_err());
+        }
+    }
+
+    #[test]
     fn parses_the_land_command() {
         assert_eq!(
             parse_args(vec_s(&["land"])).unwrap(),
@@ -3246,6 +3536,49 @@ mod tests {
             &["plugin", "reload", "extra"],
         ] {
             assert!(parse_args(vec_s(bad)).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn parses_device_model_choice_without_losing_the_prompt_source() {
+        use vapor_proto::dispatch::ModelChoice;
+        let command = parse_args(vec_s(&[
+            "dispatch",
+            "--host",
+            "studio",
+            "--choice",
+            "terra",
+            "--ultra",
+            "--prompt-stdin",
+            "--json",
+        ]))
+        .unwrap();
+        let Command::RoutedDispatch {
+            request,
+            prompt_stdin,
+            json,
+        } = command
+        else {
+            panic!("expected a routed dispatch")
+        };
+        assert_eq!(request.route.choice, ModelChoice::Terra);
+        assert!(request.route.ultra && prompt_stdin && json);
+        assert_eq!(request.host_id, Some(HostId("studio".into())));
+        assert!(request.prompt.is_empty());
+        for invalid in [
+            vec!["dispatch", "--choice", "typo", "hello"],
+            vec![
+                "dispatch",
+                "--choice",
+                "terra",
+                "--provider",
+                "codex",
+                "hello",
+            ],
+            vec!["dispatch", "--prompt-stdin", "--", "two prompts"],
+            vec!["dispatch", "--choice", "terra"],
+        ] {
+            assert!(parse_args(vec_s(&invalid)).is_err());
         }
     }
 

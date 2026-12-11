@@ -6,6 +6,8 @@ license.workspace = true
 
 [dependencies]
 vapor-proto = { workspace = true }
+vapor-store = { workspace = true }
+vapor-search.workspace = true
 vapor-events = { workspace = true }
 vapor-core = { workspace = true }
 vapor-vt = { workspace = true }
@@ -13,6 +15,14 @@ vapor-providers = { workspace = true }
 vapor-tui = { workspace = true }
 vapor-telemetry = { workspace = true }
 vapor-update = { workspace = true }
+vapor-os = { workspace = true, features = ["secrets"] }
+vapor-files.workspace = true
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util.workspace = true
+futures-util.workspace = true
+tempfile = "3"
+sha2.workspace = true
 portable-pty = { workspace = true }
 tokio = { workspace = true }
 serde = { workspace = true }

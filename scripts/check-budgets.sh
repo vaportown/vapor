@@ -12,10 +12,12 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # Keep rustdoc validation outside the warm-runtime metric: --no-run does not
 # precompile doc tests, so timing default `cargo test` includes compiler work.
 # Documentation examples retain their own mandatory gate.
-# vapor-view-peers holds test-only crypto and has its own job and budget
-# (scripts/check-view-peers.sh); this run never builds it.
-cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --workspace --exclude vapor-view-peers --doc --quiet
-cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --workspace --exclude vapor-view-peers --all-targets --no-run --quiet
+# The peer tests and the client vocabulary each have a dedicated job and budget.
+cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --workspace --exclude vapor-view-peers --exclude vapor-vocab --exclude vapor-client --doc --quiet
+RUN_FILE="$(mktemp)"
+TARGETS_FILE="$(mktemp)"
+trap 'rm -f "$RUN_FILE" "$TARGETS_FILE"' EXIT
+cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --workspace --exclude vapor-view-peers --exclude vapor-vocab --exclude vapor-client --all-targets --no-run --message-format=json-render-diagnostics > "$TARGETS_FILE"
 
 # Hosted runners differ in speed by about 2x. Time the suite again only when it
 # is over budget and judge the fastest run. A test failure in any run still fails.
@@ -26,51 +28,25 @@ MAX_MS="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["budge
 # under `set -e -o pipefail` that would end the script, so neither may fail it.
 CPU_MODEL="$( { lscpu 2>/dev/null | sed -n 's/^Model name:[[:space:]]*//p' || true; sysctl -n machdep.cpu.brand_string 2>/dev/null || true; } | head -n 1)"
 echo "Runner CPU: ${CPU_MODEL:-unknown} ($(getconf _NPROCESSORS_ONLN) logical CPUs)"
-# Runs the command after the file name, writes its time in milliseconds to that file, and
-# then lists the slowest test binaries of the run, so a slow run names what was slow.
-# Cargo's quiet flag would hide the "Running" line that names each binary, so only the
-# test binaries are told to be quiet; all output is passed through as it comes.
-timed_run() {
-  python3 - "$@" <<'PY'
-import re, subprocess, sys, time
-out_path, command = sys.argv[1], sys.argv[2:]
-binaries, current = [], None
-start = mark = time.monotonic()
-proc = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-for raw in proc.stdout:
-    now = time.monotonic()
-    line = raw.decode("utf-8", "replace")
-    # CI sets CARGO_TERM_COLOR=always, which wraps the word in colour codes.
-    # Only cargo's own form, indented, names a binary; every line is passed through.
-    plain = re.sub(r"\x1b\[[0-9;]*m", "", line)
-    if re.match(r"\s+Running ", plain):
-        if current is not None:
-            binaries.append((now - mark, current))
-        current, mark = plain.strip()[len("Running "):], now
-    sys.stdout.write(line)
-    sys.stdout.flush()
-code = proc.wait()
-end = time.monotonic()
-if current is not None:
-    binaries.append((end - mark, current))
-with open(out_path, "w") as f:
-    f.write(str(int((end - start) * 1000)))
-print("Slowest test binaries in this run:")
-for seconds, name in sorted(binaries, reverse=True)[:10]:
-    print(f"  {seconds * 1000:6.0f} ms  {name}")
-sys.exit(code)
-PY
-}
-RUN_FILE="$(mktemp)"
-trap 'rm -f "$RUN_FILE"' EXIT
+# The build above leaves its output in the page cache, not yet on disk (about 140 MB on a
+# hosted runner). Written back during the timed run, it stalls every test that syncs a
+# file, and the daemon's unit tests do so often: their binary took 2.2 to 2.8 s instead of
+# 0.6 to 1.0 s on runs that caught the write-back. Flush it first, so the run times the
+# tests and not the build's disk writes.
+sync
 ELAPSED_MS=""
 for _ in 1 2 3; do
-  timed_run "$RUN_FILE" cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --workspace --exclude vapor-view-peers --all-targets -- --quiet
+  python3 "$ROOT_DIR/scripts/time-workspace.py" "$RUN_FILE" "$TARGETS_FILE" \
+    cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --workspace --exclude vapor-view-peers --exclude vapor-vocab --exclude vapor-client
   RUN_MS="$(cat "$RUN_FILE")"
   echo "Workspace tests: $RUN_MS ms (budget $MAX_MS ms)"
   if [[ -z "$ELAPSED_MS" || "$RUN_MS" -lt "$ELAPSED_MS" ]]; then ELAPSED_MS="$RUN_MS"; fi
   if [[ "$ELAPSED_MS" -le "$MAX_MS" ]]; then break; fi
 done
+# A warning, not a limit: past 85% of the budget, the next slow runner can fail the check.
+if [[ "$((ELAPSED_MS * 100))" -gt "$((MAX_MS * 85))" ]]; then
+  echo "::warning title=Timed run near its budget::The timed workspace run took $ELAPSED_MS ms, over 85% of its $MAX_MS ms budget. The slowest test binaries are listed above it."
+fi
 
 # The tests the timed run leaves out (ignored, or in the PTY harness's LONG_RUN list) run
 # here, in the same job, right after it. scripts/long-tests.sh holds their lists and the
@@ -85,9 +61,9 @@ printf '%s\n' "$PERF_OUT"
 # run holds only its small fixed seeds; this is the same test in release.
 cargo test --manifest-path "$ROOT_DIR/Cargo.toml" -p vapor-sim --release --test dst_suite kernel_sim::kernel_wide_run -- --exact --nocapture
 
-cargo build --manifest-path "$ROOT_DIR/Cargo.toml" --release --bins --quiet
+cargo build --manifest-path "$ROOT_DIR/Cargo.toml" --release --workspace --exclude vapor-vocab --exclude vapor-client --bins --quiet
 stage="$(mktemp -d)"
-trap 'rm -rf "$stage" "$RUN_FILE"' EXIT
+trap 'rm -rf "$stage"; rm -f "$RUN_FILE" "$TARGETS_FILE"' EXIT
 release="$stage/release"
 sh "$ROOT_DIR/scripts/stage-runtime.sh" "$ROOT_DIR/target/release" "$release"
 python3 "$ROOT_DIR/scripts/test-surface-session.py" "$release"
@@ -122,7 +98,7 @@ rows = []
 failures = []
 ratchets = []
 
-known = {"linux", "macos", "linux-peers", "linux-static"}
+known = {"linux", "macos", "linux-peers", "linux-static", "linux-shadow", "linux-vocab", "linux-client"}
 for key, spec in budgets.items():
     runner = spec.get("runner", "linux")
     if runner not in known:

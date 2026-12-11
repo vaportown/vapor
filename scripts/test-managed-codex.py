@@ -31,7 +31,24 @@ const flag=name=>existsSync(join(base,name));
 export const codexProfileHomes=(_c,id)=>({work:{home:join(base,'codex-profiles',(id==='one'?'1':'2').repeat(64),'home')}});
 export const accountAllowedHere=(c,_f,id)=>id==='one'||c.bothHere===true;
 export const localCodexCapacity=async c=>({accounts:c.localCodex.profiles.map(p=>({id:p.id,usable:true})),holdBack:c.reserveLastAccount===true&&flag('anotherSpent')});
-export const inspectCodexProfileQualification=async({id})=>({qualified:!flag('expired'),custody:flag('fenced')||flag('abandoned-passive')?'needs_reconciliation':'available',accountKey:'3'.repeat(64)});
+export const inspectCodexProfileQualification=async({id})=>{
+ if(id==='one' && flag('settings-changed')) {
+   if(flag('withdraw-before-repair')) {
+     const path=configPath();
+     const config=JSON.parse(readFileSync(path));
+     config.localCodex.profiles=config.localCodex.profiles.filter(seat=>seat.id!==id);
+     writeFileSync(path,JSON.stringify(config));
+   }
+   throw Object.assign(new Error('Work settings changed'),{reason:'profile_provider_unqualified'});
+ }
+ return {qualified:!flag('expired'),custody:flag('fenced')||flag('abandoned-passive')?'needs_reconciliation':'available',accountKey:'3'.repeat(64)};
+};
+export const restoreCodexProfileConfig=flag('legacy-restore')?undefined:async({id})=>{
+ if(id!=='one' || process.argv[1]!=='observe') throw new Error('Unexpected settings repair');
+ if(flag('repair-busy')) throw Object.assign(new Error('Profile busy'),{reason:'profile_busy'});
+ if(flag('repair-fenced')) throw Object.assign(new Error('Profile fenced'),{reason:'profile_quarantined'});
+ unlinkSync(join(base,'settings-changed'));
+};
 export const qualifyCodexProfile=async options=>{
  if(flag('pauseVerify')){
    const client=await options.createClient({});
@@ -129,7 +146,7 @@ def setup(home):
     client=home/'client';client.write_text('''#!/usr/bin/env python3
 import json,os,sys
 from pathlib import Path
-h=Path(os.environ['CODEX_HOME']);(h/'native-ran').touch();r=json.loads((h/'record').read_text());assert os.tcgetpgrp(0)==os.getpgrp()==os.getpid()==r['pid']==r['pgid'];assert os.environ['CODEX_SQLITE_HOME']==str(h/'sqlite');assert 'forced_login_method="chatgpt"' in sys.argv;print('BOUND-PTY-OK');
+h=Path(os.environ['CODEX_HOME']);(h/'native-ran').touch();r=json.loads((h/'record').read_text());assert os.tcgetpgrp(0)==os.getpgrp()==os.getpid()==r['pid']==r['pgid'];assert os.environ['CODEX_SQLITE_HOME']==str(h/'sqlite');assert 'forced_login_method="chatgpt"' in sys.argv;(h/'native-argv.json').write_text(json.dumps(sys.argv[1:]));print('BOUND-PTY-OK');
 ''');client.chmod(0o700)
 
 
@@ -208,6 +225,33 @@ def main(binary):
         (home/'pauseVerify').unlink(); assert read('qualify',KEY)['ready']
         obs=read('observe',KEY); assert obs['usage']['five_hour']['used']==1200 and obs['usage']['weekly']['window_secs']==604800
         assert obs['payer_key']=='8'*64 and obs['plan']=='plus'
+        settings_changed = home / 'settings-changed'
+        settings_changed.touch()
+        assert read('inventory')[0]['reason']=='unavailable' and settings_changed.exists()
+        assert read('observe',FOREIGN)['reason']=='other_machine' and settings_changed.exists()
+        for flag, reason in (
+            ('legacy-restore', 'unavailable'),
+            ('repair-busy', 'busy'),
+            ('repair-fenced', 'needs_reconciliation'),
+        ):
+            (home / flag).touch()
+            blocked = read('observe', KEY)
+            assert blocked['reason'] == reason and blocked['usage'] is None
+            assert settings_changed.exists()
+            (home / flag).unlink()
+        repaired = read('observe', KEY)
+        assert repaired['usage']['weekly']['used'] == 3400 and repaired['payer_key'] == obs['payer_key']
+        assert not settings_changed.exists()
+
+        # spec[verify harness.identity.not-fungible]
+        settings_changed.touch()
+        withdrawal = home / 'withdraw-before-repair'
+        withdrawal.touch()
+        assert read('observe', KEY)['usage'] is None and settings_changed.exists()
+        settings_changed.unlink()
+        withdrawal.unlink()
+        canonical.write_text(original)
+
         for flag in ['legacyPayer','badPayer']:
             (home/flag).touch(); older=read('observe',KEY)
             assert older['usage'] and older['payer_key'] is None and older['plan'] is None
@@ -262,6 +306,30 @@ def main(binary):
                                     {**os.environ, 'VAPOR_MANAGED_CODEX_MODEL_BINDING':read('models',KEY)['identity']})
         assert status == 0 and b'BOUND-PTY-OK' in output, output[-900:]
         assert not (home/'record').exists()
+        native_args = home / 'native-argv.json'
+        default_args = json.loads(native_args.read_text())
+        assert not any('approvals_reviewer' in arg for arg in default_args)
+        reviewed = ['--sandbox', 'workspace-write', '--ask-for-approval', 'on-request',
+                    '-c', 'approvals_reviewer="auto_review"']
+        status, output = run_on_pty(command('launch', KEY, binary, *reviewed))
+        assert status == 0 and b'BOUND-PTY-OK' in output, output[-900:]
+        assert json.loads(native_args.read_text())[-len(reviewed):] == reviewed
+        assert not (home / 'record').exists()
+        # Flags in the prompt do not establish the selected sandbox or approval policy.
+        for options in [
+            reviewed[:2] + reviewed[4:], reviewed[2:], reviewed[4:] + ['--'] + reviewed[:4],
+            reviewed + ['-a', 'untrusted'], reviewed + ['-s', 'read-only'],
+            reviewed + ['--full-auto'], ['--dangerously-bypass-approvals-and-sandbox'] + reviewed,
+            reviewed[:4] + ['-c', 'approvals_reviewer=unknown'],
+        ]:
+            native_args.unlink(missing_ok=True)
+            refused = subprocess.run(command('launch', KEY, binary, *options), capture_output=True, timeout=5)
+            assert refused.returncode and b'unavailable' in refused.stderr
+            assert not native_args.exists() and not (home / 'record').exists()
+        aliases = ['-a', 'on-request', '-s', 'workspace-write', '--config', 'approvals_reviewer=auto_review']
+        status, output = run_on_pty(command('launch', KEY, binary, *aliases, '--', 'fixture prompt'))
+        assert status == 0 and b'BOUND-PTY-OK' in output, output[-900:]
+        assert json.loads(native_args.read_text())[-len(aliases)-2:] == aliases + ['--', 'fixture prompt']
         print('Managed work seat identity, assignment, denied override, quota, PTY foreground group and custody cleanup passed.')
 
 if __name__=='__main__':

@@ -15,6 +15,18 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+/// The signal sent when a Unix terminal hangs up. Windows has no corresponding signal.
+pub fn terminal_hangup_signal() -> Option<i32> {
+    #[cfg(unix)]
+    {
+        Some(libc::SIGHUP)
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
 /// Whether a process with this pid exists. A process this one may not signal exists. A pid
 /// that cannot name a process (0, or past the platform's range) is `Some(false)`.
 pub fn is_alive(pid: u32) -> Option<bool> {

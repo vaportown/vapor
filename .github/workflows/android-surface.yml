@@ -1,0 +1,68 @@
+name: Android app-core bindings
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'crates/vapor-app-core/**'
+      - 'crates/vapor-core/**'
+      - 'crates/vapor-proto/**'
+      - 'crates/vapor-store/**'
+      - 'crates/vapor-os/**'
+      - 'crates/vapor-events/**'
+      - 'crates/vapor-kernel/**'
+      - 'crates/vapor-notify/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'scripts/platforms/build-android-surface.sh'
+      - 'scripts/platforms/start-android-emulator.sh'
+      - 'scripts/platforms/run-android-surface.sh'
+      - '.github/workflows/android-surface.yml'
+permissions:
+  contents: read
+concurrency:
+  group: android-surface-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+jobs:
+  build:
+    name: Compile the ARM64 surface and exercise its Kotlin API in an Android x86-64 app
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          targets: aarch64-linux-android, x86_64-linux-android
+      - name: Install binding generator and compile-time JNA
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y libjna-java
+          cargo install --locked --version 0.33.0 --features cli --bin uniffi-bindgen --root "$RUNNER_TEMP/uniffi" uniffi
+      - name: Link the Android library, generate its Kotlin bindings and compile the consumer
+        id: bindings
+        env:
+          VAPOR_UNIFFI_BINDGEN: ${{ runner.temp }}/uniffi/bin/uniffi-bindgen
+        run: bash scripts/platforms/build-android-surface.sh
+      - name: Keep the checked Kotlin sources
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: vapor-app-core-android-kotlin
+          path: ${{ steps.bindings.outputs.kotlin }}
+          if-no-files-found: error
+          retention-days: 1
+      - name: Link the emulator library and generate its own bindings
+        id: emulator
+        env:
+          VAPOR_UNIFFI_BINDGEN: ${{ runner.temp }}/uniffi/bin/uniffi-bindgen
+        run: bash scripts/platforms/build-android-surface.sh x86_64-linux-android
+      - name: Build and run the app-private session and SQLite fixture
+        env:
+          VAPOR_BINDINGS: ${{ steps.emulator.outputs.kotlin }}
+          VAPOR_LIBRARY: ${{ steps.emulator.outputs.library }}
+        run: |
+          sudo setfacl -m "u:$(id -un):rw" /dev/kvm
+          bash scripts/platforms/run-android-surface.sh

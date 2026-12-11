@@ -211,6 +211,86 @@ fn mission_command_replay_conflicts_and_clock_rollback() {
     );
 }
 #[test]
+// spec[verify fuel.price.basis]
+fn mission_price_basis_belongs_to_the_first_measured_receipt() {
+    for old_trail in [false, true] {
+        let db = VaporStore::open_in_memory(HOST).unwrap();
+        create(&db, MissionWake::At { at_secs: 100 });
+        let run = db.mission_admit(HOST, 100).unwrap().unwrap();
+        db.mission_claim_launch(HOST, &run.id).unwrap();
+        db.mission_checkpoint(HOST, &checkpoint(&run.id, MissionWake::Manual), 101)
+            .unwrap();
+        db.mission_settle(HOST, &run.id, None, 102).unwrap();
+        let measured = |amount, basis: Option<&str>| {
+            Some(MeasuredFuel::new(amount, basis.map(str::to_owned)).unwrap())
+        };
+        let basis = (!old_trail).then_some("catalog/v1");
+        let settled = db
+            .mission_settle_receipt(HOST, &run.id, measured(12, basis), 103)
+            .unwrap();
+        assert_eq!(
+            db.mission_settle(HOST, &run.id, Some(12), 103).unwrap(),
+            settled
+        );
+        assert_eq!(
+            db.mission_settle_receipt(HOST, &run.id, measured(12, Some("catalog/v1")), 103)
+                .unwrap(),
+            settled
+        );
+        if !old_trail {
+            assert!(
+                db.mission_settle_receipt(HOST, &run.id, measured(12, Some("catalog/v2")), 103)
+                    .is_err()
+            );
+        }
+        assert!(
+            db.mission_settle_receipt(HOST, &run.id, measured(13, basis), 103)
+                .is_err()
+        );
+        let stored = db.mission_passes(HOST, "m", None, 1).unwrap().remove(0);
+        assert_eq!(
+            (stored.actual_microfuel, stored.price_basis.as_deref()),
+            (Some(12), basis)
+        );
+        assert_eq!(read_mission(&db, 103), settled);
+    }
+}
+
+#[test]
+fn old_measured_pass_reopens_without_inventing_a_price_basis() {
+    let db = VaporStore::open_in_memory(HOST).unwrap();
+    create(&db, MissionWake::At { at_secs: 100 });
+    let run = db.mission_admit(HOST, 100).unwrap().unwrap();
+    db.mission_claim_launch(HOST, &run.id).unwrap();
+    db.mission_checkpoint(HOST, &checkpoint(&run.id, MissionWake::Manual), 101)
+        .unwrap();
+    db.mission_settle(HOST, &run.id, Some(12), 102).unwrap();
+    let guard = db.inner.lock().unwrap();
+    let conn = &guard.conn;
+    if !conn
+        .query(
+            "SELECT 1 FROM pragma_table_info('mission_runs') WHERE name='price_basis'",
+            &[],
+        )
+        .unwrap()
+        .is_empty()
+    {
+        conn.exec_batch("ALTER TABLE mission_runs DROP COLUMN price_basis")
+            .unwrap();
+    }
+    crate::migrate(conn).unwrap();
+    let rows = conn
+        .query(
+            "SELECT actual,price_basis FROM mission_runs WHERE id=?1",
+            &[run.id.into()],
+        )
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].get_i64(0), 12);
+    assert_eq!(rows[0].get_opt_string(1), None);
+}
+
+#[test]
 fn mission_competing_connections_claim_once_reopen_and_reconcile() {
     let dir =
         std::env::temp_dir().join(format!("vapor-mission-concurrency-{}", std::process::id()));

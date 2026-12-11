@@ -7,6 +7,7 @@ use std::env;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -27,12 +28,20 @@ pub struct RexSpawnResult {
     pub block_id: Option<String>,
 }
 
+pub(crate) const MODEL_WRAPPER_UNAVAILABLE: &str =
+    "Update the Vapor wrapper on this host before starting a session with a model selection.";
+
 /// Abstraction over Rex CLI operations so `vapord` can be tested deterministically with a mock.
 pub trait RexClient: Send + Sync {
     /// Check whether the transport is available before a durable launch claim.
     /// In-process clients can launch without an external binary.
     fn check_launch_available(&self) -> Result<(), String> {
         Ok(())
+    }
+
+    /// Returns a client bound to a wrapper that understands a stored model selection.
+    fn for_selected_model(&self) -> Result<Arc<dyn RexClient>, String> {
+        Err(MODEL_WRAPPER_UNAVAILABLE.into())
     }
 
     /// Lists currently open Rex sessions and their windows/blocks.
@@ -83,6 +92,12 @@ pub trait RexClient: Send + Sync {
         spawn_task(self, plan, task_id, ProviderKind::Claude)
     }
 
+    /// Finds a native resume whose launch was not acknowledged. An unavailable
+    /// lookup cannot establish that the pane is missing.
+    fn find_unconfirmed_resume(&self, _task_id: &str) -> Result<Option<RexSpawnResult>, String> {
+        Err("Rex cannot check the earlier launch".into())
+    }
+
     /// Makes Rex show a task: its session's tab becomes the active one and its block takes
     /// the focus. Any of the three may be stale or missing (a session started by hand only
     /// knows its block); the answer carries what Rex has now.
@@ -99,6 +114,12 @@ pub trait RexClient: Send + Sync {
         _session_id: &str,
         _block_id: &str,
     ) -> Result<Option<BlockProcess>, String> {
+        Ok(None)
+    }
+
+    /// PID of the process Rex started for this block, when Rex identifies it.
+    /// A shell's PID does not identify a wrapper running inside that shell.
+    fn block_root_pid(&self, _session: &str, _block: &str) -> Result<Option<u32>, String> {
         Ok(None)
     }
 
@@ -172,6 +193,10 @@ pub(crate) fn spawn_task(
     }
 }
 
+fn resume_launch_label(task_id: &str) -> String {
+    format!("Vapor {task_id}")
+}
+
 /// Whether the program a block was started with is still running.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BlockProcess {
@@ -188,6 +213,7 @@ pub enum BlockProcess {
 #[derive(Debug, Clone, Default)]
 pub struct CliRexClient {
     explicit_binary: Option<PathBuf>,
+    selected_wrapper: Option<String>,
     daemon_url: Option<String>,
     query_deadline: Option<QueryDeadline>,
 }
@@ -291,6 +317,7 @@ impl CliRexClient {
             .filter(|s| !s.is_empty());
         Self {
             explicit_binary: None,
+            selected_wrapper: None,
             daemon_url,
             query_deadline: None,
         }
@@ -300,6 +327,7 @@ impl CliRexClient {
     pub fn with_binary(path: PathBuf) -> Self {
         Self {
             explicit_binary: Some(path),
+            selected_wrapper: None,
             daemon_url: None,
             query_deadline: None,
         }
@@ -327,6 +355,21 @@ impl CliRexClient {
         }
         find_rex_binary()
             .ok_or_else(|| format!("rex binary not found in PATH or `{MACOS_REX_APP_BINARY}`"))
+    }
+
+    fn run_pane(&self, mut args: Vec<String>) -> Result<String, String> {
+        if let Some(wrapper) = &self.selected_wrapper {
+            // Every placement ends in [wrapper, provider, "--task", task_id].
+            let (prefix, suffix) = args
+                .split_last_chunk_mut::<4>()
+                .ok_or(MODEL_WRAPPER_UNAVAILABLE)?;
+            if &suffix[0] != wrapper || suffix[2] != "--task" {
+                return Err(MODEL_WRAPPER_UNAVAILABLE.into());
+            }
+            let before_provider = prefix.len() + 1;
+            args.insert(before_provider, "model-wrapper".into());
+        }
+        self.run_rex(&args)
     }
 
     fn run_rex(&self, args: &[String]) -> Result<String, String> {
@@ -450,6 +493,31 @@ impl RexClient for CliRexClient {
         Ok(())
     }
 
+    fn for_selected_model(&self) -> Result<Arc<dyn RexClient>, String> {
+        let binary = PathBuf::from(resolve_vapor_binary());
+        let binary = if binary.is_absolute() {
+            binary
+        } else {
+            env::split_paths(&env::var_os("PATH").unwrap_or_default())
+                .filter(|dir| dir.is_absolute())
+                .map(|dir| dir.join(&binary))
+                .find(|path| is_executable_file(path))
+                .ok_or(MODEL_WRAPPER_UNAVAILABLE)?
+        };
+        let binary = binary
+            .canonicalize()
+            .map_err(|_| MODEL_WRAPPER_UNAVAILABLE)?;
+        verify_model_wrapper(&binary)?;
+        let mut client = self.clone();
+        client.selected_wrapper = Some(
+            binary
+                .into_os_string()
+                .into_string()
+                .map_err(|_| MODEL_WRAPPER_UNAVAILABLE)?,
+        );
+        Ok(Arc::new(client))
+    }
+
     fn list_sessions(&self) -> Result<Vec<RexSessionInfo>, String> {
         let raw = self.query_rex(&["session", "ls", "--json"])?;
         let mut sessions = parse_sessions_json(&raw)?;
@@ -487,6 +555,15 @@ impl RexClient for CliRexClient {
         let raw =
             self.query_rex(&["block", "call", "-s", session_id, "-b", block_id, "process"])?;
         Ok(parse_block_process(&raw))
+    }
+
+    fn block_root_pid(&self, session: &str, block: &str) -> Result<Option<u32>, String> {
+        let mut args = vec!["block", "call"];
+        if !session.is_empty() {
+            args.extend(["-s", session]);
+        }
+        args.extend(["-b", block, "process"]);
+        parse_block_root_pid(&self.query_rex(&args)?)
     }
 
     fn rename_block(&self, session_id: &str, block_id: &str, label: &str) -> Result<(), String> {
@@ -537,7 +614,10 @@ impl RexClient for CliRexClient {
         task_id: &str,
         provider: ProviderKind,
     ) -> Result<RexSpawnResult, String> {
-        let vapor_bin = resolve_vapor_binary();
+        let vapor_bin = self
+            .selected_wrapper
+            .clone()
+            .unwrap_or_else(resolve_vapor_binary);
         let args = build_create_session_args(
             label,
             cwd,
@@ -547,7 +627,7 @@ impl RexClient for CliRexClient {
             &vapor_bin,
             self.daemon_url.as_deref(),
         );
-        let raw = self.run_rex(&args)?;
+        let raw = self.run_pane(args)?;
         let result = parse_spawn_result(&raw, label, Some(window_label));
         if let Some(ref block_id) = result.block_id {
             self.rename_block_best_effort(&result.session_id, block_id, pane_label);
@@ -564,7 +644,10 @@ impl RexClient for CliRexClient {
         task_id: &str,
         provider: ProviderKind,
     ) -> Result<RexSpawnResult, String> {
-        let vapor_bin = resolve_vapor_binary();
+        let vapor_bin = self
+            .selected_wrapper
+            .clone()
+            .unwrap_or_else(resolve_vapor_binary);
         let args = build_create_window_args(
             session_id,
             cwd,
@@ -574,7 +657,7 @@ impl RexClient for CliRexClient {
             &vapor_bin,
             self.daemon_url.as_deref(),
         );
-        let raw = self.run_rex(&args)?;
+        let raw = self.run_pane(args)?;
         let result = parse_spawn_result(&raw, session_id, Some(window_label));
         if let Some(ref block_id) = result.block_id {
             self.rename_block_best_effort(&result.session_id, block_id, pane_label);
@@ -593,7 +676,10 @@ impl RexClient for CliRexClient {
         task_id: &str,
         provider: ProviderKind,
     ) -> Result<RexSpawnResult, String> {
-        let vapor_bin = resolve_vapor_binary();
+        let vapor_bin = self
+            .selected_wrapper
+            .clone()
+            .unwrap_or_else(resolve_vapor_binary);
         let args = build_split_block_args(
             session_id,
             anchor_block_id,
@@ -605,7 +691,7 @@ impl RexClient for CliRexClient {
             &vapor_bin,
             self.daemon_url.as_deref(),
         );
-        let raw = self.run_rex(&args)?;
+        let raw = self.run_pane(args)?;
         Ok(parse_spawn_result(&raw, session_id, Some(window_id)))
     }
 
@@ -628,42 +714,30 @@ impl RexClient for CliRexClient {
                 .iter()
                 .any(|message| error.contains(message))
         };
-        let legacy = || {
-            let spawned =
-                spawn_task(self, plan, task_id, ProviderKind::Claude).map_err(|error| {
-                    if missing(&error) {
-                        format!("Rex {NO_ANSWER} confirming the original launch: {error}")
-                    } else {
-                        error
-                    }
-                })?;
-            if spawned.block_id.is_none() {
-                return Err(format!("Rex {NO_ANSWER} with a pane ID"));
-            }
-            Ok(spawned)
-        };
-        // Servers before revision 26 accept the request but ignore its key.
-        // The key registry is also lost when the server process restarts.
-        let generation = || -> Option<String> {
-            let reply = self.query_rex(&["api", "call", "server.status"]).ok()?;
-            let value: Value = serde_json::from_str(&reply).ok()?;
-            if value["api_revision"].as_u64()? < 26 {
-                return None;
-            }
-            Some(value["instance_id"].as_str()?.to_owned())
-        };
-        let Some(instance) = generation() else {
-            return legacy();
-        };
-        let command = pane_command(
+        // An earlier Rex understands structured launches but ignores an idempotency key.
+        // It gets one request, with the same recovery label and fenced wrapper as a new Rex.
+        let instance = self
+            .query_rex(&["api", "call", "server.status"])
+            .ok()
+            .and_then(|reply| serde_json::from_str::<Value>(&reply).ok())
+            .filter(|status| {
+                status["api_revision"]
+                    .as_u64()
+                    .is_some_and(|revision| revision >= 26)
+            })
+            .and_then(|status| status["instance_id"].as_str().map(str::to_owned));
+        let mut command = pane_command(
             task_id,
             ProviderKind::Claude,
             &resolve_vapor_binary(),
             self.daemon_url.as_deref(),
         );
+        // Older Vapor binaries reject the whole command before running a provider.
+        let wrapper = command.len() - 3;
+        command.splice(wrapper..wrapper + 2, ["native-resume-wrapper".to_owned()]);
         let layout = json!({"block": {
             "flavor": "com.superlogical.terminal.shell",
-            "label": plan.pane_label,
+            "label": resume_launch_label(task_id),
             "options": {"cwd": plan.cwd, "command": &command[1..],
                         "exit": {"on_completion": false}},
         }});
@@ -698,7 +772,9 @@ impl RexClient for CliRexClient {
                 window_id.as_str(),
             ),
         };
-        request["idempotency_key"] = json!(task_id);
+        if instance.is_some() {
+            request["idempotency_key"] = json!(task_id);
+        }
         let parse_receipt = |raw: &str| {
             let spawned = parse_spawn_result(raw, session, Some(window));
             if spawned.block_id.is_none() {
@@ -707,10 +783,15 @@ impl RexClient for CliRexClient {
             Ok(spawned)
         };
         let args = Self::query_args(&["api", "call", method, &request.to_string()]);
-        let spawned = match self.run_rex(&args).and_then(|raw| parse_receipt(&raw)) {
+        let spawned = match self.run_rex_query(&args).and_then(|raw| parse_receipt(&raw)) {
             // Failure to obtain a result on replay leaves the original launch
             // uncertain. Do not retry against a server that forgot the key.
             Err(error) if missing(&error) => {
+                let Some(instance) = instance else {
+                    return Err(format!(
+                        "Rex {NO_ANSWER} confirming the original launch: {error}"
+                    ));
+                };
                 let args = json!({"instance": instance, "method": method, "request": request});
                 let answer = self
                     .query_rex(&[
@@ -734,13 +815,6 @@ impl RexClient for CliRexClient {
                 }
                 parse_receipt(&answer["result"].to_string())?
             }
-            Err(error)
-                if error.contains("idempotency_key")
-                    && (error.contains("unknown") || error.contains("additional propert")) =>
-            {
-                // A server that rejects the field before acting can use the older CLI.
-                return legacy();
-            }
             answer => answer?,
         };
         if let RoutePlacement::SplitBlock {
@@ -752,6 +826,34 @@ impl RexClient for CliRexClient {
             let _ = self.close_block(session, anchor_block_id);
         }
         Ok(spawned)
+    }
+
+    fn find_unconfirmed_resume(&self, task_id: &str) -> Result<Option<RexSpawnResult>, String> {
+        let label = resume_launch_label(task_id);
+        let request = serde_json::json!({"kinds": ["block"], "queries": [&label]});
+        let answer = self.query_rex(&["api", "call", "target.resolve", &request.to_string()])?;
+        let result: Value = serde_json::from_str(&answer).map_err(|error| error.to_string())?;
+        let entry = &result["results"][0];
+        if entry["query"].as_str() == Some(&label) {
+            match entry["status"].as_str() {
+                Some("not_found") => return Ok(None),
+                Some("resolved") => {
+                    let target = &entry["target"];
+                    if target["label"].as_str() == Some(&label)
+                        && let (Some(session), Some(block)) =
+                            (target["session_id"].as_str(), target["block_id"].as_str())
+                    {
+                        return Ok(Some(RexSpawnResult {
+                            session_id: session.to_owned(),
+                            block_id: Some(block.to_owned()),
+                            window_id: target["window_id"].as_str().map(str::to_owned),
+                        }));
+                    }
+                }
+                _ => {}
+            }
+        }
+        Err("Rex did not identify the original resume pane".into())
     }
 
     fn focus_block(
@@ -973,6 +1075,16 @@ pub fn block_missing_error(err: &str) -> bool {
     err.contains("block target") && err.contains("not found")
 }
 
+fn parse_block_root_pid(reply: &str) -> Result<Option<u32>, String> {
+    let process: Value =
+        serde_json::from_str(reply).map_err(|_| "Rex returned an unreadable process record")?;
+    Ok(process
+        .pointer("/child/pid")
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok())
+        .filter(|pid| *pid != 0))
+}
+
 /// Reads `rex block call ... process`: a block whose program ended has a `last_exit` and no
 /// `child`.
 pub fn parse_block_process(raw: &str) -> Option<BlockProcess> {
@@ -991,6 +1103,29 @@ fn provider_cli_subcommand(provider: ProviderKind) -> &'static str {
         ProviderKind::Claude => "claude",
         ProviderKind::Codex => "codex",
         ProviderKind::Antigravity => "agy",
+    }
+}
+
+fn verify_model_wrapper(binary: &Path) -> Result<(), String> {
+    let mut child = Command::new(binary)
+        .args(["model-wrapper", "--probe"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| MODEL_WRAPPER_UNAVAILABLE)?;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => return Ok(()),
+            Ok(Some(_)) => return Err(MODEL_WRAPPER_UNAVAILABLE.into()),
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(MODEL_WRAPPER_UNAVAILABLE.into());
+            }
+        }
     }
 }
 
@@ -1839,6 +1974,23 @@ mod tests {
     }
 
     #[test]
+    fn only_a_positive_rex_child_pid_identifies_the_pane() {
+        assert_eq!(
+            parse_block_root_pid(r#"{"child":{"pid":19053}}"#),
+            Ok(Some(19053))
+        );
+        for raw in [
+            r#"{"child":null}"#,
+            r#"{"child":{"pid":0}}"#,
+            r#"{"child":{"pid":4294967296}}"#,
+            r#"{"pid":19053}"#,
+        ] {
+            assert_eq!(parse_block_root_pid(raw), Ok(None));
+        }
+        assert!(parse_block_root_pid("block missing").is_err());
+    }
+
+    #[test]
     fn reads_whether_a_block_program_ended() {
         assert_eq!(
             parse_block_process(r#"{"last_exit":{"exit_code":0},"home":"/Users/dev"}"#),
@@ -2342,6 +2494,38 @@ exec sleep 30
                 "do -e\n"
             );
             let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn an_unresponsive_initial_resume_leaves_the_launch_uncertain() {
+            let (dir, bin) = fake_rex(
+                "resume-initial-hung",
+                r#"#!/bin/sh
+if [ "$1 $2 $3" = "api call server.status" ]; then
+    echo '{"api_revision":25}'
+    exit 0
+fi
+[ "$1 $2 $3" = "api call session.create" ] || exit 3
+case "$4" in *'"native-resume-wrapper","resume-hung"'*) ;; *) exit 4 ;; esac
+case "$4" in *'"label":"Vapor resume-hung"'*) ;; *) exit 5 ;; esac
+: > "{dir}/started"
+sleep 1
+printf '%s\n' '{"session_id":"sess","initial_windows":[{"block_ids":["pane"],"window_id":"win"}]}'
+"#,
+            );
+            let client = CliRexClient::with_binary(bin)
+                .with_query_deadline(QueryDeadline::WhenExists(dir.join("started")));
+            let plan = RoutePlan {
+                project: "proj".into(),
+                cwd: "/proj".into(),
+                session_label: "proj".into(),
+                window_label: "work".into(),
+                pane_label: "resume".into(),
+                placement: RoutePlacement::NewSession,
+            };
+            let error = client.spawn_resumed_task(&plan, "resume-hung").unwrap_err();
+            assert!(rex_no_answer_error(&error), "{error}");
+            let _ = std::fs::remove_dir_all(dir);
         }
 
         #[test]

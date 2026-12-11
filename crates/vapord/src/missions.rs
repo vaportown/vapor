@@ -20,7 +20,10 @@ use std::{
 };
 use vapor_proto::{DispatchRequest, ProviderKind, missions::*};
 use vapor_providers::mission_receipts;
-use vapor_store::{VaporStore, missions::StoredMissionRun};
+use vapor_store::{
+    VaporStore,
+    missions::{MeasuredFuel, StoredMissionRun},
+};
 
 type ApiError = (StatusCode, Json<Value>);
 fn failure(code: StatusCode, msg: impl ToString) -> ApiError {
@@ -219,6 +222,7 @@ async fn passes(
                         "checkpoint": entry.checkpoint,
                         "estimated_settlement": entry.estimated_settlement,
                         "actual_microfuel": entry.actual_microfuel,
+                        "price_basis": entry.price_basis,
                         "routes": routes
                     }));
                 }
@@ -596,7 +600,7 @@ impl DaemonState {
                 db.mission_checkpoint(&host,&checkpoint,now)?;
             }
             if !run.estimated_settlement || actual.is_some() {
-                db.mission_settle(&host, &run.run.id, actual, now)?;
+                db.mission_settle_receipt(&host, &run.run.id, actual, now)?;
             }
             Ok::<_,String>(())
         }).await.map_err(|err|err.to_string())??;
@@ -677,7 +681,7 @@ impl DaemonState {
     }
 }
 
-async fn measured(home: &FsPath, run: &MissionRun) -> Option<i64> {
+async fn measured(home: &FsPath, run: &MissionRun) -> Option<MeasuredFuel> {
     use std::process::Stdio;
     use tokio::io::AsyncWriteExt;
     let segments = mission_receipts::sources(home, &run.id).ok()??;
@@ -709,9 +713,21 @@ async fn measured(home: &FsPath, run: &MissionRun) -> Option<i64> {
     if !result.status.success() || result.stdout.len() > 4096 {
         return None;
     }
-    serde_json::from_slice::<Value>(&result.stdout).ok()?["microfuel"]
-        .as_i64()
-        .filter(|n| *n > 0)
+    measured_receipt(&result.stdout)
+}
+
+fn measured_receipt(bytes: &[u8]) -> Option<MeasuredFuel> {
+    let receipt: Value = serde_json::from_slice(bytes).ok()?;
+    if !receipt["reason"].is_null() {
+        return None;
+    }
+    let microfuel = receipt["microfuel"].as_i64().filter(|n| *n > 0)?;
+    let basis = match &receipt["basis"] {
+        Value::Null => None,
+        Value::String(id) => Some(id.clone()),
+        _ => return None,
+    };
+    MeasuredFuel::new(microfuel, basis).ok()
 }
 
 #[cfg(test)]
@@ -721,6 +737,33 @@ mod tests {
     use http_body_util::BodyExt;
     use tower::ServiceExt;
     use vapor_core::RoutingPolicy;
+
+    #[test]
+    fn only_complete_mission_receipts_name_a_charge_and_its_catalog() {
+        let basis = "models.dev/2026-12-06/standard-text-v1";
+        assert_eq!(
+            measured_receipt(br#"{"microfuel":123}"#),
+            MeasuredFuel::new(123, None).ok()
+        );
+        assert_eq!(
+            measured_receipt(&serde_json::to_vec(&json!({"microfuel":123,"basis":basis})).unwrap()),
+            MeasuredFuel::new(123, Some(basis.into())).ok()
+        );
+        for receipt in [
+            json!({"microfuel":null,"reason":"unpriced_call"}),
+            json!({"microfuel":123,"basis":basis,"reason":"incomplete_source"}),
+            json!({"microfuel":0,"basis":basis}),
+            json!({"microfuel":-1,"basis":basis}),
+            json!({"microfuel":123,"basis":["invalid"]}),
+            json!({"microfuel":123,"basis":"bad\nname"}),
+            json!({"microfuel":123,"basis":""}),
+        ] {
+            assert_eq!(
+                measured_receipt(&serde_json::to_vec(&receipt).unwrap()),
+                None
+            );
+        }
+    }
 
     async fn post(
         app: axum::Router,
@@ -1091,5 +1134,23 @@ exit 1
                 .is_none()
         );
         assert_eq!(db.mission_runs(&host, None, 4).unwrap().len(), 1);
+        assert!(settled.price_basis.is_none());
+        let measured = measured_receipt(br#"{"microfuel":23,"basis":"catalog/v1"}"#).unwrap();
+        db.mission_settle_receipt(&host, id, Some(measured), now + 3)
+            .unwrap();
+        let response = crate::http::router_with_auth(state, Some("owner".into()))
+            .oneshot(
+                Request::get("/v1/missions/sample/passes")
+                    .header("authorization", "Bearer owner")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let pass = &serde_json::from_slice::<Value>(&body).unwrap()["passes"][0];
+        assert_eq!(pass["actual_microfuel"], 23);
+        assert_eq!(pass["price_basis"], "catalog/v1");
     }
 }

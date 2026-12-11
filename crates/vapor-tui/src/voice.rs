@@ -634,7 +634,8 @@ impl TuiState {
     /// A Space press where the terminal reports no releases. A steady run of presses is the
     /// key's own repeat, so a hold; anything irregular is typing and types.
     fn voice_space_press(&mut self, now: Instant) -> VoiceStep {
-        let len = self.draft.len();
+        self.composer.sync(&self.draft);
+        let len = self.composer.cursor();
         let v = &mut self.voice;
         let run = match v.run.take() {
             Some(mut run)
@@ -653,7 +654,7 @@ impl TuiState {
         };
         let all_spaces = self
             .draft
-            .get(run.base..)
+            .get(run.base..len)
             .is_some_and(|tail| tail.bytes().all(|b| b == b' '));
         if all_spaces && let Some((first, interval)) = run.hold_start() {
             // Presses before `first` were typing; this press is consumed.
@@ -738,9 +739,14 @@ impl TuiState {
         now: Instant,
     ) -> Vec<VoiceOut> {
         let mut removed = 0;
-        while removed < typed && self.draft.ends_with(' ') {
-            self.draft.pop();
+        self.composer.sync(&self.draft);
+        let end = self.composer.cursor();
+        while removed < typed && removed < end && self.draft.as_bytes()[end - removed - 1] == b' ' {
             removed += 1;
+        }
+        if removed > 0 {
+            self.composer
+                .remove_range(&mut self.draft, end - removed..end);
         }
         let out = self.voice_start(Gesture::SpaceHold);
         let v = &mut self.voice;
@@ -780,10 +786,11 @@ impl TuiState {
     /// Puts back the spaces a Space hold took when the hold heard nothing.
     fn voice_restore_spaces(&mut self, words: usize) {
         let removed = std::mem::take(&mut self.voice.removed);
-        if words == 0 {
-            for _ in 0..removed {
-                self.draft.push(' ');
-            }
+        if words == 0 && removed != 0 {
+            self.composer.insert(
+                &mut self.draft,
+                &" ".repeat(removed.min(crate::compose::MAX_BODY_BYTES)),
+            );
         }
     }
 
@@ -1013,11 +1020,11 @@ impl TuiState {
         if out.iter().any(is_dispatch) {
             return;
         }
-        let text = self.draft.trim();
-        if !text.is_empty() && parse_command(text).is_none() {
-            out.push(VoiceOut::Action(Box::new(TuiAction::Dispatch(
-                text.to_owned(),
-            ))));
+        if !self.draft.trim().is_empty()
+            && parse_command(&self.draft).is_none()
+            && let Some(action) = self.dispatch_draft()
+        {
+            out.push(VoiceOut::Action(Box::new(action)));
             self.voice.undo.clear();
             self.voice.dictated = false;
             self.voice.dictated_bytes = 0;
@@ -1100,6 +1107,7 @@ impl TuiState {
     /// draft that Escape keeps can always be let go.
     fn voice_clear(&mut self) {
         self.draft.clear();
+        self.composer.reset(&self.draft);
         let v = &mut self.voice;
         v.undo.clear();
         v.dictated = false;
@@ -1138,6 +1146,7 @@ impl TuiState {
             VoiceCommand::Set(mode) => mode,
         };
         self.draft.clear();
+        self.composer.reset(&self.draft);
         if target != VoiceMode::Off
             && let Err(line) = &v.host
         {
@@ -1165,7 +1174,7 @@ impl TuiState {
         });
     }
 
-    /// Inserts the words at the cursor (the end of the draft, which has no cursor yet) as
+    /// Inserts the words at the composer cursor as
     /// one edit, with one space between words except in scripts written without spaces.
     fn voice_insert(&mut self, text: &str) -> usize {
         let words = text.trim();
@@ -1173,7 +1182,9 @@ impl TuiState {
             return 0;
         };
         let mut edit = String::new();
-        if let Some(last) = self.draft.chars().last()
+        self.composer.sync(&self.draft);
+        let start = self.composer.cursor();
+        if let Some(last) = self.draft[..start].chars().last()
             && !last.is_whitespace()
             && !(spaceless(last) && spaceless(first))
             && !matches!(first, ',' | '.' | ';' | ':' | '!' | '?' | ')' | ']' | '}')
@@ -1181,7 +1192,17 @@ impl TuiState {
             edit.push(' ');
         }
         edit.push_str(words);
-        let room = DICTATION_CAP.saturating_sub(self.voice.dictated_bytes);
+        if let (Some(last), Some(next)) = (
+            words.chars().next_back(),
+            self.draft[start..].chars().next(),
+        ) && next.is_alphanumeric()
+            && !(spaceless(last) && spaceless(next))
+        {
+            edit.push(' ');
+        }
+        let room = DICTATION_CAP
+            .saturating_sub(self.voice.dictated_bytes)
+            .min(crate::compose::MAX_BODY_BYTES.saturating_sub(self.draft.len()));
         if edit.len() > room {
             self.voice.cut = true;
             let mut end = room;
@@ -1194,8 +1215,9 @@ impl TuiState {
             }
         }
         let words = edit.trim().to_owned();
-        let start = self.draft.len();
-        self.draft.push_str(&edit);
+        if !self.composer.insert(&mut self.draft, &edit) {
+            return 0;
+        }
         let v = &mut self.voice;
         v.dictated = true;
         v.dictated_bytes += edit.len();
@@ -1211,13 +1233,16 @@ impl TuiState {
             return;
         };
         let end = start + edit.len();
-        self.voice.notice = Some(if self.draft.get(start..end) == Some(edit.as_str()) {
-            self.draft.replace_range(start..end, "");
-            self.voice.dictated_bytes = self.voice.dictated_bytes.saturating_sub(edit.len());
-            "Removed the dictated words.".to_owned()
-        } else {
-            "The dictated words were edited, so undo left them.".to_owned()
-        });
+        self.voice.notice = Some(
+            if self.draft.get(start..end) == Some(edit.as_str())
+                && self.composer.remove_range(&mut self.draft, start..end)
+            {
+                self.voice.dictated_bytes = self.voice.dictated_bytes.saturating_sub(edit.len());
+                "Removed the dictated words.".to_owned()
+            } else {
+                "The dictated words were edited, so undo left them.".to_owned()
+            },
+        );
     }
 }
 
@@ -1328,6 +1353,27 @@ mod tests {
             }
         }
         started
+    }
+
+    #[test]
+    fn inserting_speech_at_the_caret_separates_existing_words_and_preserves_dispatch_bytes() {
+        let mut state = composer(VoiceMode::Off);
+        state.paste_draft("  left right\n");
+        state
+            .composer
+            .key(&mut state.draft, KeyCode::Home, KeyModifiers::CONTROL, 72);
+        for _ in 0..7 {
+            state.handle_key(KeyCode::Right);
+        }
+        assert_eq!(state.voice_insert("middle"), 1);
+        assert_eq!(state.draft, "  left middle right\n");
+        let mut out = Vec::new();
+        state.voice_send(&mut out);
+        assert!(
+            matches!(&out[..], [VoiceOut::Action(a)] if **a==TuiAction::Dispatch(state.draft.clone()))
+        );
+        state.voice_undo();
+        assert_eq!(state.draft, "  left middle right\n"); // Sending clears the voice undo history.
     }
 
     #[test]

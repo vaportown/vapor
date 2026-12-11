@@ -23,6 +23,9 @@ use std::collections::BTreeMap;
 /// The version of these types; `SearchQuery.v` carries it.
 pub const SEARCH_WIRE_VERSION: u32 = 1;
 
+/// The local host accepts an explicit hybrid query over its private prompt history.
+pub const HISTORY_HYBRID_FEATURE: &str = "history-hybrid-v1";
+
 /// The class of the text a document holds or a query reaches, lowest first.
 /// `Forum` is what people and agents post; it is searched at every class.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

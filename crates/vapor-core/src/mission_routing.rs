@@ -4,7 +4,7 @@
 //! Owner-defined family order and release selection for Mission passes.
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
-use vapor_proto::{ModelTier, ProviderKind, missions::WorkClass};
+use vapor_proto::{ModelTier, ProviderKind, dispatch::ModelChoice, missions::WorkClass};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -15,21 +15,25 @@ pub enum ModelFamily {
     Carbon,
     Sol,
     Neon,
+    Sonnet,
+    Terra,
+    Hydrogen,
 }
 
 impl ModelFamily {
     pub fn tier(self) -> ModelTier {
         match self {
-            Self::Fable | Self::Astra => ModelTier::Frontier,
+            Self::Fable | Self::Astra | Self::Carbon => ModelTier::Frontier,
+            Self::Sonnet | Self::Terra | Self::Hydrogen => ModelTier::Hydrogen,
             _ => ModelTier::Standard,
         }
     }
 
     pub fn provider(self) -> ProviderKind {
         match self {
-            Self::Fable | Self::Opus => ProviderKind::Claude,
-            Self::Sol | Self::Astra => ProviderKind::Codex,
-            Self::Carbon | Self::Neon => ProviderKind::Antigravity,
+            Self::Fable | Self::Opus | Self::Sonnet => ProviderKind::Claude,
+            Self::Sol | Self::Astra | Self::Terra => ProviderKind::Codex,
+            Self::Carbon | Self::Neon | Self::Hydrogen => ProviderKind::Antigravity,
         }
     }
 
@@ -48,6 +52,7 @@ impl ModelFamily {
                 match name {
                     "fable" => Self::Fable,
                     "opus" => Self::Opus,
+                    "sonnet" => Self::Sonnet,
                     _ => return None,
                 },
                 version,
@@ -59,7 +64,9 @@ impl ModelFamily {
                 match (prefix, name) {
                     ("gpt", "astra") => Self::Astra,
                     ("gpt", "sol") => Self::Sol,
+                    ("gpt", "terra") => Self::Terra,
                     ("gemini", "neon") => Self::Neon,
+                    ("gemini", "hydrogen") => Self::Hydrogen,
                     ("gemini", "carbon") => Self::Carbon,
                     _ => return None,
                 },
@@ -159,13 +166,52 @@ impl MissionRoutingPreferences {
         }
     }
 
+    /// A tier orders eligible families by the existing work-class preference,
+    /// followed by the remaining offered families in the tier's displayed order.
+    pub fn choice_order(&self, class: WorkClass, choice: ModelChoice) -> Vec<ModelFamily> {
+        use ModelFamily::*;
+        let group: &[ModelFamily] = match choice {
+            ModelChoice::Auto => return self.order(class).to_vec(),
+            ModelChoice::Frontier => &[Fable, Astra, Carbon],
+            ModelChoice::Standard => &[Opus, Neon, Sol],
+            ModelChoice::Light => &[Sonnet, Terra, Hydrogen],
+            ModelChoice::Fable => &[Fable],
+            ModelChoice::Astra => &[Astra],
+            ModelChoice::Carbon => &[Carbon],
+            ModelChoice::Opus => &[Opus],
+            ModelChoice::Neon => &[Neon],
+            ModelChoice::Sol => &[Sol],
+            ModelChoice::Sonnet => &[Sonnet],
+            ModelChoice::Terra => &[Terra],
+            ModelChoice::Hydrogen => &[Hydrogen],
+        };
+        let mut order = group.to_vec();
+        order.sort_by_key(|family| {
+            self.order(class)
+                .iter()
+                .position(|other| other == family)
+                .unwrap_or(usize::MAX)
+        });
+        order
+    }
+
+    /// A single admitted session keeps this order through launch and rotation.
+    pub fn fixed_order(order: Vec<ModelFamily>) -> Self {
+        Self {
+            version: 1,
+            taste: order.clone(),
+            complex: order.clone(),
+            routine: order,
+        }
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if self.version != 1 {
             return Err("Unsupported Mission routing version".into());
         }
         for order in [&self.taste, &self.complex, &self.routine] {
             if order.is_empty()
-                || order.len() > 6
+                || order.len() > 9
                 || order.iter().collect::<BTreeSet<_>>().len() != order.len()
             {
                 return Err(
@@ -184,6 +230,31 @@ impl MissionRoutingPreferences {
         prefs.validate()?;
         Ok(prefs)
     }
+}
+
+/// Read the restricted order the owning daemon recorded at admission. A partial
+/// or contradictory record fails closed even when local preferences have changed.
+pub fn admitted_choice(
+    routing: &serde_json::Value,
+    class: WorkClass,
+) -> Result<MissionRoutingPreferences, String> {
+    #[derive(Deserialize)]
+    struct Recorded {
+        choice: ModelChoice,
+        family_order: Vec<ModelFamily>,
+    }
+    let recorded: Recorded = serde_json::from_value(routing.clone())
+        .map_err(|_| "The selected model order is missing or invalid.")?;
+    if recorded.choice == ModelChoice::Auto {
+        return Err("Auto routing cannot carry a fixed family order.".into());
+    }
+    let allowed = MissionRoutingPreferences::default().choice_order(class, recorded.choice);
+    if recorded.family_order.iter().any(|f| !allowed.contains(f)) {
+        return Err("The admitted family falls outside the selected model group.".into());
+    }
+    let prefs = MissionRoutingPreferences::fixed_order(recorded.family_order);
+    prefs.validate()?;
+    Ok(prefs)
 }
 
 /// Provide a default for dispatches that omit a work class. Callers keep explicit
@@ -300,6 +371,59 @@ mod tests {
         );
     }
     #[test]
+    fn constrained_tiers_keep_family_preference_and_never_cross_the_tier() {
+        use ModelFamily::*;
+        use vapor_proto::dispatch::ModelChoice;
+        let prefs = MissionRoutingPreferences {
+            complex: vec![Neon, Opus, Astra],
+            ..Default::default()
+        };
+        assert_eq!(
+            prefs.choice_order(WorkClass::Complex, ModelChoice::Standard),
+            [Neon, Opus, Sol]
+        );
+        assert_eq!(
+            prefs.choice_order(WorkClass::Complex, ModelChoice::Light),
+            [Sonnet, Terra, Hydrogen]
+        );
+        assert_eq!(
+            prefs.choice_order(WorkClass::Complex, ModelChoice::Terra),
+            [Terra]
+        );
+        assert_eq!(
+            prefs.choice_order(WorkClass::Complex, ModelChoice::Auto),
+            prefs.complex
+        );
+        assert_eq!(Carbon.tier(), ModelTier::Frontier);
+        for (id, family) in [
+            ("claude-sonnet-4-5", Sonnet),
+            ("gpt-6.1-terra", Terra),
+            ("gemini-4-hydrogen", Hydrogen),
+        ] {
+            assert_eq!(ModelFamily::release(id).unwrap().0, family);
+        }
+    }
+
+    #[test]
+    fn stored_choice_rejects_widened_and_incomplete_orders_on_resume() {
+        let class = WorkClass::Complex;
+        let good = serde_json::json!({"choice":"light","family_order":["hydrogen","terra"]});
+        assert_eq!(
+            admitted_choice(&good, class).unwrap().order(class),
+            [ModelFamily::Hydrogen, ModelFamily::Terra]
+        );
+        for bad in [
+            serde_json::json!({"choice":"light","family_order":["opus"]}),
+            serde_json::json!({"choice":"terra","family_order":["terra","terra"]}),
+            serde_json::json!({"choice":"auto","family_order":["astra"]}),
+            serde_json::json!({"choice":"terra","family_order":[]}),
+            serde_json::json!({"choice":"sol"}),
+        ] {
+            assert!(admitted_choice(&bad, class).is_err());
+        }
+    }
+
+    #[test]
     fn orders_preserve_the_owner_floor_and_taste_exception() {
         use ModelFamily::*;
         let prefs = MissionRoutingPreferences::default();
@@ -337,7 +461,7 @@ mod tests {
             "gpt-8-sol-mini",
             "claude-opus-auto",
             "gemini-4-neon-preview",
-            "gpt-6-terra",
+            "gpt-6-terra-preview",
             "gpt-+8-astra",
         ] {
             assert_eq!(ModelFamily::release(id), None);
