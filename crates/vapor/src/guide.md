@@ -33,7 +33,7 @@ Each line names its pull request with the repository, such as `vaportown/vapor#8
 
 A draft or a pull request labelled `hold` is watched and never merged. `vapor land --list` shows the pull requests Vapor is watching, and `vapor land --cancel` stops watching. If `vapor land` fails, watch the checks with `gh pr checks <number> --watch` instead. Status messages reach only a session on this computer's Vapor daemon, outside a Mission pass. Elsewhere, check the pull request again yourself before you report it done.
 
-For longer-lived internal or external upstream pull requests, register them with `vapor prs track <url | owner/repo#number> [--external] [--followup-repo <owner/repo> --followup-goal "<goal>"]` so `vapord` babysits checks, conflicts, reviewer comments, and post-merge follow-ups across daemon restarts. Run `vapor prs list` to inspect tracked pull requests and `vapor prs sweep` to refresh them immediately.
+For longer-lived internal or external upstream change requests across GitHub/GHE, GitLab, Bitbucket, Forgejo/Gitea/Codeberg, Azure DevOps, SourceHut (`sr.ht`), Gerrit, Phabricator/Phorge, Tangled, and AWS CodeCommit, register them with `vapor prs track <url | owner/repo#number> [--external] [--followup-repo <repo> --followup-goal "<goal>"]` so `vapord` babysits checks, conflicts, reviewer comments, and post-merge follow-ups across daemon restarts. Run `vapor prs list` to inspect tracked requests, `vapor prs forges` to see the forge coverage matrix, and `vapor prs sweep` to refresh them immediately.
 
 ## Message another session
 
