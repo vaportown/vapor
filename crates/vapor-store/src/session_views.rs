@@ -68,7 +68,7 @@ pub(super) fn open_authority(conn: &SqliteConn) -> Result<(), String> {
     })
 }
 
-fn checked_epoch(conn: &SqliteConn) -> Result<bool, String> {
+pub(super) fn checked_epoch(conn: &SqliteConn) -> Result<bool, String> {
     Ok(conn.view_files_current()? && !conn.query_cached(VALID_EPOCH, &[])?.is_empty())
 }
 fn text_key(text: &str, max: usize) -> bool {

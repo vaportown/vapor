@@ -6,6 +6,7 @@
 
 pub mod chapters;
 pub mod dispatch;
+pub mod field_memory;
 pub mod messaging_shepherd;
 pub mod missions;
 pub mod pool_governor;

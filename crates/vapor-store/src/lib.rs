@@ -14,6 +14,7 @@ pub mod connections;
 pub mod definitions;
 pub mod events;
 pub mod facets;
+pub mod field_memory;
 mod forum_claims;
 pub mod forum_events;
 mod forum_merge;
