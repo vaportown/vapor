@@ -4,8 +4,8 @@
 //! Only this host's current signed-in pairing can carry a paired Sessions view.
 use super::{CloudConfig, RelayConfig, cloud_config_path, relay_transport};
 use crate::state::DaemonState;
-use axum::{Json, body::Bytes, extract::State, http::StatusCode};
-use http_body_util::{BodyExt, Empty, Limited};
+use axum::{body::Bytes, http::StatusCode};
+use http_body_util::{BodyExt, Full, Limited};
 use hyper_util::rt::TokioIo;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -115,7 +115,7 @@ async fn eligible(cloud: &CloudConfig, id: &str) -> Option<PairedSessionAudience
     .header("host", origin.authority()?.as_str())
     .header("authorization", format!("Bearer {}", cloud.token))
     .header("connection", "close")
-    .body(Empty::<Bytes>::new())
+    .body(Full::new(Bytes::new()))
     .ok()?;
     let exchange = async {
         let reply = client.send_request(request).await.ok()?;
@@ -134,9 +134,9 @@ async fn eligible(cloud: &CloudConfig, id: &str) -> Option<PairedSessionAudience
 }
 
 pub(crate) async fn create(
-    State(state): State<DaemonState>,
-    Json(d): Json<CreatePairedSessionView>,
-) -> Result<Json<SessionViewLocator>, StatusCode> {
+    state: DaemonState,
+    d: CreatePairedSessionView,
+) -> Result<SessionViewLocator, StatusCode> {
     if !device_identifier(&d.device_id) || d.host_id != state.host_id().0 {
         return Err(StatusCode::BAD_REQUEST);
     }
@@ -177,7 +177,6 @@ pub(crate) async fn create(
     .await
     .ok()
     .flatten()
-    .map(Json)
     .ok_or(StatusCode::FORBIDDEN)
 }
 
