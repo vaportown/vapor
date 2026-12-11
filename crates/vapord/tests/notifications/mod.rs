@@ -104,13 +104,14 @@ async fn an_agent_asks_the_person_answers_once_and_a_session_token_cannot_answer
     let addr = serve(state.clone()).await;
     let meta: Meta = serde_json::from_value(get(addr, "/v2/meta").await).unwrap();
     assert!(meta.has_feature("notifications"));
+    assert!(meta.has_feature("local-notification-answer-v1"));
     let session = session_token(&state, addr, "s1").await;
 
     let ask = json!({
         "request_id": "a1", "title": "Which database?",
         "request": {
             "answer": {"kind": "choice", "options": ["Postgres", "SQLite"]},
-            "actions": [{"id": "choose", "label": "Choose"}, {"id": "dismiss", "label": "Dismiss"}],
+            "actions": [{"id": "choose", "label": "Choose"}, {"id": "dismiss", "label": "Dismiss", "surfaces": ["ios"]}],
             "answer_path": "mailbox"
         }
     });
@@ -161,6 +162,22 @@ async fn an_agent_asks_the_person_answers_once_and_a_session_token_cannot_answer
     .await;
     assert_eq!(status, 409, "{stale}");
     let seen = record["updated"].clone();
+    let route = format!("/v2/notifications/{id}/answer");
+    let bound = json!({"request_id":"bound", "action":"choose", "value":"SQLite",
+                       "host_id":state.host_id().0, "seen_updated":seen});
+    let mut foreign = bound.clone();
+    foreign["host_id"] = json!("different-host");
+    let (status, denied) = post_as(addr, TOKEN, &route, foreign).await;
+    assert_eq!(status, 403);
+    assert!(denied.get("notification").is_none());
+    let mut other_surface = bound.clone();
+    other_surface["request_id"] = json!("different-surface");
+    other_surface["action"] = json!("dismiss");
+    other_surface.as_object_mut().unwrap().remove("value");
+    assert_eq!(post_as(addr, TOKEN, &route, other_surface).await.0, 400);
+    let mut unversioned = bound.clone();
+    unversioned.as_object_mut().unwrap().remove("seen_updated");
+    assert_eq!(post_as(addr, TOKEN, &route, unversioned).await.0, 400);
 
     let asker = {
         let id = id.clone();
@@ -171,6 +188,7 @@ async fn an_agent_asks_the_person_answers_once_and_a_session_token_cannot_answer
     let mut first = answer.clone();
     first["request_id"] = json!("p1");
     first["seen_updated"] = seen;
+    first["host_id"] = json!(state.host_id().0);
     let (status, applied) = post_as(
         addr,
         TOKEN,
@@ -495,9 +513,15 @@ async fn archive_and_actionable_question_admission_have_one_order() {
     let rex = std::sync::Arc::new(crate::MockRexClient::new());
     let state = DaemonState::new(Default::default(), None, None).with_rex_client(rex.clone());
     let session = SessionId("archive-admission".into());
+    // The test process is the local person. A distinct process owns the Rex block.
+    let mut wrapper = tokio::process::Command::new("cat")
+        .stdin(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
     let task = state
         .adopt_session(AdoptSessionRequest {
-            pid: std::process::id(),
+            pid: wrapper.id().unwrap(),
             host_id: Some(state.host_id().clone()),
             session_id: session.clone(),
             account_id: AccountId("claude:fixture".into()),
@@ -575,4 +599,6 @@ async fn archive_and_actionable_question_admission_have_one_order() {
     release.send(()).unwrap();
     assert_eq!(status, 409, "{response}");
     assert_eq!(history.await.unwrap().0, 200);
+    drop(wrapper.stdin.take());
+    assert!(wrapper.wait().await.unwrap().success());
 }

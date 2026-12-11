@@ -964,6 +964,7 @@ async fn meta(
             vapor_proto::session_views::READ_FEATURE,
             vapor_proto::session_views::SUBSCRIPTIONS_FEATURE,
             vapor_proto::fuel_views::READ_FEATURE,
+            vapor_notify::LOCAL_ANSWER_FEATURE,
             "local-forum-quotes-v1",
             "local-forum-quotes-origin-session-v1",
             vapor_proto::chapters::FEATURE,
