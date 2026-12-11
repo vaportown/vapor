@@ -23,6 +23,8 @@ use serde_json::Value;
 
 /// The feature a daemon that serves notification records lists at `GET /v2/meta`.
 pub const NOTIFICATIONS_FEATURE: &str = "notifications";
+/// A local person can submit a mailbox answer bound to the displayed host and version.
+pub const LOCAL_ANSWER_FEATURE: &str = "local-notification-answer-v1";
 
 /// The key of the record a session's reported need opens: one per session and need,
 /// so the need reported again updates it.
