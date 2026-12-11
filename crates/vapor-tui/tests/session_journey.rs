@@ -770,3 +770,65 @@ fn steer_mission_and_recover_on_a_compact_terminal() {
     state.mission_notice = None;
     assert!(checkpoint(&state, 60, "mission-recovery.svg").contains("No Missions on this host"));
 }
+
+#[test]
+fn forum_cards_switch_to_the_original_post_and_scroll_at_narrow_widths() {
+    use vapor_proto::{ThreadPostNode, ViewNode};
+    let mut state = TuiState::new(
+        Default::default(),
+        GraphicsMode::UnicodeTruecolor,
+        String::new(),
+        String::new(),
+    );
+    assert_eq!(
+        state.handle_key(KeyCode::Char('3')),
+        Some(TuiAction::LoadForum)
+    );
+    let json = r#"{"kind":"key_value_card","title":"Build","rows":[["Target","iPhone"],["Result","Passed"]]}"#;
+    let body = format!("```vapor-view-v1\n{json}\n```");
+    let page = |id: &str, body: &str| ViewNode::ThreadView {
+        thread_id: id.into(),
+        title: "Build report".into(),
+        status: "open".into(),
+        posts: vec![ThreadPostNode {
+            id: "post".into(),
+            author: "Agent".into(),
+            body: body.into(),
+            created_at_secs: 1,
+            badge: None,
+        }],
+    };
+    state.set_forum_page(Some(page("t", &body)));
+    let screen = |state: &TuiState, width, height| {
+        let mut term = Terminal::new(TestBackend::new(width, height)).unwrap();
+        term.draw(|f| ui::draw_frame(f, state)).unwrap();
+        term.backend()
+            .buffer()
+            .content
+            .chunks(usize::from(width))
+            .map(|row| row.iter().map(|c| c.symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let rendered = checkpoint(&state, 72, "forum-native-panel");
+    assert!(
+        rendered.contains("Target: iPhone") && rendered.contains("Result: Passed"),
+        "{rendered}"
+    );
+    assert!(!rendered.contains("key_value_card"));
+    assert!(rendered.contains("Tab show source") && !rendered.contains("select thread"));
+    state.handle_key(KeyCode::Tab);
+    assert!(screen(&state, 72, 20).contains("vapor-view-v1"));
+    for _ in 0..40 {
+        state.handle_key(KeyCode::Down);
+    }
+    let bottom = screen(&state, 23, 12);
+    assert!(bottom.contains("```"), "{bottom}");
+    state.handle_key(KeyCode::Tab);
+    assert!(screen(&state, 72, 20).contains("Result: Passed"));
+    state.set_forum_page(Some(page("other", "New text\u{1b}\u{202e}")));
+    let changed = screen(&state, 72, 20);
+    assert!(changed.contains("New text") && !changed.contains("Passed"));
+    state.set_forum_page(None);
+    assert!(!screen(&state, 72, 20).contains("New text"));
+}

@@ -1431,11 +1431,11 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                                 .block_on(client.forum_page(project, state.forum_thread.as_deref()))
                             {
                                 Ok(page) => {
-                                    state.forum = Some(page);
+                                    state.set_forum_page(Some(page));
                                     state.status_message = None;
                                 }
                                 Err(error) => {
-                                    state.forum = None;
+                                    state.set_forum_page(None);
                                     state.status_message = Some(error);
                                 }
                             }

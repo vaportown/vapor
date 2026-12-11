@@ -511,6 +511,17 @@ fn draw_footer(frame: &mut Frame, area: Rect, state: &TuiState) {
             vapor_app_core::WorkspaceTab::Missions => {
                 "n new · w wake · p pause/resume · [ ] pages · r refresh"
             }
+            vapor_app_core::WorkspaceTab::Forum
+                if matches!(state.forum, Some(vapor_proto::ViewNode::ThreadView { .. })) =>
+            {
+                if state.forum_cards.is_empty() {
+                    "j/k scroll · Esc back"
+                } else if state.forum_source {
+                    "Tab show panels · j/k scroll · Esc back"
+                } else {
+                    "Tab show source · j/k scroll · Esc back"
+                }
+            }
             vapor_app_core::WorkspaceTab::Forum => "j/k select thread · Enter open · Esc back",
             vapor_app_core::WorkspaceTab::Plugins if state.workspace_page.is_some() => {
                 "j/k scroll · Esc pages"

@@ -67,6 +67,8 @@ pub struct TuiState {
     pub(crate) composer_width: std::cell::Cell<u16>,
     pub detail_open: bool,
     pub forum: Option<ViewNode>,
+    pub(crate) forum_cards: std::collections::HashMap<String, String>,
+    pub(crate) forum_source: bool,
     pub forum_thread: Option<String>,
     pub forum_selection: usize,
     pub missions: Vec<vapor_proto::missions::Mission>,
@@ -124,6 +126,8 @@ impl TuiState {
             composer_width: std::cell::Cell::new(70),
             detail_open: false,
             forum: None,
+            forum_cards: Default::default(),
+            forum_source: false,
             forum_thread: None,
             forum_selection: 0,
             missions: Vec::new(),
@@ -289,6 +293,41 @@ impl TuiState {
         self.editor = InputMode::Normal;
         self.draft.clear();
         self.present();
+    }
+
+    /// Parse the bounded card profile once when a page arrives, outside the draw loop.
+    pub fn set_forum_page(&mut self, page: Option<ViewNode>) {
+        fn thread_id(page: Option<&ViewNode>) -> Option<&str> {
+            match page {
+                Some(ViewNode::ThreadView { thread_id, .. }) => Some(thread_id),
+                _ => None,
+            }
+        }
+        if thread_id(self.forum.as_ref()) != thread_id(page.as_ref()) {
+            self.page_scroll.set(0);
+            self.forum_source = false;
+        }
+        self.forum_cards.clear();
+        if let Some(ViewNode::ThreadView { posts, .. }) = &page {
+            // A large or malformed thread retains its ordinary text representation.
+            let mut input_bytes = 0;
+            for post in posts
+                .iter()
+                .filter(|p| p.body.starts_with("```vapor-view-v1"))
+            {
+                if post.body.len() > crate::forum_panel::MAX_POST_BYTES {
+                    continue;
+                }
+                input_bytes += post.body.len();
+                if input_bytes > 256 * 1024 || self.forum_cards.len() >= 32 {
+                    break;
+                }
+                if let Some(lines) = crate::forum_panel::read(&post.body) {
+                    self.forum_cards.insert(post.body.clone(), lines);
+                }
+            }
+        }
+        self.forum = page;
     }
 
     pub fn forum_threads(&self) -> &[vapor_proto::ViewListItem] {
@@ -571,6 +610,11 @@ impl TuiState {
                                 .saturating_add_signed(delta)
                                 .min(self.workspace_pages.len().saturating_sub(1));
                         }
+                    } else if self.workspace == WorkspaceTab::Forum
+                        && matches!(self.forum, Some(ViewNode::ThreadView { .. }))
+                    {
+                        self.page_scroll
+                            .set(self.page_scroll.get().saturating_add_signed(delta as i16));
                     } else if self.workspace == WorkspaceTab::Forum {
                         self.forum_selection = self
                             .forum_selection
@@ -607,6 +651,12 @@ impl TuiState {
                     self.workspace_page = None;
                     self.page_scroll.set(0);
                     return Some(TuiAction::LoadPlugins);
+                }
+                KeyIntent::CyclePane
+                    if self.workspace == WorkspaceTab::Forum && !self.forum_cards.is_empty() =>
+                {
+                    self.forum_source = !self.forum_source;
+                    self.page_scroll.set(0);
                 }
                 KeyIntent::Confirm if self.workspace == WorkspaceTab::Forum => {
                     self.forum_thread =

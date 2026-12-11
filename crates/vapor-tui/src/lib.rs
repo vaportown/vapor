@@ -8,6 +8,7 @@ pub(crate) mod canvas;
 pub mod compose;
 mod dictation;
 mod external_editor;
+mod forum_panel;
 pub mod graphics;
 mod pointer;
 pub mod surface_feed;

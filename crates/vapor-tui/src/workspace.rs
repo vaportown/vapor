@@ -993,10 +993,38 @@ fn forum(frame: &mut Frame, area: Rect, state: &TuiState) {
     let mut selected = None;
     match &state.forum {
         Some(ViewNode::ThreadView { title, posts, .. }) => {
-            lines.push(ListItem::new(title.as_str()).style(Style::default().fg(ACCENT)));
+            let mut thread = vec![Line::styled(
+                crate::forum_panel::display_line(title),
+                Style::default().fg(ACCENT),
+            )];
             for post in posts {
-                lines.push(ListItem::new(format!("{}  {}", post.author, post.body)));
+                thread.push(Line::styled(
+                    crate::forum_panel::display_line(&post.author),
+                    Style::default().fg(MUTED),
+                ));
+                let body = if state.forum_source {
+                    &post.body
+                } else {
+                    state.forum_cards.get(&post.body).unwrap_or(&post.body)
+                };
+                thread.extend(
+                    body.split('\n')
+                        .map(|line| Line::raw(crate::forum_panel::display_line(line))),
+                );
             }
+            let frame_block = block("Forum");
+            let inner = frame_block.inner(area);
+            let text = Paragraph::new(thread).wrap(Wrap { trim: false });
+            let last = text
+                .line_count(inner.width)
+                .saturating_sub(usize::from(inner.height));
+            let offset = state
+                .page_scroll
+                .get()
+                .min(u16::try_from(last).unwrap_or(u16::MAX));
+            state.page_scroll.set(offset);
+            frame.render_widget(text.block(frame_block).scroll((offset, 0)), area);
+            return;
         }
         Some(ViewNode::SectionList { sections }) => {
             for section in sections {
