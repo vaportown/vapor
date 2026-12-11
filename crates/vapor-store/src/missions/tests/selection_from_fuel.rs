@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 use super::*;
-use crate::selection_effects::Refusal;
+use crate::selection_effects::{Refusal, SelectionOutput};
 use vapor_proto::selection_effects::*;
 
 #[test]
@@ -95,6 +95,16 @@ fn a_reviewed_mark_requires_separate_model_consent_and_current_price_at_handoff(
         .unwrap();
     assert_eq!(p.line, format!("Vapor: {expected}"));
     assert!(
+        db.selection_output_current(
+            HOST,
+            SelectionOutput::Preview(&request, &p),
+            4,
+            &check,
+            &enrolled
+        )
+        .unwrap()
+    );
+    assert!(
         db.receive_selection(HOST, "wrapper", &presence, 4, &check, &enrolled)
             .unwrap()
             .is_none()
@@ -106,6 +116,20 @@ fn a_reviewed_mark_requires_separate_model_consent_and_current_price_at_handoff(
         .unwrap()
         .unwrap();
     assert_eq!(receipt.passage, expected);
+    // Interpose policy and price changes between the durable claim and actual output.
+    // The daemon passes this same issued object to its final response check.
+    let publish = |policy: &crate::forum_quotes::TextCheck<'_>| {
+        db.selection_output_current(
+            HOST,
+            SelectionOutput::Claim("wrapper", &presence, &receipt),
+            7,
+            policy,
+            &enrolled,
+        )
+        .unwrap()
+    };
+    assert!(publish(&check));
+    assert!(!publish(&|s| Ok(!s.starts_with("Vapor: UTC"))));
     assert!(
         db.receive_selection(HOST, "wrapper", &presence, 5, &check, &enrolled)
             .unwrap()
@@ -142,6 +166,22 @@ fn a_reviewed_mark_requires_separate_model_consent_and_current_price_at_handoff(
             .unwrap()
             .is_none()
     );
+    assert!(!publish(&check));
+    assert_eq!(
+        db.selection_status(
+            &SelectionKey {
+                host_id: HOST.into(),
+                request_id: request.request_id.clone()
+            },
+            7,
+            false,
+            &check,
+            &enrolled
+        )
+        .unwrap()
+        .phase,
+        SelectionPhase::OutcomeUnknown
+    );
     let key = SelectionKey {
         host_id: HOST.into(),
         request_id: second.request_id.clone(),
@@ -174,11 +214,31 @@ fn a_reviewed_mark_requires_separate_model_consent_and_current_price_at_handoff(
         .prepare_selection(&repriced, 8, &check, &enrolled)
         .unwrap();
     assert!(p.line.contains("9007199254740993 microfuel"));
+    assert!(
+        db.selection_output_current(
+            HOST,
+            SelectionOutput::Preview(&repriced, &p),
+            8,
+            &check,
+            &enrolled
+        )
+        .unwrap()
+    );
     db.revoke_fuel_window(&RevokeFuelWindow {
         host_id: HOST.into(),
         grant_id: profile.grant_id,
     })
     .unwrap();
+    assert!(
+        !db.selection_output_current(
+            HOST,
+            SelectionOutput::Preview(&repriced, &p),
+            9,
+            &check,
+            &enrolled
+        )
+        .unwrap()
+    );
     assert_eq!(
         db.confirm_selection(&confirm(&repriced, &p), 9, &check, &enrolled)
             .unwrap()
