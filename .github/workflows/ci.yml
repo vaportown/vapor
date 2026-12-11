@@ -88,7 +88,7 @@ jobs:
           grep -Eq '^(crates/|Cargo\.(toml|lock)$|README\.md$|docs/programmable-routing\.md$|registry/publisher\.pub$|\.github/workflows/(ci|windows-host-qualification)\.yml$)' <<< "$DIFF" && echo "windows=true" >> "$GITHUB_OUTPUT" || echo "windows=false" >> "$GITHUB_OUTPUT"
           grep -Eq '^(Cargo\.(toml|lock)$|crates/vapor-files/|crates/vapor-os/(src/(object_dir|import_file)\.rs|Cargo.toml)$|\.github/workflows/ci\.yml$)' <<< "$DIFF" && echo "local_files=true" >> "$GITHUB_OUTPUT" || echo "local_files=false" >> "$GITHUB_OUTPUT"
           grep -Eq '^(Cargo\.(toml|lock)$|crates/vapor-(app-core/|(store|os)/Cargo\.toml$)|scripts/(check-apple-sqlite-abi\.py|package-app-core-xcframework\.sh)$|\.github/workflows/release-build\.yml$)' <<< "$DIFF" && echo "apple_sdk=true" >> "$GITHUB_OUTPUT" || echo "apple_sdk=false" >> "$GITHUB_OUTPUT"
-          grep -Eq '^specs/((GroupChain|GroupRecovery|Removal|ClockSkew)[^/]*|check\.sh)$' <<< "$DIFF" && echo "tlaheavy=true" >> "$GITHUB_OUTPUT" || echo "tlaheavy=false" >> "$GITHUB_OUTPUT"
+          grep -Eq '^specs/((GroupChain|GroupRecovery|Removal|ClockSkew)[^/]*|check\.sh|tla2tools\.py)$' <<< "$DIFF" && echo "tlaheavy=true" >> "$GITHUB_OUTPUT" || echo "tlaheavy=false" >> "$GITHUB_OUTPUT"
           grep -Evq '^docs/|^$' <<< "$DIFF" && echo "code=true" >> "$GITHUB_OUTPUT" || echo "code=false" >> "$GITHUB_OUTPUT"
           grep -Eq '^(specs/|crates/vapor-core/|crates/vapor-store/src/missions|crates/vapord/src/missions|crates/vapor-proto/src/missions|\.github/workflows/ci\.yml)' <<< "$DIFF" && echo "tla=true" >> "$GITHUB_OUTPUT" || echo "tla=false" >> "$GITHUB_OUTPUT"
           grep -Eq '^(proofs/|crates/vapor-core/|\.github/workflows/ci\.yml)' <<< "$DIFF" && echo "lean=true" >> "$GITHUB_OUTPUT" || echo "lean=false" >> "$GITHUB_OUTPUT"
@@ -212,18 +212,21 @@ jobs:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
           persist-credentials: false
+      - id: tlc
+        run: |
+          digest=$(python3 specs/tla2tools.py --sha256)
+          echo "sha256=$digest" >> "$GITHUB_OUTPUT"
       - name: Cache tla2tools.jar
         uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         with:
           path: ~/.local/share/tla2tools.jar
-          key: tla2tools-v1.8.0
+          key: tla2tools-${{ steps.tlc.outputs.sha256 }}
+      - name: Check the cold installer and cached digest
+        run: python3 specs/test_tla2tools.py
       - name: Check TLA+ specs
-        run: |
-          if [ -f specs/check.sh ]; then
-            TLA_SET=main-${{ matrix.part }} bash specs/check.sh
-          else
-            echo "specs/check.sh pending"
-          fi
+        env:
+          TLA_SET: main-${{ matrix.part }}
+        run: bash specs/check.sh
 
   # Not required: the passing runs of the sync models at their documented
   # bounds, one job per set, on pull requests that change those models and
@@ -242,11 +245,15 @@ jobs:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
           persist-credentials: false
+      - id: tlc
+        run: |
+          digest=$(python3 specs/tla2tools.py --sha256)
+          echo "sha256=$digest" >> "$GITHUB_OUTPUT"
       - name: Cache tla2tools.jar
         uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         with:
           path: ~/.local/share/tla2tools.jar
-          key: tla2tools-v1.8.0
+          key: tla2tools-${{ steps.tlc.outputs.sha256 }}
       - name: Check the heavy TLA+ configurations
         env:
           TLA_SET: ${{ matrix.set }}
