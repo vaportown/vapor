@@ -31,8 +31,15 @@ def observed():
         ["/usr/bin/systemd-inhibit", "--list", "--no-legend", "--no-pager"],
         text=True, timeout=10,
     )
-    return any("Vapor" in line and "Keep awake while Vapor is open" in line and "idle" in line
-               for line in text.splitlines())
+    found = False
+    for row in text.splitlines():
+        prefix, reason, mode = row.partition("Keep awake while Vapor is open")
+        fields = prefix.split()
+        if reason and fields and fields[0] == "Vapor":
+            if fields[-1] != "idle" or mode.strip() != "block":
+                raise AssertionError("unexpected Linux inhibitor class or mode")
+            found = True
+    return found
 
 
 def expect(wanted):
