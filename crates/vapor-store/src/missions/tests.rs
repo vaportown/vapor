@@ -1370,3 +1370,5 @@ fn mission_passes_list_two_passes_started_in_one_second_newest_first() {
         "{cursor_plan}"
     );
 }
+
+mod fuel_window;
