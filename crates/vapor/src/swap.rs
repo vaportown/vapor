@@ -3240,12 +3240,13 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
 
         // A Claude login whose all-model meter is full cannot take the session, whatever
         // the command line says. When the session leaves the choice of model to the client
-        // (resuming a conversation by id does), a login whose model meter is full is tried
-        // only after the others.
-        if req.provider == ProviderKind::Claude {
+        // (resuming a conversation by id, or falling back cross-provider to Claude), a login
+        // whose model meter is full is tried only after the others.
+        if req.provider == ProviderKind::Claude || req.allow_cross_provider {
             let now = now_secs();
-            let client_picks_model =
-                self.config.model.is_none() && !claude::picks_model(&self.config.extra_args);
+            // Cross-provider handoffs do not pass another provider's model or args to Claude.
+            let client_picks_model = req.provider != ProviderKind::Claude
+                || (self.config.model.is_none() && !claude::picks_model(&self.config.extra_args));
             let mut capped_family = Vec::new();
             for account in self.transport.list_accounts()? {
                 if account.provider != ProviderKind::Claude
@@ -3261,10 +3262,13 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             }
             if !capped_family.is_empty() {
                 // A full family meter cannot tell us whether this profile's default
-                // model is exhausted. Try the other Claude profiles first, then let
-                // the usual routing policy choose among the remaining accounts.
+                // model is exhausted. When staying on Claude, try the other Claude profiles
+                // first; when falling back cross-provider, try harnesses without a capped
+                // model meter first, then let the usual routing policy choose among the rest.
                 let mut preferred = req.clone();
-                preferred.allow_cross_provider = false;
+                if req.provider == ProviderKind::Claude {
+                    preferred.allow_cross_provider = false;
+                }
                 preferred.exclude_accounts.extend(capped_family);
                 if let Some(lease) = self.transport.acquire_lease(preferred)? {
                     return Ok(Some(lease));
@@ -6699,6 +6703,64 @@ esac
         let runner = PtySessionRunner::new(config, store);
         let lease = runner.acquire_provider_default(req).unwrap().unwrap();
         assert_eq!(lease.account_id, AccountId("claude:b".into()));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cross_provider_fallback_to_claude_prefers_login_with_model_meter_room() {
+        // Regression: rotating cross-provider from Codex to Claude skipped the
+        // model-meter preference check because `req.provider` was Codex, so fallback
+        // could pick a Claude login whose default-model meter was full ahead of one
+        // with room.
+        let dir = unique_temp_dir("route-cross-provider-claude-meter");
+        let now = now_secs();
+        let claude_usage = |all: u16, opus: u16| UsageSnapshot {
+            observed_at_secs: now,
+            five_hour: None,
+            weekly: Some(window(all, Some(now + 100_000))),
+            groups: vec![vapor_proto::QuotaGroup {
+                name: "opus".into(),
+                models: vec!["opus".into()],
+                five_hour: None,
+                weekly: Some(window(opus, Some(now + 100_000))),
+            }],
+            earned_reset_available: false,
+        };
+        let store = LocalPoolStore::in_memory();
+        // `claude:capped` has more all-model headroom than `claude:room`, but its
+        // Opus weekly meter is already 100% used.
+        store
+            .upsert_account(metered(
+                "claude:capped",
+                &dir.join("capped"),
+                claude_usage(5_100, 10_000),
+            ))
+            .unwrap();
+        store
+            .upsert_account(metered(
+                "claude:room",
+                &dir.join("room"),
+                claude_usage(7_600, 6_600),
+            ))
+            .unwrap();
+        let mut config = RunnerConfig::new(ProviderKind::Codex, dir.to_string_lossy().as_ref());
+        // Even if Codex had an explicit model configured, cross-provider handoff does
+        // not pass Codex's model to Claude, so Claude picks its own default model.
+        config.model = Some("gpt-5.4".into());
+        let runner = PtySessionRunner::new(config, store);
+        let req = AcquireLeaseRequest {
+            session_id: SessionId("s".into()),
+            host_id: HostId("local".into()),
+            provider: ProviderKind::Codex,
+            tier: ModelTier::Frontier,
+            exclude_accounts: Vec::new(),
+            allow_model_fallback: true,
+            allow_cross_provider: true,
+            has_queued_images: false,
+            ttl_secs: 60,
+        };
+        let lease = runner.acquire_provider_default(req).unwrap().unwrap();
+        assert_eq!(lease.account_id, AccountId("claude:room".into()));
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -13,7 +13,7 @@
 //! missing says so, and why the reading is still safe.
 
 use crate::rows::{
-    contains_ci, indent, is_blank, is_decorative, is_dialog_hint, menu_option, reach,
+    contains_ci, ends_with_ci, indent, is_blank, is_decorative, is_dialog_hint, menu_option, reach,
     strip_box_frame, text_width,
 };
 
@@ -652,7 +652,7 @@ fn model_limit_parts(lines: &[String]) -> Option<(&[String], usize)> {
     const HINT: &str = "Enter to confirm · Esc to cancel";
     const STOP: &str = "Stop and wait for limit to reset";
     let last = lines.iter().rposition(|l| !is_blank(l))?;
-    if !HINT.ends_with(lines[last].trim()) {
+    if !ends_with_ci(HINT, lines[last].trim()) {
         return None;
     }
     // Only the footer and its adjacent choices matter. A small window can wrap each label
@@ -661,7 +661,7 @@ fn model_limit_parts(lines: &[String]) -> Option<(&[String], usize)> {
     let mut blocks = tail.rsplit(|l| is_blank(l)).filter(|b| !b.is_empty());
     let compact = |s: &str| s.split_whitespace().collect::<String>();
     let footer = blocks.next()?;
-    if compact(&footer.join(" ")) != compact(HINT) {
+    if !compact(&footer.join(" ")).eq_ignore_ascii_case(&compact(HINT)) {
         return None;
     }
     let block = blocks.next()?;
@@ -1554,6 +1554,62 @@ mod tests {
             " Enter to confirm · Esc to cancel",
         ];
         assert!(model_limit_menu(&screen(&wrapped)));
+    }
+
+    #[test]
+    fn claude_code_21345_lowercase_limit_menu_is_recognized() {
+        // Regression: Claude Code 2.1.345 lowercased the footer hint to
+        // `enter to confirm · esc to cancel`, so the limit menu was not recognized
+        // and the session failed to rotate off an exhausted Claude login.
+        let menu = [
+            "────────────────────────────────────────────────────────────────",
+            "What do you want to do?",
+            "",
+            "❯ 1. Stop and wait for limit to reset",
+            "  2. Wait here, then continue automatically at Dec 14 at 7pm",
+            "  3. Switch to usage credits",
+            "",
+            "enter to confirm · esc to cancel",
+        ];
+        let rows = screen(&menu);
+        assert!(model_limit_menu(&rows));
+        assert_eq!(
+            limit_menu(&rows),
+            Some(LimitMenu {
+                selected: 0,
+                wait: 1,
+            })
+        );
+        assert_eq!(
+            crate::classify_claude_code_lines(&rows),
+            crate::ClaudeCodeState::LimitDialog
+        );
+
+        // Wrapped lowercase footer in a narrow terminal.
+        let wrapped = [
+            " ❯ 1. Stop and wait for limit to reset",
+            "   2. Wait here, then continue automatically at Dec 14 at 7pm",
+            "   3. Switch to usage credits",
+            "",
+            " enter to confirm · esc to",
+            " cancel",
+        ];
+        assert!(model_limit_menu(&screen(&wrapped)));
+
+        // Named model limit with lowercase footer.
+        let named = [
+            "  You've hit your Opus limit · resets Dec 14 at 7pm",
+            "",
+            " ❯ 1. Stop and wait for limit to reset",
+            "   2. Wait here, then continue automatically at Dec 14 at 7pm",
+            "   3. Switch to usage credits",
+            "",
+            " enter to confirm · esc to cancel",
+        ];
+        assert_eq!(
+            limited_model(&screen(&named)),
+            Some(LimitedModel::Named("Opus".to_string()))
+        );
     }
 
     #[test]
