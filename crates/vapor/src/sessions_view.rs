@@ -48,7 +48,7 @@ fn valid_reader(reader: &SessionViewProfile) -> bool {
         .valid()
 }
 
-fn input() -> Result<Value, String> {
+fn input() -> Result<Vec<u8>, String> {
     let mut body = Vec::new();
     std::io::stdin()
         .lock()
@@ -58,7 +58,7 @@ fn input() -> Result<Value, String> {
     if body.len() > 8192 {
         return Err("Sessions request exceeds 8192 bytes".into());
     }
-    serde_json::from_slice(&body).map_err(|_| "Invalid Sessions request".into())
+    Ok(body)
 }
 
 fn read_regular(path: &Path) -> Result<std::fs::File, String> {
@@ -112,7 +112,7 @@ async fn person(op: &str, body: &Value) -> Result<Value, String> {
 
 async fn create(path: &Path) -> Result<(), String> {
     let request: CreateSessionView =
-        serde_json::from_value(input()?).map_err(|_| "Invalid Sessions view creation request")?;
+        serde_json::from_slice(&input()?).map_err(|_| "Invalid Sessions view creation request")?;
     let directory = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -151,27 +151,48 @@ async fn create(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn management_body(op: &str, reader: &SessionViewProfile, bytes: &[u8]) -> Result<Value, String> {
+    #[derive(Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    struct Prepare {
+        task_id: String,
+        mode: SessionViewMode,
+        name: Option<String>,
+        project_label: Option<String>,
+    }
+    #[derive(Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    struct Admit {
+        receipt: String,
+    }
+    #[derive(Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    struct Forget {
+        row_id: String,
+    }
+
+    fn fields<T: serde::de::DeserializeOwned + Serialize>(bytes: &[u8]) -> Result<Value, String> {
+        let value = serde_json::from_slice::<T>(bytes).map_err(|_| "Invalid Sessions request")?;
+        serde_json::to_value(value).map_err(|_| "Invalid Sessions request".into())
+    }
+    let mut body = match op {
+        "prepare" => fields::<Prepare>(bytes)?,
+        "admit" => fields::<Admit>(bytes)?,
+        "forget" => fields::<Forget>(bytes)?,
+        "revoke" => json!({}),
+        _ => return Err("Invalid Sessions operation".into()),
+    };
+    body["host_id"] = json!(reader.host_id);
+    body["grant_id"] = json!(reader.grant_id);
+    Ok(body)
+}
+
 async fn manage(op: &str, profile: &ProfileFile) -> Result<(), String> {
     if profile.endpoint != DEFAULT_DAEMON_URL {
         return Err("Manage this Sessions view on its issuing host".into());
     }
-    let mut body = if op == "revoke" { json!({}) } else { input()? };
-    let obj = body.as_object_mut().ok_or("Invalid Sessions request")?;
-    if obj.contains_key("host_id") || obj.contains_key("grant_id") {
-        return Err("The profile selects the host and grant".into());
-    }
-    obj.insert("host_id".into(), json!(profile.reader.host_id));
-    obj.insert("grant_id".into(), json!(profile.reader.grant_id));
-    let valid = match op {
-        "prepare" => serde_json::from_value::<PrepareSessionView>(body.clone()).is_ok(),
-        "admit" => serde_json::from_value::<AdmitSessionView>(body.clone()).is_ok(),
-        "forget" => serde_json::from_value::<ForgetSessionViewRow>(body.clone()).is_ok(),
-        "revoke" => serde_json::from_value::<RevokeSessionView>(body.clone()).is_ok(),
-        _ => false,
-    };
-    if !valid {
-        return Err("Invalid Sessions request".into());
-    }
+    let bytes = if op == "revoke" { vec![] } else { input()? };
+    let body = management_body(op, &profile.reader, &bytes)?;
     let answer = person(op, &body).await?;
     // Print the approved response fields. Credentials are only accepted when creating a profile.
     if op == "prepare" {
@@ -210,17 +231,8 @@ fn layout(path: &Path) -> Result<SessionsTable, String> {
 }
 
 async fn open(profile: ProfileFile, layout: Option<SessionsTable>) -> Result<i32, String> {
-    let mut random = [0u8; 16];
-    vapor_os::secrets::fill_random(&mut random).map_err(|_| "Cannot start a Sessions view")?;
-    let mount = format!(
-        "view-{}",
-        random
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect::<String>()
-    );
     let config = serde_json::to_vec(
-        &json!({"endpoint":profile.endpoint,"reader":profile.reader,"mount":mount}),
+        &json!({"endpoint":profile.endpoint,"reader":profile.reader,"mount":"terminal"}),
     )
     .unwrap();
     let mut child = crate::surface_session::launch_with_config("--sessions-view", None, config)
@@ -364,6 +376,26 @@ pub(crate) async fn run(args: &[String]) -> Result<i32, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn review_commands_reject_ambiguous_subjects_before_contacting_the_host() {
+        let reader = SessionViewProfile {
+            version: 1,
+            host_id: "test".into(),
+            grant_id: "grant".into(),
+            credential: String::new(),
+        };
+        for (op, bytes) in [
+            (
+                "prepare",
+                br#"{"task_id":"a","task_id":"b","mode":"live"}"#.as_slice(),
+            ),
+            ("admit", br#"{"receipt":"a","receipt":"b"}"#),
+            ("forget", br#"{"row_id":"a","row_id":"b"}"#),
+        ] {
+            assert!(management_body(op, &reader, bytes).is_err(), "{op}");
+        }
+    }
 
     #[test]
     fn profiles_require_an_owned_private_regular_file_and_a_scoped_reader() {

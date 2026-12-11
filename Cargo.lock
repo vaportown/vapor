@@ -4308,6 +4308,7 @@ dependencies = [
  "oxc_transformer",
  "percent-encoding",
  "proptest",
+ "ring",
  "rquickjs",
  "rustls",
  "serde",

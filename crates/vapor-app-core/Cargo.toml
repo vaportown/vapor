@@ -17,9 +17,10 @@ plugins = ["surface", "dep:rquickjs", "dep:wasmi", "dep:oxc_allocator", "dep:oxc
 # The remote view transport for viewers. Off by default and in every shipped build
 # until the viewer slices use it.
 view = ["dep:vapor-view"]
-native-session = ["surface", "dep:percent-encoding", "dep:futures-util", "dep:http-body-util", "dep:hyper", "dep:hyper-util", "dep:rustls", "dep:tokio", "dep:tokio-rustls", "dep:tokio-tungstenite", "dep:vapor-tls", "dep:webpki-roots"]
+native-session = ["surface", "dep:ring", "dep:percent-encoding", "dep:futures-util", "dep:http-body-util", "dep:hyper", "dep:hyper-util", "dep:rustls", "dep:tokio", "dep:tokio-rustls", "dep:tokio-tungstenite", "dep:vapor-tls", "dep:webpki-roots"]
 
 [dependencies]
+ring = { workspace = true, optional = true }
 percent-encoding = { version = "2", optional = true }
 futures-util = { workspace = true, optional = true }
 http-body-util = { workspace = true, optional = true }

@@ -337,3 +337,47 @@ async fn paired_fallback_uses_the_issuer_prefix_and_an_authenticated_named_read(
     assert_eq!(missed.load(Ordering::SeqCst), 0);
     reader.stop();
 }
+
+#[test]
+fn subscribed_replacements_must_advance_the_cursor() {
+    let result = serde_json::from_value(page("Changed", 9, Some(9))).unwrap();
+    assert!(!accept(&result, 0, None, Some(&format!("c-{:032x}", 9))));
+}
+
+#[tokio::test]
+async fn opening_the_same_named_panel_twice_has_distinct_subscription_ids() {
+    let (send, mut ids) = tokio::sync::mpsc::channel(2);
+    let app = Router::new().route(
+        "/v2/subscriptions",
+        get(move |upgrade: WebSocketUpgrade| {
+            let send = send.clone();
+            async move {
+                upgrade.on_upgrade(move |mut socket| async move {
+                    let ws::Message::Text(text) = socket.recv().await.unwrap().unwrap() else {
+                        panic!()
+                    };
+                    let SessionViewCommand::Subscribe { subscription, .. } =
+                        serde_json::from_str(&text).unwrap()
+                    else {
+                        panic!()
+                    };
+                    send.send(subscription).await.unwrap();
+                    let _ = socket.recv().await;
+                })
+            }
+        }),
+    );
+    let (endpoint, _server) = serve(app).await;
+    let open = || {
+        SessionsViewReader::open(endpoint.clone(), fixture_profile(), "sessions".into()).unwrap()
+    };
+    let (first, second) = (open(), open());
+    let (one, two) = tokio::time::timeout(Duration::from_secs(5), async {
+        (ids.recv().await.unwrap(), ids.recv().await.unwrap())
+    })
+    .await
+    .unwrap();
+    assert_ne!(one, two);
+    first.stop();
+    second.stop();
+}

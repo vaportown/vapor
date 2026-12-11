@@ -4,6 +4,7 @@
 //! Read a reviewed Sessions view without opening the management feed.
 use super::{SurfaceError, invalid, runtime, transport};
 use futures_util::{SinkExt, StreamExt};
+use ring::rand::{SecureRandom, SystemRandom};
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -234,7 +235,7 @@ impl SessionsViewReader {
             tokio::select! {
                 biased;
                 _ = cancelled.changed() => {},
-                _ = coordinate(&target, &mount, &request, worker, navigation) => {},
+                _ = coordinate(&target, &request, worker, navigation) => {},
             }
         });
         Ok(Arc::new(Self {
@@ -304,6 +305,7 @@ fn accept(
         return true;
     };
     if previous.as_deref() != last
+        || last == Some(cursor.as_str())
         || !opaque_id(cursor, "c-")
         || usize::from(*total) > MAX_MEMBERS
         || match target {
@@ -337,7 +339,6 @@ enum End {
 
 async fn coordinate(
     target: &transport::Endpoint,
-    mount: &str,
     base: &SessionViewRequest,
     shared: Arc<Shared>,
     mut navigation: watch::Receiver<()>,
@@ -345,7 +346,7 @@ async fn coordinate(
     let mut delay = 1;
     loop {
         let end = match target.view_socket(&base.host_id).await {
-            Ok(socket) => connected(socket, mount, base, &shared, &mut navigation).await,
+            Ok(socket) => connected(socket, base, &shared, &mut navigation).await,
             Err(404 | 405 | 426) => poll(target, base, &shared, &mut navigation).await,
             Err(401 | 403) => End::Unavailable(shared.request().generation),
             Err(_) => End::Disconnected,
@@ -395,13 +396,19 @@ async fn send_command(
 
 async fn connected(
     mut socket: transport::Socket,
-    mount: &str,
     base: &SessionViewRequest,
     shared: &Shared,
     navigation: &mut watch::Receiver<()>,
 ) -> End {
     navigation.borrow_and_update();
     let mut page = shared.request();
+    // Each socket opening creates an independent lifetime, even when two callers
+    // reuse a panel label or the same mount reconnects at the same generation.
+    let mut nonce = [0; 16];
+    if SystemRandom::new().fill(&mut nonce).is_err() {
+        return End::Disconnected;
+    }
+    let mount = format!("v-{:032x}", u128::from_be_bytes(nonce));
     let mut id = format!("{mount}-{:x}", page.generation);
     if subscribe(&mut socket, &id, for_page(base, &page))
         .await
