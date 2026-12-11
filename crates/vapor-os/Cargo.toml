@@ -51,7 +51,7 @@ landlock = "0.4.8"
 seccompiler = "0.5"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_System_SystemInformation"] }
+windows-sys = { version = "0.61", features = ["Win32_System_SystemInformation", "Win32_System_Power", "Win32_System_Threading"] }
 
 [dev-dependencies]
 base64 = { workspace = true }

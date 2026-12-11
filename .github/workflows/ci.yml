@@ -151,6 +151,10 @@ jobs:
           command: check advisories licenses bans sources
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --exclude vapor-view-peers --exclude vapor-vocab --exclude vapor-client --all-targets -- -D warnings
+      - name: Observe logind idle inhibition and process-death cleanup
+        run: |
+          cargo build --locked -p vapor-os --example qualify_keep_awake
+          python3 scripts/test-keep-awake.py target/debug/examples/qualify_keep_awake
       - name: Run workspace tests & enforce performance budgets
         run: bash scripts/check-budgets.sh
       - name: Verify Mission recovery and spare-capacity admission
