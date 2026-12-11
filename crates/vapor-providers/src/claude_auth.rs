@@ -132,6 +132,7 @@ pub fn finish_unhold(
     id: &AccountId,
     revision: Option<u64>,
     native: Option<AccountReadiness>,
+    now_secs: u64,
 ) -> Option<AccountRecord> {
     if ledger.account_revision(id) != revision {
         return ledger.get_account(id).cloned();
@@ -142,7 +143,14 @@ pub fn finish_unhold(
                 .get_account(id)
                 .is_some_and(|r| r.readiness != AccountReadiness::Ready)
     });
-    let mut row = ledger.set_account_readiness(id, native.unwrap_or(AccountReadiness::Ready))?;
+    let readiness = native.unwrap_or_else(|| {
+        ledger
+            .get_account(id)
+            .filter(|row| vapor_core::ranking::lifts_at(&row.readiness).is_some())
+            .map(vapor_core::lease::provider_readiness)
+            .map_or(AccountReadiness::Ready, std::borrow::Cow::into_owned)
+    });
+    let mut row = ledger.release_account_hold(id, readiness, now_secs)?;
     if clear && row.usage.is_some() {
         row = ledger.clear_account_usage(id)?;
     }

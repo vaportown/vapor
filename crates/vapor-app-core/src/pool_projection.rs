@@ -111,7 +111,10 @@ pub fn apply(
             }
         }
         PoolEvent::LimitHit {
-            account_id, reason, ..
+            account_id,
+            reason,
+            resolved_by_reset: false,
+            ..
         } => {
             if let Some(account) = account_mut(snapshot, &account_id, host) {
                 let resets_at_secs = match &account.readiness {
