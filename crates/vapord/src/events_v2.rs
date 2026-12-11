@@ -848,6 +848,7 @@ pub(crate) fn routes(
             .merge(crate::mission_commands::routes().layer(axum::Extension(guard.clone())))
             .merge(
                 crate::session_views::management(guard.state.clone())
+                    .merge(crate::selection_effects::routes())
                     .layer(axum::Extension(guard.clone())),
             )
     } else {
@@ -958,6 +959,8 @@ async fn meta(
     }
     if matches!(rule, HostRule::Socket | HostRule::Loopback(_)) {
         for name in [
+            vapor_proto::selection_effects::FEATURE,
+            vapor_proto::selection_effects::FUEL_FEATURE,
             vapor_proto::session_views::READ_FEATURE,
             vapor_proto::session_views::SUBSCRIPTIONS_FEATURE,
             vapor_proto::fuel_views::READ_FEATURE,

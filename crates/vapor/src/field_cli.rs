@@ -4,19 +4,24 @@
 use crate::client::{DEFAULT_DAEMON_URL, VaporClient};
 use std::io::Read;
 
+mod selection;
+
 pub(crate) async fn run(args: &[String]) -> Result<i32, String> {
-    let usage = "usage: vapor field quotes (prepare|save|search|forget) --stdin";
+    let usage = "usage: vapor field {quotes (prepare|save|search|forget) | selection (prepare|confirm|status|cancel)} --stdin";
     let [kind, op, input] = args else {
         return Err(usage.into());
     };
-    if kind != "quotes" || input != "--stdin" {
+    if input != "--stdin" {
         return Err(usage.into());
     }
-    let path = match op.as_str() {
-        "prepare" => "/v1/field/forum-quotes/prepare",
-        "save" => "/v1/field/forum-quotes/save",
-        "search" => "/v1/field/forum-quotes/search",
-        "forget" => "/v1/field/forum-quotes/forget",
+    if kind == "selection" {
+        return selection::run(op).await;
+    }
+    let path = match (kind.as_str(), op.as_str()) {
+        ("quotes", "prepare") => "/v1/field/forum-quotes/prepare",
+        ("quotes", "save") => "/v1/field/forum-quotes/save",
+        ("quotes", "search") => "/v1/field/forum-quotes/search",
+        ("quotes", "forget") => "/v1/field/forum-quotes/forget",
         _ => return Err(usage.into()),
     };
     let home = crate::client::local_person_home("Forum quotes")?;
