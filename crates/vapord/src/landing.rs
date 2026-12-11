@@ -250,12 +250,20 @@ pub fn parse_pr(out: &str, pr: u64) -> Result<PrView, String> {
         Some(Value::Object(_)) => true,
         _ => return Err("gh printed a pull request without autoMergeRequest".into()),
     };
+    let conflicting = matches!(
+        value.get("mergeable").and_then(Value::as_str),
+        Some("CONFLICTING")
+    ) || matches!(
+        value.get("mergeStateStatus").and_then(Value::as_str),
+        Some("DIRTY")
+    );
     Ok(PrView {
         state,
         draft,
         head_sha: head_sha.to_owned(),
         labels,
         auto_merge,
+        conflicting,
     })
 }
 
@@ -328,7 +336,8 @@ pub fn parse_run_head(out: &str) -> Result<String, String> {
 /// The arguments of each `gh` call. Every one but [`merge_args`] and
 /// [`recall_args`] only reads.
 fn pr_args<'a>(number: &'a str, repo: &'a str) -> [&'a str; 7] {
-    let fields = "number,state,isDraft,headRefOid,labels,autoMergeRequest";
+    let fields =
+        "number,state,isDraft,headRefOid,labels,autoMergeRequest,mergeable,mergeStateStatus";
     ["pr", "view", number, "-R", repo, "--json", fields]
 }
 
@@ -937,7 +946,28 @@ pub fn message(kind: NotifyKind, state: &LandingState, log: Option<&Path>) -> St
             "No check ran on pull request {label} at commit {sha} within five minutes, so Vapor did not merge it and stopped watching."
         ),
         NotifyKind::MergeFailed => merge_failed_line(label, sha, false),
+        NotifyKind::Conflicting => conflicting_line(label, sha, false),
     })
+}
+
+fn conflicting_line(label: &str, sha: &str, stopped: bool) -> String {
+    let tail = if stopped {
+        STOPPED
+    } else {
+        "Rebase and push. Vapor watches the new commit."
+    };
+    format!(
+        "Pull request {label} at commit {sha} has merge conflicts with its base branch and CI may not run. {tail}"
+    )
+}
+
+fn conflicting_again(state: &LandingState) -> String {
+    let sha = short(&state.head_sha);
+    fit(
+        &pr_labels(&state.repo, state.pr),
+        &[String::new()],
+        |label, _| conflicting_line(label, sha, true),
+    )
 }
 
 fn merge_failed_line(label: &str, sha: &str, stopped: bool) -> String {
@@ -1068,6 +1098,9 @@ pub(crate) fn plan_inbox(
                 }
                 (Some(Line::MergeFailed { .. }), _, Some(state)) if state.timed_out() => {
                     texts.insert(at, merge_failed_again(state));
+                }
+                (Some(Line::Conflicting { .. }), _, Some(state)) if state.timed_out() => {
+                    texts.insert(at, conflicting_again(state));
                 }
                 _ => {}
             }
@@ -1296,6 +1329,7 @@ impl DaemonState {
             let label = match split_message_key(&id).and_then(|(_, key)| Line::parse(key)) {
                 Some(Line::Failed { .. }) => "Check failure message",
                 Some(Line::MergeFailed { .. }) => "Merge failure message",
+                Some(Line::Conflicting { .. }) => "Merge-conflict message",
                 Some(Line::Merged) => "Merge message",
                 Some(Line::AdvisoryFailed) => "Advisory check message",
                 Some(Line::NoChecks) => "No-checks message",
@@ -1965,6 +1999,18 @@ mod tests {
         assert!(with("headRefOid", HEAD[..7].into()).is_err());
         assert!(with("labels", serde_json::json!([{"id": "x"}])).is_err());
         assert!(with("isDraft", true.into()).unwrap().draft);
+        assert!(with("mergeable", "CONFLICTING".into()).unwrap().conflicting);
+        assert!(
+            with("mergeStateStatus", "DIRTY".into())
+                .unwrap()
+                .conflicting
+        );
+        assert!(!with("mergeable", "MERGEABLE".into()).unwrap().conflicting);
+        assert!(
+            !with("mergeStateStatus", "CLEAN".into())
+                .unwrap()
+                .conflicting
+        );
         for text in ["", "{", "[]", "HTTP 401: Bad credentials"] {
             assert!(parse_pr(text, 20).is_err(), "{text}");
         }
@@ -2046,7 +2092,7 @@ mod tests {
         assert_eq!(
             calls,
             [
-                "pr view 84 -R vaportown/vapor --json number,state,isDraft,headRefOid,labels,autoMergeRequest",
+                "pr view 84 -R vaportown/vapor --json number,state,isDraft,headRefOid,labels,autoMergeRequest,mergeable,mergeStateStatus",
                 "pr checks 84 -R vaportown/vapor --json name,bucket,workflow,link",
                 "pr checks 84 -R vaportown/vapor --required --json name",
                 "run view 7001 -R vaportown/vapor --json headSha",
@@ -2064,7 +2110,12 @@ mod tests {
                 ),
                 "{call}"
             );
-            assert!(!call.contains("merge") && !call.contains("POST"), "{call}");
+            assert!(
+                !words
+                    .iter()
+                    .any(|w| matches!(*w, "merge" | "POST" | "PUT" | "PATCH" | "DELETE")),
+                "{call}"
+            );
         }
         assert_eq!(
             merge_args("84", repo, HEAD).join(" "),
@@ -2359,6 +2410,7 @@ mod tests {
                 head_sha: HEAD.into(),
                 labels: Vec::new(),
                 auto_merge: false,
+                conflicting: false,
             };
             let seen = Observation::Poll {
                 pr: merged,
@@ -2545,6 +2597,7 @@ mod tests {
                 head_sha: HEAD.into(),
                 labels: Vec::new(),
                 auto_merge: false,
+                conflicting: false,
             };
             let seen = Observation::Poll {
                 pr,

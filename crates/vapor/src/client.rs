@@ -3502,6 +3502,21 @@ exit 1
         }
     }
 
+    async fn accept_tcp_bounded(listener: &TcpListener) -> tokio::net::TcpStream {
+        tokio::time::timeout(Duration::from_secs(10), listener.accept())
+            .await
+            .expect("client test TCP server timed out waiting for connection")
+            .unwrap()
+            .0
+    }
+
+    async fn join_bounded<T>(server: tokio::task::JoinHandle<T>) -> T {
+        tokio::time::timeout(Duration::from_secs(10), server)
+            .await
+            .expect("client test server timed out before completing")
+            .unwrap()
+    }
+
     #[tokio::test]
     async fn the_person_client_waits_for_a_cold_local_model() {
         use tokio::io::AsyncBufReadExt;
@@ -3520,7 +3535,7 @@ exit 1
                     })
                     .await
             });
-            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut stream = accept_tcp_bounded(&listener).await;
             let mut header = String::new();
             tokio::io::BufReader::new(&mut stream)
                 .read_line(&mut header)
@@ -3551,7 +3566,7 @@ exit 1
                 ("expired", "401 Unauthorized"),
                 ("replacement", "202 Accepted"),
             ] {
-                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut stream = accept_tcp_bounded(&listener).await;
                 let mut headers = Vec::new();
                 while !headers.ends_with(b"\r\n\r\n") {
                     headers.push(stream.read_u8().await.unwrap());
@@ -3605,7 +3620,7 @@ exit 1
             VaporClient::new(&format!("http://{}", listener.local_addr().unwrap()), None).unwrap();
         let never = || -> Result<String, String> { panic!("unexpected credential lookup") };
         let serve = async {
-            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut stream = accept_tcp_bounded(&listener).await;
             let mut headers = Vec::new();
             while !headers.ends_with(b"\r\n\r\n") {
                 headers.push(stream.read_u8().await.unwrap());
@@ -3672,8 +3687,16 @@ exit 1
             Err(e) => panic!("{e}"),
         };
         let addr = listener.local_addr().unwrap();
+        match TcpStream::connect(addr).await {
+            Ok(probe) => {
+                drop(probe);
+                let _ = accept_tcp_bounded(&listener).await;
+            }
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => return,
+            Err(e) => panic!("probe connect failed: {e}"),
+        }
         let server = tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut socket = accept_tcp_bounded(&listener).await;
             let mut buf = [0u8; 1024];
             use tokio::io::AsyncReadExt;
             let n = socket.read(&mut buf).await.unwrap();
@@ -3687,7 +3710,7 @@ exit 1
             reports: Arc::new(report::Reports::from_env()),
         };
         assert!(client.import_accounts().await.is_err());
-        server.await.unwrap();
+        join_bounded(server).await;
         assert!(local.snapshot().unwrap().accounts.is_empty());
     }
 
@@ -3859,7 +3882,7 @@ exit 1
             ("REVISION_CONFLICT", "Read its current state"),
         ] {
             let serve = async {
-                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut stream = accept_tcp_bounded(&listener).await;
                 let mut header = Vec::new();
                 while !header.ends_with(b"\r\n\r\n") {
                     header.push(stream.read_u8().await.unwrap());
@@ -3908,7 +3931,7 @@ exit 1
         ];
         let server = async {
             for (status, body) in responses {
-                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut stream = accept_tcp_bounded(&listener).await;
                 let mut first = String::new();
                 tokio::io::BufReader::new(&mut stream)
                     .read_line(&mut first)
@@ -3952,7 +3975,7 @@ exit 1
                     .mission_request::<bool>(method, resource, Some("studio"), None)
                     .await
             });
-            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut stream = accept_tcp_bounded(&listener).await;
             let mut first_line = String::new();
             tokio::io::BufReader::new(&mut stream)
                 .read_line(&mut first_line)
@@ -4136,7 +4159,7 @@ exit 1
         match TcpStream::connect(addr).await {
             Ok(probe) => {
                 drop(probe);
-                let _ = listener.accept().await;
+                let _ = accept_tcp_bounded(&listener).await;
             }
             Err(e) if e.kind() == io::ErrorKind::PermissionDenied => return,
             Err(e) => panic!("probe connect failed: {e}"),
@@ -4146,7 +4169,7 @@ exit 1
         // daemon answers 404, so the report goes through v1 as it does on an older one.
         let server = tokio::spawn(async move {
             for _ in 0..18 {
-                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut sock = accept_tcp_bounded(&listener).await;
                 let mut buf = vec![0u8; 4096];
                 let n = sock.read(&mut buf).await.unwrap();
                 let req = String::from_utf8_lossy(&buf[..n]);
@@ -4370,7 +4393,7 @@ exit 1
         assert!(removed.removed);
         assert_eq!(removed.revoked_leases, 1);
 
-        server.await.unwrap();
+        join_bounded(server).await;
     }
 
     #[test]
@@ -4393,7 +4416,7 @@ exit 1
         match TcpStream::connect(addr).await {
             Ok(probe) => {
                 drop(probe);
-                let _ = listener.accept().await;
+                let _ = accept_tcp_bounded(&listener).await;
             }
             Err(e) if e.kind() == io::ErrorKind::PermissionDenied => return,
             Err(e) => panic!("probe connect failed: {e}"),
@@ -4413,7 +4436,7 @@ exit 1
             ];
             let mut seen = Vec::new();
             for (status, body) in answers {
-                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut sock = accept_tcp_bounded(&listener).await;
                 let mut buf = vec![0u8; 4096];
                 let n = sock.read(&mut buf).await.unwrap();
                 let req = String::from_utf8_lossy(&buf[..n]).into_owned();
@@ -4446,7 +4469,7 @@ exit 1
                 .is_err()
         );
 
-        let seen = server.await.unwrap();
+        let seen = join_bounded(server).await;
         assert_eq!(seen[0].0, "GET /v1/sessions/wrap-1/inbox HTTP/1.1");
         assert_eq!(
             seen[2],
@@ -4482,7 +4505,7 @@ exit 1
         match UnixStream::connect(&sock_path).await {
             Ok(probe) => {
                 drop(probe);
-                let _ = listener.accept().await;
+                let _ = tokio::time::timeout(Duration::from_secs(10), listener.accept()).await;
             }
             Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
                 let _ = fs::remove_file(&sock_path);
@@ -4492,7 +4515,10 @@ exit 1
         }
 
         let server = tokio::spawn(async move {
-            let (mut sock, _) = listener.accept().await.unwrap();
+            let (mut sock, _) = tokio::time::timeout(Duration::from_secs(10), listener.accept())
+                .await
+                .expect("client test Unix server timed out waiting for connection")
+                .unwrap();
             let mut buf = vec![0u8; 1024];
             let _ = sock.read(&mut buf).await.unwrap();
             let resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
@@ -4506,7 +4532,7 @@ exit 1
         assert_eq!(resp.status, 200);
         assert_eq!(resp.body, b"ok");
 
-        server.await.unwrap();
+        join_bounded(server).await;
         let _ = fs::remove_file(&sock_path);
     }
 }

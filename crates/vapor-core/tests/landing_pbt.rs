@@ -55,14 +55,18 @@ fn arb_pr() -> impl Strategy<Value = PrView> {
         prop_oneof![8 => Just(0usize), 2 => Just(1usize), 1 => Just(2usize), 1 => Just(3usize)],
         prop_oneof![8 => Just(None), 1 => Just(Some("hold")), 1 => Just(Some("bug"))],
         prop::bool::weighted(0.15),
+        prop::bool::weighted(0.1),
     )
-        .prop_map(|(state, draft, sha, label, auto_merge)| PrView {
-            state,
-            draft,
-            head_sha: SHAS[sha].to_owned(),
-            labels: label.into_iter().map(str::to_owned).collect(),
-            auto_merge,
-        })
+        .prop_map(
+            |(state, draft, sha, label, auto_merge, conflicting)| PrView {
+                state,
+                draft,
+                head_sha: SHAS[sha].to_owned(),
+                labels: label.into_iter().map(str::to_owned).collect(),
+                auto_merge,
+                conflicting,
+            },
+        )
 }
 
 fn arb_observation() -> impl Strategy<Value = Observation> {
@@ -344,7 +348,7 @@ proptest! {
                                 ) || state.timed_out());
                                 prop_assert_eq!(&state.head_sha, sha);
                             }
-                            Some(Line::MergeFailed { sha }) => {
+                            Some(Line::MergeFailed { sha } | Line::Conflicting { sha }) => {
                                 prop_assert!(state.phase == LandingPhase::Checking || state.timed_out());
                                 prop_assert_eq!(&state.head_sha, sha);
                             }

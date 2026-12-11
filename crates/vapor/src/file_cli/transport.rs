@@ -200,7 +200,10 @@ mod tests {
             .unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
+            let (mut stream, _) = tokio::time::timeout(Duration::from_secs(10), listener.accept())
+                .await
+                .expect("transport test server accept timed out")
+                .unwrap();
             let mut input = [0; 1024];
             assert!(stream.read(&mut input).await.unwrap() > 0);
             stream.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Length: 1\r\nContent-Range: bytes 0-0/3\r\nConnection: close\r\n\r\na").await.unwrap();
@@ -219,6 +222,9 @@ mod tests {
                 .contains("206")
         );
         assert!(out.is_empty());
-        server.await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), server)
+            .await
+            .expect("transport test server timed out")
+            .unwrap();
     }
 }
