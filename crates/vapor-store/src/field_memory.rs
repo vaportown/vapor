@@ -3,7 +3,7 @@
 
 //! Local, actor-bound Field revisions and per-pass admissions. Reads resolve all
 //! evidence against the same database transaction and current text policy.
-use crate::forum_quotes::{QuoteScope, TextCheck, valid_project};
+use crate::forum_quotes::{QuoteScope, TextCheck, scoped_quotes, valid_project};
 use crate::{SqlVal, SqliteConn, VaporStore, scrub_text_secrets};
 use sha2::{Digest, Sha256};
 use std::cell::Cell;
@@ -275,7 +275,7 @@ impl<'a> Reader<'a> {
                 {
                     return Ok(None);
                 }
-                let page = VaporStore::forum_quotes_on(
+                let page = scoped_quotes(
                     self.db,
                     self.host,
                     self.project,

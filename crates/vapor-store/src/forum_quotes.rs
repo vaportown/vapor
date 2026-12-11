@@ -326,104 +326,104 @@ impl VaporStore {
         check: &TextCheck<'_>,
     ) -> Result<Option<QuotePage>, String> {
         let locked = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        Self::forum_quotes_on(&locked.conn, host, project, query, before, scope, check)
+        scoped_quotes(&locked.conn, host, project, query, before, scope, check)
     }
+}
 
-    pub(crate) fn forum_quotes_on(
-        conn: &super::SqliteConn,
-        host: &str,
-        project: &str,
-        query: &str,
-        before: Option<i64>,
-        scope: QuoteScope<'_>,
-        check: &TextCheck<'_>,
-    ) -> Result<Option<QuotePage>, String> {
-        if !valid_project(project)
-            || query.len() > 256
-            || before.is_some_and(|n| n <= 0)
-            || matches!(scope, QuoteScope::Request(id) if !valid_request_id(id) || !query.is_empty() || before.is_some())
-            || matches!(scope, QuoteScope::OriginSession(id) if !valid_field_id(id))
-        {
-            return Ok(None);
+pub(super) fn scoped_quotes(
+    conn: &super::SqliteConn,
+    host: &str,
+    project: &str,
+    query: &str,
+    before: Option<i64>,
+    scope: QuoteScope<'_>,
+    check: &TextCheck<'_>,
+) -> Result<Option<QuotePage>, String> {
+    if !valid_project(project)
+        || query.len() > 256
+        || before.is_some_and(|n| n <= 0)
+        || matches!(scope, QuoteScope::Request(id) if !valid_request_id(id) || !query.is_empty() || before.is_some())
+        || matches!(scope, QuoteScope::OriginSession(id) if !valid_field_id(id))
+    {
+        return Ok(None);
+    }
+    let term = query.trim().to_lowercase();
+    let mut args = vec![
+        project.into(),
+        before.unwrap_or(i64::MAX).into(),
+        ((WINDOW + 1) as i64).into(),
+        host.into(),
+    ];
+    let id_filter = match scope {
+        QuoteScope::Project => "",
+        QuoteScope::Request(id) => {
+            args.push(id.into());
+            " AND q.request_id=?5"
         }
-        let term = query.trim().to_lowercase();
-        let mut args = vec![
-            project.into(),
-            before.unwrap_or(i64::MAX).into(),
-            ((WINDOW + 1) as i64).into(),
-            host.into(),
-        ];
-        let id_filter = match scope {
-            QuoteScope::Project => "",
-            QuoteScope::Request(id) => {
-                args.push(id.into());
-                " AND q.request_id=?5"
-            }
-            QuoteScope::OriginSession(id) => {
-                args.push(id.into());
-                " AND json_valid(q.surface_json) AND json_extract(q.surface_json,'$.field.kind')='session'
+        QuoteScope::OriginSession(id) => {
+            args.push(id.into());
+            " AND json_valid(q.surface_json) AND json_extract(q.surface_json,'$.field.kind')='session'
                   AND json_extract(q.surface_json,'$.field.id')=?5"
-            }
-        };
-        let rows = conn.query_cached(
+        }
+    };
+    let rows = conn.query_cached(
             &format!("SELECT q.seq,q.request_id,q.post_id,q.thread_id,q.project,q.body_sha256,q.byte_start,q.byte_end,q.comment,p.body,q.surface_json,q.source_revision
              FROM _vapor_forum_quotes q JOIN plugin_forum__posts p ON p.id=q.post_id
              AND p.hlc=q.source_clock AND p.project=q.project AND p.thread_id=q.thread_id
              JOIN plugin_forum__threads t ON t.id=p.thread_id AND t.project=p.project
              JOIN _vapor_quote_sources r ON r.post_id=p.id AND r.thread_id=t.id AND r.revision=q.source_revision
              WHERE q.project=?1 AND q.seq<?2 AND q.host_id=?4 {id_filter} AND length(CAST(p.body AS BLOB))<=262144 ORDER BY q.seq DESC LIMIT ?3"), &args)?;
-        let mut page = QuotePage::default();
-        if rows.len() > WINDOW {
-            page.next_before = Some(rows[WINDOW - 1].get_i64(0));
-        }
-        for row in rows.into_iter().take(WINDOW) {
-            let (Ok(start_utf8), Ok(end_utf8)) =
-                (u32::try_from(row.get_i64(6)), u32::try_from(row.get_i64(7)))
-            else {
-                continue;
-            };
-            let Ok(surface) = serde_json::from_str(&row.get_string(10)) else {
-                continue;
-            };
-            let selection = QuoteSelection {
-                surface,
-                host_id: host.to_owned(),
-                request_id: row.get_string(1),
-                post_id: row.get_string(2),
-                thread_id: row.get_string(3),
-                project: row.get_string(4),
-                body_sha256: row.get_string(5),
-                source_revision: row.get_string(11),
-                start_utf8,
-                end_utf8,
-                comment: row.get_string(8),
-            };
-            if !selection.valid() || !selection.permitted(check)? {
-                continue;
-            }
-            let body = row.get_string(9);
-            if !check(&body)? {
-                continue;
-            }
-            let Some(text) = selection.text(&body) else {
-                continue;
-            };
-            if term.is_empty()
-                || text.to_lowercase().contains(&term)
-                || selection.comment.to_lowercase().contains(&term)
-            {
-                page.items.push(ForumQuote {
-                    selection,
-                    text: text.to_owned(),
-                });
-            }
-        }
-        Ok(Some(page))
+    let mut page = QuotePage::default();
+    if rows.len() > WINDOW {
+        page.next_before = Some(rows[WINDOW - 1].get_i64(0));
     }
+    for row in rows.into_iter().take(WINDOW) {
+        let (Ok(start_utf8), Ok(end_utf8)) =
+            (u32::try_from(row.get_i64(6)), u32::try_from(row.get_i64(7)))
+        else {
+            continue;
+        };
+        let Ok(surface) = serde_json::from_str(&row.get_string(10)) else {
+            continue;
+        };
+        let selection = QuoteSelection {
+            surface,
+            host_id: host.to_owned(),
+            request_id: row.get_string(1),
+            post_id: row.get_string(2),
+            thread_id: row.get_string(3),
+            project: row.get_string(4),
+            body_sha256: row.get_string(5),
+            source_revision: row.get_string(11),
+            start_utf8,
+            end_utf8,
+            comment: row.get_string(8),
+        };
+        if !selection.valid() || !selection.permitted(check)? {
+            continue;
+        }
+        let body = row.get_string(9);
+        if !check(&body)? {
+            continue;
+        }
+        let Some(text) = selection.text(&body) else {
+            continue;
+        };
+        if term.is_empty()
+            || text.to_lowercase().contains(&term)
+            || selection.comment.to_lowercase().contains(&term)
+        {
+            page.items.push(ForumQuote {
+                selection,
+                text: text.to_owned(),
+            });
+        }
+    }
+    Ok(Some(page))
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     impl VaporStore {
         fn save_forum_quote(&self, s: &QuoteSelection) -> Result<QuoteWrite, String> {
@@ -440,7 +440,7 @@ mod tests {
         }
     }
 
-    fn fixture(store: &VaporStore) -> QuoteSelection {
+    pub(crate) fn fixture(store: &VaporStore) -> QuoteSelection {
         let body = "First café and last café.\n";
         let (thread, post) = store
             .forum_post("books", None, "Reading", "reader", body, 1)
