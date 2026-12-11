@@ -117,11 +117,12 @@ jobs:
       - name: Smoke-test the packaged native binaries
         run: python3 scripts/test-release-archive.py "${{ matrix.target }}"
 
-      # Check the tag-only compile setting too. Keep this probe in the runner's
-      # temporary folder; consumers and uploads use the ordinary PR archive.
+      # Check the tag-only compile setting on release-candidate PRs (`release/*`)
+      # without doubling release build wall time on every ordinary pull request.
+      # Tag builds (`refs/tags/v*`) already compile with VAPOR_OFFICIAL_BUILD=1 above.
       - name: Measure native sizes in official release mode
-        # Collect both configurations' measurements, including an oversized PR archive.
-        if: ${{ !cancelled() && github.event_name == 'pull_request' && steps.archive.outcome == 'success' }}
+        # Collect both configurations' measurements on release candidates.
+        if: ${{ !cancelled() && github.event_name == 'pull_request' && startsWith(github.head_ref, 'release/') && steps.archive.outcome == 'success' }}
         env:
           TARGET: ${{ matrix.target }}
           TAG: ${{ steps.tag.outputs.value }}
