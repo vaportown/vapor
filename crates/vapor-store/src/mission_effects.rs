@@ -96,6 +96,7 @@ mod executor;
 pub(crate) mod local;
 mod retention;
 pub(crate) mod step;
+pub mod summary_policy;
 mod timers;
 pub use admission::{AdmissionAnswer, CommandWriter};
 pub use executor::{LaunchPolicy, LaunchRefusal, MissionEffect};

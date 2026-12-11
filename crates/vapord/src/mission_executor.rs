@@ -11,6 +11,7 @@ mod digest;
 enum Read {
     Browser(vapor_store::mission_effects::browser::BrowserDispatch),
     Digest(MissionEffect),
+    Observe(vapor_store::mission_effects::summary_policy::Pending),
 }
 
 use crate::state::{DaemonState, Keyed};
@@ -63,8 +64,26 @@ pub(super) async fn round(
     .await
     .map_err(|e| e.to_string())??;
     let mut progress = observed > 0 || !stops.is_empty() || !calls.is_empty();
+    let mut calls = calls;
+    if calls.len() < slots as usize {
+        let store = db.clone();
+        if let Some(p) = crate::blocking::run(move || store.pending_summary_policy(at))
+            .await
+            .map_err(|e| e.to_string())??
+        {
+            calls.push(Read::Observe(p));
+            progress = true;
+        }
+    }
     for call in calls {
         match call {
+            Read::Observe(p) => {
+                reads.spawn(crate::prompt_history::summary_policy::run(
+                    state.clone(),
+                    db.clone(),
+                    p,
+                ));
+            }
             Read::Browser(call) => {
                 reads.spawn(browser::run(db.clone(), call));
             }

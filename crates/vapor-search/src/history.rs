@@ -65,7 +65,7 @@ impl Kind {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Change {
     Upsert {
@@ -78,7 +78,7 @@ pub enum Change {
         exchange_id: String,
     },
 }
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Batch {
     pub session_id: String,

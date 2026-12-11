@@ -11,12 +11,16 @@ import time
 def replay(binaries, home, env, socket, host, profile, seed, eventually, connection):
     token=(home/"local-token").read_text().strip()
 
-    def api(method,path,payload=None):
+    def api(method,path,payload=None,expected_status=None):
         client=connection(socket)
         try:
             client.request(method,path,body=json.dumps(payload) if payload is not None else None,
                            headers={"Content-Type":"application/json","Authorization":"Bearer "+token})
             reply=client.getresponse()
+            if expected_status is not None:
+                assert reply.status==expected_status,(method,path,reply.status)
+                reply.read()
+                return None
             assert 200<=reply.status<300,(method,path,reply.status)
             return json.loads(reply.read())
         finally:
@@ -84,6 +88,16 @@ def replay(binaries, home, env, socket, host, profile, seed, eventually, connect
         assert read["state"]=="ready" and read["source"]=="supplied_digests",read
         assert read["latest_turn"]=={"turn":1,"exchange_id":eid,"summary":"Checked the sample."},read
         assert read["chapters"][0]["summary"]=="The sample passed verification."
+        # A standing local grant covers only later turns. Registering it and replaying
+        # an event must never start a subscription while unattended use is unqualified.
+        policy_path="/v1/history/summary-grants"
+        policy={"grant_id":"observe-sample","host_id":host,"record_id":task["id"],"wrapper_id":"digest-pane",
+                "vendor":"claude","retention":"local_summaries","per_turn_microfuel":1_000_000,
+                "total_microfuel":2_000_000,"turn_limit":1,"expires_at":now+900}
+        assert api("POST",policy_path,policy)=={"state":"awaiting_qualification"}
+        assert api("POST",policy_path,policy)=={"state":"awaiting_qualification"}
+        selected=policy_path+"/observe-sample"
+        assert api("GET",selected)["planned_turns"]==0
         # Append B, then rewrite A without changing either canonical ID. B's
         # own revision remains valid, while its cached predecessor is stale.
         second_rows=json.loads(json.dumps(events))
@@ -94,6 +108,40 @@ def replay(binaries, home, env, socket, host, profile, seed, eventually, connect
         source.write_text(original)
         trail(["sync","--claude",source])
         second=trail(["chapters","--from-session",sid])["latest_turn"]["exchange_id"]
+        def report(identifier):
+            event={"id":identifier,"type":"session.activity.changed","event":{"type":"session_status",
+                "session_id":"digest-pane","activity":"idle","attention":None,"detail":None}}
+            api("POST","/v2/events/reports",event)
+            api("POST","/v2/events/reports",event)
+        report("late-index-old-turn")
+        def observed(after=0):
+            result=api("GET",selected)
+            return result if (result.get("last_processed_event") or result["planned_turns"])>after else None
+        old=eventually(observed,"Delayed-index event was never observed",35)
+        assert old["planned_turns"]==0,"Preconsent turn indexed after the grant became eligible"
+        # B remains historical. New work C must fit the single allowed turn.
+        from datetime import datetime, timedelta, timezone
+        stamp=(datetime.now(timezone.utc)+timedelta(seconds=1)).isoformat()
+        third=json.loads(json.dumps(second_rows))
+        third[0].update(uuid="u3",timestamp=stamp)
+        third[1].update(uuid="a3",timestamp=stamp)
+        third[1]["message"]["id"]="m3"
+        # More old rows than one worker pass force the persisted cursor to advance.
+        delayed=[]
+        for i in range(8):
+            pair=json.loads(json.dumps(second_rows))
+            pair[0].update(uuid=f"lag-u{i}",timestamp=f"2026-10-01T12:02:{i*2:02d}Z")
+            pair[1].update(uuid=f"lag-a{i}",timestamp=f"2026-10-01T12:02:{i*2+1:02d}Z")
+            pair[1]["message"]["id"]=f"lag-m{i}"
+            delayed.extend(pair)
+        source.write_text(original+"".join(json.dumps(row)+"\n" for row in delayed+third))
+        trail(["sync","--claude",source])
+        report("observe-2")
+        plan=eventually(lambda: observed(old["last_processed_event"]),"Trusted event did not produce a source-verified intent",35)
+        assert plan["state"]=="awaiting_qualification" and plan["planned_turns"]==1 and plan["reserved_microfuel"]==0,plan
+        assert (home/"digest-operating-calls").read_text().splitlines()==["1"]
+        withdrawn=api("DELETE",selected)
+        assert withdrawn["state"]=="revoked" and withdrawn["planned_turns"]==withdrawn["reserved_microfuel"]==0,withdrawn
         before=trail(["summary-input"],{"session_id":sid,"exchange_id":second,"metadata_only":True})
         source.write_text(original.replace("Checked the sample.","Revised the sample.",1))
         trail(["sync","--claude",source])
@@ -122,5 +170,16 @@ def replay(binaries, home, env, socket, host, profile, seed, eventually, connect
             read=api("GET",route+"&expand=1")
             assert read["state"]=="ready" and read["latest_turn"] is None,read
             assert [r["exchange_id"] for r in read["chapters"][0]["turns"]]==[eid,second],read
+            policy["grant_id"]="withdrawn-by-source"
+            api("POST",policy_path,policy)
+            active=policy_path+"/withdrawn-by-source"
+            changed={"action":"suppress","exchange_id":second}
+            api("POST","/v1/history/apply",{"session_id":sid,"changes":[changed,changed]},expected_status=400)
+            assert api("GET",active)["state"]=="awaiting_qualification"
+            api("POST","/v1/history/apply",{"session_id":sid,"changes":[changed]})
+            assert api("GET",active)["state"]=="revoked"
+            policy["grant_id"]="after-withdrawal"
+            api("POST",policy_path,policy,expected_status=409)
+            print("Verified future-only local consent, duplicate session reports, zero automatic Fuel, and withdrawal by the person or the source.")
             print("Verified two expanded turns, a withheld call after a predecessor rewrite, and exactly two measured fixture calls across the journey.")
     print("Verified idempotent Mission execution, a 0.45 Fuel measured receipt and locally retained source-bound summaries.")
