@@ -2,13 +2,18 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 //! Only this host's current signed-in pairing can carry a paired Sessions view.
-use super::{CloudConfig, RelayConfig, load_cloud_config, relay_transport};
+use super::{CloudConfig, RelayConfig, cloud_config_path, relay_transport};
 use crate::state::DaemonState;
 use axum::{Json, body::Bytes, extract::State, http::StatusCode};
 use http_body_util::{BodyExt, Empty, Limited};
 use hyper_util::rt::TokioIo;
 use serde::{Deserialize, Serialize};
-use std::time::Duration;
+use std::{
+    fs::File,
+    io::{ErrorKind, Read},
+    path::Path,
+    time::Duration,
+};
 use vapor_proto::session_views::{paired::*, *};
 
 fn trusted_origin(cloud: &CloudConfig) -> bool {
@@ -38,8 +43,38 @@ fn trusted_origin(cloud: &CloudConfig) -> bool {
     false
 }
 
+fn current_config(home: &Path) -> Option<CloudConfig> {
+    // This hot path must not wait for a FIFO or allocate according to a file's declared size.
+    const MAX_BYTES: u64 = 16 * 1024;
+    let path = cloud_config_path(home);
+    let file = match vapor_os::private_file::open_regular_below(
+        path.parent()?,
+        Path::new(path.file_name()?),
+    ) {
+        Ok(file) => file,
+        // Platforms without openat use the fixed settings path and check the opened handle.
+        Err(e) if e.kind() == ErrorKind::Unsupported => {
+            if !path.symlink_metadata().ok()?.file_type().is_file() {
+                return None;
+            }
+            File::open(&path).ok()?
+        }
+        Err(_) => return None,
+    };
+    let info = file.metadata().ok()?;
+    if !info.is_file() || info.len() > MAX_BYTES {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_BYTES + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > MAX_BYTES {
+        return None;
+    }
+    serde_json::from_slice(&bytes).ok()
+}
+
 fn pairing(state: &DaemonState) -> Option<CloudConfig> {
-    let cloud = load_cloud_config(&state.effective_home_dir())?;
+    let cloud = current_config(&state.effective_home_dir())?;
     (trusted_origin(&cloud)
         && !cloud.token.is_empty()
         && cloud.device_id.as_deref().is_some_and(device_identifier)
@@ -205,6 +240,18 @@ fn projected(
     result
 }
 
+/// Evaluate all watches on one current host connection. A caller treats a missing set as all dirty.
+fn checked_changes(
+    current: impl Fn() -> bool,
+    read: impl FnOnce() -> Option<Vec<usize>>,
+) -> Option<Vec<usize>> {
+    if !current() {
+        return None;
+    }
+    let changed = read()?;
+    current().then_some(changed)
+}
+
 pub(super) async fn answer(
     state: &DaemonState,
     cfg: &RelayConfig,
@@ -239,7 +286,7 @@ pub(super) async fn answer(
                     return None;
                 }
                 let all = || (0..watches.len()).collect::<Vec<_>>();
-                let dirty = if link() {
+                let dirty = checked_changes(link, || {
                     state.with_forum_quote_check(|check| {
                         let mut dirty = Vec::new();
                         for (i, watch) in watches.iter().enumerate() {
@@ -249,11 +296,46 @@ pub(super) async fn answer(
                             }
                         }
                         Ok(dirty)
-                    }).unwrap_or_else(|_| all())
-                } else { all() };
+                    }).ok()
+                }).unwrap_or_else(all);
                 Outgoing::Changes { request_id, dirty }
             }
         };
         serde_json::to_string(&result).ok()
     }).await.ok().flatten()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::checked_changes;
+    use std::cell::Cell;
+
+    #[test]
+    fn batch_losing_its_bound_device_during_projection_cannot_publish_unchanged() {
+        let current = Cell::new(true);
+        let changes = checked_changes(
+            || current.get(),
+            || {
+                current.set(false);
+                Some(vec![])
+            },
+        );
+        assert_eq!(changes, None);
+    }
+    #[test]
+    fn paired_config_rejects_nonregular_and_oversized_sources() {
+        let home = tempfile::tempdir().unwrap();
+        let path = super::cloud_config_path(home.path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(super::current_config(home.path()).is_none());
+        std::fs::remove_dir(&path).unwrap();
+        let valid = br#"{"relay_url":"https://vapor.town","token":"fixture","host_id":"host","device_id":"device"}"#;
+        std::fs::write(&path, valid).unwrap();
+        assert!(super::current_config(home.path()).is_some());
+        let mut oversized = valid.to_vec();
+        oversized.resize(16 * 1024 + 1, b' ');
+        std::fs::write(path, oversized).unwrap();
+        assert!(super::current_config(home.path()).is_none());
+    }
 }
