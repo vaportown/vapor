@@ -8,10 +8,10 @@
 //! (`loginctl enable-linger`).
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use vapor_os::service::systemctl;
 
 /// The user unit's name.
-pub const UNIT: &str = "vapord.service";
+pub use vapor_os::service::SYSTEMD_UNIT as UNIT;
 
 /// Whether `vapor daemon` manages a systemd user service on this machine.
 pub fn applies() -> bool {
@@ -76,14 +76,6 @@ pub fn render_unit(cfg: &UnitConfig) -> String {
         exec.join(" "),
         quote(&format!("PATH={}", cfg.path_env)),
     )
-}
-
-fn systemctl(args: &[&str]) -> Result<std::process::Output, String> {
-    Command::new("systemctl")
-        .arg("--user")
-        .args(args)
-        .output()
-        .map_err(|e| format!("failed to run `systemctl --user {}`: {e}", args.join(" ")))
 }
 
 fn systemctl_ok(args: &[&str]) -> Result<(), String> {

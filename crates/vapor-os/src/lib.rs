@@ -38,6 +38,7 @@ pub mod process;
 pub mod sandbox;
 #[cfg(any(test, feature = "secrets"))]
 pub mod secrets;
+pub mod service;
 pub mod update;
 
 /// Runs a descriptor ownership fixture without other tests forking while it owns

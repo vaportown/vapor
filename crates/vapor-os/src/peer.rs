@@ -89,8 +89,84 @@ pub fn loopback_client_pid(server: SocketAddr, client: SocketAddr) -> Option<u32
     }
 }
 
+/// Whether the named process owns the accepted side of this exact loopback connection.
+pub fn owns_loopback_connection(pid: u32, local: SocketAddr, remote: SocketAddr) -> bool {
+    if pid == 0 || !local.ip().is_loopback() || !remote.ip().is_loopback() {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::owns_connection(pid, local, remote)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::owns_connection(pid, local, remote)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        false
+    }
+}
+
 #[cfg(target_os = "linux")]
 mod linux {
+    use std::net::{IpAddr, SocketAddr};
+
+    // Linux prints each native-endian 32-bit word in /proc/net/tcp{,6}.
+    fn kernel_address(address: SocketAddr, ipv6: bool) -> Option<String> {
+        let words = match address.ip() {
+            IpAddr::V4(ip) if !ipv6 => vec![u32::from_ne_bytes(ip.octets())],
+            ip if ipv6 => {
+                let bytes = match ip {
+                    IpAddr::V4(ip) => ip.to_ipv6_mapped().octets(),
+                    IpAddr::V6(ip) => ip.octets(),
+                };
+                bytes
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .copied()
+                    .map(u32::from_ne_bytes)
+                    .collect()
+            }
+            _ => return None,
+        };
+        let hex: String = words.iter().map(|word| format!("{word:08X}")).collect();
+        Some(format!("{hex}:{:04X}", address.port()))
+    }
+
+    pub(super) fn owns_connection(pid: u32, local: SocketAddr, remote: SocketAddr) -> bool {
+        for (table, ipv6) in [("tcp", false), ("tcp6", true)] {
+            let (Some(local), Some(remote)) =
+                (kernel_address(local, ipv6), kernel_address(remote, ipv6))
+            else {
+                continue;
+            };
+            let Ok(sockets) = std::fs::read_to_string(format!("/proc/{pid}/net/{table}")) else {
+                continue;
+            };
+            let inode = sockets.lines().skip(1).find_map(|line| {
+                let fields: Vec<_> = line.split_whitespace().take(10).collect();
+                (fields.len() == 10
+                    && fields[1] == local
+                    && fields[2] == remote
+                    && fields[3] == "01"
+                    && fields[9] != "0")
+                    .then(|| fields[9])
+            });
+            if let Some(inode) = inode {
+                let wanted = format!("socket:[{inode}]");
+                return std::fs::read_dir(format!("/proc/{pid}/fd")).is_ok_and(|fds| {
+                    fds.flatten().any(|fd| {
+                        std::fs::read_link(fd.path())
+                            .is_ok_and(|path| path.as_os_str() == wanted.as_str())
+                    })
+                });
+            }
+        }
+        false
+    }
+
     /// The inode of the TCP socket bound to `client_port` and connected to
     /// `server_port`, from the kernel's socket tables.
     fn socket_inode(server_port: u16, client_port: u16) -> Option<u64> {
@@ -194,6 +270,56 @@ mod macos {
         u16::from_be_bytes([info[at], info[at + 1]])
     }
 
+    fn socket_info(pid: libc::c_int, fd: i32, info: &mut [u8]) -> bool {
+        // SAFETY: proc_pidfdinfo may fill only the provided storage.
+        let bytes = unsafe {
+            libc::proc_pidfdinfo(
+                pid,
+                fd,
+                PROC_PIDFDSOCKETINFO,
+                info.as_mut_ptr().cast(),
+                info.len() as libc::c_int,
+            )
+        };
+        bytes as usize == SOCKET_FDINFO_SIZE
+    }
+
+    pub(super) fn owns_connection(
+        pid: u32,
+        local: std::net::SocketAddr,
+        remote: std::net::SocketAddr,
+    ) -> bool {
+        let Ok(pid) = i32::try_from(pid) else {
+            return false;
+        };
+        // Offsets within struct socket_fdinfo from <sys/proc_info.h>. IPv4 uses
+        // the final four octets of struct in4in6_addr.
+        const VFLAG: usize = 288;
+        const FOREIGN: usize = 296;
+        const LOCAL: usize = 312;
+        let mut info = [0; SOCKET_FDINFO_SIZE];
+        socket_fds(pid).into_iter().any(|fd| {
+            if !socket_info(pid, fd, &mut info) {
+                return false;
+            }
+            let matches_ip = |at: usize, ip| match ip {
+                std::net::IpAddr::V4(ip) => {
+                    (info[VFLAG] & 1 != 0 && info[at + 12..at + 16] == ip.octets())
+                        || (info[VFLAG] & 2 != 0
+                            && info[at..at + 16] == ip.to_ipv6_mapped().octets())
+                }
+                std::net::IpAddr::V6(ip) => {
+                    info[VFLAG] & 2 != 0 && info[at..at + 16] == ip.octets()
+                }
+            };
+            info[SOI_KIND..SOI_KIND + 4] == SOCKINFO_TCP.to_ne_bytes()
+                && port_at(&info, INSI_LPORT) == local.port()
+                && port_at(&info, INSI_FPORT) == remote.port()
+                && matches_ip(LOCAL, local.ip())
+                && matches_ip(FOREIGN, remote.ip())
+        })
+    }
+
     pub(super) fn client_pid(server_port: u16, client_port: u16) -> Option<u32> {
         let mut info = vec![0u8; SOCKET_FDINFO_SIZE];
         for pid in all_pids() {
@@ -201,17 +327,7 @@ mod macos {
                 continue;
             }
             for fd in socket_fds(pid) {
-                // SAFETY: the buffer holds SOCKET_FDINFO_SIZE bytes.
-                let wrote = unsafe {
-                    libc::proc_pidfdinfo(
-                        pid,
-                        fd,
-                        PROC_PIDFDSOCKETINFO,
-                        info.as_mut_ptr().cast(),
-                        SOCKET_FDINFO_SIZE as libc::c_int,
-                    )
-                };
-                if wrote as usize != SOCKET_FDINFO_SIZE {
+                if !socket_info(pid, fd, &mut info) {
                     continue;
                 }
                 let kind = i32::from_ne_bytes(info[SOI_KIND..SOI_KIND + 4].try_into().ok()?);

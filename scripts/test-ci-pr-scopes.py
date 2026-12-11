@@ -103,6 +103,10 @@ class IntegrationScopes(unittest.TestCase):
         self.add("crates/vapor-store/Cargo.toml", "[package]")
         self.assertTrue({"apple_sdk", "release"} <= self.scopes(*self.integrate()))
 
+    def test_restart_guard_fixture_alone_qualifies_the_release_archives(self):
+        self.add("scripts/test-daemon-restart-guard.py", "fixture change")
+        self.assertEqual(self.scopes(*self.integrate()), {"code", "release"})
+
     def test_no_change_in_the_merged_tree_skips_pr_gates(self):
         self.add("crates/vapor-vt/src/base.rs", "base-only")
         self.add("specs/GroupChainOther.cfg", "base-only")
