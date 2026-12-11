@@ -162,14 +162,42 @@ pub fn rank_accounts<'a>(accounts: &'a [AccountRecord], now_secs: u64) -> Vec<&'
     keyed.into_iter().map(|(_, acc)| acc).collect()
 }
 
+/// Whether a quota window is full and its reset is still pending.
+pub fn window_limited(window: &QuotaWindow, observed: u64, now: u64) -> bool {
+    const FRESH_SECS: u64 = 15 * 60;
+    window.used == BasisPoints::FULL
+        && now.checked_sub(observed).is_some_and(|age| {
+            window
+                .resets_at_secs
+                .map_or(age <= FRESH_SECS, |reset| reset > now)
+        })
+}
+
+/// Whether a full five-hour or weekly allowance still blocks this harness.
+pub fn account_limit(account: &AccountRecord, now_secs: u64) -> bool {
+    account.usage.as_ref().is_some_and(|usage| {
+        let limited = |window| window_limited(window, usage.observed_at_secs, now_secs);
+        if account.provider == ProviderKind::Antigravity && !usage.groups.is_empty() {
+            // Antigravity summarizes its most constrained group in the top-level
+            // fields. Other groups may still have capacity.
+            return usage
+                .groups
+                .iter()
+                .all(|group| group.five_hour.iter().chain(&group.weekly).any(limited));
+        }
+        usage.five_hour.iter().chain(&usage.weekly).any(limited)
+    })
+}
+
 /// Returns `true` if `account` satisfies basic eligibility constraints for a request.
 pub fn is_account_eligible(
     account: &AccountRecord,
     host_id: &HostId,
     exclude: &[AccountId],
     has_queued_images: bool,
+    now_secs: u64,
 ) -> bool {
-    if account.readiness != AccountReadiness::Ready {
+    if account.readiness != AccountReadiness::Ready || account_limit(account, now_secs) {
         return false;
     }
     if exclude.contains(&account.id) {
@@ -249,7 +277,13 @@ pub fn decide_on_limit(
     // 2) Same provider, same tier, alternate ready account.
     if let Some(candidate) = ranked.iter().copied().find(|acc| {
         acc.provider == ctx.current_provider
-            && is_account_eligible(acc, &ctx.host_id, &alt_exclude, ctx.has_queued_images)
+            && is_account_eligible(
+                acc,
+                &ctx.host_id,
+                &alt_exclude,
+                ctx.has_queued_images,
+                ctx.now_secs,
+            )
             && (ctx.current_tier != ModelTier::Frontier || can_use_frontier(acc, policy))
     }) {
         return LimitDecision::SwitchAccount {
@@ -269,6 +303,7 @@ pub fn decide_on_limit(
                     &ctx.host_id,
                     &ctx.exclude_accounts,
                     ctx.has_queued_images,
+                    ctx.now_secs,
                 )
         })
     {
@@ -283,7 +318,13 @@ pub fn decide_on_limit(
     if policy.allow_cross_provider
         && let Some(candidate) = ranked.iter().copied().find(|acc| {
             acc.provider != ctx.current_provider
-                && is_account_eligible(acc, &ctx.host_id, &alt_exclude, ctx.has_queued_images)
+                && is_account_eligible(
+                    acc,
+                    &ctx.host_id,
+                    &alt_exclude,
+                    ctx.has_queued_images,
+                    ctx.now_secs,
+                )
         })
     {
         let tier = select_cross_provider_tier(candidate, ctx.current_tier, policy);

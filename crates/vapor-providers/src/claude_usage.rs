@@ -83,26 +83,12 @@ pub struct ClaudeUsageReport {
     pub five_hour_limit_reset_offered: bool,
 }
 
-fn window_limited(window: &QuotaWindow, observed: u64, now: u64) -> bool {
-    const FRESH_SECS: u64 = 15 * 60;
-    window.used == BasisPoints::FULL
-        && now.checked_sub(observed).is_some_and(|age| {
-            window
-                .resets_at_secs
-                .map_or(age <= FRESH_SECS, |reset| reset > now)
-        })
-}
+use vapor_core::ranking::window_limited;
 
 /// Whether a session or all-model weekly limit covers every Claude model.
 pub fn account_limit(account: &AccountRecord, now_secs: u64) -> bool {
     account.provider == ProviderKind::Claude
-        && account.usage.as_ref().is_some_and(|usage| {
-            usage
-                .five_hour
-                .iter()
-                .chain(&usage.weekly)
-                .any(|window| window_limited(window, usage.observed_at_secs, now_secs))
-        })
+        && vapor_core::ranking::account_limit(account, now_secs)
 }
 
 /// Whether a Claude model's weekly allowance is exhausted. An unnamed model
