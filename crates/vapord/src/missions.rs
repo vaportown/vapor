@@ -459,12 +459,13 @@ impl DaemonState {
         cwd: PathBuf,
     ) -> Result<(ProviderKind, Option<std::sync::Arc<Snapshot>>), String> {
         let host = self.host_id();
+        let now = Self::now_secs();
         let accounts: Vec<_> = self
             .snapshot()
             .await
             .accounts
             .into_iter()
-            .filter(|a| crate::trail::local_ready(a, host))
+            .filter(|a| crate::trail::local_ready(a, host, now))
             .collect();
         if accounts.is_empty() {
             return Err("waiting for an eligible local harness".into());

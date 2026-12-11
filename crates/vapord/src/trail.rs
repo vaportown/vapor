@@ -244,13 +244,14 @@ pub(crate) fn local_enrollment(account: &AccountRecord, host: &vapor_proto::Host
     )
 }
 
-pub(crate) fn local_ready(account: &AccountRecord, host: &vapor_proto::HostId) -> bool {
+pub(crate) fn local_ready(account: &AccountRecord, host: &vapor_proto::HostId, now: u64) -> bool {
     local_enrollment(account, host)
         && vapor_core::ranking::is_account_eligible(
             account,
             account.pinned_host.as_ref().unwrap_or(host),
             &[],
             false,
+            now,
         )
 }
 
@@ -274,6 +275,7 @@ pub(crate) async fn advise(
                 account.pinned_host.as_ref().unwrap_or(host),
                 &[],
                 false,
+                now,
             )
         {
             continue;
