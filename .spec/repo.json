@@ -23,6 +23,7 @@
     {"name": "task", "path": "crates/vapor-vt/tests/fixtures/**", "reason": "recorded terminal output of the Codex CLI, where task is the CLI's own word; the bytes are the test input"},
     {"name": "task", "path": "registry/blobs/**", "reason": "signed, content-addressed plugin packages; changing a byte changes the address and breaks the signature"},
     {"name": "account", "path": "README.md", "reason": "the telemetry section names the account_signed_in and account_signed_out events, wire names fixed by the telemetry contract shared with vaportown, vapor-mac, and vapor-browser; they mean the vapor.town account, a sense the glossary keeps"},
+    {"name": "task", "path": "docs/field-retrieval-grades.md", "reason": "the version 1 and 2 receipt examples and field table preserve the historical task_outcome wire field for independently observed work outcomes"},
     {"name": "task", "path": "Cargo.lock", "reason": "generated lockfile; futures-task is the name of a third-party crate"}
   ]
 }

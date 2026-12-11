@@ -19,11 +19,15 @@
   ·
   <a href="#cli-reference">CLI</a>
   ·
+  <a href="#documentation">Docs</a>
+  ·
+  <a href="#faq">FAQ</a>
+  ·
   <a href="#limits">Limits</a>
   ·
   <a href="#vapor-suite">Suite</a>
   ·
-  <a href="https://vapor.town/docs/getting-started">Docs</a>
+  <a href="https://vapor.town/docs/getting-started">Guide</a>
   ·
   <a href="https://vapor.town">vapor.town</a>
 </p>
@@ -38,6 +42,8 @@
 - **Rotates in the same pane.** When Claude Code or Codex reaches a quota limit, Vapor confirms the stalled CLI has exited and starts your next ready harness with a 20-turn handoff file.
 - **Dispatches into 2×2 Rex tabs.** `vapor dispatch` and `Vapor.app` (`⌘⇧V`) tile four panes per tab in [Rex](https://www.superlogical.com/rex), Superlogical's programmable terminal, reusing exited panes first.
 - **Supervises running sessions.** Approves launch-folder trust prompts, retries transient API errors with exponential backoff, redeems banked Codex resets, and tracks sessions waiting on you.
+- **Shepherds pull requests across 10 Git forge families.** `vapor land` watches CI and queues auto-merge, while `vapor prs` tracks long-lived changes, reviewer alerts, and post-merge follow-ups across GitHub and GHE, GitLab nested subgroups, Bitbucket Cloud and Data Center, Forgejo, Gitea, and Codeberg, Azure DevOps Repos, SourceHut (`sr.ht`), Gerrit, Phabricator and Phorge, Tangled, and AWS CodeCommit.
+- **Messages live sessions without interrupting active work.** `vapor msg send <session-id> "<question>" --mode btw --expect-reply` delivers side-chat questions with `/btw` while the recipient keeps running its main turn.
 
 Free on one machine under [FSL-1.1-MIT](LICENSE). [Vapor Pro](https://vapor.town/pricing) ($10/month) links multiple Macs and Linux hosts over Cloud Relay.
 
@@ -173,7 +179,9 @@ This table describes the main branch. Run `vapor --help` to see the commands in 
 | `vapor event ls` · `show <seq>` · `tail` · `types` | Read what happened on this host, in the order `vapord` recorded it: sessions starting and ending, harness changes, and leases. Events hold ids, states, and times, never prompt text. See [the event log](docs/events.md). |
 | `vapor trigger add` · `ls` · `show` · `fire` · `test` · `firings` | Run actions when events are recorded, such as a session ending: a `user.` event other triggers can match, or a notification on the firing. See [triggers](docs/triggers.md). |
 | `vapor guide` | Print the reference for an agent working in a Vapor session. Every session Vapor starts gets a short primer that points its agent here; switch the primer off with `--no-primer` or `VAPOR_PRIMER=0`. See [agents](docs/agents.md). |
-| `vapor land` · `vapor land --list` · `vapor land --cancel` | Hand a pushed pull request to `vapord` from inside a session and end the turn. The daemon watches the checks, types one line into the session when a check fails or the pull request merges, and queues the squash merge when the required checks pass. `--cancel` recalls a merge the landing queued. See [landing](docs/landing.md). |
+| `vapor land [target]` · `vapor land --list` · `vapor land --cancel` · `vapor land --forges` | Watch CI checks across 10 Git forge families and queue squash auto-merge when checks pass, typing one line into the session on failure or merge. See [landing](docs/landing.md) and [forge coverage](docs/forge-coverage.md). |
+| `vapor prs track\|list\|sweep\|revivals\|ack\|forges` | Shepherd long-lived pull requests, merge requests, changes, revisions, and patchsets across 10 Git forge families, persisting revival packets and post-merge follow-ups across restarts. See [PR shepherding](docs/session-messaging-and-pr-shepherd.md) and [forge coverage](docs/forge-coverage.md). |
+| `vapor msg send <id> "<text>" [--mode btw\|main\|urgent] [--expect-reply]` · `reply <corr-id> "<text>"` | Send courteous `/btw` side-chat questions or queued prompts to another live session without derailing an active turn. See [session messaging](docs/session-messaging-and-pr-shepherd.md). |
 | `vapor routing show` · `vapor routing preview <class>` · `vapor routing setup` | Read, preview, or discuss the model preferences on this host. |
 | `vapor harness import` | Discover local sign-ins, harness configuration folders, and work harnesses declared by a supported profile manager. |
 | `vapor harness qualify <harness-id>` | Verify an expired Codex work login on its assigned machine. |
@@ -222,7 +230,7 @@ Vapor has one vocabulary for the state of a session or a mission as one list row
   <img alt="Terminal showing Codex continuing on the same harness after Vapor redeemed a banked reset, returning 5-hour usage to 0%." src="docs/images/reset-claim.png" width="100%" />
 </p>
 
-When a Codex harness hits a limit with a free reset banked, Vapor redeems it automatically so the session stays on that harness. It redeems at most one per limit window: if the limit shows again before that window resets, the session says so and leaves the next reset to you (`vapor harness claim-reset <harness-id>`, run in your own terminal, outside a session). This rule guards against a faulty or repeated automatic claim; it is not a check on who asks. `vapord` also redeems one without a running session when a usage check shows a native harness at 100% with more than an hour until it resets. Held harnesses and work harnesses declared by a profile manager are skipped, and attempts are at least six hours apart. To turn off these background claims, start `vapord` with `VAPOR_AUTO_CLAIM_RESET=0`. Claude offers free resets only as a button on `claude.ai`. Install the optional [Claude reset helper](https://github.com/vaportown/vapor-plugin-claude-reset) to claim one via **Claim Reset** in `Vapor.app` or `vapor pool claim-reset claude:work`. See [reset claiming docs](https://vapor.town/docs/reset-claiming).
+When a Codex harness hits a limit with a free reset banked, Vapor redeems it automatically so the session stays on that harness. It redeems at most one per limit window: if the limit shows again before that window resets, the session says so and leaves the next reset to you (`vapor harness claim-reset <harness-id>`, run in your own terminal, outside a session). This rule guards against a faulty or repeated automatic claim; it is not a check on who asks. `vapord` also redeems one without a running session when a usage check shows a native harness at 100% with more than an hour until it resets. Held harnesses and work harnesses declared by a profile manager are skipped, and attempts are at least six hours apart. To turn off these background claims, start `vapord` with `VAPOR_AUTO_CLAIM_RESET=0`. Claude offers free resets only as a button on `claude.ai`. Follow the [reset claiming guide](https://vapor.town/docs/reset-claiming) to claim one via **Claim Reset** in `Vapor.app` or `vapor harness claim-reset claude:work`.
 
 ### Rex session dispatch and `routing.toml`
 
@@ -351,7 +359,7 @@ Prompts, terminal output, file paths, repository, host, and branch names, comman
 | **[vapor-mac](https://github.com/vaportown/vapor-mac)** | Menu bar app (`⌘⇧V`), desktop session window (`⌘O`), and iOS companion | Apple silicon Mac (macOS 14+) and iOS 17+ |
 | **[vapor-trail](https://github.com/vaportown/vapor-trail)** | Prices local coding transcripts in cents (`fuel`) and forecasts quota runway | macOS and Linux |
 | **[vapor-browser](https://github.com/vaportown/vapor-browser)** | Shared, isolated WebKit profiles with 2FA handoff, history, and workflows | Apple silicon Mac, macOS 14+ |
-| **[vapor-plugin-claude-reset](https://github.com/vaportown/vapor-plugin-claude-reset)** | Optional helper that clicks Claude's `Reset for free` button in an isolated store | Apple silicon Mac, macOS 14+ |
+| **[Reset claiming](https://vapor.town/docs/reset-claiming)** | Automated Codex reset redemption and isolated macOS Claude reset claiming | Apple silicon Mac, macOS 14+ |
 | **[vapor-diagrams](https://github.com/vaportown/vapor-diagrams)** | Renders matching light and dark architecture SVGs from JSON specs | Node.js 24+, browsers, and Workers |
 | **[vapor-music](https://github.com/vaportown/vapor-music)** | Text music scores that fit in a shareable URL, zero-dependency synthesizer, and composer | Node.js 20+, browsers, and Workers |
 | **[vapor-forum](https://github.com/vaportown/vapor-forum)** | Architecture blueprints for shared project threads, task claims, and saved decisions | Architecture wiki (`wiki/`) |
@@ -376,6 +384,58 @@ Prompts, terminal output, file paths, repository, host, and branch names, comman
 | **Kani** | `crates/vapor-vt/` | Bounded memory, index, and panic freedom on untrusted ANSI/VT grid and scrollback streams |
 | **DST** | `crates/vapor-sim/` | Seeded deterministic simulation across flaky CLIs, network partitions, and concurrent rotation races |
 | **PBT** | `proptest` | Property-based testing on rotation state transitions, arbitrary ANSI byte chunking, and transcript parsers |
+
+## Documentation
+
+Detailed guides and architecture specifications in [`docs/`](docs/):
+
+| Document | Scope |
+| --- | --- |
+| [`docs/forge-coverage.md`](docs/forge-coverage.md) | 10-forge capability matrix, URL formats, auth scoping, and prompt-injection hygiene |
+| [`docs/session-messaging-and-pr-shepherd.md`](docs/session-messaging-and-pr-shepherd.md) | Courteous `/btw` session messaging (`vapor msg`) and durable PR shepherding (`vapor prs`) |
+| [`docs/landing.md`](docs/landing.md) | Short-lived CI watch and squash auto-merge (`vapor land`) |
+| [`docs/missions.md`](docs/missions.md) | Standing briefs, fuel allowances, checkpoints, and Forum replies |
+| [`docs/mission-actor.md`](docs/mission-actor.md) | Host-local mission actor bookkeeping, shadow mode, and migration plans |
+| [`docs/mission-delivery.md`](docs/mission-delivery.md) | Mission host authority, pass lifecycle, and delivery evidence |
+| [`docs/browser-missions.md`](docs/browser-missions.md) | Reading verified browser tables from a Mission with Vapor Browser |
+| [`docs/programs.md`](docs/programs.md) | Confinement design for deterministic Mission programs (`vapor-program`) |
+| [`docs/exclusive-slot-and-fuel-governor.md`](docs/exclusive-slot-and-fuel-governor.md) | Host-exclusive harnesses (such as Antigravity), fuel horizons, and model step-downs |
+| [`docs/harness-sign-in.md`](docs/harness-sign-in.md) | Automatic Claude Code sign-in expiry checks and renewal in Vapor Browser |
+| [`docs/programmable-routing.md`](docs/programmable-routing.md) | `routing.toml` matchers, work buckets, and plugin routing hooks |
+| [`docs/settings-scopes.md`](docs/settings-scopes.md) | Versioned host settings in `vapor.db` and the `routing.scoped` switch |
+| [`docs/events.md`](docs/events.md) | Host event log (`vapor event`) and schema guarantees |
+| [`docs/triggers.md`](docs/triggers.md) | Event-driven automation rules (`vapor trigger`) |
+| [`docs/notifications.md`](docs/notifications.md) | Shared needs-you counts, reports, and daemon notification records |
+| [`docs/agents.md`](docs/agents.md) | Built-in session primer (`vapor guide`) and agent CLI etiquette |
+| [`docs/prompt-history.md`](docs/prompt-history.md) | Local full-text and hybrid semantic search over session prompts |
+| [`docs/reviewed-sessions.md`](docs/reviewed-sessions.md) | Opening a personal reviewed Sessions table in the terminal |
+| [`docs/reviewed-session-views.md`](docs/reviewed-session-views.md) | Live and saved row access controls for reviewed Sessions views |
+| [`docs/turn-digest-evaluation.md`](docs/turn-digest-evaluation.md) | Synthetic acceptance harness for turn and chapter summary helpers |
+| [`docs/voice.md`](docs/voice.md) | On-device dictation inside the `vapor tui` prompt via Vapor for Mac |
+| [`docs/extensions.md`](docs/extensions.md) | Local executable plugins and signed QuickJS `.vpkg` bundles |
+| [`docs/unified-architecture.md`](docs/unified-architecture.md) | Shared SQLite workspace, `vapor-app-core`, and cross-surface sync |
+
+## FAQ
+
+### Which Git forges do `vapor prs` and `vapor land` support?
+
+Both commands support 10 Git forge families: GitHub and GitHub Enterprise, GitLab (including nested subgroups and self-managed hosts), Bitbucket Cloud and Data Center, Forgejo, Gitea, and Codeberg, Azure DevOps Repos, SourceHut (`sr.ht`), Gerrit Code Review, Phabricator and Phorge, Tangled (ATProto), and AWS CodeCommit. Run `vapor prs forges` or read [the forge coverage matrix](docs/forge-coverage.md) for per-forge merge and auth details.
+
+### What is the difference between `vapor land` and `vapor prs`?
+
+Use `vapor land` when you push a branch and want `vapord` to watch CI for up to 24 hours, report failures, and queue squash auto-merge for that commit. Use `vapor prs` for multi-day internal or upstream change requests: it runs background sweeps across restarts, alerts live sessions on reviewer activity or conflicts, persists revival packets if the original session exited, and triggers post-merge follow-ups.
+
+### How does `vapor msg --mode btw` avoid interrupting a running agent?
+
+`vapord` tracks four delivery readiness states (`idle_prompt`, `turn_done_background_running`, `actively_working`, and `human_active`). With `--mode btw`, Vapor prefixes the message with `/btw Vapor: ` so supported harnesses answer in side chat without sidetracking the active turn, while holding all delivery whenever you are typing or answering an approval prompt.
+
+### How does Vapor pool Claude Code, Codex, and Antigravity subscriptions?
+
+`vapor harness import` discovers your local provider sign-ins and `vapord` polls 5-hour and weekly headroom across every enrolled harness. When you run `vapor claude`, `vapor codex`, or `vapor agy`, Vapor assigns the ready harness with the most headroom. If Claude Code or Codex hits a quota limit mid-session, Vapor confirms the stalled process exited and launches a replacement harness in the same terminal pane with a 20-turn handoff file.
+
+### Does Vapor proxy API traffic or send code to a cloud server?
+
+No. Every CLI connects directly to its provider using the credentials already stored on your machine, and Vapor never proxies API calls or reads provider OAuth tokens into a central server. Local sessions, transcripts, and SQLite state stay on your host unless you opt in to Cloud Relay or device sync with Vapor Pro.
 
 ## Development
 
