@@ -5,6 +5,7 @@
 use crate::native_codex_display::{ManagedCodexDisplay, NativeCodexDisplay, ProfileStamp};
 use std::collections::BTreeMap;
 use vapor_core::PoolLedger;
+use vapor_core::lease::provider_readiness;
 use vapor_proto::{
     AccountId, AccountReadiness, AccountRecord, ImportAccountsResponse, ImportInventoryRow,
     ImportSource, ImportStatus, ProviderKind,
@@ -393,7 +394,7 @@ impl LocalAccountInventory {
                 prior.is_none(),
                 prior.is_some_and(|p| duplicate_readiness(&p.readiness)),
                 prior.is_none_or(|p| {
-                    p.active_sessions == 0 && !matches!(p.readiness, AccountReadiness::Held { .. })
+                    p.active_sessions == 0 && !vapor_core::ranking::operator_hold(&p.readiness)
                 }),
                 prior.is_none_or(|p| p.readiness != AccountReadiness::Ready),
                 c.reason.is_some(),
@@ -423,13 +424,13 @@ impl LocalAccountInventory {
                             .is_some_and(digest)
                         && !declared.contains(&r.id)
                 })
-                .map(|r| (r.id.clone(), r.readiness.clone()))
+                .map(|r| (r.id.clone(), provider_readiness(r).into_owned()))
                 .collect();
             for (id, prior) in absent {
                 let next = managed_readiness(false, reason);
                 if managed_readiness_owned(&prior)
                     && prior != next
-                    && let Some(updated) = ledger.set_account_readiness(&id, next)
+                    && let Some(updated) = ledger.observe_account_readiness(&id, next)
                 {
                     changed.push(updated);
                 }
@@ -453,11 +454,11 @@ impl LocalAccountInventory {
                 continue;
             }
             let limited = managed_readiness(false, "duplicate");
-            if !matches!(
-                prior.readiness,
-                AccountReadiness::Held { .. } | AccountReadiness::SignedOut
-            ) && prior.readiness != limited
-                && let Some(updated) = ledger.set_account_readiness(&id, limited)
+            let readiness = provider_readiness(prior);
+            if !vapor_core::ranking::operator_hold(&readiness)
+                && *readiness != AccountReadiness::SignedOut
+                && *readiness != limited
+                && let Some(updated) = ledger.observe_account_readiness(&id, limited)
             {
                 changed.push(updated);
             }
@@ -544,12 +545,11 @@ impl LocalAccountInventory {
                 skipped.push(record.id.clone());
                 if known.is_some()
                     && let Some(prior) = ledger.get_account(&id)
-                    && !matches!(
-                        prior.readiness,
-                        AccountReadiness::SignedOut | AccountReadiness::Held { .. }
-                    )
-                    && !duplicate_readiness(&prior.readiness)
-                    && let Some(updated) = ledger.set_account_readiness(
+                    && let readiness = provider_readiness(prior)
+                    && *readiness != AccountReadiness::SignedOut
+                    && !vapor_core::ranking::operator_hold(&readiness)
+                    && !duplicate_readiness(&readiness)
+                    && let Some(updated) = ledger.observe_account_readiness(
                         &id,
                         AccountReadiness::Limited {
                             reason: DUPLICATE_SEAT.to_owned(),
@@ -582,13 +582,15 @@ impl LocalAccountInventory {
                                 versions.get(&id).copied() == ledger.account_revision(&id)
                             });
                         if unchanged && same_enrollment {
-                            let next =
-                                crate::claude_auth::updated(&current.readiness, &record.readiness);
+                            let next = crate::claude_auth::updated(
+                                &provider_readiness(current),
+                                &record.readiness,
+                            );
                             let clear = current.usage.is_some()
                                 && (next.is_some()
                                     || record.readiness == AccountReadiness::SignedOut);
                             let mut updated =
-                                next.and_then(|next| ledger.set_account_readiness(&id, next));
+                                next.and_then(|next| ledger.observe_account_readiness(&id, next));
                             if clear {
                                 updated = ledger.clear_account_usage(&id);
                             }
@@ -610,41 +612,37 @@ impl LocalAccountInventory {
                         && prior.provider == ProviderKind::Codex
                         && record.provider == ProviderKind::Codex
                     {
-                        let mut next = prior.clone();
+                        let readiness = provider_readiness(prior);
                         // A formerly duplicated seat may return to routing only after a
                         // new positive seat comparison. A failed native lookup is insufficient.
                         let recovered = complete_comparison
                             && identity.is_some()
-                            && duplicate_readiness(&prior.readiness);
+                            && duplicate_readiness(&readiness);
                         let uncertain_promotion = source == ImportSource::Managed
                             && record.readiness == AccountReadiness::Ready
-                            && prior.readiness != AccountReadiness::Ready
+                            && *readiness != AccountReadiness::Ready
                             && (!complete_comparison || identity.is_none());
                         if reason.is_none()
                             && (uncertain_promotion
-                                || (duplicate_readiness(&prior.readiness) && !recovered))
+                                || (duplicate_readiness(&readiness) && !recovered))
                         {
                             reason = Some("unavailable".into());
                         }
-                        if source == ImportSource::Managed
+                        let refresh_managed = source == ImportSource::Managed
                             && prior.config_dir.is_none()
                             && !uncertain_promotion
-                            && (recovered || managed_readiness_owned(&prior.readiness))
-                        {
-                            next.readiness = record.readiness.clone();
-                        }
-                        if source != ImportSource::Managed
+                            && (recovered || managed_readiness_owned(&readiness));
+                        let refresh_native = source != ImportSource::Managed
                             && prior.config_dir == record.config_dir
                             && (recovered
-                                || prior.readiness == AccountReadiness::Ready
-                                || matches!(&prior.readiness,AccountReadiness::Limited{reason,..} if reason=="Local login unavailable" || reason=="Local seat identity unavailable"))
+                                || *readiness == AccountReadiness::Ready
+                                || matches!(readiness.as_ref(), AccountReadiness::Limited{reason,..} if reason=="Local login unavailable" || reason=="Local seat identity unavailable"));
+                        if (refresh_managed || refresh_native)
+                            && *readiness != record.readiness
+                            && let Some(updated) =
+                                ledger.observe_account_readiness(&id, record.readiness)
                         {
-                            next.readiness = record.readiness.clone();
-                        }
-                        // The caller holds the ledger write lock; no lease or concurrent meter is lost.
-                        if &next != prior {
-                            ledger.upsert_account(next.clone());
-                            changed.push(next);
+                            changed.push(updated);
                         }
                     }
                 } else {

@@ -272,10 +272,11 @@ pub(crate) async fn probe_observations(
                     let mut usage = None;
                     let mut identity = None;
                     let mut discard = local_claude && observed == AccountReadiness::SignedOut;
+                    let readiness = vapor_core::lease::provider_readiness(&account);
                     if local_claude
                         && observed == claude_auth::unverified()
-                        && (account.readiness == AccountReadiness::SignedOut
-                            || account.readiness == claude_auth::unverified())
+                        && (*readiness == AccountReadiness::SignedOut
+                            || *readiness == claude_auth::unverified())
                     {
                         return None;
                     }
@@ -312,8 +313,7 @@ pub(crate) async fn probe_observations(
                             }
                         }
                     }
-                    if local_claude
-                        && let Some(next) = claude_auth::updated(&account.readiness, &observed)
+                    if local_claude && let Some(next) = claude_auth::updated(&readiness, &observed)
                     {
                         account.readiness = next;
                         readiness_changed = true;

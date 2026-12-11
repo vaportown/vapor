@@ -271,7 +271,7 @@ pub fn from_pool_event(event: &PoolEvent, record: Option<&str>) -> Vec<Draft> {
             session_id,
             account_id,
             provider,
-            reason: _,
+            ..
         } => harness_target(&account_id.0).and_then(|(subject, mut refs)| {
             refs.session = record.map(str::to_owned);
             draft(

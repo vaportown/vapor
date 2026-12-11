@@ -189,6 +189,84 @@ pub fn account_limit(account: &AccountRecord, now_secs: u64) -> bool {
     })
 }
 
+/// Why Vapor set a harness `Limited` after one of its sessions showed a usage limit. The
+/// state lifts by itself at its reset.
+pub const LIMIT_SEEN: &str = "Usage limit reached in a session";
+
+/// What starts the reason of a hold placed until a time (`vapor harness hold --until`).
+/// The hold lifts by itself then.
+pub const HELD_UNTIL: &str = "Held until ";
+
+/// The state a hold puts a harness in: `Held` until someone lifts it, or, with `until`,
+/// `Limited` until that time, when it lifts by itself.
+pub fn hold_readiness(reason: String, until: Option<u64>) -> AccountReadiness {
+    match until {
+        None => AccountReadiness::Held { reason },
+        Some(at) => AccountReadiness::Limited {
+            resets_at_secs: Some(at),
+            reason: format!("{HELD_UNTIL}reset: {reason}"),
+        },
+    }
+}
+
+/// Whether an operator manually held the harness, with or without a deadline.
+pub fn operator_hold(readiness: &AccountReadiness) -> bool {
+    matches!(readiness, AccountReadiness::Held { .. }) || timed_hold(readiness)
+}
+
+/// Whether the operator's hold names an expiry. This state never authorizes reset spending.
+pub fn timed_hold(readiness: &AccountReadiness) -> bool {
+    matches!(
+        readiness,
+        AccountReadiness::Limited { reason, resets_at_secs: Some(_) }
+            if reason.starts_with(HELD_UNTIL)
+    )
+}
+
+/// How long a limit seen in a session holds a harness when no meter names a reset.
+const LIMIT_SEEN_SECS: u64 = 3_600;
+
+/// When a `Limited` state that Vapor set lifts by itself: a limit seen in a session, or a
+/// hold placed until a time. `None` for any other state, which lifts only when its owner
+/// lifts it.
+pub fn lifts_at(readiness: &AccountReadiness) -> Option<u64> {
+    match readiness {
+        AccountReadiness::Limited {
+            resets_at_secs: Some(at),
+            reason,
+        } if reason == LIMIT_SEEN || reason.starts_with(HELD_UNTIL) => Some(*at),
+        _ => None,
+    }
+}
+
+/// Until when a harness whose session showed a usage limit is kept out of routing: the
+/// latest reset among its full meters (whole-harness or per model), else the earliest reset
+/// any meter names, else an hour. A limit the client showed outranks a meter that says
+/// there is room.
+pub fn limit_seen_until(account: &AccountRecord, now_secs: u64) -> u64 {
+    let windows: Vec<&QuotaWindow> = account
+        .usage
+        .iter()
+        .flat_map(|usage| {
+            usage.five_hour.iter().chain(&usage.weekly).chain(
+                usage
+                    .groups
+                    .iter()
+                    .flat_map(|group| group.five_hour.iter().chain(&group.weekly)),
+            )
+        })
+        .filter(|window| window.resets_at_secs.is_some_and(|at| at > now_secs))
+        .collect();
+    let reset = |w: &&QuotaWindow| w.resets_at_secs.unwrap_or_default();
+    windows
+        .iter()
+        .filter(|w| w.used >= BasisPoints::FULL)
+        .map(reset)
+        .max()
+        .or_else(|| windows.iter().map(reset).min())
+        .unwrap_or(now_secs.saturating_add(LIMIT_SEEN_SECS))
+}
+
 /// Returns `true` if `account` satisfies basic eligibility constraints for a request.
 pub fn is_account_eligible(
     account: &AccountRecord,
@@ -346,6 +424,62 @@ pub fn decide_on_limit(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_limit_seen_in_a_session_holds_until_the_reset_its_meters_name() {
+        use vapor_proto::{QuotaGroup, QuotaWindow, UsageSnapshot};
+        let window = |used: u16, at: Option<u64>| QuotaWindow {
+            used: BasisPoints(used),
+            resets_at_secs: at,
+            window_secs: 604_800,
+        };
+        let mut account = AccountRecord {
+            facets: Default::default(),
+            id: AccountId("claude:a".into()),
+            label: "a".into(),
+            provider: ProviderKind::Claude,
+            host_id: None,
+            pinned_host: None,
+            config_dir: None,
+            readiness: AccountReadiness::Ready,
+            usage: None,
+            active_sessions: 0,
+            active_frontier_sessions: 0,
+            supports_images: true,
+        };
+        // No meter: an hour.
+        assert_eq!(limit_seen_until(&account, 100), 3_700);
+        // The meter that says there is room is wrong, and a model meter is full: its reset.
+        account.usage = Some(UsageSnapshot {
+            observed_at_secs: 100,
+            five_hour: Some(window(2_000, Some(1_000))),
+            weekly: Some(window(5_100, Some(90_000))),
+            groups: vec![QuotaGroup {
+                name: "fable".into(),
+                models: vec!["fable".into()],
+                five_hour: None,
+                weekly: Some(window(10_000, Some(80_000))),
+            }],
+            earned_reset_available: false,
+        });
+        assert_eq!(limit_seen_until(&account, 100), 80_000);
+        // No meter is full: the earliest reset any meter names, when Vapor looks again.
+        account.usage.as_mut().unwrap().groups.clear();
+        assert_eq!(limit_seen_until(&account, 100), 1_000);
+        assert!(!account_limit(&account, 100));
+        account.usage.as_mut().unwrap().weekly = Some(window(10_000, Some(90_000)));
+        assert!(account_limit(&account, 100));
+        assert!(!account_limit(&account, 90_000));
+        assert_eq!(lifts_at(&account.readiness), None);
+        assert_eq!(
+            lifts_at(&AccountReadiness::Limited {
+                resets_at_secs: Some(9),
+                reason: LIMIT_SEEN.into()
+            }),
+            Some(9)
+        );
+    }
+
     use super::*;
     use proptest::prelude::*;
     use vapor_proto::UsageSnapshot;

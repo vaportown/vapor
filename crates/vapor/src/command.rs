@@ -90,6 +90,8 @@ enum Command {
     PoolHold {
         account_id: String,
         reason: Option<String>,
+        /// Lift the hold by itself at this time (Unix seconds).
+        until: Option<u64>,
     },
     PoolQualify {
         account_id: String,
@@ -441,10 +443,15 @@ where
                 return Ok(Command::Help);
             }
             let mut reason: Option<String> = None;
+            let mut until: Option<u64> = None;
             while let Some(flag) = iter.next() {
                 match flag.as_str() {
                     "--reason" => {
                         reason = Some(next_flag_value(&mut iter, "--reason")?);
+                    }
+                    "--until" => {
+                        let when = next_flag_value(&mut iter, "--until")?;
+                        until = Some(parse_until(&when)?);
                     }
                     "-h" | "--help" => return Ok(Command::Help),
                     other => {
@@ -452,7 +459,11 @@ where
                     }
                 }
             }
-            Ok(Command::PoolHold { account_id, reason })
+            Ok(Command::PoolHold {
+                account_id,
+                reason,
+                until,
+            })
         }
         "unhold" | "qualify" => {
             let Some(account_id) = iter.next().filter(|v| !v.is_empty()) else {
@@ -1072,6 +1083,20 @@ fn extract_autopilot_flags(
     Ok(autopilot)
 }
 
+/// A time for `--until`: RFC 3339 with its offset (`2026-12-14T23:00:00-04:00`) or Unix
+/// seconds.
+fn parse_until(when: &str) -> Result<u64, String> {
+    let when = when.trim();
+    when.parse::<u64>()
+        .ok()
+        .or_else(|| vapor_providers::antigravity::parse_rfc3339_to_unix_secs(when))
+        .ok_or_else(|| {
+            format!(
+                "`--until` takes a time like 2026-12-14T23:00:00-04:00 or Unix seconds, not `{when}`"
+            )
+        })
+}
+
 fn next_flag_value<I>(iter: &mut I, flag: &str) -> Result<String, String>
 where
     I: Iterator<Item = String>,
@@ -1171,7 +1196,7 @@ USAGE:
   vapor harness add --id <id> --provider <claude|codex|agy> --label <label> [--config-dir <dir>] [--host <host>]
   vapor harness import
   vapor harness status
-  vapor harness hold <harness-id> [--reason <reason>]
+  vapor harness hold <harness-id> [--reason <reason>] [--until <time>]
   vapor harness unhold <harness-id>
   vapor harness qualify <managed-codex-id>
   vapor harness rm <harness-id> [--force]
@@ -1673,16 +1698,28 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
             println!("Verified the work login. Run `vapor codex` to start a session.");
             Ok(0)
         }
-        Command::PoolHold { account_id, reason } => {
+        Command::PoolHold {
+            account_id,
+            reason,
+            until,
+        } => {
             let client = VaporClient::from_env()?;
             let updated = client
-                .hold_account(&AccountId(account_id), reason.as_deref())
+                .hold_account_until(&AccountId(account_id), reason.as_deref(), until)
                 .await?;
-            let held_reason = match &updated.readiness {
-                AccountReadiness::Held { reason } => reason.as_str(),
-                _ => "held",
-            };
-            println!("Held `{}` ({held_reason})", updated.id.0);
+            match &updated.readiness {
+                AccountReadiness::Held { reason } => {
+                    println!("Held `{}` ({reason})", updated.id.0);
+                }
+                AccountReadiness::Limited {
+                    resets_at_secs: Some(at),
+                    reason,
+                } => println!(
+                    "Held `{}` ({reason}) until Unix time {at}; routing resumes then by itself",
+                    updated.id.0
+                ),
+                _ => println!("Held `{}`", updated.id.0),
+            }
             Ok(0)
         }
         Command::PoolUnhold { account_id } => {
@@ -2304,8 +2341,11 @@ async fn run_provider(
     let event_sender = tokio::spawn(async move {
         while let Some(message) = event_rx.recv().await {
             match message {
-                ToDaemon::Event(event) => {
+                ToDaemon::Event(event, settled) => {
                     let _ = event_client.emit_event(&event).await;
+                    if let Some(settled) = settled {
+                        let _ = settled.send(());
+                    }
                 }
                 ToDaemon::Attach(task_id, request) => {
                     if let Err(err) = event_client.attach_task(&task_id, &request).await {
@@ -2375,7 +2415,29 @@ async fn run_provider(
     let outcome = tokio::task::spawn_blocking(move || {
         let mut runner = PtySessionRunner::new(config, client)
             .with_event_callback(move |event| {
-                let _ = event_tx.send(ToDaemon::Event(Box::new(event)));
+                let mut limit_receipt = None;
+                let settled = if matches!(
+                    event,
+                    vapor_proto::PoolEvent::LimitHit {
+                        resolved_by_reset: false,
+                        ..
+                    }
+                ) {
+                    // Let the daemon check the live lease before rotation releases it.
+                    // A delayed report must never hold up a switch indefinitely.
+                    let (sent, received) = std::sync::mpsc::sync_channel(1);
+                    limit_receipt = Some(received);
+                    Some(sent)
+                } else {
+                    None
+                };
+                if event_tx
+                    .send(ToDaemon::Event(Box::new(event), settled))
+                    .is_ok()
+                    && let Some(received) = limit_receipt
+                {
+                    let _ = received.recv_timeout(std::time::Duration::from_millis(100));
+                }
             })
             .with_claim_reset_callback(move |account| {
                 reset_handle
@@ -2498,7 +2560,10 @@ fn names_a_session(args: &[String]) -> Option<&str> {
 
 /// One thing a running session tells the daemon.
 enum ToDaemon {
-    Event(Box<vapor_proto::PoolEvent>),
+    Event(
+        Box<vapor_proto::PoolEvent>,
+        Option<std::sync::mpsc::SyncSender<()>>,
+    ),
     /// This process now runs the dispatched task with this id.
     Attach(String, AttachTaskRequest),
     /// This process runs a session a person started by hand.
@@ -3158,6 +3223,7 @@ mod tests {
             Command::PoolHold {
                 account_id: "claude:work".to_string(),
                 reason: None,
+                until: None,
             }
         );
         assert_eq!(
@@ -3172,8 +3238,42 @@ mod tests {
             Command::PoolHold {
                 account_id: "claude:work".to_string(),
                 reason: Some("quota audit".to_string()),
+                until: None,
             }
         );
+        assert_eq!(
+            parse_args(vec_s(&[
+                "pool",
+                "hold",
+                "claude:work",
+                "--until",
+                "2026-12-14T23:00:00-04:00",
+                "--reason",
+                "weekly limit"
+            ]))
+            .unwrap(),
+            Command::PoolHold {
+                account_id: "claude:work".to_string(),
+                reason: Some("weekly limit".to_string()),
+                until: Some(1_797_303_600),
+            }
+        );
+        assert_eq!(
+            parse_args(vec_s(&[
+                "pool",
+                "hold",
+                "claude:work",
+                "--until",
+                "1797303600"
+            ]))
+            .unwrap(),
+            Command::PoolHold {
+                account_id: "claude:work".to_string(),
+                reason: None,
+                until: Some(1_797_303_600),
+            }
+        );
+        assert!(parse_args(vec_s(&["pool", "hold", "claude:work", "--until", "Dec 14"])).is_err());
         assert_eq!(
             parse_args(vec_s(&["pool", "unhold", "claude:work"])).unwrap(),
             Command::PoolUnhold {

@@ -808,6 +808,7 @@ mod tests {
             account_id: AccountId("claude:a".into()),
             provider: ProviderKind::Claude,
             reason: "limit".into(),
+            resolved_by_reset: false,
         };
         assert_eq!(reports.send(&ep, &limit).await, Sent::UseV1);
         assert_eq!(

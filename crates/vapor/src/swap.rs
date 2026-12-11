@@ -2023,12 +2023,6 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         && !limit.walked
                     {
                         let screen_epoch = active.screen.screen_epoch();
-                        self.emit_event(PoolEvent::LimitHit {
-                            session_id: self.config.session_id.clone(),
-                            account_id: active.account.id.clone(),
-                            provider: active.provider,
-                            reason: reason.to_string(),
-                        });
 
                         // Inline Codex earned-reset redemption: try claiming before rotating.
                         let earned_reset_hint = active
@@ -2073,12 +2067,27 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                                     &format!("Earned reset redeemed on {}", active.account.label),
                                     &mut last_osc_status,
                                 )?;
+                                self.emit_event(PoolEvent::LimitHit {
+                                    session_id: self.config.session_id.clone(),
+                                    account_id: active.account.id.clone(),
+                                    provider: active.provider,
+                                    reason: reason.to_string(),
+                                    resolved_by_reset: true,
+                                });
                                 suppressed_limit_epoch = Some(screen_epoch);
                                 router.forget_draft();
                                 limit.set_redeemed(router.enters() + active.enters_written.get());
                                 continue;
                             }
                         }
+
+                        self.emit_event(PoolEvent::LimitHit {
+                            session_id: self.config.session_id.clone(),
+                            account_id: active.account.id.clone(),
+                            provider: active.provider,
+                            reason: reason.to_string(),
+                            resolved_by_reset: false,
+                        });
 
                         // Ensure OSC 7501 blocked is emitted before transitioning to rotation.
                         emit_osc_force(
@@ -5973,10 +5982,14 @@ fi
             "expected SessionStarted event: {recorded:?}"
         );
         assert!(
-            recorded
-                .iter()
-                .any(|e| matches!(e, PoolEvent::LimitHit { .. })),
-            "expected LimitHit event: {recorded:?}"
+            recorded.iter().any(|e| matches!(
+                e,
+                PoolEvent::LimitHit {
+                    resolved_by_reset: true,
+                    ..
+                }
+            )),
+            "expected resolved LimitHit event: {recorded:?}"
         );
         let ended = recorded.iter().find_map(|e| match e {
             PoolEvent::SessionEnded {

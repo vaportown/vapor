@@ -167,7 +167,7 @@ This table describes the main branch. Run `vapor --help` to see the commands in 
 | `vapor harness qualify <harness-id>` | Verify an expired Codex work login on its assigned machine. |
 | `vapor harness add --id claude:work --provider claude --label work --config-dir <dir>` | Add a harness from another sign-in directory. |
 | `vapor harness ls` · `vapor harness status` | List harnesses, readiness, active session counts, and config directories. |
-| `vapor harness hold <harness-id>` · `unhold <harness-id>` | Hold routing of new sessions to a harness, or resume routing to it. |
+| `vapor harness hold <harness-id> [--until <time>]` · `unhold <harness-id>` | Hold routing of new sessions to a harness, or resume routing to it. With `--until`, routing resumes by itself at that time. A harness whose session reaches a usage limit is held this way until the reset its meters name. |
 | `vapor harness claim-reset <harness-id>` | Claim an available free quota reset on a harness. |
 | `vapor dispatch [--project <p>] [--cwd <dir>] [--provider <claude\|codex\|agy>] <prompt>` | Dispatch a session into a dedicated Rex pane (requires Rex). |
 | `vapor sessions` | List dispatched and interactive sessions with their current state. |

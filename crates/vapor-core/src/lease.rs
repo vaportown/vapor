@@ -3,6 +3,8 @@
 
 //! Pure in-memory `PoolLedger` managing accounts and monotonic-token leases.
 
+use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use vapor_proto::{
     AccountId, AccountReadiness, AccountRecord, AcquireLeaseRequest, Lease, LeaseToken, ModelTier,
@@ -11,8 +13,70 @@ use vapor_proto::{
 
 use crate::contracts::RoutingPolicy;
 use crate::ranking::{
-    can_use_frontier, is_account_eligible, rank_accounts, select_cross_provider_tier,
+    LIMIT_SEEN, can_use_frontier, is_account_eligible, lifts_at, rank_accounts,
+    select_cross_provider_tier, timed_hold,
 };
+
+const TEMPORARY_READINESS: &str = "vapor.temporary_readiness";
+
+#[derive(Serialize, Deserialize)]
+struct TemporaryReadiness {
+    provider: AccountReadiness,
+    limit_until: Option<u64>,
+}
+
+impl TemporaryReadiness {
+    fn current(account: &AccountRecord) -> Option<Self> {
+        let until = lifts_at(&account.readiness)?;
+        Some(
+            account
+                .facets
+                .get(TEMPORARY_READINESS)
+                .and_then(|value| Self::deserialize(value).ok())
+                .unwrap_or_else(|| Self {
+                    provider: AccountReadiness::Ready,
+                    limit_until: (!timed_hold(&account.readiness)).then_some(until),
+                }),
+        )
+    }
+
+    fn remember(&self, account: &mut AccountRecord) {
+        account.facets.insert(
+            TEMPORARY_READINESS.into(),
+            serde_json::to_value(self).expect("serialize temporary readiness"),
+        );
+    }
+}
+
+/// Provider readiness underneath a temporary restriction. Routing uses the visible restriction.
+pub fn provider_readiness(account: &AccountRecord) -> Cow<'_, AccountReadiness> {
+    TemporaryReadiness::current(account).map_or_else(
+        || Cow::Borrowed(&account.readiness),
+        |saved| Cow::Owned(saved.provider),
+    )
+}
+
+fn quota_readiness(until: u64) -> AccountReadiness {
+    AccountReadiness::Limited {
+        resets_at_secs: Some(until),
+        reason: LIMIT_SEEN.into(),
+    }
+}
+
+fn readiness_at(account: &mut AccountRecord, now_secs: u64) -> bool {
+    if !lifts_at(&account.readiness).is_some_and(|at| at <= now_secs) {
+        return false;
+    }
+    let saved = TemporaryReadiness::current(account).expect("timed readiness has a deadline");
+    if let Some(until) = saved.limit_until.filter(|until| *until > now_secs) {
+        account.readiness = quota_readiness(until);
+        saved.remember(account);
+    } else {
+        account.readiness = saved.provider;
+        account.facets.remove(TEMPORARY_READINESS);
+    }
+    true
+}
 
 /// Error returned when removing an account from [`PoolLedger`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,6 +115,16 @@ impl PoolLedger {
 
     /// Inserts or updates an account record while preserving exact live lease counts.
     pub fn upsert_account(&mut self, mut account: AccountRecord) {
+        if lifts_at(&account.readiness).is_none() {
+            account.facets.remove(TEMPORARY_READINESS);
+        } else if let Some(prior) = self.get_account(&account.id)
+            && prior.readiness == account.readiness
+            && let Some(restriction) = prior.facets.get(TEMPORARY_READINESS)
+        {
+            account
+                .facets
+                .insert(TEMPORARY_READINESS.into(), restriction.clone());
+        }
         let (active, frontier) = self.count_leases_for_account(&account.id);
         account.active_sessions = active;
         account.active_frontier_sessions = frontier;
@@ -132,8 +206,7 @@ impl PoolLedger {
         (imported, skipped)
     }
 
-    /// Updates ONLY `account.readiness` for an existing account without touching `usage`,
-    /// `label`, or active lease counts.
+    /// Sets readiness without touching usage, the label, or active lease counts.
     pub fn set_account_readiness(
         &mut self,
         id: &AccountId,
@@ -142,8 +215,118 @@ impl PoolLedger {
         let (revision, acc) = self.accounts.get_mut(id)?;
         self.last_account_edit += 1;
         *revision = self.last_account_edit;
+        if timed_hold(&readiness) {
+            let saved = TemporaryReadiness::current(acc).unwrap_or_else(|| TemporaryReadiness {
+                provider: match &acc.readiness {
+                    AccountReadiness::Held { .. } => AccountReadiness::Ready,
+                    other => other.clone(),
+                },
+                limit_until: None,
+            });
+            saved.remember(acc);
+        } else {
+            acc.facets.remove(TEMPORARY_READINESS);
+        }
         acc.readiness = readiness;
         Some(acc.clone())
+    }
+
+    /// Records a provider observation while leaving any temporary restriction in effect.
+    pub fn observe_account_readiness(
+        &mut self,
+        id: &AccountId,
+        readiness: AccountReadiness,
+    ) -> Option<AccountRecord> {
+        let (revision, account) = self.accounts.get_mut(id)?;
+        if let Some(mut saved) = TemporaryReadiness::current(account) {
+            self.last_account_edit += 1;
+            *revision = self.last_account_edit;
+            saved.provider = readiness;
+            saved.remember(account);
+            Some(account.clone())
+        } else {
+            self.set_account_readiness(id, readiness)
+        }
+    }
+
+    /// Cools a routed harness while keeping any operator hold in effect.
+    pub fn note_account_limit(
+        &mut self,
+        id: &AccountId,
+        until: u64,
+        now_secs: u64,
+    ) -> Option<AccountRecord> {
+        let (revision, account) = self.accounts.get_mut(id)?;
+        let mut saved =
+            TemporaryReadiness::current(account).unwrap_or_else(|| TemporaryReadiness {
+                provider: account.readiness.clone(),
+                limit_until: None,
+            });
+        if saved.provider != AccountReadiness::Ready
+            || saved.limit_until.is_some_and(|at| at > now_secs)
+        {
+            return None;
+        }
+        if !timed_hold(&account.readiness) {
+            account.readiness = quota_readiness(until);
+        }
+        self.last_account_edit += 1;
+        *revision = self.last_account_edit;
+        saved.limit_until = Some(until);
+        saved.remember(account);
+        Some(account.clone())
+    }
+
+    /// Lifts the operator hold, leaving a reported quota limit in place until its reset.
+    pub fn release_account_hold(
+        &mut self,
+        id: &AccountId,
+        readiness: AccountReadiness,
+        now_secs: u64,
+    ) -> Option<AccountRecord> {
+        let (revision, account) = self.accounts.get_mut(id)?;
+        if let Some(mut saved) = TemporaryReadiness::current(account)
+            && let Some(until) = saved.limit_until.filter(|at| *at > now_secs)
+        {
+            saved.provider = readiness;
+            account.readiness = quota_readiness(until);
+            saved.remember(account);
+            self.last_account_edit += 1;
+            *revision = self.last_account_edit;
+            Some(account.clone())
+        } else {
+            self.set_account_readiness(id, readiness)
+        }
+    }
+
+    /// Clears a confirmed quota reset and leaves any operator hold in place.
+    pub fn confirm_account_quota_reset(&mut self, id: &AccountId) -> Option<AccountRecord> {
+        let (revision, account) = self.accounts.get_mut(id)?;
+        let mut saved = TemporaryReadiness::current(account)?;
+        saved.limit_until.take()?;
+        if timed_hold(&account.readiness) {
+            saved.remember(account);
+        } else {
+            account.readiness = saved.provider;
+            account.facets.remove(TEMPORARY_READINESS);
+        }
+        self.last_account_edit += 1;
+        *revision = self.last_account_edit;
+        Some(account.clone())
+    }
+
+    /// Returns harnesses whose limit seen in a session, or whose hold until a time, has
+    /// reached its reset, with their underlying readiness restored.
+    pub fn expire_limits(&mut self, now_secs: u64) -> Vec<AccountRecord> {
+        let mut expired = Vec::new();
+        for (revision, account) in self.accounts.values_mut() {
+            if readiness_at(account, now_secs) {
+                self.last_account_edit += 1;
+                *revision = self.last_account_edit;
+                expired.push(account.clone());
+            }
+        }
+        expired
     }
 
     /// Updates ONLY `account.usage` for an existing account without clobbering `readiness`,
@@ -259,6 +442,7 @@ impl PoolLedger {
             preferred_host: policy.preferred_host.clone(),
         };
 
+        self.expire_limits(now_secs);
         let all_accounts: Vec<AccountRecord> = self.accounts().cloned().collect();
         let mut ranked = rank_accounts(&all_accounts, now_secs);
         // Stable preference among otherwise eligible candidates. Keep the existing
@@ -399,11 +583,19 @@ impl PoolLedger {
         expired
     }
 
+    /// Shows timed readiness at this instant without mutating observations or leases.
+    pub fn accounts_at(&self, now_secs: u64) -> impl Iterator<Item = AccountRecord> {
+        self.accounts().cloned().map(move |mut account| {
+            readiness_at(&mut account, now_secs);
+            account
+        })
+    }
+
     /// Captures a deterministic `PoolSnapshot` at `now_secs`.
     pub fn snapshot(&self, now_secs: u64) -> PoolSnapshot {
         PoolSnapshot {
             generated_at_secs: now_secs,
-            accounts: self.accounts().cloned().collect(),
+            accounts: self.accounts_at(now_secs).collect(),
             leases: self.leases.values().cloned().collect(),
             metadata: BTreeMap::from([(
                 "lease_token_watermark".to_string(),
@@ -594,6 +786,136 @@ mod tests {
             has_queued_images: false,
             ttl_secs: 60,
         }
+    }
+
+    #[test]
+    fn an_expired_timed_hold_does_not_restore_a_signed_out_harness() {
+        let mut ledger = PoolLedger::new();
+        let mut account = make_account("claude:a", ProviderKind::Claude);
+        account.readiness = AccountReadiness::SignedOut;
+        let id = account.id.clone();
+        ledger.upsert_account(account);
+        ledger.set_account_readiness(
+            &id,
+            crate::ranking::hold_readiness("maintenance".into(), Some(120)),
+        );
+        assert!(crate::ranking::timed_hold(
+            &ledger.get_account(&id).unwrap().readiness
+        ));
+        assert_eq!(
+            ledger.snapshot(120).accounts[0].readiness,
+            AccountReadiness::SignedOut
+        );
+        assert_eq!(
+            ledger.expire_limits(120)[0].readiness,
+            AccountReadiness::SignedOut
+        );
+        assert!(
+            ledger
+                .acquire(
+                    &make_req("s", ProviderKind::Claude, ModelTier::Standard),
+                    121,
+                    &RoutingPolicy::default()
+                )
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn observations_and_a_restart_preserve_both_readiness_and_the_timed_hold() {
+        let mut ledger = PoolLedger::new();
+        let account = make_account("claude:a", ProviderKind::Claude);
+        let id = account.id.clone();
+        ledger.upsert_account(account);
+        ledger.set_account_readiness(
+            &id,
+            crate::ranking::hold_readiness("maintenance".into(), Some(120)),
+        );
+        let duplicate = AccountReadiness::Limited {
+            resets_at_secs: None,
+            reason: "Duplicate provider seat".into(),
+        };
+        ledger.observe_account_readiness(&id, duplicate.clone());
+
+        let saved = serde_json::to_vec(&ledger.snapshot(100)).unwrap();
+        let mut restarted = PoolLedger::new();
+        for row in serde_json::from_slice::<PoolSnapshot>(&saved)
+            .unwrap()
+            .accounts
+        {
+            restarted.upsert_account(row);
+        }
+        assert_eq!(restarted.snapshot(120).accounts[0].readiness, duplicate);
+        restarted.observe_account_readiness(&id, AccountReadiness::Ready);
+        assert!(crate::ranking::timed_hold(
+            &restarted.snapshot(119).accounts[0].readiness
+        ));
+        assert_eq!(
+            restarted.expire_limits(120)[0].readiness,
+            AccountReadiness::Ready
+        );
+    }
+
+    #[test]
+    fn a_quota_report_during_a_hold_and_a_sign_out_expire_independently() {
+        let mut ledger = PoolLedger::new();
+        let account = make_account("claude:a", ProviderKind::Claude);
+        let id = account.id.clone();
+        ledger.upsert_account(account);
+        ledger.set_account_readiness(
+            &id,
+            crate::ranking::hold_readiness("maintenance".into(), Some(120)),
+        );
+        ledger.note_account_limit(&id, 150, 110).unwrap();
+        assert!(timed_hold(&ledger.snapshot(119).accounts[0].readiness));
+        assert_eq!(ledger.expire_limits(120)[0].readiness, quota_readiness(150));
+        ledger.observe_account_readiness(&id, AccountReadiness::SignedOut);
+        assert_eq!(
+            ledger.snapshot(149).accounts[0].readiness,
+            quota_readiness(150)
+        );
+        assert_eq!(
+            ledger.expire_limits(150)[0].readiness,
+            AccountReadiness::SignedOut
+        );
+    }
+
+    #[test]
+    fn an_earned_reset_leaves_the_operator_hold_in_place() {
+        let mut ledger = PoolLedger::new();
+        let account = make_account("codex:a", ProviderKind::Codex);
+        let id = account.id.clone();
+        ledger.upsert_account(account);
+        ledger.set_account_readiness(
+            &id,
+            crate::ranking::hold_readiness("maintenance".into(), Some(120)),
+        );
+        ledger.note_account_limit(&id, 150, 110).unwrap();
+        let restored = ledger.confirm_account_quota_reset(&id).unwrap();
+        assert!(timed_hold(&restored.readiness));
+        assert_eq!(
+            ledger.expire_limits(120)[0].readiness,
+            AccountReadiness::Ready
+        );
+    }
+
+    #[test]
+    fn snapshots_make_expired_holds_visible_to_route_selection() {
+        let mut ledger = PoolLedger::new();
+        let mut account = make_account("claude:a", ProviderKind::Claude);
+        account.readiness = crate::ranking::hold_readiness("maintenance".into(), Some(120));
+        ledger.upsert_account(account);
+        let before = ledger.snapshot(119);
+        assert_ne!(before.accounts[0].readiness, AccountReadiness::Ready);
+        let after = ledger.snapshot(120);
+        assert_eq!(after.accounts[0].readiness, AccountReadiness::Ready);
+        assert_ne!(
+            ledger
+                .get_account(&AccountId("claude:a".into()))
+                .unwrap()
+                .readiness,
+            AccountReadiness::Ready
+        );
     }
 
     #[test]
@@ -928,6 +1250,116 @@ mod tests {
             .unwrap();
         assert_eq!(third.provider, ProviderKind::Claude);
         ledger.verify_invariants().unwrap();
+    }
+
+    fn weekly(used: u16, resets_at_secs: Option<u64>) -> vapor_proto::QuotaWindow {
+        vapor_proto::QuotaWindow {
+            used: vapor_proto::BasisPoints(used),
+            resets_at_secs,
+            window_secs: 604_800,
+        }
+    }
+
+    #[test]
+    fn a_harness_whose_meter_is_used_up_is_not_leased_until_it_resets() {
+        // Regression: a harness at 100% of its weekly meter ranked like any other, so a
+        // launch went to it and stopped at the limit at once.
+        let mut ledger = PoolLedger::new();
+        let mut full = make_account("claude:full", ProviderKind::Claude);
+        full.usage = Some(vapor_proto::UsageSnapshot {
+            observed_at_secs: 100,
+            weekly: Some(weekly(10_000, Some(5_000))),
+            ..Default::default()
+        });
+        ledger.upsert_account(full);
+        let mut roomy = make_account("claude:room", ProviderKind::Claude);
+        roomy.usage = Some(vapor_proto::UsageSnapshot {
+            observed_at_secs: 100,
+            weekly: Some(weekly(9_000, Some(200_000))),
+            ..Default::default()
+        });
+        ledger.upsert_account(roomy);
+        let policy = RoutingPolicy::default();
+        let req = make_req("s1", ProviderKind::Claude, ModelTier::Standard);
+        let lease = ledger.acquire(&req, 200, &policy).unwrap();
+        assert_eq!(lease.account_id.0, "claude:room");
+        let mut only_full = req.clone();
+        only_full
+            .exclude_accounts
+            .push(AccountId("claude:room".into()));
+        assert_eq!(ledger.acquire(&only_full, 200, &policy), None);
+        // After its reset the harness takes sessions again.
+        assert_eq!(
+            ledger
+                .acquire(&only_full, 5_001, &policy)
+                .unwrap()
+                .account_id
+                .0,
+            "claude:full"
+        );
+        ledger.verify_invariants().unwrap();
+    }
+
+    #[test]
+    fn a_limit_vapor_set_lifts_at_its_reset_and_no_other_state_does() {
+        let mut ledger = PoolLedger::new();
+        let limited = |reason: &str, at: Option<u64>| AccountReadiness::Limited {
+            resets_at_secs: at,
+            reason: reason.into(),
+        };
+        let states = [
+            ("seen", limited(crate::ranking::LIMIT_SEEN, Some(500))),
+            (
+                "until",
+                limited("Held until reset: weekly limit", Some(500)),
+            ),
+            ("later", limited(crate::ranking::LIMIT_SEEN, Some(900))),
+            (
+                "operator",
+                limited("Managed profile: unavailable", Some(500)),
+            ),
+            (
+                "held",
+                AccountReadiness::Held {
+                    reason: "weekly limit".into(),
+                },
+            ),
+        ];
+        for (id, readiness) in &states {
+            let mut account = make_account(id, ProviderKind::Claude);
+            account.readiness = readiness.clone();
+            ledger.upsert_account(account);
+        }
+        let lifted: Vec<String> = ledger
+            .expire_limits(600)
+            .into_iter()
+            .map(|a| a.id.0)
+            .collect();
+        assert_eq!(lifted, ["seen", "until"]);
+        for (id, readiness) in &states[2..] {
+            assert_eq!(
+                &ledger
+                    .get_account(&AccountId((*id).into()))
+                    .unwrap()
+                    .readiness,
+                readiness
+            );
+        }
+        // A lease request lifts what is due before it ranks.
+        let req = make_req("s1", ProviderKind::Claude, ModelTier::Standard);
+        let mut only_later = req;
+        only_later.exclude_accounts = ["seen", "until", "operator", "held"]
+            .iter()
+            .map(|id| AccountId((*id).into()))
+            .collect();
+        assert_eq!(
+            ledger.acquire(&only_later, 800, &RoutingPolicy::default()),
+            None
+        );
+        let lease = ledger
+            .acquire(&only_later, 900, &RoutingPolicy::default())
+            .unwrap();
+        assert_eq!(lease.account_id.0, "later");
     }
 
     proptest! {

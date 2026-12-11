@@ -26,7 +26,8 @@ fn exhausted(row: &AccountRecord, now: u64) -> bool {
     let usable = match &row.readiness {
         AccountReadiness::Ready => true,
         AccountReadiness::Limited { .. } => {
-            !vapor_providers::onboarding::duplicate_readiness(&row.readiness)
+            !vapor_core::ranking::operator_hold(&row.readiness)
+                && !vapor_providers::onboarding::duplicate_readiness(&row.readiness)
         }
         AccountReadiness::Held { .. } | AccountReadiness::SignedOut => false,
     };
@@ -317,7 +318,10 @@ done
             .and_then(|usage| usage.weekly.as_mut())
             .unwrap()
             .resets_at_secs = None;
-        for other in [managed, duplicate, signed_out, unknown_reset] {
+        let mut timed_hold = row.clone();
+        timed_hold.readiness =
+            vapor_core::ranking::hold_readiness("maintenance".into(), Some(now + 4_000));
+        for other in [managed, duplicate, signed_out, unknown_reset, timed_hold] {
             assert!(!super::exhausted(&other, now), "{other:?}");
         }
     }
