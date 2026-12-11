@@ -12,7 +12,7 @@
 //!
 //! The per-provider modules hold the rules.
 
-pub use crate::claude_screen::LimitedModel;
+pub use crate::claude_screen::{LimitMenu, LimitedModel};
 use crate::screen::VtScreen;
 use crate::{antigravity_screen, claude_screen, codex_screen};
 
@@ -245,6 +245,16 @@ pub fn claude_limited_model(screen: &VtScreen) -> Option<LimitedModel> {
 #[must_use]
 pub fn claude_limited_model_lines(lines: &[String]) -> Option<LimitedModel> {
     claude_screen::limited_model(lines)
+}
+
+/// Claude Code's limit menu, when the screen ends in it: where the pointer is and where
+/// the choice to wait here is. A screen between frames shows no menu.
+#[must_use]
+pub fn read_claude_limit_menu(screen: &VtScreen) -> Option<LimitMenu> {
+    if !settled(screen) {
+        return None;
+    }
+    claude_screen::limit_menu(&screen.visible_lines())
 }
 
 /// Classifies a Claude Code `VtScreen`.

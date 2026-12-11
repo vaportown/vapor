@@ -72,6 +72,13 @@ pub struct Pace {
     /// How often the profile is read for the conversation a copy made, after the client
     /// copied one to this account.
     pub copy_watch_every: Duration,
+    /// When no harness could take over at a limit, the pool is walked again at the
+    /// earliest reset Vapor knows of, but never sooner than this.
+    pub rewalk_floor: Duration,
+    /// When no reset time is known, the pool is walked again after this long.
+    pub rewalk_unknown: Duration,
+    /// The longest a session at its limit waits before walking the pool again.
+    pub rewalk_ceiling: Duration,
 }
 
 impl Default for Pace {
@@ -90,6 +97,9 @@ impl Default for Pace {
             enter_delay: Duration::from_millis(150),
             title_report_pause: Duration::from_secs(2),
             copy_watch_every: Duration::from_millis(500),
+            rewalk_floor: Duration::from_secs(60),
+            rewalk_unknown: Duration::from_secs(30 * 60),
+            rewalk_ceiling: Duration::from_secs(6 * 3600),
         }
     }
 }
@@ -113,6 +123,9 @@ impl Pace {
             enter_delay: self.enter_delay / factor,
             title_report_pause: self.title_report_pause / factor,
             copy_watch_every: self.copy_watch_every / factor,
+            rewalk_floor: self.rewalk_floor / factor,
+            rewalk_unknown: self.rewalk_unknown / factor,
+            rewalk_ceiling: self.rewalk_ceiling / factor,
         }
     }
 }

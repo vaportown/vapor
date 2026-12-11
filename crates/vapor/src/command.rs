@@ -1153,9 +1153,13 @@ USAGE:
       the folder it was started in, and retries a turn that died of a transient API error.
       A Claude conversation resumed on another harness is copied to it when Claude asks,
       and only to the login that harness's profile is signed in to.
-      None of this happens in a client you have typed into. Switch the questions off with
+      The launch question is left to you once you have typed into the client, and the copy
+      question once you type while it is on screen. Switch the questions off with
       --no-auto-approve or VAPOR_AUTO_APPROVE=0, and retries with --no-auto-continue or
       VAPOR_AUTO_CONTINUE=0.
+      At a usage limit the session moves to a harness with room, even one of another
+      provider. When none has room, it answers Claude's limit menu with its choice to wait
+      here and tries the other harnesses again at the earliest reset Vapor knows of.
       Each client also gets the primer, a short note on working in a Vapor session that
       points the agent at `vapor guide`. Switch it off with --no-primer or VAPOR_PRIMER=0.
       When the client asks permission to run a command, edit a file or fetch a page,
