@@ -111,3 +111,7 @@ vapor mission show guide --json |
 ```
 
 For automation that retries a write after a lost reply, save the complete command with its request ID, host, and expected revision. Resend those same bytes with `vapor mission command --json-stdin`. The host returns the recorded result for a request it already applied.
+
+## Standing editorial Missions
+
+Vapor uses its own Mission substrate to maintain two public chronicles on `vapor.town`: `vaportown-buildlog` (`event:buildlog.refresh`, publishing [vapor.town/buildlog](https://vapor.town/buildlog)) and `vaportown-vision` (`event:vision.refresh`, publishing [vapor.town/vision](https://vapor.town/vision) and [vapor.town/vision.md](https://vapor.town/vision.md)). Both run under the `taste` work class with fuel caps and deterministic schema checks documented at [vapor.town/systems/editorial-missions](https://vapor.town/systems/editorial-missions).

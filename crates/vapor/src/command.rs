@@ -38,6 +38,7 @@ enum Command {
     History(Vec<String>),
     Field(Vec<String>),
     SessionsView(Vec<String>),
+    Workflow(Vec<String>),
     Event(Vec<String>),
     Trigger(Vec<String>),
     Files(Vec<String>),
@@ -204,6 +205,7 @@ where
         "-V" | "--version" | "version" => Ok(Command::Version),
         "tui" => parse_tui_args(iter),
         "history" => Ok(Command::History(iter.collect())),
+        "workflow" => Ok(Command::Workflow(iter.collect())),
         "field" => Ok(Command::Field(iter.collect())),
         "trail" => Ok(Command::Trail(iter.collect())),
         "event" | "events" => Ok(Command::Event(iter.collect())),
@@ -1249,6 +1251,7 @@ USAGE:
   vapor trail [ARGS...]                   Run Vapor Trail on this machine
   vapor trail advise --provider <codex|claude|agy> --fuel <amount> [--model ID]
   vapor sessions
+  vapor workflow list                     List bundled workflows and their pinned links
   vapor sessions view --help                     Review sources or open a saved Sessions view
   vapor sessions rename <session-id> <title...>  Pin a name; automatic renaming leaves it alone
   vapor sessions resume [<session-id>... | <conversation-id>... | --all]
@@ -1348,7 +1351,11 @@ pub async fn run_from_env() -> ExitCode {
 
     if !matches!(
         cmd,
-        Command::Update(_) | Command::Version | Command::Help | Command::SessionsView(_)
+        Command::Update(_)
+            | Command::Version
+            | Command::Help
+            | Command::SessionsView(_)
+            | Command::Workflow(_)
     ) {
         crate::update_cli::daily_notice();
     }
@@ -1368,6 +1375,7 @@ pub async fn run_from_env() -> ExitCode {
 async fn run_command(cmd: Command) -> Result<i32, String> {
     match cmd {
         Command::History(args) => crate::history_cli::run(&args).await,
+        Command::Workflow(args) => crate::workflow_cli::run(&args),
         Command::Field(args) => crate::field_cli::run(&args).await,
         Command::SessionsView(args) => crate::sessions_view::run(&args).await,
         Command::Trail(args) => crate::trail::run(args).await,
