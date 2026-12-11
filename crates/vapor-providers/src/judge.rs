@@ -18,7 +18,7 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::io::{self, BufRead as _, BufReader, Write as _};
+use std::io::{self, BufRead as _, BufReader, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{LazyLock, Mutex, mpsc};
@@ -52,6 +52,10 @@ pub struct JudgeConfig {
     pub timeout: Duration,
     /// Try the local `VaporMLServer` (`~/.local/state/vapor/ml.sock`) before remote harnesses.
     pub local_ml: bool,
+    /// Whether a provider may retry with its default model when the requested model ID is
+    /// unavailable. Disabled under [`OversightLevel::Elevated`] so elevated oversight never
+    /// silently downgrades to a smaller default model.
+    pub allow_model_fallback: bool,
 }
 
 impl Default for JudgeConfig {
@@ -61,6 +65,7 @@ impl Default for JudgeConfig {
             elevated_judges: elevated_judges(),
             timeout: Duration::from_secs(30),
             local_ml: true,
+            allow_model_fallback: true,
         }
     }
 }
@@ -80,6 +85,7 @@ impl JudgeConfig {
                 elevated_judges: self.elevated_judges.clone(),
                 timeout: self.timeout,
                 local_ml: false,
+                allow_model_fallback: false,
             },
         }
     }
@@ -184,16 +190,24 @@ struct StandbyWorker {
     spawned_at: Instant,
     child: Child,
     group: u32,
-    stdin: ChildStdin,
+    stdin: Option<ChildStdin>,
     lines: mpsc::Receiver<String>,
     _dir: PrivateTempDir,
 }
 
 impl Drop for StandbyWorker {
     fn drop(&mut self) {
+        let _ = self.stdin.take();
         let _ = vapor_os::process::kill_group(self.group);
         let _ = self.child.wait();
     }
+}
+
+/// Terminates any idle pre-warmed standby judge process and removes its temporary working
+/// directory. Called when a session exits so no child process or temp dir is leaked.
+pub fn shutdown_standby() {
+    let worker = STANDBY.lock().ok().and_then(|mut guard| guard.take());
+    drop(worker);
 }
 
 /// The harness a judge runs on for `provider`: a ready one enrolled on this host, other
@@ -284,7 +298,15 @@ pub fn run_judge(
         accounts,
         session,
         local,
-        |choice, account, timeout| run_one(choice, account, prompt, timeout),
+        |choice, account, timeout| {
+            run_one(
+                choice,
+                account,
+                prompt,
+                timeout,
+                config.allow_model_fallback,
+            )
+        },
         || try_local_ml_judge(prompt),
     )
 }
@@ -455,7 +477,9 @@ fn try_local_ml_judge_at(
     socket: &Path,
     prompt: &str,
 ) -> Option<Result<(Verdict, ApprovalJudge), String>> {
-    if !socket.exists() {
+    // Browser and computer-use actions require the full browser policy rules; always route
+    // them to a full-policy harness model rather than a small local classifier.
+    if prompt.contains(vapor_core::approval::BROWSER_RULES) || !socket.exists() {
         return None;
     }
     // 1a. Single-pass decision router (/v1/ml/decide: Cerebellum-2B / Clef-Flash-9B).
@@ -569,11 +593,14 @@ fn run_one(
     account: &AccountRecord,
     prompt: &str,
     timeout: Duration,
+    allow_model_fallback: bool,
 ) -> Result<Verdict, String> {
     match choice.provider {
         ProviderKind::Claude => run_claude_warm_or_cold(choice, account, prompt, timeout),
         ProviderKind::Antigravity => run_agy_warm_or_cold(choice, account, prompt, timeout),
-        ProviderKind::Codex => run_codex_isolated(choice, account, prompt, timeout),
+        ProviderKind::Codex => {
+            run_codex_isolated(choice, account, prompt, timeout, allow_model_fallback)
+        }
     }
 }
 
@@ -619,7 +646,7 @@ fn spawn_standby(choice: &JudgeChoice, account: &AccountRecord) -> Result<Standb
     let stdout = child.stdout.take().ok_or("no output pipe")?;
     let (tx, lines) = mpsc::channel();
     thread::spawn(move || {
-        let reader = BufReader::new(stdout);
+        let reader = BufReader::new(stdout.take(MAX_OUTPUT_BYTES as u64));
         for line in reader.lines() {
             match line {
                 Ok(line) => {
@@ -646,40 +673,57 @@ fn spawn_standby(choice: &JudgeChoice, account: &AccountRecord) -> Result<Standb
         spawned_at: Instant::now(),
         child,
         group,
-        stdin,
+        stdin: Some(stdin),
         lines,
         _dir: dir,
     })
 }
 
 fn ensure_standby(choice: &JudgeChoice, account: &AccountRecord) -> Result<(), String> {
-    {
-        let guard = STANDBY.lock().map_err(|_| "standby lock poisoned")?;
-        if let Some(worker) = guard.as_ref()
-            && worker.provider == choice.provider
-            && worker.account_id == account.id
-            && worker.model == choice.model
-            && worker.spawned_at.elapsed() < MAX_STANDBY_AGE
-        {
-            return Ok(());
+    let stale = {
+        let mut guard = STANDBY.lock().map_err(|_| "standby lock poisoned")?;
+        if let Some(worker) = guard.as_mut() {
+            let alive = worker.child.try_wait().ok().flatten().is_none();
+            if alive
+                && worker.provider == choice.provider
+                && worker.account_id == account.id
+                && worker.model == choice.model
+                && worker.spawned_at.elapsed() < MAX_STANDBY_AGE
+            {
+                return Ok(());
+            }
+            if !alive { guard.take() } else { None }
+        } else {
+            None
         }
-    }
+    };
+    drop(stale);
     let fresh = spawn_standby(choice, account)?;
-    if let Ok(mut guard) = STANDBY.lock() {
-        *guard = Some(fresh);
-    }
+    let replaced = match STANDBY.lock() {
+        Ok(mut guard) => guard.replace(fresh),
+        Err(_) => Some(fresh),
+    };
+    drop(replaced);
     Ok(())
 }
 
 fn take_standby(choice: &JudgeChoice, account: &AccountRecord) -> Option<StandbyWorker> {
-    let mut guard = STANDBY.lock().ok()?;
-    let matches = guard.as_ref().is_some_and(|w| {
-        w.provider == choice.provider
-            && w.account_id == account.id
-            && w.model == choice.model
-            && w.spawned_at.elapsed() < MAX_STANDBY_AGE
-    });
-    if matches { guard.take() } else { None }
+    let candidate = {
+        let mut guard = STANDBY.lock().ok()?;
+        let matches = guard.as_ref().is_some_and(|w| {
+            w.provider == choice.provider
+                && w.account_id == account.id
+                && w.model == choice.model
+                && w.spawned_at.elapsed() < MAX_STANDBY_AGE
+        });
+        if matches { guard.take() } else { None }
+    };
+    let mut worker = candidate?;
+    if worker.child.try_wait().ok().flatten().is_some() {
+        drop(worker);
+        return None;
+    }
+    Some(worker)
 }
 
 fn schedule_reprewarm(choice: &JudgeChoice, account: &AccountRecord) {
@@ -688,6 +732,19 @@ fn schedule_reprewarm(choice: &JudgeChoice, account: &AccountRecord) {
     thread::spawn(move || {
         let _ = ensure_standby(&choice, &account);
     });
+}
+
+fn write_standby_line_async(worker: &mut StandbyWorker, mut line: Vec<u8>) -> Result<(), String> {
+    let mut stdin = worker
+        .stdin
+        .take()
+        .ok_or_else(|| "standby reviewer has no input pipe".to_string())?;
+    line.push(b'\n');
+    thread::spawn(move || {
+        let _ = stdin.write_all(&line);
+        let _ = stdin.flush();
+    });
+    Ok(())
 }
 
 fn run_claude_warm_or_cold(
@@ -702,19 +759,15 @@ fn run_claude_warm_or_cold(
             "type": "user",
             "message": { "role": "user", "content": prompt },
         });
-        let write_ok = serde_json::to_string(&payload)
-            .ok()
-            .and_then(|line| {
-                worker.stdin.write_all(line.as_bytes()).ok()?;
-                worker.stdin.write_all(b"\n").ok()?;
-                worker.stdin.flush().ok()
-            })
-            .is_some();
-        if write_ok {
+        if let Ok(line) = serde_json::to_vec(&payload)
+            && write_standby_line_async(&mut worker, line).is_ok()
+        {
             let outcome = read_claude_stream_verdict(&worker.lines, deadline);
-            // Drop kills the single-use worker; immediately pre-warm the next standby.
+            // Drop kills the single-use worker; pre-warm the next standby only on success.
             drop(worker);
-            schedule_reprewarm(choice, account);
+            if outcome.is_ok() {
+                schedule_reprewarm(choice, account);
+            }
             return outcome;
         }
         drop(worker);
@@ -770,15 +823,10 @@ fn run_agy_warm_or_cold(
     let deadline = Instant::now() + timeout;
     let payload = serde_json::json!({
         "event": "user",
-        "message": { "text": prompt },
+        "message": { "content": prompt },
     });
-    let line = serde_json::to_string(&payload).map_err(|e| format!("encode prompt: {e}"))?;
-    worker
-        .stdin
-        .write_all(line.as_bytes())
-        .and_then(|()| worker.stdin.write_all(b"\n"))
-        .and_then(|()| worker.stdin.flush())
-        .map_err(|e| format!("failed writing to antigravity reviewer: {e}"))?;
+    let line = serde_json::to_vec(&payload).map_err(|e| format!("encode prompt: {e}"))?;
+    write_standby_line_async(&mut worker, line)?;
     let outcome = read_agy_stream_verdict(&worker.lines, deadline);
     drop(worker);
     if outcome.is_ok() {
@@ -808,23 +856,30 @@ fn read_agy_stream_verdict(
 
 /// Parses one NDJSON line from `agy --output-format stream-json`, returning early as soon
 /// as the first `agent_response` finishes with a valid JSON verdict (cutting latency in
-/// half by skipping redundant schema-enforcement turns).
+/// half by skipping redundant schema-enforcement turns). Aborts immediately if the
+/// reviewer attempts any tool, command, search, or subagent step.
 fn parse_agy_stream_line(line: &str, response_buf: &mut String) -> Option<Result<Verdict, String>> {
     let envelope: Value = serde_json::from_str(line.trim()).ok()?;
     match envelope.get("event").and_then(Value::as_str)? {
         "step_update" => {
             let update = envelope.get("step_update")?;
-            if update.get("step_type").and_then(Value::as_str) == Some("agent_response") {
-                if let Some(delta) = update.get("text_delta").and_then(Value::as_str) {
-                    response_buf.push_str(delta);
+            let step_type = update.get("step_type").and_then(Value::as_str)?;
+            match step_type {
+                "user_input" | "thinking" | "thought" | "reasoning" | "planner_response" => None,
+                "agent_response" => {
+                    if let Some(delta) = update.get("text_delta").and_then(Value::as_str) {
+                        response_buf.push_str(delta);
+                    }
+                    if update.get("state").and_then(Value::as_str) == Some("DONE") {
+                        if let Ok(verdict) = parse_verdict(response_buf) {
+                            return Some(Ok(verdict));
+                        }
+                        response_buf.clear();
+                    }
+                    None
                 }
-                if update.get("state").and_then(Value::as_str) == Some("DONE")
-                    && let Ok(verdict) = parse_verdict(response_buf)
-                {
-                    return Some(Ok(verdict));
-                }
+                _ => Some(Err("reviewer attempted to call a tool".into())),
             }
-            None
         }
         "result" => {
             let res = envelope.get("result").unwrap_or(&envelope);
@@ -850,6 +905,7 @@ fn run_codex_isolated(
     account: &AccountRecord,
     prompt: &str,
     timeout: Duration,
+    allow_model_fallback: bool,
 ) -> Result<Verdict, String> {
     let dir = PrivateTempDir::create()?;
     let schema_path = dir.path().join("verdict-schema.json");
@@ -864,7 +920,11 @@ fn run_codex_isolated(
     let started = Instant::now();
     match attempt(model, timeout) {
         Ok(verdict) => Ok(verdict),
-        Err(first_err) if model.is_some() && first_err.contains("model_unavailable") => {
+        Err(first_err)
+            if allow_model_fallback
+                && model.is_some()
+                && first_err.contains("model_unavailable") =>
+        {
             let remaining = timeout.saturating_sub(started.elapsed());
             if remaining.is_zero() {
                 return Err(first_err);
@@ -947,8 +1007,13 @@ pub(crate) fn run_isolated(
     let dir = PrivateTempDir::create()?;
     let work = dir.path().join("work");
     fs::create_dir(&work).map_err(|e| format!("cannot create the helper's folder: {e}"))?;
+    let extra = if provider == ProviderKind::Codex {
+        args
+    } else {
+        &[]
+    };
     let mut spec =
-        adapter_for(provider).build_spawn_spec(account, &work.to_string_lossy(), None, &[])?;
+        adapter_for(provider).build_spawn_spec(account, &work.to_string_lossy(), None, extra)?;
     if let Some(route) = route {
         if !route.matches_account(account) {
             return Err("The summary model's enrolled profile changed".into());
@@ -957,7 +1022,12 @@ pub(crate) fn run_isolated(
     }
 
     let mut command = Command::new(&spec.program);
-    command.args(args).current_dir(&work);
+    if provider == ProviderKind::Codex {
+        command.args(&spec.argv);
+    } else {
+        command.args(args);
+    }
+    command.current_dir(&work);
     for key in API_KEY_VARS {
         command.env_remove(key);
     }
@@ -1087,6 +1157,17 @@ fn exit_diagnostic(output: &[u8]) -> Option<&'static str> {
     .any(|phrase| output.contains(phrase))
     {
         Some("the reviewer could not sign in")
+    } else if [
+        "model_not_found",
+        "model is not supported",
+        "not supported when using",
+        "does not exist",
+        "unknown model",
+    ]
+    .iter()
+    .any(|phrase| output.contains(phrase))
+    {
+        Some("model_unavailable")
     } else {
         None
     }
@@ -1158,6 +1239,8 @@ pub fn agy_judge_argv(model: &str) -> Vec<String> {
     vec![
         "--sandbox".into(),
         "--disable-slash-commands".into(),
+        "--settings".into(),
+        r#"{"allowNonWorkspaceAccess":false,"permissions":{"deny":["*"]}}"#.into(),
         "--input-format".into(),
         "stream-json".into(),
         "--output-format".into(),
@@ -1171,7 +1254,8 @@ pub fn agy_judge_argv(model: &str) -> Vec<String> {
     ]
 }
 
-/// Arguments for a read-only, ephemeral Codex `exec` fallback judge.
+/// Arguments for a read-only, ephemeral Codex `exec` fallback judge with execution,
+/// browser, computer-use, apps, and plugin tools disabled.
 #[must_use]
 pub fn codex_judge_argv(model: Option<&str>, schema_path: &Path) -> Vec<String> {
     let mut argv = vec![
@@ -1182,6 +1266,18 @@ pub fn codex_judge_argv(model: Option<&str>, schema_path: &Path) -> Vec<String> 
         "--ignore-user-config".into(),
         "--ignore-rules".into(),
         "--skip-git-repo-check".into(),
+        "--disable".into(),
+        "shell_tool".into(),
+        "--disable".into(),
+        "unified_exec".into(),
+        "--disable".into(),
+        "browser_use".into(),
+        "--disable".into(),
+        "computer_use".into(),
+        "--disable".into(),
+        "apps".into(),
+        "--disable".into(),
+        "plugins".into(),
         "--output-schema".into(),
         schema_path.to_string_lossy().into_owned(),
         "--json".into(),
@@ -1265,11 +1361,14 @@ mod tests {
         let agy = agy_judge_argv("gemini-4-hydrogen-low");
         assert!(agy.contains(&"--sandbox".to_string()));
         assert!(agy.contains(&"--disable-slash-commands".to_string()));
+        assert!(agy.contains(&"--settings".to_string()));
         assert!(agy.contains(&"stream-json".to_string()));
 
         let codex = codex_judge_argv(Some("gpt-6.1-terra"), Path::new("/tmp/s.json"));
         assert_eq!(codex[0], "exec");
         assert!(codex.windows(2).any(|w| w == ["--sandbox", "read-only"]));
+        assert!(codex.windows(2).any(|w| w == ["--disable", "shell_tool"]));
+        assert!(codex.windows(2).any(|w| w == ["--disable", "browser_use"]));
         assert!(codex.contains(&"--ephemeral".to_string()));
         assert!(codex.contains(&"--ignore-user-config".to_string()));
         assert_eq!(codex.last().map(String::as_str), Some("-"));
@@ -1347,8 +1446,11 @@ mod tests {
     #[test]
     fn agy_stream_exits_early_on_first_valid_agent_response() {
         let mut buf = String::new();
+        let user_step =
+            r#"{"event":"step_update","step_update":{"step_type":"user_input","state":"DONE"}}"#;
         let delta1 = r#"{"event":"step_update","step_update":{"step_type":"agent_response","state":"ACTIVE","text_delta":"{\"decision\":\"approve\","}}"#;
         let delta2 = r#"{"event":"step_update","step_update":{"step_type":"agent_response","state":"DONE","text_delta":"\"rationale\":\"Safe workspace test.\"}"}}"#;
+        assert!(parse_agy_stream_line(user_step, &mut buf).is_none());
         assert!(parse_agy_stream_line(delta1, &mut buf).is_none());
         let verdict = parse_agy_stream_line(delta2, &mut buf).unwrap().unwrap();
         assert_eq!(
@@ -1357,6 +1459,33 @@ mod tests {
                 rationale: "Safe workspace test.".into()
             }
         );
+
+        // Tool attempt aborts immediately.
+        let mut tool_buf = String::new();
+        let tool_step =
+            r#"{"event":"step_update","step_update":{"step_type":"run_command","state":"ACTIVE"}}"#;
+        assert!(
+            parse_agy_stream_line(tool_step, &mut tool_buf)
+                .unwrap()
+                .is_err()
+        );
+
+        // Non-verdict DONE agent_response clears stale text before next step.
+        let mut stale_buf = String::new();
+        let chatter = r#"{"event":"step_update","step_update":{"step_type":"agent_response","state":"DONE","text_delta":"Let me think... "}}"#;
+        assert!(parse_agy_stream_line(chatter, &mut stale_buf).is_none());
+        assert!(stale_buf.is_empty());
+    }
+
+    #[test]
+    fn local_ml_skips_browser_and_computer_use_prompts() {
+        let prompt = format!(
+            "Policy\n{}DATA:\n{{\"request\":\"browser_click\"}}",
+            vapor_core::approval::BROWSER_RULES
+        );
+        // Even if the path exists (using `/` as an existing path), browser prompts
+        // must bypass local ML immediately without attempting a socket call.
+        assert!(try_local_ml_judge_at(Path::new("/"), &prompt).is_none());
     }
 
     #[test]
@@ -1433,6 +1562,7 @@ mod tests {
             elevated_judges: elevated_judges(),
             timeout: Duration::from_secs(30),
             local_ml: false,
+            allow_model_fallback: true,
         };
         let error = run_judge_with(
             &config,
@@ -1464,6 +1594,7 @@ mod tests {
             elevated_judges: elevated_judges(),
             timeout: Duration::from_secs(60),
             local_ml: false,
+            allow_model_fallback: true,
         };
         let (_, judge) = run_judge_with(
             &config,
@@ -1630,6 +1761,7 @@ mod tests {
             elevated_judges: elevated_judges(),
             timeout: Duration::from_secs(5),
             local_ml: false,
+            allow_model_fallback: true,
         };
         let err = run_judge(&config, &[], None, "p").unwrap_err();
         assert_eq!(err, "claude: no ready local harness");
@@ -1639,10 +1771,12 @@ mod tests {
     fn elevated_oversight_switches_to_standard_tier_judges_and_skips_small_local_ml() {
         let base = JudgeConfig::default();
         assert!(base.local_ml);
+        assert!(base.allow_model_fallback);
         assert_eq!(base.judges[0].model, "sonnet");
 
         let elevated = base.effective_for(OversightLevel::Elevated);
         assert!(!elevated.local_ml);
+        assert!(!elevated.allow_model_fallback);
         assert_eq!(elevated.judges.len(), 3);
         assert_eq!(elevated.judges[0].provider, ProviderKind::Claude);
         assert_eq!(elevated.judges[0].model, "opus");

@@ -886,6 +886,15 @@ impl LivePty {
         #[cfg(all(test, unix))]
         let gate = tests::READER_GATE.with(|gate| gate.borrow_mut().take());
         std::thread::spawn(move || {
+            struct EofOnDrop(Option<mpsc::Sender<PtyEvent>>);
+            impl Drop for EofOnDrop {
+                fn drop(&mut self) {
+                    if let Some(tx) = self.0.take() {
+                        let _ = tx.send(PtyEvent::Eof);
+                    }
+                }
+            }
+            let _eof_guard = EofOnDrop(Some(tx.clone()));
             let mut buf = [0u8; 4096];
             loop {
                 let read = reader.read(&mut buf);
@@ -895,19 +904,13 @@ impl LivePty {
                     let _ = gate.recv();
                 }
                 match read {
-                    Ok(0) => {
-                        let _ = tx.send(PtyEvent::Eof);
-                        break;
-                    }
+                    Ok(0) => break,
                     Ok(n) => {
                         if tx.send(PtyEvent::Output(buf[..n].to_vec())).is_err() {
                             break;
                         }
                     }
-                    Err(_) => {
-                        let _ = tx.send(PtyEvent::Eof);
-                        break;
-                    }
+                    Err(_) => break,
                 }
             }
         });
@@ -1615,6 +1618,7 @@ fn compute_inbox_readiness(
 struct ApproverAtExit {
     approver: Approver,
     on_event: Option<EventCallback>,
+    prewarm_owned: bool,
 }
 
 impl std::ops::Deref for ApproverAtExit {
@@ -1638,7 +1642,104 @@ impl Drop for ApproverAtExit {
         {
             cb(PoolEvent::ApprovalUpdated(record));
         }
+        if self.prewarm_owned {
+            vapor_providers::judge::shutdown_standby();
+        }
     }
+}
+
+fn unquote_toml_str(value: &str) -> &str {
+    let trimmed = value.trim();
+    if trimmed.len() >= 2
+        && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
+            || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
+    {
+        &trimmed[1..trimmed.len() - 1]
+    } else {
+        trimmed
+    }
+}
+
+/// Resolves auto-approval oversight from the effective model and provider flags that will
+/// actually be passed to the active client (matching `build_spawn_spec` precedence).
+fn resolve_session_oversight(
+    configured_provider: ProviderKind,
+    active_provider: ProviderKind,
+    routed_model: Option<&str>,
+    config_model: Option<&str>,
+    config_tier: ModelTier,
+    extra_args: &[String],
+) -> vapor_core::approval::OversightLevel {
+    if let Some(model) = routed_model {
+        return vapor_core::approval::oversight_for_model(Some(model));
+    }
+    if active_provider != configured_provider {
+        return if config_tier == ModelTier::Hydrogen {
+            vapor_core::approval::OversightLevel::Elevated
+        } else {
+            vapor_core::approval::OversightLevel::Fast
+        };
+    }
+    let mut last_arg_model: Option<&str> = None;
+    let mut i = 0;
+    while let Some(arg) = extra_args.get(i) {
+        if arg == "--" {
+            break;
+        }
+        if arg == "--oss" || arg == "--local-provider" || arg.starts_with("--local-provider=") {
+            return vapor_core::approval::OversightLevel::Elevated;
+        }
+        if matches!(arg.as_str(), "--model" | "-m") {
+            if let Some(val) = extra_args.get(i + 1) {
+                last_arg_model = Some(val.as_str());
+                i += 2;
+                continue;
+            }
+        } else if let Some(val) = arg
+            .strip_prefix("--model=")
+            .or_else(|| arg.strip_prefix("-m="))
+        {
+            last_arg_model = Some(val);
+        } else if matches!(arg.as_str(), "-c" | "--config") {
+            if let Some(kv) = extra_args.get(i + 1) {
+                if let Some((k, v)) = kv.split_once('=') {
+                    let key = k.trim();
+                    let val = unquote_toml_str(v);
+                    if key == "model_provider" {
+                        let provider = val.to_ascii_lowercase();
+                        if !matches!(provider.as_str(), "openai" | "anthropic" | "google") {
+                            return vapor_core::approval::OversightLevel::Elevated;
+                        }
+                    } else if key == "model" && !val.is_empty() {
+                        last_arg_model = Some(val);
+                    }
+                }
+                i += 2;
+                continue;
+            }
+        } else if let Some(kv) = arg.strip_prefix("--config=")
+            && let Some((k, v)) = kv.split_once('=')
+        {
+            let key = k.trim();
+            let val = unquote_toml_str(v);
+            if key == "model_provider" {
+                let provider = val.to_ascii_lowercase();
+                if !matches!(provider.as_str(), "openai" | "anthropic" | "google") {
+                    return vapor_core::approval::OversightLevel::Elevated;
+                }
+            } else if key == "model" && !val.is_empty() {
+                last_arg_model = Some(val);
+            }
+        }
+        i += 1;
+    }
+    // `extra_args` appear after `--model <config_model>` on the spawned command line, so
+    // an explicit model in `extra_args` overrides `config_model`.
+    let active_model = last_arg_model.or(config_model);
+    if active_model.is_none() && config_tier == ModelTier::Hydrogen {
+        return vapor_core::approval::OversightLevel::Elevated;
+    }
+    vapor_core::approval::oversight_for_model(active_model)
 }
 
 struct InboxAtExit<'a> {
@@ -2137,46 +2238,35 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         // The client's window title names what the session is working on.
         let mut titles = TitleWatch::new(self.config.pace.title_report_pause);
         // Requests for permission: judged off this thread, answered here.
-        let session_oversight = || -> vapor_core::approval::OversightLevel {
-            let uses_oss = self.config.extra_args.iter().any(|arg| {
-                arg == "--oss" || arg == "--local-provider" || arg.starts_with("--local-provider=")
-            });
-            if uses_oss {
-                return vapor_core::approval::OversightLevel::Elevated;
-            }
-            let routed = self
-                .mission_route
-                .borrow()
-                .as_ref()
-                .map(|r| r.model.clone());
-            let arg_model = self
-                .config
-                .extra_args
-                .windows(2)
-                .find_map(|pair| {
-                    matches!(pair[0].as_str(), "--model" | "-m").then(|| pair[1].as_str())
-                })
-                .or_else(|| {
-                    self.config
-                        .extra_args
-                        .iter()
-                        .find_map(|a| a.strip_prefix("--model="))
-                });
-            let active_model = routed
-                .as_deref()
-                .or(self.config.model.as_deref())
-                .or(arg_model);
-            if active_model.is_none() && self.config.tier == ModelTier::Hydrogen {
-                return vapor_core::approval::OversightLevel::Elevated;
-            }
-            vapor_core::approval::oversight_for_model(active_model)
+        let session_oversight =
+            |active_provider: ProviderKind| -> vapor_core::approval::OversightLevel {
+                let routed = self
+                    .mission_route
+                    .borrow()
+                    .as_ref()
+                    .map(|r| r.model.clone());
+                resolve_session_oversight(
+                    self.config.provider,
+                    active_provider,
+                    routed.as_deref(),
+                    self.config.model.as_deref(),
+                    self.config.tier,
+                    &self.config.extra_args,
+                )
+            };
+        let judge_deadline_for = |judges: &vapor_providers::judge::JudgeConfig| -> Duration {
+            judges.timeout * u32::try_from(judges.judges.len().max(1)).unwrap_or(1)
+                + Duration::from_secs(15)
         };
-        let mut oversight = session_oversight();
+        let mut oversight = session_oversight(active.provider);
         let effective_judges = self.config.approvals.judges.effective_for(oversight);
         // Each judge gets its own time; past all of them, and a margin, the person decides.
-        let judge_deadline = effective_judges.timeout
-            * u32::try_from(effective_judges.judges.len().max(1)).unwrap_or(1)
-            + Duration::from_secs(15);
+        let judge_deadline = judge_deadline_for(&effective_judges);
+        let prewarm_owned = !matches!(
+            self.config.approvals.mode,
+            crate::approvals::ApprovalMode::Off
+        ) && self.judge.is_none()
+            && self.spawn_customizer.is_none();
         // Dropped when the session is over, however this function is left.
         let mut approver = ApproverAtExit {
             approver: Approver::new(
@@ -2188,8 +2278,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             .with_fast_allow(self.config.approvals.fast_allow && self.judge.is_none())
             .with_oversight(oversight),
             on_event: self.on_event.clone(),
+            prewarm_owned,
         };
-        if approver.handles_requests() && self.judge.is_none() && self.spawn_customizer.is_none() {
+        if prewarm_owned {
             let transport = Arc::clone(&self.transport);
             let judges = effective_judges.clone();
             let session_account = active.account.id.clone();
@@ -2499,8 +2590,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     if let Some(record) = approver.client_exited(now_secs(), LastScreen::Unread) {
                         self.emit_event(PoolEvent::ApprovalUpdated(record));
                     }
-                    oversight = session_oversight();
+                    oversight = session_oversight(active.provider);
                     approver.set_oversight(oversight);
+                    let updated_judges = self.config.approvals.judges.effective_for(oversight);
+                    approver.set_judge_deadline(judge_deadline_for(&updated_judges));
                     park = None;
                     limit_input = None;
                     last_work_input = input_before_walk;
@@ -3171,11 +3264,22 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 }
 
                 RotationEffect::CheckOriginalBeforeStop => {
-                    // Drain any freshly arrived output from Child A before deciding.
-                    while let Ok(PtyEvent::Output(chunk)) = active.rx.try_recv() {
-                        let _ = host_out.write_all(&chunk);
-                        let _ = host_out.flush();
-                        active.absorb(&chunk, false);
+                    // Drain any freshly arrived output from Child A before deciding,
+                    // skipping Wake notifications and preserving Eof for the main loop.
+                    loop {
+                        match active.rx.try_recv() {
+                            Ok(PtyEvent::Output(chunk)) => {
+                                let _ = host_out.write_all(&chunk);
+                                let _ = host_out.flush();
+                                active.absorb(&chunk, false);
+                            }
+                            Ok(PtyEvent::Wake) => continue,
+                            Ok(PtyEvent::Eof) => {
+                                let _ = active.wake_tx.send(PtyEvent::Eof);
+                                break;
+                            }
+                            Err(_) => break,
+                        }
                     }
 
                     let still_limited =
@@ -7117,5 +7221,84 @@ esac
             compute_inbox_readiness(base_blocked, true, true, false, false, true, false, true);
         assert_eq!(blocked_state, SessionDeliveryState::HumanActive);
         assert!(!blocked_poll);
+    }
+
+    #[test]
+    fn resolve_session_oversight_respects_extra_args_precedence_and_local_providers() {
+        use vapor_core::approval::OversightLevel::{Elevated, Fast};
+
+        let args = |xs: &[&str]| xs.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+
+        // extra_args override config.model, and the LAST --model/-m wins.
+        assert_eq!(
+            resolve_session_oversight(
+                ProviderKind::Claude,
+                ProviderKind::Claude,
+                None,
+                Some("opus"),
+                ModelTier::Standard,
+                &args(&["--model", "opus", "-m", "sonnet"]),
+            ),
+            Elevated
+        );
+        // Flags after `--` are prompt text, not model flags.
+        assert_eq!(
+            resolve_session_oversight(
+                ProviderKind::Claude,
+                ProviderKind::Claude,
+                None,
+                Some("opus"),
+                ModelTier::Standard,
+                &args(&["--", "--model", "sonnet", "--oss"]),
+            ),
+            Fast
+        );
+        // Codex `-c model=...` and `-c model_provider=...` are respected.
+        assert_eq!(
+            resolve_session_oversight(
+                ProviderKind::Codex,
+                ProviderKind::Codex,
+                None,
+                Some("gpt-6.2-sol"),
+                ModelTier::Standard,
+                &args(&["-c", r#"model="gpt-6.1-terra""#]),
+            ),
+            Elevated
+        );
+        assert_eq!(
+            resolve_session_oversight(
+                ProviderKind::Codex,
+                ProviderKind::Codex,
+                None,
+                Some("gpt-6.2-sol"),
+                ModelTier::Standard,
+                &args(&["-c", "model_provider=ollama"]),
+            ),
+            Elevated
+        );
+        // `-m=sonnet` form is handled.
+        assert_eq!(
+            resolve_session_oversight(
+                ProviderKind::Claude,
+                ProviderKind::Claude,
+                None,
+                Some("opus"),
+                ModelTier::Standard,
+                &args(&["-m=sonnet"]),
+            ),
+            Elevated
+        );
+        // Foreign provider swap does not apply original provider's extra_args.
+        assert_eq!(
+            resolve_session_oversight(
+                ProviderKind::Claude,
+                ProviderKind::Antigravity,
+                None,
+                Some("sonnet"),
+                ModelTier::Standard,
+                &args(&["--model", "sonnet"]),
+            ),
+            Fast
+        );
     }
 }

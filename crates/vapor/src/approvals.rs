@@ -411,6 +411,12 @@ impl Approver {
         self
     }
 
+    /// Updates the judge deadline (for example when oversight switches between Fast and
+    /// Elevated judge lists on a swap).
+    pub const fn set_judge_deadline(&mut self, deadline: Duration) {
+        self.judge_deadline = deadline;
+    }
+
     #[must_use]
     pub const fn mode(&self) -> ApprovalMode {
         self.mode
@@ -777,9 +783,23 @@ impl Approver {
             branch: branch.as_deref(),
         };
         // Every way the rows may join is read: one that reaches the floor is enough.
+        // Shortcut cues (e.g. Antigravity subagent `ctrl+k`) infer kind heuristically
+        // from cue prose, so check them against Command, Edit, and Tool floors alike.
         let floor = std::iter::once(&request.summary)
             .chain(&request.readings)
-            .find_map(|text| hard_floor_with(kind, text, &floor_facts));
+            .find_map(|text| {
+                if request.shortcut.is_some() {
+                    [
+                        ApprovalActionKind::Command,
+                        ApprovalActionKind::Edit,
+                        ApprovalActionKind::Tool,
+                    ]
+                    .into_iter()
+                    .find_map(|k| hard_floor_with(k, text, &floor_facts))
+                } else {
+                    hard_floor_with(kind, text, &floor_facts)
+                }
+            });
         let (phase, judge) = match (self.mode, floor) {
             (ApprovalMode::Off, _) => {
                 record.rationale = Some("Auto-approval is off.".into());
@@ -1802,5 +1822,42 @@ mod tests {
         );
         let confirm = rig.at(20, Some(&subagent), None);
         assert_eq!(confirm.keys, Some(&b"\x0b"[..]));
+
+        // A subagent cue mentioning a file alongside a dangerous command must hit the
+        // Command hard floor and escalate immediately rather than calling a judge.
+        let mut danger_rig = Rig::new(ApprovalMode::Auto);
+        let mut danger = request("subagent-1 needs approval for edit file then rm -rf ~", 0);
+        danger.kind = ApprovalKind::Edit;
+        danger.shortcut = Some(b"\x0b");
+        let esc = danger_rig.at(0, Some(&danger), None);
+        assert!(esc.judge.is_none());
+        assert_eq!(esc.records[1].state, ApprovalState::Escalated);
+    }
+
+    #[test]
+    fn approvals_extra_fields_are_honored_and_noted_by_seeding() {
+        use vapor_core::settings::{TodayApprovals, TodayConfig, from_today};
+        let json = r#"{
+            "mode": "auto",
+            "fast_allow": false,
+            "local_ml": false,
+            "elevated_judges": [{"provider": "claude", "model": "opus"}]
+        }"#;
+        let (settings, problems) = ApprovalSettings::resolve(Some(Ok(json)), None);
+        assert!(problems.is_empty(), "{problems:?}");
+        assert!(!settings.fast_allow);
+        assert!(!settings.judges.local_ml);
+        assert_eq!(settings.judges.elevated_judges.len(), 1);
+        assert_eq!(settings.judges.elevated_judges[0].model, "opus");
+
+        let parsed: TodayApprovals = serde_json::from_str(json).unwrap();
+        let seeded = from_today(&TodayConfig {
+            approvals: Some(Ok(&parsed)),
+            ..TodayConfig::default()
+        });
+        let fields: Vec<&str> = seeded.notes.iter().map(|n| n.field.as_str()).collect();
+        assert!(fields.contains(&"fast_allow"), "{fields:?}");
+        assert!(fields.contains(&"local_ml"), "{fields:?}");
+        assert!(fields.contains(&"elevated_judges"), "{fields:?}");
     }
 }

@@ -243,6 +243,27 @@ pub fn from_today(today: &TodayConfig<'_>) -> Seeded {
             if !judge.is_empty() {
                 approvals.insert("judge".into(), Value::Object(judge));
             }
+            if file.elevated_judges.is_some() {
+                note(
+                    "approvals",
+                    "elevated_judges",
+                    "elevated_judges is read directly from approvals.json and is not seeded into the global settings layer".into(),
+                );
+            }
+            if file.fast_allow.is_some() {
+                note(
+                    "approvals",
+                    "fast_allow",
+                    "fast_allow is read directly from approvals.json and is not seeded into the global settings layer".into(),
+                );
+            }
+            if file.local_ml.is_some() {
+                note(
+                    "approvals",
+                    "local_ml",
+                    "local_ml is read directly from approvals.json and is not seeded into the global settings layer".into(),
+                );
+            }
         }
     }
     if !approvals.is_empty() {

@@ -142,9 +142,9 @@ pub(crate) fn command_approval(lines: &[String]) -> bool {
     let [body @ .., hint, footer] = &rows[from..] else {
         return false;
     };
-    if !hint_starts_with_clauses(hint, &["↑/↓ navigate", "tab amend"])
-        || strip_prefix_norm_words(footer, "esc to cancel").is_none()
-    {
+    let footer_ok = strip_prefix_norm_words(footer, "esc to cancel").is_some()
+        || (strip_prefix_norm_words(footer, "? for shortcuts").is_none() && model_footer(footer));
+    if !hint_starts_with_clauses(hint, &["↑/↓ navigate", "tab amend"]) || !footer_ok {
         return false;
     }
     let Some(question) = body
@@ -208,17 +208,18 @@ pub(crate) fn subagent_approval_cue(lines: &[String]) -> Option<&str> {
         return None;
     }
     let footer = *rows.last()?;
+    let working = strip_prefix_norm_words(footer, "esc to cancel").is_some();
     let has_client_footer = strip_prefix_norm_words(footer, "? for shortcuts").is_some()
-        || strip_prefix_norm_words(footer, "esc to cancel").is_some()
-        || model_footer(footer)
-        || contains_ctrl_k(footer);
+        || working
+        || model_footer(footer);
     if !has_client_footer {
         return None;
     }
+    // Require a composer bottom rule so ordinary terminal scrollback cannot pose as the
+    // Antigravity status chrome.
+    let bottom_rule = rows.iter().rposition(|row| rule(row))?;
     // 1. Check rows below the bottom composer rule (footer / status bar).
-    let bottom_rule = rows.iter().rposition(|row| rule(row));
-    let footer_start = bottom_rule.map_or_else(|| rows.len().saturating_sub(6), |r| r + 1);
-    let footer_region = &rows[footer_start..];
+    let footer_region = &rows[bottom_rule + 1..];
     if footer_region.iter().any(|row| contains_ctrl_k(row))
         && let Some(cue) = footer_region
             .iter()
@@ -227,21 +228,19 @@ pub(crate) fn subagent_approval_cue(lines: &[String]) -> Option<&str> {
     {
         return Some(cue);
     }
-    // 2. Check the active tray block immediately above the composer's top rule (at most
-    // 2 rows), skipping anything typed inside the composer itself. Only matches when the
-    // tray row (or footer) explicitly pairs `ctrl+k` with an approval cue.
-    if let Some(bottom) = bottom_rule
-        && let Some(top) = rows[..bottom].iter().rposition(|row| rule(row))
+    // 2. Check the dedicated tray immediately above a verified composer box (`> ...`),
+    // only while Antigravity is actively running (`esc to cancel`) and only when the cue
+    // row itself pairs `ctrl+k` with an approval cue (never matching prose in scrollback).
+    if working
+        && let Some(top) = rows[..bottom_rule].iter().rposition(|row| rule(row))
+        && rows.get(top + 1).is_some_and(|row| row.starts_with('>'))
     {
         let tray_start = top.saturating_sub(2);
         let tray = &rows[tray_start..top];
-        let has_ctrl_k = tray.iter().any(|row| contains_ctrl_k(row))
-            || footer_region.iter().any(|row| contains_ctrl_k(row));
-        if has_ctrl_k
-            && let Some(cue) = tray
-                .iter()
-                .copied()
-                .find(|row| is_subagent_approval_text(row))
+        if let Some(cue) = tray
+            .iter()
+            .copied()
+            .find(|row| has_inline_ctrl_k_cue(row) && is_subagent_approval_text(row))
         {
             return Some(cue);
         }
@@ -251,6 +250,18 @@ pub(crate) fn subagent_approval_cue(lines: &[String]) -> Option<&str> {
 
 fn contains_ctrl_k(row: &str) -> bool {
     crate::rows::contains_ci(row, "ctrl+k") || crate::rows::contains_ci(row, "ctrl-k")
+}
+
+fn has_inline_ctrl_k_cue(row: &str) -> bool {
+    use crate::rows::contains_ci;
+    contains_ci(row, "· ctrl+k")
+        || contains_ci(row, "· ctrl-k")
+        || contains_ci(row, "ctrl+k approve")
+        || contains_ci(row, "ctrl-k approve")
+        || contains_ci(row, "ctrl+k review")
+        || contains_ci(row, "ctrl-k review")
+        || contains_ci(row, "ctrl+k to approve")
+        || contains_ci(row, "ctrl-k to approve")
 }
 
 fn is_subagent_approval_text(row: &str) -> bool {
@@ -521,6 +532,36 @@ mod tests {
             FOOTER,
         ]);
         assert_eq!(subagent_approval_cue(&in_scrollback), None);
+
+        // Prose immediately above the composer without an inline ctrl+k cue must not
+        // trigger even if the footer mentions ctrl+k or esc to cancel.
+        let prose_above_composer = screen(&[
+            "The subagent needs approval before merging the PR.",
+            RULE,
+            ">",
+            RULE,
+            "esc to cancel · ctrl+k shortcuts      auto · Gemini 4 Carbon · medium",
+        ]);
+        assert_eq!(subagent_approval_cue(&prose_above_composer), None);
+
+        // Without a composer bottom rule and genuine Antigravity footer, plain output
+        // mentioning ctrl+k must never match.
+        let plain_output = screen(&[
+            "subagent-1 needs approval for cargo test · ctrl+k approve",
+            "press ctrl+k to continue",
+        ]);
+        assert_eq!(subagent_approval_cue(&plain_output), None);
+
+        // Idle composer (`? for shortcuts`, not working) must not fire on text above
+        // the top rule.
+        let idle_above = screen(&[
+            "  subagent-1 needs approval for cargo test · ctrl+k approve",
+            RULE,
+            ">",
+            RULE,
+            FOOTER,
+        ]);
+        assert_eq!(subagent_approval_cue(&idle_above), None);
     }
 
     #[test]

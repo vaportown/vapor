@@ -11,6 +11,22 @@ use std::io;
 use std::path::Path;
 use std::time::Duration;
 
+const MAX_HEADER_BYTES: usize = 16 * 1024;
+
+fn validate_path(path: &str) -> io::Result<()> {
+    if !path.starts_with('/')
+        || path
+            .bytes()
+            .any(|b| b <= b' ' || b == 0x7f || b == b'\r' || b == b'\n')
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid HTTP request path",
+        ));
+    }
+    Ok(())
+}
+
 /// Sends `POST <path>` with `Content-Type: application/json` and `body` to the local Unix
 /// domain socket at `socket`, returning `(http_status, response_body)` capped at
 /// `max_bytes`.
@@ -24,11 +40,25 @@ pub fn post_json(
 ) -> io::Result<(u16, Vec<u8>)> {
     use std::io::{Read as _, Write as _};
     use std::os::unix::net::UnixStream;
+    use std::time::Instant;
+
+    validate_path(path)?;
+    let deadline = Instant::now() + timeout;
+    let remaining_or_timeout = || -> io::Result<Duration> {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "HTTP request timed out",
+            ))
+        } else {
+            Ok(rem)
+        }
+    };
 
     let mut stream = UnixStream::connect(socket)?;
-    stream.set_read_timeout(Some(timeout))?;
-    stream.set_write_timeout(Some(timeout))?;
-
+    let rem = remaining_or_timeout()?;
+    stream.set_write_timeout(Some(rem))?;
     let header = format!(
         "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
@@ -37,43 +67,87 @@ pub fn post_json(
     stream.write_all(body)?;
     stream.flush()?;
 
-    let limit = max_bytes.saturating_add(16 * 1024);
     let mut raw = Vec::new();
+    let mut parsed_head: Option<ParsedHead> = None;
     let mut buf = [0u8; 4096];
+    let max_wire = max_bytes
+        .saturating_add(MAX_HEADER_BYTES)
+        .saturating_add(4096);
+
     loop {
+        if let Some(head) = parsed_head {
+            let body_raw = &raw[head.body_offset..];
+            if head.chunked {
+                if let Some(decoded) = try_decode_chunked(body_raw, max_bytes)? {
+                    return Ok((head.status, decoded));
+                }
+            } else if let Some(cl) = head.content_length {
+                if body_raw.len() >= cl {
+                    return Ok((head.status, body_raw[..cl].to_vec()));
+                }
+            } else if body_raw.len() > max_bytes {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "HTTP response exceeds size limit",
+                ));
+            }
+        } else if let Some(sep) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+            let head = parse_http_head(&raw[..sep], sep + 4, max_bytes)?;
+            parsed_head = Some(head);
+            continue;
+        } else if raw.len() > MAX_HEADER_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "HTTP response header exceeds size limit",
+            ));
+        }
+
+        if raw.len() > max_wire {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "HTTP response exceeds size limit",
+            ));
+        }
+
+        let rem = remaining_or_timeout()?;
+        stream.set_read_timeout(Some(rem))?;
         match stream.read(&mut buf) {
             Ok(0) => break,
-            Ok(n) => {
-                let take = n.min(limit.saturating_sub(raw.len()));
-                raw.extend_from_slice(&buf[..take]);
-                if raw.len() >= limit {
-                    break;
-                }
-            }
+            Ok(n) => raw.extend_from_slice(&buf[..n]),
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(e),
         }
     }
+
     parse_http_response(&raw, max_bytes)
 }
 
 #[cfg(not(unix))]
 pub fn post_json(
     _socket: &Path,
-    _path: &str,
+    path: &str,
     _body: &[u8],
     _timeout: Duration,
     _max_bytes: usize,
 ) -> io::Result<(u16, Vec<u8>)> {
+    validate_path(path)?;
     Err(crate::unsupported("local Unix socket HTTP"))
 }
 
-fn parse_http_response(raw: &[u8], max_bytes: usize) -> io::Result<(u16, Vec<u8>)> {
-    let sep = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "malformed HTTP response"))?;
-    let head = std::str::from_utf8(&raw[..sep])
+#[derive(Clone, Copy)]
+struct ParsedHead {
+    status: u16,
+    chunked: bool,
+    content_length: Option<usize>,
+    body_offset: usize,
+}
+
+fn parse_http_head(
+    head_bytes: &[u8],
+    body_offset: usize,
+    max_bytes: usize,
+) -> io::Result<ParsedHead> {
+    let head = std::str::from_utf8(head_bytes)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-UTF-8 HTTP header"))?;
     let status = head
         .lines()
@@ -91,54 +165,120 @@ fn parse_http_response(raw: &[u8], max_bytes: usize) -> io::Result<(u16, Vec<u8>
             {
                 chunked = true;
             } else if name.eq_ignore_ascii_case("content-length") {
-                content_length = value.trim().parse::<usize>().ok();
+                let parsed = value.trim().parse::<usize>().map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidData, "malformed Content-Length")
+                })?;
+                if let Some(prev) = content_length
+                    && prev != parsed
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "conflicting Content-Length headers",
+                    ));
+                }
+                content_length = Some(parsed);
             }
         }
     }
-    let body_raw = &raw[sep + 4..];
-    let body = if chunked {
-        decode_chunked(body_raw, max_bytes)?
-    } else {
-        let len = content_length
-            .map_or(body_raw.len(), |n| n.min(body_raw.len()))
-            .min(max_bytes);
-        body_raw[..len].to_vec()
-    };
-    Ok((status, body))
+    if !chunked && content_length.is_some_and(|cl| cl > max_bytes) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "HTTP response exceeds size limit",
+        ));
+    }
+    Ok(ParsedHead {
+        status,
+        chunked,
+        content_length,
+        body_offset,
+    })
 }
 
-fn decode_chunked(mut input: &[u8], max_bytes: usize) -> io::Result<Vec<u8>> {
+fn parse_http_response(raw: &[u8], max_bytes: usize) -> io::Result<(u16, Vec<u8>)> {
+    let sep = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "malformed HTTP response"))?;
+    let head = parse_http_head(&raw[..sep], sep + 4, max_bytes)?;
+    let body_raw = &raw[head.body_offset..];
+    let body = if head.chunked {
+        try_decode_chunked(body_raw, max_bytes)?.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "incomplete chunked HTTP response",
+            )
+        })?
+    } else if let Some(cl) = head.content_length {
+        if body_raw.len() < cl {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "truncated HTTP response body",
+            ));
+        }
+        body_raw[..cl].to_vec()
+    } else {
+        if body_raw.len() > max_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "HTTP response exceeds size limit",
+            ));
+        }
+        body_raw.to_vec()
+    };
+    Ok((head.status, body))
+}
+
+/// Decodes a chunked HTTP/1.1 body incrementally.
+///
+/// - `Ok(Some(bytes))`: complete chunked body (terminated by `0\r\n` + trailer end).
+/// - `Ok(None)`: well-formed prefix, waiting for more bytes.
+/// - `Err(_)`: malformed chunk framing or decoded body exceeded `max_bytes`.
+fn try_decode_chunked(mut input: &[u8], max_bytes: usize) -> io::Result<Option<Vec<u8>>> {
     let mut out = Vec::new();
-    while let Some(crlf) = input.windows(2).position(|w| w == b"\r\n") {
+    loop {
+        let Some(crlf) = input.windows(2).position(|w| w == b"\r\n") else {
+            return Ok(None);
+        };
         let size_str = std::str::from_utf8(&input[..crlf])
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid chunk header"))?
             .split(';')
             .next()
             .unwrap_or_default()
             .trim();
+        if size_str.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "empty chunk size",
+            ));
+        }
         let size = usize::from_str_radix(size_str, 16)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid chunk size"))?;
         input = &input[crlf + 2..];
         if size == 0 {
-            break;
+            // Final CRLF (or trailers ending in `\r\n\r\n`).
+            if input.starts_with(b"\r\n") || input.windows(4).any(|w| w == b"\r\n\r\n") {
+                return Ok(Some(out));
+            }
+            return Ok(None);
         }
-        if input.len() < size {
+        if out.len().saturating_add(size) > max_bytes {
             return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "truncated HTTP chunk",
+                io::ErrorKind::InvalidData,
+                "chunked HTTP response exceeds size limit",
             ));
         }
-        let take = size.min(max_bytes.saturating_sub(out.len()));
-        out.extend_from_slice(&input[..take]);
-        input = &input[size..];
-        if let Some(rest) = input.strip_prefix(b"\r\n") {
-            input = rest;
+        if input.len() < size + 2 {
+            return Ok(None);
         }
-        if out.len() >= max_bytes {
-            break;
+        if &input[size..size + 2] != b"\r\n" {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "missing CRLF after HTTP chunk",
+            ));
         }
+        out.extend_from_slice(&input[..size]);
+        input = &input[size + 2..];
     }
-    Ok(out)
 }
 
 #[cfg(test)]
@@ -146,7 +286,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_fixed_and_chunked_http_responses() {
+    fn validates_request_paths() {
+        assert!(validate_path("/v1/ml/decide").is_ok());
+        for bad in [
+            "",
+            "v1/ml/decide",
+            "/v1/ml\r\nInjected: 1",
+            "/v1/ml\nInjected: 1",
+            "/v1/ml decide",
+        ] {
+            assert_eq!(
+                validate_path(bad).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput,
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parses_fixed_and_chunked_http_responses_and_rejects_truncation_or_overflow() {
         let (status, body) = parse_http_response(
             b"HTTP/1.1 200 OK\r\nContent-Length: 13\r\n\r\n{\"ok\":true}!!",
             1024,
@@ -162,19 +320,72 @@ mod tests {
         .unwrap();
         assert_eq!(status, 200);
         assert_eq!(body, b"{\"a\":1}");
+
+        // Malformed Content-Length rejected.
+        assert_eq!(
+            parse_http_response(b"HTTP/1.1 200 OK\r\nContent-Length: nope\r\n\r\nhi", 1024)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        // Content-Length exceeding max_bytes rejected.
+        assert_eq!(
+            parse_http_response(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nhi", 16)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        // Truncated fixed-length body rejected.
+        assert_eq!(
+            parse_http_response(b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\nshort", 1024)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+
+        // Incomplete chunked stream (missing terminating 0\r\n\r\n) rejected.
+        assert_eq!(
+            parse_http_response(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\n{\"a\":\r\n",
+                1024,
+            )
+            .unwrap_err()
+            .kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+
+        // Oversized chunked stream rejected.
+        assert_eq!(
+            parse_http_response(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\n12345\r\n5\r\n67890\r\n0\r\n\r\n",
+                8,
+            )
+            .unwrap_err()
+            .kind(),
+            io::ErrorKind::InvalidData
+        );
     }
 
     #[cfg(unix)]
     #[test]
-    fn post_json_round_trips_over_unix_socket() {
+    fn post_json_returns_immediately_on_keep_alive_unix_socket() {
         use std::io::{Read as _, Write as _};
         use std::os::unix::net::UnixListener;
+        use std::sync::mpsc;
+        use std::time::Instant;
 
-        let dir = std::env::temp_dir().join(format!("vapor-os-uhttp-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "vapor-os-uhttp-{}-{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let sock = dir.join("ml.sock");
         let listener = UnixListener::bind(&sock).unwrap();
+        let (done_tx, done_rx) = mpsc::channel::<()>();
         let server = std::thread::spawn(move || {
             if let Ok((mut conn, _)) = listener.accept() {
                 let _ = conn.set_read_timeout(Some(Duration::from_secs(2)));
@@ -183,25 +394,35 @@ mod tests {
                 let req = String::from_utf8_lossy(&buf[..n]);
                 assert!(req.starts_with("POST /v1/ml/decide HTTP/1.1\r\n"));
                 let resp = b"{\"selected\":\"approve\"}";
+                // Keep-alive: do NOT close the socket until the client finishes.
                 let wire = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
                     resp.len()
                 );
                 let _ = conn.write_all(wire.as_bytes());
                 let _ = conn.write_all(resp);
+                let _ = conn.flush();
+                let _ = done_rx.recv_timeout(Duration::from_secs(3));
             }
         });
-        let (status, body) = post_json(
+        let started = Instant::now();
+        let result = post_json(
             &sock,
             "/v1/ml/decide",
             br#"{"task_kind":"approval"}"#,
-            Duration::from_secs(2),
+            Duration::from_secs(3),
             4096,
-        )
-        .unwrap();
+        );
+        let elapsed = started.elapsed();
+        let _ = done_tx.send(());
+        let (status, body) = result.unwrap();
         server.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(status, 200);
         assert_eq!(body, br#"{"selected":"approve"}"#);
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "keep-alive response should not wait for timeout: {elapsed:?}"
+        );
     }
 }
