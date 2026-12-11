@@ -115,6 +115,14 @@ fn options(args: &[String]) -> &[String] {
     &args[..end]
 }
 
+/// Whether a Claude command line chooses the model (`--model <name>` or `--model=<name>`
+/// before `--`). Without one the client uses its own default.
+pub fn picks_model(args: &[String]) -> bool {
+    options(args)
+        .iter()
+        .any(|a| a == "--model" || a.starts_with("--model="))
+}
+
 /// The conversation a Claude command line resumes by id (`--resume <id>`, `-r <id>` or
 /// `--resume=<id>` before `--`), with the index of the argument that holds the id. `None`
 /// for `--fork-session`, which continues under a new id, and for a resume without an id.
@@ -665,6 +673,124 @@ pub fn place_conversation(
     })
 }
 
+/// Background work a Claude client started: a shell (`Bash` with `run_in_background`) or an
+/// agent (`Agent`), by the id the client gave it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackgroundWork {
+    pub agent: bool,
+    pub id: String,
+}
+
+/// The most background work a handoff names.
+const MAX_BACKGROUND: usize = 20;
+
+/// Background shells and agents a Claude transcript started that had not finished by its
+/// end: each launch the client confirmed (`"status":"async_launched"`) with no later
+/// `<task-notification>` that says it completed, failed, or was stopped. The next
+/// client gets the IDs so it can check what happened before restarting or resuming.
+/// Reads only the tool calls' kind and ids.
+pub fn interrupted_background(jsonl: &str) -> Vec<BackgroundWork> {
+    let mut asked: std::collections::HashMap<String, bool> = Default::default();
+    let mut started: Vec<BackgroundWork> = Vec::new();
+    let mut ended: std::collections::HashSet<String> = Default::default();
+    for record in jsonl
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+    {
+        let content = &record["message"]["content"];
+        let mut texts: Vec<&str> = content.as_str().into_iter().collect();
+        for block in content.as_array().into_iter().flatten() {
+            match block["type"].as_str() {
+                Some("tool_use") => {
+                    let input = &block["input"];
+                    let name = block["name"].as_str().unwrap_or_default();
+                    let agent = matches!(name, "Agent" | "Task");
+                    if (agent || (name == "Bash" && input["run_in_background"] == true))
+                        && let Some(id) = block["id"].as_str()
+                    {
+                        asked.insert(id.to_owned(), agent);
+                    }
+                }
+                Some("tool_result") => {
+                    let result = &record["toolUseResult"];
+                    let launched = result["agentId"]
+                        .as_str()
+                        .filter(|_| result["status"] == "async_launched")
+                        .or_else(|| result["backgroundTaskId"].as_str());
+                    if let (Some(work), Some(call)) = (
+                        launched,
+                        block["tool_use_id"]
+                            .as_str()
+                            .and_then(|call| asked.get(call)),
+                    ) {
+                        started.push(BackgroundWork {
+                            agent: *call,
+                            id: work.to_owned(),
+                        });
+                    }
+                }
+                Some("text") => texts.extend(block["text"].as_str()),
+                _ => {}
+            }
+        }
+        for text in texts {
+            for note in text.split("<task-notification>").skip(1) {
+                let field = |tag: &str| {
+                    note.split_once(&format!("<{tag}>"))
+                        .and_then(|(_, rest)| rest.split_once(&format!("</{tag}>")))
+                        .map(|(value, _)| value.trim())
+                };
+                if let (Some(id), Some(status)) = (field("task-id"), field("status"))
+                    && matches!(status, "completed" | "failed" | "killed" | "stopped")
+                {
+                    ended.insert(id.to_owned());
+                }
+            }
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    started.retain(|work| !ended.contains(&work.id) && seen.insert(work.id.clone()));
+    let skip = started.len().saturating_sub(MAX_BACKGROUND);
+    started.drain(..skip);
+    started
+}
+
+/// What the next client is told about background work the replaced one ran, if any ran.
+pub fn background_note(work: &[BackgroundWork]) -> Option<String> {
+    let list = |agent| {
+        work.iter()
+            .filter(|w| {
+                w.agent == agent
+                    && !w.id.is_empty()
+                    && w.id.len() <= 64
+                    && w.id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            })
+            .map(|w| format!("`{}`", w.id))
+            .collect::<Vec<_>>()
+    };
+    let (agents, shells) = (list(true), list(false));
+    if agents.is_empty() && shells.is_empty() {
+        return None;
+    }
+    let mut note =
+        String::from("The previous client recorded background work without a completion result.");
+    if !shells.is_empty() {
+        note.push_str(&format!(
+            " Background shells: {}. Check whether each is still running or finished before restarting it.",
+            shells.join(", ")
+        ));
+    }
+    if !agents.is_empty() {
+        note.push_str(&format!(
+            " Background agents: {}. Check what each finished before resuming it with SendMessage, where available.",
+            agents.join(", ")
+        ));
+    }
+    Some(note)
+}
+
 /// The folders beside a conversation's transcript that the conversation refers to by
 /// name: its background agents' transcripts and the large tool outputs Claude Code kept
 /// out of the transcript.
@@ -948,6 +1074,7 @@ impl ProviderAdapter for ClaudeAdapter {
         let mut watermark = None;
         let mut staged_transcript_path = None;
         let mut recent_turns = Vec::new();
+        let mut background = None;
 
         if let Some(config_dir) = source_account
             .config_dir
@@ -961,6 +1088,7 @@ impl ProviderAdapter for ClaudeAdapter {
 
             if let Ok(raw) = fs::read_to_string(&src_transcript) {
                 recent_turns = extract_public_turns(&raw, MAX_RECENT_TURNS);
+                background = background_note(&interrupted_background(&raw));
             }
 
             if let Some(file_name) = src_transcript.file_name() {
@@ -980,12 +1108,19 @@ impl ProviderAdapter for ClaudeAdapter {
             .find(|t| t.role == "user")
             .map(|t| t.text.clone());
 
-        let extra_note = staged_transcript_path.as_ref().map(|staged| {
-            format!(
-                "Staged Claude transcript available at {}.",
-                vapor_core::typed_input::quote_path(staged)
-            )
-        });
+        let extra_note = [
+            staged_transcript_path.as_ref().map(|staged| {
+                format!(
+                    "Staged Claude transcript available at {}.",
+                    vapor_core::typed_input::quote_path(staged)
+                )
+            }),
+            background,
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>();
+        let extra_note = (!extra_note.is_empty()).then(|| extra_note.join(" "));
 
         let continuation_prompt =
             build_continuation_prompt(cwd, &handoff_path, extra_note.as_deref());
@@ -1068,6 +1203,67 @@ mod tests {
         fs::remove_file(&path).unwrap();
         vapor_os::update::symlink(&outside.join(filename), &path).unwrap();
         assert!(found.recorded_cwd().is_err());
+    }
+
+    #[test]
+    fn background_work_still_running_is_named_for_the_next_client() {
+        // Regression: a switch stopped the client's background shells and agents, and the
+        // next client was not told, so the work they did was silently dropped.
+        let lines = [
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_a","name":"Agent","input":{"description":"Review the parser","prompt":"x","run_in_background":true}}]}}"#,
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_a","content":"launched"}]},"toolUseResult":{"status":"async_launched","agentId":"a1b2"}}"#,
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_b","name":"Agent","input":{"description":"Done already","prompt":"y"}}]}}"#,
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_b","content":"launched"}]},"toolUseResult":{"status":"async_launched","agentId":"c3d4"}}"#,
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_c","name":"Bash","input":{"command":"cargo test --workspace\n  --all","run_in_background":true}}]}}"#,
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_c","content":"running"}]},"toolUseResult":{"backgroundTaskId":"bash_9"}}"#,
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_d","name":"Bash","input":{"command":"ls"}}]}}"#,
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_d","content":"file"}]},"toolUseResult":{"stdout":"file"}}"#,
+            r#"{"type":"user","message":{"content":"<task-notification>\n<task-id>c3d4</task-id>\n<status>completed</status>\n</task-notification>"}}"#,
+            "not json",
+        ]
+        .join("\n");
+        let work = interrupted_background(&lines);
+        assert_eq!(
+            work,
+            [
+                BackgroundWork {
+                    agent: true,
+                    id: "a1b2".into(),
+                },
+                BackgroundWork {
+                    agent: false,
+                    id: "bash_9".into(),
+                },
+            ]
+        );
+        let note = background_note(&work).unwrap();
+        assert!(note.contains("`bash_9`"), "{note}");
+        assert!(note.contains("`a1b2`"), "{note}");
+        assert!(!note.contains("cargo test"), "{note}");
+        assert!(!note.contains("Review the parser"), "{note}");
+        assert!(note.contains("SendMessage"), "{note}");
+        assert!(
+            background_note(&[BackgroundWork {
+                agent: false,
+                id: "bash_1\x1b[201~".into(),
+            }])
+            .is_none()
+        );
+        assert!(!note.contains("c3d4"), "{note}");
+        assert_eq!(background_note(&[]), None);
+        assert!(interrupted_background("").is_empty());
+    }
+
+    #[test]
+    fn a_command_line_picks_the_model_only_with_its_model_option() {
+        // Regression: a session resumed by id was routed as if it chose its model, so a
+        // login whose default model was at its limit was picked first.
+        let id = "0f8e6c1a-1111-4222-8333-444455556666";
+        assert!(!picks_model(&args(&["--resume", id])));
+        assert!(!picks_model(&args(&[])));
+        assert!(!picks_model(&args(&["--", "--model", "opus"])));
+        assert!(picks_model(&args(&["--resume", id, "--model", "opus"])));
+        assert!(picks_model(&args(&["--model=opus"])));
     }
 
     #[test]
