@@ -93,7 +93,12 @@ pub fn project_labels<'a>(
     for original in names.collect::<BTreeSet<_>>() {
         let name = original
             .chars()
-            .filter(|c| !c.is_control())
+            // Keep the text's intrinsic direction and joined graphemes. Explicit
+            // bidi controls can instead reorder other text in the session row.
+            .filter(|c| {
+                !c.is_control()
+                    && !matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+            })
             .collect::<String>()
             .trim()
             .to_lowercase();
@@ -199,6 +204,14 @@ mod tests {
             "{labels:?}"
         );
         assert!(labels.values().all(|label| label.width() <= 12));
+    }
+
+    #[test]
+    fn embedded_direction_controls_do_not_change_neighboring_session_labels() {
+        let name = "عَرَبِيّ\u{061c}\u{200e}\u{200f}-\u{202a}\u{202b}\u{202c}\u{202d}\u{202e}API\u{2066}\u{2067}\u{2068}\u{2069}-👩‍💻";
+        let labels = project_labels([name, "Neighbor"].into_iter(), 32);
+        assert_eq!(labels[name], "عَرَبِيّ-api-👩‍💻");
+        assert_eq!(labels["Neighbor"], "neighbor");
     }
 
     #[test]
