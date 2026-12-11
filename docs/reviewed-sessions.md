@@ -27,3 +27,5 @@ To withdraw one row, send its `row_id` to `vapor sessions view forget desk.json 
 `vapor sessions view open desk.json --layout table.json` accepts the version-one Vapor UI Sessions document. Start with the [shipped layout](../specs/ui/sessions-view.json). A package may choose a title, rename or reorder columns, and display any combination of the authorized name, status and project fields. The terminal also accepts the effective document exported from a personal Vapor UI edition. It validates the whole document before opening the reader. Omit `--layout` to restore the shipped table.
 
 The local reader opens a scoped socket. A host with only scoped HTTP support supplies timed snapshots. A host that offers neither reports the view unavailable. Each page contains at most 50 reviewed rows, with 256 per view. Terminal and native clients keep one current page per mounted view. The host rechecks the grant when locating a saved reference.
+
+A reviewed local Mission can also contribute to a [Fuel chart](reviewed-fuel.md). The person selects the sources and interval independently.
