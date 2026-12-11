@@ -11,6 +11,7 @@ use crate::trail::revisions::{SourceRevision, pipe, verify};
 use crate::{events_v2::Guard, state::DaemonState};
 use axum::{
     Extension, Json,
+    body::Bytes,
     extract::{Query, State},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
@@ -176,24 +177,58 @@ async fn lane(path: PathBuf, host: String, sid: String) -> Result<Option<Lane>, 
     .map_err(|_| ())?
 }
 
-async fn project(bin: &Path, sid: &str, lane: &Lane, expand: Option<u32>) -> Option<Reader> {
+/// Only a supplied, revision-bound digest lane has a witness today. Indexed
+/// activity is computed inside Trail's own SQLite read transaction; the existing
+/// protocol returns no snapshot identity for it. It gets an independent read.
+fn witness(
+    query: &ChapterQuery,
+    binding: &(ChapterBinding, String),
+    lane: &Lane,
+) -> Option<[u8; 32]> {
+    let first = query.expand?;
+    let input = lane.input.as_ref()?;
+    if lane.key.is_empty() {
+        return None;
+    }
+    let mut hash = Sha256::new();
+    serde_json::to_writer(
+        &mut hash,
+        &(
+            &query.host_id,
+            &query.task_id,
+            &query.session_id,
+            &binding.0.provider,
+            &binding.0.wrapper,
+            &binding.0.native,
+            &binding.1,
+            first,
+            lane.exclusions,
+            &lane.key,
+        ),
+    )
+    .ok()?;
+    // The exact bounded input also binds the digest revision, headings and text.
+    hash.update(input);
+    Some(hash.finalize().into())
+}
+
+async fn project(
+    bin: PathBuf,
+    sid: String,
+    input: Option<Vec<u8>>,
+    expand: Option<u32>,
+) -> Option<Bytes> {
     let mut cmd = tokio::process::Command::new(bin);
-    cmd.args(["chapters", "--from-session", sid]);
-    if lane.input.is_some() {
+    cmd.args(["chapters", "--from-session", &sid]);
+    if input.is_some() {
         cmd.arg("--verify-digests");
     }
     if let Some(n) = expand {
         cmd.args(["--expand", &n.to_string()]);
     }
-    let data = pipe(cmd, lane.input.as_deref(), MAX_BYTES).await?;
-    let reader = serde_json::from_slice::<Reader>(&data).ok()?;
-    (reader.source
-        == if lane.input.is_some() {
-            "supplied_digests"
-        } else {
-            "indexed_activity"
-        })
-    .then_some(reader)
+    pipe(cmd, input.as_deref(), MAX_BYTES)
+        .await
+        .map(Bytes::from)
 }
 
 fn unavailable(reason: &str) -> Response {
@@ -257,8 +292,11 @@ pub(super) async fn read(
     if query.completion_only {
         return completion::read(&state, query, &selected, dir).await;
     }
+    let Some(caller) = state.chapter_reads().admit() else {
+        return unavailable("reader_busy");
+    };
     let read_lane = || lane(dir.clone(), query.host_id.clone(), selected.1.clone());
-    let snapshot = match read_lane().await {
+    let mut snapshot = match read_lane().await {
         Ok(Some(v)) => v,
         Ok(None) => return unavailable("withheld"),
         Err(()) => return unavailable("host_unavailable"),
@@ -266,7 +304,23 @@ pub(super) async fn read(
     let Some(bin) = crate::trail::executable() else {
         return unavailable("reader_unavailable");
     };
-    let Some(mut reader) = project(&bin, &selected.1, &snapshot, query.expand).await else {
+    let key = witness(&query, &selected, &snapshot);
+    let expected = if snapshot.input.is_some() {
+        "supplied_digests"
+    } else {
+        "indexed_activity"
+    };
+    let read = project(
+        bin.clone(),
+        selected.1.clone(),
+        snapshot.input.take(),
+        query.expand,
+    );
+    let Some(mut reader) = caller.read(key, read).await.and_then(|bytes| {
+        serde_json::from_slice::<Reader>(&bytes)
+            .ok()
+            .filter(|reader| reader.source == expected)
+    }) else {
         return unavailable("source_unavailable");
     };
     if snapshot.exclusions {
@@ -293,9 +347,17 @@ pub(super) async fn read(
     if !matches!(binding(&state,&query).await,Ok(Some(ref now)) if now==&selected) {
         return unavailable("scope_changed");
     }
-    if !matches!(read_lane().await,Ok(Some(ref now)) if now.key==snapshot.key && now.exclusions==snapshot.exclusions)
+    let Ok(Some(current)) = read_lane().await else {
+        return unavailable("scope_changed");
+    };
+    if current.key != snapshot.key
+        || current.exclusions != snapshot.exclusions
+        || witness(&query, &selected, &current) != key
     {
         return unavailable("scope_changed");
+    }
+    if let Some(denied) = refusal(&state, &guard, &headers, peer) {
+        return denied;
     }
     let report = Report {
         state: "ready",
@@ -332,6 +394,73 @@ mod tests {
     use vapor_core::RoutingPolicy;
     use vapor_proto::LeaseToken;
     use vapor_providers::mission_receipts::{self, Source};
+
+    #[test]
+    fn expansion_witness_binds_exact_task_source_revision_and_input() {
+        let mut query = ChapterQuery {
+            host_id: "host".into(),
+            task_id: "task".into(),
+            session_id: Some("observed".into()),
+            expand: Some(1),
+            completion_only: false,
+        };
+        let mut selected = (
+            ChapterBinding {
+                provider: "claude".into(),
+                wrapper: Some("observed".into()),
+                native: Some("native".into()),
+            },
+            "trail".into(),
+        );
+        let mut lane = Lane {
+            key: vec![SourceRevision {
+                exchange_id: "turn".into(),
+                expected_revision: "source".into(),
+                digest_revision: 1,
+            }],
+            exclusions: false,
+            input: Some(b"one".to_vec()),
+        };
+        let original = witness(&query, &selected, &lane).unwrap();
+        for changed in [
+            ChapterQuery {
+                host_id: "other".into(),
+                ..query.clone()
+            },
+            ChapterQuery {
+                task_id: "other".into(),
+                ..query.clone()
+            },
+        ] {
+            assert_ne!(Some(original), witness(&changed, &selected, &lane));
+        }
+        query.session_id = None;
+        assert_ne!(Some(original), witness(&query, &selected, &lane));
+        query.session_id = Some("observed".into());
+        selected.0.wrapper = None;
+        assert_ne!(Some(original), witness(&query, &selected, &lane));
+        selected.0.wrapper = query.session_id.clone();
+        selected.1.push('x');
+        assert_ne!(Some(original), witness(&query, &selected, &lane));
+        selected.1.pop();
+        lane.exclusions = true;
+        assert_ne!(Some(original), witness(&query, &selected, &lane));
+        lane.exclusions = false;
+        lane.key[0].expected_revision.push('x');
+        assert_ne!(Some(original), witness(&query, &selected, &lane));
+        lane.key[0].expected_revision.pop();
+        lane.input = Some(b"two".to_vec());
+        assert_ne!(Some(original), witness(&query, &selected, &lane));
+        lane.input = Some(b"one".to_vec());
+        assert_eq!(Some(original), witness(&query, &selected, &lane));
+        query.expand = Some(2);
+        assert_ne!(Some(original), witness(&query, &selected, &lane));
+        query.expand = None;
+        assert!(witness(&query, &selected, &lane).is_none());
+        query.expand = Some(1);
+        lane.input = None;
+        assert!(witness(&query, &selected, &lane).is_none());
+    }
 
     #[test]
     fn completion_query_requires_a_wrapper_and_a_strict_metadata_envelope() {

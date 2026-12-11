@@ -17,6 +17,8 @@ use vapor_search::{
     history::{self, Page},
 };
 
+#[path = "chapter_reads.rs"]
+pub(crate) mod chapter_reads;
 #[path = "chapter_history.rs"]
 mod chapters;
 #[path = "summary_policy.rs"]
