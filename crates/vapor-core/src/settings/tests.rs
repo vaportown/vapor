@@ -1060,6 +1060,7 @@ fn todays_approvals_file_seeds_mode_and_judge() {
                 model: "m".into(),
             }]),
             timeout_secs: Some(1),
+            ..TodayApprovals::default()
         };
         let seeded = from_today(&TodayConfig {
             approvals: Some(Ok(&file)),

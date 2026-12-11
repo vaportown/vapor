@@ -40,8 +40,9 @@ use vapor_vt::screen::TerminalStatusEvent;
 use vapor_vt::{
     AccountCopyQuestion, AntigravityState, ApprovalRequest, CAPABILITY_REPLY, ClaudeCodeState,
     CodexState, FolderQuestion, LimitedModel, ProgramStatus, ScreenClassification, StatusFrame,
-    VtScreen, classify, claude_limited_model, encode_osc_7501, offers_paid_usage,
-    read_account_copy_question, read_approval_request, read_folder_question, shows_draft,
+    VtScreen, classify, classify_lines, claude_limited_model, encode_osc_7501, offers_paid_usage,
+    read_account_copy_question_lines, read_approval_request_lines, read_folder_question_lines,
+    shows_draft,
 };
 
 use crate::approvals::{ApprovalSettings, Approver, LastScreen, SessionFacts};
@@ -237,6 +238,7 @@ fn output_after_exit(rx: &mpsc::Receiver<PtyEvent>, wait: Duration) -> (Vec<Vec<
     loop {
         match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
             Ok(PtyEvent::Output(chunk)) => chunks.push(chunk),
+            Ok(PtyEvent::Wake) => {}
             Ok(PtyEvent::Eof) | Err(mpsc::RecvTimeoutError::Disconnected) => {
                 return (chunks, true);
             }
@@ -667,6 +669,8 @@ pub struct SessionOutcome {
 
 enum PtyEvent {
     Output(Vec<u8>),
+    /// Wakes the session loop immediately when an off-thread approval verdict arrives.
+    Wake,
     Eof,
 }
 
@@ -678,6 +682,11 @@ struct LivePty {
     writer: SharedPtyWriter,
     child: Box<dyn Child + Send + Sync>,
     rx: mpsc::Receiver<PtyEvent>,
+    wake_tx: mpsc::Sender<PtyEvent>,
+    /// Set once the PTY reader thread has delivered `PtyEvent::Eof` (for instance inside
+    /// `pump()` or `CheckOriginalBeforeStop`), because `wake_tx` keeps the channel
+    /// connected after the reader thread exits.
+    eof_seen: bool,
     screen: VtScreen,
     account: AccountRecord,
     provider: ProviderKind,
@@ -692,6 +701,8 @@ struct LivePty {
     last_change: Instant,
     /// A digest of the visible text, to tell when it changed.
     screen_digest: u64,
+    /// The screen epoch at which `screen_digest` was last computed.
+    digest_epoch: u64,
     /// Whether this client has started reporting native status.
     native_status: bool,
     reported: Option<ReportedStatuses>,
@@ -875,9 +886,19 @@ impl LivePty {
             .map_err(|e| format!("failed to take PTY writer: {e}"))?;
 
         let (tx, rx) = mpsc::channel();
+        let wake_tx = tx.clone();
         #[cfg(all(test, unix))]
         let gate = tests::READER_GATE.with(|gate| gate.borrow_mut().take());
         std::thread::spawn(move || {
+            struct EofOnDrop(Option<mpsc::Sender<PtyEvent>>);
+            impl Drop for EofOnDrop {
+                fn drop(&mut self) {
+                    if let Some(tx) = self.0.take() {
+                        let _ = tx.send(PtyEvent::Eof);
+                    }
+                }
+            }
+            let _eof_guard = EofOnDrop(Some(tx.clone()));
             let mut buf = [0u8; 4096];
             loop {
                 let read = reader.read(&mut buf);
@@ -887,19 +908,13 @@ impl LivePty {
                     let _ = gate.recv();
                 }
                 match read {
-                    Ok(0) => {
-                        let _ = tx.send(PtyEvent::Eof);
-                        break;
-                    }
+                    Ok(0) => break,
                     Ok(n) => {
                         if tx.send(PtyEvent::Output(buf[..n].to_vec())).is_err() {
                             break;
                         }
                     }
-                    Err(_) => {
-                        let _ = tx.send(PtyEvent::Eof);
-                        break;
-                    }
+                    Err(_) => break,
                 }
             }
         });
@@ -931,6 +946,8 @@ impl LivePty {
             writer: Arc::new(Mutex::new(writer)),
             child,
             rx,
+            wake_tx,
+            eof_seen: false,
             screen: VtScreen::new(
                 usize::from(rows.max(1)),
                 usize::from(cols.max(1)),
@@ -944,6 +961,7 @@ impl LivePty {
             last_output: Instant::now(),
             last_change: Instant::now(),
             screen_digest: 0,
+            digest_epoch: 0,
             native_status: false,
             reported: None,
             screen_reset: false,
@@ -1077,15 +1095,19 @@ impl LivePty {
                 }
             }
         }
-        let digest = {
-            use std::hash::{Hash as _, Hasher as _};
-            let mut hasher = std::collections::hash_map::DefaultHasher::new();
-            self.screen.grid().hash(&mut hasher);
-            hasher.finish()
-        };
-        if digest != self.screen_digest {
-            self.screen_digest = digest;
-            self.last_change = self.last_output;
+        let epoch = self.screen.screen_epoch();
+        if epoch != self.digest_epoch {
+            self.digest_epoch = epoch;
+            let digest = {
+                use std::hash::{Hash as _, Hasher as _};
+                let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                self.screen.grid().hash(&mut hasher);
+                hasher.finish()
+            };
+            if digest != self.screen_digest {
+                self.screen_digest = digest;
+                self.last_change = self.last_output;
+            }
         }
         reported
     }
@@ -1378,6 +1400,9 @@ impl LivePty {
             if done(self) {
                 return Ok(true);
             }
+            if self.eof_seen {
+                return Ok(false);
+            }
             let now = Instant::now();
             if now >= deadline {
                 return Ok(false);
@@ -1393,7 +1418,9 @@ impl LivePty {
                         .map_err(|e| format!("failed to write host output: {e}"))?;
                     self.absorb(&chunk, answer_query);
                 }
+                Ok(PtyEvent::Wake) => {}
                 Ok(PtyEvent::Eof) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    self.eof_seen = true;
                     return Ok(done(self));
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -1600,6 +1627,7 @@ fn compute_inbox_readiness(
 struct ApproverAtExit {
     approver: Approver,
     on_event: Option<EventCallback>,
+    prewarm_owned: bool,
 }
 
 impl std::ops::Deref for ApproverAtExit {
@@ -1623,7 +1651,104 @@ impl Drop for ApproverAtExit {
         {
             cb(PoolEvent::ApprovalUpdated(record));
         }
+        if self.prewarm_owned {
+            vapor_providers::judge::shutdown_standby();
+        }
     }
+}
+
+fn unquote_toml_str(value: &str) -> &str {
+    let trimmed = value.trim();
+    if trimmed.len() >= 2
+        && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
+            || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
+    {
+        &trimmed[1..trimmed.len() - 1]
+    } else {
+        trimmed
+    }
+}
+
+/// Resolves auto-approval oversight from the effective model and provider flags that will
+/// actually be passed to the active client (matching `build_spawn_spec` precedence).
+fn resolve_session_oversight(
+    configured_provider: ProviderKind,
+    active_provider: ProviderKind,
+    routed_model: Option<&str>,
+    config_model: Option<&str>,
+    config_tier: ModelTier,
+    extra_args: &[String],
+) -> vapor_core::approval::OversightLevel {
+    if let Some(model) = routed_model {
+        return vapor_core::approval::oversight_for_model(Some(model));
+    }
+    if active_provider != configured_provider {
+        return if config_tier == ModelTier::Hydrogen {
+            vapor_core::approval::OversightLevel::Elevated
+        } else {
+            vapor_core::approval::OversightLevel::Fast
+        };
+    }
+    let mut last_arg_model: Option<&str> = None;
+    let mut i = 0;
+    while let Some(arg) = extra_args.get(i) {
+        if arg == "--" {
+            break;
+        }
+        if arg == "--oss" || arg == "--local-provider" || arg.starts_with("--local-provider=") {
+            return vapor_core::approval::OversightLevel::Elevated;
+        }
+        if matches!(arg.as_str(), "--model" | "-m") {
+            if let Some(val) = extra_args.get(i + 1) {
+                last_arg_model = Some(val.as_str());
+                i += 2;
+                continue;
+            }
+        } else if let Some(val) = arg
+            .strip_prefix("--model=")
+            .or_else(|| arg.strip_prefix("-m="))
+        {
+            last_arg_model = Some(val);
+        } else if matches!(arg.as_str(), "-c" | "--config") {
+            if let Some(kv) = extra_args.get(i + 1) {
+                if let Some((k, v)) = kv.split_once('=') {
+                    let key = k.trim();
+                    let val = unquote_toml_str(v);
+                    if key == "model_provider" {
+                        let provider = val.to_ascii_lowercase();
+                        if !matches!(provider.as_str(), "openai" | "anthropic" | "google") {
+                            return vapor_core::approval::OversightLevel::Elevated;
+                        }
+                    } else if key == "model" && !val.is_empty() {
+                        last_arg_model = Some(val);
+                    }
+                }
+                i += 2;
+                continue;
+            }
+        } else if let Some(kv) = arg.strip_prefix("--config=")
+            && let Some((k, v)) = kv.split_once('=')
+        {
+            let key = k.trim();
+            let val = unquote_toml_str(v);
+            if key == "model_provider" {
+                let provider = val.to_ascii_lowercase();
+                if !matches!(provider.as_str(), "openai" | "anthropic" | "google") {
+                    return vapor_core::approval::OversightLevel::Elevated;
+                }
+            } else if key == "model" && !val.is_empty() {
+                last_arg_model = Some(val);
+            }
+        }
+        i += 1;
+    }
+    // `extra_args` appear after `--model <config_model>` on the spawned command line, so
+    // an explicit model in `extra_args` overrides `config_model`.
+    let active_model = last_arg_model.or(config_model);
+    if active_model.is_none() && config_tier == ModelTier::Hydrogen {
+        return vapor_core::approval::OversightLevel::Elevated;
+    }
+    vapor_core::approval::oversight_for_model(active_model)
 }
 
 struct InboxAtExit<'a> {
@@ -2122,11 +2247,35 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         // The client's window title names what the session is working on.
         let mut titles = TitleWatch::new(self.config.pace.title_report_pause);
         // Requests for permission: judged off this thread, answered here.
-        let judges = &self.config.approvals.judges;
+        let session_oversight =
+            |active_provider: ProviderKind| -> vapor_core::approval::OversightLevel {
+                let routed = self
+                    .mission_route
+                    .borrow()
+                    .as_ref()
+                    .map(|r| r.model.clone());
+                resolve_session_oversight(
+                    self.config.provider,
+                    active_provider,
+                    routed.as_deref(),
+                    self.config.model.as_deref(),
+                    self.config.tier,
+                    &self.config.extra_args,
+                )
+            };
+        let judge_deadline_for = |judges: &vapor_providers::judge::JudgeConfig| -> Duration {
+            judges.timeout * u32::try_from(judges.judges.len().max(1)).unwrap_or(1)
+                + Duration::from_secs(15)
+        };
+        let mut oversight = session_oversight(active.provider);
+        let effective_judges = self.config.approvals.judges.effective_for(oversight);
         // Each judge gets its own time; past all of them, and a margin, the person decides.
-        let judge_deadline = judges.timeout
-            * u32::try_from(judges.judges.len().max(1)).unwrap_or(1)
-            + Duration::from_secs(15);
+        let judge_deadline = judge_deadline_for(&effective_judges);
+        let prewarm_owned = !matches!(
+            self.config.approvals.mode,
+            crate::approvals::ApprovalMode::Off
+        ) && self.judge.is_none()
+            && self.spawn_customizer.is_none();
         // Dropped when the session is over, however this function is left.
         let mut approver = ApproverAtExit {
             approver: Approver::new(
@@ -2134,9 +2283,26 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 self.config.session_id.clone(),
                 self.config.pace,
             )
-            .with_judge_deadline(judge_deadline),
+            .with_judge_deadline(judge_deadline)
+            .with_fast_allow(self.config.approvals.fast_allow && self.judge.is_none())
+            .with_oversight(oversight),
             on_event: self.on_event.clone(),
+            prewarm_owned,
         };
+        if prewarm_owned {
+            let transport = Arc::clone(&self.transport);
+            let judges = effective_judges.clone();
+            let session_account = active.account.id.clone();
+            std::thread::spawn(move || {
+                if let Ok(accounts) = transport.list_accounts() {
+                    vapor_providers::judge::prewarm_judge(
+                        &judges,
+                        &accounts,
+                        Some(&session_account),
+                    );
+                }
+            });
+        }
         let (judged_tx, judged_rx) = mpsc::channel::<(String, JudgeResult)>();
         let mut facts = SessionFacts {
             cwd: self.config.cwd.clone(),
@@ -2185,9 +2351,16 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 }
             }
 
-            let output = pending_output
-                .take()
-                .map_or_else(|| active.rx.recv_timeout(POLL_INTERVAL), Ok);
+            let output = pending_output.take().map_or_else(
+                || {
+                    if active.eof_seen {
+                        Ok(PtyEvent::Eof)
+                    } else {
+                        active.rx.recv_timeout(POLL_INTERVAL)
+                    }
+                },
+                Ok,
+            );
             match output {
                 Ok(PtyEvent::Output(chunk)) => {
                     let before_display = router.input_generation();
@@ -2269,6 +2442,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         emit_osc(&mut host_out, status, msg, &mut last_osc_status)?;
                     }
                 }
+                Ok(PtyEvent::Wake) => {}
                 Ok(PtyEvent::Eof) => {
                     let code = active
                         .child
@@ -2432,6 +2606,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     if let Some(record) = approver.client_exited(now_secs(), LastScreen::Unread) {
                         self.emit_event(PoolEvent::ApprovalUpdated(record));
                     }
+                    oversight = session_oversight(active.provider);
+                    approver.set_oversight(oversight);
+                    let updated_judges = self.config.approvals.judges.effective_for(oversight);
+                    approver.set_judge_deadline(judge_deadline_for(&updated_judges));
                     park = None;
                     limit_input = None;
                     last_work_input = input_before_walk;
@@ -2591,23 +2769,32 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 }
                 if let Some((approval_id, prompt)) = step.judge {
                     let transport = Arc::clone(&self.transport);
-                    let judges = self.config.approvals.judges.clone();
+                    let judges = self.config.approvals.judges.effective_for(oversight);
                     let judge = self.judge.clone();
                     let session_account = active.account.id.clone();
                     let done = judged_tx.clone();
+                    let wake = active.wake_tx.clone();
                     std::thread::spawn(move || {
                         let result = match judge {
                             Some(judge) => judge(&prompt),
-                            None => transport.list_accounts().and_then(|accounts| {
-                                vapor_providers::judge::run_judge(
+                            None => match transport.list_accounts() {
+                                Ok(accounts) => vapor_providers::judge::run_judge(
                                     &judges,
                                     &accounts,
                                     Some(&session_account),
                                     &prompt,
+                                ),
+                                Err(err) => vapor_providers::judge::run_judge(
+                                    &judges,
+                                    &[],
+                                    Some(&session_account),
+                                    &prompt,
                                 )
-                            }),
+                                .map_err(|_| err),
+                            },
                         };
                         let _ = done.send((approval_id, result));
+                        let _ = wake.send(PtyEvent::Wake);
                     });
                 }
                 for record in step.records {
@@ -2673,10 +2860,12 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 None if let Some(question) = question_waits => {
                     tracker.set_hold(Some(Status::needs_you(AttentionKind::Permission, question)))
                 }
-                None if approval_waits.is_some() => tracker.set_hold(Some(Status::needs_you(
-                    AttentionKind::Permission,
-                    approval_waits.clone().unwrap_or_default(),
-                ))),
+                None if approval_waits.is_some() => {
+                    tracker.set_hold_immediate(Some(Status::needs_you(
+                        AttentionKind::Permission,
+                        approval_waits.clone().unwrap_or_default(),
+                    )))
+                }
                 // Not while the screen is waiting to be redrawn at a new width: the
                 // question is unreadable then, not gone.
                 Some(AttentionKind::Permission)
@@ -3091,11 +3280,22 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 }
 
                 RotationEffect::CheckOriginalBeforeStop => {
-                    // Drain any freshly arrived output from Child A before deciding.
-                    while let Ok(PtyEvent::Output(chunk)) = active.rx.try_recv() {
-                        let _ = host_out.write_all(&chunk);
-                        let _ = host_out.flush();
-                        active.absorb(&chunk, false);
+                    // Drain any freshly arrived output from Child A before deciding,
+                    // skipping Wake notifications and preserving Eof for the main loop.
+                    loop {
+                        match active.rx.try_recv() {
+                            Ok(PtyEvent::Output(chunk)) => {
+                                let _ = host_out.write_all(&chunk);
+                                let _ = host_out.flush();
+                                active.absorb(&chunk, false);
+                            }
+                            Ok(PtyEvent::Wake) => continue,
+                            Ok(PtyEvent::Eof) => {
+                                active.eof_seen = true;
+                                break;
+                            }
+                            Err(_) => break,
+                        }
                     }
 
                     let still_limited =
@@ -3908,6 +4108,7 @@ fn wait_for_replacement_admission(
                 rep.absorb(&chunk, true);
                 view = ScreenView::read(rep);
             }
+            Ok(PtyEvent::Wake) => {}
             Ok(PtyEvent::Eof) | Err(mpsc::RecvTimeoutError::Disconnected) => {
                 return AdmissionResult::TimedOut;
             }
@@ -3972,13 +4173,34 @@ impl Default for ScreenView {
 impl ScreenView {
     fn read(pty: &LivePty) -> Self {
         let provider = to_vt_provider(pty.provider);
-        let classification = classify(provider, &pty.screen);
+        if !pty.screen.frame_complete() || !pty.screen.drawn_since_resize() {
+            let classification = match provider {
+                vapor_vt::ProviderKind::ClaudeCode => {
+                    ScreenClassification::ClaudeCode(ClaudeCodeState::Unknown)
+                }
+                vapor_vt::ProviderKind::Codex => ScreenClassification::Codex(CodexState::Unknown),
+                vapor_vt::ProviderKind::Antigravity => {
+                    ScreenClassification::Antigravity(AntigravityState::Unknown)
+                }
+            };
+            return Self {
+                classification,
+                folder_question: None,
+                approval: None,
+                account_copy: None,
+                at_empty_prompt: false,
+            };
+        }
+        let lines = pty.screen.visible_lines();
+        let cols = pty.screen.cols();
+        let classification =
+            classify_lines(provider, &lines, Some(cols), Some(pty.screen.cursor()));
         Self {
             classification,
-            folder_question: read_folder_question(provider, &pty.screen),
-            approval: read_approval_request(provider, &pty.screen),
+            folder_question: read_folder_question_lines(provider, &lines, cols),
+            approval: read_approval_request_lines(provider, &lines, cols),
             account_copy: (pty.provider == ProviderKind::Claude)
-                .then(|| read_account_copy_question(&pty.screen))
+                .then(|| read_account_copy_question_lines(&lines, cols))
                 .flatten(),
             at_empty_prompt: is_admitted_state(classification),
         }
@@ -6656,6 +6878,11 @@ esac
             out.text().contains("RECEIVED_HANDOFF: "),
             "replacement must acknowledge the handoff before exiting"
         );
+        assert!(
+            !out.text().contains("did not arrive within"),
+            "EOF seen inside pump() must not stall exit on output_after_exit: {}",
+            out.text()
+        );
 
         let argvs = observed_argvs.lock().unwrap();
         assert_eq!(argvs.len(), 2, "expected initial + replacement spawn");
@@ -7015,5 +7242,84 @@ esac
             compute_inbox_readiness(base_blocked, true, true, false, false, true, false, true);
         assert_eq!(blocked_state, SessionDeliveryState::HumanActive);
         assert!(!blocked_poll);
+    }
+
+    #[test]
+    fn resolve_session_oversight_respects_extra_args_precedence_and_local_providers() {
+        use vapor_core::approval::OversightLevel::{Elevated, Fast};
+
+        let args = |xs: &[&str]| xs.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+
+        // extra_args override config.model, and the LAST --model/-m wins.
+        assert_eq!(
+            resolve_session_oversight(
+                ProviderKind::Claude,
+                ProviderKind::Claude,
+                None,
+                Some("opus"),
+                ModelTier::Standard,
+                &args(&["--model", "opus", "-m", "sonnet"]),
+            ),
+            Elevated
+        );
+        // Flags after `--` are prompt text, not model flags.
+        assert_eq!(
+            resolve_session_oversight(
+                ProviderKind::Claude,
+                ProviderKind::Claude,
+                None,
+                Some("opus"),
+                ModelTier::Standard,
+                &args(&["--", "--model", "sonnet", "--oss"]),
+            ),
+            Fast
+        );
+        // Codex `-c model=...` and `-c model_provider=...` are respected.
+        assert_eq!(
+            resolve_session_oversight(
+                ProviderKind::Codex,
+                ProviderKind::Codex,
+                None,
+                Some("gpt-6.2-sol"),
+                ModelTier::Standard,
+                &args(&["-c", r#"model="gpt-6.1-terra""#]),
+            ),
+            Elevated
+        );
+        assert_eq!(
+            resolve_session_oversight(
+                ProviderKind::Codex,
+                ProviderKind::Codex,
+                None,
+                Some("gpt-6.2-sol"),
+                ModelTier::Standard,
+                &args(&["-c", "model_provider=ollama"]),
+            ),
+            Elevated
+        );
+        // `-m=sonnet` form is handled.
+        assert_eq!(
+            resolve_session_oversight(
+                ProviderKind::Claude,
+                ProviderKind::Claude,
+                None,
+                Some("opus"),
+                ModelTier::Standard,
+                &args(&["-m=sonnet"]),
+            ),
+            Elevated
+        );
+        // Foreign provider swap does not apply original provider's extra_args.
+        assert_eq!(
+            resolve_session_oversight(
+                ProviderKind::Claude,
+                ProviderKind::Antigravity,
+                None,
+                Some("sonnet"),
+                ModelTier::Standard,
+                &args(&["--model", "sonnet"]),
+            ),
+            Fast
+        );
     }
 }

@@ -49,7 +49,7 @@ fn tail(lines: &[String]) -> ([&str; TAIL_ROWS], usize) {
 
 /// `auto · Gemini 4 Carbon · medium`: the mode, the model and its effort, right-aligned on
 /// the footer row.
-fn model_footer(row: &str) -> bool {
+pub(crate) fn model_footer(row: &str) -> bool {
     let Some((prefix, last)) = rsplit_once_hint_sep(row) else {
         return false;
     };
@@ -134,17 +134,17 @@ pub(crate) fn folder_question(
 }
 
 /// The command approval, when it is the last thing on the screen: the client's question
-/// under the command it asks about, its own four choices numbered from one with one
-/// pointer, its key row and the working footer. Any other menu, and this one with a choice
-/// missing or reworded, is not read.
+/// under the command it asks about, its numbered choices (two to four) with one pointer,
+/// its key row and the working footer. Any other menu, and this one with a reworded first
+/// or last choice, is not read.
 pub(crate) fn command_approval(lines: &[String]) -> bool {
     let (rows, from) = tail(lines);
     let [body @ .., hint, footer] = &rows[from..] else {
         return false;
     };
-    if !hint_starts_with_clauses(hint, &["↑/↓ navigate", "tab amend"])
-        || strip_prefix_norm_words(footer, "esc to cancel").is_none()
-    {
+    let footer_ok = strip_prefix_norm_words(footer, "esc to cancel").is_some()
+        || (strip_prefix_norm_words(footer, "? for shortcuts").is_none() && model_footer(footer));
+    if !hint_starts_with_clauses(hint, &["↑/↓ navigate", "tab amend"]) || !footer_ok {
         return false;
     }
     let Some(question) = body
@@ -159,27 +159,34 @@ pub(crate) fn command_approval(lines: &[String]) -> bool {
     {
         return false;
     }
-    let mut options = 0;
+    let mut options = 0usize;
     let mut selected = false;
+    let mut saw_cancel = false;
     for row in &body[question + 1..] {
         let (active, row) = row
             .strip_prefix("> ")
             .map_or((false, *row), |rest| (true, rest));
         let Some((digit, label)) = row.split_once(". ") else {
-            if options == 2 || options == 3 {
+            if options >= 2 && !saw_cancel {
                 continue; // One of the explanatory persistent labels wrapped.
             }
             return false;
         };
-        let expected = match options {
-            0 => eq_norm_words(label, RUN),
-            1 => strip_prefix_norm_words(label, "Yes, and always allow in this conversation")
-                .is_some(),
-            2 => strip_prefix_norm_words(label, "Yes, and always allow for commands").is_some(),
-            3 => eq_norm_words(label, CANCEL),
-            _ => false,
+        if saw_cancel || digit.parse::<usize>().ok() != Some(options + 1) {
+            return false;
+        }
+        let expected = if options == 0 {
+            eq_norm_words(label, RUN)
+        } else if eq_norm_words(label, CANCEL) {
+            saw_cancel = true;
+            true
+        } else if options <= 2 {
+            strip_prefix_norm_words(label, "Yes, and always allow in this conversation").is_some()
+                || strip_prefix_norm_words(label, "Yes, and always allow for commands").is_some()
+        } else {
+            false
         };
-        if !expected || digit.parse::<usize>().ok() != Some(options + 1) {
+        if !expected {
             return false;
         }
         if active && std::mem::replace(&mut selected, true) {
@@ -187,7 +194,83 @@ pub(crate) fn command_approval(lines: &[String]) -> bool {
         }
         options += 1;
     }
-    selected && options == 4
+    selected && saw_cancel && (2..=4).contains(&options)
+}
+
+/// An active subagent approval cue drawn in Antigravity's status/tray area (below the
+/// composer or in the active tray row immediately above the composer, paired with its
+/// `ctrl+k` shortcut). Never matches typed drafts inside the composer or prose in
+/// scrollback.
+pub(crate) fn subagent_approval_cue(lines: &[String]) -> Option<&str> {
+    let (rows, from) = tail(lines);
+    let rows = &rows[from..];
+    if rows.is_empty() {
+        return None;
+    }
+    let footer = *rows.last()?;
+    let working = strip_prefix_norm_words(footer, "esc to cancel").is_some();
+    let has_client_footer = strip_prefix_norm_words(footer, "? for shortcuts").is_some()
+        || working
+        || model_footer(footer);
+    if !has_client_footer {
+        return None;
+    }
+    // Require a composer bottom rule so ordinary terminal scrollback cannot pose as the
+    // Antigravity status chrome.
+    let bottom_rule = rows.iter().rposition(|row| rule(row))?;
+    // 1. Check rows below the bottom composer rule (footer / status bar).
+    let footer_region = &rows[bottom_rule + 1..];
+    if footer_region.iter().any(|row| contains_ctrl_k(row))
+        && let Some(cue) = footer_region
+            .iter()
+            .copied()
+            .find(|row| is_subagent_approval_text(row))
+    {
+        return Some(cue);
+    }
+    // 2. Check the dedicated tray immediately above a verified composer box (`> ...`),
+    // only while Antigravity is actively running (`esc to cancel`) and only when the cue
+    // row itself pairs `ctrl+k` with an approval cue (never matching prose in scrollback).
+    if working
+        && let Some(top) = rows[..bottom_rule].iter().rposition(|row| rule(row))
+        && rows.get(top + 1).is_some_and(|row| row.starts_with('>'))
+    {
+        let tray_start = top.saturating_sub(2);
+        let tray = &rows[tray_start..top];
+        if let Some(cue) = tray
+            .iter()
+            .copied()
+            .find(|row| has_inline_ctrl_k_cue(row) && is_subagent_approval_text(row))
+        {
+            return Some(cue);
+        }
+    }
+    None
+}
+
+fn contains_ctrl_k(row: &str) -> bool {
+    crate::rows::contains_ci(row, "ctrl+k") || crate::rows::contains_ci(row, "ctrl-k")
+}
+
+fn has_inline_ctrl_k_cue(row: &str) -> bool {
+    use crate::rows::contains_ci;
+    contains_ci(row, "· ctrl+k")
+        || contains_ci(row, "· ctrl-k")
+        || contains_ci(row, "ctrl+k approve")
+        || contains_ci(row, "ctrl-k approve")
+        || contains_ci(row, "ctrl+k review")
+        || contains_ci(row, "ctrl-k review")
+        || contains_ci(row, "ctrl+k to approve")
+        || contains_ci(row, "ctrl-k to approve")
+}
+
+fn is_subagent_approval_text(row: &str) -> bool {
+    use crate::rows::contains_ci;
+    contains_ci(row, "needs approval")
+        || contains_ci(row, "waiting for approval")
+        || contains_ci(row, "pending approval")
+        || (contains_ctrl_k(row)
+            && (contains_ci(row, "approve") || contains_ci(row, "review subagent")))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -385,6 +468,100 @@ mod tests {
         assert!(!command_approval(&screen(&quoted)));
         assert!(!command_approval(&screen(&["Approve command? Yes / No"])));
         assert!(!command_approval(&[]));
+
+        // A three-choice menu (without the persistent settings.json option) is also read.
+        let three = vec![
+            "Command",
+            RULE,
+            "Requesting permission for:",
+            "   cargo test",
+            "Run this command?",
+            "> 1. Yes, run command",
+            "  2. Yes, and always allow in this conversation for commands that start with 'cargo'",
+            "  3. No, cancel",
+            "  ↑/↓ Navigate · tab Amend",
+            WORKING,
+        ];
+        assert!(command_approval(&screen(&three)));
+    }
+
+    #[test]
+    fn subagent_approval_cue_reads_tray_and_footer_but_ignores_drafts() {
+        let in_tray = screen(&[
+            "  subagent-1 needs approval for cargo test · ctrl+k approve",
+            RULE,
+            ">",
+            RULE,
+            WORKING,
+        ]);
+        assert_eq!(
+            subagent_approval_cue(&in_tray),
+            Some("subagent-1 needs approval for cargo test · ctrl+k approve")
+        );
+
+        let in_footer = screen(&[
+            RULE,
+            ">",
+            RULE,
+            "  worker-2 waiting for approval · ctrl+k review subagent",
+            WORKING,
+        ]);
+        assert_eq!(
+            subagent_approval_cue(&in_footer),
+            Some("worker-2 waiting for approval · ctrl+k review subagent")
+        );
+
+        // Text typed inside the composer must never trigger.
+        let in_draft = screen(&[
+            RULE,
+            "> subagent-1 needs approval · ctrl+k approve",
+            RULE,
+            FOOTER,
+        ]);
+        assert_eq!(subagent_approval_cue(&in_draft), None);
+
+        // Old scrollback far above the composer must not trigger.
+        let in_scrollback = screen(&[
+            "  subagent-1 needs approval · ctrl+k approve",
+            "  some reply line 1",
+            "  some reply line 2",
+            "  some reply line 3",
+            RULE,
+            ">",
+            RULE,
+            FOOTER,
+        ]);
+        assert_eq!(subagent_approval_cue(&in_scrollback), None);
+
+        // Prose immediately above the composer without an inline ctrl+k cue must not
+        // trigger even if the footer mentions ctrl+k or esc to cancel.
+        let prose_above_composer = screen(&[
+            "The subagent needs approval before merging the PR.",
+            RULE,
+            ">",
+            RULE,
+            "esc to cancel · ctrl+k shortcuts      auto · Gemini 4 Carbon · medium",
+        ]);
+        assert_eq!(subagent_approval_cue(&prose_above_composer), None);
+
+        // Without a composer bottom rule and genuine Antigravity footer, plain output
+        // mentioning ctrl+k must never match.
+        let plain_output = screen(&[
+            "subagent-1 needs approval for cargo test · ctrl+k approve",
+            "press ctrl+k to continue",
+        ]);
+        assert_eq!(subagent_approval_cue(&plain_output), None);
+
+        // Idle composer (`? for shortcuts`, not working) must not fire on text above
+        // the top rule.
+        let idle_above = screen(&[
+            "  subagent-1 needs approval for cargo test · ctrl+k approve",
+            RULE,
+            ">",
+            RULE,
+            FOOTER,
+        ]);
+        assert_eq!(subagent_approval_cue(&idle_above), None);
     }
 
     #[test]
