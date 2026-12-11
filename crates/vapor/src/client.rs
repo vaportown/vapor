@@ -86,6 +86,8 @@ fn actor_io_timeout(method: &str, path: &str) -> Duration {
         ("GET", "/v1/history/prompts") if query.split('&').any(|param| param == "hybrid=true") => {
             Duration::from_secs(70)
         }
+        // PR shepherd sweeps query GitHub for every tracked pull request.
+        ("POST", "/v1/prs/sweep") => Duration::from_secs(90),
         _ => IO_TIMEOUT,
     }
 }
@@ -2264,6 +2266,178 @@ impl VaporClient {
         }
         serde_json::from_slice(&resp.body)
             .map_err(|e| format!("invalid inbox JSON from vapord: {e}"))
+    }
+
+    /// Claims the next inbox message that fits the wrapper's current delivery readiness
+    /// (`GET /v1/sessions/{id}/inbox?readiness=...&supports_btw=...`).
+    pub async fn session_inbox_with_readiness(
+        &self,
+        session: &str,
+        readiness: vapor_proto::SessionDeliveryState,
+        supports_btw: bool,
+    ) -> Result<Option<vapor_proto::InboxMessage>, String> {
+        let Some(ep) = self.endpoint.as_ref().filter(|ep| ep.is_local()) else {
+            return Ok(None);
+        };
+        let path = format!(
+            "{}?readiness={}&supports_btw={supports_btw}",
+            inbox_path(session, None),
+            readiness.as_str()
+        );
+        let resp = self.req_async(ep, "GET", &path, None).await?;
+        if resp.status != 200 {
+            return Err(format!("vapord inbox returned HTTP {}", resp.status));
+        }
+        serde_json::from_slice(&resp.body)
+            .map_err(|e| format!("invalid inbox JSON from vapord: {e}"))
+    }
+
+    async fn guarded_local_json<T: serde::de::DeserializeOwned>(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&[u8]>,
+        timeout: Duration,
+        label: &str,
+    ) -> Result<T, String> {
+        if !self.endpoint.as_ref().is_some_and(DaemonEndpoint::is_local) {
+            return Err(format!("{label} requires a local vapord"));
+        }
+        let token = match method {
+            "GET" => self.bearer_token().map(str::to_owned),
+            _ => Some(crate::trigger_cli::token(self)?),
+        };
+        let (status, resp_body) = self
+            .v2_send(method, path, body, token.as_deref(), timeout)
+            .await?;
+        if !(200..300).contains(&status) {
+            let detail = String::from_utf8_lossy(&resp_body);
+            return Err(format!(
+                "vapord {label} returned HTTP {status}: {}",
+                detail.trim()
+            ));
+        }
+        serde_json::from_slice(&resp_body)
+            .map_err(|e| format!("invalid {label} response from vapord: {e}"))
+    }
+
+    /// Sends a courteous message to a running session (`POST /v1/sessions/{id}/messages`).
+    pub async fn send_session_message(
+        &self,
+        session: &str,
+        request: &vapor_proto::SendSessionMessageRequest,
+    ) -> Result<vapor_proto::SendSessionMessageResponse, String> {
+        let body = serde_json::to_vec(request)
+            .map_err(|e| format!("failed to serialize session message: {e}"))?;
+        let path = format!("/v1/sessions/{}/messages", encode_path_segment(session));
+        self.guarded_local_json("POST", &path, Some(&body), IO_TIMEOUT, "session message")
+            .await
+    }
+
+    /// Replies back to the session that asked a correlated question
+    /// (`POST /v1/messages/{correlation_id}/reply`).
+    pub async fn reply_session_message(
+        &self,
+        correlation_id: &str,
+        request: &vapor_proto::ReplySessionMessageRequest,
+    ) -> Result<vapor_proto::SendSessionMessageResponse, String> {
+        let body = serde_json::to_vec(request)
+            .map_err(|e| format!("failed to serialize session reply: {e}"))?;
+        let path = format!("/v1/messages/{}/reply", encode_path_segment(correlation_id));
+        self.guarded_local_json("POST", &path, Some(&body), IO_TIMEOUT, "session reply")
+            .await
+    }
+
+    /// Lists every pull request tracked by the daemon's PR shepherd (`GET /v1/prs`).
+    pub async fn list_tracked_prs(&self) -> Result<Vec<vapor_proto::TrackedPrRecord>, String> {
+        self.guarded_local_json("GET", "/v1/prs", None, IO_TIMEOUT, "list prs")
+            .await
+    }
+
+    /// Lists unacknowledged revival packets persisted by the PR shepherd (`GET /v1/prs/revivals`).
+    pub async fn list_pr_revivals(&self) -> Result<Vec<vapor_proto::RevivalPacket>, String> {
+        self.guarded_local_json(
+            "GET",
+            "/v1/prs/revivals",
+            None,
+            IO_TIMEOUT,
+            "list pr revivals",
+        )
+        .await
+    }
+
+    /// Marks a persisted revival packet acknowledged (`POST /v1/prs/revivals/{event_key}/ack`).
+    pub async fn ack_pr_revival(&self, event_key: &str) -> Result<bool, String> {
+        if !self.endpoint.as_ref().is_some_and(DaemonEndpoint::is_local) {
+            return Err("pull request tracking requires a local vapord".to_owned());
+        }
+        let token = crate::trigger_cli::token(self)?;
+        let path = format!("/v1/prs/revivals/{}/ack", encode_path_segment(event_key));
+        let (status, resp_body) = self
+            .v2_send("POST", &path, None, Some(&token), IO_TIMEOUT)
+            .await?;
+        match status {
+            204 => Ok(true),
+            404 => Ok(false),
+            code => {
+                let detail = String::from_utf8_lossy(&resp_body);
+                Err(format!(
+                    "vapord ack pr revival returned HTTP {code}: {}",
+                    detail.trim()
+                ))
+            }
+        }
+    }
+
+    /// Registers or updates a tracked pull request (`POST /v1/prs/track`).
+    pub async fn track_pr(
+        &self,
+        request: &vapor_proto::RegisterTrackedPrRequest,
+    ) -> Result<vapor_proto::TrackedPrRecord, String> {
+        let body = serde_json::to_vec(request)
+            .map_err(|e| format!("failed to serialize tracked pull request: {e}"))?;
+        self.guarded_local_json("POST", "/v1/prs/track", Some(&body), IO_TIMEOUT, "track pr")
+            .await
+    }
+
+    /// Removes a tracked pull request (`DELETE /v1/prs/{id}`).
+    pub async fn untrack_pr(&self, id: &str) -> Result<bool, String> {
+        if !self.endpoint.as_ref().is_some_and(DaemonEndpoint::is_local) {
+            return Err("pull request tracking requires a local vapord".to_owned());
+        }
+        let token = crate::trigger_cli::token(self)?;
+        let path = format!("/v1/prs/{}", encode_path_segment(id));
+        let (status, resp_body) = self
+            .v2_send("DELETE", &path, None, Some(&token), IO_TIMEOUT)
+            .await?;
+        match status {
+            204 => Ok(true),
+            404 => Ok(false),
+            code => {
+                let detail = String::from_utf8_lossy(&resp_body);
+                Err(format!(
+                    "vapord untrack pr returned HTTP {code}: {}",
+                    detail.trim()
+                ))
+            }
+        }
+    }
+
+    /// Triggers an immediate pull request shepherd sweep (`POST /v1/prs/sweep`).
+    pub async fn sweep_tracked_prs(
+        &self,
+        request: &vapor_proto::SweepTrackedPrsRequest,
+    ) -> Result<vapor_proto::SweepTrackedPrsResponse, String> {
+        let body = serde_json::to_vec(request)
+            .map_err(|e| format!("failed to serialize pr sweep request: {e}"))?;
+        self.guarded_local_json(
+            "POST",
+            "/v1/prs/sweep",
+            Some(&body),
+            Duration::from_secs(90),
+            "pr sweep",
+        )
+        .await
     }
 
     /// Reports what became of a claimed message

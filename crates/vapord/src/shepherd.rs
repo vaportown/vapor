@@ -1,0 +1,1160 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+//! Pull request shepherd: tracks internal and external pull requests across
+//! restarts, monitors review feedback, conflicts, CI failures, and merges,
+//! delivers courteous alerts to live sessions, builds ground-truth session
+//! revival packets when the originating session exited, and triggers linked
+//! post-merge follow-up obligations.
+
+use std::collections::HashSet;
+use std::future::Future;
+use std::pin::Pin;
+use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use axum::{
+    Json, Router,
+    extract::{Path as UrlPath, State},
+    http::StatusCode,
+    routing::{delete, get, post},
+};
+use serde_json::Value;
+use vapor_core::landing::{PrState, valid_repo};
+use vapor_core::shepherd::{
+    DEFAULT_STALE_AFTER_SECS, PrLiveObservation, ShepherdEffect, build_revival_packet,
+    evaluate_tracked_pr,
+};
+use vapor_proto::{
+    RegisterTrackedPrRequest, RevivalPacket, SweepTrackedPrsRequest, SweepTrackedPrsResponse,
+    TrackedPrAction, TrackedPrKind, TrackedPrRecord,
+};
+use vapor_store::shepherd::InboxMessageMeta;
+
+use crate::DaemonState;
+
+const GH_TIMEOUT: Duration = Duration::from_secs(20);
+const DEFAULT_SHEPHERD_INTERVAL_SECS: u64 = 15 * 60;
+const MAX_CONCURRENT_INSPECTS: usize = 4;
+
+fn valid_github_login(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    !trimmed.is_empty()
+        && trimmed.len() <= 39
+        && !trimmed.starts_with('-')
+        && !trimmed.ends_with('-')
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+fn valid_github_pr_url(raw: &str) -> bool {
+    raw.starts_with("https://github.com/")
+        && !raw.chars().any(|ch| ch.is_control() || ch.is_whitespace())
+        && raw.len() <= 256
+}
+
+fn parse_env_logins(name: &str) -> Vec<String> {
+    std::env::var(name)
+        .ok()
+        .map(|raw| {
+            raw.split(',')
+                .map(str::trim)
+                .filter(|s| valid_github_login(s))
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Guarded local-only routes for pull request shepherding and revival packets.
+pub(crate) fn routes() -> Router<DaemonState> {
+    Router::new()
+        .route("/v1/prs", get(list_prs))
+        .route("/v1/prs/track", post(track_pr))
+        .route("/v1/prs/{id}", delete(untrack_pr))
+        .route("/v1/prs/sweep", post(sweep_prs))
+        .route("/v1/prs/revivals", get(list_revivals))
+        .route("/v1/prs/revivals/{event_key}/ack", post(ack_revival))
+}
+const MAX_TRACKED_LIST: usize = 200;
+
+static PR_ID_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn next_pr_id(now_secs: u64) -> String {
+    let seq = PR_ID_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("pr-{now_secs:x}-{seq}")
+}
+
+/// Discovered open pull request returned by `gh search prs`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveredPr {
+    pub repo: String,
+    pub pr: u64,
+    pub url: String,
+    pub is_draft: bool,
+    pub kind: TrackedPrKind,
+}
+
+type ShepherdFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, String>> + Send + 'a>>;
+
+/// Forge abstraction for pull request shepherding so unit tests run offline.
+pub trait ShepherdForge: Send + Sync {
+    fn inspect_pr<'a>(&'a self, repo: &'a str, pr: u64) -> ShepherdFuture<'a, PrLiveObservation>;
+    fn discover_prs<'a>(
+        &'a self,
+        owner: Option<&'a str>,
+        author: Option<&'a str>,
+    ) -> ShepherdFuture<'a, Vec<DiscoveredPr>>;
+}
+
+struct GhShepherdForge;
+
+async fn run_gh(args: &[&str]) -> Result<String, String> {
+    let mut cmd = tokio::process::Command::new("gh");
+    cmd.args(args)
+        .env("GH_PROMPT_DISABLED", "1")
+        .env("GH_NO_UPDATE_NOTIFIER", "1")
+        .env("NO_COLOR", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let output = tokio::time::timeout(GH_TIMEOUT, cmd.output())
+        .await
+        .map_err(|_| format!("gh timed out after {}s", GH_TIMEOUT.as_secs()))?
+        .map_err(|err| format!("failed to start gh: {err}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        return Err(if stderr.is_empty() {
+            format!("gh exited with {}", output.status)
+        } else {
+            stderr
+        });
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// Parses an RFC-3339 UTC timestamp (`YYYY-MM-DDTHH:MM:SSZ`) into Unix seconds.
+pub(crate) fn parse_rfc3339_secs(raw: &str) -> Option<u64> {
+    let s = raw.trim();
+    if s.len() < 20 {
+        return None;
+    }
+    let year: i64 = s.get(0..4)?.parse().ok()?;
+    let month: u32 = s.get(5..7)?.parse().ok()?;
+    let day: u32 = s.get(8..10)?.parse().ok()?;
+    let hour: u64 = s.get(11..13)?.parse().ok()?;
+    let min: u64 = s.get(14..16)?.parse().ok()?;
+    let sec: u64 = s.get(17..19)?.parse().ok()?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || min > 59 || sec > 60 {
+        return None;
+    }
+    // Howard Hinnant civil-from-days inverse (UTC).
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = u64::try_from(y - era * 400).ok()?;
+    let m_adj = if month > 2 {
+        u64::from(month - 3)
+    } else {
+        u64::from(month + 9)
+    };
+    let doy = (153 * m_adj + 2) / 5 + u64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + i64::try_from(doe).ok()? - 719_468;
+    if days < 0 {
+        return None;
+    }
+    Some(u64::try_from(days).ok()? * 86_400 + hour * 3_600 + min * 60 + sec)
+}
+
+/// Parses `gh pr view --json state,isDraft,headRefOid,mergeable,mergeStateStatus,author,comments,reviews,statusCheckRollup,updatedAt`.
+pub(crate) fn parse_pr_observation(raw: &str) -> Result<PrLiveObservation, String> {
+    let value: Value =
+        serde_json::from_str(raw.trim()).map_err(|e| format!("invalid gh pr view JSON: {e}"))?;
+    let state = match value.get("state").and_then(Value::as_str).unwrap_or("") {
+        "OPEN" => PrState::Open,
+        "MERGED" => PrState::Merged,
+        "CLOSED" => PrState::Closed,
+        other => return Err(format!("unknown PR state {other:?}")),
+    };
+    let is_draft = value
+        .get("isDraft")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let head_sha = value
+        .get("headRefOid")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let conflicting = matches!(
+        value.get("mergeable").and_then(Value::as_str),
+        Some("CONFLICTING")
+    ) || matches!(
+        value.get("mergeStateStatus").and_then(Value::as_str),
+        Some("DIRTY")
+    );
+    let pr_author = value
+        .get("author")
+        .and_then(|a| a.get("login"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let updated_at_secs = value
+        .get("updatedAt")
+        .and_then(Value::as_str)
+        .and_then(parse_rfc3339_secs)
+        .unwrap_or(0);
+
+    let failed_check = value
+        .get("statusCheckRollup")
+        .and_then(Value::as_array)
+        .and_then(|checks| {
+            checks.iter().find_map(|c| {
+                let conclusion = c
+                    .get("conclusion")
+                    .or_else(|| c.get("state"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if matches!(
+                    conclusion.to_ascii_uppercase().as_str(),
+                    "FAILURE" | "ERROR" | "TIMED_OUT" | "CANCELLED"
+                ) {
+                    c.get("name")
+                        .or_else(|| c.get("context"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                } else {
+                    None
+                }
+            })
+        });
+
+    let mut latest_external: Option<(u64, String, String)> = None;
+    let consider = |acc: &mut Option<(u64, String, String)>, item: &Value, ts_key: &str| {
+        let author = item
+            .get("author")
+            .and_then(|a| a.get("login"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if author.is_empty() || author.eq_ignore_ascii_case(pr_author) {
+            return;
+        }
+        let Some(ts) = item
+            .get(ts_key)
+            .and_then(Value::as_str)
+            .and_then(parse_rfc3339_secs)
+        else {
+            return;
+        };
+        let body = item
+            .get("body")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        if acc.as_ref().is_none_or(|(prev, _, _)| ts >= *prev) {
+            *acc = Some((ts, author.to_owned(), body));
+        }
+    };
+    if let Some(comments) = value.get("comments").and_then(Value::as_array) {
+        for c in comments {
+            consider(&mut latest_external, c, "createdAt");
+        }
+    }
+    if let Some(reviews) = value.get("reviews").and_then(Value::as_array) {
+        for r in reviews {
+            consider(&mut latest_external, r, "submittedAt");
+        }
+    }
+    let (latest_external_activity_at, latest_external_author, latest_external_excerpt) =
+        match latest_external {
+            Some((ts, author, excerpt)) => (Some(ts), Some(author), Some(excerpt)),
+            None => (None, None, None),
+        };
+
+    Ok(PrLiveObservation {
+        state,
+        is_draft,
+        head_sha,
+        conflicting,
+        failed_check,
+        latest_external_activity_at,
+        latest_external_author,
+        latest_external_excerpt,
+        updated_at_secs,
+    })
+}
+
+fn parse_search_results(raw: &str, kind: TrackedPrKind) -> Result<Vec<DiscoveredPr>, String> {
+    let items: Vec<Value> =
+        serde_json::from_str(raw.trim()).map_err(|e| format!("invalid gh search prs JSON: {e}"))?;
+    let mut out = Vec::new();
+    for item in items {
+        let Some(repo) = item
+            .get("repository")
+            .and_then(|r| r.get("nameWithOwner"))
+            .and_then(Value::as_str)
+        else {
+            continue;
+        };
+        let Some(pr) = item.get("number").and_then(Value::as_u64) else {
+            continue;
+        };
+        let url = item
+            .get("url")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("https://github.com/{repo}/pull/{pr}"));
+        let is_draft = item
+            .get("isDraft")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let author = item
+            .get("author")
+            .and_then(|a| a.get("login"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if author.contains("dependabot") {
+            continue;
+        }
+        out.push(DiscoveredPr {
+            repo: repo.to_ascii_lowercase(),
+            pr,
+            url,
+            is_draft,
+            kind,
+        });
+    }
+    Ok(out)
+}
+
+impl ShepherdForge for GhShepherdForge {
+    fn inspect_pr<'a>(&'a self, repo: &'a str, pr: u64) -> ShepherdFuture<'a, PrLiveObservation> {
+        Box::pin(async move {
+            let num = pr.to_string();
+            let fields = "state,isDraft,headRefOid,mergeable,mergeStateStatus,author,comments,reviews,statusCheckRollup,updatedAt";
+            let out = run_gh(&["pr", "view", &num, "-R", repo, "--json", fields]).await?;
+            parse_pr_observation(&out)
+        })
+    }
+
+    fn discover_prs<'a>(
+        &'a self,
+        owner: Option<&'a str>,
+        author: Option<&'a str>,
+    ) -> ShepherdFuture<'a, Vec<DiscoveredPr>> {
+        Box::pin(async move {
+            let mut found = Vec::new();
+            let mut seen: HashSet<(String, u64)> = HashSet::new();
+            if let Some(owner) = owner.map(str::trim).filter(|s| !s.is_empty()) {
+                if !valid_github_login(owner) {
+                    return Err(format!("invalid GitHub owner `{owner}`"));
+                }
+                let out = run_gh(&[
+                    "search",
+                    "prs",
+                    "--owner",
+                    owner,
+                    "--state",
+                    "open",
+                    "--limit",
+                    "50",
+                    "--json",
+                    "repository,number,url,isDraft,author",
+                ])
+                .await?;
+                for item in parse_search_results(&out, TrackedPrKind::Internal)? {
+                    if seen.insert((item.repo.clone(), item.pr)) {
+                        found.push(item);
+                    }
+                }
+            }
+            if let Some(author) = author.map(str::trim).filter(|s| !s.is_empty()) {
+                if !valid_github_login(author) {
+                    return Err(format!("invalid GitHub author `{author}`"));
+                }
+                let out = run_gh(&[
+                    "search",
+                    "prs",
+                    "--author",
+                    author,
+                    "--state",
+                    "open",
+                    "--limit",
+                    "50",
+                    "--json",
+                    "repository,number,url,isDraft,author",
+                ])
+                .await?;
+                for item in parse_search_results(&out, TrackedPrKind::External)? {
+                    if seen.insert((item.repo.clone(), item.pr)) {
+                        found.push(item);
+                    }
+                }
+            }
+            Ok(found)
+        })
+    }
+}
+
+impl DaemonState {
+    /// Registers or updates a tracked pull request on this host.
+    pub fn track_pr(
+        &self,
+        req: RegisterTrackedPrRequest,
+    ) -> Result<TrackedPrRecord, (StatusCode, String)> {
+        if !valid_repo(&req.repo) || req.pr == 0 {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "repo must be owner/name and pr must be > 0".to_owned(),
+            ));
+        }
+        let repo = req.repo.to_ascii_lowercase();
+        let url = if req.url.trim().is_empty() {
+            format!("https://github.com/{repo}/pull/{}", req.pr)
+        } else {
+            let trimmed = req.url.trim();
+            if !valid_github_pr_url(trimmed) {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "url must be a valid https://github.com/ URL without control characters"
+                        .to_owned(),
+                ));
+            }
+            trimmed.to_owned()
+        };
+        let now = Self::now_secs();
+        let record = TrackedPrRecord {
+            id: next_pr_id(now),
+            repo,
+            pr: req.pr,
+            url,
+            kind: req.kind,
+            origin_session: req.origin_session,
+            head_sha: String::new(),
+            is_draft: false,
+            conflicting: false,
+            checks_failed: false,
+            state: "open".to_owned(),
+            last_action: TrackedPrAction::None,
+            last_notified_key: None,
+            last_review_notified_at: 0,
+            followup: req.followup,
+            created_at_secs: now,
+            updated_at_secs: now,
+        };
+        let db = self
+            .vapor_store()
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        db.tracked_pr_upsert(&self.host_id().0, &record)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))
+    }
+
+    /// Inserts a discovered pull request without clobbering any existing tracked record.
+    fn insert_discovered_pr(&self, item: DiscoveredPr) -> Result<bool, (StatusCode, String)> {
+        if !valid_repo(&item.repo) || item.pr == 0 {
+            return Ok(false);
+        }
+        let repo = item.repo.to_ascii_lowercase();
+        let url = if valid_github_pr_url(item.url.trim()) {
+            item.url.trim().to_owned()
+        } else {
+            format!("https://github.com/{repo}/pull/{}", item.pr)
+        };
+        let now = Self::now_secs();
+        let record = TrackedPrRecord {
+            id: next_pr_id(now),
+            repo,
+            pr: item.pr,
+            url,
+            kind: item.kind,
+            origin_session: None,
+            head_sha: String::new(),
+            is_draft: false,
+            conflicting: false,
+            checks_failed: false,
+            state: "open".to_owned(),
+            last_action: TrackedPrAction::None,
+            last_notified_key: None,
+            last_review_notified_at: 0,
+            followup: None,
+            created_at_secs: now,
+            updated_at_secs: now,
+        };
+        let db = self
+            .vapor_store()
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        db.tracked_pr_insert_if_missing(&self.host_id().0, &record)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))
+    }
+
+    /// Lists all pull requests tracked by this host.
+    pub fn list_tracked_prs(&self) -> Result<Vec<TrackedPrRecord>, (StatusCode, String)> {
+        let db = self
+            .vapor_store()
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        db.tracked_prs_list(&self.host_id().0, MAX_TRACKED_LIST)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))
+    }
+
+    /// Lists unacknowledged revival packets persisted by the PR shepherd.
+    pub fn list_pr_revivals(&self) -> Result<Vec<RevivalPacket>, (StatusCode, String)> {
+        let db = self
+            .vapor_store()
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        db.pr_revivals_list(&self.host_id().0, MAX_TRACKED_LIST)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))
+    }
+
+    /// Marks a persisted revival packet acknowledged by `event_key`.
+    pub fn ack_pr_revival(&self, event_key: &str) -> Result<bool, (StatusCode, String)> {
+        let db = self
+            .vapor_store()
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        db.pr_revival_ack(&self.host_id().0, event_key, Self::now_secs())
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))
+    }
+
+    /// Removes a tracked pull request by id or `owner/repo#number`.
+    pub fn untrack_pr(&self, id: &str) -> Result<bool, (StatusCode, String)> {
+        let db = self
+            .vapor_store()
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        db.tracked_pr_delete(&self.host_id().0, id)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))
+    }
+
+    /// Sweeps tracked pull requests against `forge`, optionally discovering open PRs first.
+    pub async fn sweep_tracked_prs_with(
+        &self,
+        forge: &dyn ShepherdForge,
+        req: SweepTrackedPrsRequest,
+    ) -> Result<SweepTrackedPrsResponse, (StatusCode, String)> {
+        if let Some(owner) = req
+            .discover_owner
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && !valid_github_login(owner)
+        {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!("invalid discover_owner `{owner}`"),
+            ));
+        }
+        if let Some(author) = req
+            .discover_author
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && !valid_github_login(author)
+        {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!("invalid discover_author `{author}`"),
+            ));
+        }
+
+        let mut response = SweepTrackedPrsResponse::default();
+        if req.discover_owner.is_some() || req.discover_author.is_some() {
+            let discovered = forge
+                .discover_prs(
+                    req.discover_owner.as_deref(),
+                    req.discover_author.as_deref(),
+                )
+                .await
+                .map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
+            let state = self.clone();
+            let newly_inserted = crate::blocking::run(move || {
+                let mut seen: HashSet<(String, u64)> = HashSet::new();
+                let mut count = 0usize;
+                // Process Internal items before External so owned-org PRs are never
+                // misclassified as external when both owner and author are supplied.
+                let mut ordered = discovered;
+                ordered.sort_by_key(|item| match item.kind {
+                    TrackedPrKind::Internal => 0u8,
+                    TrackedPrKind::External => 1u8,
+                });
+                for item in ordered {
+                    if !seen.insert((item.repo.to_ascii_lowercase(), item.pr)) {
+                        continue;
+                    }
+                    if state.insert_discovered_pr(item)? {
+                        count += 1;
+                    }
+                }
+                Ok::<usize, (StatusCode, String)>(count)
+            })
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
+            response.discovered = newly_inserted;
+        }
+
+        let stale_after = req.stale_after_secs.unwrap_or(DEFAULT_STALE_AFTER_SECS);
+        let state_for_list = self.clone();
+        let tracked = crate::blocking::run(move || state_for_list.list_tracked_prs())
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
+        let now = Self::now_secs();
+
+        // Filter to active tracked PRs and inspect them in bounded parallel batches.
+        let active_records: Vec<TrackedPrRecord> = tracked
+            .into_iter()
+            .filter(|record| {
+                let done_merged = record.state == "merged"
+                    && record
+                        .followup
+                        .as_ref()
+                        .is_none_or(|f| f.triggered_at_secs.is_some());
+                record.state != "closed" && !done_merged
+            })
+            .collect();
+
+        let mut inspected: Vec<(TrackedPrRecord, PrLiveObservation)> = Vec::new();
+        for chunk in active_records.chunks(MAX_CONCURRENT_INSPECTS) {
+            let futs = chunk.iter().map(|rec| forge.inspect_pr(&rec.repo, rec.pr));
+            let results = futures_util::future::join_all(futs).await;
+            for (rec, res) in chunk.iter().cloned().zip(results) {
+                if let Ok(obs) = res {
+                    inspected.push((rec, obs));
+                }
+            }
+        }
+
+        let state_for_apply = self.clone();
+        let apply_result = crate::blocking::run(move || {
+            let host = state_for_apply.host_id().0.clone();
+            let db = state_for_apply
+                .vapor_store()
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            let mut checked = 0usize;
+            let mut notifications_queued = 0usize;
+            let mut followups_triggered = 0usize;
+            let mut revivals = Vec::new();
+
+            for (mut record, obs) in inspected {
+                checked += 1;
+                let origin_live = record
+                    .origin_session
+                    .as_deref()
+                    .is_some_and(|s| state_for_apply.resolve_live_session(s).is_some());
+                let effects = evaluate_tracked_pr(&mut record, &obs, origin_live, now, stale_after);
+                let mut all_delivered = true;
+
+                for effect in effects {
+                    match effect {
+                        ShepherdEffect::NotifyLiveSession {
+                            session_id,
+                            key,
+                            mode,
+                            text,
+                        } => {
+                            let meta = InboxMessageMeta {
+                                message_id: key.clone(),
+                                from_session: Some("pr-shepherd".to_owned()),
+                                correlation_id: Some(key.clone()),
+                                delivery_mode: mode,
+                                expects_reply: false,
+                                reply_to_id: None,
+                                created: now,
+                            };
+                            match state_for_apply.queue_session_message_with_meta(
+                                &session_id,
+                                &key,
+                                &text,
+                                meta,
+                            ) {
+                                Ok(crate::inbox::Queued::Queued) => {
+                                    notifications_queued += 1;
+                                }
+                                Ok(crate::inbox::Queued::AlreadyQueued) => {}
+                                Ok(crate::inbox::Queued::NoSession) | Err(_) => {
+                                    // Live session vanished or refused key: fall back to a
+                                    // durable revival packet instead of dropping the event.
+                                    let packet = build_revival_packet(
+                                        &record,
+                                        record.last_action,
+                                        key,
+                                        text,
+                                    );
+                                    if db.pr_revival_put(&host, &packet, now).is_ok() {
+                                        revivals.push(packet);
+                                    } else {
+                                        all_delivered = false;
+                                    }
+                                }
+                            }
+                        }
+                        ShepherdEffect::EmitRevival { packet } => {
+                            if db.pr_revival_put(&host, &packet, now).is_ok() {
+                                revivals.push(packet);
+                            } else {
+                                all_delivered = false;
+                            }
+                        }
+                        ShepherdEffect::TriggerFollowup { .. } => {
+                            followups_triggered += 1;
+                        }
+                    }
+                }
+
+                // Persist updated deduplication/trigger markers only once every
+                // emitted effect was durably queued or stored in `pr_revivals`.
+                if all_delivered {
+                    let _ = db.tracked_pr_save(&record);
+                }
+            }
+            Ok::<_, (StatusCode, String)>((
+                checked,
+                notifications_queued,
+                followups_triggered,
+                revivals,
+            ))
+        })
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
+
+        response.checked = apply_result.0;
+        response.notifications_queued = apply_result.1;
+        response.followups_triggered = apply_result.2;
+        response.revivals = apply_result.3;
+        Ok(response)
+    }
+
+    /// Spawns the background PR shepherd loop (default 15-minute cadence).
+    /// Set `VAPOR_PR_SHEPHERD_INTERVAL_SECS=0` to disable automatic background sweeps.
+    /// Optional `VAPOR_PR_SHEPHERD_OWNERS` and `VAPOR_PR_SHEPHERD_AUTHORS` (comma-separated)
+    /// enable automatic open pull request discovery on each sweep.
+    pub fn spawn_pr_shepherd_supervisor(&self) -> tokio::task::JoinHandle<()> {
+        let interval_secs = std::env::var("VAPOR_PR_SHEPHERD_INTERVAL_SECS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(DEFAULT_SHEPHERD_INTERVAL_SECS);
+        let owners = parse_env_logins("VAPOR_PR_SHEPHERD_OWNERS");
+        let authors = parse_env_logins("VAPOR_PR_SHEPHERD_AUTHORS");
+        let state = self.clone();
+        tokio::spawn(async move {
+            if interval_secs == 0 {
+                return;
+            }
+            let mut ticker = tokio::time::interval(Duration::from_secs(interval_secs.max(60)));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            // Skip immediate tick at startup so daemon boot stays instant.
+            ticker.tick().await;
+            let forge = GhShepherdForge;
+            loop {
+                ticker.tick().await;
+                if owners.is_empty() && authors.is_empty() {
+                    let state_check = state.clone();
+                    let has_tracked = crate::blocking::run(move || {
+                        state_check
+                            .list_tracked_prs()
+                            .map(|list| !list.is_empty())
+                            .unwrap_or(false)
+                    })
+                    .await
+                    .unwrap_or(false);
+                    if has_tracked {
+                        let _ = state
+                            .sweep_tracked_prs_with(&forge, SweepTrackedPrsRequest::default())
+                            .await;
+                    }
+                } else {
+                    // Discover every configured owner before any author so owned-org PRs
+                    // are always classified as Internal, then run a single sweep pass.
+                    let mut all_discovered = Vec::new();
+                    for owner in &owners {
+                        if let Ok(items) = forge.discover_prs(Some(owner.as_str()), None).await {
+                            all_discovered.extend(items);
+                        }
+                    }
+                    for author in &authors {
+                        if let Ok(items) = forge.discover_prs(None, Some(author.as_str())).await {
+                            all_discovered.extend(items);
+                        }
+                    }
+                    let state_ins = state.clone();
+                    let _ = crate::blocking::run(move || {
+                        let mut seen: HashSet<(String, u64)> = HashSet::new();
+                        for item in all_discovered {
+                            if seen.insert((item.repo.to_ascii_lowercase(), item.pr)) {
+                                let _ = state_ins.insert_discovered_pr(item);
+                            }
+                        }
+                    })
+                    .await;
+                    let _ = state
+                        .sweep_tracked_prs_with(&forge, SweepTrackedPrsRequest::default())
+                        .await;
+                }
+            }
+        })
+    }
+}
+
+/// `GET /v1/prs`
+pub(crate) async fn list_prs(
+    State(state): State<DaemonState>,
+) -> Result<Json<Vec<TrackedPrRecord>>, (StatusCode, String)> {
+    let prs = crate::blocking::run(move || state.list_tracked_prs())
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
+    Ok(Json(prs))
+}
+
+/// `GET /v1/prs/revivals`
+pub(crate) async fn list_revivals(
+    State(state): State<DaemonState>,
+) -> Result<Json<Vec<RevivalPacket>>, (StatusCode, String)> {
+    let revivals = crate::blocking::run(move || state.list_pr_revivals())
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
+    Ok(Json(revivals))
+}
+
+/// `POST /v1/prs/revivals/{event_key}/ack`
+pub(crate) async fn ack_revival(
+    State(state): State<DaemonState>,
+    UrlPath(event_key): UrlPath<String>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let acked = crate::blocking::run(move || state.ack_pr_revival(&event_key))
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
+    if acked {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err((
+            StatusCode::NOT_FOUND,
+            "unknown or already acknowledged revival packet".to_owned(),
+        ))
+    }
+}
+
+/// `POST /v1/prs/track`
+pub(crate) async fn track_pr(
+    State(state): State<DaemonState>,
+    Json(body): Json<RegisterTrackedPrRequest>,
+) -> Result<Json<TrackedPrRecord>, (StatusCode, String)> {
+    let record = crate::blocking::run(move || state.track_pr(body))
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
+    Ok(Json(record))
+}
+
+/// `DELETE /v1/prs/{id}`
+pub(crate) async fn untrack_pr(
+    State(state): State<DaemonState>,
+    UrlPath(id): UrlPath<String>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let removed = crate::blocking::run(move || state.untrack_pr(&id))
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
+    if removed {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err((
+            StatusCode::NOT_FOUND,
+            "unknown tracked pull request".to_owned(),
+        ))
+    }
+}
+
+/// `POST /v1/prs/sweep`
+pub(crate) async fn sweep_prs(
+    State(state): State<DaemonState>,
+    Json(body): Json<SweepTrackedPrsRequest>,
+) -> Result<Json<SweepTrackedPrsResponse>, (StatusCode, String)> {
+    let forge = GhShepherdForge;
+    let report = state.sweep_tracked_prs_with(&forge, body).await?;
+    Ok(Json(report))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use vapor_proto::{
+        AccountId, AccountReadiness, AccountRecord, AdoptSessionRequest, MessageDeliveryMode,
+        PrFollowupObligation, ProviderKind, SessionId,
+    };
+
+    struct FakeShepherdForge {
+        observations: HashMap<(String, u64), PrLiveObservation>,
+    }
+
+    impl ShepherdForge for FakeShepherdForge {
+        fn inspect_pr<'a>(
+            &'a self,
+            repo: &'a str,
+            pr: u64,
+        ) -> ShepherdFuture<'a, PrLiveObservation> {
+            let key = (repo.to_ascii_lowercase(), pr);
+            let obs = self
+                .observations
+                .get(&key)
+                .cloned()
+                .ok_or_else(|| format!("missing fixture for {repo}#{pr}"));
+            Box::pin(async move { obs })
+        }
+
+        fn discover_prs<'a>(
+            &'a self,
+            _owner: Option<&'a str>,
+            _author: Option<&'a str>,
+        ) -> ShepherdFuture<'a, Vec<DiscoveredPr>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+    }
+
+    #[test]
+    fn parses_rfc3339_and_pr_observation_with_external_review_comment() {
+        assert_eq!(
+            parse_rfc3339_secs("2026-12-11T02:07:13Z"),
+            Some(1_796_954_833)
+        );
+        let json = r#"{
+            "state": "OPEN",
+            "isDraft": false,
+            "headRefOid": "2077b496cefe0d43028d7c07e899a8784a43793d",
+            "mergeable": "MERGEABLE",
+            "mergeStateStatus": "CLEAN",
+            "author": {"login": "hraness"},
+            "updatedAt": "2026-12-11T02:07:13Z",
+            "comments": [
+                {"author": {"login": "hraness"}, "body": "self comment", "createdAt": "2026-12-10T01:00:00Z"},
+                {"author": {"login": "ystreet"}, "body": "Please remove the Co-Authored-By.\n\nLGTM.", "createdAt": "2026-12-11T02:07:13Z"}
+            ],
+            "reviews": [],
+            "statusCheckRollup": []
+        }"#;
+        let obs = parse_pr_observation(json).unwrap();
+        assert_eq!(obs.state, PrState::Open);
+        assert_eq!(obs.latest_external_author.as_deref(), Some("ystreet"));
+        assert!(
+            obs.latest_external_excerpt
+                .as_deref()
+                .unwrap()
+                .contains("Co-Authored-By")
+        );
+    }
+
+    #[tokio::test]
+    async fn sweep_delivers_btw_to_live_session_and_triggers_followup_on_merge() {
+        let state = DaemonState::new(Default::default(), None, None);
+        state
+            .upsert_account(AccountRecord {
+                facets: Default::default(),
+                id: AccountId("claude:work".into()),
+                label: "work".into(),
+                provider: ProviderKind::Claude,
+                host_id: None,
+                pinned_host: None,
+                config_dir: None,
+                readiness: AccountReadiness::Ready,
+                usage: None,
+                active_sessions: 0,
+                active_frontier_sessions: 0,
+                supports_images: true,
+            })
+            .await
+            .unwrap();
+        let rec_id = state
+            .adopt_session(AdoptSessionRequest {
+                native_session_id: None,
+                pid: std::process::id(),
+                host_id: Some(state.host_id().clone()),
+                session_id: SessionId("wrap-turn".into()),
+                account_id: AccountId("claude:work".into()),
+                provider: ProviderKind::Claude,
+                cwd: "/work/vapor".into(),
+                rex_session: None,
+                rex_block: None,
+            })
+            .await
+            .unwrap()
+            .id;
+
+        state
+            .track_pr(RegisterTrackedPrRequest {
+                repo: "ystreet/turn-proto".into(),
+                pr: 121,
+                url: String::new(),
+                kind: TrackedPrKind::External,
+                origin_session: Some(rec_id.clone()),
+                followup: Some(PrFollowupObligation {
+                    target_repo: "vaportown/vapor".into(),
+                    goal: "Bump turn-proto crate".into(),
+                    context_ref: None,
+                    triggered_at_secs: None,
+                }),
+            })
+            .unwrap();
+
+        let mut observations = HashMap::new();
+        observations.insert(
+            ("ystreet/turn-proto".to_owned(), 121),
+            PrLiveObservation {
+                state: PrState::Open,
+                is_draft: false,
+                head_sha: "2077b49".into(),
+                conflicting: false,
+                failed_check: None,
+                latest_external_activity_at: Some(1_796_954_833),
+                latest_external_author: Some("ystreet".into()),
+                latest_external_excerpt: Some("Please remove Co-Authored-By. LGTM.".into()),
+                updated_at_secs: 1_796_954_833,
+            },
+        );
+        let forge = FakeShepherdForge { observations };
+        let sweep1 = state
+            .sweep_tracked_prs_with(&forge, SweepTrackedPrsRequest::default())
+            .await
+            .unwrap();
+        assert_eq!(sweep1.checked, 1);
+        assert_eq!(sweep1.notifications_queued, 1);
+        assert!(sweep1.revivals.is_empty());
+
+        // Claiming while actively working with supports_btw=true delivers the `/btw` alert!
+        let msg = state
+            .claim_session_message(
+                "wrap-turn",
+                vapor_proto::SessionDeliveryState::ActivelyWorking,
+                true,
+            )
+            .unwrap()
+            .expect("expected btw review alert while actively working");
+        assert_eq!(msg.delivery_mode, MessageDeliveryMode::BtwSideChat);
+        assert!(msg.text.contains("ystreet"));
+
+        // Now mark the external PR merged -> triggers follow-up once!
+        let mut merged_obs = HashMap::new();
+        merged_obs.insert(
+            ("ystreet/turn-proto".to_owned(), 121),
+            PrLiveObservation {
+                state: PrState::Merged,
+                is_draft: false,
+                head_sha: "e593057".into(),
+                conflicting: false,
+                failed_check: None,
+                latest_external_activity_at: None,
+                latest_external_author: None,
+                latest_external_excerpt: None,
+                updated_at_secs: 1_796_960_000,
+            },
+        );
+        let merged_forge = FakeShepherdForge {
+            observations: merged_obs,
+        };
+        let sweep2 = state
+            .sweep_tracked_prs_with(&merged_forge, SweepTrackedPrsRequest::default())
+            .await
+            .unwrap();
+        assert_eq!(sweep2.followups_triggered, 1);
+    }
+
+    #[tokio::test]
+    async fn ended_session_persists_durable_revival_and_discovery_preserves_internal_kind() {
+        use axum::{body::Body, http::Request};
+        use tower::ServiceExt;
+
+        struct DiscoveringForge {
+            discovered: Vec<DiscoveredPr>,
+            observations: HashMap<(String, u64), PrLiveObservation>,
+        }
+        impl ShepherdForge for DiscoveringForge {
+            fn inspect_pr<'a>(
+                &'a self,
+                repo: &'a str,
+                pr: u64,
+            ) -> ShepherdFuture<'a, PrLiveObservation> {
+                let key = (repo.to_ascii_lowercase(), pr);
+                let obs = self
+                    .observations
+                    .get(&key)
+                    .cloned()
+                    .ok_or_else(|| format!("missing {repo}#{pr}"));
+                Box::pin(async move { obs })
+            }
+            fn discover_prs<'a>(
+                &'a self,
+                _owner: Option<&'a str>,
+                _author: Option<&'a str>,
+            ) -> ShepherdFuture<'a, Vec<DiscoveredPr>> {
+                let items = self.discovered.clone();
+                Box::pin(async move { Ok(items) })
+            }
+        }
+
+        let state = DaemonState::new(Default::default(), None, None);
+        // Relay never serves /v1/prs*.
+        let relay = crate::http::relay_router(state.clone());
+        let resp = relay
+            .oneshot(Request::get("/v1/prs").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+        // Discovery returning the same owned-org PR as both External and Internal keeps Internal
+        // and counts it once, and subsequent sweeps count 0 new discoveries.
+        let mut observations = HashMap::new();
+        observations.insert(
+            ("vaportown/vapor".to_owned(), 295),
+            PrLiveObservation {
+                state: PrState::Open,
+                is_draft: false,
+                head_sha: "abc1234".into(),
+                conflicting: true,
+                failed_check: None,
+                latest_external_activity_at: None,
+                latest_external_author: None,
+                latest_external_excerpt: None,
+                updated_at_secs: 1_796_954_833,
+            },
+        );
+        let forge = DiscoveringForge {
+            discovered: vec![
+                DiscoveredPr {
+                    repo: "vaportown/vapor".into(),
+                    pr: 295,
+                    url: "https://github.com/vaportown/vapor/pull/295".into(),
+                    is_draft: false,
+                    kind: TrackedPrKind::External,
+                },
+                DiscoveredPr {
+                    repo: "vaportown/vapor".into(),
+                    pr: 295,
+                    url: "https://github.com/vaportown/vapor/pull/295".into(),
+                    is_draft: false,
+                    kind: TrackedPrKind::Internal,
+                },
+            ],
+            observations,
+        };
+        let req = SweepTrackedPrsRequest {
+            discover_owner: Some("vaportown".into()),
+            discover_author: Some("hraness".into()),
+            stale_after_secs: None,
+        };
+        let first = state
+            .sweep_tracked_prs_with(&forge, req.clone())
+            .await
+            .unwrap();
+        assert_eq!(first.discovered, 1);
+        assert_eq!(first.revivals.len(), 1);
+
+        let list = state.list_tracked_prs().unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].kind, TrackedPrKind::Internal);
+
+        // Revival packet is durably stored in pr_revivals and can be listed & acked.
+        let pending = state.list_pr_revivals().unwrap();
+        assert_eq!(pending.len(), 1);
+        assert!(!pending[0].event_key.is_empty());
+        assert!(state.ack_pr_revival(&pending[0].event_key).unwrap());
+        assert!(state.list_pr_revivals().unwrap().is_empty());
+
+        // Second sweep does not over-count discovered PRs.
+        let second = state.sweep_tracked_prs_with(&forge, req).await.unwrap();
+        assert_eq!(second.discovered, 0);
+    }
+}

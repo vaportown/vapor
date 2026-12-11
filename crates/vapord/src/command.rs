@@ -466,6 +466,7 @@ async fn run(cfg: CliConfig) -> Result<bool, String> {
     }
     let mission_supervisor = state.spawn_mission_supervisor();
     let landing_supervisor = state.spawn_landing_supervisor();
+    let shepherd_supervisor = state.spawn_pr_shepherd_supervisor();
     let reaper = state.spawn_reaper(DEFAULT_REAPER_INTERVAL);
     let probe_interval_secs = cfg
         .probe_interval_secs
@@ -566,6 +567,7 @@ async fn run(cfg: CliConfig) -> Result<bool, String> {
     }
     mission_supervisor.abort();
     landing_supervisor.abort();
+    shepherd_supervisor.abort();
     retention.abort();
     search_upkeep.abort();
     if let Some(sender) = telemetry_sender {

@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU8, Ordering},
 };
 use vapor_proto::{
     AccountId, AccountReadiness, AccountRecord, AdoptSessionRequest, AttachTaskRequest,
@@ -45,6 +45,8 @@ enum Command {
     Ask(Vec<String>),
     Report(Vec<String>),
     Land(Vec<String>),
+    Msg(Vec<String>),
+    Prs(Vec<String>),
     ForumShow {
         id: String,
         location_only: bool,
@@ -211,6 +213,8 @@ where
         "ask" => Ok(Command::Ask(iter.collect())),
         "report" => Ok(Command::Report(iter.collect())),
         "land" => Ok(Command::Land(iter.collect())),
+        "msg" | "message" => Ok(Command::Msg(iter.collect())),
+        "prs" | "pr" => Ok(Command::Prs(iter.collect())),
         "forum" => {
             let usage = "usage: vapor forum show post/<id> [--json | --location-json] or vapor forum start post/<id> --json-stdin";
             let action = iter.next().ok_or(usage)?;
@@ -1236,6 +1240,8 @@ USAGE:
   vapor ask <question...>                 From a session: ask the person and wait for the answer
   vapor report <title...> [--problem]     From a session: leave the person a report
   vapor land [<number|url>] [--no-merge]  Hand a pushed pull request to vapord to watch and merge
+  vapor msg send|reply --help             Send courteous `/btw` or main-turn messages between sessions
+  vapor prs list|track|untrack|sweep      Track and babysit internal and external pull requests
   vapor forum show post/<id>              Read an attributed Forum post on its host
   vapor forum start post/<id> --json-stdin  Start a session in the confirmed Forum project
   vapor trail [ARGS...]                   Run Vapor Trail on this machine
@@ -1366,6 +1372,8 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
         Command::Ask(args) => crate::notification_cli::run_ask(&args).await,
         Command::Report(args) => crate::notification_cli::run_report(&args).await,
         Command::Land(args) => crate::land_cli::run(&args).await,
+        Command::Msg(args) => crate::msg_cli::run(&args).await,
+        Command::Prs(args) => crate::prs_cli::run(&args).await,
         Command::ForumStart(id) => {
             let result = crate::client::start_forum_session(&id).await?;
             println!(
@@ -2563,13 +2571,29 @@ async fn run_provider(
     // daemon is on another machine.
     let inbox = has_inbox(mission_run, &client).then(|| {
         let idle = Arc::new(AtomicBool::new(false));
+        let readiness = Arc::new(AtomicU8::new(
+            vapor_proto::SessionDeliveryState::HumanActive.to_u8(),
+        ));
+        let supports_btw = Arc::new(AtomicBool::new(config.provider.supports_btw()));
         let (messages, held) = std::sync::mpsc::channel();
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
         let client = client.clone();
         let session = config.session_id.0.clone();
+        let poll_readiness = Arc::clone(&readiness);
+        let poll_btw = Arc::clone(&supports_btw);
         let fetch = move || {
             let (client, session) = (client.clone(), session.clone());
-            async move { client.session_inbox(&session).await }
+            let state =
+                vapor_proto::SessionDeliveryState::from_u8(poll_readiness.load(Ordering::Relaxed));
+            let btw = poll_btw.load(Ordering::Relaxed);
+            async move {
+                if state == vapor_proto::SessionDeliveryState::HumanActive {
+                    return Ok(None);
+                }
+                client
+                    .session_inbox_with_readiness(&session, state, btw)
+                    .await
+            }
         };
         // A message that arrives as the session ends has nobody to type it.
         let lost_tx = event_tx.clone();
@@ -2586,12 +2610,21 @@ async fn run_provider(
             stopped,
             lost,
         ));
-        (poller, stop, held, idle, event_tx.clone())
+        (
+            poller,
+            stop,
+            held,
+            idle,
+            readiness,
+            supports_btw,
+            event_tx.clone(),
+        )
     });
     let (inbox_poller, inbox_link) = match inbox {
-        Some((poller, stop, held, idle, settle_tx)) => {
-            (Some((poller, stop)), Some((held, idle, settle_tx)))
-        }
+        Some((poller, stop, held, idle, readiness, supports_btw, settle_tx)) => (
+            Some((poller, stop)),
+            Some((held, idle, readiness, supports_btw, settle_tx)),
+        ),
         None => (None, None),
     };
     let register_tx = event_tx.clone();
@@ -2639,13 +2672,15 @@ async fn run_provider(
                 let session = token_session.clone();
                 move || token_client.session_token_for(&session)
             });
-        if let Some((held, idle, settle_tx)) = inbox_link {
-            runner = runner.with_inbox(
+        if let Some((held, idle, readiness, supports_btw, settle_tx)) = inbox_link {
+            runner = runner.with_inbox_readiness(
                 held,
                 move |id, outcome| {
                     let _ = settle_tx.send(ToDaemon::InboxSettled(id, outcome));
                 },
                 idle,
+                readiness,
+                supports_btw,
             );
         }
         if let Some(tid) = attach_task_id {
@@ -3242,10 +3277,10 @@ mod tests {
             async move {
                 match n {
                     3 | 4 => Err("vapord inbox returned HTTP 404".to_owned()),
-                    6 => Ok(Some(vapor_proto::InboxMessage {
-                        id: "landing/7/merged".into(),
-                        text: "Merged.".into(),
-                    })),
+                    6 => Ok(Some(vapor_proto::InboxMessage::simple(
+                        "landing/7/merged",
+                        "Merged.",
+                    ))),
                     _ => Ok(None),
                 }
             }
@@ -3290,10 +3325,10 @@ mod tests {
         let lost = Arc::new(std::sync::Mutex::new(Vec::new()));
         let sink = Arc::clone(&lost);
         let fetch = || async {
-            Ok(Some(vapor_proto::InboxMessage {
-                id: "landing/7/merged".into(),
-                text: "Merged.".into(),
-            }))
+            Ok(Some(vapor_proto::InboxMessage::simple(
+                "landing/7/merged",
+                "Merged.",
+            )))
         };
         drop(rx);
         poll_inbox(fetch, idle, tx, stopped, move |id| {

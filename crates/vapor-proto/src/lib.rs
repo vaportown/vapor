@@ -6,6 +6,7 @@
 
 pub mod chapters;
 pub mod dispatch;
+pub mod messaging_shepherd;
 pub mod missions;
 pub mod pool_governor;
 
@@ -13,6 +14,12 @@ pub mod search;
 
 pub mod surface;
 
+pub use messaging_shepherd::{
+    MessageDeliveryMode, PrFollowupObligation, RegisterTrackedPrRequest,
+    ReplySessionMessageRequest, RevivalPacket, SendSessionMessageRequest,
+    SendSessionMessageResponse, SessionDeliveryState, SweepTrackedPrsRequest,
+    SweepTrackedPrsResponse, TrackedPrAction, TrackedPrKind, TrackedPrRecord,
+};
 pub use pool_governor::{
     DrainStrategy, EXCLUSIVE_SLOT_FACET, ExclusiveSlotMeta, ExclusiveSlotState, FuelPressureBand,
     HEALTH_FACET, HarnessHealthEvent, HarnessHealthEventKind, HarnessHealthSummary,
@@ -39,6 +46,12 @@ impl ProviderKind {
             Self::Codex => "codex",
             Self::Antigravity => "antigravity",
         }
+    }
+
+    /// Returns whether harnesses for this provider support `/btw` side-chat delivery.
+    #[must_use]
+    pub const fn supports_btw(self) -> bool {
+        matches!(self, Self::Claude | Self::Codex | Self::Antigravity)
     }
 
     /// Returns whether harnesses for this provider can run concurrently on one host
@@ -834,13 +847,40 @@ pub struct LandResponse {
     pub created: bool,
 }
 
-/// One message `vapord` holds for a session's wrapper to type at an empty prompt.
-/// `GET /v1/sessions/{id}/inbox` answers with the next one, or `null`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// One message `vapord` holds for a session's wrapper to type at an empty prompt
+/// or via `/btw` side-chat. `GET /v1/sessions/{id}/inbox` answers with the next
+/// deliverable one, or `null`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InboxMessage {
     pub id: String,
     /// One line with no control characters.
     pub text: String,
+    /// Optional sender session id for reply routing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_session: Option<String>,
+    /// Optional correlation id for bidirectional ask/reply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub correlation_id: Option<String>,
+    /// Delivery etiquette mode (`main_turn`, `btw_side_chat`, or `urgent_interrupt`).
+    #[serde(default, skip_serializing_if = "MessageDeliveryMode::is_main_turn")]
+    pub delivery_mode: MessageDeliveryMode,
+    /// Whether the sender expects a reply back via `vapor msg reply`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub expects_reply: bool,
+    /// Optional original message id this reply answers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to_id: Option<String>,
+}
+
+impl InboxMessage {
+    #[must_use]
+    pub fn simple(id: impl Into<String>, text: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            text: text.into(),
+            ..Self::default()
+        }
+    }
 }
 
 /// Request payload for `POST /v1/sessions/{id}/inbox/{message}`: what became of a
@@ -2565,6 +2605,7 @@ mod tests {
         let message = InboxMessage {
             id: "landing/land-1/failed/0123abcd/1".into(),
             text: "A check failed.".into(),
+            ..InboxMessage::default()
         };
         let encoded = serde_json::to_string(&Some(&message)).unwrap();
         assert_eq!(
