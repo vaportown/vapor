@@ -27,6 +27,7 @@ pub mod mission_checkpoint;
 pub mod notification_cli;
 pub mod plugin_scaffold;
 pub mod rex;
+mod sessions_view;
 pub mod surface_session;
 pub mod swap;
 pub mod systemd;

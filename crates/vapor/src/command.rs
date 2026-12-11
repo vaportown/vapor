@@ -37,6 +37,7 @@ enum Command {
     Trail(Vec<String>),
     History(Vec<String>),
     Field(Vec<String>),
+    SessionsView(Vec<String>),
     Event(Vec<String>),
     Trigger(Vec<String>),
     Files(Vec<String>),
@@ -286,6 +287,7 @@ where
         "dispatch" => parse_dispatch_args(iter),
         "sessions" | "session" => match iter.next().as_deref() {
             None => Ok(Command::Tasks),
+            Some("view") => Ok(Command::SessionsView(iter.collect())),
             Some("-h" | "--help") => Ok(Command::Help),
             Some("rename") => parse_task_rename_args(iter),
             Some("resume") => parse_session_resume_args(iter),
@@ -1241,6 +1243,7 @@ USAGE:
   vapor trail [ARGS...]                   Run Vapor Trail on this machine
   vapor trail advise --provider <codex|claude|agy> --fuel <amount> [--model ID]
   vapor sessions
+  vapor sessions view --help                     Review sources or open a saved Sessions view
   vapor sessions rename <session-id> <title...>  Pin a name; automatic renaming leaves it alone
   vapor sessions resume [<session-id>... | <conversation-id>... | --all]
       Resume Claude sessions lost to a crash or reboot, in their own Rex panes, where they
@@ -1337,7 +1340,10 @@ pub async fn run_from_env() -> ExitCode {
         }
     };
 
-    if !matches!(cmd, Command::Update(_) | Command::Version | Command::Help) {
+    if !matches!(
+        cmd,
+        Command::Update(_) | Command::Version | Command::Help | Command::SessionsView(_)
+    ) {
         crate::update_cli::daily_notice();
     }
     match run_command(cmd).await {
@@ -1357,6 +1363,7 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
     match cmd {
         Command::History(args) => crate::history_cli::run(&args).await,
         Command::Field(args) => crate::field_cli::run(&args).await,
+        Command::SessionsView(args) => crate::sessions_view::run(&args).await,
         Command::Trail(args) => crate::trail::run(args).await,
         Command::Event(args) => crate::event_cli::run(&args).await,
         Command::Files(args) => crate::file_cli::run(&args).await,
@@ -3191,6 +3198,25 @@ fn parse_toml_string_array(raw: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_reviewed_sessions_profile_selects_the_scoped_reader() {
+        let Command::SessionsView(args) = parse_args(
+            [
+                "sessions",
+                "view",
+                "open",
+                "desk.json",
+                "--layout",
+                "table.json",
+            ]
+            .map(String::from),
+        )
+        .unwrap() else {
+            panic!("expected scoped Sessions command")
+        };
+        assert_eq!(args, ["open", "desk.json", "--layout", "table.json"]);
+    }
 
     #[test]
     fn arguments_that_name_another_session_are_found_in_any_spelling() {

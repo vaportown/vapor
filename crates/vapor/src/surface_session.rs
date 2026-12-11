@@ -31,15 +31,24 @@ async fn launch(
     resource: Option<&str>,
 ) -> io::Result<Child> {
     let (endpoint, relay) = ep.surface_target()?;
-    let mut config = serde_json::to_vec(
+    let config = serde_json::to_vec(
         &serde_json::json!({"endpoint":endpoint,"relay":relay,"bearer":bearer}),
     )?;
+    launch_with_config("--surface-session", resource, config).await
+}
+
+pub(crate) async fn launch_with_config(
+    mode: &'static str,
+    resource: Option<&str>,
+    config: Vec<u8>,
+) -> io::Result<Child> {
+    let mut config = vapor_os::secrets::Zeroizing::new(config);
     config.push(b'\n');
     if config.len() > 32 * 1024 {
         return Err(io::Error::other("surface target is too large"));
     }
     let mut child = Command::new(installed_helper()?)
-        .arg("--surface-session")
+        .arg(mode)
         .args(resource)
         .env_clear()
         .envs(vapor_os::process::network_helper_environment()?)

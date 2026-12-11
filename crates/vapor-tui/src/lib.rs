@@ -12,6 +12,7 @@ mod forum_panel;
 mod forum_thread;
 pub mod graphics;
 mod pointer;
+pub mod sessions_view;
 pub mod surface_feed;
 pub mod ui;
 pub mod voice;
