@@ -443,6 +443,7 @@ impl DaemonState {
         Ok(Some(InboxMessage {
             id,
             text,
+            selection_binding: None,
             from_session: meta.from_session,
             correlation_id: meta.correlation_id,
             delivery_mode: effective_mode,
