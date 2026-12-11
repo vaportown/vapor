@@ -23,6 +23,7 @@ pub(super) fn counters() -> Counters {
     // SAFETY: each out-pointer refers to a separate writable slot of the declared size.
     unsafe {
         Counters {
+            network_luid: None,
             cpu: vapor_host_cpu(ticks.as_mut_ptr()).then_some(ticks),
             network: vapor_host_network(&mut index, &mut rx, &mut tx).then_some((index, rx, tx)),
         }

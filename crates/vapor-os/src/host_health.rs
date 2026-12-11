@@ -11,6 +11,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(windows)]
+mod windows;
 
 #[derive(Clone, Default, Debug, Serialize)]
 pub struct HostHealth {
@@ -81,6 +83,7 @@ pub struct InterfaceTraffic {
 struct Counters {
     cpu: Option<[u64; 8]>, // user, nice, system, idle, I/O wait, IRQ, soft IRQ and stolen ticks
     network: Option<(u32, u64, u64)>, // index, received and transmitted bytes
+    network_luid: Option<u64>, // Windows can recycle a numeric interface index.
 }
 
 fn cpu_busy(previous: &Counters, current: &Counters) -> Option<u16> {
@@ -99,7 +102,7 @@ fn cpu_busy(previous: &Counters, current: &Counters) -> Option<u16> {
 
 fn traffic(previous: &Counters, current: &Counters, elapsed: Duration) -> Option<InterfaceTraffic> {
     let ((old_index, rx0, tx0), (index, rx1, tx1)) = previous.network.zip(current.network)?;
-    if index == 0 || index != old_index {
+    if index == 0 || index != old_index || previous.network_luid != current.network_luid {
         return None;
     }
     let rate = |delta| {
@@ -135,28 +138,33 @@ fn disk(directory: &std::fs::File) -> Option<DiskSpace> {
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+fn open_disk(path: &std::path::Path) -> std::io::Result<Option<DiskSpace>> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let open = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NONBLOCK)
+        .open(path)?;
+    Ok(disk(&open))
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 fn directory_space(path: &std::path::Path) -> Option<DataFilesystem> {
     use std::io::ErrorKind::NotFound;
-    use std::os::unix::fs::OpenOptionsExt;
     if !path.is_absolute() {
         return None;
     }
     // Walk only missing components. A denied, dangling or non-directory target
     // cannot establish which filesystem would actually host Vapor's files.
     for parent in path.ancestors().take(64) {
-        let directory = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_DIRECTORY | libc::O_NONBLOCK)
-            .open(parent);
-        match directory {
-            Ok(open) => {
+        match open_disk(parent) {
+            Ok(space) => {
                 return Some(DataFilesystem {
                     location: if parent == path {
                         DataLocation::ExistingDirectory
                     } else {
                         DataLocation::ExistingAncestor
                     },
-                    space: disk(&open)?,
+                    space: space?,
                 });
             }
             Err(e)
@@ -174,8 +182,10 @@ fn directory_space(path: &std::path::Path) -> Option<DataFilesystem> {
 use linux as platform;
 #[cfg(target_os = "macos")]
 use macos as platform;
+#[cfg(windows)]
+use windows::{self as platform, open_disk};
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 mod platform {
     use super::*;
     pub(super) fn counters() -> Counters {
@@ -278,9 +288,13 @@ fn collect() -> HostHealth {
     sample.interval_ms = elapsed.as_millis().try_into().unwrap_or(u64::MAX);
     sample.cpu_busy_basis_points = cpu_busy(&first, &second);
     sample.network = traffic(&first, &second, elapsed);
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     {
-        sample.root_filesystem = directory_space(std::path::Path::new("/")).map(|v| v.space);
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let root = Some(std::path::PathBuf::from("/"));
+        #[cfg(windows)]
+        let root = windows::system_directory();
+        sample.root_filesystem = root.as_deref().and_then(directory_space).map(|v| v.space);
         let data = std::env::var_os("HOME")
             .or_else(|| std::env::var_os("USERPROFILE"))
             .map(std::path::PathBuf::from)
@@ -381,12 +395,17 @@ mod tests {
         let before = Counters {
             cpu: Some([5, 0, 0, 10, 0, 0, 0, 0]),
             network: Some((4, 10, 20)),
+            network_luid: Some(100),
         };
         let mut after = Counters {
             cpu: Some([6, 0, 0, 13, 0, 0, 0, 0]),
             network: Some((4, 15, 20)),
+            network_luid: Some(100),
         };
         let quarter = Duration::from_millis(250);
+        after.network_luid = Some(101);
+        assert_eq!(traffic(&before, &after, quarter), None);
+        after.network_luid = before.network_luid;
         assert_eq!(cpu_busy(&before, &after), Some(2500));
         assert_eq!(
             traffic(&before, &after, quarter),

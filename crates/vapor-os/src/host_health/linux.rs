@@ -235,6 +235,7 @@ fn gauges_at(procfs: &Path, sys: &Path) -> HostHealth {
 #[cfg(target_os = "linux")]
 pub(super) fn counters() -> Counters {
     Counters {
+        network_luid: None,
         cpu: cpu(Path::new("/proc/stat")),
         network: network(Path::new("/proc"), Path::new("/sys")),
     }
