@@ -783,7 +783,8 @@ impl RexClient for CliRexClient {
             Ok(spawned)
         };
         let args = Self::query_args(&["api", "call", method, &request.to_string()]);
-        let spawned = match self.run_rex_query(&args).and_then(|raw| parse_receipt(&raw)) {
+        let reply = self.run_rex_query(&args);
+        let spawned = match reply.and_then(|raw| parse_receipt(&raw)) {
             // Failure to obtain a result on replay leaves the original launch
             // uncertain. Do not retry against a server that forgot the key.
             Err(error) if missing(&error) => {
