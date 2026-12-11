@@ -58,6 +58,9 @@ fn workspace_web_surface(node: &vapor_proto::ViewNode) -> bool {
 
 /// Coordinates refer to exactly the visible label painted by the footer.
 pub(crate) fn page_hyperlink(state: &TuiState, area: Rect) -> Option<(u16, u16, &str)> {
+    if state.workflows.is_some() {
+        return None;
+    }
     if state.workspace != vapor_app_core::WorkspaceTab::Plugins
         || !state.terminal_links
         || state.status_message.is_some()
@@ -83,6 +86,10 @@ pub(crate) fn page_link_label() -> &'static str {
 pub fn draw_frame(frame: &mut Frame, state: &TuiState) {
     state.canvas.borrow_mut().clear_placement();
     state.frame.borrow_mut().clear();
+    if let Some(open) = &state.workflows {
+        open.draw(frame);
+        return;
+    }
     let area = frame.area();
     frame.render_widget(
         Block::default().style(Style::default().bg(BG_SURFACE)),
@@ -110,6 +117,9 @@ pub fn draw_frame(frame: &mut Frame, state: &TuiState) {
 /// Emits a positioned Kitty Graphics Protocol overlay (an anti-aliased `tiny-skia` pooled
 /// capacity gauge in the header) when `state.graphics_mode == GraphicsMode::KittyGraphics`.
 pub fn render_kitty_overlay(state: &TuiState, area: Rect) -> Option<String> {
+    if state.workflows.is_some() {
+        return None;
+    }
     if state.graphics_mode != GraphicsMode::KittyGraphics || area.width < 48 || area.height < 6 {
         return None;
     }
@@ -508,11 +518,17 @@ fn draw_footer(frame: &mut Frame, area: Rect, state: &TuiState) {
             vapor_app_core::WorkspaceTab::Sessions => {
                 "/ search · n dispatch · r rename · Enter detail · Esc back"
             }
+            vapor_app_core::WorkspaceTab::Missions if state.mission_detail => {
+                "W Workflows · w wake · p pause/resume · Esc back"
+            }
             vapor_app_core::WorkspaceTab::Missions => {
                 "n new · w wake · p pause/resume · [ ] pages · r refresh"
             }
             vapor_app_core::WorkspaceTab::Forum => match &state.forum_view {
                 None => "j/k select thread · Enter open · Esc back",
+                Some(view) if !view.workflow_links.is_empty() => {
+                    "W Workflows · j/k scroll · Esc back"
+                }
                 Some(view) if !view.has_panels => "j/k scroll · Esc back",
                 Some(view) if view.source => "Tab show panels · j/k scroll · Esc back",
                 Some(_) => "Tab show source · j/k scroll · Esc back",
