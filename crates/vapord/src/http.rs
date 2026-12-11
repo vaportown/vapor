@@ -148,9 +148,13 @@ fn scoped_router(
     let mut protected = Router::new()
         .route("/v1/snapshot", snapshot_route.clone())
         .route("/v1/pool/snapshot", snapshot_route)
+        .route("/v1/pool/horizon", get(pool_horizon))
         .route("/v1/accounts", post(upsert_account))
+        .route("/v1/accounts/health", get(account_health_report))
+        .route("/v1/harnesses/health", get(account_health_report))
         .route("/v1/accounts/import", post(import_accounts))
         .route("/v1/accounts/{id}", delete(remove_account))
+        .route("/v1/accounts/{id}/health", post(record_account_health))
         .route("/v1/accounts/{id}/hold", post(hold_account))
         .route("/v1/accounts/{id}/unhold", post(unhold_account))
         .route("/v1/accounts/{id}/claim-reset", post(claim_reset))
@@ -221,6 +225,7 @@ fn scoped_router(
                 post(crate::qualification::qualify),
             )
             .route("/v1/accounts/{id}/renew-sign-in", post(renew_sign_in))
+            .route("/v1/accounts/{id}/activate", post(activate_account_slot))
             .route("/v1/trail/advice", get(trail_advice))
             .route("/v1/trail/leases/{token}", get(trail_lease_binding))
             .route("/v1/sessions/{id}/inbox", get(crate::inbox::claim))
@@ -721,6 +726,51 @@ async fn renew_sign_in(
     Path(id): Path<String>,
 ) -> Result<Json<vapor_proto::RenewSignInResponse>, (StatusCode, String)> {
     crate::spawn_background(async move { state.renew_claude_sign_in(&AccountId(id)).await })
+        .await
+        .map_err(|e| internal_error(io::Error::other(e)))?
+        .map(Json)
+        .map_err(internal_error)
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ProviderFilterQuery {
+    provider: Option<vapor_proto::ProviderKind>,
+}
+
+async fn account_health_report(
+    State(state): State<DaemonState>,
+    axum::extract::Query(query): axum::extract::Query<ProviderFilterQuery>,
+) -> Json<vapor_proto::HealthComparisonReport> {
+    Json(state.health_comparison_report(query.provider).await)
+}
+
+async fn pool_horizon(
+    State(state): State<DaemonState>,
+    axum::extract::Query(query): axum::extract::Query<ProviderFilterQuery>,
+) -> Json<vapor_proto::PoolFuelHorizon> {
+    Json(state.pool_fuel_horizon(query.provider).await)
+}
+
+async fn record_account_health(
+    State(state): State<DaemonState>,
+    Path(id): Path<String>,
+    Json(req): Json<vapor_proto::RecordHealthSignalRequest>,
+) -> Result<Json<vapor_proto::HarnessHealthSummary>, (StatusCode, String)> {
+    match state
+        .record_harness_health_signal(&AccountId(id), req)
+        .await
+        .map_err(internal_error)?
+    {
+        Some(summary) => Ok(Json(summary)),
+        None => Err((StatusCode::NOT_FOUND, "harness not found".into())),
+    }
+}
+
+async fn activate_account_slot(
+    State(state): State<DaemonState>,
+    Path(id): Path<String>,
+) -> Result<Json<vapor_proto::SwitchSlotResponse>, (StatusCode, String)> {
+    crate::spawn_background(async move { state.switch_exclusive_slot(&AccountId(id), true).await })
         .await
         .map_err(|e| internal_error(io::Error::other(e)))?
         .map(Json)

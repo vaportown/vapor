@@ -401,8 +401,39 @@ impl DaemonState {
         accounts: Vec<AccountRecord>,
         retry_refreshed: bool,
     ) -> Result<(Result<Vec<ModelRoute>, String>, Option<Arc<Snapshot>>), String> {
+        self.model_routes_under_pressure(
+            cwd,
+            class,
+            accounts,
+            retry_refreshed,
+            vapor_proto::FuelPressureBand::Abundant,
+        )
+        .await
+    }
+
+    /// Like [`Self::model_routes`], modulating family preferences under pool fuel pressure.
+    pub(crate) async fn model_routes_under_pressure(
+        &self,
+        cwd: PathBuf,
+        class: WorkClass,
+        accounts: Vec<AccountRecord>,
+        retry_refreshed: bool,
+        pressure: vapor_proto::FuelPressureBand,
+    ) -> Result<(Result<Vec<ModelRoute>, String>, Option<Arc<Snapshot>>), String> {
         let scoped = self.scoped_snapshot().await;
-        let orders = scoped.as_ref().map(|s| s.preferences.clone());
+        let base_orders = scoped.as_ref().map(|s| s.preferences.clone());
+        let orders = if pressure == vapor_proto::FuelPressureBand::Abundant {
+            base_orders
+        } else {
+            let mut prefs = base_orders.unwrap_or_default();
+            let modulated = vapor_core::fuel_governor::modulate_family_order(
+                prefs.order(class),
+                class,
+                pressure,
+            );
+            prefs = vapor_core::mission_routing::MissionRoutingPreferences::fixed_order(modulated);
+            Some(prefs)
+        };
         #[cfg(test)]
         if let Some(fake) = self.scoped_notes().fake_routes.lock().unwrap().clone() {
             return Ok((fake(class, orders.as_ref()), scoped));

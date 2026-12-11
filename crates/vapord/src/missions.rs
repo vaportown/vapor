@@ -470,8 +470,14 @@ impl DaemonState {
         if accounts.is_empty() {
             return Err("waiting for an eligible local harness".into());
         }
+        let horizon = self.pool_fuel_horizon(None).await;
+        if !horizon.missions_admitted {
+            return Err("waiting for fuel reserve before next reset".into());
+        }
         let class = record.admission.pass_work_class();
-        let (routes, scoped) = self.model_routes(cwd, class, accounts, true).await?;
+        let (routes, scoped) = self
+            .model_routes_under_pressure(cwd, class, accounts, true, horizon.pressure)
+            .await?;
         for route in routes? {
             if record.admission.brief.spare_capacity.is_none()
                 || capacity::permitted(self, record, &route.account_id, &route.model, None).await?

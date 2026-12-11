@@ -227,9 +227,14 @@ pub(crate) async fn probe_observations(
         let bin = match account.provider {
             ProviderKind::Claude => claude_bin,
             ProviderKind::Codex => codex_bin,
-            // agy usage has a single process-global login. Another pool entry may
-            // refer to a different user even when both entries name this machine.
-            ProviderKind::Antigravity if agy_count == 1 && account.id.0 == "antigravity:local" => {
+            // agy usage has a single process-global login. Probe either the lone
+            // legacy antigravity:local row or the explicitly Active exclusive-slot harness.
+            ProviderKind::Antigravity
+                if (agy_count == 1 && account.id.0 == "antigravity:local")
+                    || vapor_proto::ExclusiveSlotMeta::from_record(&account).is_some_and(
+                        |meta| meta.state == vapor_proto::ExclusiveSlotState::Active,
+                    ) =>
+            {
                 agy_bin
             }
             ProviderKind::Antigravity => continue,
