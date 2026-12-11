@@ -324,14 +324,14 @@ The same holds for these configurations, each run the same way with its module:
 | `MissionLateBatchSecondForce.cfg` | `MissionLateBatch.tla` | two forces with the child, every invariant |
 | `MissionClaimChainFourVersions.cfg` | `MissionClaimChain.tla` | four versions instead of three |
 
-To run TLC locally, install a Java runtime and place `tla2tools.jar` v1.8.0 in `~/.local/share/tla2tools.jar` (or pass `TLA2TOOLS_JAR=/path/to/tla2tools.jar`):
+Install the pinned checker and run it locally with Java on your path.
+
 ```bash
-mkdir -p ~/.local/share
-curl -fsSL -o ~/.local/share/tla2tools.jar \
-  https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
-bash specs/check.sh
+jar=$(python3 specs/tla2tools.py) && TLA2TOOLS_JAR="$jar" bash specs/check.sh
 ```
+
+The installer verifies the SHA-256 of the TLA+ project's versioned Open VSX package and of its `extension/tools/tla2tools.jar` before writing `~/.local/share/tla2tools.jar`. The jar matches the original upstream build at `ee917f66`. The upstream v1.8.0 prerelease replaces its assets on subsequent builds. [Original TLC build](https://github.com/tlaplus/tlaplus/actions/runs/47610177947/job/145965117398), [upstream extension publication](https://github.com/tlaplus/vscode-tlaplus/actions/runs/47614144278/job/145970371967), [versioned package](https://open-vsx.org/extension/tlaplus/vscode-ide/2026.12.60542).
 
 ## Running in CI
 
-When `CI=true`, `specs/check.sh` downloads `tla2tools.jar` v1.8.0, verifies its SHA-256 on every run, runs `validate_trace.py --self-test`, and model-checks every configuration it lists, the mission actor's models included, and checks that every liar configuration fails with the invariant it names. CI splits it in jobs: `TLA_SET=main` for every configuration but the heavy ones, and one job for each heavy set that `check.sh` lists (the chain with a relay that follows its rules, with puppets, and with a lying relay; the removal freeze, its kept store, and its lying relay; the recovery key's change with each relay). The `Formal (Tamarin ...)` jobs run `specs/tamarin/check.sh` when `specs/tamarin/` changes, one job each for `TAMARIN_SET=join`, `group`, `mutants`, and `recovery`.
+When `CI=true`, `specs/check.sh` verifies the cached or explicitly supplied `TLA2TOOLS_JAR` on every run, installs the pinned jar on a cache miss, runs `validate_trace.py --self-test`, and model-checks every configuration it lists, the mission actor's models included, and checks that every liar configuration fails with the invariant it names. CI splits it in jobs: `TLA_SET=main` for every configuration but the heavy ones, and one job for each heavy set that `check.sh` lists (the chain with a relay that follows its rules, with puppets, and with a lying relay; the removal freeze, its kept store, and its lying relay; the recovery key's change with each relay). The `Formal (Tamarin ...)` jobs run `specs/tamarin/check.sh` when `specs/tamarin/` changes, one job each for `TAMARIN_SET=join`, `group`, `mutants`, and `recovery`.

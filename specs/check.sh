@@ -5,16 +5,6 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-TLA2TOOLS_VERSION="v1.8.0"
-TLA2TOOLS_SHA256="28db9aefb82351b746c3d87cfab58a9c82ae704ebcc9ee7544b79e68462d6f1b"
-
-sha256_of() {
-    if command -v sha256sum >/dev/null 2>&1; then
-        sha256sum "$1" | awk '{print $1}'
-    else
-        shasum -a 256 "$1" | awk '{print $1}'
-    fi
-}
 
 # The configurations that take minutes, each with the set that runs it. They
 # are run by hand (TLA_SET=<set>), one set at a time, at the bounds and with
@@ -177,26 +167,19 @@ if ! java -version >/dev/null 2>&1; then
     exit 0
 fi
 
-JAR_PATH=""
-if JAR_PATH="$(find_tla2tools)"; then
-    echo "==> Found tla2tools.jar at $JAR_PATH"
-elif [[ "${CI:-false}" == "true" ]]; then
-    JAR_PATH="$HOME/.local/share/tla2tools.jar"
-    mkdir -p "$(dirname "$JAR_PATH")"
-    echo "==> CI=true: downloading tla2tools.jar ${TLA2TOOLS_VERSION} to $JAR_PATH..."
-    curl -fsSL -o "$JAR_PATH" \
-        "https://github.com/tlaplus/tlaplus/releases/download/${TLA2TOOLS_VERSION}/tla2tools.jar"
-else
-    echo "==> tla2tools.jar not found (set TLA2TOOLS_JAR or install to ~/.local/share/tla2tools.jar); skipping TLC."
-    exit 0
-fi
-
 if [[ "${CI:-false}" == "true" ]]; then
-    got="$(sha256_of "$JAR_PATH")"
-    if [[ "$got" != "$TLA2TOOLS_SHA256" ]]; then
-        echo "tla2tools.jar SHA-256 mismatch: expected $TLA2TOOLS_SHA256 (${TLA2TOOLS_VERSION}), got $got" >&2
-        exit 1
+    if [[ -n "${TLA2TOOLS_JAR:-}" ]]; then
+        JAR_PATH="$TLA2TOOLS_JAR"
+    elif ! JAR_PATH="$(find_tla2tools)"; then
+        JAR_PATH="$(python3 "$SCRIPT_DIR/tla2tools.py")"
     fi
+    JAR_PATH="$(python3 "$SCRIPT_DIR/tla2tools.py" --verify "$JAR_PATH")"
+    echo "==> Using verified tla2tools.jar at $JAR_PATH"
+elif JAR_PATH="$(find_tla2tools)"; then
+    echo "==> Found tla2tools.jar at $JAR_PATH"
+else
+    echo "==> tla2tools.jar not found (run python3 specs/tla2tools.py or set TLA2TOOLS_JAR); skipping TLC."
+    exit 0
 fi
 
 TMP_META="$(mktemp -d)"

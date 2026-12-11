@@ -81,6 +81,10 @@ class IntegrationScopes(unittest.TestCase):
         self.add("crates/vapor-providers/src/fixture.rs", "PR code")
         self.assertEqual(self.scopes(*self.integrate()), {"code", "tla", "tlaheavy", "lean", "release", "windows"})
 
+    def test_checker_pin_selects_every_model_set(self):
+        self.add("specs/tla2tools.py", "checker pin")
+        self.assertEqual(self.scopes(*self.integrate()), {"code", "tla", "tlaheavy"})
+
     def test_routing_guide_runs_the_windows_examples_without_requesting_release_archives(self):
         self.add("docs/programmable-routing.md", "routing snippet")
         self.assertEqual(self.scopes(*self.integrate()), {"windows"})

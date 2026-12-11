@@ -13,7 +13,7 @@ bash specs/tamarin/check.sh             # the Tamarin proofs and mutants (Linux 
                                         # TAMARIN_SET=join, group, mutants, or recovery for one part
 ```
 
-`specs/check.sh` needs Java 11 or later and `tla2tools.jar` v1.8.0. Pass `TLA2TOOLS_JAR=/path/to/tla2tools.jar` or put the jar in `~/.local/share/`. In CI the script downloads the pinned release and verifies its SHA-256 on every run, from the cache or not.
+`specs/check.sh` needs Java 11 or later and `tla2tools.jar` v1.8.0. Pass `TLA2TOOLS_JAR=/path/to/tla2tools.jar` or put the jar in `~/.local/share/`. Run `python3 specs/tla2tools.py` to install the pinned checker. CI uses the same installer and verifies the SHA-256 on every run, including cache hits.
 
 `specs/tamarin/check.sh` keeps the Tamarin 1.12.0 and Maude 3.5.1 release archives in `~/.cache/vapor-tamarin`, verifies their SHA-256 on every run, from the cache or not, and unpacks them into a temporary folder. On another platform, set `TAMARIN` to a `tamarin-prover` binary and `MAUDE_DIR` to a folder holding `maude`.
 
