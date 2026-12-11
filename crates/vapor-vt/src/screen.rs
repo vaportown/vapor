@@ -18,6 +18,14 @@ const MAX_PENDING_STATUS_FRAMES: usize = 16;
 
 const OSC_STATUS_PREFIX: &[u8] = b"7501;";
 
+/// A change to the terminal's program status records, including shell lifecycle events.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TerminalStatusEvent {
+    Frame(StatusFrame),
+    ShellPrompt,
+    FullReset,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ParserState {
     Ground,
@@ -280,9 +288,19 @@ impl VtScreen {
 
     /// Feeds a single byte into the VT parser.
     pub fn feed_byte(&mut self, byte: u8) {
+        if let Some(TerminalStatusEvent::Frame(frame)) = self.feed_byte_with_status(byte) {
+            if self.status_frames.len() == MAX_PENDING_STATUS_FRAMES {
+                self.status_frames.pop_front();
+            }
+            self.status_frames.push_back(frame);
+        }
+    }
+
+    /// Feeds a byte and returns its status event immediately instead of queueing it for polling.
+    pub fn feed_byte_with_status(&mut self, byte: u8) -> Option<TerminalStatusEvent> {
         match self.state {
             ParserState::Ground => self.handle_ground(byte),
-            ParserState::Escape => self.handle_escape(byte),
+            ParserState::Escape => return self.handle_escape(byte),
             ParserState::CharsetDesignate => {
                 if byte == 0x1B {
                     self.state = ParserState::Escape;
@@ -291,8 +309,8 @@ impl VtScreen {
                 }
             }
             ParserState::Csi => self.handle_csi(byte),
-            ParserState::Osc => self.handle_osc(byte),
-            ParserState::OscEsc => self.handle_osc_esc(byte),
+            ParserState::Osc => return self.handle_osc(byte),
+            ParserState::OscEsc => return self.handle_osc_esc(byte),
             ParserState::StringIgnore => {
                 if byte == 0x07 {
                     self.state = ParserState::Ground;
@@ -306,10 +324,11 @@ impl VtScreen {
                 } else {
                     // An escape that is not the string's end cancels the string and
                     // starts a sequence of its own, as tmux's passthrough relies on.
-                    self.handle_escape(byte);
+                    return self.handle_escape(byte);
                 }
             }
         }
+        None
     }
 
     /// Returns the visible screen lines with trailing spaces trimmed.
@@ -419,7 +438,7 @@ impl VtScreen {
         }
     }
 
-    fn handle_escape(&mut self, byte: u8) {
+    fn handle_escape(&mut self, byte: u8) -> Option<TerminalStatusEvent> {
         match byte {
             b'[' => {
                 self.csi.reset();
@@ -437,10 +456,15 @@ impl VtScreen {
             0x1B => {
                 self.state = ParserState::Escape;
             }
+            b'c' => {
+                self.state = ParserState::Ground;
+                return Some(TerminalStatusEvent::FullReset);
+            }
             _ => {
                 self.state = ParserState::Ground;
             }
         }
+        None
     }
 
     fn handle_csi(&mut self, byte: u8) {
@@ -482,27 +506,26 @@ impl VtScreen {
         self.state = ParserState::Osc;
     }
 
-    /// Completes the buffered OSC payload, decoding it when it is an `OSC 7501` frame.
-    fn finish_osc(&mut self) {
-        if !self.osc_overflow
-            && let Some(payload) = self.osc_buf.strip_prefix(OSC_STATUS_PREFIX)
-            && let Some(frame) = parse_osc_7501_payload(payload)
-        {
-            while self.status_frames.len() >= MAX_PENDING_STATUS_FRAMES {
-                self.status_frames.pop_front();
-            }
-            self.status_frames.push_back(frame);
-        }
+    fn finish_osc(&mut self) -> Option<TerminalStatusEvent> {
+        let event = if self.osc_overflow {
+            None
+        } else if self.osc_buf == b"133;A" || self.osc_buf.starts_with(b"133;A;") {
+            Some(TerminalStatusEvent::ShellPrompt)
+        } else {
+            self.osc_buf
+                .strip_prefix(OSC_STATUS_PREFIX)
+                .and_then(parse_osc_7501_payload)
+                .map(TerminalStatusEvent::Frame)
+        };
         self.osc_buf.clear();
         self.osc_overflow = false;
+        self.state = ParserState::Ground;
+        event
     }
 
-    fn handle_osc(&mut self, byte: u8) {
+    fn handle_osc(&mut self, byte: u8) -> Option<TerminalStatusEvent> {
         match byte {
-            0x07 => {
-                self.finish_osc();
-                self.state = ParserState::Ground;
-            }
+            0x07 => return self.finish_osc(),
             0x1B => {
                 self.state = ParserState::OscEsc;
             }
@@ -514,14 +537,12 @@ impl VtScreen {
                 }
             }
         }
+        None
     }
 
-    fn handle_osc_esc(&mut self, byte: u8) {
+    fn handle_osc_esc(&mut self, byte: u8) -> Option<TerminalStatusEvent> {
         match byte {
-            b'\\' => {
-                self.finish_osc();
-                self.state = ParserState::Ground;
-            }
+            b'\\' => return self.finish_osc(),
             b'[' => {
                 self.csi.reset();
                 self.state = ParserState::Csi;
@@ -536,6 +557,7 @@ impl VtScreen {
                 self.state = ParserState::Ground;
             }
         }
+        None
     }
 
     fn dispatch_csi(&mut self, final_byte: u8) {
@@ -1017,6 +1039,29 @@ mod tests {
             bytewise.feed(&[b]);
         }
         assert_eq!(bytewise.take_status_frames(), frames);
+    }
+
+    #[test]
+    fn ordered_status_events_recognize_prompt_start_and_full_reset() {
+        // Lookalike OSC commands and other shell markers must not withdraw a question.
+        let bytes = b"\x1b]1337;A\x07\x1b]133;AA\x07\x1b]133;B\x07\x1b[!p\
+\x1b]7501;?\x07\x1b]133;A;aid=fixture\x1b\\\x1bc\x1b]133;A\x07\x1b]7501;?\x07";
+        let mut screen = VtScreen::new(2, 20, 0);
+        let events: Vec<_> = bytes
+            .iter()
+            .filter_map(|&byte| screen.feed_byte_with_status(byte))
+            .collect();
+        assert_eq!(
+            events,
+            [
+                TerminalStatusEvent::Frame(StatusFrame::Query),
+                TerminalStatusEvent::ShellPrompt,
+                TerminalStatusEvent::FullReset,
+                TerminalStatusEvent::ShellPrompt,
+                TerminalStatusEvent::Frame(StatusFrame::Query),
+            ]
+        );
+        assert!(screen.take_status_frames().is_empty());
     }
 
     #[test]

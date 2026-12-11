@@ -37,6 +37,12 @@ impl ReportedStatuses {
         }
     }
 
+    pub(super) fn shell_prompt(&mut self) {
+        // Native done, error and idle records all have idle supervision and survive a prompt.
+        self.records
+            .retain(|(_, status)| status.activity == SessionActivity::Idle);
+    }
+
     // spec[impl notification.needs-you.detected]
     pub(super) fn current(&self) -> Status {
         // Present an actionable record before active work, then idle. At equal priority use
@@ -82,6 +88,31 @@ mod tests {
         pane.clear(None);
         assert_eq!(pane.current(), Status::idle());
         assert_eq!(other_pane.current(), first_status);
+    }
+
+    #[test]
+    fn prompt_drops_only_the_transient_records() {
+        let mut pane = ReportedStatuses::default();
+        for state in [
+            ProgramStatus::Idle,
+            ProgramStatus::Working,
+            ProgramStatus::Done,
+            ProgramStatus::Blocked,
+            ProgramStatus::Error,
+        ] {
+            let mut report = StatusReport::from_vapor(state, "");
+            report.id = Some(state.as_str().into());
+            pane.update(report);
+        }
+        pane.shell_prompt();
+        let retained: Vec<_> = pane
+            .records
+            .iter()
+            .filter_map(|(id, _)| id.as_deref())
+            .collect();
+        assert_eq!(retained, ["idle", "done", "error"]);
+        pane.clear(None);
+        assert!(pane.records.is_empty());
     }
 
     #[test]

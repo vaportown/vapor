@@ -36,6 +36,7 @@ use vapor_providers::interrupted::{
 };
 use vapor_providers::mission_routing::{self, ModelRoute};
 use vapor_providers::{adapter_for, claude, codex, stage};
+use vapor_vt::screen::TerminalStatusEvent;
 use vapor_vt::{
     AccountCopyQuestion, AntigravityState, ApprovalRequest, CAPABILITY_REPLY, ClaudeCodeState,
     CodexState, FolderQuestion, LimitedModel, ProgramStatus, ScreenClassification, StatusFrame,
@@ -1037,29 +1038,41 @@ impl LivePty {
         self.last_output = Instant::now();
         self.modes.feed(chunk);
         let mut reported = false;
-        // A single PTY read can hold more reports than the screen's bounded polling queue.
-        // Drain at OSC terminators, retaining parser state across reads and split ST sequences.
-        for part in chunk.split_inclusive(|b| matches!(b, 0x07 | b'\\')) {
-            self.screen.feed(part);
-            for frame in self.screen.take_status_frames() {
-                match frame {
-                    StatusFrame::Query => {
-                        if answer_query {
-                            let _ = self.write_bytes(CAPABILITY_REPLY.as_bytes());
+        for &byte in chunk {
+            let Some(event) = self.screen.feed_byte_with_status(byte) else {
+                continue;
+            };
+            match event {
+                TerminalStatusEvent::Frame(StatusFrame::Query) => {
+                    if answer_query {
+                        let _ = self.write_bytes(CAPABILITY_REPLY.as_bytes());
+                    }
+                }
+                TerminalStatusEvent::Frame(StatusFrame::Report(report)) => {
+                    reported = true;
+                    self.native_status = true;
+                    self.reported.get_or_insert_default().update(report);
+                }
+                TerminalStatusEvent::Frame(StatusFrame::Clear { id }) => {
+                    reported = true;
+                    self.native_status = true;
+                    self.reported.get_or_insert_default().clear(id.as_deref());
+                }
+                TerminalStatusEvent::ShellPrompt | TerminalStatusEvent::FullReset => {
+                    // This forwarded marker also cleared any status the wrapper wrote for a
+                    // blocked handoff. Its caller can reassert that independently owned hold.
+                    reported |= self.blocked_handoff.is_some();
+                    if let Some(records) = &mut self.reported {
+                        if matches!(event, TerminalStatusEvent::FullReset) {
+                            records.clear(None);
+                        } else {
+                            records.shell_prompt();
                         }
-                    }
-                    StatusFrame::Report(report) => {
                         reported = true;
-                        self.reported.get_or_insert_default().update(report);
-                    }
-                    StatusFrame::Clear { id } => {
-                        reported = true;
-                        self.reported.get_or_insert_default().clear(id.as_deref());
                     }
                 }
             }
         }
-        self.native_status |= reported;
         let digest = {
             use std::hash::{Hash as _, Hasher as _};
             let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -5523,9 +5536,14 @@ mod tests {
             ("\x1b]7501;state=clear:id=check\x07", waiting.clone()),
             ("\x1b]7501;state=clear:id=jobs\x07", waiting.clone()),
             (question, waiting.clone()),
-            ("\x1b]7501;state=working\x07", waiting),
+            ("\x1b]7501;state=working\x07", waiting.clone()),
             ("\x1b]7501;state=clear:id=checks\x07", Status::working()),
             ("\x1b]7501;state=clear\x07", Status::idle()),
+            (question, waiting.clone()),
+            ("\x1b[!p\x1b]133;B\x07", waiting.clone()),
+            ("\x1b]133;A;aid=fixture\x07", Status::idle()),
+            (question, waiting),
+            ("\x1bc", Status::idle()),
         ];
         let file = dir.path().join("reports");
         let wire = steps
@@ -5557,6 +5575,9 @@ mod tests {
             wire.extend(chunk);
         }
         pty.kill_and_reap();
+        assert!(!pty.absorb(b"\x1b]133;A\x07\x1bc", false));
+        assert!(!pty.native_status);
+        assert!(pty.reported.is_none());
         let actual: Vec<_> = wire
             .split(|byte| *byte == b'\n')
             .map(|chunk| {
