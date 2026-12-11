@@ -38,10 +38,10 @@ async fn launch(
     if config.len() > 32 * 1024 {
         return Err(io::Error::other("surface target is too large"));
     }
-    let mut child = Command::new(installed_helper()?)
+    let command = vapor_os::process::isolated_network_helper(&installed_helper()?)?;
+    let mut child = Command::from(command)
         .arg("--surface-session")
         .args(resource)
-        .env_clear()
         .kill_on_drop(true)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

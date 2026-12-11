@@ -18,6 +18,9 @@ fn main() {
     let cli_path = PathBuf::from(args.next().expect("pass the compiled vapor CLI path"))
         .canonicalize()
         .unwrap();
+    let helper =
+        cli_path.with_file_name(format!("vapor-plugin-host{}", std::env::consts::EXE_SUFFIX));
+    assert!(helper.is_file(), "the packaged network helper is required");
     if let Some(home) = args.next() {
         assert!(args.next().is_none());
         assert_eq!(Some(home.clone()), std::env::var_os("HOME"));

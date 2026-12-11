@@ -4427,6 +4427,7 @@ dependencies = [
  "rustix 1.1.6",
  "seccompiler",
  "sha2 0.10.9",
+ "windows-sys 0.61.2",
  "zeroize",
 ]
 

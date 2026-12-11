@@ -15,6 +15,38 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+/// Start a packaged network helper with no caller environment. Windows needs the
+/// OS installation directory to load its socket providers. Ask Windows for it
+/// directly, so a caller cannot choose the provider directory via `SystemRoot`.
+pub fn isolated_network_helper(program: &std::path::Path) -> io::Result<Command> {
+    let mut command = Command::new(program);
+    command.env_clear();
+    #[cfg(windows)]
+    command.env("SystemRoot", system_windows_directory()?);
+    Ok(command)
+}
+
+#[cfg(windows)]
+fn system_windows_directory() -> io::Result<std::ffi::OsString> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
+
+    let mut buffer = vec![0u16; 260];
+    loop {
+        // SAFETY: the API only writes up to the provided UTF-16 buffer length.
+        let length =
+            unsafe { GetSystemWindowsDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) };
+        if length == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if (length as usize) < buffer.len() {
+            return Ok(std::ffi::OsString::from_wide(&buffer[..length as usize]));
+        }
+        // When the buffer is too small, length includes the terminating NUL.
+        buffer.resize(length as usize + 1, 0);
+    }
+}
+
 /// The signal sent when a Unix terminal hangs up. Windows has no corresponding signal.
 pub fn terminal_hangup_signal() -> Option<i32> {
     #[cfg(unix)]

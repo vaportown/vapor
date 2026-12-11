@@ -2804,9 +2804,9 @@ async fn exchange_https(
     io_timeout: Duration,
 ) -> Result<HttpResponse, String> {
     let helper = crate::surface_session::installed_helper().map_err(|e| e.to_string())?;
-    let mut child = tokio::process::Command::new(helper)
+    let command = vapor_os::process::isolated_network_helper(&helper).map_err(|e| e.to_string())?;
+    let mut child = tokio::process::Command::from(command)
         .arg("--relay-stream")
-        .env_clear()
         .kill_on_drop(true)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
