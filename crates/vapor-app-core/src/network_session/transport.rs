@@ -38,6 +38,7 @@ pub(super) struct Endpoint {
     address: Address,
     authorization: Option<HeaderValue>,
     prefix: String,
+    local: bool,
 }
 
 fn tls() -> Result<&'static Arc<rustls::ClientConfig>, &'static str> {
@@ -86,6 +87,7 @@ impl Endpoint {
                 address: Address::Unix(path.into()),
                 authority: "localhost".into(),
                 prefix: String::new(),
+                local: true,
                 authorization,
             });
         }
@@ -131,6 +133,7 @@ impl Endpoint {
                 secure,
             },
             authority: authority.into(),
+            local: loopback,
             prefix: if relay && prefix.is_empty() {
                 "/api/relay".into()
             } else {
@@ -362,17 +365,52 @@ impl Endpoint {
     }
 
     pub(super) async fn websocket(&self) -> Result<Socket, u16> {
+        self.open_socket("/v1/events", MAX_BYTES).await
+    }
+
+    /// A reviewed local profile has no authority on a relay or an arbitrary origin.
+    pub(super) fn view_reader(raw: &str, credential: String) -> Result<Self, &'static str> {
+        let endpoint = Self::new(raw, false, Some(credential))?;
+        if !endpoint.local || !endpoint.prefix.is_empty() {
+            return Err("this reader requires its local host");
+        }
+        Ok(endpoint)
+    }
+
+    pub(super) async fn view_socket(&self, host_id: &str) -> Result<Socket, u16> {
+        let resource = if self.prefix == "/api/relay" {
+            let host =
+                percent_encoding::utf8_percent_encode(host_id, percent_encoding::NON_ALPHANUMERIC);
+            format!("/v2/subscriptions?host_id={host}")
+        } else {
+            "/v2/subscriptions".to_owned()
+        };
+        self.open_socket(&resource, super::session_views::MAX_FRAME)
+            .await
+    }
+
+    pub(super) async fn read_view(&self, body: Vec<u8>) -> Result<SurfaceHttpReply, &'static str> {
+        self.send(
+            "POST",
+            &format!("{}/v2/queries/read", self.prefix),
+            body,
+            &super::SurfaceRequestOptions::json(super::session_views::MAX_FRAME as u32),
+        )
+        .await
+    }
+
+    async fn open_socket(&self, resource: &str, limit: usize) -> Result<Socket, u16> {
         tokio::time::timeout(Duration::from_secs(10), async {
             let stream = self.stream().await.map_err(|_| 0u16)?;
-            let mut req = format!("ws://{}{}/v1/events", self.authority, self.prefix)
+            let mut req = format!("ws://{}{}{resource}", self.authority, self.prefix)
                 .into_client_request()
                 .map_err(|_| 0u16)?;
             if let Some(auth) = &self.authorization {
                 req.headers_mut().insert(AUTHORIZATION, auth.clone());
             }
             let config = WebSocketConfig::default()
-                .max_message_size(Some(MAX_BYTES))
-                .max_frame_size(Some(MAX_BYTES));
+                .max_message_size(Some(limit))
+                .max_frame_size(Some(limit));
             tokio_tungstenite::client_async_with_config(req, stream, Some(config))
                 .await
                 .map(|(socket, _)| socket)

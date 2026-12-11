@@ -402,3 +402,45 @@ fn dst_tui_chaos_determinism_identical_buffers() {
         );
     }
 }
+
+#[test]
+fn scoped_sessions_frames_remain_withdrawn_across_narrow_resizes() {
+    use vapor_tui::sessions_view::{SessionsPanel, SessionsTable};
+    let replay = |seed| {
+        let mut rng = ChaCha8Rng::seed_from_u64(seed);
+        let layout = SessionsTable::shipped();
+        let mut panel = SessionsPanel::default();
+        let mut frames = Vec::new();
+        for sequence in 0..20 {
+            let visible = rng.random_range(0..4) == 0;
+            let update = if visible {
+                serde_json::json!({"kind":"snapshot","cursor": format!("c-{sequence:032x}"),"previous":null,
+                    "offset":0,"total":1,"reset":false,"rows":[{"id":format!("r-{:032x}",1),"revision":format!("v-{:032x}",1),
+                    "name":"Canary","project":null,"status":"working","mode":"live"}]})
+            } else {
+                let kind = ["unavailable", "offline", "loading"][rng.random_range(0..3)];
+                serde_json::json!({"kind": kind})
+            };
+            panel.update(&update.to_string());
+            let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(
+                rng.random_range(8..65),
+                8,
+            ))
+            .unwrap();
+            terminal.draw(|f| panel.draw(f, &layout)).unwrap();
+            let text: String = terminal
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .map(|c| c.symbol())
+                .collect();
+            if !visible {
+                assert!(!text.contains("Canary") && !text.contains("1 of 1"));
+            }
+            frames.push(text);
+        }
+        frames
+    };
+    assert_eq!(replay(461), replay(461));
+}
