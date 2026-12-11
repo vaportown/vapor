@@ -38,6 +38,7 @@ enum Command {
     History(Vec<String>),
     Field(Vec<String>),
     SessionsView(Vec<String>),
+    FuelView(Vec<String>),
     Event(Vec<String>),
     Trigger(Vec<String>),
     Files(Vec<String>),
@@ -289,6 +290,7 @@ where
         "plugin" | "plugins" => parse_plugin_args(iter),
         "rex" => parse_rex_args(iter),
         "dispatch" => parse_dispatch_args(iter),
+        "fuel" if iter.next().as_deref() == Some("view") => Ok(Command::FuelView(iter.collect())),
         "sessions" | "session" => match iter.next().as_deref() {
             None => Ok(Command::Tasks),
             Some("view") => Ok(Command::SessionsView(iter.collect())),
@@ -1250,6 +1252,7 @@ USAGE:
   vapor trail [ARGS...]                   Run Vapor Trail on this machine
   vapor trail advise --provider <codex|claude|agy> --fuel <amount> [--model ID]
   vapor sessions
+  vapor fuel view --help                         Review and read a host Fuel chart
   vapor sessions view --help                     Review sources or open a saved Sessions view
   vapor sessions rename <session-id> <title...>  Pin a name; automatic renaming leaves it alone
   vapor sessions resume [<session-id>... | <conversation-id>... | --all]
@@ -1349,7 +1352,11 @@ pub async fn run_from_env() -> ExitCode {
 
     if !matches!(
         cmd,
-        Command::Update(_) | Command::Version | Command::Help | Command::SessionsView(_)
+        Command::Update(_)
+            | Command::Version
+            | Command::Help
+            | Command::SessionsView(_)
+            | Command::FuelView(_)
     ) {
         crate::update_cli::daily_notice();
     }
@@ -1370,6 +1377,7 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
     match cmd {
         Command::History(args) => crate::history_cli::run(&args).await,
         Command::Field(args) => crate::field_cli::run(&args).await,
+        Command::FuelView(args) => crate::fuel_view::run(&args).await,
         Command::SessionsView(args) => crate::sessions_view::run(&args).await,
         Command::Trail(args) => crate::trail::run(args).await,
         Command::Event(args) => crate::event_cli::run(&args).await,
