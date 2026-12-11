@@ -504,14 +504,13 @@ pub async fn run_relay_session(
                     Some(Ok(Message::Text(text))) => {
                         #[derive(Deserialize)]
                         struct MessageType { #[serde(rename="type")] kind: String }
-                        if serde_json::from_str::<MessageType>(&text).is_ok_and(|m| m.kind == "sync_delta") {
+                        let kind = serde_json::from_str::<MessageType>(&text).ok().map(|m| m.kind);
+                        if kind.as_deref() == Some("sync_delta") {
                             state.sync_wake().notify_one();
                             continue;
                         }
                         // Wait for the socket before reading an authorized page for delivery.
-                        if text.len() <= 8192
-                            && let Ok(incoming) = serde_json::from_str::<paired::Incoming>(&text)
-                        {
+                        if matches!(kind.as_deref(), Some("sessions_view_read" | "sessions_view_check" | "paired_notification")) {
                             use futures_util::Sink;
                             let deadline = Duration::from_secs(2);
                             let ready = std::future::poll_fn(|cx| {
@@ -520,7 +519,16 @@ pub async fn run_relay_session(
                             if !matches!(tokio::time::timeout(deadline, ready).await, Ok(Ok(()))) {
                                 return RelaySessionOutcome::Disconnected("paired reader stalled".into());
                             }
-                            if let Some(reply) = paired::answer(state, cfg, incoming).await {
+                            let reply = if kind.as_deref() == Some("paired_notification") {
+                                if text.len() > 32 * 1024 {continue;}
+                                let Ok(incoming) = serde_json::from_str(&text) else {continue;};
+                                paired::notifications::handle(state, cfg, incoming).await
+                            } else {
+                                if text.len() > 8192 {continue;}
+                                let Ok(incoming) = serde_json::from_str(&text) else {continue;};
+                                paired::answer(state, cfg, incoming).await
+                            };
+                            if let Some(reply) = reply {
                                 let sending = ws_tx.send(Message::Text(reply.into()));
                                 if !matches!(tokio::time::timeout(deadline, sending).await, Ok(Ok(()))) {
                                     return RelaySessionOutcome::Disconnected("paired reader unavailable".into());

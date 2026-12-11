@@ -32,6 +32,9 @@ static READS: Semaphore = Semaphore::const_new(32);
 
 pub(crate) fn management(state: DaemonState) -> Router<DaemonState> {
     Router::new()
+        .route("/paired-notifications/prepare", post(manage))
+        .route("/paired-notifications/approve", post(manage))
+        .route("/paired-notifications/revoke", post(manage))
         .route("/session-views/create", post(manage))
         .route("/session-views/create-paired", post(manage))
         .route("/session-views/prepare", post(manage))
@@ -83,6 +86,15 @@ async fn manage(
     uri: Uri,
     Json(body): Json<Box<RawValue>>,
 ) -> Result<Response, Error> {
+    if let Some((_, verb)) = uri.path().rsplit_once("/paired-notifications/") {
+        use crate::relay::paired::notifications;
+        return match verb {
+            "prepare" => notifications::prepare(state, decode(&body)?).await,
+            "approve" => notifications::approve(state, decode(&body)?).await,
+            "revoke" => notifications::revoke(state, decode(&body)?).await,
+            _ => Err(StatusCode::NOT_FOUND),
+        };
+    }
     if uri.path().ends_with("/create-paired") {
         return crate::relay::paired::create(state, decode(&body)?)
             .await

@@ -79,3 +79,36 @@ vapor report <title...> [--body <text>] [--problem]
 ## Retention
 
 Records stay on this host and are not synced. Thirty days after a record resolves, its body, its detail, a declared record's title, and any answer text are cleared, and the request ids that changed it are forgotten. Events about records carry ids and states, never text an agent or a person wrote.
+
+## Review one mailbox form for a paired iPhone
+
+The host owner can review an existing `needs_you` mailbox request for a single signed-in iPhone. The review identifies the host, device, original notification ID, exact `updated` timestamp and subset of actions offered on iOS. This feature requires a relay configured for the paired mailbox audience.
+
+Run the following commands from the person's normal local client. For the first step, create `source.json` with the actual identifiers and timestamp from the originating request.
+
+```json
+{
+  "host_id": "example-host",
+  "device_id": "example-phone",
+  "notification_id": "ntf_example",
+  "seen_updated": "2026-12-01T12:00:00.000Z",
+  "actions": ["reply"]
+}
+```
+
+```sh
+vapor notification paired prepare --stdin < source.json > review.json
+jq '{locator,form}' review.json
+jq '.locator' review.json > locator.json
+vapor notification paired approve --stdin < locator.json
+```
+
+Inspect the form and recipient before approving. Open `locator.json` on the reviewed iPhone. The phone signs in using its own device identity. The approved phone can see the currently offered form for this generation. A source replacement, expiry or changed format can require a new review. The person can revoke locally even when the device is offline.
+
+```sh
+jq '{host_id,grant_id}' locator.json | vapor notification paired revoke --stdin
+```
+
+The relay admits the phone's request when the current connected host claims it. The host separately checks the local grant and original form when it commits the answer. If the phone is unpaired after that commitment, the relay withholds the receipt and the host retains the completed answer.
+
+An interrupted submission is recovered through the original request's opaque receipt. A status of `applied` belongs to that submission. A status of `already_resolved_elsewhere` omits the other writer's answer. Complete revocation withdraws further form and receipt access. The ordinary notification and Mission checkpoint remain authoritative on the originating host.

@@ -1,0 +1,631 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+use super::*;
+use crate::notifications::tests::asked;
+use vapor_proto::session_views::PAIRED_ISSUER;
+
+const HOST: &str = "fixture-host";
+const SOURCE: &str = "ntf_fixture";
+const ID: &str = "0123456789abcdef0123456789abcdef";
+fn now() -> Timestamp {
+    Timestamp::from_millis(1000)
+}
+fn who() -> Audience {
+    Audience {
+        issuer: PAIRED_ISSUER.into(),
+        audience: wire::AUDIENCE.into(),
+        account_id: "sample-person".into(),
+        host_device_id: "laptop".into(),
+        host_id: HOST.into(),
+        device_id: "phone".into(),
+    }
+}
+fn write() -> Write<'static> {
+    Write {
+        host: HOST,
+        request_id: None,
+        writer: "session/synthetic",
+        trust: Trust::Declared,
+        now: now(),
+    }
+}
+fn issue(db: &VaporStore) -> Review {
+    db.open_notification(
+        write(),
+        SOURCE,
+        "session/synthetic/ask/test",
+        asked("synthetic"),
+    )
+    .unwrap()
+    .unwrap();
+    let review = db
+        .prepare_notification_pair(&who(), SOURCE, now(), &["reply".into()], now(), &|_| {
+            Ok(true)
+        })
+        .unwrap()
+        .unwrap();
+    assert!(
+        db.show_paired_notification(&who(), &review.locator, now(), &|_| Ok(true))
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        db.approve_notification_pair(&who(), &review.locator, now(), &|_| Ok(true), &|| Some(
+            now()
+        ))
+        .unwrap()
+    );
+    review
+}
+fn sub(loc: &Locator) -> Submission {
+    Submission {
+        host_id: HOST.into(),
+        request_id: ID.into(),
+        seen_updated: loc.seen_updated,
+        action: "reply".into(),
+        value: None,
+        text: Some("synthetic answer".into()),
+    }
+}
+fn status(db: &VaporStore, who: &Audience, l: &Locator) -> Disposition {
+    db.notification_pair_receipt(who, l, ID, now(), &|_| Ok(true))
+        .unwrap()
+}
+#[test]
+fn one_reviewed_generation_and_action_survive_a_lost_reply_without_disclosing_the_answer() {
+    let db = VaporStore::open_in_memory(HOST).unwrap();
+    let r = issue(&db);
+    let loc = &r.locator;
+    let shown = db
+        .show_paired_notification(&who(), loc, now(), &|_| Ok(true))
+        .unwrap()
+        .unwrap();
+    assert_eq!(shown, r.form);
+    assert!(
+        shown.get("key").is_none()
+            && shown.get("resolution").is_none()
+            && shown.get("refs").is_none()
+    );
+    assert_eq!(shown["request"]["actions"].as_array().unwrap().len(), 1);
+    assert_eq!(status(&db, &who(), loc), Disposition::NotApplied);
+    assert!(
+        db.show_paired_notification(&who(), loc, now(), &|s| Ok(!s.contains("database")))
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        db.notification_pair_receipt(&who(), loc, ID, now(), &|s| Ok(!s.contains("database")))
+            .unwrap(),
+        Disposition::Unavailable
+    );
+    for other in [
+        Audience {
+            device_id: "another".into(),
+            ..who()
+        },
+        Audience {
+            account_id: "other".into(),
+            ..who()
+        },
+        Audience {
+            host_device_id: "new-laptop".into(),
+            ..who()
+        },
+        Audience {
+            audience: "vapor.sessions.paired.v1".into(),
+            ..who()
+        },
+        Audience {
+            issuer: "https://example.invalid".into(),
+            ..who()
+        },
+    ] {
+        assert!(
+            db.show_paired_notification(&other, loc, now(), &|_| Ok(true))
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            db.answer_notification_pair(&other, loc, &sub(loc), now(), &|_| Ok(true), &|| Some(
+                now()
+            ))
+            .unwrap()
+            .disposition,
+            Disposition::Unavailable
+        );
+        assert_eq!(status(&db, &other, loc), Disposition::Unavailable);
+    }
+    let invalid = Submission {
+        action: "dismiss".into(),
+        ..sub(loc)
+    };
+    assert_eq!(
+        db.answer_notification_pair(&who(), loc, &invalid, now(), &|_| Ok(true), &|| Some(now()))
+            .unwrap()
+            .disposition,
+        Disposition::Unavailable
+    );
+    assert_eq!(status(&db, &who(), loc), Disposition::NotApplied);
+    let first = db
+        .answer_notification_pair(
+            &who(),
+            loc,
+            &sub(loc),
+            now(),
+            &|_| Ok(true),
+            &|| Some(now()),
+        )
+        .unwrap();
+    assert_eq!(first.disposition, Disposition::Applied);
+    assert!(first.into_newly_applied().is_some());
+    let lost = db
+        .answer_notification_pair(
+            &who(),
+            loc,
+            &sub(loc),
+            now(),
+            &|_| Ok(true),
+            &|| Some(now()),
+        )
+        .unwrap();
+    assert_eq!(lost.disposition, Disposition::Applied);
+    assert!(lost.into_newly_applied().is_none());
+    let different = Submission {
+        text: Some("another answer".into()),
+        ..sub(loc)
+    };
+    assert_eq!(
+        db.answer_notification_pair(&who(), loc, &different, now(), &|_| Ok(true), &|| Some(
+            now()
+        ))
+        .unwrap()
+        .disposition,
+        Disposition::Unavailable
+    );
+    assert_eq!(status(&db, &who(), loc), Disposition::Applied);
+    assert!(
+        db.show_paired_notification(&who(), loc, now(), &|_| Ok(true))
+            .unwrap()
+            .is_none()
+    );
+    assert!(db.revoke_notification_pair(HOST, &loc.grant_id).unwrap());
+    assert_eq!(status(&db, &who(), loc), Disposition::Unavailable);
+}
+
+#[test]
+fn identical_timestamp_and_restored_form_bytes_never_resurrect_a_grant() {
+    let db = VaporStore::open_in_memory(HOST).unwrap();
+    let loc = issue(&db).locator;
+    // New normal reports advance the logical millisecond. A restored/imported source can
+    // replace the displayed bytes without changing the caller's observed updated value.
+    let rewrite = |title: &str| {
+        db.inner
+            .lock()
+            .unwrap()
+            .conn
+            .with_tx(|tx| {
+                tx.execute_cached(
+                    "UPDATE notifications SET title=?1 WHERE id=?2",
+                    &[title.into(), SOURCE.into()],
+                )?;
+                Ok(())
+            })
+            .unwrap()
+    };
+    rewrite("Rewritten at the very same instant");
+    assert_eq!(
+        db.notification(SOURCE).unwrap().unwrap().life.updated,
+        loc.seen_updated
+    );
+    assert!(
+        db.show_paired_notification(&who(), &loc, now(), &|_| Ok(true))
+            .unwrap()
+            .is_none()
+    );
+    rewrite(&asked("synthetic").title);
+    assert!(
+        db.show_paired_notification(&who(), &loc, now(), &|_| Ok(true))
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        db.answer_notification_pair(&who(), &loc, &sub(&loc), now(), &|_| Ok(true), &|| Some(
+            now()
+        ))
+        .unwrap()
+        .disposition,
+        Disposition::Unavailable
+    );
+}
+
+#[test]
+fn another_writer_cannot_expose_their_answer_through_a_paired_receipt() {
+    let db = VaporStore::open_in_memory(HOST).unwrap();
+    let loc = issue(&db).locator;
+    let step = Step::Answer {
+        given: sub(&loc).given(),
+        seen: Some(loc.seen_updated),
+    };
+    db.notification_step_receipt(write(), SOURCE, &step, Some("mac"))
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        status(&db, &who(), &loc),
+        Disposition::AlreadyResolvedElsewhere
+    );
+    assert!(
+        db.show_paired_notification(&who(), &loc, now(), &|_| Ok(true))
+            .unwrap()
+            .is_none()
+    );
+    let receipt = wire::Receipt {
+        request_id: ID.into(),
+        disposition: status(&db, &who(), &loc),
+    };
+    assert_eq!(
+        serde_json::to_value(receipt).unwrap(),
+        json!({"request_id":ID,"disposition":"already_resolved_elsewhere"})
+    );
+}
+
+#[test]
+fn restoring_the_product_database_alone_cannot_redeliver_after_commit() {
+    let dir = std::env::temp_dir().join(format!(
+        "vapor-paired-answer-{}",
+        crate::mission_shadow::mint_id(1).unwrap()
+    ));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("store.db");
+    let db = VaporStore::open(&path, HOST).unwrap();
+    let loc = issue(&db).locator;
+    drop(db);
+    let before = std::fs::read(&path).unwrap();
+    let db = VaporStore::open(&path, HOST).unwrap();
+    assert_eq!(
+        db.answer_notification_pair(&who(), &loc, &sub(&loc), now(), &|_| Ok(true), &|| Some(
+            now()
+        ))
+        .unwrap()
+        .disposition,
+        Disposition::Applied
+    );
+    drop(db);
+    std::fs::write(&path, before).unwrap();
+    let db = VaporStore::open(&path, HOST).unwrap();
+    assert_eq!(status(&db, &who(), &loc), Disposition::Unavailable);
+    assert!(
+        db.answer_notification_pair(&who(), &loc, &sub(&loc), now(), &|_| Ok(true), &|| Some(
+            now()
+        ))
+        .unwrap()
+        .into_newly_applied()
+        .is_none()
+    );
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn two_enrolled_writers_can_only_apply_one_mailbox_transition() {
+    use std::sync::{Arc, Barrier};
+    let dir = std::env::temp_dir().join(format!(
+        "vapor-paired-race-{}",
+        crate::mission_shadow::mint_id(2).unwrap()
+    ));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("store.db");
+    let db = VaporStore::open(&path, HOST).unwrap();
+    let first = issue(&db).locator;
+    let second_who = Audience {
+        device_id: "second-iphone".into(),
+        ..who()
+    };
+    let second = db
+        .prepare_notification_pair(
+            &second_who,
+            SOURCE,
+            now(),
+            &["reply".into()],
+            now(),
+            &|_| Ok(true),
+        )
+        .unwrap()
+        .unwrap()
+        .locator;
+    assert!(
+        db.approve_notification_pair(&second_who, &second, now(), &|_| Ok(true), &|| Some(now()))
+            .unwrap()
+    );
+    let second_db = VaporStore::open(&path, HOST).unwrap();
+    let meet = Arc::new(Barrier::new(2));
+    let result = std::thread::scope(|scope| {
+        let answer = |db: VaporStore, who: Audience, locator: Locator, meet: Arc<Barrier>| {
+            meet.wait();
+            let reply = db
+                .answer_notification_pair(
+                    &who,
+                    &locator,
+                    &sub(&locator),
+                    now(),
+                    &|_| Ok(true),
+                    &|| Some(now()),
+                )
+                .unwrap();
+            (reply.disposition, reply.into_newly_applied().is_some())
+        };
+        let second_meet = Arc::clone(&meet);
+        let a = scope.spawn(move || answer(db, who(), first, meet));
+        let b = scope.spawn(move || answer(second_db, second_who, second, second_meet));
+        [a.join().unwrap(), b.join().unwrap()]
+    });
+    assert_eq!(
+        result
+            .iter()
+            .filter(|x| **x == (Disposition::Applied, true))
+            .count(),
+        1
+    );
+    assert_eq!(
+        result
+            .iter()
+            .filter(|x| **x == (Disposition::AlreadyResolvedElsewhere, false))
+            .count(),
+        1
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_host_task_identifier_is_visible_only_if_its_registered_value_is_clear() {
+    let db = VaporStore::open_in_memory(HOST).unwrap();
+    assert!(!crate::scrub::is_host_task_id(
+        "task-00000000000000000001-0007"
+    ));
+    assert!(crate::scrub::is_host_task_id("task-0-0"));
+    let task_id = "task-1800000000-7";
+    let content = asked(task_id);
+    db.open_notification(
+        write(),
+        SOURCE,
+        "session/fixed/ask/question",
+        content.clone(),
+    )
+    .unwrap()
+    .unwrap();
+    let generation = db.notification(SOURCE).unwrap().unwrap().life.updated;
+    let review = db
+        .prepare_notification_pair(
+            &who(),
+            SOURCE,
+            generation,
+            &["reply".into()],
+            now(),
+            &|_| Ok(true),
+        )
+        .unwrap()
+        .unwrap();
+    assert!(
+        db.approve_notification_pair(&who(), &review.locator, now(), &|_| Ok(true), &|| Some(
+            now()
+        ))
+        .unwrap()
+    );
+    assert_eq!(
+        db.show_paired_notification(&who(), &review.locator, now(), &|_| Ok(true))
+            .unwrap()
+            .unwrap()["session_id"],
+        task_id
+    );
+    assert!(
+        db.show_paired_notification(&who(), &review.locator, now(), &|text| Ok(
+            !text.contains(task_id)
+        ))
+        .unwrap()
+        .is_none()
+    );
+    let mut free_text = content;
+    free_text.title = task_id.into();
+    db.open_notification(write(), "ntf_other", "session/fixed/ask/other", free_text)
+        .unwrap()
+        .unwrap();
+    assert!(
+        db.prepare_notification_pair(
+            &who(),
+            "ntf_other",
+            now(),
+            &["reply".into()],
+            now(),
+            &|_| Ok(true)
+        )
+        .unwrap()
+        .is_none()
+    );
+}
+
+#[test]
+fn all_normal_notification_writes_seek_only_the_changing_source() {
+    let db = VaporStore::open_in_memory(HOST).unwrap();
+    let inner = db.inner.lock().unwrap();
+    for states in ["'pending','active'", "'pending','active','elsewhere'"] {
+        let explain = format!(
+            "EXPLAIN QUERY PLAN UPDATE _vapor_paired_answers SET state='withdrawn'
+            WHERE notification=?1 AND state IN ({states})"
+        );
+        let rows = inner.conn.query(&explain, &[SOURCE.into()]).unwrap();
+        assert!(
+            rows.iter().any(|r| r
+                .get_string(3)
+                .contains("SEARCH _vapor_paired_answers USING INDEX")
+                && r.get_string(3).contains("(notification=?)")),
+            "{:?}",
+            rows.iter().map(|r| r.get_string(3)).collect::<Vec<_>>()
+        );
+    }
+}
+
+#[test]
+fn the_sdk_refuses_shapes_a_host_cannot_offer_in_a_mailbox() {
+    let db = VaporStore::open_in_memory(HOST).unwrap();
+    let r = issue(&db);
+    let matches = |form: Value| {
+        serde_json::from_value::<wire::PhoneForm>(form).is_ok_and(|s| s.matches(&r.locator))
+    };
+    assert!(matches(r.form.clone()));
+    for answer in [
+        json!({"kind":"choice","options":[]}),
+        json!({"kind":"multi","options":["a","a"]}),
+        json!({"kind":"approval","options":["allow","decline"]}),
+        json!({"kind":"text","options":["bad","option"]}),
+    ] {
+        let mut form = r.form.clone();
+        form["request"]["answer"] = answer;
+        assert!(!matches(form));
+    }
+    let mut form = r.form.clone();
+    form["request"]["actions"][0]["label"] = json!("a".repeat(250));
+    assert!(!matches(form));
+    let mut form = r.form.clone();
+    form["title"] = json!("question\nfor two lines");
+    assert!(!matches(form));
+    let mut form = r.form;
+    form["resolution"] = json!({"text":"another actor's content"});
+    assert!(!matches(form));
+}
+
+#[test]
+fn signed_out_link_at_the_writer_cannot_consume_an_authorized_mailbox() {
+    let db = VaporStore::open_in_memory(HOST).unwrap();
+    let r = issue(&db);
+    let loc = &r.locator;
+    let connected = std::cell::Cell::new(true);
+    let result = db
+        .answer_notification_pair(
+            &who(),
+            loc,
+            &sub(loc),
+            now(),
+            &|_| {
+                connected.set(false);
+                Ok(true)
+            },
+            &|| connected.get().then(now),
+        )
+        .unwrap();
+    assert_eq!(result.disposition, Disposition::Unavailable);
+    assert!(result.into_newly_applied().is_none());
+    assert_eq!(status(&db, &who(), loc), Disposition::NotApplied);
+}
+
+#[test]
+fn a_delayed_claim_cannot_cross_the_offered_forms_host_clock_deadline() {
+    let db = VaporStore::open_in_memory(HOST).unwrap();
+    let mut source = asked("synthetic");
+    let due = Timestamp::from_millis(now().millis() + 10);
+    source.request.as_mut().unwrap().expires = Some(due);
+    db.open_notification(write(), SOURCE, "session/synthetic/ask/expiry", source)
+        .unwrap()
+        .unwrap();
+    let review = db
+        .prepare_notification_pair(&who(), SOURCE, now(), &["reply".into()], now(), &|_| {
+            Ok(true)
+        })
+        .unwrap()
+        .unwrap();
+    let loc = &review.locator;
+    assert!(
+        db.approve_notification_pair(&who(), loc, now(), &|_| Ok(true), &|| Some(now()))
+            .unwrap()
+    );
+    let result = db
+        .answer_notification_pair(&who(), loc, &sub(loc), now(), &|_| Ok(true), &|| Some(due))
+        .unwrap();
+    assert_eq!(result.disposition, Disposition::Unavailable);
+    assert!(result.into_newly_applied().is_none());
+    assert_eq!(
+        db.notification_pair_receipt(&who(), loc, ID, due, &|_| Ok(true))
+            .unwrap(),
+        Disposition::Unavailable
+    );
+}
+
+#[test]
+fn signing_out_while_reviewing_an_approval_leaves_the_grant_pending() {
+    let db = VaporStore::open_in_memory(HOST).unwrap();
+    db.open_notification(
+        write(),
+        SOURCE,
+        "session/synthetic/ask/approval",
+        asked("synthetic"),
+    )
+    .unwrap()
+    .unwrap();
+    let review = db
+        .prepare_notification_pair(&who(), SOURCE, now(), &["reply".into()], now(), &|_| {
+            Ok(true)
+        })
+        .unwrap()
+        .unwrap();
+    let loc = &review.locator;
+    let connected = std::cell::Cell::new(true);
+    let admitted = db
+        .approve_notification_pair(
+            &who(),
+            loc,
+            now(),
+            &|_| {
+                connected.set(false);
+                Ok(true)
+            },
+            &|| connected.get().then(now),
+        )
+        .unwrap();
+    assert!(!connected.get());
+    assert!(!admitted);
+    connected.set(true);
+    assert!(
+        db.pending_notification_form(&who(), loc, now(), &|_| Ok(true))
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        db.show_paired_notification(&who(), loc, now(), &|_| Ok(true))
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn reaching_the_form_deadline_while_approving_leaves_the_phone_unadmitted() {
+    let db = VaporStore::open_in_memory(HOST).unwrap();
+    let due = Timestamp::from_millis(now().millis() + 10);
+    let mut source = asked("synthetic");
+    source.request.as_mut().unwrap().expires = Some(due);
+    db.open_notification(write(), SOURCE, "session/synthetic/ask/grant-clock", source)
+        .unwrap()
+        .unwrap();
+    let review = db
+        .prepare_notification_pair(&who(), SOURCE, now(), &["reply".into()], now(), &|_| {
+            Ok(true)
+        })
+        .unwrap()
+        .unwrap();
+    let clock = std::cell::Cell::new(now());
+    let check = |_: &str| {
+        clock.set(due);
+        Ok(true)
+    };
+    let approved = db
+        .approve_notification_pair(&who(), &review.locator, now(), &check, &|| {
+            Some(clock.get())
+        })
+        .unwrap();
+    assert_eq!(clock.get(), due);
+    assert!(!approved);
+    assert!(
+        db.pending_notification_form(&who(), &review.locator, now(), &|_| Ok(true))
+            .unwrap()
+            .is_some()
+    );
+}

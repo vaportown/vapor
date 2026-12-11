@@ -37,7 +37,7 @@ pub(super) fn open_authority(conn: &SqliteConn) -> Result<(), String> {
     conn.execute("ATTACH DATABASE ?1 AS view_witness", &[target.into()])?;
     const INITIALIZE_WITNESS: &str = "PRAGMA view_witness.application_id=1448302130;
               CREATE TABLE view_witness.session_view_witness_v1(slot INTEGER PRIMARY KEY CHECK(slot=1),stamp TEXT NOT NULL);";
-    const RESET_AUTHORITY: &str = "DELETE FROM _vapor_view_grants; DELETE FROM _vapor_view_sources;
+    const RESET_AUTHORITY: &str = "DELETE FROM _vapor_paired_answers; DELETE FROM _vapor_view_grants; DELETE FROM _vapor_view_sources;
                 INSERT OR REPLACE INTO _vapor_view_epoch VALUES(1,lower(hex(randomblob(16))));
                 INSERT OR REPLACE INTO view_witness.session_view_witness_v1 SELECT * FROM _vapor_view_epoch;";
     const ADVANCE_WITNESS: &str = "CREATE TEMP TRIGGER vapor_session_view_witness AFTER UPDATE OF stamp ON main._vapor_view_epoch BEGIN
@@ -45,6 +45,7 @@ pub(super) fn open_authority(conn: &SqliteConn) -> Result<(), String> {
           END;";
     conn.with_tx(|tx| {
         tx.exec_batch(include_str!("session_views/paired.sql"))?;
+        tx.exec_batch(include_str!("notifications/paired/schema.sql"))?;
         if tx.query("PRAGMA view_witness.user_version", &[])?[0].get_i64(0) != 0 {
             return Err("unsupported session view witness version".into());
         }
@@ -68,7 +69,7 @@ pub(super) fn open_authority(conn: &SqliteConn) -> Result<(), String> {
     })
 }
 
-fn checked_epoch(conn: &SqliteConn) -> Result<bool, String> {
+pub(crate) fn checked_epoch(conn: &SqliteConn) -> Result<bool, String> {
     Ok(conn.view_files_current()? && !conn.query_cached(VALID_EPOCH, &[])?.is_empty())
 }
 fn text_key(text: &str, max: usize) -> bool {

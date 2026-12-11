@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 //! Shared client session for the local daemon and authenticated cloud relay.
+pub mod paired_notifications;
 pub mod session_views;
 #[cfg(test)]
 mod tests;

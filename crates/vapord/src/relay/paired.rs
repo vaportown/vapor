@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 //! Only this host's current signed-in pairing can carry a paired Sessions view.
+pub(crate) mod notifications;
+
 use super::{CloudConfig, RelayConfig, cloud_config_path, relay_transport};
 use crate::state::DaemonState;
 use axum::{body::Bytes, http::StatusCode};
@@ -97,40 +99,65 @@ pub(super) async fn features(state: &DaemonState, cfg: &RelayConfig) -> Vec<&'st
         .await
         .unwrap_or(false)
     {
-        vec![PAIRED_READ_FEATURE, PAIRED_SUBSCRIPTIONS_FEATURE]
+        vec![
+            PAIRED_READ_FEATURE,
+            PAIRED_SUBSCRIPTIONS_FEATURE,
+            notifications::FEATURE,
+        ]
     } else {
         vec![]
     }
 }
 
 async fn eligible(cloud: &CloudConfig, id: &str) -> Option<PairedSessionAudience> {
-    let origin = cloud.relay_url.parse::<hyper::Uri>().ok()?;
-    let (io, _helper) = relay_transport(&cloud.relay_url).await.ok()?;
-    let (mut client, connection) = hyper::client::conn::http1::handshake(TokioIo::new(io))
-        .await
-        .ok()?;
-    let request = hyper::Request::get(format!(
-        "/api/relay/v2/session-views/recipient?device_id={id}"
-    ))
-    .header("host", origin.authority()?.as_str())
-    .header("authorization", format!("Bearer {}", cloud.token))
-    .header("connection", "close")
-    .body(Full::new(Bytes::new()))
-    .ok()?;
-    let exchange = async {
-        let reply = client.send_request(request).await.ok()?;
-        if !reply.status().is_success() {
-            return None;
-        }
-        let bytes = Limited::new(reply.into_body(), 2048)
-            .collect()
+    let path = format!("/api/relay/v2/session-views/recipient?device_id={id}");
+    serde_json::from_slice(&current_issuer(cloud, &path, None).await?).ok()
+}
+
+/// Only purpose-specific issuer calls constructed by this module enter here. Keep the
+/// signed host credential on the configured connection; accept no redirects.
+async fn current_issuer(cloud: &CloudConfig, path: &str, body: Option<Vec<u8>>) -> Option<Bytes> {
+    if !trusted_origin(cloud) || !path.starts_with("/api/relay/v2/") {
+        return None;
+    }
+    tokio::time::timeout(Duration::from_secs(8), async {
+        let origin = cloud.relay_url.parse::<hyper::Uri>().ok()?;
+        let (io, _helper) = relay_transport(&cloud.relay_url).await.ok()?;
+        let (mut client, connection) = hyper::client::conn::http1::handshake(TokioIo::new(io))
             .await
-            .ok()?
-            .to_bytes();
-        serde_json::from_slice::<PairedSessionAudience>(&bytes).ok()
-    };
-    tokio::pin!(connection, exchange);
-    tokio::select! { result=&mut exchange => result, _=&mut connection => exchange.await }
+            .ok()?;
+        let (request, data) = match body {
+            Some(data) => (
+                hyper::Request::post(path).header("content-type", "application/json"),
+                Bytes::from(data),
+            ),
+            None => (hyper::Request::get(path), Bytes::new()),
+        };
+        let request = request
+            .header("host", origin.authority()?.as_str())
+            .header("authorization", format!("Bearer {}", cloud.token))
+            .header("connection", "close")
+            .body(Full::new(data))
+            .ok()?;
+        let exchange = async {
+            let reply = client.send_request(request).await.ok()?;
+            if !reply.status().is_success() {
+                return None;
+            }
+            Some(
+                Limited::new(reply.into_body(), 2048)
+                    .collect()
+                    .await
+                    .ok()?
+                    .to_bytes(),
+            )
+        };
+        tokio::pin!(connection, exchange);
+        tokio::select! { result=&mut exchange => result, _=&mut connection => exchange.await }
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 pub(crate) async fn create(
