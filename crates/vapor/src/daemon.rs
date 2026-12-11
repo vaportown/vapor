@@ -11,12 +11,13 @@ use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 #[cfg(target_os = "macos")]
-use std::process::Command;
+use vapor_os::service::{
+    launchctl_domain, launchctl_service_target, missing_launch_agent, run_launchctl,
+};
 
 use crate::client::VaporClient;
 
-/// Reverse-DNS LaunchAgent label for `vapord`.
-pub const LAUNCH_AGENT_LABEL: &str = "town.vapor.vapord";
+pub use vapor_os::service::{LAUNCH_AGENT_LABEL, LaunchctlStatus, parse_launchctl_print_output};
 
 /// Default TCP listen address for the installed LaunchAgent.
 pub const DEFAULT_LISTEN_ADDR: &str = "127.0.0.1:7845";
@@ -49,14 +50,6 @@ impl Default for InstallOptions {
             force: false,
         }
     }
-}
-
-/// Parsed summary of `launchctl print gui/<uid>/town.vapor.vapord`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LaunchctlStatus {
-    pub loaded: bool,
-    pub state: Option<String>,
-    pub pid: Option<u32>,
 }
 
 /// Returns `~/Library/LaunchAgents/town.vapor.vapord.plist`.
@@ -308,70 +301,10 @@ fn xml_escape(raw: &str) -> String {
     out
 }
 
-/// Parses key fields from `launchctl print gui/<uid>/town.vapor.vapord` output.
-pub fn parse_launchctl_print_output(stdout: &str) -> LaunchctlStatus {
-    let mut state = None;
-    let mut pid = None;
-
-    for line in stdout.lines() {
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("state =") {
-            let val = rest.trim();
-            if !val.is_empty() {
-                state = Some(val.to_string());
-            }
-        } else if let Some(rest) = trimmed.strip_prefix("pid =")
-            && let Ok(parsed) = rest.trim().parse::<u32>()
-        {
-            pid = Some(parsed);
-        }
-    }
-
-    LaunchctlStatus {
-        loaded: true,
-        state,
-        pid,
-    }
-}
-
 fn resolve_home_dir() -> Result<PathBuf, String> {
     std::env::var_os("HOME")
         .map(PathBuf::from)
         .ok_or_else(|| "HOME environment variable is not set".to_string())
-}
-
-#[cfg(target_os = "macos")]
-fn current_uid() -> Result<String, String> {
-    let output = Command::new("id")
-        .arg("-u")
-        .output()
-        .map_err(|e| format!("failed to run `id -u`: {e}"))?;
-    if !output.status.success() {
-        return Err(format!("`id -u` exited with {}", output.status));
-    }
-    let uid = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    if uid.is_empty() {
-        return Err("`id -u` returned empty output".to_string());
-    }
-    Ok(uid)
-}
-
-#[cfg(target_os = "macos")]
-fn launchctl_domain() -> Result<String, String> {
-    Ok(format!("gui/{}", current_uid()?))
-}
-
-#[cfg(target_os = "macos")]
-fn launchctl_service_target() -> Result<String, String> {
-    Ok(format!("{}/{LAUNCH_AGENT_LABEL}", launchctl_domain()?))
-}
-
-#[cfg(target_os = "macos")]
-fn run_launchctl(args: &[&str]) -> Result<std::process::Output, String> {
-    Command::new("launchctl")
-        .args(args)
-        .output()
-        .map_err(|e| format!("failed to invoke `launchctl {}`: {e}", args.join(" ")))
 }
 
 /// `launchctl bootstrap`, retried briefly: straight after `bootout`, `launchd` can be
@@ -557,65 +490,103 @@ pub fn install_daemon(opts: &InstallOptions) -> Result<(), String> {
     }
 }
 
-/// Starts the `town.vapor.vapord` LaunchAgent (the systemd user service on Linux).
+/// Starts the local service. A start leaves an already running daemon in place.
 pub fn start_daemon() -> Result<(), String> {
     if crate::systemd::applies() {
         return crate::systemd::start();
     }
-    #[cfg(not(target_os = "macos"))]
-    {
-        Err("`vapor daemon start` LaunchAgent management is only supported on macOS".to_string())
-    }
-
     #[cfg(target_os = "macos")]
     {
-        let home = resolve_home_dir()?;
-        let plist_path = default_plist_path(&home);
-        let domain = launchctl_domain()?;
-        let service = launchctl_service_target()?;
+        start_launch_agent(restart::ServiceAction::Start)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Err("service management requires macOS or Linux".into())
+    }
+}
 
-        let print_out = run_launchctl(&["print", &service])?;
-        let plist_str = plist_path.to_string_lossy().into_owned();
-        if upgrade_installed_launch_agent(&plist_path)? {
-            // `kickstart` would restart the job as `launchd` holds it, without the key.
-            if print_out.status.success() {
-                bootout_launch_agent(&service);
-            }
-            bootstrap_launch_agent(&domain, &plist_str)?;
-            println!("Updated the installed LaunchAgent.");
-            println!("Started `{LAUNCH_AGENT_LABEL}`.");
-            return Ok(());
+/// Restarts the managed local service after checking its live work.
+/// spec[impl update.daemon.restart-when-idle]
+pub async fn restart_daemon(force: bool) -> Result<(), String> {
+    let action = restart::requested_action(force).await?;
+    if action == restart::ServiceAction::Start {
+        return start_daemon();
+    }
+    if crate::systemd::applies() {
+        if let restart::ServiceAction::Restart(pid) = action
+            && vapor_os::service::managed_service()?
+                != vapor_os::service::ManagedService::Running(pid)
+        {
+            return Err(
+                "could not verify the same local service immediately before restart".into(),
+            );
         }
-        if print_out.status.success() {
-            let kick = run_launchctl(&["kickstart", "-k", &service])?;
-            if !kick.status.success() {
-                let stderr = String::from_utf8_lossy(&kick.stderr).trim().to_string();
-                return Err(format!(
-                    "`launchctl kickstart -k {service}` failed: {stderr}"
-                ));
-            }
-            println!("Started `{LAUNCH_AGENT_LABEL}`.");
-            return Ok(());
-        }
+        return crate::systemd::restart();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        start_launch_agent(action)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Err("service management requires macOS or Linux".into())
+    }
+}
 
+#[cfg(target_os = "macos")]
+fn start_launch_agent(action: restart::ServiceAction) -> Result<(), String> {
+    let plist_path = default_plist_path(&resolve_home_dir()?);
+    let domain = launchctl_domain()?;
+    let service = format!("{domain}/{LAUNCH_AGENT_LABEL}");
+    let printed = run_launchctl(&["print", &service])?;
+    let loaded = printed.status.success();
+    if !loaded && !missing_launch_agent(&printed) {
+        return Err("could not verify whether the local LaunchAgent is already loaded".into());
+    }
+    let state = parse_launchctl_print_output(&String::from_utf8_lossy(&printed.stdout));
+    if let restart::ServiceAction::Restart(expected) = action
+        && (!loaded || state.state.as_deref() != Some("running") || state.pid != Some(expected))
+    {
+        return Err("could not verify the same local service immediately before restart".into());
+    }
+    let restart = action != restart::ServiceAction::Start;
+    if loaded && !restart && state.pid.is_some_and(|pid| pid > 0) {
+        println!("Already running `{LAUNCH_AGENT_LABEL}`.");
+        return Ok(());
+    }
+    // Upgrading a loaded plist requires bootout. Only a deliberate restart may do that.
+    let reconfigure = (!loaded || restart) && upgrade_installed_launch_agent(&plist_path)?;
+    if loaded && !reconfigure {
+        let mut args = vec!["kickstart"];
+        if restart {
+            args.push("-k");
+        }
+        args.push(&service);
+        let kick = run_launchctl(&args)?;
+        if !kick.status.success() {
+            return Err(format!(
+                "launchctl {} failed: {}",
+                args.join(" "),
+                String::from_utf8_lossy(&kick.stderr).trim()
+            ));
+        }
+    } else {
         if !plist_path.is_file() {
             return Err(format!(
                 "LaunchAgent plist `{}` is not installed; run `vapor daemon install` first",
                 plist_path.display()
             ));
         }
-        bootstrap_launch_agent(&domain, &plist_str)?;
-        println!("Started `{LAUNCH_AGENT_LABEL}`.");
-        Ok(())
+        if loaded {
+            bootout_launch_agent(&service);
+        }
+        bootstrap_launch_agent(&domain, &plist_path.to_string_lossy())?;
+        if reconfigure {
+            println!("Updated the installed LaunchAgent.");
+        }
     }
-}
-
-/// Restarts the `town.vapor.vapord` LaunchAgent.
-pub fn restart_daemon() -> Result<(), String> {
-    if crate::systemd::applies() {
-        return crate::systemd::restart();
-    }
-    start_daemon()
+    println!("Started `{LAUNCH_AGENT_LABEL}`.");
+    Ok(())
 }
 
 /// Stops the `town.vapor.vapord` LaunchAgent.
@@ -689,51 +660,7 @@ fn stable_exe_path(exe: &Path) -> PathBuf {
     exe.to_path_buf()
 }
 
-/// Refuses a restart while sessions are running unless `force`: the daemon's leases and
-/// supervision pause while it restarts. Running sessions are never stopped.
-pub async fn check_restart_allowed(force: bool) -> Result<(), String> {
-    let Some(daemon) = crate::update_cli::daemon_info().await else {
-        return Ok(());
-    };
-    let live = daemon.live_sessions.unwrap_or(0);
-    let jobs = daemon.running_jobs.unwrap_or(0);
-    if live == 0 && jobs == 0 {
-        return Ok(());
-    }
-    let names = VaporClient::from_env()
-        .ok()
-        .map(|client| async move { client.list_tasks().await.unwrap_or_default() });
-    let tasks = match names {
-        Some(f) => f.await,
-        None => Vec::new(),
-    };
-    let lines: Vec<String> = tasks
-        .iter()
-        .filter(|t| crate::update_cli::is_live(t.state))
-        .map(|t| format!("  {}  {}", t.id, t.title))
-        .collect();
-    let listing = if lines.is_empty() {
-        String::new()
-    } else {
-        format!("\n{}", lines.join("\n"))
-    };
-    let busy = match (live, jobs) {
-        (0, j) => format!("{j} trigger run(s) or landing(s) are in progress"),
-        (l, 0) => format!("{l} session(s) are running"),
-        (l, j) => format!(
-            "{l} session(s) are running and {j} trigger run(s) or landing(s) are in progress"
-        ),
-    };
-    if force {
-        eprintln!(
-            "warning: restarting vapord while {busy}. Sessions in your terminals keep running and vapord finds them again when it starts; leases and supervision pause meanwhile, and trigger runs or landings in progress are interrupted.{listing}"
-        );
-        return Ok(());
-    }
-    Err(format!(
-        "{busy}; run `vapor daemon restart --force` to restart vapord anyway.{listing}"
-    ))
-}
+mod restart;
 
 /// Checks `GET /v1/health` and `launchctl print gui/<uid>/town.vapor.vapord`.
 pub async fn status_daemon() -> Result<i32, String> {
@@ -1060,6 +987,10 @@ gui/501/town.vapor.vapord = {
     active count = 1
     state = running
     pid = 4242
+    resource coalition = {
+        state = active
+        pid = 12345
+    }
 }
 ";
         let status = parse_launchctl_print_output(sample);
