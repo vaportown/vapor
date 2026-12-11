@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 use crate::client::DEFAULT_DAEMON_URL;
-use crate::sessions_view::{ProfileFile, person_view_request, read_profile, read_protected};
+use crate::sessions_view::{
+    ProfileFile, person_view_bytes, protected_bytes, read_profile, read_protected,
+};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     io::{Read, Write},
@@ -43,11 +45,15 @@ fn input<T: DeserializeOwned>() -> Result<T, String> {
 }
 
 async fn person<T: Serialize, R: DeserializeOwned>(op: &str, body: &T) -> Result<R, String> {
-    let value = serde_json::to_value(body).map_err(|_| "Invalid Fuel request")?;
-    let result = person_view_request(&format!("/v2/fuel-views/{op}"), &value)
+    let bytes = serde_json::to_vec(body).map_err(|_| "Invalid Fuel request")?;
+    let reply = exchange(op, &bytes).await?;
+    serde_json::from_slice(&reply).map_err(|_| "Invalid host response".into())
+}
+
+async fn exchange(op: &str, bytes: &[u8]) -> Result<Vec<u8>, String> {
+    person_view_bytes(&format!("/v2/fuel-views/{op}"), bytes)
         .await
-        .map_err(|_| "Fuel review unavailable")?;
-    serde_json::from_slice(&result).map_err(|_| "Invalid host response".into())
+        .map_err(|_| "Fuel review unavailable".into())
 }
 
 fn default_host(endpoint: &str) -> Result<(), String> {
@@ -244,26 +250,28 @@ pub(super) async fn run(args: &[String]) -> Result<i32, String> {
             open(p).await?;
         }
         [op, path] if op == "revoke" => {
-            #[derive(Deserialize)]
-            #[serde(untagged)]
-            enum Saved {
-                Local(ProfileFile<FuelViewProfile>),
-                Paired(PairedFuelLocator),
-            }
-            let request = match read_protected(Path::new(path))? {
-                Saved::Local(p) if p.reader.valid() => {
+            let bytes = protected_bytes(Path::new(path))?;
+            let request =
+                if let Ok(p) = serde_json::from_slice::<ProfileFile<FuelViewProfile>>(&bytes) {
+                    if !p.reader.valid() {
+                        return Err("Invalid Fuel view".into());
+                    }
                     default_host(&p.endpoint)?;
                     RevokeFuelWindow {
                         host_id: p.reader.host_id,
                         grant_id: p.reader.grant_id,
                     }
-                }
-                Saved::Paired(p) if p.valid() => RevokeFuelWindow {
-                    host_id: p.host_id,
-                    grant_id: p.grant_id,
-                },
-                _ => return Err("Invalid Fuel view".into()),
-            };
+                } else {
+                    let p: PairedFuelLocator =
+                        serde_json::from_slice(&bytes).map_err(|_| "Invalid view profile")?;
+                    if !p.valid() {
+                        return Err("Invalid Fuel view".into());
+                    }
+                    RevokeFuelWindow {
+                        host_id: p.host_id,
+                        grant_id: p.grant_id,
+                    }
+                };
             let result: SessionViewApplied = person("revoke", &request).await?;
             println!("{}", serde_json::to_string(&result).unwrap());
         }
