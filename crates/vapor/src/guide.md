@@ -33,6 +33,13 @@ Each line names its pull request with the repository, such as `vaportown/vapor#8
 
 A draft or a pull request labelled `hold` is watched and never merged. `vapor land --list` shows the pull requests Vapor is watching, and `vapor land --cancel` stops watching. If `vapor land` fails, watch the checks with `gh pr checks <number> --watch` instead. Status messages reach only a session on this computer's Vapor daemon, outside a Mission pass. Elsewhere, check the pull request again yourself before you report it done.
 
+For longer-lived internal or external upstream pull requests, register them with `vapor prs track <url | owner/repo#number> [--external] [--followup-repo <owner/repo> --followup-goal "<goal>"]` so `vapord` babysits checks, conflicts, reviewer comments, and post-merge follow-ups across daemon restarts. Run `vapor prs list` to inspect tracked pull requests and `vapor prs sweep` to refresh them immediately.
+
+## Message another session
+
+- `vapor msg send <session-id> "<text>" [--mode btw|main|urgent] [--expect-reply]` sends a courteous message to another running session on this host. `--mode btw` (the default) delivers via `/btw` without interrupting an active turn; `--mode main` waits for an idle prompt.
+- `vapor msg reply <correlation-id> "<answer>"` routes a reply back to the asking session when a message arrives with a correlation ID.
+
 ## Reach the person
 
 - `vapor ask "<question>"` asks the person and waits. Add `--choice <option>` two or more times for a choice, and `--many` to allow several answers. It prints the answer as JSON.
