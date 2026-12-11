@@ -24,7 +24,9 @@ def find_unbounded_accepts(source: str, rel_path: str) -> list[str]:
         if not ACCEPT_AWAIT_RE.search(line):
             continue
         window_start = max(0, idx - 3)
-        window = "\n".join(lines[window_start:idx])
+        window = "\n".join(
+            raw.split("//", 1)[0] for raw in lines[window_start:idx]
+        )
         if SAFE_LINE_RE.search(window):
             continue
         errors.append(

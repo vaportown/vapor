@@ -11,6 +11,8 @@ import sys
 import unittest
 from pathlib import Path
 
+sys.dont_write_bytecode = True
+
 SCRIPT = Path(__file__).resolve().parent / "sync-budgets-from-run.py"
 SPEC = importlib.util.spec_from_file_location("sync_budgets_from_run", SCRIPT)
 assert SPEC and SPEC.loader

@@ -11,6 +11,8 @@ import sys
 import unittest
 from pathlib import Path
 
+sys.dont_write_bytecode = True
+
 SCRIPT = Path(__file__).resolve().parent / "check-test-hygiene.py"
 SPEC = importlib.util.spec_from_file_location("check_test_hygiene", SCRIPT)
 assert SPEC and SPEC.loader
@@ -56,6 +58,14 @@ class TestCheckTestHygiene(unittest.TestCase):
         }
         """
         self.assertEqual(MOD.find_unbounded_accepts(src, "crates/example/src/lib.rs"), [])
+
+    def test_comment_mentioning_timeout_does_not_suppress(self) -> None:
+        src = """
+        // TODO: wrap with timeout(Duration::from_secs(10), ...)
+        let (mut stream, _) = listener.accept().await.unwrap();
+        """
+        errs = MOD.find_unbounded_accepts(src, "crates/example/src/lib.rs")
+        self.assertEqual(len(errs), 1)
 
 
 if __name__ == "__main__":
