@@ -2,9 +2,12 @@
 # SPDX-License-Identifier: FSL-1.1-MIT
 
 """Exercise the CLI against an isolated legacy host and a recording service manager."""
+import errno
 import json
 import os
 import pathlib
+import socket
+import socketserver
 import subprocess
 import sys
 import tempfile
@@ -147,7 +150,37 @@ esac
         check(False, ('verify',))
         assert not requests, requests
         check(True, ('warning',), force=True)
+
+        class IPv6Server(ThreadingHTTPServer):
+            address_family = socket.AF_INET6
+
+        alternate = [(socketserver.ThreadingUnixStreamServer(str(root / 'daemon.sock'), Host),
+                      f'unix://{root}/daemon.sock')]
+        if socket.has_ipv6:
+            try:
+                ipv6 = IPv6Server(('::1', 0), Host)
+            except OSError as error:
+                if error.errno not in (errno.EADDRNOTAVAIL, errno.EAFNOSUPPORT):
+                    raise
+            else:
+                alternate.append((ipv6, f'http://[::1]:{ipv6.server_address[1]}'))
+        for host, url in alternate:
+            with host:
+                host.replace_after_meta = None
+                worker = threading.Thread(target=host.serve_forever, daemon=True)
+                worker.start()
+                try:
+                    env['VAPOR_DAEMON_URL'] = url
+                    env['MANAGED_PID'] = str(os.getpid())
+                    check(True)
+                    env['MANAGED_PID'] = '4294967295'
+                    requests.clear()
+                    check(False, ('verify',))
+                    assert not requests, requests
+                finally:
+                    host.shutdown()
+                    worker.join()
     finally:
         server.shutdown()
         thread.join()
-print('Legacy live sessions, unknown jobs, exact managed target, idle restart and explicit recovery passed.')
+print('Verified known and unknown activity, managed peer identity, service replacement, idempotent start and explicit recovery.')
