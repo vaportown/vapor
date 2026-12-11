@@ -297,3 +297,73 @@ fn a_matching_task_id_cannot_recreate_a_retired_mission_launch() {
 
 #[path = "fuel_field.rs"]
 mod fuel_field;
+
+#[test]
+fn restoring_the_database_alone_cannot_revive_an_unpriced_citation() {
+    let dir = std::env::temp_dir().join(format!("vapor-test-fuel-restore-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("state.db");
+    let db = VaporStore::open(&path, HOST).unwrap();
+    create(&db, MissionWake::At { at_secs: 100 });
+    let task = pass(&db, 100, None);
+    let g = sessions(&db);
+    let row = reviewed(&db, &g, &task);
+    let p = db
+        .prepare_fuel_window(
+            &ReviewFuelWindow {
+                host_id: HOST.into(),
+                sessions_grant_id: g.grant_id.clone(),
+                rows: vec![row],
+                window: FuelWindow {
+                    start_secs: 100,
+                    bucket_secs: 10,
+                    buckets: 1,
+                },
+            },
+            &|_| Ok(true),
+        )
+        .unwrap()
+        .unwrap();
+    let prof = db
+        .admit_fuel_window(
+            &AdmitFuelWindow {
+                host_id: HOST.into(),
+                sessions_grant_id: g.grant_id,
+                grant_id: p.grant_id.clone(),
+                receipt: p.receipt,
+            },
+            &|_| Ok(true),
+        )
+        .unwrap()
+        .unwrap();
+    let mark = &p.series.marks[0];
+    let reference = FuelMarkReference {
+        host_id: HOST.into(),
+        project: "vapor".into(),
+        grant_id: prof.grant_id,
+        mark_id: mark.id.clone(),
+        revision: mark.revision.clone(),
+    };
+    drop(db);
+    let snapshot = std::fs::read(&path).unwrap();
+    let db = VaporStore::open(&path, HOST).unwrap();
+    db.mission_settle(HOST, &task.id, Some(7), 110).unwrap();
+    assert!(
+        db.resolve_reviewed_fuel_mark(&reference, &|_| Ok(true))
+            .unwrap()
+            .is_none()
+    );
+    drop(db);
+    std::fs::write(&path, snapshot).unwrap();
+    let db = VaporStore::open(&path, HOST).unwrap();
+    let resolves = db
+        .resolve_reviewed_fuel_mark(&reference, &|_| Ok(true))
+        .unwrap()
+        .is_some();
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
+    assert!(
+        !resolves,
+        "a product-database restore revived an obsolete unpriced citation"
+    );
+}
