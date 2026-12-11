@@ -683,6 +683,10 @@ struct LivePty {
     child: Box<dyn Child + Send + Sync>,
     rx: mpsc::Receiver<PtyEvent>,
     wake_tx: mpsc::Sender<PtyEvent>,
+    /// Set once the PTY reader thread has delivered `PtyEvent::Eof` (for instance inside
+    /// `pump()` or `CheckOriginalBeforeStop`), because `wake_tx` keeps the channel
+    /// connected after the reader thread exits.
+    eof_seen: bool,
     screen: VtScreen,
     account: AccountRecord,
     provider: ProviderKind,
@@ -943,6 +947,7 @@ impl LivePty {
             child,
             rx,
             wake_tx,
+            eof_seen: false,
             screen: VtScreen::new(
                 usize::from(rows.max(1)),
                 usize::from(cols.max(1)),
@@ -1395,6 +1400,9 @@ impl LivePty {
             if done(self) {
                 return Ok(true);
             }
+            if self.eof_seen {
+                return Ok(false);
+            }
             let now = Instant::now();
             if now >= deadline {
                 return Ok(false);
@@ -1412,6 +1420,7 @@ impl LivePty {
                 }
                 Ok(PtyEvent::Wake) => {}
                 Ok(PtyEvent::Eof) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    self.eof_seen = true;
                     return Ok(done(self));
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -2342,9 +2351,16 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 }
             }
 
-            let output = pending_output
-                .take()
-                .map_or_else(|| active.rx.recv_timeout(POLL_INTERVAL), Ok);
+            let output = pending_output.take().map_or_else(
+                || {
+                    if active.eof_seen {
+                        Ok(PtyEvent::Eof)
+                    } else {
+                        active.rx.recv_timeout(POLL_INTERVAL)
+                    }
+                },
+                Ok,
+            );
             match output {
                 Ok(PtyEvent::Output(chunk)) => {
                     let before_display = router.input_generation();
@@ -3275,7 +3291,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             }
                             Ok(PtyEvent::Wake) => continue,
                             Ok(PtyEvent::Eof) => {
-                                let _ = active.wake_tx.send(PtyEvent::Eof);
+                                active.eof_seen = true;
                                 break;
                             }
                             Err(_) => break,
@@ -6861,6 +6877,11 @@ esac
         assert!(
             out.text().contains("RECEIVED_HANDOFF: "),
             "replacement must acknowledge the handoff before exiting"
+        );
+        assert!(
+            !out.text().contains("did not arrive within"),
+            "EOF seen inside pump() must not stall exit on output_after_exit: {}",
+            out.text()
         );
 
         let argvs = observed_argvs.lock().unwrap();
