@@ -56,6 +56,7 @@ const REMEMBERED_REPORTS: usize = 64;
 
 /// One session's pair, and the report ids it has applied.
 struct Pair {
+    selection: Option<(String, vapor_proto::selection_effects::SelectionPresence)>,
     wrapper_id: String,
     session_id: String,
     wrapper: String,
@@ -166,6 +167,7 @@ impl TokenNotes {
         let (wrapper_id, session_id) = (random_hex(ID_LEN)?, random_hex(ID_LEN)?);
         let (wrapper_secret, session_secret) = (random_hex(SECRET_LEN)?, random_hex(SECRET_LEN)?);
         let pair = Pair {
+            selection: None,
             wrapper: format!("{WRAPPER_PREFIX}{wrapper_id}.{wrapper_secret}"),
             session: format!("{SESSION_PREFIX}{session_id}.{session_secret}"),
             wrapper_id: wrapper_id.clone(),
@@ -238,6 +240,48 @@ impl TokenNotes {
         } else {
             Writer::Session { session }
         })
+    }
+
+    /// Attest the live wrapper's own task and child, inside its authenticated receive request.
+    /// A new child, a changed binding or a new enrollment gets a fresh independent generation.
+    pub(crate) fn register_selection_recipient(
+        &self,
+        session: &str,
+        bearer: &str,
+        presence: &vapor_proto::selection_effects::SelectionPresence,
+    ) -> Option<String> {
+        let mut tokens = self.lock();
+        let pair = tokens.pairs.get_mut(session)?;
+        if !crate::http::constant_time_eq(pair.wrapper.as_bytes(), bearer.as_bytes()) {
+            return None;
+        }
+        if pair.selection.as_ref().is_none_or(|(_, p)| p != presence) {
+            let nonce = random_hex(32).ok()?;
+            pair.selection = Some((nonce, presence.clone()));
+        }
+        pair.selection
+            .as_ref()
+            .map(|(generation, _)| generation.clone())
+    }
+
+    pub(crate) fn disclosure_generation(
+        &self,
+        session: &str,
+    ) -> Option<(String, vapor_proto::selection_effects::SelectionPresence)> {
+        self.lock().pairs.get(session)?.selection.clone()
+    }
+
+    pub(crate) fn selection_recipient_current(
+        &self,
+        session: &str,
+        generation: &str,
+        presence: &vapor_proto::selection_effects::SelectionPresence,
+    ) -> bool {
+        self.lock()
+            .pairs
+            .get(session)
+            .and_then(|pair| pair.selection.as_ref())
+            .is_some_and(|(current, p)| current == generation && p == presence)
     }
 
     /// Whether `session` has applied the report `id` since its pair was issued.
