@@ -182,6 +182,7 @@ impl MissionPanel {
                 state.mission_selection = if same_page { position.unwrap_or(0) } else { 0 };
                 state.mission_detail &= same_page && position.is_some();
                 state.missions = page.missions;
+                state.recheck_mission_workflows();
                 state.mission_cursors = cursors;
                 state.mission_notice = None;
                 state.status_message = notice;
