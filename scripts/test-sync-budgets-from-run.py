@@ -110,6 +110,22 @@ class TestSyncBudgetsFromRun(unittest.TestCase):
         self.assertEqual(cfg["releaseTargets"]["aarch64-apple-darwin"]["executablesMiB"], 15.01)
         self.assertEqual(len(changes), 3)
 
+    def test_rejects_invalid_step_and_headroom_values(self) -> None:
+        for bad_step in (0.0, -0.25, float("nan"), float("inf")):
+            with self.assertRaises(ValueError):
+                MOD.ceil_mib(4.62, 0.05, bad_step)
+        for bad_headroom in (-0.01, float("nan"), float("inf")):
+            with self.assertRaises(ValueError):
+                MOD.ceil_mib(4.62, bad_headroom, 0.25)
+        for bad_argv in (
+            ["--run", "1", "--step", "0"],
+            ["--run", "1", "--step", "-0.25"],
+            ["--run", "1", "--headroom", "-0.1"],
+        ):
+            with self.assertRaises(SystemExit) as ctx:
+                MOD.main(bad_argv)
+            self.assertEqual(ctx.exception.code, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

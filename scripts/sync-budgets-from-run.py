@@ -38,6 +38,12 @@ ARCHIVE_SIZE_RE = re.compile(
 
 def ceil_mib(value_mib: float, headroom_mib: float = 0.05, step_mib: float = 0.25) -> float:
     """Round value_mib + headroom_mib up to the next multiple of step_mib."""
+    if not math.isfinite(value_mib) or value_mib < 0:
+        raise ValueError(f"value_mib must be finite and non-negative, got {value_mib!r}")
+    if not math.isfinite(headroom_mib) or headroom_mib < 0:
+        raise ValueError(f"headroom_mib must be finite and non-negative, got {headroom_mib!r}")
+    if not math.isfinite(step_mib) or step_mib <= 0:
+        raise ValueError(f"step_mib must be finite and positive, got {step_mib!r}")
     raw = value_mib + headroom_mib
     steps = math.ceil(raw / step_mib - 1e-12)
     return round(steps * step_mib, 3)
@@ -244,15 +250,19 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--dry-run", action="store_true", help="Print planned updates without writing")
     args = parser.parse_args(argv)
 
+    headroom = 0.01 if args.release_ratchet else args.headroom
+    step = 0.01 if args.release_ratchet else args.step
+    sync_all = True if args.release_ratchet else args.sync_all
+    if not math.isfinite(headroom) or headroom < 0:
+        parser.error("--headroom must be finite and >= 0")
+    if not math.isfinite(step) or step <= 0:
+        parser.error("--step must be finite and > 0")
+
     run_id = args.run if args.run is not None else resolve_pr_run_id(args.repo, args.pr)
     fast_metrics, archive_sizes = fetch_run_measurements(args.repo, run_id)
     if not fast_metrics and not archive_sizes:
         print(f"No completed Fast or Release / Build size logs found in run {run_id}.", file=sys.stderr)
         return 1
-
-    headroom = 0.01 if args.release_ratchet else args.headroom
-    step = 0.01 if args.release_ratchet else args.step
-    sync_all = True if args.release_ratchet else args.sync_all
 
     config = json.loads(args.budgets.read_text(encoding="utf-8"))
     changes = apply_measurements(
