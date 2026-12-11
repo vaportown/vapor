@@ -182,6 +182,7 @@ fn migrate(conn: &SqliteConn) -> Result<bool, String> {
     landings::migrate(conn)?;
     triggers::migrate(conn)?;
     conn.exec_batch(include_str!("notifications.sql"))?;
+    conn.exec_batch(include_str!("missions/request_wait.sql"))?;
     conn.exec_batch(include_str!("definitions.sql"))?;
     conn.exec_batch(include_str!("harness_health.sql"))?;
     conn.exec_batch(include_str!("shepherd.sql"))?;

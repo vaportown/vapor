@@ -4,6 +4,7 @@
 //! Host-local Mission scheduling and fuel accounting.
 mod fuel_pool;
 mod question;
+pub(crate) mod request_wait;
 mod settlement;
 use super::{SqlVal, SqliteConn, VaporStore};
 use crate::sqlite_ffi::SqlRow;
@@ -16,7 +17,11 @@ const MAX_PAGE: usize = 256;
 const DUE: &str = "SELECT data FROM mission_records WHERE host=?1 AND due IS NOT NULL AND due<=?2 ORDER BY due,id LIMIT 1";
 // save() sets waiting_question only for an eligible, unconsumed question.
 // Join its exact project even when zero refill leaves the scheduling deadline NULL.
-const MISSION_READ: &str = "SELECT m.data, q.answer IS NOT NULL FROM mission_records AS m
+const MISSION_READ: &str = "SELECT m.data,
+    CASE WHEN json_extract(m.data,'$.mission.brief.wake.kind')='event' THEN EXISTS(
+        SELECT 1 FROM _vapor_mission_mailboxes b WHERE b.key=json_extract(m.data,'$.mission.brief.wake.key') AND b.host=m.host
+        AND b.mission=m.id AND b.generation=json_extract(m.data,'$.brief_generation')
+        AND b.reason IN ('answered','expired')) ELSE q.answer IS NOT NULL END FROM mission_records AS m
     LEFT JOIN plugin_forum__questions AS q ON q.id=m.waiting_question AND q.project=m.project";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -176,6 +181,9 @@ fn validate_brief(brief: &MissionBrief) -> Result<(), String> {
     {
         return Err("invalid Mission brief".into());
     }
+    if matches!(&brief.wake, MissionWake::Event { key } if key.starts_with(request_wait::PREFIX)) {
+        return Err("only the originating pass can checkpoint a Mission mailbox wait".into());
+    }
     validate_wake(&brief.wake)
 }
 fn accrue_balance(balance: i64, remainder: i64, elapsed: u64, brief: &MissionBrief) -> (i64, i64) {
@@ -227,6 +235,9 @@ impl Ledger {
             Some(0)
         } else {
             match &m.brief.wake {
+                MissionWake::Event { key } if key.starts_with(request_wait::PREFIX) && eligible => {
+                    request_wait::ready(db, self, key)?.then_some(0)
+                }
                 MissionWake::Manual | MissionWake::Event { .. } => None,
                 MissionWake::At { at_secs } => Some(*at_secs),
                 MissionWake::Interval { next_at_secs, .. } => Some(*next_at_secs),
@@ -298,6 +309,9 @@ fn project_mission(row: &SqlRow, now: u64) -> Result<Mission, String> {
             MissionWake::At { at_secs } => at_secs <= now,
             MissionWake::Interval { next_at_secs, .. } => next_at_secs <= now,
             MissionWake::Question { .. } => row.get_i64(1) != 0,
+            MissionWake::Event { ref key } if key.starts_with(request_wait::PREFIX) => {
+                row.get_i64(1) != 0
+            }
             MissionWake::Manual | MissionWake::Event { .. } => false,
         };
     }
@@ -392,6 +406,9 @@ fn apply_command(
         let mission = &mut ledger.mission;
         if let MissionAction::Signal { key, event_id } = &cmd.action {
             validate_event_component(key)?;
+            if key.starts_with(request_wait::PREFIX) {
+                return Err("a Mission mailbox wakes only on its recorded disposition".into());
+            }
             validate_event_component(event_id)?;
             if let Some(row) = db.query("SELECT event_key FROM mission_event_receipts WHERE mission_id=?1 AND event_id=?2", &[mission.id.as_str().into(),event_id.as_str().into()])?.first() {
                 if row.get_string(0) != *key { return Err("Mission event ID reused under another key".into()) }
@@ -411,8 +428,22 @@ fn apply_command(
             }
             _ => false,
         };
-        if capacity_changed {
+        let retires_wait = matches!(cmd.action, MissionAction::Edit { .. } | MissionAction::End);
+        if retires_wait {
+            request_wait::withdraw(db, &ledger, now)?;
+        }
+        let retires_reservation = retires_wait
+            && request_wait::reserved_continuation(
+                db,
+                host,
+                ledger.mission.active_run_id.as_deref(),
+            )?;
+        if capacity_changed || retires_reservation {
             release_unclaimed(db, host, &mut ledger)?;
+            if retires_reservation {
+                ledger.mission.pending_wake = false;
+                ledger.mission.pending_event = None;
+            }
         }
         let mission = &mut ledger.mission;
         match &cmd.action {
@@ -458,6 +489,12 @@ fn apply_command(
             }
             MissionAction::DisableSpareCapacity => mission.brief.spare_capacity = None,
             MissionAction::Resume => mission.status = MissionStatus::Active,
+            MissionAction::Wake if request_wait::is_wait(&mission.brief.wake) => {
+                return Err(
+                    "this Mission is waiting for its mailbox; edit the brief to retire the request"
+                        .into(),
+                );
+            }
             MissionAction::Wake => mission.pending_wake = true,
             MissionAction::Signal { key, event_id } => {
                 if !matches!(&mission.brief.wake, MissionWake::Event{key: waiting} if waiting == key)
@@ -569,6 +606,14 @@ fn admit(db: &SqliteConn, host: &str, now: u64) -> Result<Option<MissionRun>, St
     };
     let mut ledger: Ledger = decode(&row.get_string(0))?;
     ledger.accrue(now);
+    if let MissionWake::Event { key } = &ledger.mission.brief.wake
+        && key.starts_with(request_wait::PREFIX)
+        && !request_wait::ready(db, &ledger, key)?
+    {
+        ledger.mission.pending_wake = false;
+        ledger.save(db)?;
+        return Ok(None);
+    }
     let admission = encode(&ledger.mission)?;
     let mission = &mut ledger.mission;
     if mission.status != MissionStatus::Active
@@ -578,6 +623,9 @@ fn admit(db: &SqliteConn, host: &str, now: u64) -> Result<Option<MissionRun>, St
         return Err("Mission admission invariant failed".into());
     }
     match mission.brief.wake.clone() {
+        MissionWake::Event { key } if key.starts_with(request_wait::PREFIX) => {
+            mission.brief.wake = MissionWake::Manual;
+        }
         MissionWake::At { at_secs } if at_secs <= now => mission.brief.wake = MissionWake::Manual,
         MissionWake::Interval {
             every_secs,
@@ -816,6 +864,9 @@ impl VaporStore {
             if task.project != scope.project || task.cwd != scope.cwd {
                 return Err("Mission launch session outside admitted scope".into());
             }
+            if !request_wait::may_launch(conn, host, &run)? {
+                return Ok(false);
+            }
             if !conn
                 .query("SELECT 1 FROM core_tasks WHERE id=?1", &[id.into()])?
                 .is_empty()
@@ -846,8 +897,22 @@ impl VaporStore {
         if guard.clock.device_hex16() != super::normalize_device_hex16(host) {
             return Ok(false);
         }
-        let sql = "UPDATE mission_runs SET launch_claimed=1,retry_at=0,retry_count=0 WHERE host=?1 AND id=?2 AND launch_claimed=0 AND settled=0";
-        Ok(guard.conn.execute(sql, &[host.into(), id.into()])? == 1)
+        guard.conn.with_tx(|db| {
+            let Some(row) = run_row(db, host, id)? else {
+                return Ok(false);
+            };
+            if row.get_i64(4) != 0
+                || row.get_i64(6) != 0
+                || !request_wait::may_launch(db, host, &run_value(&row)?)?
+            {
+                return Ok(false);
+            }
+            db.execute(
+                "UPDATE mission_runs SET launch_claimed=1,retry_at=0,retry_count=0 WHERE id=?1",
+                &[id.into()],
+            )?;
+            Ok(true)
+        })
     }
 }
 fn page_limit(limit: usize) -> Result<SqlVal, String> {
@@ -1114,6 +1179,15 @@ impl VaporStore {
                     .is_empty()
             {
                 return Err("Forum question not found in this Mission's project".into());
+            }
+            if let MissionWake::Event { key } = &checkpoint.next_wake
+                && key.starts_with(request_wait::PREFIX)
+            {
+                if s.brief_generation != row.get_u64(8) || s.mission.status != MissionStatus::Active
+                {
+                    return Err("the Mission changed before its request was parked".into());
+                }
+                request_wait::bind(db, &s, &checkpoint.run_id, key)?;
             }
             db.execute(
                 "UPDATE mission_runs SET checkpoint=?2,retry_at=0,retry_count=0 WHERE id=?1",
