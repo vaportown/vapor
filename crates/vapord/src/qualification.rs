@@ -37,10 +37,8 @@ fn enrolled(row: Option<&AccountRecord>, state: &DaemonState) -> Result<(), Fail
             "Local managed Codex harness not found",
         ))?;
     if row.active_sessions != 0
-        || matches!(
-            row.readiness,
-            AccountReadiness::Held { .. } | AccountReadiness::SignedOut
-        )
+        || vapor_core::ranking::operator_hold(&row.readiness)
+        || row.readiness == AccountReadiness::SignedOut
     {
         return Err((
             StatusCode::CONFLICT,

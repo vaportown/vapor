@@ -478,7 +478,7 @@ fn parse_timestamp_value(val: &Value) -> Option<u64> {
 /// Zero-dependency RFC 3339 timestamp parser (`YYYY-MM-DDTHH:MM:SS[.fff](Z|+HH:MM|-HH:MM)`).
 pub fn parse_rfc3339_to_unix_secs(input: &str) -> Option<u64> {
     let bytes = input.as_bytes();
-    if bytes.len() < 20 {
+    if bytes.len() < 20 || !bytes.is_ascii() {
         return None;
     }
     if bytes[4] != b'-'
@@ -498,20 +498,27 @@ pub fn parse_rfc3339_to_unix_secs(input: &str) -> Option<u64> {
     let minute: u32 = input[14..16].parse().ok()?;
     let second: u32 = input[17..19].parse().ok()?;
 
-    if !(1..=12).contains(&month)
-        || !(1..=31).contains(&day)
-        || hour > 23
-        || minute > 59
-        || second > 60
-    {
+    let leap_year = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days_in_month = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap_year => 29,
+        2 => 28,
+        _ => return None,
+    };
+    if !(1..=days_in_month).contains(&day) || hour > 23 || minute > 59 || second > 60 {
         return None;
     }
 
     let mut idx = 19;
     if idx < bytes.len() && bytes[idx] == b'.' {
         idx += 1;
+        let start = idx;
         while idx < bytes.len() && bytes[idx].is_ascii_digit() {
             idx += 1;
+        }
+        if idx == start {
+            return None;
         }
     }
 
@@ -521,6 +528,10 @@ pub fn parse_rfc3339_to_unix_secs(input: &str) -> Option<u64> {
     } else if tz.len() == 6
         && (tz.starts_with('+') || tz.starts_with('-'))
         && tz.as_bytes()[3] == b':'
+        && tz.as_bytes()[1..3]
+            .iter()
+            .chain(&tz.as_bytes()[4..6])
+            .all(u8::is_ascii_digit)
     {
         let sign = if tz.starts_with('+') { 1i64 } else { -1i64 };
         let tz_h: i64 = tz[1..3].parse().ok()?;
@@ -1201,6 +1212,20 @@ mod tests {
             active_frontier_sessions: 0,
             supports_images: provider != ProviderKind::Antigravity,
         }
+    }
+
+    #[test]
+    fn timestamp_rejects_non_ascii_and_impossible_dates() {
+        for value in [
+            "2026-12-10T12:00:0éZ",
+            "2026-02-29T12:00:00Z",
+            "2024-02-30T12:00:00+04:00",
+            "2024-02-29T12:00:00.Z",
+            "2024-02-29T12:00:00+-1:00",
+        ] {
+            assert_eq!(parse_rfc3339_to_unix_secs(value), None, "{value}");
+        }
+        assert!(parse_rfc3339_to_unix_secs("2024-02-29T12:00:00-04:00").is_some());
     }
 
     #[test]

@@ -608,7 +608,10 @@ impl TaskStore {
                 Some(task.clone())
             }
             PoolEvent::LimitHit {
-                session_id, reason, ..
+                session_id,
+                reason,
+                resolved_by_reset: false,
+                ..
             } => {
                 // A limit starts an automatic account switch; the task only needs a person
                 // if that switch fails, which the wrapper reports as `SessionStatus`.
@@ -911,6 +914,7 @@ mod tests {
                     account_id: AccountId("claude:a".into()),
                     provider: ProviderKind::Claude,
                     reason: "5h limit".into(),
+                    resolved_by_reset: false,
                 },
                 110,
             )

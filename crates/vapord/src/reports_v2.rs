@@ -78,12 +78,42 @@ async fn report(
     Extension(writer): Extension<Writer>,
     body: Bytes,
 ) -> Response {
-    // Applying a report appends to the log and may wait on the store, so it runs on
-    // the blocking pool, never on an async worker.
-    let done = crate::blocking::run(move || accept(&state, &writer, &body))
+    // Applying a report belongs to the daemon. If the HTTP client leaves before
+    // the response, the accepted event and its routing effect must still finish.
+    let done = crate::spawn_background(async move {
+        let _applying_report = state.lock_applying_reports().await;
+        let applying = state.clone();
+        let (answer, limit) = crate::blocking::run(move || {
+            let mut limit = None;
+            let response = accept_once(&applying, &writer, &body, &mut limit);
+            (response, limit)
+        })
         .await
-        .map_err(|e| Refusal(StatusCode::SERVICE_UNAVAILABLE, e.to_string()))
-        .and_then(|answer| answer);
+        .map_err(|e| Refusal(StatusCode::SERVICE_UNAVAILABLE, e.to_string()))?;
+        if let Some(PoolEvent::LimitHit {
+            session_id,
+            account_id,
+            provider,
+            ..
+        }) = limit
+        {
+            state
+                .note_limit_seen(&session_id, &account_id, provider)
+                .await
+                .map_err(|e| Refusal(StatusCode::SERVICE_UNAVAILABLE, e.to_string()))?;
+        }
+        state.persist_reported_limits().await.map_err(|e| {
+            eprintln!("vapord: could not persist a reported limit: {e}");
+            Refusal(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "could not save the routing state; send the report again".into(),
+            )
+        })?;
+        answer
+    })
+    .await
+    .map_err(|e| Refusal(StatusCode::SERVICE_UNAVAILABLE, e.to_string()))
+    .and_then(|answer| answer);
     match done {
         Ok(value) => Json(value).into_response(),
         Err(refusal) => refusal.into_response(),
@@ -180,7 +210,12 @@ fn parse(body: &[u8]) -> Result<Report, Refusal> {
 /// Applies a report once and answers. A report sent with the person's token is
 /// answered with the session's wrapper and session tokens.
 // spec[impl event.envelope.identity]
-fn accept(state: &DaemonState, writer: &Writer, body: &[u8]) -> Result<Value, Refusal> {
+fn accept_once(
+    state: &DaemonState,
+    writer: &Writer,
+    body: &[u8],
+    new_limit: &mut Option<PoolEvent>,
+) -> Result<Value, Refusal> {
     let report = parse(body)?;
     match writer {
         Writer::Person => {}
@@ -249,6 +284,20 @@ fn accept(state: &DaemonState, writer: &Writer, body: &[u8]) -> Result<Value, Re
                 },
                 None => {
                     let event = report.event.clone();
+                    // Only the original authenticated wrapper report can request a
+                    // cooldown. Accepted repeats and retries of lost log writes do
+                    // not have this side effect.
+                    if matches!(writer, Writer::Wrapper { .. })
+                        && matches!(
+                            event,
+                            PoolEvent::LimitHit {
+                                resolved_by_reset: false,
+                                ..
+                            }
+                        )
+                    {
+                        new_limit.replace(event.clone());
+                    }
                     match state.emit_report(report.event, &id) {
                         (Some(_), _) => Ok(0),
                         (None, record) => {
@@ -396,6 +445,148 @@ mod tests {
         ))
     }
 
+    fn accept(state: &DaemonState, writer: &Writer, report: &[u8]) -> Result<Value, Refusal> {
+        accept_once(state, writer, report, &mut None)
+    }
+
+    #[tokio::test]
+    async fn only_a_new_report_by_the_wrapper_on_its_harness_marks_the_limit() {
+        let (state, dir) = file_state("new-limit");
+        let owner = SessionId("s1".into());
+        let provider = ProviderKind::Claude;
+        let leased = AccountId("claude:a".into());
+        let unrelated = AccountId("claude:b".into());
+        for id in [&leased, &unrelated] {
+            state
+                .upsert_account(vapor_proto::AccountRecord {
+                    facets: Default::default(),
+                    id: id.clone(),
+                    label: id.0.clone(),
+                    provider,
+                    host_id: None,
+                    pinned_host: None,
+                    config_dir: None,
+                    readiness: vapor_proto::AccountReadiness::Ready,
+                    usage: None,
+                    active_sessions: 0,
+                    active_frontier_sessions: 0,
+                    supports_images: true,
+                })
+                .await
+                .unwrap();
+        }
+        let lease = state
+            .acquire_lease(vapor_proto::AcquireLeaseRequest {
+                session_id: owner.clone(),
+                host_id: vapor_proto::HostId("local".into()),
+                provider,
+                tier: vapor_proto::ModelTier::Standard,
+                exclude_accounts: vec![unrelated.clone()],
+                allow_model_fallback: false,
+                allow_cross_provider: false,
+                has_queued_images: false,
+                ttl_secs: 60,
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(lease.account_id, leased);
+        let writer = Writer::Wrapper {
+            session: owner.0.clone(),
+        };
+        let limit = |account: &AccountId, id| {
+            body(
+                id,
+                "harness.limit.reached",
+                &PoolEvent::LimitHit {
+                    session_id: owner.clone(),
+                    account_id: account.clone(),
+                    provider,
+                    reason: "weekly quota".into(),
+                    resolved_by_reset: false,
+                },
+            )
+        };
+        let mut effect = None;
+        assert!(
+            accept_once(
+                &state,
+                &Writer::Person,
+                &limit(&leased, "person"),
+                &mut effect
+            )
+            .is_ok()
+        );
+        assert!(effect.is_none());
+        assert!(accept_once(&state, &writer, &limit(&unrelated, "other"), &mut effect).is_ok());
+        if let Some(PoolEvent::LimitHit {
+            session_id,
+            account_id,
+            provider,
+            ..
+        }) = effect.take()
+        {
+            state
+                .note_limit_seen(&session_id, &account_id, provider)
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            state.account(&unrelated).await.unwrap().readiness,
+            vapor_proto::AccountReadiness::Ready
+        );
+
+        let first = limit(&leased, "authentic");
+        assert!(accept_once(&state, &writer, &first, &mut effect).is_ok());
+        if let Some(PoolEvent::LimitHit {
+            session_id,
+            account_id,
+            provider,
+            ..
+        }) = effect.take()
+        {
+            state
+                .note_limit_seen(&session_id, &account_id, provider)
+                .await
+                .unwrap();
+        } else {
+            panic!("the fresh wrapper report had no effect");
+        }
+        assert!(matches!(
+            state.account(&leased).await.unwrap().readiness,
+            vapor_proto::AccountReadiness::Limited { .. }
+        ));
+        let path = dir.join("pool.json");
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(state.persist_reported_limits().await.is_err());
+        std::fs::remove_dir(&path).unwrap();
+        assert!(accept_once(&state, &writer, &first, &mut effect).is_ok());
+        assert!(effect.is_none());
+        state.persist_reported_limits().await.unwrap();
+        let restored_snapshot = crate::state::load_snapshot(&path).unwrap();
+        assert!(restored_snapshot.accounts.iter().any(|account| {
+            account.id == leased
+                && matches!(
+                    account.readiness,
+                    vapor_proto::AccountReadiness::Limited { .. }
+                )
+        }));
+        let mut restored = state.account(&leased).await.unwrap();
+        restored.readiness = vapor_proto::AccountReadiness::Ready;
+        state.upsert_account(restored).await.unwrap();
+        assert!(accept_once(&state, &writer, &first, &mut effect).is_ok());
+        assert!(effect.is_none());
+        assert_eq!(
+            state.account(&leased).await.unwrap().readiness,
+            vapor_proto::AccountReadiness::Ready
+        );
+
+        // The same ID cannot create an effect from a different request body.
+        assert!(accept_once(&state, &writer, &limit(&leased, "other"), &mut effect).is_ok());
+        assert!(effect.is_none());
+    }
+
     fn accepted(state: &DaemonState, writer: &Writer, report: &[u8]) -> Value {
         match accept(state, writer, report) {
             Ok(answer) => answer,
@@ -443,6 +634,7 @@ mod tests {
                 account_id: account.clone(),
                 provider: ProviderKind::Claude,
                 reason: "limit".into(),
+                resolved_by_reset: false,
             },
             PoolEvent::HandoffCommitted(vapor_proto::HandoffReceipt {
                 session_id: session.clone(),

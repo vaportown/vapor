@@ -418,6 +418,8 @@ struct RuntimeNotes {
     file_upload_slots: Arc<tokio::sync::Semaphore>,
     account_import_lock: Mutex<()>,
     conversation_resume_lock: Mutex<()>,
+    limit_persist_pending: std::sync::atomic::AtomicBool,
+    applying_reports: tokio::sync::Mutex<()>,
     native_codex_displays: RwLock<Vec<vapor_providers::native_codex_display::NativeCodexDisplay>>,
     managed_codex_displays: RwLock<(
         u64,
@@ -494,6 +496,8 @@ impl Default for RuntimeNotes {
             account_import_lock: Mutex::default(),
             conversation_resume_lock: Mutex::default(),
             file_upload_slots: Arc::new(tokio::sync::Semaphore::new(4)),
+            limit_persist_pending: std::sync::atomic::AtomicBool::new(false),
+            applying_reports: tokio::sync::Mutex::new(()),
             trail_leases: RwLock::default(),
             trail_bindings: RwLock::default(),
             database: StdMutex::default(),
@@ -4020,9 +4024,23 @@ impl DaemonState {
         account_id: &AccountId,
         reason: String,
     ) -> io::Result<Option<AccountRecord>> {
+        self.hold_account_until(account_id, reason, None).await
+    }
+
+    /// Holds a harness, until `until` (Unix seconds) when given: then the hold lifts by
+    /// itself at that time.
+    pub async fn hold_account_until(
+        &self,
+        account_id: &AccountId,
+        reason: String,
+        until: Option<u64>,
+    ) -> io::Result<Option<AccountRecord>> {
         let updated = {
             let mut ledger = self.inner.ledger.write().await;
-            ledger.set_account_readiness(account_id, AccountReadiness::Held { reason })
+            ledger.set_account_readiness(
+                account_id,
+                vapor_core::ranking::hold_readiness(reason, until),
+            )
         };
 
         if let Some(ref stored) = updated {
@@ -4031,6 +4049,78 @@ impl DaemonState {
         }
 
         Ok(updated)
+    }
+
+    /// Keeps a harness whose session showed a usage limit out of routing until the reset
+    /// its meters name. A provider limit never lifts an operator hold or restores a login.
+    pub(crate) async fn note_limit_seen(
+        &self,
+        session_id: &vapor_proto::SessionId,
+        account_id: &AccountId,
+        provider: ProviderKind,
+    ) -> io::Result<()> {
+        use vapor_core::ranking::limit_seen_until;
+        let now = Self::now_secs();
+        let updated = {
+            let mut ledger = self.inner.ledger.write().await;
+            if !ledger.leases().any(|lease| {
+                &lease.session_id == session_id
+                    && &lease.account_id == account_id
+                    && lease.provider == provider
+                    && lease.expires_at_secs > now
+            }) {
+                return Ok(());
+            }
+            let until = ledger
+                .get_account(account_id)
+                .map(|row| limit_seen_until(row, now));
+            until.and_then(|until| ledger.note_account_limit(account_id, until, now))
+        };
+        if let Some(stored) = updated {
+            self.inner
+                .runtime
+                .limit_persist_pending
+                .store(true, Ordering::Release);
+            self.mission_accounts_changed();
+            self.emit_event(PoolEvent::AccountUpdated(stored));
+        }
+        Ok(())
+    }
+
+    /// Serializes report acceptance through its routing effect and snapshot write.
+    pub(crate) async fn lock_applying_reports(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.inner.runtime.applying_reports.lock().await
+    }
+
+    /// Retries a failed snapshot write without replaying the report that cooled a harness.
+    pub(crate) async fn persist_reported_limits(&self) -> io::Result<()> {
+        let pending = &self.inner.runtime.limit_persist_pending;
+        if pending.swap(false, Ordering::AcqRel)
+            && let Err(error) = self.persist().await
+        {
+            pending.store(true, Ordering::Release);
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Returns harnesses whose limit seen in a session, or hold until a time, reached its
+    /// reset to routing.
+    pub async fn expire_limits(&self) -> io::Result<()> {
+        let lifted = self
+            .inner
+            .ledger
+            .write()
+            .await
+            .expire_limits(Self::now_secs());
+        if !lifted.is_empty() {
+            self.persist().await?;
+            self.mission_accounts_changed();
+            for stored in lifted {
+                self.emit_event(PoolEvent::AccountUpdated(stored));
+            }
+        }
+        Ok(())
     }
 
     /// Releases an operator hold after checking the current local Claude login.
@@ -4066,7 +4156,7 @@ impl DaemonState {
             if native.is_some() {
                 crate::probe::invalidate_claude_reset_cache(&account_id.0);
             }
-            claude_auth::finish_unhold(&mut ledger, account_id, revision, native)
+            claude_auth::finish_unhold(&mut ledger, account_id, revision, native, Self::now_secs())
         };
         if let Some(ref stored) = updated {
             self.persist().await?;
@@ -4183,7 +4273,12 @@ impl DaemonState {
     }
 
     pub(crate) async fn accounts(&self) -> Vec<AccountRecord> {
-        self.inner.ledger.read().await.accounts().cloned().collect()
+        self.inner
+            .ledger
+            .read()
+            .await
+            .accounts_at(Self::now_secs())
+            .collect()
     }
 
     /// Records an automatic attempt unless one is already inside the cooldown.
@@ -4295,6 +4390,7 @@ impl DaemonState {
         codex_bin: &str,
     ) -> io::Result<PoolSnapshot> {
         let _probe_guard = self.inner.probe_lock.lock().await;
+        self.expire_limits().await?;
         let now = Self::now_secs();
         let (accounts, revisions) = {
             let ledger = self.inner.ledger.read().await;
@@ -4347,16 +4443,15 @@ impl DaemonState {
                             .starts_with(vapor_providers::managed_codex::PREFIX)
                     {
                         let fresh = account.usage.is_some();
-                        if current.readiness != account.readiness
-                            && vapor_providers::onboarding::managed_readiness_owned(
-                                &current.readiness,
-                            )
+                        let readiness = vapor_core::lease::provider_readiness(current);
+                        if *readiness != account.readiness
+                            && vapor_providers::onboarding::managed_readiness_owned(&readiness)
                         {
                             if account.readiness == AccountReadiness::Ready {
                                 // Check native and work aliases together before making a seat available.
                                 needs_seat_comparison = true;
                             } else {
-                                ledger.set_account_readiness(&account.id, account.readiness);
+                                ledger.observe_account_readiness(&account.id, account.readiness);
                             }
                         }
                         let stored_row = match account.usage {
@@ -4385,7 +4480,7 @@ impl DaemonState {
                         && current.usage == before.usage;
                     let mut updated = (account.provider == ProviderKind::Claude
                         && account.readiness != current.readiness)
-                        .then(|| ledger.set_account_readiness(&account.id, account.readiness))
+                        .then(|| ledger.observe_account_readiness(&account.id, account.readiness))
                         .flatten();
                     let fresh = account.usage.is_some();
                     if native {
@@ -4584,6 +4679,25 @@ impl DaemonState {
         codex_bin: &str,
         requester: vapor_providers::codex_rpc::ClaimRequester,
     ) -> io::Result<ClaimResetResponse> {
+        if requester == vapor_providers::codex_rpc::ClaimRequester::Unattended
+            && self
+                .inner
+                .ledger
+                .read()
+                .await
+                .get_account(&account.id)
+                .is_none_or(|row| vapor_core::ranking::operator_hold(&row.readiness))
+        {
+            return Ok(ClaimResetResponse {
+                account_id: account.id,
+                provider: account.provider,
+                status: ClaimResetStatus::Unavailable,
+                reason: Some("The harness is held or has been removed".into()),
+                reason_code: None,
+                claim_url: None,
+                source: "pool".into(),
+            });
+        }
         let owner_home = default_home_dir();
         let profile = account
             .config_dir
@@ -4647,16 +4761,17 @@ impl DaemonState {
                         if let Some(usage) = claim.updated_usage {
                             updated.usage = Some(usage);
                         }
-                        // A hold placed while the claim ran stays in force.
-                        if !matches!(updated.readiness, AccountReadiness::Held { .. })
-                            || matches!(account.readiness, AccountReadiness::Held { .. })
-                        {
+                        // A timed hold, or a hold placed while the claim ran,
+                        // stays in force.
+                        let new_hold = vapor_core::ranking::operator_hold(&updated.readiness)
+                            && updated.readiness != account.readiness;
+                        if !new_hold && !vapor_core::ranking::timed_hold(&updated.readiness) {
                             updated.readiness = AccountReadiness::Ready;
                         }
                         ledger.upsert_account(updated);
                         ledger
-                            .get_account(&account.id)
-                            .cloned()
+                            .confirm_account_quota_reset(&account.id)
+                            .or_else(|| ledger.get_account(&account.id).cloned())
                             .expect("account was just upserted")
                     };
 
@@ -4955,8 +5070,9 @@ impl DaemonState {
         };
 
         let now = Self::now_secs();
-        let lease = {
+        let (lease, lifted) = {
             let mut ledger = self.inner.ledger.write().await;
+            let lifted = ledger.expire_limits(now);
             let acquired = ledger.acquire_with_preferred(
                 &req,
                 now,
@@ -4984,11 +5100,19 @@ impl DaemonState {
                     .await
                     .insert(lease.token, (key.clone(), binding.key.clone()));
             }
-            acquired
+            (acquired, lifted)
         };
 
-        if let Some(ref lease) = lease {
+        if lease.is_some() || !lifted.is_empty() {
             self.persist().await?;
+        }
+        if !lifted.is_empty() {
+            self.mission_accounts_changed();
+            for account in lifted {
+                self.emit_event(PoolEvent::AccountUpdated(account));
+            }
+        }
+        if let Some(ref lease) = lease {
             self.emit_event(PoolEvent::LeaseAcquired(lease.clone()));
         }
 
@@ -5339,7 +5463,9 @@ impl DaemonState {
             return Ok(());
         };
         let _guard = self.inner.persist_lock.lock().await;
-        let snapshot = self.snapshot().await;
+        // The ledger carries readiness saved under timed restrictions. Plugin facets
+        // are saved by their own store and only applied to presentation snapshots.
+        let snapshot = self.inner.ledger.read().await.snapshot(Self::now_secs());
         crate::blocking::run(move || save_snapshot_atomic(&path, &snapshot))
             .await
             .map_err(io::Error::other)?
@@ -6041,6 +6167,75 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[tokio::test]
+    async fn lifting_a_timed_hold_preserves_a_reported_quota_limit() {
+        let state = DaemonState::new(Default::default(), None, None);
+        let account: AccountRecord = serde_json::from_value(serde_json::json!({
+            "id":"codex:test", "provider":"codex", "label":"Test", "readiness":"ready",
+            "active_sessions":0,"active_frontier_sessions":0,"supports_images":true,
+        }))
+        .unwrap();
+        let id = account.id.clone();
+        state.upsert_account(account).await.unwrap();
+        let now = DaemonState::now_secs();
+        state
+            .hold_account_until(&id, "maintenance".into(), Some(now + 120))
+            .await
+            .unwrap();
+        state
+            .inner
+            .ledger
+            .write()
+            .await
+            .note_account_limit(&id, now + 240, now)
+            .unwrap();
+
+        let unheld = state.unhold_account(&id).await.unwrap().unwrap();
+        assert_eq!(
+            unheld.readiness,
+            AccountReadiness::Limited {
+                resets_at_secs: Some(now + 240),
+                reason: vapor_core::ranking::LIMIT_SEEN.into(),
+            }
+        );
+        // The same cooldown can already be visible if the timed hold expired first.
+        assert_eq!(
+            state.unhold_account(&id).await.unwrap().unwrap().readiness,
+            unheld.readiness
+        );
+    }
+
+    #[tokio::test]
+    async fn a_timed_hold_restores_signed_out_readiness_after_daemon_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pool.json");
+        let state = DaemonState::new(Default::default(), Some(path.clone()), None);
+        let account: AccountRecord = serde_json::from_value(serde_json::json!({
+            "id":"claude:test", "provider":"claude", "label":"Test", "readiness":"signed_out",
+            "active_sessions":0,"active_frontier_sessions":0,"supports_images":true,
+        }))
+        .unwrap();
+        let id = account.id.clone();
+        state.upsert_account(account).await.unwrap();
+        let until = DaemonState::now_secs() + 120;
+        state
+            .hold_account_until(&id, "maintenance".into(), Some(until))
+            .await
+            .unwrap();
+        assert!(state.snapshot().await.accounts[0].facets.is_empty());
+        drop(state);
+
+        let reopened = DaemonState::load_or_new(Default::default(), Some(path), None).unwrap();
+        let ledger = reopened.inner.ledger.read().await;
+        assert!(vapor_core::ranking::timed_hold(
+            &ledger.snapshot(until - 1).accounts[0].readiness
+        ));
+        assert_eq!(
+            ledger.snapshot(until).accounts[0].readiness,
+            AccountReadiness::SignedOut
+        );
     }
 
     #[cfg(unix)]

@@ -318,6 +318,9 @@ pub enum PoolEvent {
         account_id: AccountId,
         provider: ProviderKind,
         reason: String,
+        /// An inline earned reset restored the session without a handoff.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        resolved_by_reset: bool,
     },
     HandoffCommitted(HandoffReceipt),
     ResetEligible {
@@ -1145,6 +1148,9 @@ pub struct ImportAccountsResponse {
 pub struct HoldAccountRequest {
     #[serde(default)]
     pub reason: Option<String>,
+    /// Lift the hold by itself at this time (Unix seconds).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until_secs: Option<u64>,
 }
 
 /// Response payload for `DELETE /v1/accounts/{id}`.
@@ -2229,6 +2235,7 @@ mod tests {
                 account_id: AccountId("codex:team".to_string()),
                 provider: ProviderKind::Codex,
                 reason: "5h rate limit reached".to_string(),
+                resolved_by_reset: false,
             },
             PoolEvent::HandoffCommitted(HandoffReceipt {
                 session_id: SessionId("sess-01".to_string()),
