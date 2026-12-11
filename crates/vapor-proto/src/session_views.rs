@@ -25,6 +25,16 @@ pub struct SessionViewRequest {
     #[serde(default)]
     pub offset: u16,
     pub cursor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locate: Option<SessionViewTarget>,
+}
+
+/// Find only the exact previously authorized row revision inside this same grant.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionViewTarget {
+    pub id: String,
+    pub revision: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -167,6 +177,12 @@ impl SessionViewRequest {
             && !self.host_id.chars().any(char::is_control)
             && opaque_id(&self.grant_id, "g-")
             && usize::from(self.offset) < MAX_MEMBERS
+            && self.locate.as_ref().is_none_or(|target| {
+                self.offset == 0
+                    && self.cursor.is_none()
+                    && opaque_id(&target.id, "r-")
+                    && opaque_id(&target.revision, "v-")
+            })
             && (self.offset == 0 || self.cursor.is_some())
             && self.cursor.as_ref().is_none_or(|s| opaque_id(s, "c-"))
     }
