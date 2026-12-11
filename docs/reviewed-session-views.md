@@ -8,9 +8,9 @@ Each local profile belongs to one host, one grant and one installation of the Se
 
 ## A view for one paired iPhone
 
-On a signed-in host, the local person can create a separate view for an active iOS device in the same account. Send the local person request to `POST /v2/session-views/create-paired` with `host_id`, `project`, `instance_id` and the phone’s `device_id`. Review, admit, forget and revoke rows through the same local routes. A new grant starts empty. The host checks the issuer and both currently paired devices. Copy only the returned public locator to the phone. It contains the version, issuer, audience, host and grant ID.
+On a signed-in host, the local person can create a separate view for an active iOS device paired under the same sign-in. Send the local person request to `POST /v2/session-views/create-paired` with `host_id`, `project`, `instance_id` and the phone’s `device_id`. Review, admit, forget and revoke rows through the same local routes. A new grant starts empty. The host checks the issuer and both currently paired devices. Copy only the returned public locator to the phone. It contains the version, issuer, audience, host and grant ID.
 
-The phone opens the locator with its own signed-in device credential. The relay routes only the typed Sessions read and subscription to the selected online host. Each request checks the exact account, host connection, receiving phone and reviewed grant. Sessions labels, source membership and host reader credentials stay out of cloud storage. Without the supported paired reader on the chosen host and relay, the phone cannot open the view.
+The phone opens the locator with its own signed-in device credential. The relay routes only the typed Sessions read and subscription to the selected online host. Each request checks the issuing identity, host connection, receiving phone and reviewed grant. Sessions labels, source membership and host reader credentials stay out of cloud storage. Without the supported paired reader on the chosen host and relay, the phone cannot open the view.
 
 ## Restoring the host
 
