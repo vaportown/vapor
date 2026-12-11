@@ -101,7 +101,8 @@ async fn handle(
         let generation = |wrapper: &str| tokens.disclosure_generation(wrapper);
         macro_rules! decode {
             ($ty:ty) => {
-                serde_json::from_str::<$ty>(body.get()).map_err(|_| StatusCode::BAD_REQUEST)?
+                serde_json::from_slice::<$ty>(body.get().as_bytes())
+                    .map_err(|_| StatusCode::BAD_REQUEST)?
             };
         }
         macro_rules! local {
