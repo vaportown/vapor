@@ -983,6 +983,51 @@ fn missions(frame: &mut Frame, area: Rect, state: &TuiState) {
     );
 }
 
+/// Reading a long Forum index is separate from choosing a thread for Enter.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ForumIndexScroll {
+    pub(crate) reading: bool,
+    offset: std::cell::Cell<usize>,
+    height: std::cell::Cell<usize>,
+}
+
+impl ForumIndexScroll {
+    pub(crate) fn handle(&mut self, key: crossterm::event::KeyCode) -> bool {
+        use crossterm::event::KeyCode;
+        let top = self.offset.get();
+        let step = self.height.get().saturating_sub(1).max(1);
+        let next = match key {
+            KeyCode::Home => 0,
+            KeyCode::End => usize::MAX,
+            KeyCode::PageUp => top.saturating_sub(step),
+            KeyCode::PageDown => top.saturating_add(step),
+            KeyCode::Up | KeyCode::Char('k') if self.reading => top.saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j') if self.reading => top.saturating_add(1),
+            KeyCode::Esc if self.reading => {
+                self.reading = false;
+                return true;
+            }
+            KeyCode::Enter if self.reading => return true,
+            _ => return false,
+        };
+        self.reading = true;
+        self.offset.set(next);
+        true
+    }
+}
+
+fn forum_lines<'a>(lines: &mut Vec<ListItem<'a>>, text: &'a str, width: usize, style: Style) {
+    if text.is_ascii() && text.len() <= width && !text.contains('\n') {
+        lines.push(ListItem::new(text).style(style));
+        return;
+    }
+    let starts = crate::forum_thread::row_starts(text, width);
+    for (index, start) in starts.iter().enumerate() {
+        let end = starts.get(index + 1).copied().unwrap_or(text.len());
+        lines.push(ListItem::new(text[*start..end].trim_end_matches('\n')).style(style));
+    }
+}
+
 fn forum(frame: &mut Frame, area: Rect, state: &TuiState) {
     let mut lines = Vec::new();
     let mut selected = None;
@@ -1011,26 +1056,38 @@ fn forum(frame: &mut Frame, area: Rect, state: &TuiState) {
                     if section.id == "threads" && i == state.forum_selection {
                         selected = Some(lines.len());
                     }
-                    lines.push(ListItem::new(item.title.as_str()));
-                    if matches!(section.id.as_str(), "fenced_tasks" | "reported_claims")
-                        && let Some(details) = &item.subtitle
-                    {
-                        if Line::from(details.as_str()).width()
-                            <= usize::from(area.width.saturating_sub(2))
-                        {
-                            lines.push(
-                                ListItem::new(details.as_str()).style(Style::default().fg(MUTED)),
-                            );
-                        } else {
-                            for part in details.split(" · ") {
-                                lines.push(ListItem::new(part).style(Style::default().fg(MUTED)));
+                    if matches!(section.id.as_str(), "fenced_tasks" | "reported_claims") {
+                        let width = usize::from(area.width.saturating_sub(2).max(1));
+                        forum_lines(&mut lines, &item.title, width, Style::default());
+                        if let Some(details) = &item.subtitle {
+                            let style = Style::default().fg(MUTED);
+                            if Line::from(details.as_str()).width() <= width {
+                                lines.push(ListItem::new(details.as_str()).style(style));
+                            } else {
+                                for part in details.split(" · ") {
+                                    forum_lines(&mut lines, part, width, style);
+                                }
                             }
                         }
+                    } else {
+                        lines.push(ListItem::new(item.title.as_str()));
                     }
                 }
             }
         }
         _ => lines.push(ListItem::new("Forum is unavailable")),
+    }
+    let scroll = &state.forum_index;
+    let height = usize::from(area.height.saturating_sub(2));
+    scroll.height.set(height);
+    if scroll.reading {
+        let top = scroll.offset.get().min(lines.len().saturating_sub(height));
+        scroll.offset.set(top);
+        frame.render_widget(
+            List::new(lines.into_iter().skip(top).take(height)).block(block("Forum")),
+            area,
+        );
+        return;
     }
     let mut selection = ListState::default().with_selected(selected);
     frame.render_stateful_widget(
@@ -1040,4 +1097,5 @@ fn forum(frame: &mut Frame, area: Rect, state: &TuiState) {
         area,
         &mut selection,
     );
+    scroll.offset.set(selection.offset());
 }

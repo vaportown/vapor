@@ -512,7 +512,8 @@ fn draw_footer(frame: &mut Frame, area: Rect, state: &TuiState) {
                 "n new · w wake · p pause/resume · [ ] pages · r refresh"
             }
             vapor_app_core::WorkspaceTab::Forum => match &state.forum_view {
-                None => "j/k select thread · Enter open · Esc back",
+                None if state.forum_index.reading => "j/k scroll · PgUp/PgDn page · Esc threads",
+                None => "PgUp/PgDn read · j/k threads · Enter open",
                 Some(view) if !view.has_panels => "j/k scroll · Esc back",
                 Some(view) if view.source => "Tab show panels · j/k scroll · Esc back",
                 Some(_) => "Tab show source · j/k scroll · Esc back",

@@ -70,6 +70,7 @@ pub struct TuiState {
     pub(crate) forum_view: Option<crate::forum_thread::ThreadView>,
     pub forum_thread: Option<String>,
     pub forum_selection: usize,
+    pub(crate) forum_index: crate::workspace::ForumIndexScroll,
     pub missions: Vec<vapor_proto::missions::Mission>,
     pub mission_selection: usize,
     pub mission_detail: bool,
@@ -128,6 +129,7 @@ impl TuiState {
             forum_view: None,
             forum_thread: None,
             forum_selection: 0,
+            forum_index: Default::default(),
             missions: Vec::new(),
             mission_selection: 0,
             mission_detail: false,
@@ -322,6 +324,9 @@ impl TuiState {
             }
             _ => None,
         };
+        if !matches!(page, Some(ViewNode::SectionList { .. })) {
+            self.forum_index = Default::default();
+        }
         self.forum = page;
     }
 
@@ -390,6 +395,15 @@ impl TuiState {
                     _ => {}
                 }
             }
+            return None;
+        }
+        if self.workspace == WorkspaceTab::Forum
+            && self.editor == InputMode::Normal
+            && modifiers.is_empty()
+            && self.forum_thread.is_none()
+            && matches!(self.forum, Some(ViewNode::SectionList { .. }))
+            && self.forum_index.handle(key)
+        {
             return None;
         }
         if self.workspace == WorkspaceTab::Missions
@@ -551,6 +565,7 @@ impl TuiState {
         }
         match intent {
             KeyIntent::SwitchTab(tab) => {
+                self.forum_index.reading = false;
                 self.workspace = tab;
                 self.workspace_page = None;
                 self.page_scroll.set(0);
