@@ -202,6 +202,7 @@ This table describes the main branch. Run `vapor --help` to see the commands in 
 | `vapor update [--check] [--rollback]` | Install the newest signed release beside the current one and switch to it, or go back to a kept release. See [Update](#update). |
 | `vapor login` · `vapor cloud status` | Pair this host with Cloud Relay (Vapor Pro) and inspect connection status. |
 | `vapor trail --help` | Inspect local session costs, token fuel, and runway forecasts per provider login with the bundled [Vapor Trail](https://github.com/vaportown/vapor-trail) binary. |
+| `vapor trail session-waits --session ID` | Measure observed person-wait time from the stored approval history for one wrapper session. An unresolved request has unknown duration. |
 | `vapor trail advise --provider codex --fuel 100 [--model ID]` | Compare a proposed fuel budget with eligible local harnesses in Vapor rank order. Returns a read-only recommendation and the supporting quota windows. |
 | `vapor doctor [--json]` | Verify `vapord`, Rex, Vapor Browser, and enrolled provider sign-ins. |
 | `vapor telemetry status` · `enable` · `disable` · `reset` | Show whether usage data is sent and which setting decides it, or turn it on or off for every Vapor app on this machine. See [telemetry](#telemetry). |
