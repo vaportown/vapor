@@ -12,15 +12,79 @@ use vapor_proto::{
 use super::VaporStore;
 use crate::sqlite_ffi::{SqlRow, SqlVal, SqliteConn};
 
-/// Additive migration for existing `tracked_prs` tables created before multi-forge columns.
+/// Upgrades existing v1 `tracked_prs` tables (created before `forge` / `forge_host`
+/// columns and the widened `UNIQUE(host, forge, forge_host, repo, pr)` constraint)
+/// atomically inside a transaction.
 pub(crate) fn migrate(conn: &SqliteConn) -> Result<(), String> {
     let columns = conn.query("PRAGMA table_info(tracked_prs)", &[])?;
     let has_col = |name: &str| columns.iter().any(|row| row.get_string(1) == name);
-    if !has_col("forge") {
-        conn.exec_batch("ALTER TABLE tracked_prs ADD COLUMN forge TEXT NOT NULL DEFAULT 'github'")?;
+    if !has_col("forge")
+        && let Err(e) = conn
+            .exec_batch("ALTER TABLE tracked_prs ADD COLUMN forge TEXT NOT NULL DEFAULT 'github'")
+        && !e.contains("duplicate column")
+    {
+        return Err(e);
     }
-    if !has_col("forge_host") {
-        conn.exec_batch("ALTER TABLE tracked_prs ADD COLUMN forge_host TEXT NOT NULL DEFAULT ''")?;
+    if !has_col("forge_host")
+        && let Err(e) = conn
+            .exec_batch("ALTER TABLE tracked_prs ADD COLUMN forge_host TEXT NOT NULL DEFAULT ''")
+        && !e.contains("duplicate column")
+    {
+        return Err(e);
+    }
+    let ddl = conn
+        .query(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'tracked_prs'",
+            &[],
+        )?
+        .into_iter()
+        .next()
+        .map(|row| row.get_string(0))
+        .unwrap_or_default();
+    if !ddl.contains("UNIQUE(host, forge, forge_host, repo, pr)") {
+        conn.with_tx(|tx| {
+            tx.exec_batch(
+                "CREATE TABLE tracked_prs_v2 (
+                    id                      TEXT PRIMARY KEY,
+                    host                    TEXT NOT NULL,
+                    forge                   TEXT NOT NULL DEFAULT 'github',
+                    forge_host              TEXT NOT NULL DEFAULT '',
+                    repo                    TEXT NOT NULL,
+                    pr                      INTEGER NOT NULL,
+                    url                     TEXT NOT NULL,
+                    kind                    TEXT NOT NULL,
+                    origin_session          TEXT,
+                    head_sha                TEXT NOT NULL,
+                    is_draft                INTEGER NOT NULL DEFAULT 0,
+                    conflicting             INTEGER NOT NULL DEFAULT 0,
+                    checks_failed           INTEGER NOT NULL DEFAULT 0,
+                    state                   TEXT NOT NULL,
+                    last_action             TEXT NOT NULL DEFAULT 'none',
+                    last_notified_key       TEXT,
+                    last_review_notified_at INTEGER NOT NULL DEFAULT 0,
+                    followup_json           TEXT,
+                    created_at_secs         INTEGER NOT NULL,
+                    updated_at_secs         INTEGER NOT NULL,
+                    UNIQUE(host, forge, forge_host, repo, pr)
+                );
+                INSERT INTO tracked_prs_v2 (
+                    id, host, forge, forge_host, repo, pr, url, kind, origin_session,
+                    head_sha, is_draft, conflicting, checks_failed, state, last_action,
+                    last_notified_key, last_review_notified_at, followup_json,
+                    created_at_secs, updated_at_secs
+                )
+                SELECT
+                    id, host, forge, forge_host, repo, pr, url, kind, origin_session,
+                    head_sha, is_draft, conflicting, checks_failed, state, last_action,
+                    last_notified_key, last_review_notified_at, followup_json,
+                    created_at_secs, updated_at_secs
+                FROM tracked_prs;
+                DROP TABLE tracked_prs;
+                ALTER TABLE tracked_prs_v2 RENAME TO tracked_prs;
+                CREATE INDEX IF NOT EXISTS tracked_prs_host_state
+                    ON tracked_prs (host, state, updated_at_secs DESC);",
+            )
+        })?;
     }
     Ok(())
 }
@@ -411,13 +475,14 @@ impl VaporStore {
         Ok(rows.iter().map(parse_tracked_pr_row).collect())
     }
 
-    /// Deletes a tracked pull request by `id` or `owner/repo#number` for `host`.
+    /// Deletes a tracked change request by `id`, full `url`, `group/project!number`
+    /// (GitLab), or unambiguous `repo#number` for `host`.
     /// Returns `true` if a row was removed.
     pub fn tracked_pr_delete(&self, host: &str, id_or_ref: &str) -> Result<bool, String> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let conn = &guard.conn;
         let removed = conn.execute(
-            "DELETE FROM tracked_prs WHERE host = ?1 AND id = ?2",
+            "DELETE FROM tracked_prs WHERE host = ?1 AND (id = ?2 OR url = ?2)",
             &[
                 SqlVal::Text(host.to_owned()),
                 SqlVal::Text(id_or_ref.to_owned()),
@@ -426,21 +491,81 @@ impl VaporStore {
         if removed > 0 {
             return Ok(true);
         }
-        if let Some((repo, num)) = id_or_ref
-            .rsplit_once('#')
-            .or_else(|| id_or_ref.rsplit_once('!'))
+        if let Some((repo, num)) = id_or_ref.rsplit_once('!')
             && let Ok(pr) = num.parse::<i64>()
             && pr > 0
         {
-            let by_ref = conn.execute(
-                "DELETE FROM tracked_prs WHERE host = ?1 AND repo = ?2 AND pr = ?3",
+            let matches = conn.query(
+                "SELECT id FROM tracked_prs WHERE host = ?1 AND forge = 'gitlab' AND repo = ?2 AND pr = ?3",
                 &[
                     SqlVal::Text(host.to_owned()),
                     SqlVal::Text(repo.to_ascii_lowercase()),
                     SqlVal::Int(pr),
                 ],
             )?;
-            return Ok(by_ref > 0);
+            if matches.len() > 1 {
+                return Err(format!(
+                    "multiple tracked GitLab merge requests match `{id_or_ref}`; pass the tracked id or full URL"
+                ));
+            }
+            if let Some(row) = matches.first() {
+                let by_id = conn.execute(
+                    "DELETE FROM tracked_prs WHERE host = ?1 AND id = ?2",
+                    &[
+                        SqlVal::Text(host.to_owned()),
+                        SqlVal::Text(row.get_string(0)),
+                    ],
+                )?;
+                return Ok(by_id > 0);
+            }
+            return Ok(false);
+        }
+        if let Some((repo, num)) = id_or_ref.rsplit_once('#')
+            && let Ok(pr) = num.parse::<i64>()
+            && pr > 0
+        {
+            let repo_lc = repo.to_ascii_lowercase();
+            let narrowed_forge = if repo_lc.starts_with('~') {
+                Some("sourcehut")
+            } else if repo_lc.starts_with('@') {
+                Some("tangled")
+            } else {
+                None
+            };
+            let matches = match narrowed_forge {
+                Some(forge) => conn.query(
+                    "SELECT id FROM tracked_prs WHERE host = ?1 AND forge = ?2 AND repo = ?3 AND pr = ?4",
+                    &[
+                        SqlVal::Text(host.to_owned()),
+                        SqlVal::Text(forge.to_owned()),
+                        SqlVal::Text(repo_lc),
+                        SqlVal::Int(pr),
+                    ],
+                )?,
+                None => conn.query(
+                    "SELECT id FROM tracked_prs WHERE host = ?1 AND repo = ?2 AND pr = ?3",
+                    &[
+                        SqlVal::Text(host.to_owned()),
+                        SqlVal::Text(repo_lc),
+                        SqlVal::Int(pr),
+                    ],
+                )?,
+            };
+            if matches.len() > 1 {
+                return Err(format!(
+                    "multiple tracked requests match `{id_or_ref}` across forges; pass the tracked id or full URL"
+                ));
+            }
+            if let Some(row) = matches.first() {
+                let by_id = conn.execute(
+                    "DELETE FROM tracked_prs WHERE host = ?1 AND id = ?2",
+                    &[
+                        SqlVal::Text(host.to_owned()),
+                        SqlVal::Text(row.get_string(0)),
+                    ],
+                )?;
+                return Ok(by_id > 0);
+            }
         }
         Ok(false)
     }
@@ -576,5 +701,96 @@ mod tests {
         assert_eq!(store.tracked_prs_list("host-1", 50).unwrap().len(), 1);
         assert!(store.tracked_pr_delete("host-1", "pr-1").unwrap());
         assert!(store.tracked_prs_list("host-1", 50).unwrap().is_empty());
+    }
+
+    #[test]
+    fn v1_schema_migrates_unique_constraint_and_isolates_cross_forge_rows() {
+        let store = VaporStore::open_in_memory("host-1").unwrap();
+        // Simulate a pre-multi-forge v1 tracked_prs table with UNIQUE(host, repo, pr).
+        {
+            let guard = store.inner.lock().unwrap();
+            guard
+                .conn
+                .exec_batch(
+                    "DROP TABLE tracked_prs;
+                     CREATE TABLE tracked_prs (
+                         id                      TEXT PRIMARY KEY,
+                         host                    TEXT NOT NULL,
+                         repo                    TEXT NOT NULL,
+                         pr                      INTEGER NOT NULL,
+                         url                     TEXT NOT NULL,
+                         kind                    TEXT NOT NULL,
+                         origin_session          TEXT,
+                         head_sha                TEXT NOT NULL,
+                         is_draft                INTEGER NOT NULL DEFAULT 0,
+                         conflicting             INTEGER NOT NULL DEFAULT 0,
+                         checks_failed           INTEGER NOT NULL DEFAULT 0,
+                         state                   TEXT NOT NULL,
+                         last_action             TEXT NOT NULL DEFAULT 'none',
+                         last_notified_key       TEXT,
+                         last_review_notified_at INTEGER NOT NULL DEFAULT 0,
+                         followup_json           TEXT,
+                         created_at_secs         INTEGER NOT NULL,
+                         updated_at_secs         INTEGER NOT NULL,
+                         UNIQUE(host, repo, pr)
+                     );
+                     INSERT INTO tracked_prs (
+                         id, host, repo, pr, url, kind, head_sha, state, created_at_secs, updated_at_secs
+                     ) VALUES (
+                         'pr-gh', 'host-1', 'acme/api', 7,
+                         'https://github.com/acme/api/pull/7', 'internal', 'aaa111', 'open', 10, 10
+                     );",
+                )
+                .unwrap();
+            migrate(&guard.conn).unwrap();
+        }
+
+        // Same repo & pr on GitLab and GHE must coexist with the migrated GitHub row.
+        let gl = TrackedPrRecord {
+            id: "pr-gl".into(),
+            forge: ForgeKind::GitLab,
+            forge_host: String::new(),
+            repo: "acme/api".into(),
+            pr: 7,
+            url: "https://gitlab.com/acme/api/-/merge_requests/7".into(),
+            kind: TrackedPrKind::Internal,
+            origin_session: None,
+            head_sha: "bbb222".into(),
+            is_draft: false,
+            conflicting: false,
+            checks_failed: false,
+            state: "open".into(),
+            last_action: TrackedPrAction::None,
+            last_notified_key: None,
+            last_review_notified_at: 0,
+            followup: None,
+            created_at_secs: 20,
+            updated_at_secs: 20,
+        };
+        let ghe = TrackedPrRecord {
+            id: "pr-ghe".into(),
+            forge: ForgeKind::GitHub,
+            forge_host: "git.corp.example".into(),
+            url: "https://git.corp.example/acme/api/pull/7".into(),
+            ..gl.clone()
+        };
+        store.tracked_pr_upsert("host-1", &gl).unwrap();
+        store.tracked_pr_upsert("host-1", &ghe).unwrap();
+        assert_eq!(store.tracked_prs_list("host-1", 50).unwrap().len(), 3);
+
+        // Ambiguous shorthand must error instead of deleting across forges.
+        assert!(store.tracked_pr_delete("host-1", "acme/api#7").is_err());
+        // GitLab `!` shorthand removes ONLY the GitLab row.
+        assert!(store.tracked_pr_delete("host-1", "acme/api!7").unwrap());
+        assert_eq!(store.tracked_prs_list("host-1", 50).unwrap().len(), 2);
+        // Deleting by full URL removes ONLY the GHE row.
+        assert!(
+            store
+                .tracked_pr_delete("host-1", "https://git.corp.example/acme/api/pull/7")
+                .unwrap()
+        );
+        let remaining = store.tracked_prs_list("host-1", 50).unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, "pr-gh");
     }
 }

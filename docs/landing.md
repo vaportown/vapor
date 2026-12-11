@@ -77,7 +77,7 @@ Every session Vapor starts learns `vapor land` from the [primer](agents.md), whi
 
 ## Phases
 
-For longer-lived pull or merge requests, external upstream follow-ups, courteous `/btw` session-to-session messaging, and full multi-forge support (GitHub/GHE, GitLab, Bitbucket, Forgejo/Gitea/Codeberg, and Azure DevOps), see [session messaging and pull request shepherding](session-messaging-and-pr-shepherd.md) and the [forge coverage matrix](forge-coverage.md).
+For longer-lived change requests, external upstream follow-ups, courteous `/btw` session-to-session messaging, and full multi-forge support (GitHub/GHE, GitLab, Bitbucket, Forgejo/Gitea/Codeberg, Azure DevOps, SourceHut, Gerrit, Phabricator/Phorge, Tangled, and AWS CodeCommit), see [session messaging and pull request shepherding](session-messaging-and-pr-shepherd.md) and the [forge coverage matrix](forge-coverage.md).
 
 Each registered session's record carries the landing in its `vapor.landing` facet: `repo`, `pr`, `url`, `phase`, `checks_passed`, `checks_total`, `detail` when there is one, and `merge`, which is `false` for a landing that only watches. A facet without `merge`, written by Vapor 0.7.8, is a landing that merges. `merge_refused` is `true`, and absent otherwise, once the forge refused the merge of the head commit three times: the merge is then yours to make. Vapor's session lists show a session whose landing is `checking`, `failed`, or `merging` under Working, since it waits on the landing and not on you.
 

@@ -209,16 +209,17 @@ fn own_landings(who: Result<(Option<String>, Option<String>), String>) -> Result
     Ok(format!("/v1/landings?{}", query.join("&")))
 }
 
-/// Reads what `gh pr view --json number,url` printed.
-fn parse_view(out: &str) -> Option<(String, u64)> {
+/// Reads what `gh pr view --json number,url` printed, preserving the canonical
+/// URL (including custom GitHub Enterprise hosts).
+fn parse_view(out: &str) -> Option<(String, u64, String)> {
     let value: Value = serde_json::from_str(out.trim()).ok()?;
-    let (repo, pr, _) = parse_any_url(value["url"].as_str()?)?;
-    (value["number"].as_u64() == Some(pr)).then_some((repo, pr))
+    let (repo, pr, url) = parse_any_url(value["url"].as_str()?)?;
+    (value["number"].as_u64() == Some(pr)).then_some((repo, pr, url))
 }
 
 /// Asks `gh` which pull request the branch in this folder has, or which
 /// repository `pr` belongs to. The arguments go to `gh` as a list.
-async fn view(pr: Option<u64>) -> Result<(String, u64), String> {
+async fn view(pr: Option<u64>) -> Result<(String, u64, String), String> {
     let mut command = tokio::process::Command::new("gh");
     command.args(["pr", "view"]);
     if let Some(pr) = pr {
@@ -239,8 +240,7 @@ async fn view(pr: Option<u64>) -> Result<(String, u64), String> {
         let reason = terminal_safe(String::from_utf8_lossy(&out.stderr).trim());
         let reason = reason.lines().next().unwrap_or("").to_owned();
         if reason.is_empty() {
-            "gh found no github.com pull request for this branch. Name one by number or URL."
-                .to_owned()
+            "gh found no pull request for this branch. Name one by number or URL.".to_owned()
         } else {
             format!("gh found no pull request here: {reason}")
         }
@@ -257,13 +257,13 @@ async fn resolve(
         (Some(Target::Url { repo, pr, url }), _) => Ok((repo, pr, Some(url))),
         (Some(Target::Number(pr)), Some(repo)) => Ok((repo, pr, None)),
         (Some(Target::Number(pr)), None) => {
-            let (r, n) = view(Some(pr)).await?;
-            Ok((r, n, None))
+            let (r, n, url) = view(Some(pr)).await?;
+            Ok((r, n, Some(url)))
         }
         (None, Some(repo)) => {
-            let (found, pr) = view(None).await?;
+            let (found, pr, url) = view(None).await?;
             if found.eq_ignore_ascii_case(&repo) {
-                Ok((found, pr, None))
+                Ok((found, pr, Some(url)))
             } else {
                 Err(format!(
                     "The branch in this folder has its pull request in {found}, not {repo}."
@@ -271,8 +271,8 @@ async fn resolve(
             }
         }
         (None, None) => {
-            let (r, n) = view(None).await?;
-            Ok((r, n, None))
+            let (r, n, url) = view(None).await?;
+            Ok((r, n, Some(url)))
         }
     }
 }
@@ -758,11 +758,25 @@ mod tests {
         }
         // What `gh pr view --json number,url` prints.
         let view = r#"{"number":84,"url":"https://github.com/vaportown/vapor/pull/84"}"#;
-        assert_eq!(parse_view(view), Some(("vaportown/vapor".into(), 84)));
+        assert_eq!(
+            parse_view(view),
+            Some((
+                "vaportown/vapor".into(),
+                84,
+                "https://github.com/vaportown/vapor/pull/84".into()
+            ))
+        );
         let other = r#"{"number":85,"url":"https://github.com/vaportown/vapor/pull/84"}"#;
         assert_eq!(parse_view(other), None);
         let host = r#"{"number":84,"url":"https://ghe.example.com/a/b/pull/84"}"#;
-        assert_eq!(parse_view(host), Some(("a/b".into(), 84)));
+        assert_eq!(
+            parse_view(host),
+            Some((
+                "a/b".into(),
+                84,
+                "https://ghe.example.com/a/b/pull/84".into()
+            ))
+        );
         assert_eq!(parse_view(""), None);
     }
 
@@ -779,7 +793,14 @@ mod tests {
         // The same repository in two spellings is one repository.
         assert!(plan("https://github.com/A/B/pull/1 --repo a/b").is_ok());
         let view = r#"{"number":84,"url":"https://github.com/VaporTown/Vapor/pull/84"}"#;
-        assert_eq!(parse_view(view), Some(("vaportown/vapor".into(), 84)));
+        assert_eq!(
+            parse_view(view),
+            Some((
+                "vaportown/vapor".into(),
+                84,
+                "https://github.com/vaportown/vapor/pull/84".into()
+            ))
+        );
     }
 
     #[test]

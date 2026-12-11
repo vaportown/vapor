@@ -7,15 +7,15 @@ Vapor supports change requests across ten git forge families in both `vapor land
 | Forge | Change request | Auth & CLI | `vapor prs` track & watch | `vapor prs` discovery | Revivals & follow-ups | `vapor land` checks | Failed log tail | Merge & recall | Self-hosted |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | **GitHub / Enterprise** | Pull request | `gh` CLI (`GH_HOST` for Enterprise) | Full | Owner & author | Full | Full | Actions job logs | Native auto-merge + recall | Full (GHE) |
-| **GitLab** | Merge request | `glab` CLI or `GITLAB_TOKEN` / `GL_TOKEN` | Full (nested subgroups) | Group & author | Full | Full (CI pipelines) | Job trace logs | Auto-merge (MWPS) + recall | Full (self-managed) |
-| **Bitbucket** | Pull request | `BITBUCKET_TOKEN` or `BITBUCKET_USERNAME` + `BITBUCKET_APP_PASSWORD` | Full | Workspace & author | Full | Full (commit statuses) | Check status link | Squash merge when checks pass | Full (Data Center) |
-| **Forgejo / Gitea / Codeberg** | Pull request | `FORGEJO_TOKEN` / `GITEA_TOKEN` (optional for public repos) | Full | Owner & author | Full | Full (commit statuses) | Check status link | Squash merge when checks pass | Full (any instance) |
-| **Azure DevOps Repos** | Pull request | `az` CLI or `AZURE_DEVOPS_EXT_PAT` / `AZDO_PAT` | Full | Org/project & author | Full | Full (PR statuses) | Check status link | Native auto-complete + recall | Full (Azure DevOps Server) |
-| **SourceHut (`sr.ht`)** | Patchset | `SRHT_TOKEN` / `SOURCEHUT_TOKEN` or `hut` CLI | Full (`lists.sr.ht` GraphQL) | List & submitter | Full | Full (`builds.sr.ht`) | Build manifest link | Patch apply via `hut` / `git am` (email workflow) | Full (custom `sr.ht`) |
-| **Gerrit Code Review** | Change | `GERRIT_TOKEN` or `GERRIT_USER` + `GERRIT_PASSWORD` (optional for public) | Full (REST + XSSI guard) | Owner & project query | Full | Full (Checks API + `Verified` label) | Check run link | Submit API when checks pass | Full (GoogleSource / any host) |
-| **Phabricator / Phorge** | Revision | `CONDUIT_TOKEN` / `PHABRICATOR_TOKEN` | Full (Conduit Differential) | Author & status query | Full | Full (Harbormaster builds) | Harbormaster build link | Local `arc land` (no server merge API) | Full (any instance) |
-| **Tangled (ATProto)** | Pull request | `TANGLED_TOKEN` (optional for public repos) | Full (XRPC / appview) | Explicit URL / track | Full | Status inspection (`spindle`) | Pull request link | Manual / knot merge | Full (custom knot/appview) |
-| **AWS CodeCommit** | Pull request | `aws` CLI (IAM / `AWS_PROFILE`) | Full (`aws codecommit`) | Repo & author | Full | PR state & approval rules | Console PR link | Squash merge via `aws` CLI | AWS commercial & GovCloud regions |
+| **GitLab** | Merge request | `glab` CLI or `GITLAB_TOKEN` / `GL_TOKEN` | Full (nested subgroups) | Group & author | Full | Full (CI pipelines) | Job trace link | Auto-merge (MWPS) + recall | Full (self-managed) |
+| **Bitbucket** | Pull request | `BITBUCKET_TOKEN` or `BITBUCKET_USERNAME` + `BITBUCKET_APP_PASSWORD` | Full (Cloud REST 2.0 + DC REST 1.0) | Explicit URL / track | Full | Full (commit statuses) | Check status link | Squash merge when checks pass | Full (Data Center) |
+| **Forgejo / Gitea / Codeberg** | Pull request | `FORGEJO_TOKEN` / `GITEA_TOKEN` (optional for public repos) | Full | Explicit URL / track | Full | Full (commit statuses) | Check status link | Squash merge when checks pass | Full (any instance) |
+| **Azure DevOps Repos** | Pull request | `az` CLI or `AZURE_DEVOPS_EXT_PAT` / `AZDO_PAT` | Full | Explicit URL / track | Full | Full (PR statuses) | Check status link | Native auto-complete + recall | Full (Azure DevOps Server) |
+| **SourceHut (`sr.ht`)** | Patchset | `SRHT_TOKEN` / `SOURCEHUT_TOKEN` or `hut` CLI | Full (`lists.sr.ht` GraphQL) | Explicit URL / track | Full | Watch patchset status (`--no-merge`) | Patchset URL link | Patch apply via `hut` / `git am` (email workflow) | Full (custom `sr.ht`) |
+| **Gerrit Code Review** | Change | `GERRIT_TOKEN` or `GERRIT_USER` + `GERRIT_PASSWORD` (optional for public) | Full (REST + XSSI guard) | Owner & project query | Full | Full (Checks API + `Verified` label) | Check run link | Revision-pinned Submit API | Full (GoogleSource / any host) |
+| **Phabricator / Phorge** | Revision | `CONDUIT_TOKEN` / `PHABRICATOR_TOKEN` | Full (Conduit Differential) | Explicit URL / track | Full | Full (Harbormaster buildables) | Harbormaster build link | Local `arc land` (no server merge API) | Full (any instance) |
+| **Tangled (ATProto)** | Pull request | `TANGLED_TOKEN` (optional for public repos) | Full (XRPC / appview) | Explicit URL / track | Full | Spindle checks (watch-only) | Pull request link | Manual / knot merge | Full (custom knot/appview) |
+| **AWS CodeCommit** | Pull request | `aws` CLI (IAM / `AWS_PROFILE`) | Full (`aws codecommit`) | Explicit URL / track | Full | Approval rule evaluation | Console PR link | Squash merge via `aws` CLI | AWS commercial & GovCloud regions |
 
 ## URL and shorthand examples
 
@@ -58,19 +58,19 @@ $ vapor prs track https://tangled.org/@alice.bsky.social/vapor/pulls/17
 $ vapor prs track https://us-east-1.console.aws.amazon.com/codesuite/codecommit/repositories/billing-api/pull-requests/91
 ```
 
-## Authentication
+## Authentication and host scoping
 
-`vapord` runs with the credentials available in its environment:
+`vapord` runs with the credentials available in its environment. To prevent ambient tokens from ever leaking to untrusted URL hosts, ambient environment tokens are sent **only** to each forge's default host or to self-hosted hostnames explicitly allowlisted via `VAPOR_FORGE_HOSTS` (comma-separated) or the forge-specific `*_HOST` environment variable:
 
 - **GitHub / GHE:** Uses `gh` with your active `gh auth login` session. Self-hosted GitHub Enterprise instances pass `GH_HOST` automatically from the tracked URL's host.
-- **GitLab:** Uses `GITLAB_TOKEN` or `GL_TOKEN` over HTTPS REST v4, or falls back to `glab api` when no token is set and `glab` is installed.
-- **Bitbucket:** Uses `BITBUCKET_TOKEN` (Bearer) or `BITBUCKET_USERNAME` + `BITBUCKET_APP_PASSWORD` (Basic).
-- **Forgejo / Gitea / Gogs / Codeberg:** Uses `FORGEJO_TOKEN` or `GITEA_TOKEN` over HTTPS REST v1. Public repositories can be inspected without a token.
-- **Azure DevOps:** Uses `AZURE_DEVOPS_EXT_PAT` or `AZDO_PAT` over HTTPS REST 7.1, or falls back to `az repos pr show` when `az` is installed.
-- **SourceHut (`sr.ht`):** Uses `SRHT_TOKEN` or `SOURCEHUT_TOKEN` (Bearer) against `lists.sr.ht/query` and `builds.sr.ht/query`.
-- **Gerrit:** Uses `GERRIT_TOKEN` (Bearer) or `GERRIT_USER` + `GERRIT_PASSWORD` (Basic) against `/a/changes/...` (anonymous `/changes/...` works for public servers like GoogleSource).
-- **Phabricator / Phorge:** Uses `CONDUIT_TOKEN` or `PHABRICATOR_TOKEN` against `/api/differential.revision.search` and `/api/harbormaster.build.search`.
-- **Tangled:** Uses `TANGLED_TOKEN` (Bearer) against `/xrpc/sh.tangled.repo.pull.get` (optional for public repositories).
+- **GitLab:** Uses `GITLAB_TOKEN` or `GL_TOKEN` over HTTPS REST v4 (scoped to `gitlab.com`, `GITLAB_HOST`, or `VAPOR_FORGE_HOSTS`), or falls back to `glab api` when no token is set and `glab` is installed.
+- **Bitbucket:** Uses `BITBUCKET_TOKEN` (Bearer) or `BITBUCKET_USERNAME` + `BITBUCKET_APP_PASSWORD` (Basic), scoped to `bitbucket.org`, `BITBUCKET_HOST`, or `VAPOR_FORGE_HOSTS`. Uses Cloud REST 2.0 on `bitbucket.org` and Data Center REST 1.0 on self-hosted instances.
+- **Forgejo / Gitea / Gogs / Codeberg:** Uses `FORGEJO_TOKEN` or `GITEA_TOKEN` over HTTPS REST v1 (scoped to `codeberg.org`, `FORGEJO_HOST` / `GITEA_HOST`, or `VAPOR_FORGE_HOSTS`). Public repositories can be inspected without a token.
+- **Azure DevOps:** Uses `AZURE_DEVOPS_EXT_PAT` or `AZDO_PAT` over HTTPS REST 7.1 (scoped to `dev.azure.com`, `AZURE_DEVOPS_HOST`, or `VAPOR_FORGE_HOSTS`), or falls back to `az repos pr show` when `az` is installed.
+- **SourceHut (`sr.ht`):** Uses `SRHT_TOKEN` or `SOURCEHUT_TOKEN` (Bearer) against `lists.sr.ht/query` (scoped to `lists.sr.ht`, `SRHT_HOST`, or `VAPOR_FORGE_HOSTS`).
+- **Gerrit:** Uses `GERRIT_TOKEN` (Bearer) or `GERRIT_USER` + `GERRIT_PASSWORD` (Basic) against `/a/changes/...` (scoped to `*.googlesource.com`, `GERRIT_HOST`, or `VAPOR_FORGE_HOSTS`; anonymous `/changes/...` works for public servers).
+- **Phabricator / Phorge:** Uses `CONDUIT_TOKEN` or `PHABRICATOR_TOKEN` against `/api/differential.revision.search`, `/api/harbormaster.buildable.search`, and `/api/harbormaster.build.search` (scoped to `PHABRICATOR_HOST`, `CONDUIT_HOST`, or `VAPOR_FORGE_HOSTS`).
+- **Tangled:** Uses `TANGLED_TOKEN` (Bearer) against `/xrpc/sh.tangled.repo.pull.get` (scoped to `tangled.org`, `tangled.sh`, `TANGLED_HOST`, or `VAPOR_FORGE_HOSTS`; optional for public repositories).
 - **AWS CodeCommit:** Uses the installed `aws` CLI with standard IAM credentials (`AWS_PROFILE` / instance role) and derives `--region` from the console URL.
 
 ## Other forges and architectural notes
@@ -82,6 +82,7 @@ $ vapor prs track https://us-east-1.console.aws.amazon.com/codesuite/codecommit/
 
 Across every forge:
 
-- Hostnames are strictly validated before any outbound TLS connection (no credentials in URLs, no path traversal, HTTPS only).
+- Hostnames are strictly validated (DNS names only, port 443 only, no IP literals or `localhost`/`.local`/`.internal`), and resolved IP addresses are verified to be globally routable before any outbound TCP/TLS connection.
+- Ambient environment tokens are never sent to arbitrary URL hosts outside each forge's default host or explicit `VAPOR_FORGE_HOSTS` / `*_HOST` allowlist.
 - Raw comment or review bodies are never interpolated into typed agent prompts or revival prompts; reviewer alerts carry only a sanitized author handle and point the session to the forge-native command or URL to read comments as untrusted data.
-- Check names are sanitized before entering inbox messages or deduplication keys.
+- Commit references and check names are sanitized before entering URL paths, inbox messages, or deduplication keys.

@@ -109,7 +109,8 @@ pub trait ShepherdForge: Send + Sync {
 struct MultiForgeShepherd;
 
 async fn run_gh(host: &str, args: &[&str]) -> Result<String, String> {
-    let mut cmd = tokio::process::Command::new("gh");
+    let bin = forge_client::find_cli("gh").unwrap_or_else(|| std::path::PathBuf::from("gh"));
+    let mut cmd = tokio::process::Command::new(bin);
     cmd.args(args)
         .env("GH_PROMPT_DISABLED", "1")
         .env("GH_NO_UPDATE_NOTIFIER", "1")
@@ -636,8 +637,15 @@ impl DaemonState {
             ));
         }
 
-        let discover_forge = req.forge.unwrap_or_default();
         let discover_host = req.forge_host.as_deref().unwrap_or("");
+        let discover_forge = req
+            .forge
+            .or_else(|| {
+                (!discover_host.is_empty())
+                    .then(|| vapor_core::forge::infer_forge_from_host(discover_host))
+                    .flatten()
+            })
+            .unwrap_or_default();
         let mut response = SweepTrackedPrsResponse::default();
         if req.discover_owner.is_some() || req.discover_author.is_some() {
             let discovered = forge

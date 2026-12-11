@@ -71,7 +71,7 @@ pub const FORGE_COVERAGE_MATRIX: &[ForgeCoverageRow] = &[
         prs_discovery: "Group & author",
         prs_revivals_and_followups: "Full",
         land_watch_and_checks: "Full (CI pipelines)",
-        land_failed_log_tail: "Job trace logs",
+        land_failed_log_tail: "Job trace link",
         land_merge_and_recall: "Auto-merge (MWPS) + recall",
         self_hosted: "Full (self-managed)",
     },
@@ -80,8 +80,8 @@ pub const FORGE_COVERAGE_MATRIX: &[ForgeCoverageRow] = &[
         display_name: "Bitbucket",
         change_request_term: "Pull request",
         auth_and_cli: "BITBUCKET_TOKEN or BITBUCKET_USERNAME + BITBUCKET_APP_PASSWORD",
-        prs_track_and_watch: "Full",
-        prs_discovery: "Workspace & author",
+        prs_track_and_watch: "Full (Cloud REST 2.0 + DC REST 1.0)",
+        prs_discovery: "Explicit URL / track",
         prs_revivals_and_followups: "Full",
         land_watch_and_checks: "Full (commit statuses)",
         land_failed_log_tail: "Check status link",
@@ -94,7 +94,7 @@ pub const FORGE_COVERAGE_MATRIX: &[ForgeCoverageRow] = &[
         change_request_term: "Pull request",
         auth_and_cli: "FORGEJO_TOKEN / GITEA_TOKEN (optional for public repos)",
         prs_track_and_watch: "Full",
-        prs_discovery: "Owner & author",
+        prs_discovery: "Explicit URL / track",
         prs_revivals_and_followups: "Full",
         land_watch_and_checks: "Full (commit statuses)",
         land_failed_log_tail: "Check status link",
@@ -107,7 +107,7 @@ pub const FORGE_COVERAGE_MATRIX: &[ForgeCoverageRow] = &[
         change_request_term: "Pull request",
         auth_and_cli: "az CLI or AZURE_DEVOPS_EXT_PAT / AZDO_PAT",
         prs_track_and_watch: "Full",
-        prs_discovery: "Org/project & author",
+        prs_discovery: "Explicit URL / track",
         prs_revivals_and_followups: "Full",
         land_watch_and_checks: "Full (PR statuses)",
         land_failed_log_tail: "Check status link",
@@ -120,10 +120,10 @@ pub const FORGE_COVERAGE_MATRIX: &[ForgeCoverageRow] = &[
         change_request_term: "Patchset",
         auth_and_cli: "SRHT_TOKEN / SOURCEHUT_TOKEN or hut CLI",
         prs_track_and_watch: "Full (lists.sr.ht GraphQL)",
-        prs_discovery: "List & submitter",
+        prs_discovery: "Explicit URL / track",
         prs_revivals_and_followups: "Full",
-        land_watch_and_checks: "Full (builds.sr.ht)",
-        land_failed_log_tail: "Build manifest link",
+        land_watch_and_checks: "Watch patchset status (--no-merge)",
+        land_failed_log_tail: "Patchset URL link",
         land_merge_and_recall: "Patch apply via hut/git am (email workflow)",
         self_hosted: "Full (custom sr.ht)",
     },
@@ -137,7 +137,7 @@ pub const FORGE_COVERAGE_MATRIX: &[ForgeCoverageRow] = &[
         prs_revivals_and_followups: "Full",
         land_watch_and_checks: "Full (Checks API + Verified label)",
         land_failed_log_tail: "Check run link",
-        land_merge_and_recall: "Submit API when checks pass",
+        land_merge_and_recall: "Revision-pinned Submit API",
         self_hosted: "Full (GoogleSource / any host)",
     },
     ForgeCoverageRow {
@@ -146,9 +146,9 @@ pub const FORGE_COVERAGE_MATRIX: &[ForgeCoverageRow] = &[
         change_request_term: "Revision",
         auth_and_cli: "CONDUIT_TOKEN / PHABRICATOR_TOKEN",
         prs_track_and_watch: "Full (Conduit Differential)",
-        prs_discovery: "Author & status query",
+        prs_discovery: "Explicit URL / track",
         prs_revivals_and_followups: "Full",
-        land_watch_and_checks: "Full (Harbormaster builds)",
+        land_watch_and_checks: "Full (Harbormaster buildables)",
         land_failed_log_tail: "Harbormaster build link",
         land_merge_and_recall: "Local arc land (no server merge API)",
         self_hosted: "Full (any instance)",
@@ -161,7 +161,7 @@ pub const FORGE_COVERAGE_MATRIX: &[ForgeCoverageRow] = &[
         prs_track_and_watch: "Full (XRPC / appview)",
         prs_discovery: "Explicit URL / track",
         prs_revivals_and_followups: "Full",
-        land_watch_and_checks: "Status inspection (spindle)",
+        land_watch_and_checks: "Spindle checks (watch-only)",
         land_failed_log_tail: "Pull request link",
         land_merge_and_recall: "Manual / knot merge",
         self_hosted: "Full (custom knot/appview)",
@@ -172,49 +172,75 @@ pub const FORGE_COVERAGE_MATRIX: &[ForgeCoverageRow] = &[
         change_request_term: "Pull request",
         auth_and_cli: "aws CLI (IAM / AWS_PROFILE)",
         prs_track_and_watch: "Full (aws codecommit)",
-        prs_discovery: "Repo & author",
+        prs_discovery: "Explicit URL / track",
         prs_revivals_and_followups: "Full",
-        land_watch_and_checks: "PR state & approval rules",
+        land_watch_and_checks: "Approval rule evaluation",
         land_failed_log_tail: "Console PR link",
         land_merge_and_recall: "Squash merge via aws CLI",
         self_hosted: "AWS commercial & GovCloud regions",
     },
 ];
 
-/// Validates a forge hostname (optional `:port`), rejecting paths, credentials,
-/// control characters, leading hyphens, or traversal sequences.
+/// Validates a forge DNS hostname, rejecting IP literals, `localhost` / `.local`,
+/// arbitrary non-443 ports, paths, credentials, control characters, leading
+/// hyphens, or traversal sequences.
 #[must_use]
 pub fn valid_forge_host(raw: &str) -> bool {
     let host = raw.trim();
-    if host.is_empty() || host.len() > 253 {
+    if host.is_empty() || host.len() > 253 || host.contains("..") {
         return false;
     }
-    if host.contains("..") {
-        return false;
-    }
-    let (hostname, port) = match host.rsplit_once(':') {
+    let hostname = match host.rsplit_once(':') {
         Some((h, p)) => {
-            if p.is_empty() || p.len() > 5 || !p.bytes().all(|b| b.is_ascii_digit()) {
+            if p != "443" {
                 return false;
             }
-            if p.parse::<u16>().ok().filter(|n| *n > 0).is_none() {
-                return false;
-            }
-            (h, Some(p))
+            h
         }
-        None => (host, None),
+        None => host,
     };
-    let _ = port;
-    if hostname.is_empty() || hostname.starts_with(['.', '-']) || hostname.ends_with(['.', '-']) {
+    if hostname.is_empty()
+        || hostname.starts_with(['.', '-'])
+        || hostname.ends_with(['.', '-'])
+        || !hostname.contains('.')
+    {
         return false;
     }
-    // Must contain at least one dot (or be `localhost` for tests/local instances).
-    if !hostname.contains('.') && !hostname.eq_ignore_ascii_case("localhost") {
+    let lower = hostname.to_ascii_lowercase();
+    if lower == "localhost"
+        || lower.ends_with(".localhost")
+        || lower.ends_with(".local")
+        || lower.ends_with(".internal")
+        || lower.parse::<std::net::IpAddr>().is_ok()
+    {
         return false;
     }
-    hostname
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+    if lower
+        .split('.')
+        .all(|label| !label.is_empty() && label.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return false;
+    }
+    lower.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    })
+}
+
+fn valid_aws_region(raw: &str) -> bool {
+    raw.len() >= 4
+        && raw.len() <= 32
+        && raw.contains('-')
+        && !raw.starts_with('-')
+        && !raw.ends_with('-')
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
 fn valid_segment(seg: &str) -> bool {
@@ -302,7 +328,15 @@ pub fn canonical_change_request_url(
     match forge {
         ForgeKind::GitHub => format!("https://{host}/{repo_lc}/pull/{number}"),
         ForgeKind::GitLab => format!("https://{host}/{repo_lc}/-/merge_requests/{number}"),
-        ForgeKind::Bitbucket => format!("https://{host}/{repo_lc}/pull-requests/{number}"),
+        ForgeKind::Bitbucket => {
+            if host == "bitbucket.org" {
+                format!("https://{host}/{repo_lc}/pull-requests/{number}")
+            } else if let Some((project, name)) = repo_lc.split_once('/') {
+                format!("https://{host}/projects/{project}/repos/{name}/pull-requests/{number}")
+            } else {
+                format!("https://{host}/{repo_lc}/pull-requests/{number}")
+            }
+        }
         ForgeKind::Forgejo => format!("https://{host}/{repo_lc}/pulls/{number}"),
         ForgeKind::AzureDevOps => {
             let mut parts = repo_lc.splitn(3, '/');
@@ -421,57 +455,56 @@ pub fn parse_change_request_url(
         && segments[1] == "codecommit"
         && segments[2] == "repositories"
         && segments[4] == "pull-requests"
+        && let Some(number) = parse_positive_u64(segments[5])
     {
-        if let Some(number) = parse_positive_u64(segments[5]) {
-            let repo_name = segments[3].to_ascii_lowercase();
-            let region_from_host = host.strip_suffix(".console.aws.amazon.com");
-            let region_from_query = query.and_then(|q| {
-                q.split('&')
-                    .find_map(|pair| pair.strip_prefix("region="))
-                    .map(str::to_ascii_lowercase)
+        let repo_name = segments[3].to_ascii_lowercase();
+        let region_from_host = host.strip_suffix(".console.aws.amazon.com");
+        let region_from_query = query.and_then(|q| {
+            q.split('&')
+                .find_map(|pair| pair.strip_prefix("region="))
+                .map(str::to_ascii_lowercase)
+        });
+        let region = region_from_host.map(str::to_owned).or(region_from_query);
+        let (norm_host, repo) = match region {
+            Some(r) if valid_aws_region(&r) => (
+                format!("{r}.console.aws.amazon.com"),
+                format!("{r}/{repo_name}"),
+            ),
+            Some(_) => return Err(format!("invalid AWS region in CodeCommit URL `{raw}`")),
+            None => (host.clone(), repo_name),
+        };
+        if valid_forge_repo(ForgeKind::CodeCommit, &repo) {
+            let url =
+                canonical_change_request_url(ForgeKind::CodeCommit, &norm_host, &repo, number);
+            return Ok(ParsedChangeRequest {
+                forge: ForgeKind::CodeCommit,
+                host: norm_host,
+                repo,
+                number,
+                url,
             });
-            let region = region_from_host.map(str::to_owned).or(region_from_query);
-            let (norm_host, repo) = match region {
-                Some(r) if valid_segment(&r) => (
-                    format!("{r}.console.aws.amazon.com"),
-                    format!("{r}/{repo_name}"),
-                ),
-                _ => (host.clone(), repo_name),
-            };
-            if valid_forge_repo(ForgeKind::CodeCommit, &repo) {
-                let url =
-                    canonical_change_request_url(ForgeKind::CodeCommit, &norm_host, &repo, number);
-                return Ok(ParsedChangeRequest {
-                    forge: ForgeKind::CodeCommit,
-                    host: norm_host,
-                    repo,
-                    number,
-                    url,
-                });
-            }
         }
-        return Err(format!("invalid AWS CodeCommit pull request URL `{raw}`"));
     }
 
     // 2. Azure DevOps:
     //    https://dev.azure.com/<org>/<project>/_git/<repo>/pullrequest/<n>
     //    https://<org>.visualstudio.com/<project>/_git/<repo>/pullrequest/<n>
-    if let Some(git_idx) = segments.iter().position(|s| *s == "_git") {
-        if segments.len() >= git_idx + 4
-            && segments[git_idx + 2].eq_ignore_ascii_case("pullrequest")
-            && let Some(number) = parse_positive_u64(segments[git_idx + 3])
+    if let Some(git_idx) = segments.iter().position(|s| *s == "_git")
+        && segments.len() >= git_idx + 4
+        && segments[git_idx + 2].eq_ignore_ascii_case("pullrequest")
+        && let Some(number) = parse_positive_u64(segments[git_idx + 3])
+    {
+        let repo_name = segments[git_idx + 1];
+        let parsed_ado = if let Some(vs_org) = host.strip_suffix(".visualstudio.com")
+            && git_idx == 1
         {
-            let repo_name = segments[git_idx + 1];
-            let (norm_host, org, project) = if let Some(vs_org) =
-                host.strip_suffix(".visualstudio.com")
-                && git_idx == 1
-            {
-                ("dev.azure.com".to_owned(), vs_org, segments[0])
-            } else if git_idx == 2 {
-                (host.clone(), segments[0], segments[1])
-            } else {
-                return Err(format!("invalid Azure DevOps pull request URL `{raw}`"));
-            };
+            Some(("dev.azure.com".to_owned(), vs_org, segments[0]))
+        } else if git_idx == 2 {
+            Some((host.clone(), segments[0], segments[1]))
+        } else {
+            None
+        };
+        if let Some((norm_host, org, project)) = parsed_ado {
             let repo = format!("{org}/{project}/{repo_name}").to_ascii_lowercase();
             if valid_forge_repo(ForgeKind::AzureDevOps, &repo) {
                 let url =
@@ -485,13 +518,12 @@ pub fn parse_change_request_url(
                 });
             }
         }
-        return Err(format!("invalid Azure DevOps pull request URL `{raw}`"));
     }
 
     // 3. GitLab:
     //    https://<host>/<group>[/<subgroup>...]/<project>/-/merge_requests/<n>
     //    or legacy https://<host>/<group>[/<subgroup>...]/<project>/merge_requests/<n>
-    if let Some(mr_idx) = segments.iter().position(|s| *s == "merge_requests") {
+    if let Some(mr_idx) = segments.iter().rposition(|s| *s == "merge_requests") {
         let repo_end = if mr_idx > 0 && segments[mr_idx - 1] == "-" {
             mr_idx - 1
         } else {
@@ -513,31 +545,31 @@ pub fn parse_change_request_url(
                 });
             }
         }
-        return Err(format!("invalid GitLab merge request URL `{raw}`"));
     }
 
     // 4. SourceHut (sr.ht):
     //    https://lists.sr.ht/~<owner>/<list>/patches/<n>
-    if segments.len() >= 4 && segments[0].starts_with('~') && segments[2] == "patches" {
-        if let Some(number) = parse_positive_u64(segments[3]) {
-            let repo = format!("{}/{}", segments[0], segments[1]).to_ascii_lowercase();
-            if valid_forge_repo(ForgeKind::SourceHut, &repo) {
-                let url = canonical_change_request_url(ForgeKind::SourceHut, &host, &repo, number);
-                return Ok(ParsedChangeRequest {
-                    forge: ForgeKind::SourceHut,
-                    host,
-                    repo,
-                    number,
-                    url,
-                });
-            }
+    if segments.len() >= 4
+        && segments[0].starts_with('~')
+        && segments[2] == "patches"
+        && let Some(number) = parse_positive_u64(segments[3])
+    {
+        let repo = format!("{}/{}", segments[0], segments[1]).to_ascii_lowercase();
+        if valid_forge_repo(ForgeKind::SourceHut, &repo) {
+            let url = canonical_change_request_url(ForgeKind::SourceHut, &host, &repo, number);
+            return Ok(ParsedChangeRequest {
+                forge: ForgeKind::SourceHut,
+                host,
+                repo,
+                number,
+                url,
+            });
         }
-        return Err(format!("invalid SourceHut patchset URL `{raw}`"));
     }
 
     // 5. Gerrit Code Review:
     //    https://<host>/c/<project>/+/<n>[/<patchset>]
-    //    or legacy https://<host>/c/<n> / https://<host>/#/c/<n>
+    //    or legacy https://<host>/c/<n>[/<patchset>] / https://<host>/#/c/<n>
     if segments.first().copied() == Some("c") {
         if let Some(plus_idx) = segments.iter().position(|s| *s == "+") {
             if plus_idx >= 2
@@ -556,8 +588,8 @@ pub fn parse_change_request_url(
                     });
                 }
             }
-            return Err(format!("invalid Gerrit change URL `{raw}`"));
-        } else if segments.len() >= 2
+        } else if (segments.len() == 2
+            || (segments.len() == 3 && parse_positive_u64(segments[2]).is_some()))
             && let Some(number) = parse_positive_u64(segments[1])
         {
             let repo = "change".to_owned();
@@ -593,96 +625,104 @@ pub fn parse_change_request_url(
 
     // 6. Tangled (ATProto git forge):
     //    https://tangled.org/@<handle>/<repo>/pulls/<n>
-    if segments.len() >= 4 && segments[0].starts_with('@') && segments[2] == "pulls" {
-        if let Some(number) = parse_positive_u64(segments[3]) {
-            let repo = format!("{}/{}", segments[0], segments[1]).to_ascii_lowercase();
-            if valid_forge_repo(ForgeKind::Tangled, &repo) {
-                let url = canonical_change_request_url(ForgeKind::Tangled, &host, &repo, number);
-                return Ok(ParsedChangeRequest {
-                    forge: ForgeKind::Tangled,
-                    host,
-                    repo,
-                    number,
-                    url,
-                });
-            }
+    if segments.len() >= 4
+        && segments[0].starts_with('@')
+        && segments[2] == "pulls"
+        && let Some(number) = parse_positive_u64(segments[3])
+    {
+        let repo = format!("{}/{}", segments[0], segments[1]).to_ascii_lowercase();
+        if valid_forge_repo(ForgeKind::Tangled, &repo) {
+            let url = canonical_change_request_url(ForgeKind::Tangled, &host, &repo, number);
+            return Ok(ParsedChangeRequest {
+                forge: ForgeKind::Tangled,
+                host,
+                repo,
+                number,
+                url,
+            });
         }
-        return Err(format!("invalid Tangled pull request URL `{raw}`"));
     }
 
     // 7. Bitbucket:
     //    Cloud: https://bitbucket.org/<workspace>/<repo>/pull-requests/<n>
     //    Data Center: https://<host>/projects/<project>/repos/<repo>/pull-requests/<n>
-    if let Some(pr_idx) = segments.iter().position(|s| *s == "pull-requests") {
-        if segments.len() > pr_idx + 1
-            && let Some(number) = parse_positive_u64(segments[pr_idx + 1])
+    if let Some(pr_idx) = segments.iter().rposition(|s| *s == "pull-requests")
+        && segments.len() > pr_idx + 1
+        && let Some(number) = parse_positive_u64(segments[pr_idx + 1])
+    {
+        let repo = if pr_idx == 2 {
+            Some(format!("{}/{}", segments[0], segments[1]).to_ascii_lowercase())
+        } else if pr_idx == 4 && segments[0] == "projects" && segments[2] == "repos" {
+            Some(format!("{}/{}", segments[1], segments[3]).to_ascii_lowercase())
+        } else {
+            None
+        };
+        if let Some(repo) = repo
+            && valid_forge_repo(ForgeKind::Bitbucket, &repo)
         {
-            let repo = if pr_idx == 2 {
-                format!("{}/{}", segments[0], segments[1]).to_ascii_lowercase()
-            } else if pr_idx == 4 && segments[0] == "projects" && segments[2] == "repos" {
-                format!("{}/{}", segments[1], segments[3]).to_ascii_lowercase()
-            } else {
-                return Err(format!("invalid Bitbucket pull request URL `{raw}`"));
-            };
-            if valid_forge_repo(ForgeKind::Bitbucket, &repo) {
-                let url = canonical_change_request_url(ForgeKind::Bitbucket, &host, &repo, number);
-                return Ok(ParsedChangeRequest {
-                    forge: ForgeKind::Bitbucket,
-                    host,
-                    repo,
-                    number,
-                    url,
-                });
-            }
+            let url = canonical_change_request_url(ForgeKind::Bitbucket, &host, &repo, number);
+            return Ok(ParsedChangeRequest {
+                forge: ForgeKind::Bitbucket,
+                host,
+                repo,
+                number,
+                url,
+            });
         }
-        return Err(format!("invalid Bitbucket pull request URL `{raw}`"));
     }
 
     // 8. Forgejo / Gitea / Codeberg:
     //    https://<host>/<owner>/<repo>/pulls/<n>
-    if segments.len() >= 4 && segments[2] == "pulls" {
-        if let Some(number) = parse_positive_u64(segments[3]) {
-            let repo = format!("{}/{}", segments[0], segments[1]).to_ascii_lowercase();
-            if valid_forge_repo(ForgeKind::Forgejo, &repo) {
-                let url = canonical_change_request_url(ForgeKind::Forgejo, &host, &repo, number);
-                return Ok(ParsedChangeRequest {
-                    forge: ForgeKind::Forgejo,
-                    host,
-                    repo,
-                    number,
-                    url,
-                });
-            }
+    if segments.len() >= 4
+        && segments[2] == "pulls"
+        && let Some(number) = parse_positive_u64(segments[3])
+    {
+        let repo = format!("{}/{}", segments[0], segments[1]).to_ascii_lowercase();
+        if valid_forge_repo(ForgeKind::Forgejo, &repo) {
+            let url = canonical_change_request_url(ForgeKind::Forgejo, &host, &repo, number);
+            return Ok(ParsedChangeRequest {
+                forge: ForgeKind::Forgejo,
+                host,
+                repo,
+                number,
+                url,
+            });
         }
-        return Err(format!("invalid Forgejo/Gitea pull request URL `{raw}`"));
     }
 
     // 9. GitHub / GitHub Enterprise:
     //    https://<host>/<owner>/<repo>/pull/<n>
-    if segments.len() >= 4 && segments[2] == "pull" {
-        if let Some(number) = parse_positive_u64(segments[3]) {
-            let repo = format!("{}/{}", segments[0], segments[1]).to_ascii_lowercase();
-            let forge = match forge_hint {
-                Some(ForgeKind::GitHub) | None => ForgeKind::GitHub,
-                Some(other) => other,
-            };
-            if forge == ForgeKind::GitHub && valid_forge_repo(ForgeKind::GitHub, &repo) {
-                let url = canonical_change_request_url(ForgeKind::GitHub, &host, &repo, number);
-                return Ok(ParsedChangeRequest {
-                    forge: ForgeKind::GitHub,
-                    host,
-                    repo,
-                    number,
-                    url,
-                });
-            }
+    if segments.len() >= 4
+        && segments[2] == "pull"
+        && let Some(number) = parse_positive_u64(segments[3])
+    {
+        let repo = format!("{}/{}", segments[0], segments[1]).to_ascii_lowercase();
+        let forge = match forge_hint {
+            Some(ForgeKind::GitHub) | None => ForgeKind::GitHub,
+            Some(other) => other,
+        };
+        if forge == ForgeKind::GitHub && valid_forge_repo(ForgeKind::GitHub, &repo) {
+            let url = canonical_change_request_url(ForgeKind::GitHub, &host, &repo, number);
+            return Ok(ParsedChangeRequest {
+                forge: ForgeKind::GitHub,
+                host,
+                repo,
+                number,
+                url,
+            });
         }
-        return Err(format!("invalid GitHub pull request URL `{raw}`"));
     }
 
     // 10. Phabricator / Phorge Differential:
-    //     https://<host>/D<n>
-    if segments.len() == 1
+    //     https://<host>/D<n> (only on Phabricator or unrecognized self-hosted hosts,
+    //     so unrelated hosts like github.com/D123 are not misclassified).
+    let phab_host_ok = forge_hint == Some(ForgeKind::Phabricator)
+        || matches!(
+            infer_forge_from_host(&host),
+            None | Some(ForgeKind::Phabricator)
+        );
+    if phab_host_ok
+        && segments.len() == 1
         && let Some(num_part) = segments[0]
             .strip_prefix('D')
             .or_else(|| segments[0].strip_prefix('d'))
@@ -789,11 +829,13 @@ pub fn parse_change_request_target(
 pub fn parse_git_remote(remote: &str) -> Option<(ForgeKind, String, String)> {
     let trimmed = remote.trim();
     let (host, path) = if let Some(rest) = trimmed.strip_prefix("https://") {
-        let rest = rest.split_once('@').map_or(rest, |(_, after)| after);
-        rest.split_once('/')?
+        let (authority, path) = rest.split_once('/')?;
+        let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+        (host, path)
     } else if let Some(rest) = trimmed.strip_prefix("ssh://") {
-        let rest = rest.split_once('@').map_or(rest, |(_, after)| after);
-        rest.split_once('/')?
+        let (authority, path) = rest.split_once('/')?;
+        let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+        (host, path)
     } else if let Some((_, after_at)) = trimmed.split_once('@') {
         after_at.split_once(':')?
     } else {
@@ -1097,13 +1139,40 @@ mod tests {
             "https://tangled.org/@alice.bsky.social/app/pulls/4"
         );
 
+        assert_eq!(
+            parse_git_remote("https://tangled.org/@alice.bsky.social/vapor.git"),
+            Some((
+                ForgeKind::Tangled,
+                "tangled.org".into(),
+                "@alice.bsky.social/vapor".into()
+            ))
+        );
+        // Ambiguous repo/org names must not be shadowed by Gerrit/GitLab/Phabricator rules.
+        let gh_c = parse_change_request_url("https://github.com/c/123/pull/4", None).unwrap();
+        assert_eq!(gh_c.forge, ForgeKind::GitHub);
+        assert_eq!(gh_c.repo, "c/123");
+        assert_eq!(gh_c.number, 4);
+
+        let gh_mr =
+            parse_change_request_url("https://github.com/myorg/merge_requests/pull/5", None)
+                .unwrap();
+        assert_eq!(gh_mr.forge, ForgeKind::GitHub);
+        assert_eq!(gh_mr.repo, "myorg/merge_requests");
+        assert_eq!(gh_mr.number, 5);
+
         for bad in [
             "http://github.com/a/b/pull/1",
             "https://github.com/a/b/pull/0",
             "https://github.com/a/../pull/1",
             "https://-bad.example/a/b/pull/1",
+            "https://localhost/a/b/pull/1",
+            "https://127.0.0.1/a/b/pull/1",
+            "https://169.254.169.254/a/b/pull/1",
+            "https://github.com:8443/a/b/pull/1",
+            "https://github.com/D123",
             "https://github.com/a/b/issues/1",
             "https://gitlab.com/onlyone/-/merge_requests/1",
+            "https://console.aws.amazon.com/codesuite/codecommit/repositories/api/pull-requests/1?region=a..b",
         ] {
             assert!(
                 parse_change_request_url(bad, None).is_err(),

@@ -55,8 +55,28 @@ pub enum ShepherdEffect {
     },
 }
 
-fn short_sha(sha: &str) -> &str {
-    sha.get(..7).unwrap_or(sha)
+fn short_sha(sha: &str) -> String {
+    let clean: String = sha
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_'))
+        .take(12)
+        .collect();
+    if clean.is_empty() {
+        "unknown".to_owned()
+    } else if clean.len() > 7 && clean.bytes().all(|b| b.is_ascii_hexdigit()) {
+        clean[..7].to_owned()
+    } else {
+        clean
+    }
+}
+
+fn title_noun(forge: ForgeKind) -> String {
+    let noun = forge.request_noun();
+    let mut chars = noun.chars();
+    match chars.next() {
+        Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
+        None => "Pull request".to_owned(),
+    }
 }
 
 fn sanitize_github_login(raw: Option<&str>) -> String {
@@ -95,16 +115,32 @@ fn inspect_review_hint(record: &TrackedPrRecord) -> String {
                 )
             }
         }
-        ForgeKind::GitLab => format!("`glab mr view {} -R {} --comments`", record.pr, record.repo),
+        ForgeKind::GitLab => {
+            if record.forge_host.is_empty() || record.forge_host.eq_ignore_ascii_case("gitlab.com")
+            {
+                format!("`glab mr view {} -R {} --comments`", record.pr, record.repo)
+            } else {
+                format!(
+                    "`GITLAB_HOST={} glab mr view {} -R {} --comments` ({})",
+                    record.forge_host, record.pr, record.repo, record.url
+                )
+            }
+        }
         ForgeKind::AzureDevOps => format!("`az repos pr show --id {}` ({})", record.pr, record.url),
         ForgeKind::SourceHut => format!(
             "`hut lists patchset show -l {} {}` ({})",
             record.repo, record.pr, record.url
         ),
-        ForgeKind::CodeCommit => format!(
-            "`aws codecommit get-comments-for-pull-request --pull-request-id {}` ({})",
-            record.pr, record.url
-        ),
+        ForgeKind::CodeCommit => match record.repo.split_once('/') {
+            Some((region, _)) => format!(
+                "`aws codecommit --region {region} get-comments-for-pull-request --pull-request-id {}` ({})",
+                record.pr, record.url
+            ),
+            None => format!(
+                "`aws codecommit get-comments-for-pull-request --pull-request-id {}` ({})",
+                record.pr, record.url
+            ),
+        },
         ForgeKind::Bitbucket
         | ForgeKind::Forgejo
         | ForgeKind::Gerrit
@@ -203,8 +239,12 @@ pub fn evaluate_tracked_pr(
                 let key = format!("shepherd/{}/merged-followup", record.id);
                 record.last_notified_key = Some(key.clone());
                 let summary = format!(
-                    "Pull request {}#{} merged; trigger follow-up in {}: {}.",
-                    record.repo, record.pr, obligation.target_repo, obligation.goal
+                    "{} {}#{} merged; trigger follow-up in {}: {}.",
+                    title_noun(record.forge),
+                    record.repo,
+                    record.pr,
+                    obligation.target_repo,
+                    obligation.goal
                 );
                 effects.push(ShepherdEffect::TriggerFollowup {
                     repo: record.repo.clone(),
@@ -254,7 +294,8 @@ pub fn evaluate_tracked_pr(
         let sha_key = bounded_key_part(&record.head_sha, 40);
         let key = format!("shepherd/{}/conflict/{sha_key}", record.id);
         let summary = format!(
-            "Pull request {}#{} at commit {} has merge conflicts with its base branch.",
+            "{} {}#{} at commit {} has merge conflicts with its base branch.",
+            title_noun(record.forge),
             record.repo,
             record.pr,
             short_sha(&record.head_sha)
@@ -271,7 +312,8 @@ pub fn evaluate_tracked_pr(
         let sha_key = bounded_key_part(&record.head_sha, 40);
         let key = format!("shepherd/{}/checks/{sha_key}/{check_key}", record.id);
         let summary = format!(
-            "Check {check} failed on pull request {}#{} at commit {}.",
+            "Check {check} failed on {} {}#{} at commit {}.",
+            record.forge.request_noun(),
             record.repo,
             record.pr,
             short_sha(&record.head_sha)
@@ -311,8 +353,10 @@ pub fn evaluate_tracked_pr(
         let key = format!("shepherd/{}/stale/{day_bucket}", record.id);
         let age_hours = now_secs.saturating_sub(obs.updated_at_secs) / 3600;
         let summary = format!(
-            "Pull request {}#{} has had no updates for {age_hours} hours and needs triage against current main.",
-            record.repo, record.pr
+            "{} {}#{} has had no updates for {age_hours} hours and needs triage against current main.",
+            title_noun(record.forge),
+            record.repo,
+            record.pr
         );
         Some((
             TrackedPrAction::Stale,

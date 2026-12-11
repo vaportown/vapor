@@ -154,18 +154,27 @@ fn default_reply_mode() -> MessageDeliveryMode {
 
 /// Supported version-control / git forge platforms for pull request landing and shepherding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
 pub enum ForgeKind {
     #[default]
+    #[serde(rename = "github")]
     GitHub,
+    #[serde(rename = "gitlab")]
     GitLab,
+    #[serde(rename = "bitbucket")]
     Bitbucket,
+    #[serde(rename = "forgejo")]
     Forgejo,
+    #[serde(rename = "azure_devops")]
     AzureDevOps,
+    #[serde(rename = "sourcehut")]
     SourceHut,
+    #[serde(rename = "gerrit")]
     Gerrit,
+    #[serde(rename = "phabricator")]
     Phabricator,
+    #[serde(rename = "tangled")]
     Tangled,
+    #[serde(rename = "codecommit")]
     CodeCommit,
 }
 
@@ -429,4 +438,31 @@ pub struct SweepTrackedPrsResponse {
     pub followups_triggered: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub revivals: Vec<RevivalPacket>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn forge_kind_serde_wire_format_matches_as_str_and_parse() {
+        for forge in [
+            ForgeKind::GitHub,
+            ForgeKind::GitLab,
+            ForgeKind::Bitbucket,
+            ForgeKind::Forgejo,
+            ForgeKind::AzureDevOps,
+            ForgeKind::SourceHut,
+            ForgeKind::Gerrit,
+            ForgeKind::Phabricator,
+            ForgeKind::Tangled,
+            ForgeKind::CodeCommit,
+        ] {
+            let wire = serde_json::to_value(forge).unwrap();
+            assert_eq!(wire, serde_json::json!(forge.as_str()));
+            let back: ForgeKind = serde_json::from_value(wire).unwrap();
+            assert_eq!(back, forge);
+            assert_eq!(ForgeKind::parse(forge.as_str()), Some(forge));
+        }
+    }
 }
