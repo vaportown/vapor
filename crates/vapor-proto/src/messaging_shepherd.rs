@@ -152,6 +152,107 @@ fn default_reply_mode() -> MessageDeliveryMode {
     MessageDeliveryMode::BtwSideChat
 }
 
+/// Supported version-control / git forge platforms for pull request landing and shepherding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum ForgeKind {
+    #[default]
+    #[serde(rename = "github")]
+    GitHub,
+    #[serde(rename = "gitlab")]
+    GitLab,
+    #[serde(rename = "bitbucket")]
+    Bitbucket,
+    #[serde(rename = "forgejo")]
+    Forgejo,
+    #[serde(rename = "azure_devops")]
+    AzureDevOps,
+    #[serde(rename = "sourcehut")]
+    SourceHut,
+    #[serde(rename = "gerrit")]
+    Gerrit,
+    #[serde(rename = "phabricator")]
+    Phabricator,
+    #[serde(rename = "tangled")]
+    Tangled,
+    #[serde(rename = "codecommit")]
+    CodeCommit,
+}
+
+impl ForgeKind {
+    #[must_use]
+    pub const fn is_github(&self) -> bool {
+        matches!(self, Self::GitHub)
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::GitHub => "github",
+            Self::GitLab => "gitlab",
+            Self::Bitbucket => "bitbucket",
+            Self::Forgejo => "forgejo",
+            Self::AzureDevOps => "azure_devops",
+            Self::SourceHut => "sourcehut",
+            Self::Gerrit => "gerrit",
+            Self::Phabricator => "phabricator",
+            Self::Tangled => "tangled",
+            Self::CodeCommit => "codecommit",
+        }
+    }
+
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "github" | "gh" => Some(Self::GitHub),
+            "gitlab" | "gl" => Some(Self::GitLab),
+            "bitbucket" | "bb" => Some(Self::Bitbucket),
+            "forgejo" | "gitea" | "codeberg" | "gogs" => Some(Self::Forgejo),
+            "azure_devops" | "azure-devops" | "azure" | "ado" | "azdo" => Some(Self::AzureDevOps),
+            "sourcehut" | "sr.ht" | "src.ht" | "srht" | "source-hut" => Some(Self::SourceHut),
+            "gerrit" | "googlesource" => Some(Self::Gerrit),
+            "phabricator" | "phorge" | "differential" => Some(Self::Phabricator),
+            "tangled" | "tangled.org" | "tangled.sh" => Some(Self::Tangled),
+            "codecommit" | "aws_codecommit" | "aws-codecommit" | "aws" => Some(Self::CodeCommit),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn default_host(self) -> &'static str {
+        match self {
+            Self::GitHub => "github.com",
+            Self::GitLab => "gitlab.com",
+            Self::Bitbucket => "bitbucket.org",
+            Self::Forgejo => "codeberg.org",
+            Self::AzureDevOps => "dev.azure.com",
+            Self::SourceHut => "lists.sr.ht",
+            Self::Gerrit => "android-review.googlesource.com",
+            Self::Phabricator => "reviews.freebsd.org",
+            Self::Tangled => "tangled.org",
+            Self::CodeCommit => "console.aws.amazon.com",
+        }
+    }
+
+    /// Noun this forge uses for a change request (`merge request` on GitLab,
+    /// `patchset` on SourceHut, `change` on Gerrit, `revision` on Phabricator,
+    /// `pull request` elsewhere).
+    #[must_use]
+    pub const fn request_noun(self) -> &'static str {
+        match self {
+            Self::GitLab => "merge request",
+            Self::SourceHut => "patchset",
+            Self::Gerrit => "change",
+            Self::Phabricator => "revision",
+            Self::GitHub
+            | Self::Bitbucket
+            | Self::Forgejo
+            | Self::AzureDevOps
+            | Self::Tangled
+            | Self::CodeCommit => "pull request",
+        }
+    }
+}
+
 /// Whether a tracked pull request lives in an owned organization or an external upstream repository.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -242,6 +343,10 @@ pub struct PrFollowupObligation {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrackedPrRecord {
     pub id: String,
+    #[serde(default, skip_serializing_if = "ForgeKind::is_github")]
+    pub forge: ForgeKind,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub forge_host: String,
     pub repo: String,
     pub pr: u64,
     pub url: String,
@@ -273,6 +378,10 @@ pub struct TrackedPrRecord {
 /// Request payload for `POST /v1/prs/track`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RegisterTrackedPrRequest {
+    #[serde(default, skip_serializing_if = "ForgeKind::is_github")]
+    pub forge: ForgeKind,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub forge_host: String,
     pub repo: String,
     pub pr: u64,
     #[serde(default)]
@@ -291,6 +400,8 @@ pub struct RegisterTrackedPrRequest {
 pub struct RevivalPacket {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub event_key: String,
+    #[serde(default, skip_serializing_if = "ForgeKind::is_github")]
+    pub forge: ForgeKind,
     pub repo: String,
     pub pr: u64,
     pub url: String,
@@ -305,6 +416,10 @@ pub struct RevivalPacket {
 /// Request payload for `POST /v1/prs/sweep`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct SweepTrackedPrsRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forge: Option<ForgeKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forge_host: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub discover_owner: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -323,4 +438,31 @@ pub struct SweepTrackedPrsResponse {
     pub followups_triggered: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub revivals: Vec<RevivalPacket>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn forge_kind_serde_wire_format_matches_as_str_and_parse() {
+        for forge in [
+            ForgeKind::GitHub,
+            ForgeKind::GitLab,
+            ForgeKind::Bitbucket,
+            ForgeKind::Forgejo,
+            ForgeKind::AzureDevOps,
+            ForgeKind::SourceHut,
+            ForgeKind::Gerrit,
+            ForgeKind::Phabricator,
+            ForgeKind::Tangled,
+            ForgeKind::CodeCommit,
+        ] {
+            let wire = serde_json::to_value(forge).unwrap();
+            assert_eq!(wire, serde_json::json!(forge.as_str()));
+            let back: ForgeKind = serde_json::from_value(wire).unwrap();
+            assert_eq!(back, forge);
+            assert_eq!(ForgeKind::parse(forge.as_str()), Some(forge));
+        }
+    }
 }
