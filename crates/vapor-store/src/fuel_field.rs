@@ -29,7 +29,7 @@ pub struct FieldFuelSelection {
     pub surface: QuoteSurface,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct FuelPreview {
     pub request_id: String,
@@ -46,7 +46,7 @@ pub enum FieldFuelState {
     Unavailable,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FieldFuelItem {
     #[serde(flatten)]
     pub selection: FieldFuelSelection,
@@ -54,7 +54,7 @@ pub struct FieldFuelItem {
     pub end_secs: u64,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct FieldFuelPage {
     pub items: Vec<FieldFuelItem>,
@@ -87,7 +87,7 @@ pub struct SaveFieldFuel {
     pub receipt: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FieldFuelStatus {
     pub state: FieldFuelState,

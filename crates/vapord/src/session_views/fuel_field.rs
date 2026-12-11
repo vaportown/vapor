@@ -1,9 +1,7 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-use super::{
-    DaemonState, Error, Json, RawValue, Response, Router, State, StatusCode, Uri, decode, reply,
-};
+use super::{DaemonState, Error, Json, RawValue, Response, Router, State, StatusCode, Uri, decode};
 use axum::{extract::DefaultBodyLimit, response::IntoResponse, routing::post};
 use vapor_store::fuel_field::*;
 
@@ -38,8 +36,11 @@ async fn action(
                     return Err(StatusCode::UNPROCESSABLE_ENTITY);
                 }
                 let db = database(&s.source.host_id)?;
-                reply(
-                    state.with_forum_quote_check(|check| db.prepare_field_fuel(s, check)),
+                current_answer(
+                    || {
+                        state
+                            .with_forum_quote_check(|check| db.prepare_field_fuel(s.clone(), check))
+                    },
                     StatusCode::CONFLICT,
                 )
             }
@@ -49,8 +50,8 @@ async fn action(
                     return Err(StatusCode::UNPROCESSABLE_ENTITY);
                 }
                 let db = database(&s.host_id)?;
-                reply(
-                    state.with_forum_quote_check(|check| db.search_field_fuel(&s, check)),
+                current_answer(
+                    || state.with_forum_quote_check(|check| db.search_field_fuel(&s, check)),
                     StatusCode::NOT_FOUND,
                 )
             }
@@ -65,7 +66,12 @@ async fn action(
                         db.field_fuel_state(&s.host_id, &s.request_id, Some(&s.receipt), check)
                     })
                     .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-                if status != FieldFuelState::Saved {
+                let current = state
+                    .with_forum_quote_check(|check| {
+                        db.field_fuel_state(&s.host_id, &s.request_id, None, check)
+                    })
+                    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+                if status != FieldFuelState::Saved || current != status {
                     return Err(StatusCode::CONFLICT);
                 }
                 Ok(Json(FieldFuelStatus { state: status }).into_response())
@@ -76,26 +82,64 @@ async fn action(
                     return Err(StatusCode::UNPROCESSABLE_ENTITY);
                 }
                 let db = database(&s.host_id)?;
-                let status = if op == "status" {
-                    state
-                        .with_forum_quote_check(|check| {
-                            db.field_fuel_state(&s.host_id, &s.request_id, None, check)
-                        })
-                        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
-                } else {
-                    if !db
-                        .forget_field_fuel(&s.host_id, &s.request_id)
-                        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
-                    {
-                        return Err(StatusCode::NOT_FOUND);
-                    }
-                    FieldFuelState::Unavailable
-                };
-                Ok(Json(FieldFuelStatus { state: status }).into_response())
+                if op == "status" {
+                    return current_answer(
+                        || {
+                            state.with_forum_quote_check(|check| {
+                                db.field_fuel_state(&s.host_id, &s.request_id, None, check)
+                                    .map(|state| Some(FieldFuelStatus { state }))
+                            })
+                        },
+                        StatusCode::NOT_FOUND,
+                    );
+                }
+                if !db
+                    .forget_field_fuel(&s.host_id, &s.request_id)
+                    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+                {
+                    return Err(StatusCode::NOT_FOUND);
+                }
+                Ok(Json(FieldFuelStatus {
+                    state: FieldFuelState::Unavailable,
+                })
+                .into_response())
             }
             _ => Err(StatusCode::NOT_FOUND),
         }
     })
     .await
     .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+}
+
+// Each call reopens the policy and a fresh store snapshot. Return only the
+// corroborated current representation; a declined handoff carries no data.
+fn current_answer<T: serde::Serialize + PartialEq>(
+    mut read: impl FnMut() -> Result<Option<T>, String>,
+    missing: Error,
+) -> Result<Response, Error> {
+    let first = read()
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+        .ok_or(missing)?;
+    let current = read()
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+        .ok_or(StatusCode::CONFLICT)?;
+    if first != current {
+        return Err(StatusCode::CONFLICT);
+    }
+    Ok(Json(current).into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_withdrawal_before_handoff_discards_the_original_preview_or_page() {
+        let mut observations = [Some("private amount"), None].into_iter();
+        let result = current_answer(|| Ok(observations.next().unwrap()), StatusCode::NOT_FOUND);
+        assert!(matches!(result, Err(StatusCode::CONFLICT)));
+        let mut observations = [Some("prior revision"), Some("new revision")].into_iter();
+        let result = current_answer(|| Ok(observations.next().unwrap()), StatusCode::NOT_FOUND);
+        assert!(matches!(result, Err(StatusCode::CONFLICT)));
+    }
 }
