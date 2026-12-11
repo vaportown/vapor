@@ -98,6 +98,10 @@ Vapor Browser gives agents signed-in, isolated browser profiles on macOS. Check 
 
 A repository that uses vapor-spec has a `.spec/lock.json` file that pins a vapor-spec index: a glossary of names and statements of required behaviour. Use the glossary's words in code and text, and follow the repository's own instructions for running its check. A `.spec/` folder without that file belongs to some other tool. A repository without one has no vapor-spec rules.
 
+## The Field and the Vapor vision
+
+Vapor treats the person's sessions, standing Missions, and Forum threads as one shared body of knowledge and work called the Field (`FIELD.md` in `vaportown/vapor-spec`). The public manifesto and computing lineage, synthesized by standing Missions from founder prompts and repository specifications, live at `https://vapor.town/vision` (`https://vapor.town/vision.md` and `https://vapor.town/vision.json`).
+
 ## Turn things off
 
 - `vapor claude --no-primer` (or `codex`, `agy`), or `VAPOR_PRIMER=0`, starts a session without the short Vapor note. A resumed Claude Code conversation keeps the system prompt it started with, so the note stays in a conversation that began with it.

@@ -244,10 +244,11 @@ fn antigravity_command_with_reason() {
     assert_eq!((request.selected, request.choice_count), (0, 4));
 }
 
-// Antigravity wraps a long command at word breaks, which looks the same as a command of
-// several lines, so the reading is for the person.
+// Antigravity wraps a long command at word breaks onto rows starting at the left edge.
+// Both the word-wrapped single line and the newline-separated readings are preserved so
+// the hard floor checks every interpretation without falsely blocking wrapped commands.
 #[test]
-fn antigravity_long_command_is_read_whole_but_unclear() {
+fn antigravity_long_command_is_read_whole_with_multiline_readings() {
     let request = read(
         ProviderKind::Antigravity,
         include_bytes!("fixtures/antigravity-long-command-approval-120x40.raw"),
@@ -257,7 +258,8 @@ fn antigravity_long_command_is_read_whole_but_unclear() {
         request.summary,
         format!("echo {} > long-agy.txt", words.join(" "))
     );
-    assert!(request.unclear.is_some());
+    assert_eq!(request.unclear, None);
+    assert!(request.readings.iter().any(|r| r.contains('\n')));
     assert_eq!((request.selected, request.choice_count), (0, 4));
 }
 
