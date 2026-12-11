@@ -640,8 +640,10 @@ with tempfile.TemporaryDirectory(prefix="vapor-agy-login-") as d:
     try:
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 100, 0, 0))
         child = subprocess.Popen([binary, "--settings", settings], cwd=d, env=env, stdin=slave, stdout=slave, stderr=slave, start_new_session=True)
-        with open(pid_file, "w") as pf:
+        pid_tmp = pid_file + ".part"
+        with open(pid_tmp, "w") as pf:
             pf.write(str(child.pid))
+        os.replace(pid_tmp, pid_file)
         os.close(slave); slave = None
         buf = ""
         url_re = re.compile(r"https://accounts\.google\.com/[^\s\x1b\"'<>]+")
@@ -777,13 +779,13 @@ impl AgyLoginProcess for CliAgyLogin {
 
 impl Drop for CliAgyLogin {
     fn drop(&mut self) {
-        if let Ok(raw_pid) = fs::read_to_string(&self.pid_file)
-            && let Ok(agy_pid) = raw_pid.trim().parse::<u32>()
-        {
-            let _ = vapor_os::process::kill_group(agy_pid);
-        }
         if let Some(mut child) = self.child.take() {
             if self.exited.is_none() && matches!(child.try_wait(), Ok(None)) {
+                if let Ok(raw_pid) = fs::read_to_string(&self.pid_file)
+                    && let Ok(agy_pid) = raw_pid.trim().parse::<u32>()
+                {
+                    let _ = vapor_os::process::kill_group(agy_pid);
+                }
                 let _ = vapor_os::process::kill_group(child.id());
                 let _ = child.kill();
             }

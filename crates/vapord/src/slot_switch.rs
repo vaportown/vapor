@@ -656,7 +656,11 @@ impl DaemonState {
                     changed.push(prev_row);
                 }
                 if let Some(mut target_row) = ledger.get_account(&target.id).cloned() {
-                    let restore_target_state = if !signed_out && previous_id.is_none() {
+                    let restore_target_state = if !signed_out
+                        && previous_snapshot
+                            .as_ref()
+                            .is_some_and(|prev| prev.id == target.id)
+                    {
                         ExclusiveSlotState::Active
                     } else {
                         ExclusiveSlotState::Parked
