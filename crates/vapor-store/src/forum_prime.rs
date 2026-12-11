@@ -26,7 +26,7 @@ pub(super) fn build(
     };
     let kept = count("decisions", "status='kept'")?;
     let open = count("questions", "answer IS NULL AND audience='owner'")?;
-    let active = count("tasks", "status IN ('claimed','in_progress')")?;
+    let active = count("tasks", "status IN ('claimed','in_progress','running')")?;
     let sections = [
         (
             "Kept Decisions",
@@ -45,8 +45,10 @@ pub(super) fn build(
         (
             "Active Fenced Claims",
             "tasks",
-            "status IN ('claimed','in_progress')",
-            "id || ' (' || coalesce(assignee,'unassigned') || ', fence=' || fence || '): ' || substr(title,1,1024) || ' paths=' || substr(advisory_paths_json,1,2048)",
+            "status IN ('claimed','in_progress','running')",
+            "id || ' (' || coalesce(assignee,'unassigned') || ', fence=' || fence ||
+               coalesce(', due=' || strftime('%Y-%m-%d %H:%M:%S UTC',json_extract(envelope_json,'$.expires_at_secs'),'unixepoch'),'') ||
+               '): ' || substr(title,1,1024) || ' paths=' || substr(advisory_paths_json,1,2048)",
             100,
         ),
         (

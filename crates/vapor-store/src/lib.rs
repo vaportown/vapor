@@ -173,6 +173,7 @@ fn migrate(conn: &SqliteConn) -> Result<bool, String> {
     conn.exec_batch(SCHEMA_SQL)?;
     migrate_forum_clocks(conn)?;
     conn.exec_batch(include_str!("forum_quotes.sql"))?;
+    conn.exec_batch(include_str!("forum_claims/receipts.sql"))?;
     conn.exec_batch(include_str!("session_views.sql"))?;
     conn.exec_batch(include_str!("missions.sql"))?;
     missions::migrate_price_basis(conn)?;
@@ -1779,13 +1780,13 @@ impl VaporStore {
 
         let task_rows = if filter_all {
             guard.conn.query(
-                "SELECT id, project, title, status, assignee, fence, advisory_paths_json, updated_at_secs, json_extract(envelope_json,'$.depends_on')
+                "SELECT id, project, title, status, assignee, fence, advisory_paths_json, updated_at_secs, json_extract(envelope_json,'$.depends_on'), json_extract(envelope_json,'$.expires_at_secs')
                  FROM plugin_forum__tasks ORDER BY updated_at_secs DESC LIMIT 100",
                 &[],
             )?
         } else {
             guard.conn.query(
-                "SELECT id, project, title, status, assignee, fence, advisory_paths_json, updated_at_secs, json_extract(envelope_json,'$.depends_on')
+                "SELECT id, project, title, status, assignee, fence, advisory_paths_json, updated_at_secs, json_extract(envelope_json,'$.depends_on'), json_extract(envelope_json,'$.expires_at_secs')
                  FROM plugin_forum__tasks WHERE project = ?1 ORDER BY updated_at_secs DESC LIMIT 100",
                 &[SqlVal::from(project)],
             )?
@@ -1815,6 +1816,7 @@ impl VaporStore {
                 fence: r.get_i64(5),
                 advisory_paths,
                 depends_on: deps,
+                expires_at_secs: r.0[9].as_i64().and_then(|n| n.try_into().ok()),
                 updated_at_secs: r.get_u64(7),
             });
         }
@@ -2370,6 +2372,36 @@ fn apply_change(
     ch: &SyncChange,
     report: &mut ApplySyncReport,
 ) -> Result<(), String> {
+    let authority = (ch.namespace == "plugin:forum" && ch.table == "tasks")
+        .then(|| vapor_proto::forum_claim::authority(&ch.pk))
+        .flatten();
+    let mut timed_claim = false;
+    if let Some(owner) = authority {
+        let projected =
+            ch.envelope.get("claim_protocol").and_then(Value::as_str) == Some("host-v1");
+        let local_scheme = forum_claims::timed_scheme(conn, &ch.pk)?;
+        // Only the host may allocate its reserved IDs. Preexisting free-form
+        // claims keep their original protocol, even when their name matches.
+        if local_scheme.is_none() && (owner == device || !projected) {
+            report.skipped_stale_fields += 1;
+            return Ok(());
+        }
+        timed_claim = projected || local_scheme == Some(true);
+        // A timed projection is one whole revision, and cannot change the owner's
+        // state or take over a historical free-form ID with the same spelling.
+        if timed_claim
+            && (owner == device
+                || !projected
+                || local_scheme == Some(false)
+                || ch.op != "upsert"
+                || ch.hlc.parse_parts().map(|(_, _, origin)| origin) != Some(owner)
+                || ch.fence <= 0
+                || ch.envelope.get("fence").and_then(Value::as_i64) != Some(ch.fence))
+        {
+            report.skipped_stale_fields += 1;
+            return Ok(());
+        }
+    }
     let mut hydrated;
     let ch = if ch
         .envelope
@@ -2493,7 +2525,7 @@ fn apply_change(
         return Ok(());
     }
     let merged;
-    let ch = if known_forum && ch.op == "upsert" && ch.table != "posts" {
+    let ch = if known_forum && ch.op == "upsert" && ch.table != "posts" && !timed_claim {
         merged = forum_merge::merge(conn, ch)?;
         &merged
     } else {
@@ -2510,7 +2542,7 @@ fn apply_change(
             apply_remote_forum_post(conn, fts5_enabled, ch, report)?;
         }
         ("plugin:forum", "tasks") => {
-            apply_remote_forum_task(conn, ch, report)?;
+            apply_remote_forum_task(conn, ch, report, timed_claim)?;
         }
         ("plugin:forum", "questions") => {
             apply_remote_forum_question(conn, fts5_enabled, ch, report)?;
@@ -2924,6 +2956,7 @@ fn apply_remote_forum_task(
     conn: &SqliteConn,
     ch: &SyncChange,
     report: &mut ApplySyncReport,
+    timed: bool,
 ) -> Result<(), String> {
     let t = serde_json::from_value::<ForumTask>(ch.envelope.clone())
         .map_err(|e| format!("invalid Forum change: {e}"))?;
@@ -2945,7 +2978,9 @@ fn apply_remote_forum_task(
             report.skipped_stale_fields += 1;
             return Ok(());
         }
-        if remote_fence < local_fence || (remote_fence == local_fence && ch.hlc < local_hlc) {
+        if remote_fence < local_fence
+            || (remote_fence == local_fence && (timed || ch.hlc < local_hlc))
+        {
             report.skipped_stale_fields += 1;
             return Ok(());
         }
@@ -2968,7 +3003,9 @@ fn apply_remote_forum_task(
             SqlVal::from(t.id.as_str()),
             SqlVal::from(t.project.as_str()),
             SqlVal::from(t.title.as_str()),
-            SqlVal::from(t.status.as_str()),
+            // The relay authenticates the batch sender; the row clock alone
+            // does not authenticate its writer. Keep timed replicas advisory.
+            SqlVal::from(if timed { "unconfirmed" } else { t.status.as_str() }),
             SqlVal::from(t.assignee.clone()),
             SqlVal::from(remote_fence),
             SqlVal::from(paths_json),

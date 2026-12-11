@@ -77,3 +77,24 @@ pub async fn ask(
     let run = std::env::var("VAPOR_TASK_ID").map_err(|_| "this command requires a Mission pass")?;
     private_post(client, &run, "question", json!({"question":question})).await
 }
+
+pub async fn forum_claim(
+    client: &VaporClient,
+    command: &vapor_proto::forum_claim::ClaimCommand,
+) -> Result<vapor_proto::forum_claim::ClaimReceipt, String> {
+    if let Some(run) = std::env::var_os("VAPOR_TASK_ID") {
+        let run = run
+            .into_string()
+            .map_err(|_| "Invalid local Mission pass")?;
+        return private_post(client, &run, "forum-claim", json!({"command":command})).await;
+    }
+    let home = crate::client::local_person_home("Forum claims")?;
+    let local = VaporClient::new(crate::client::DEFAULT_DAEMON_URL, None)?;
+    let body = serde_json::to_vec(command).map_err(|e| e.to_string())?;
+    let receipt = local
+        .actor_request("POST", "/v1/forum/claims", Some(&body), None, None, || {
+            crate::trigger_cli::write_token(true, None, None, Some(&home))
+        })
+        .await?;
+    serde_json::from_value(receipt).map_err(|e| e.to_string())
+}

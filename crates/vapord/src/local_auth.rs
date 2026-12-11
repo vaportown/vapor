@@ -54,6 +54,37 @@ pub fn issue(dir: &Path) -> io::Result<String> {
     Ok(token)
 }
 
+use crate::{events_v2::Guard, http::Peer, state::DaemonState};
+use axum::{
+    Extension,
+    extract::{ConnectInfo, Request, State},
+    http::{HeaderValue, header},
+    middleware::Next,
+    response::Response,
+};
+use std::sync::Arc;
+
+// spec[ref field.agents.visibility+2]
+pub(crate) async fn person_only(
+    State(state): State<DaemonState>,
+    Extension(guard): Extension<Arc<Guard>>,
+    peer: Option<Extension<ConnectInfo<Peer>>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let mut response = if let Some(refused) =
+        crate::http::local_person_refusal(&state, &guard, request.headers(), peer.map(|p| p.0.0))
+    {
+        refused
+    } else {
+        next.run(request).await
+    };
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -960,6 +960,7 @@ async fn meta(
         for name in [
             vapor_proto::session_views::READ_FEATURE,
             vapor_proto::session_views::SUBSCRIPTIONS_FEATURE,
+            vapor_proto::forum_claim::FEATURE,
             "local-forum-quotes-v1",
             "local-forum-quotes-origin-session-v1",
             vapor_proto::chapters::FEATURE,

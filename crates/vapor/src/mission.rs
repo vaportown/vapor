@@ -30,6 +30,8 @@ const HELP: &str = "Give a project continuing attention.
   vapor mission spare <id> off
   vapor mission pool <pool-id>
   vapor mission share <pool-id> <daily-fuel> <revision> [mission-id=weight ...]
+  vapor mission forum-claim-id <host-id> <work-key>
+  vapor mission forum-claim --json-stdin
   vapor mission checkpoint --json-stdin
   vapor mission command --json-stdin
   vapor mission start --json-stdin
@@ -404,6 +406,31 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
         println!(
             "{}",
             serde_json::to_string_pretty(&pool).map_err(|e| e.to_string())?
+        );
+        return Ok(0);
+    }
+    if let ("forum-claim-id", [host_id, key]) = (cmd, tail) {
+        if host_id.trim().is_empty() || !vapor_proto::forum_claim::valid_key(key) {
+            return Err(HELP.into());
+        }
+        println!(
+            "claim.{}.{key}",
+            vapor_store::hlc::normalize_device_hex16(host_id)
+        );
+        return Ok(0);
+    }
+    if cmd == "forum-claim" && tail == ["--json-stdin"] {
+        let command: vapor_proto::forum_claim::ClaimCommand = read_json()?;
+        if let Some(host_id) = host.as_deref()
+            && vapor_proto::forum_claim::authority(&command.work_item_id)
+                != Some(vapor_store::hlc::normalize_device_hex16(host_id).as_str())
+        {
+            return Err("The selected host does not own this Forum task".into());
+        }
+        let receipt = crate::mission_checkpoint::forum_claim(&client, &command).await?;
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&receipt).map_err(|e| e.to_string())?
         );
         return Ok(0);
     }

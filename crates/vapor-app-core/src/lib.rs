@@ -548,11 +548,30 @@ mod tests {
             )
             .unwrap();
 
+        let claim = vapor_proto::forum_claim::ClaimCommand {
+            project: "vapor".into(),
+            work_item_id: format!("claim.{}.review", core.store().device_id()),
+            request_id: "first".into(),
+            expected_fence: 0,
+            operation: vapor_proto::forum_claim::ClaimOperation::Claim {
+                title: "Review import support".into(),
+                advisory_paths: vec![],
+                depends_on: vec![],
+                lease_secs: 60,
+            },
+        };
+        core.store()
+            .person_forum_claim("test-dev", &claim, || 200)
+            .unwrap();
         let (_snap, page_node, badge) = core.present_forum_page("vapor", None).unwrap();
         assert_eq!(badge, 1);
         match page_node {
             ViewNode::SectionList { sections } => {
                 assert_eq!(sections.len(), 4);
+                assert_eq!(
+                    sections[2].items[0].subtitle.as_deref(),
+                    Some("person · fence 1 · due 1970-01-01 00:04:20 UTC")
+                );
                 assert_eq!(sections[0].items.len(), 1);
                 assert_eq!(sections[1].items[0].badge.as_deref(), Some("NEEDS OWNER"));
             }

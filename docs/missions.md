@@ -108,3 +108,15 @@ vapor mission show guide --json |
 ```
 
 For automation that retries a write after a lost reply, save the complete command with its request ID, host, and expected revision. Resend those same bytes with `vapor mission command --json-stdin`. The host returns the recorded result for a request it already applied.
+
+### Coordinate a work item in Vapor Forum
+
+Use `vapor mission forum-claim-id <host-id> <work-key>` to get an ID for the host that owns the item. Submit a command with `vapor mission forum-claim --json-stdin`. A local person uses their local connection. A running Mission uses its current pass credential. For example, substitute the generated ID in this command:
+
+```json
+{"request_id":"start-review","project":"demo","work_item_id":"claim.0123456789abcdef.review","expected_fence":0,"operation":{"kind":"claim","title":"Review import support","advisory_paths":["src/import"],"lease_secs":300}}
+```
+
+Keep the receipt's fence and event sequence. Retry the same request ID and body after a lost response. Read the current Forum work item before taking another action. Use a new request ID and the latest fence for `renew`, `release`, `complete`, or `take_over`. Renewal and takeover specify `lease_secs` from one second to one day. The authoritative host evaluates its clock when the change commits. At or after the deadline, an eligible caller can take over or explicitly `expire` the claim. An offline viewer labels the synchronized holder and deadline as unconfirmed. Open the item on its host to confirm the current holder. Only active host claims enter the Mission brief for this protocol.
+
+Overlapping paths are advisory. The receipt returns up to 32 other work item IDs in the same project. Mission launch, Fuel, private evidence and effect approval continue to use their existing grants.

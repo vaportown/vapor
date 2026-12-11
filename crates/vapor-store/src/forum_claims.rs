@@ -4,13 +4,31 @@
 //! Host-local claim edits are conditional. A released fence cannot write its successor.
 use super::*;
 
+mod deadlines;
+
+// Earlier versions accepted arbitrary task IDs. A matching historical ID still
+// belongs to its original scheme. Only new timed writes set the envelope marker.
+pub(super) fn timed_scheme(db: &SqliteConn, id: &str) -> Result<Option<bool>, String> {
+    Ok(db.query_cached(
+        "SELECT json_extract(envelope_json,'$.claim_protocol')='host-v1' FROM plugin_forum__tasks WHERE id=?1",
+        &[id.into()],
+    )?.first().map(|row| row.get_i64(0) == 1))
+}
+
+fn require_legacy_id(db: &SqliteConn, id: &str) -> Result<(), String> {
+    if vapor_proto::forum_claim::authority(id).is_some() && timed_scheme(db, id)? != Some(false) {
+        return Err("Use a timed claim operation on the authoritative host".into());
+    }
+    Ok(())
+}
+
 fn active(task: &ForumTask) -> bool {
     matches!(task.status.as_str(), "claimed" | "in_progress" | "running")
 }
 
 fn read_task(db: &SqliteConn, id: &str) -> Result<Option<ForumTask>, String> {
     let sql = "SELECT id,project,title,status,assignee,fence,advisory_paths_json,updated_at_secs,
-        json_extract(envelope_json,'$.depends_on') FROM plugin_forum__tasks WHERE id=?1";
+        json_extract(envelope_json,'$.depends_on'),json_extract(envelope_json,'$.expires_at_secs') FROM plugin_forum__tasks WHERE id=?1";
     let Some(row) = db.query(sql, &[id.into()])?.pop() else {
         return Ok(None);
     };
@@ -27,6 +45,7 @@ fn read_task(db: &SqliteConn, id: &str) -> Result<Option<ForumTask>, String> {
         fence: row.get_i64(5),
         advisory_paths: row.json(6).map_err(|e| e.to_string())?,
         updated_at_secs: row.get_u64(7),
+        expires_at_secs: row.0[9].as_i64().and_then(|n| n.try_into().ok()),
         depends_on,
     }))
 }
@@ -55,8 +74,19 @@ fn overlapping(db: &SqliteConn, task: &ForumTask) -> Result<Vec<String>, String>
     Ok(peers)
 }
 
-fn write_claim(db: &SqliteConn, stamp: &HlcStamp, task: &ForumTask) -> Result<(), String> {
+fn write_claim(
+    db: &SqliteConn,
+    stamp: &HlcStamp,
+    task: &ForumTask,
+    timed: bool,
+) -> Result<(), String> {
     let mut envelope = serde_json::to_value(task).map_err(|e| e.to_string())?;
+    if timed {
+        envelope["claim_protocol"] = serde_json::json!("host-v1");
+        // Relay column clocks need explicit clears to remove a released holder and deadline.
+        envelope["assignee"] = serde_json::json!(task.assignee);
+        envelope["expires_at_secs"] = serde_json::json!(task.expires_at_secs);
+    }
     scrub_secrets(&mut envelope);
     db.execute("INSERT INTO plugin_forum__tasks(id,project,title,status,assignee,fence,advisory_paths_json,hlc,envelope_json,updated_at_secs)
         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
@@ -84,6 +114,7 @@ impl VaporStore {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let stamp = guard.stamp(now_secs.saturating_mul(1000).max(now_ms_system()))?;
         guard.conn.with_tx(|db| {
+            require_legacy_id(db, task_id)?;
             let mut fence = 0;
             if let Some(current) = read_task(db, task_id)? {
                 if current.project != project {
@@ -122,10 +153,11 @@ impl VaporStore {
                 advisory_paths: advisory_paths.to_vec(),
                 depends_on: depends_on.to_vec(),
                 updated_at_secs: now_secs,
+                expires_at_secs: None,
                 fence: next,
             };
             let overlapping_tasks = overlapping(db, &task)?;
-            write_claim(db, &stamp, &task)?;
+            write_claim(db, &stamp, &task, false)?;
             Ok(ForumClaimOutcome {
                 task,
                 overlapping_tasks,
@@ -145,6 +177,7 @@ impl VaporStore {
         let stamp = guard.stamp(now.saturating_mul(1000).max(now_ms_system()))?;
         guard.conn.with_tx(|db| {
             let mut task = read_task(db, &expected.id)?.ok_or("Forum task not found")?;
+            require_legacy_id(db, &task.id)?;
             check_holder(&task, expected)?;
             task.title = title.into();
             task.advisory_paths = paths.to_vec();
@@ -155,7 +188,7 @@ impl VaporStore {
                 .checked_add(1)
                 .ok_or("Forum claim fence overflow")?;
             let overlapping_tasks = overlapping(db, &task)?;
-            write_claim(db, &stamp, &task)?;
+            write_claim(db, &stamp, &task, false)?;
             Ok(ForumClaimOutcome {
                 task,
                 overlapping_tasks,
@@ -168,6 +201,7 @@ impl VaporStore {
         let stamp = guard.stamp(now.saturating_mul(1000).max(now_ms_system()))?;
         guard.conn.with_tx(|db| {
             let mut task = read_task(db, &expected.id)?.ok_or("Forum task not found")?;
+            require_legacy_id(db, &task.id)?;
             check_holder(&task, expected)?;
             task.assignee = None;
             task.status = "ready".into();
@@ -176,8 +210,11 @@ impl VaporStore {
                 .fence
                 .checked_add(1)
                 .ok_or("Forum claim fence overflow")?;
-            write_claim(db, &stamp, &task)?;
+            write_claim(db, &stamp, &task, false)?;
             Ok(task)
         })
     }
 }
+
+#[cfg(test)]
+mod deadline_tests;
