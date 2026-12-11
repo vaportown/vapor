@@ -294,3 +294,6 @@ fn a_matching_task_id_cannot_recreate_a_retired_mission_launch() {
             .is_none()
     );
 }
+
+#[path = "fuel_field.rs"]
+mod fuel_field;
