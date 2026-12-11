@@ -44,6 +44,11 @@ pub(crate) fn local_person_home(purpose: &str) -> Result<PathBuf, String> {
     {
         return Err(format!("{purpose} runs on the default local Vapor host"));
     }
+    require_person_context(purpose)?;
+    Ok(home)
+}
+
+pub(crate) fn require_person_context(purpose: &str) -> Result<(), String> {
     if [
         "VAPOR_SESSION_TOKEN",
         "VAPOR_SESSION_ID",
@@ -55,7 +60,7 @@ pub(crate) fn local_person_home(purpose: &str) -> Result<PathBuf, String> {
     {
         return Err(format!("{purpose} requires the person's local client"));
     }
-    Ok(home)
+    Ok(())
 }
 
 /// Environment variable overriding the `vapord` URL.
