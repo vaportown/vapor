@@ -171,3 +171,17 @@ impl SessionViewRequest {
             && self.cursor.as_ref().is_none_or(|s| opaque_id(s, "c-"))
     }
 }
+
+/// A person-authored display alias, separate from the source title and project path.
+pub fn display_label(text: &str) -> bool {
+    !text.trim().is_empty() && text.encode_utf16().take(97).count()<=96 &&
+        !text.chars().any(|c| c.is_control() || matches!(c,'\u{061c}'|'\u{200e}'|'\u{200f}'|'\u{2028}'..='\u{202e}'|'\u{2066}'..='\u{206f}'))
+}
+
+pub fn reader_credential(text: &str) -> bool {
+    text.strip_prefix("vapor-view-").is_some_and(|s| {
+        s.len() == 64
+            && s.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
+}
