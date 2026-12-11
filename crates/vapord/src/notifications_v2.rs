@@ -796,6 +796,8 @@ fn refusal(refusal: Refusal) -> Refused {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ChangeBody {
+    /// Versioned person submissions name the host that showed this request.
+    host_id: Option<String>,
     request_id: String,
     /// `snooze`: for how long.
     seconds: Option<u64>,
@@ -814,6 +816,7 @@ pub(crate) async fn change(
     State(state): State<DaemonState>,
     Extension(writer): Extension<Writer>,
     Extension(rule): Extension<HostRule>,
+    peer: Option<Extension<axum::extract::ConnectInfo<crate::http::Peer>>>,
     Path((id, verb)): Path<(String, String)>,
     bytes: Bytes,
 ) -> Response {
@@ -841,7 +844,22 @@ pub(crate) async fn change(
         }
     };
     on_pool(state, move |state, db| {
+        // Every answer uses the person's local authority, including older clients.
+        if verb == "answer"
+            && let Err(denied) = crate::connections::not_from_a_session(state, peer.map(|p| p.0.0))
+        {
+            return Err(refuse(denied.into_response().status(), "answer from the local person's app"));
+        }
         let b: ChangeBody = body(&bytes, |b: &ChangeBody| &b.request_id)?;
+        if let Some(host) = &b.host_id {
+            if host != &state.host_id().0 {
+                return Err(refuse(StatusCode::FORBIDDEN, "the request belongs to another host"));
+            }
+            if verb != "answer" || b.seen_updated.is_none() {
+                return Err(bad_request("a host-bound answer names the version shown"));
+            }
+
+        }
         let row = found(db, &id)?;
         let mut answered: Option<String> = None;
         let mut writer_id = PERSON.to_owned();
@@ -912,19 +930,17 @@ pub(crate) async fn change(
             Trust::Internal
         };
         let w = write(state, Some(&b.request_id), &writer_id, trust);
-        let done = db.notification_step(w, &id, &step).map_err(unavailable)?;
+        let surface = b.host_id.as_ref().map(|_| "mac");
+        let done = db.notification_step_receipt(w, &id, &step, surface).map_err(unavailable)?;
         wake_readers(state, db);
         match done {
-            Ok(Some(value)) => {
-                // The person's answer to a sign-in record is theirs to act on now.
-                // A repeated request id replays the first response: the record it
-                // read was resolved already, and nothing starts again.
+            Ok(Some(receipt)) => {
                 if let Some(action) = &answered
-                    && row.life.resolution.is_none()
+                    && receipt.applied
                 {
                     crate::claude_login::answered(state, &row.key, action);
                 }
-                Ok(value)
+                Ok(receipt.response)
             }
             Ok(None) => Err(refuse(StatusCode::NOT_FOUND, "no such notification")),
             Err(other) => {
@@ -953,7 +969,7 @@ mod tests {
         let task = state
             .adopt_session(AdoptSessionRequest {
                 pid: std::process::id(),
-                host_id: None,
+                host_id: Some(state.host_id().clone()),
                 session_id: SessionId(session.into()),
                 account_id: AccountId("claude:work".into()),
                 provider: ProviderKind::Claude,
@@ -965,6 +981,24 @@ mod tests {
             .await
             .unwrap();
         (state, task.id)
+    }
+
+    #[tokio::test]
+    async fn local_answer_requires_an_attributable_person_before_reading_the_form() {
+        let (state, task) = adopted("peer-check").await;
+        assert_eq!(state.get_task(&task).unwrap().pid, Some(std::process::id()));
+        let response = change(
+            State(state),
+            Extension(Writer::Person),
+            Extension(HostRule::Socket),
+            Some(Extension(axum::extract::ConnectInfo(
+                crate::http::Peer::Unknown,
+            ))),
+            Path(("unused".into(), "answer".into())),
+            Bytes::new(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
     }
 
     fn status(state: &DaemonState, session: &str, attention: Option<(AttentionKind, &str)>) {

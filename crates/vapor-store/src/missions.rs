@@ -832,6 +832,11 @@ impl VaporStore {
                 guard.mission_shadow_host.as_deref(),
             )?;
             super::session_views::birth(conn, task, host)?;
+            conn.execute_cached(
+                "INSERT INTO _vapor_fuel_births(task,incarnation) SELECT task,incarnation
+                 FROM _vapor_view_sources WHERE task=?1 AND live=1",
+                &[id.into()],
+            )?;
             conn.execute(
                 "UPDATE mission_runs SET launch_claimed=1,retry_at=0,retry_count=0 WHERE id=?1",
                 &[id.into()],
