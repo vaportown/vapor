@@ -176,6 +176,36 @@ fn explicit_local_host_from_sync_does_not_authorize_live_and_project_moves_retir
 }
 
 #[test]
+fn copying_only_an_in_memory_primary_does_not_copy_its_grants() {
+    let original = VaporStore::open_in_memory(HOST).unwrap();
+    let authority = grant(&original);
+    let restored = {
+        let source = original.inner.lock().unwrap();
+        let primary = SqliteConn::open_in_memory()
+            .unwrap()
+            .copy_from(&source.conn)
+            .unwrap();
+        VaporStore::with_conn(primary, HOST, source.fts5_enabled)
+    };
+    assert!(
+        original
+            .session_view_reader(HOST, &authority.credential)
+            .unwrap()
+    );
+    assert!(
+        !restored
+            .session_view_reader(HOST, &authority.credential)
+            .unwrap()
+    );
+    let fresh = grant(&restored);
+    assert!(
+        restored
+            .session_view_reader(HOST, &fresh.credential)
+            .unwrap()
+    );
+}
+
+#[test]
 fn database_rollback_and_missing_external_witness_fail_closed_but_clean_restart_works() {
     let dir = std::env::temp_dir().join(format!(
         "vapor-view-restore-{}",
