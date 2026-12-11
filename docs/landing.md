@@ -26,9 +26,10 @@ The agent reads the file, fixes the failure, and pushes. The daemon sees the new
 $ vapor land [<number> | <url>] [--repo <owner/name>] [--no-merge]
 $ vapor land --list
 $ vapor land --cancel [<number> | <url>] [--repo <owner/name>]
+$ vapor land --forges [--json]
 ```
 
-- With no argument, the pull request is the one `gh pr view` finds for the branch in the current folder. A `github.com` pull request URL names the repository and the number without asking `gh`. A number takes the repository from `--repo`, or from the current folder.
+- With no argument, the pull request is the one `gh pr view` finds for the branch in the current folder. Any supported forge URL (GitHub/GHE, GitLab, Bitbucket, Forgejo/Gitea/Codeberg, Azure DevOps, SourceHut, Gerrit, Phabricator/Phorge, Tangled, or AWS CodeCommit; see the [forge coverage matrix](forge-coverage.md)) names the repository and number without asking `gh`. A number takes the repository from `--repo`, or from the current folder.
 - `--no-merge` watches and reports the checks and queues no merge. A landing registered that way stays watch only, whoever registers the pull request afterwards. To merge it, cancel the landing and run `vapor land` again.
 - `--list` prints each landing on this host with its phase and how many checks passed. A landing whose session [cannot be messaged](#sessions-that-cannot-be-messaged) ends with `cannot message its session`.
 - `--cancel` stops watching and recalls the merge the landing queued. With no argument it cancels the running landing that the calling session registered, so it needs a number or URL outside a session or when the session has several.
@@ -76,7 +77,7 @@ Every session Vapor starts learns `vapor land` from the [primer](agents.md), whi
 
 ## Phases
 
-For longer-lived pull requests, external upstream pull requests with post-merge follow-ups, and courteous `/btw` session-to-session messaging, see [session messaging and pull request shepherding](session-messaging-and-pr-shepherd.md).
+For longer-lived change requests, external upstream follow-ups, courteous `/btw` session-to-session messaging, and full multi-forge support (GitHub/GHE, GitLab, Bitbucket, Forgejo/Gitea/Codeberg, Azure DevOps, SourceHut, Gerrit, Phabricator/Phorge, Tangled, and AWS CodeCommit), see [session messaging and pull request shepherding](session-messaging-and-pr-shepherd.md) and the [forge coverage matrix](forge-coverage.md).
 
 Each registered session's record carries the landing in its `vapor.landing` facet: `repo`, `pr`, `url`, `phase`, `checks_passed`, `checks_total`, `detail` when there is one, and `merge`, which is `false` for a landing that only watches. A facet without `merge`, written by Vapor 0.7.8, is a landing that merges. `merge_refused` is `true`, and absent otherwise, once the forge refused the merge of the head commit three times: the merge is then yours to make. Vapor's session lists show a session whose landing is `checking`, `failed`, or `merging` under Working, since it waits on the landing and not on you.
 

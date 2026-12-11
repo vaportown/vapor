@@ -19,6 +19,8 @@ CREATE INDEX IF NOT EXISTS session_inbox_meta_corr
 CREATE TABLE IF NOT EXISTS tracked_prs (
     id TEXT PRIMARY KEY,
     host TEXT NOT NULL,
+    forge TEXT NOT NULL DEFAULT 'github',
+    forge_host TEXT NOT NULL DEFAULT '',
     repo TEXT NOT NULL,
     pr INTEGER NOT NULL CHECK(pr > 0),
     url TEXT NOT NULL,
@@ -35,7 +37,7 @@ CREATE TABLE IF NOT EXISTS tracked_prs (
     followup_json TEXT,
     created_at_secs INTEGER NOT NULL,
     updated_at_secs INTEGER NOT NULL,
-    UNIQUE(host, repo, pr)
+    UNIQUE(host, forge, forge_host, repo, pr)
 );
 CREATE INDEX IF NOT EXISTS tracked_prs_host_state ON tracked_prs(host, state, updated_at_secs);
 

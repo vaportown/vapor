@@ -14,6 +14,7 @@ mod claude_login;
 mod connections;
 pub mod events_v2;
 mod files;
+mod forge_client;
 mod forum_claims;
 mod forum_quotes;
 pub mod http;
