@@ -255,6 +255,12 @@ pub const FAMILIES: &[Family] = &[
         ],
     },
     Family {
+        name: "approval.launch",
+        guarantee: Guarantee::Observed,
+        producer: "The enrolled wrapper observing its active PTY",
+        types: &[live(fact("approval.launch.observed"))],
+    },
+    Family {
         name: "notification",
         guarantee: Guarantee::Atomic,
         producer: "The notification store",

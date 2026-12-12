@@ -4,6 +4,8 @@
 //! Person-owned control for a live local wrapper. A desired change and its actual
 //! application at the PTY are separate until the same enrolled process acknowledges it.
 
+mod launch_choice;
+
 use crate::{events_v2::Guard, http::Peer, state::DaemonState, tokens::Writer};
 use axum::{
     Extension, Json, Router,
@@ -35,6 +37,7 @@ struct Presence {
     subject: Subject,
     instance: String,
     pid: u32,
+    process_birth: Option<String>,
     limits: Limits,
     sequence: u64,
     offered: u32,
@@ -48,6 +51,10 @@ pub(crate) fn routes() -> Router<DaemonState> {
         .route("/session-approval/read", post(read))
         .route("/session-approval/set", post(set))
         .route("/session-approval/sync", post(sync))
+        .route(
+            "/session-approval/launch-choice",
+            post(launch_choice::record),
+        )
         .layer(DefaultBodyLimit::max(4096))
 }
 
@@ -198,6 +205,23 @@ fn person_setting(
         .ok_or(Error::NOT_FOUND)?
 }
 
+fn peer_pid(state: &DaemonState, id: &str, peer: Option<Peer>) -> Result<u32, Error> {
+    Ok(match peer {
+        Some(Peer::Process(pid)) => pid,
+        Some(Peer::Tcp { server, client }) => {
+            let pid = state
+                .with_approval_task(id, |task| task.pid)
+                .flatten()
+                .ok_or(Error::FORBIDDEN)?;
+            if !vapor_os::peer::owns_loopback_connection(pid, client, server) {
+                return Err(Error::FORBIDDEN);
+            }
+            pid
+        }
+        _ => return Err(Error::FORBIDDEN),
+    })
+}
+
 type Poll = (Status, Option<watch::Receiver<()>>);
 fn synchronize(
     state: &DaemonState,
@@ -208,20 +232,7 @@ fn synchronize(
     let id = state
         .task_id_for_session(&req.session_id)
         .ok_or(Error::NOT_FOUND)?;
-    let caller = match peer {
-        Some(Peer::Process(pid)) => pid,
-        Some(Peer::Tcp { server, client }) => {
-            let pid = state
-                .with_approval_task(&id, |task| task.pid)
-                .flatten()
-                .ok_or(Error::FORBIDDEN)?;
-            if !vapor_os::peer::owns_loopback_connection(pid, client, server) {
-                return Err(Error::FORBIDDEN);
-            }
-            pid
-        }
-        _ => return Err(Error::FORBIDDEN),
-    };
+    let caller = peer_pid(state, &id, peer)?;
     let db = state
         .vapor_store()
         .map_err(|_| Error::SERVICE_UNAVAILABLE)?;
@@ -252,6 +263,7 @@ fn synchronize(
                 subject: subject.clone(),
                 instance: req.instance.clone(),
                 pid,
+                process_birth: vapor_os::peer::process_birth(pid),
                 limits: req.limits,
                 sequence: 0,
                 offered: 0,

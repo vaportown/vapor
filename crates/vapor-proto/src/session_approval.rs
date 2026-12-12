@@ -80,3 +80,36 @@ pub fn valid_instance(value: &str) -> bool {
             .bytes()
             .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
 }
+
+/// One launch question, without its folders, account, labels, or terminal text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LaunchChoiceKind {
+    FolderTrust,
+    CopyConversation,
+    ConfirmCopy,
+}
+
+/// The wrapper reports what it actually observed at the PTY boundary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LaunchChoicePhase {
+    Presented,
+    WaitingForPerson,
+    InputWritten,
+    ClientAdvanced,
+    Withdrawn,
+    OutcomeUnknown,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LaunchChoiceReceipt {
+    pub session_id: String,
+    pub instance: String,
+    pub ordinal: u32,
+    pub kind: LaunchChoiceKind,
+    pub phase: LaunchChoicePhase,
+}
+
+pub const MAX_LAUNCH_CHOICES: u32 = 4096;

@@ -116,6 +116,7 @@ vocabulary_enum! { EntryKind {
 
 vocabulary_enum! { EventType {
     ApprovalDecided => "approval.decided",
+    ApprovalLaunchObserved => "approval.launch.observed",
     ApprovalRequested => "approval.requested",
     BrowserHandoffFinished => "browser.handoff.finished",
     BrowserHandoffRequested => "browser.handoff.requested",

@@ -37,12 +37,21 @@ impl VaporClient {
         else {
             return (SessionApproval::new(true), None);
         };
-        let gate = SessionApproval::new(false);
+        let mut gate = SessionApproval::new(false);
         let mut random = [0u8; 16];
         if vapor_os::secrets::fill_random(&mut random).is_err() {
             return (gate, None);
         }
-        let instance = random.iter().map(|byte| format!("{byte:02x}")).collect();
+        let instance: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
+        let (audit, observations) = crate::launch_choice::Audit::new();
+        gate.audit = Some(audit);
+        tokio::spawn(record_launch_choices(
+            self.clone(),
+            endpoint.clone(),
+            session.clone(),
+            instance.clone(),
+            observations,
+        ));
         let sub = Subscription {
             sequence: 0,
             session,
@@ -65,6 +74,7 @@ async fn watch(
     gate: SessionApproval,
     mut sub: Subscription,
 ) {
+    let mut audit_advertised = false;
     loop {
         if sub.host.is_none() {
             let meta = client
@@ -79,6 +89,10 @@ async fn watch(
                     gate.set_enabled(true);
                     return;
                 }
+                audit_advertised = meta
+                    .event_types
+                    .iter()
+                    .any(|t| t.name == "approval.launch.observed" && t.emitted);
                 sub.host = Some(meta.host);
             } else {
                 tokio::time::sleep(RETRY).await;
@@ -101,12 +115,22 @@ async fn watch(
                     gate.set_enabled(false);
                 }
                 gate.set_enabled(status.enabled);
+                if let Some(audit) = &gate.audit {
+                    audit
+                        .ready
+                        .store(audit_advertised, std::sync::atomic::Ordering::Release);
+                }
                 sub.subject = Some(status.subject);
                 sub.observed = Some((status.revision, status.enabled));
                 sub.applied_revision = Some(status.revision);
             }
             None => {
                 gate.set_enabled(false);
+                if let Some(audit) = &gate.audit {
+                    audit
+                        .ready
+                        .store(false, std::sync::atomic::Ordering::Release);
+                }
                 sub.applied_revision = None;
                 tokio::time::sleep(RETRY).await;
             }
@@ -185,6 +209,51 @@ impl Subscription {
             && self.observed.is_none_or(|(r, on)| {
                 status.revision > r || (status.revision == r && status.enabled == on)
             })
+    }
+}
+
+/// The ordered, bounded receipt queue has no PTY callback. Delivery failure can
+/// leave a presented choice without its outcome. It can never cause a key retry.
+async fn record_launch_choices(
+    client: VaporClient,
+    endpoint: DaemonEndpoint,
+    session_id: String,
+    instance: String,
+    mut observations: tokio::sync::mpsc::Receiver<crate::launch_choice::Observation>,
+) {
+    use vapor_proto::session_approval::LaunchChoiceReceipt;
+    while let Some(observed) = observations.recv().await {
+        let req = LaunchChoiceReceipt {
+            session_id: session_id.clone(),
+            instance: instance.clone(),
+            ordinal: observed.ordinal,
+            kind: observed.kind,
+            phase: observed.phase,
+        };
+        let Ok(body) = serde_json::to_vec(&req) else {
+            continue;
+        };
+        for attempt in 0..3 {
+            let Some(token) = client.reports.session_approval_token(&session_id).await else {
+                break;
+            };
+            let reply = http_request_async_with_auth(
+                &endpoint,
+                "POST",
+                "/v2/session-approval/launch-choice",
+                Some(&body),
+                Some(&token),
+                CONNECT,
+                Duration::from_secs(2),
+            )
+            .await;
+            if reply.is_ok_and(|r| r.status < 500) {
+                break;
+            }
+            if attempt < 2 {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
     }
 }
 
