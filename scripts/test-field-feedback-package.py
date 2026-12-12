@@ -25,11 +25,15 @@ def main():
         raise RuntimeError("Only the fixture loopback may exist")
     with tempfile.TemporaryDirectory(prefix="vapor-feedback-") as directory:
         home = Path(directory)
+        config = home / ".config" / "vapor"
+        config.mkdir(parents=True, mode=0o700)
+        (config / "host-id").write_text("feedback-fixture\n")
+        (config / "host-id").chmod(0o600)
         with tarfile.open(args.archive) as archive:
             archive.extractall(home / "package", filter="data")
         (tools,) = (home / "package").iterdir()
         env = {"HOME": directory, "TMPDIR": directory, "PATH": os.defpath, "VAPOR_TELEMETRY": "0"}
-        host = subprocess.Popen([tools / "vapord", "--state", home / "pool.json", "--probe-interval-secs", "0"],
+        host = subprocess.Popen([tools / "vapord", "--state", config / "pool.json", "--probe-interval-secs", "0"],
                                 env=env, cwd=home, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         try:
             def run(op, data):
@@ -45,6 +49,8 @@ def main():
                 if read.returncode == 0:
                     break
                 time.sleep(0.05)
+            # The managed state layout puts the person file where the unmodified CLI expects it.
+            assert (home / ".local/share/vapor/local-token").is_file()
             assert read.returncode == 0 and json.loads(read.stdout)["mode"] is None
             assert run("enroll", {**project, "mode": "intensive", "until": int(time.time()) + 60}).returncode == 0
             cohort = run("export", project)
