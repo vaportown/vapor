@@ -3,6 +3,9 @@ name = "vapor"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+description = "Pool coding agent subscriptions, shepherd PRs across forges, and run Missions from the CLI."
 
 [dependencies]
 vapor-proto = { workspace = true }
@@ -15,7 +18,7 @@ vapor-providers = { workspace = true }
 vapor-tui = { workspace = true }
 vapor-telemetry = { workspace = true }
 vapor-update = { workspace = true }
-vapor-os = { workspace = true, features = ["secrets"] }
+vapor-os = { workspace = true, features = ["secrets", "host-health"] }
 vapor-files.workspace = true
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }

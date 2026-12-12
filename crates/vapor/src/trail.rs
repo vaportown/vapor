@@ -93,6 +93,25 @@ pub async fn run(args: Vec<String>) -> Result<i32, String> {
 /// The prefix vapord puts before a terminal session's wrapper id to name its session record.
 const SESSION_RECORD_PREFIX: &str = "session-";
 
+/// The standalone reader accepts a database override before its subcommand. Inspect
+/// only those positions so a database name or another command's argument cannot
+/// select the passive startup path. Clap also accepts the unambiguous `--d` prefix.
+pub(crate) fn is_wait_report(mut args: &[String]) -> bool {
+    while let [arg, rest @ ..] = args {
+        match arg.as_str() {
+            "--db" | "--d" => {
+                let Some((_, remaining)) = rest.split_first() else {
+                    return false;
+                };
+                args = remaining;
+            }
+            arg if arg.starts_with("--db=") || arg.starts_with("--d=") => args = rest,
+            command => return command == "session-waits",
+        }
+    }
+    false
+}
+
 /// Where `vapor trail approvals` was given a session: the argument's index, the text
 /// before the id in it (`--session=` or none), and the id. Only Trail's `approvals`
 /// subcommand counts, after any `--db <path>` before it.

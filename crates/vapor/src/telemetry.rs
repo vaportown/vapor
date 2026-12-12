@@ -32,6 +32,16 @@ pub(crate) struct Run {
     signed_in_before: bool,
 }
 
+// These commands run without opening the telemetry or account state.
+const TRAIL_WAIT_REPORT: &str = "trail session-waits";
+
+fn passive(command: &str) -> bool {
+    matches!(
+        command,
+        "telemetry" | "workflow" | "host health" | TRAIL_WAIT_REPORT
+    )
+}
+
 /// Starts telemetry for a run of `vapor` with `args`: sets up the recorder and the
 /// panic hook, which restores the terminal before it records anything.
 pub(crate) fn begin(args: &[String]) -> Run {
@@ -42,7 +52,7 @@ pub(crate) fn begin(args: &[String]) -> Run {
         signed_in_before: false,
         prior_user: None,
     };
-    if matches!(command, "telemetry" | "workflow") {
+    if passive(command) {
         return run;
     }
     let Some(recorder) = telemetry::init(App::Cli) else {
@@ -61,10 +71,15 @@ fn interactive() -> bool {
 }
 
 impl Run {
+    /// The offline wait reader also skips the normal update notice.
+    pub(crate) fn is_trail_wait_report(&self) -> bool {
+        self.command == TRAIL_WAIT_REPORT
+    }
+
     /// Records the run: the first-run notice when due, `command_run`,
     /// `app_daily_active`, and sign-in or sign-out. Writes local files only.
     pub(crate) fn finish(self, outcome: Outcome) {
-        if matches!(self.command, "telemetry" | "workflow") {
+        if passive(self.command) {
             return;
         }
         let Some(recorder) = telemetry::global() else {
@@ -165,6 +180,8 @@ pub(crate) fn command_name(args: &[String]) -> &'static str {
         "-V" | "--version" | "version" => "version",
         "tui" => "tui",
         "workflow" => "workflow",
+        "host" if second == Some("health") => "host health",
+        "trail" if crate::trail::is_wait_report(&args[1..]) => TRAIL_WAIT_REPORT,
         "trail" => "trail",
         "event" | "events" => "event",
         "trigger" | "triggers" => "trigger",
@@ -319,6 +336,14 @@ mod tests {
         assert_eq!(name(&["harness", "secret-name"]), "harness");
         assert_eq!(name(&["daemon", "restart"]), "daemon restart");
         assert_eq!(name(&["search", "my private query"]), "search");
+        assert_eq!(
+            name(&["trail", "--d", "ledger", "session-waits"]),
+            TRAIL_WAIT_REPORT
+        );
+        assert_eq!(
+            name(&["trail", "--db", "session-waits", "approvals"]),
+            "trail"
+        );
         assert_eq!(name(&["claude", "--resume", "abc"]), "claude");
         assert_eq!(name(&["cloud", "link", "--json-stdin"]), "cloud link");
         assert_eq!(name(&["/Users/me/some/path"]), "unknown");
