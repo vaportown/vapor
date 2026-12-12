@@ -47,7 +47,7 @@ impl Audit {
         }
         let n = self
             .next
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
                 (n < MAX_LAUNCH_CHOICES).then_some(n + 1)
             })
             .ok()?;
