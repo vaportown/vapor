@@ -160,6 +160,31 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(128))]
 
     #[test]
+    fn wraps_preserve_the_main_echo_but_focus_and_word_changes_withhold_enter(
+        lead in "[a-z]{1,9}", end in "[a-z]{2,12}", at in 1usize..13,
+        gap in 1usize..5, chunk in 1usize..33,
+    ) {
+        let prompt = format!("Check {lead} {end}");
+        let split = at.min(end.len() - 1);
+        let footer = "  GPT-6.2-Astra high · ~/work";
+        for (first, right, matches) in [
+            (format!("» Check{space}{lead} ", space=" ".repeat(gap)), "›", true),
+            (format!("» Check{lead} "), "›", false),
+            (format!("› Check {lead} "), "» Ask a follow-up question", false),
+            (format!("» Check {lead} "), "› Other draft", false),
+        ] {
+            let shown = format!("{first}{}", &end[..split]);
+            let last = format!("  {}", &end[split..]);
+            let frame = format!("{:<44}│\r\n{shown:44}│{right}\r\n{last:44}│\r\n{:44}│\r\n{footer:44}│{footer}\r\n", "• Done.", "");
+            let mut screen = VtScreen::new(16, 100, 0);
+            for bytes in frame.as_bytes().chunks(chunk) {
+                screen.feed(bytes);
+            }
+            prop_assert_eq!(vapor_vt::prompt_echo(ProviderKind::Codex, &screen, &prompt), matches.then_some(vapor_vt::PromptEcho::Complete));
+        }
+    }
+
+    #[test]
     fn claude_readers_are_invariant_under_benign_ui_drift(
         drift in ui_drift(),
         hint_variant in 0usize..4,
@@ -805,4 +830,144 @@ fn homoglyphs_prose_clauses_and_broadened_grants_are_strictly_rejected() {
         req.unclear.is_some(),
         "case-shifted CODEX_NEVER must mark request unclear"
     );
+}
+
+#[test]
+fn compare_the_whole_composer_even_across_paragraphs_and_indented_prompt_marks() {
+    let rule = "─".repeat(64);
+    for (provider, mark) in [
+        (ProviderKind::Codex, "›"),
+        (ProviderKind::ClaudeCode, "❯"),
+        (ProviderKind::Antigravity, ">"),
+    ] {
+        for (draft, expected, agrees) in [
+            (
+                format!("Other text\r\n  {mark} Check the guide"),
+                "Check the guide",
+                false,
+            ),
+            (
+                "Check the guide\r\n\r\n  Also change it".into(),
+                "Check the guide",
+                false,
+            ),
+            (
+                "Check the guide\r\n  ──── keep going".into(),
+                "Check the guide",
+                false,
+            ),
+            (
+                "Check the guide\r\n  Review the context left in the notes".into(),
+                "Check the guide",
+                false,
+            ),
+            ("Check the\r\n\r\n  guide".into(), "Check the guide", true),
+            (
+                format!("Check the\r\n  {mark} guide"),
+                match provider {
+                    ProviderKind::Codex => "Check the › guide",
+                    ProviderKind::ClaudeCode => "Check the ❯ guide",
+                    ProviderKind::Antigravity => "Check the > guide",
+                },
+                true,
+            ),
+            (
+                "A message with the same twenty four letters".into(),
+                "A message with the same twenty four letters and a different ending",
+                false,
+            ),
+        ] {
+            let frame = if provider == ProviderKind::Codex {
+                format!("{mark} {draft}\r\n\r\n  GPT-6.2-Astra high · ~/work\r\n")
+            } else {
+                format!("{rule}\r\n{mark} {draft}\r\n{rule}\r\n  ? for shortcuts")
+            };
+            let mut screen = VtScreen::new(16, 100, 0);
+            screen.feed(frame.as_bytes());
+            assert_eq!(
+                vapor_vt::prompt_echo(provider, &screen, expected),
+                agrees.then_some(vapor_vt::PromptEcho::Complete),
+                "{provider:?} {draft:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn clipped_text_needs_the_editor_edge_and_never_counts_as_complete() {
+    use vapor_vt::PromptEcho::{AtEdge, Complete};
+    let mut screen = VtScreen::new(16, 80, 0);
+    screen.feed("› Check the guide\r\n\r\n  83% context left".as_bytes());
+    assert_eq!(
+        vapor_vt::prompt_echo(ProviderKind::Codex, &screen, "Check the guide"),
+        Some(Complete)
+    );
+    let visible = "A message which reaches the end of the line";
+    let width = visible.chars().count() + 2;
+    let full = format!("{visible} and continues");
+    for (kind, mark) in [
+        (ProviderKind::Codex, "›"),
+        (ProviderKind::ClaudeCode, "❯"),
+        (ProviderKind::Antigravity, ">"),
+    ] {
+        for (cols, echo) in [(width, Some(AtEdge)), (width + 1, None)] {
+            let rule = "─".repeat(cols);
+            let frame = if kind == ProviderKind::Codex {
+                format!("{mark} {visible}\r\n\r\n  GPT-6.2-Astra high · ~/work")
+            } else {
+                format!("{rule}\r\n{mark} {visible}\r\n{rule}\r\n  ? for shortcuts")
+            };
+            let mut screen = VtScreen::new(16, cols, 0);
+            screen.feed(frame.as_bytes());
+            assert_eq!(
+                vapor_vt::prompt_echo(kind, &screen, &full),
+                echo,
+                "{kind:?}"
+            );
+            assert_eq!(
+                vapor_vt::prompt_echo(kind, &screen, visible),
+                Some(Complete)
+            );
+        }
+    }
+}
+
+#[test]
+fn a_footer_like_line_in_a_draft_keeps_the_words_after_it() {
+    use vapor_vt::{PromptEcho::Complete, prompt_echo};
+    for suffix in [
+        "? for shortcuts after edits",
+        "← for agents who need context",
+        "? for shortcuts · another paragraph",
+        "← for agents · ? for shortcuts with the first step",
+        "← for agents · ? for shortcuts · another paragraph",
+        "GPT-6.2-Astra high · Also edit the code",
+        "Codex is high · Another instruction",
+        "? for shortcuts",
+        "83% context left",
+        "tab to queue message",
+        "⚠ 1 warning · f2 to view",
+    ] {
+        let mut screen = VtScreen::new(16, 100, 0);
+        screen.feed(format!("› Check the guide\r\n  {suffix}").as_bytes());
+        let kind = ProviderKind::Codex;
+        assert_eq!(
+            prompt_echo(kind, &screen, "Check the guide"),
+            None,
+            "{suffix}"
+        );
+        screen.feed(
+            "\r\n\r\n  GPT-6.2-Astra high · ~/work\r\n  ← for agents · ? for shortcuts".as_bytes(),
+        );
+        assert_eq!(
+            prompt_echo(kind, &screen, "Check the guide"),
+            None,
+            "{suffix}"
+        );
+        assert_eq!(
+            prompt_echo(kind, &screen, &format!("Check the guide {suffix}")),
+            Some(Complete),
+            "{suffix}"
+        );
+    }
 }

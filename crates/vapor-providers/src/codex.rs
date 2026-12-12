@@ -15,7 +15,6 @@ use vapor_core::contracts::{ProviderAdapter, SpawnSpec};
 use vapor_proto::{AccountRecord, HandoffBundle, ProviderKind, PublicTurn, SessionId};
 
 const MAX_RECENT_TURNS: usize = 20;
-const MAX_WALK_DEPTH: usize = 6;
 
 /// Provider adapter for OpenAI's Codex CLI.
 #[derive(Debug, Default, Clone, Copy)]
@@ -153,6 +152,42 @@ pub fn extract_public_turns(jsonl: &str, max_turns: usize) -> Vec<PublicTurn> {
     turns
 }
 
+/// Read one record at a time. A long session can occupy hundreds of MiB,
+/// including single tool outputs larger than the public handoff.
+fn read_public_turns(path: &Path) -> std::io::Result<Vec<PublicTurn>> {
+    use std::io::{BufRead, BufReader, Read};
+    const RECORD_LIMIT: u64 = 2 * 1024 * 1024;
+    let mut turns = std::collections::VecDeque::with_capacity(MAX_RECENT_TURNS);
+    let mut reader = BufReader::new(fs::File::open(path)?);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        if reader
+            .by_ref()
+            .take(RECORD_LIMIT + 1)
+            .read_until(b'\n', &mut line)?
+            == 0
+        {
+            break;
+        }
+        if line.len() as u64 > RECORD_LIMIT {
+            if !line.ends_with(b"\n") {
+                reader.skip_until(b'\n')?;
+            }
+            continue;
+        }
+        if let Ok(record) = serde_json::from_slice(&line)
+            && let Some(turn) = parse_codex_turn(&record)
+        {
+            if turns.len() == MAX_RECENT_TURNS {
+                turns.pop_front();
+            }
+            turns.push_back(turn);
+        }
+    }
+    Ok(turns.into())
+}
+
 fn parse_codex_turn(val: &Value) -> Option<PublicTurn> {
     let target = val.get("payload").unwrap_or(val);
     let item_type = target.get("type").and_then(Value::as_str);
@@ -214,173 +249,52 @@ fn extract_text_content(content: &Value) -> Option<String> {
     }
 }
 
-/// Finds the most recently modified primary `.jsonl` rollout file under `<codex_home>/sessions`,
-/// excluding side-chat (`tui_side_chat`) and spawned subagent rollouts.
+/// Finds the newest conversation outside a worker or side chat for history
+/// readers. The live wrapper supplies its own writer to the handoff.
+#[must_use]
 pub fn find_latest_rollout(codex_home: &Path) -> Option<PathBuf> {
-    let sessions_dir = codex_home.join("sessions");
-    let mut best_root: Option<(SystemTime, PathBuf)> = None;
-    walk_rollouts(&sessions_dir, 0, &mut best_root);
-    best_root.map(|(_, p)| p)
-}
-
-/// Finds the most recently modified primary `.jsonl` rollout file under `<codex_home>/sessions`
-/// started in `cwd`, excluding side-chat (`tui_side_chat`), spawned subagent, and other-folder
-/// rollouts.
-///
-/// When any rollout under `<codex_home>/sessions` carries a `session_meta` header, this never
-/// falls back to an arbitrary latest rollout from another folder or secondary thread. Only
-/// headerless rollouts (legacy fixtures without `session_meta`) are considered when no
-/// `session_meta` rollout exists at all.
-pub fn find_latest_rollout_for_cwd(codex_home: &Path, cwd: &str) -> Option<PathBuf> {
-    let sessions_dir = codex_home.join("sessions");
-    let mut best_matching: Option<(SystemTime, PathBuf)> = None;
-    let mut best_headerless: Option<(SystemTime, PathBuf)> = None;
-    let mut saw_session_meta = false;
-    walk_rollouts_for_cwd(
-        &sessions_dir,
-        0,
-        cwd,
-        &mut best_matching,
-        &mut best_headerless,
-        &mut saw_session_meta,
-    );
-    if let Some((_, path)) = best_matching {
-        Some(path)
-    } else if !saw_session_meta {
-        best_headerless.map(|(_, path)| path)
-    } else {
-        None
-    }
-}
-
-fn is_newer_candidate(
-    slot: &Option<(SystemTime, PathBuf)>,
-    modified: SystemTime,
-    path: &Path,
-) -> bool {
-    match slot {
-        None => true,
-        Some((best_time, best_path)) => {
-            modified > *best_time || (modified == *best_time && path > best_path.as_path())
-        }
-    }
-}
-
-fn walk_rollouts(dir: &Path, depth: usize, best_root: &mut Option<(SystemTime, PathBuf)>) {
-    if depth > MAX_WALK_DEPTH {
-        return;
-    }
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Ok(meta) = fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if meta.file_type().is_symlink() {
-            continue;
-        }
-        if meta.file_type().is_dir() {
-            walk_rollouts(&path, depth + 1, best_root);
-            continue;
-        }
-        if !meta.file_type().is_file() {
-            continue;
-        }
-
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        if name.starts_with('.') || !name.ends_with(".jsonl") {
-            continue;
-        }
-
-        let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-        if is_newer_candidate(best_root, modified, &path)
-            && !crate::conversation::is_secondary_codex_rollout(&path)
+    let mut best = None;
+    crate::conversation::visit_codex_rollouts(codex_home, |path, modified| {
+        let candidate = (modified, path);
+        if best.as_ref().is_none_or(|current| candidate > *current)
+            && !crate::conversation::is_secondary_codex_rollout(&candidate.1)
         {
-            *best_root = Some((modified, path));
+            best = Some(candidate);
         }
-    }
+    });
+    best.map(|(_, path)| path)
 }
 
-fn walk_rollouts_for_cwd(
-    dir: &Path,
-    depth: usize,
-    cwd: &str,
-    best_matching: &mut Option<(SystemTime, PathBuf)>,
-    best_headerless: &mut Option<(SystemTime, PathBuf)>,
-    saw_session_meta: &mut bool,
-) {
-    if depth > MAX_WALK_DEPTH {
-        return;
-    }
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Ok(meta) = fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if meta.file_type().is_symlink() {
-            continue;
+/// Finds the newest primary record in the requested folder. A legacy
+/// history with no session headers can supply its newest unscoped entry.
+#[must_use]
+pub fn find_latest_rollout_for_cwd(codex_home: &Path, cwd: &str) -> Option<PathBuf> {
+    let mut best = None;
+    let mut legacy = None;
+    let mut saw_header = false;
+    crate::conversation::visit_codex_rollouts(codex_home, |path, modified| {
+        let candidate = (modified, path);
+        if best.as_ref().is_some_and(|current| candidate <= *current) {
+            return;
         }
-        if meta.file_type().is_dir() {
-            walk_rollouts_for_cwd(
-                &path,
-                depth + 1,
-                cwd,
-                best_matching,
-                best_headerless,
-                saw_session_meta,
-            );
-            continue;
-        }
-        if !meta.file_type().is_file() {
-            continue;
-        }
-
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        if name.starts_with('.') || !name.ends_with(".jsonl") {
-            continue;
-        }
-
-        let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-        let could_beat_matching = is_newer_candidate(best_matching, modified, &path);
-        let could_beat_headerless =
-            !*saw_session_meta && is_newer_candidate(best_headerless, modified, &path);
-        if !could_beat_matching && !could_beat_headerless {
-            continue;
-        }
-
-        match crate::conversation::codex_rollout_matches_primary_cwd(&path, cwd) {
-            Some(true) => {
-                *saw_session_meta = true;
-                if could_beat_matching {
-                    *best_matching = Some((modified, path));
+        match crate::conversation::codex_rollout_matches_primary_cwd(&candidate.1, cwd) {
+            Some(matches) => {
+                saw_header = true;
+                if matches {
+                    best = Some(candidate);
                 }
             }
-            Some(false) => {
-                *saw_session_meta = true;
+            None if !saw_header && legacy.as_ref().is_none_or(|current| candidate > *current) => {
+                legacy = Some(candidate);
             }
-            None => {
-                if could_beat_headerless {
-                    *best_headerless = Some((modified, path));
-                }
-            }
+            None => {}
         }
-    }
+    });
+    if saw_header { best } else { legacy }.map(|(_, path)| path)
 }
 
-/// Builds a Codex handoff bundle, preferring `explicit_rollout` (such as the wrapped child's
-/// verified open primary rollout on a managed seat without `config_dir`) before scanning
-/// `source_account.config_dir` for primary rollouts matching `cwd`.
+/// Stages only the file the wrapper identified. Losing that file must not
+/// substitute a different conversation from the same folder or profile.
 pub fn build_handoff_with_rollout(
     session_id: &SessionId,
     cwd: &str,
@@ -397,19 +311,12 @@ pub fn build_handoff_with_rollout(
     let mut staged_transcript_path = None;
     let mut recent_turns = Vec::new();
 
-    let resolved_rollout = explicit_rollout
-        .filter(|path| {
-            fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_file())
-                && crate::conversation::codex_rollout_matches_primary_cwd(path, cwd) != Some(false)
-        })
-        .map(Path::to_path_buf)
-        .or_else(|| {
-            source_account
-                .config_dir
-                .as_deref()
-                .filter(|d| !d.is_empty())
-                .and_then(|codex_home| find_latest_rollout_for_cwd(Path::new(codex_home), cwd))
-        });
+    if explicit_rollout
+        .is_some_and(|path| !crate::conversation::is_root_codex_rollout_for_cwd(path, cwd))
+    {
+        return Err("The active Codex conversation changed before handoff.".to_string());
+    }
+    let resolved_rollout = explicit_rollout;
 
     let owner_home = std::env::var_os("HOME")
         .map(PathBuf::from)
@@ -418,21 +325,18 @@ pub fn build_handoff_with_rollout(
         .id
         .0
         .starts_with(crate::managed_codex::PREFIX)
-        || resolved_rollout
-            .as_deref()
-            .is_some_and(|p| crate::managed_codex::owns_profile(&owner_home, p));
+        || resolved_rollout.is_some_and(|p| crate::managed_codex::owns_profile(&owner_home, p));
 
     if let Some(src_rollout) = resolved_rollout {
         // Never persist private Diocles profile paths inside the on-disk handoff JSON.
         if !source_is_managed {
-            let wm = capture_watermark(&src_rollout)
+            let wm = capture_watermark(src_rollout)
                 .map_err(|err| format!("failed to capture Codex rollout watermark: {err}"))?;
             watermark = Some(wm);
         }
 
-        if let Ok(raw) = fs::read_to_string(&src_rollout) {
-            recent_turns = extract_public_turns(&raw, MAX_RECENT_TURNS);
-        }
+        recent_turns = read_public_turns(src_rollout)
+            .map_err(|_| "Could not read the active Codex conversation.".to_owned())?;
 
         // Only expose/stage native Codex rollout transcript paths when the target is Codex.
         if target_account.provider == ProviderKind::Codex
@@ -442,7 +346,7 @@ pub fn build_handoff_with_rollout(
                 .join("staged-transcripts")
                 .join(&handoff_id)
                 .join(file_name);
-            stage_file_atomic(&src_rollout, &staged_dst)
+            stage_file_atomic(src_rollout, &staged_dst)
                 .map_err(|err| format!("failed to stage Codex rollout: {err}"))?;
             staged_transcript_path = Some(staged_dst.to_string_lossy().into_owned());
         }
@@ -560,6 +464,20 @@ impl ProviderAdapter for CodexAdapter {
         screen_tail: &str,
         handoff_dir: &Path,
     ) -> Result<HandoffBundle, String> {
+        // This adapter has no process handle. Without one, accept only an
+        // unambiguous folder match. Live PTY callers supply the exact file.
+        let candidate = source_account
+            .config_dir
+            .as_deref()
+            .filter(|dir| !dir.is_empty())
+            .and_then(|dir| {
+                crate::conversation::session_conversation(
+                    ProviderKind::Codex,
+                    Path::new(dir),
+                    cwd,
+                    SystemTime::UNIX_EPOCH,
+                )
+            });
         build_handoff_with_rollout(
             session_id,
             cwd,
@@ -567,7 +485,7 @@ impl ProviderAdapter for CodexAdapter {
             target_account,
             screen_tail,
             handoff_dir,
-            None,
+            candidate.as_deref(),
         )
     }
 }
@@ -656,6 +574,43 @@ mod tests {
     }
 
     #[test]
+    fn an_oversized_rollout_record_cannot_supply_a_turn_or_hide_the_next_line() {
+        use std::io::Write as _;
+        let dir = unique_temp_dir("bounded-turns");
+        let path = dir.join("history.jsonl");
+        let mut file = fs::File::create(&path).unwrap();
+        for n in 0..MAX_RECENT_TURNS + 9 {
+            writeln!(
+                file,
+                "{}",
+                serde_json::json!({"type":"user_message","message":n.to_string()})
+            )
+            .unwrap();
+        }
+        // A suffix that looks like a complete record belongs to the oversized line.
+        file.write_all(&vec![b' '; 2 * 1024 * 1024 + 1]).unwrap();
+        writeln!(
+            file,
+            "{}",
+            serde_json::json!({"type":"user_message","message":"wrong"})
+        )
+        .unwrap();
+        write!(
+            file,
+            "{}",
+            serde_json::json!({"type":"agent_message","message":"last"})
+        )
+        .unwrap();
+        drop(file);
+        let turns = read_public_turns(&path).unwrap();
+        assert_eq!(turns.len(), MAX_RECENT_TURNS);
+        assert_eq!(turns[0].text, "10");
+        assert!(turns.iter().all(|t| t.text != "wrong"));
+        assert_eq!(turns.last().unwrap().text, "last");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn build_handoff_withholds_native_path_for_non_codex_target() {
         let dir = unique_temp_dir("cross-provider");
         let codex_home = dir.join("codex-home");
@@ -669,6 +624,8 @@ mod tests {
 
         let rollout_path = rollout_dir.join("rollout-2026-12-04.jsonl");
         let rollout_body = concat!(
+            r#"{"type":"session_meta","payload":{"cwd":"/Users/dev/src/vapor","source":"cli","thread_source":"user"}}"#,
+            "\n",
             r#"{"type":"response_item","payload":{"type":"message","role":"developer","content":[{"type":"input_text","text":"internal system prompt"}]}}"#,
             "\n",
             r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Refactor the router"}]}}"#,
@@ -682,6 +639,33 @@ mod tests {
         let claude_dst = account_for(ProviderKind::Claude, "claude:dst", None);
         let codex_dst = account_for(ProviderKind::Codex, "codex:dst", None);
         let adapter = CodexAdapter::new();
+
+        // A live session may only use its own file. Another conversation in the same
+        // folder must never be staged when the active one disappears or is unknown.
+        let missing = rollout_dir.join("rollout-missing.jsonl");
+        let lost = build_handoff_with_rollout(
+            &SessionId("closed".into()),
+            "/Users/dev/src/vapor",
+            &src,
+            &codex_dst,
+            "limit",
+            &handoff_dir,
+            Some(&missing),
+        );
+        assert!(lost.is_err());
+        let unknown = build_handoff_with_rollout(
+            &SessionId("unknown".into()),
+            "/Users/dev/src/vapor",
+            &src,
+            &codex_dst,
+            "limit",
+            &handoff_dir,
+            None,
+        )
+        .unwrap();
+        assert!(unknown.staged_transcript_path.is_none());
+        assert!(unknown.recent_turns.is_empty());
+        assert!(unknown.watermark.is_none());
 
         // Non-Codex target: public turns exported, native transcript path withheld.
         let cross = adapter
@@ -755,6 +739,33 @@ mod tests {
     }
 
     #[test]
+    fn only_a_headerless_history_can_supply_an_unscoped_result() {
+        let home = unique_temp_dir("legacy-rollout");
+        let day = home.join("sessions");
+        fs::create_dir_all(&day).unwrap();
+        let before = day.join("rollout-a.jsonl");
+        let after = day.join("rollout-b.jsonl");
+        let now = SystemTime::now();
+        for path in [&before, &after] {
+            fs::write(path, r#"{"type":"event_msg"}"#).unwrap();
+            fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(now)
+                .unwrap();
+        }
+        assert_eq!(find_latest_rollout_for_cwd(&home, "/work/app"), Some(after));
+        fs::write(
+            before,
+            r#"{"type":"session_meta","payload":{"cwd":"/work/other"}}"#,
+        )
+        .unwrap();
+        assert!(find_latest_rollout_for_cwd(&home, "/work/app").is_none());
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
     fn build_handoff_excludes_side_chat_subagent_and_other_cwd_rollouts() {
         let dir = unique_temp_dir("primary-handoff-filter");
         let codex_home = dir.join("codex-home");
@@ -776,10 +787,10 @@ mod tests {
             path
         };
 
-        let _primary = write_timed(
-            "rollout-2026-12-12T00-00-00-01a26313.jsonl",
+        let primary = write_timed(
+            "rollout-2026-12-12T00-00-00-main.jsonl",
             concat!(
-                r#"{"type":"session_meta","payload":{"id":"01a26313","cwd":"/Users/dev/src/vapor","source":"cli","thread_source":"user"}}"#,
+                r#"{"type":"session_meta","payload":{"id":"main","cwd":"/work/demo","source":"cli","thread_source":"user"}}"#,
                 "\n",
                 r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"primary release verification"}]}}"#,
                 "\n"
@@ -787,29 +798,29 @@ mod tests {
             0,
         );
         let side_chat = write_timed(
-            "rollout-2026-12-12T00-05-00-01a26484.jsonl",
+            "rollout-2026-12-12T00-05-00-side.jsonl",
             concat!(
-                r#"{"type":"session_meta","payload":{"id":"01a26484","cwd":"/Users/dev/src/vapor","source":"cli","thread_source":"tui_side_chat","forked_from_id":"01a26313"}}"#,
+                r#"{"type":"session_meta","payload":{"id":"side","cwd":"/work/demo","source":"cli","thread_source":"tui_side_chat","forked_from_id":"main"}}"#,
                 "\n",
                 r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"side chat late completion"}]}}"#,
                 "\n"
             ),
             30,
         );
-        let _subagent = write_timed(
-            "rollout-2026-12-12T00-06-00-01a2631f.jsonl",
+        let subagent = write_timed(
+            "rollout-2026-12-12T00-06-00-child.jsonl",
             concat!(
-                r#"{"type":"session_meta","payload":{"id":"01a2631f","cwd":"/Users/dev/src/vapor","source":{"subagent":{"thread_spawn":{"parent_thread_id":"01a26313"}}},"thread_source":"subagent"}}"#,
+                r#"{"type":"session_meta","payload":{"id":"child","cwd":"/work/demo","source":{"subagent":{"thread_spawn":{"parent_thread_id":"main"}}},"thread_source":"subagent"}}"#,
                 "\n",
                 r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"spawned helper task"}]}}"#,
                 "\n"
             ),
             45,
         );
-        let _other_cwd = write_timed(
-            "rollout-2026-12-12T00-07-00-01a26999.jsonl",
+        let other = write_timed(
+            "rollout-2026-12-12T00-07-00-other.jsonl",
             concat!(
-                r#"{"type":"session_meta","payload":{"id":"01a26999","cwd":"/Users/dev/src/other-repo","source":"cli","thread_source":"user"}}"#,
+                r#"{"type":"session_meta","payload":{"id":"other","cwd":"/work/other","source":"cli","thread_source":"user"}}"#,
                 "\n",
                 r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"unrelated repo work"}]}}"#,
                 "\n"
@@ -817,16 +828,22 @@ mod tests {
             60,
         );
 
+        assert_eq!(find_latest_rollout(&codex_home).as_ref(), Some(&other));
+        assert_eq!(
+            find_latest_rollout_for_cwd(&codex_home, "/work/demo").as_ref(),
+            Some(&primary)
+        );
+        assert!(find_latest_rollout_for_cwd(&codex_home, "/work/missing").is_none());
         let src = account_for(ProviderKind::Codex, "codex:src", Some(&codex_home));
         let dst = account_for(ProviderKind::Codex, "codex:dst", None);
         let adapter = CodexAdapter::new();
 
-        // Picks the primary rollout for `/Users/dev/src/vapor`, ignoring newer side-chat,
+        // Picks the primary rollout for `/work/demo`, ignoring newer side-chat,
         // subagent, and other-folder rollouts.
         let bundle = adapter
             .build_handoff(
                 &SessionId("sess-primary".to_string()),
-                "/Users/dev/src/vapor",
+                "/work/demo",
                 &src,
                 &dst,
                 "usage limit hit",
@@ -840,7 +857,7 @@ mod tests {
         let missing = adapter
             .build_handoff(
                 &SessionId("sess-missing".to_string()),
-                "/Users/dev/src/no-rollout-here",
+                "/work/missing",
                 &src,
                 &dst,
                 "usage limit hit",
@@ -850,23 +867,58 @@ mod tests {
         assert!(missing.recent_turns.is_empty());
         assert!(missing.staged_transcript_path.is_none());
 
-        // Even an explicit side-chat rollout is rejected in favor of the primary rollout.
-        let explicit_rejected = build_handoff_with_rollout(
-            &SessionId("sess-explicit-side-chat".to_string()),
-            "/Users/dev/src/vapor",
-            &src,
+        for bad in [&side_chat, &subagent, &other] {
+            assert!(
+                build_handoff_with_rollout(
+                    &SessionId("explicit".into()),
+                    "/work/demo",
+                    &src,
+                    &dst,
+                    "limit",
+                    &handoff_dir,
+                    Some(bad)
+                )
+                .is_err()
+            );
+        }
+        let second = fs::read_to_string(&primary)
+            .unwrap()
+            .replace("primary release verification", "a second root");
+        write_timed("rollout-peer.jsonl", &second, 90);
+        let ambiguous = adapter
+            .build_handoff(
+                &SessionId("ambiguous".into()),
+                "/work/demo",
+                &src,
+                &dst,
+                "limit",
+                &handoff_dir,
+            )
+            .unwrap();
+        assert!(
+            ambiguous.recent_turns.is_empty()
+                && ambiguous.staged_transcript_path.is_none()
+                && ambiguous.watermark.is_none()
+        );
+        let managed = account_for(
+            ProviderKind::Codex,
+            &format!("codex:managed:{}", "a".repeat(64)),
+            None,
+        );
+        let exact = build_handoff_with_rollout(
+            &SessionId("exact".into()),
+            "/work/demo",
+            &managed,
             &dst,
-            "usage limit hit",
+            "limit",
             &handoff_dir,
-            Some(&side_chat),
+            Some(&primary),
         )
         .unwrap();
-        assert_eq!(explicit_rejected.recent_turns.len(), 1);
-        assert_eq!(
-            explicit_rejected.recent_turns[0].text,
-            "primary release verification"
-        );
-
+        assert!(exact.watermark.is_none());
+        assert_eq!(exact.recent_turns.len(), 1);
+        assert_eq!(exact.recent_turns[0].text, "primary release verification");
+        assert!(exact.staged_transcript_path.is_some());
         let _ = fs::remove_dir_all(&dir);
     }
 }

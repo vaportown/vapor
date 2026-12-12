@@ -791,6 +791,23 @@ mod unix_e2e {
     /// ready. The replacement is passed over, and the session moves to the next harness.
     fn real_pty_rotation_passes_over_a_replacement_that_never_reaches_its_prompt() {
         // spec[verify session.rotation.at-limit]
+        check_unavailable_replacement(
+            "\x1b[2J\x1b[H Fable 5.2 now runs on usage credits. Switch models?\r\n\r\n \
+                     ❯ 1. Continue with usage credits\r\n   2. Stay on Fable 5.2\r\n\r\n \
+                     Enter to confirm · Esc to cancel",
+        );
+    }
+
+    fn real_pty_skips_an_empty_editor_that_reports_a_turn_in_progress() {
+        // spec[verify session.rotation.at-limit]
+        check_unavailable_replacement(&format!(
+            "{}{}",
+            samples::CLAUDE_IDLE,
+            vapor_vt::encode_osc_7501(vapor_vt::ProgramStatus::Working, "")
+        ));
+    }
+
+    fn check_unavailable_replacement(initial: &str) {
         let dir = unique_temp_dir("stuck-replacement");
         let handoff_dir = dir.join("handoffs");
         let store = LocalPoolStore::in_memory();
@@ -810,21 +827,14 @@ mod unix_e2e {
                 frame_file(&dir, "limit", &fable_limit_menu())
             ),
         );
-        // A launch dialog the wrapper does not answer, such as a question about paying for
-        // the default model, keeps this client off its prompt until it exits. Admission
-        // ends the same way when its wait runs out; an exit gets there without the wait.
+        // A launch dialog or a busy report keeps the second client unavailable.
+        // An exit ends admission without waiting for its deadline.
         let stuck = dir.join("mock_claude_b.sh");
         write_executable_script(
             &stuck,
             &format!(
                 "#!/bin/sh\n{WATCHDOG}\nstty -icanon -echo\ncat '{}'\nsleep 0.3\nexit 0\n",
-                frame_file(
-                    &dir,
-                    "launch-dialog",
-                    "\x1b[2J\x1b[H Fable 5.2 now runs on usage credits. Switch models?\r\n\r\n \
-                     ❯ 1. Continue with usage credits\r\n   2. Stay on Fable 5.2\r\n\r\n \
-                     Enter to confirm · Esc to cancel",
-                )
+                frame_file(&dir, "unavailable", initial)
             ),
         );
         let ready = dir.join("mock_claude_c.sh");
@@ -1482,13 +1492,16 @@ mod unix_e2e {
 
     fn real_pty_rotation_reports_an_unsent_handoff_until_the_person_submits_it() {
         let dir = unique_temp_dir("rotation-draft");
+        // Startup finishes before this client can accept a handoff. Only a new
+        // working report after the person submits the draft can clear the hold.
         let idle = frame_file(
             &dir,
             "idle",
             &format!(
-                "{}{}",
+                "{}{}{}",
                 samples::CLAUDE_IDLE,
-                vapor_vt::encode_osc_7501(vapor_vt::ProgramStatus::Working, "")
+                vapor_vt::encode_osc_7501(vapor_vt::ProgramStatus::Working, ""),
+                vapor_vt::encode_osc_7501(vapor_vt::ProgramStatus::Idle, "")
             ),
         );
         let draft = frame_file(
@@ -2199,6 +2212,14 @@ mod unix_e2e {
     }
 
     fn real_pty_continues_a_turn_that_failed_transiently_and_only_once() {
+        check_continuation(true);
+    }
+
+    fn real_pty_does_not_submit_a_replaced_continuation() {
+        check_continuation(false);
+    }
+
+    fn check_continuation(matching: bool) {
         let dir = unique_temp_dir("auto-continue");
         let cfg = dir.join("cfg");
         let cwd = dir.to_string_lossy().into_owned();
@@ -2206,10 +2227,14 @@ mod unix_e2e {
         fs::create_dir_all(&project).unwrap();
         let transcript = project.join("conversation.jsonl");
 
-        // Runs a turn, records an API failure the client marks as transient, and returns to
-        // an empty prompt. The first line typed there is echoed back. The mock then runs
-        // another turn and returns to the prompt with that same failure still the last
-        // thing in the conversation, and reports anything typed in the next 0.6 s.
+        // Draw the client's editor explicitly. A different draft can replace a
+        // continuation before its Enter without a keystroke from the person.
+        let echo = if matching {
+            CONTINUE_PROMPT
+        } else {
+            "A different draft"
+        };
+        let draft = samples::CLAUDE_IDLE.replace("❯ ", &format!("❯ {echo}"));
         let script = dir.join("mock_claude.sh");
         write_executable_script(
             &script,
@@ -2220,15 +2245,22 @@ mod unix_e2e {
                  sleep 0.08\n\
                  now=$({STAMP})\n\
                  printf '{{\"type\":\"assistant\",\"isApiErrorMessage\":true,\"error\":\"rate_limit\",\"apiError\":null,\"apiErrorStatus\":429,\"apiErrorIsTransient\":true,\"sessionId\":\"s\",\"timestamp\":\"%s\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"text\",\"text\":\"API Error\"}}]}}}}\\n' \"$now\" > '{transcript}'\n\
+                 stty raw -echo\n\
                  cat '{idle}'\n\
-                 IFS= read -r line\n\
+                 line=$(dd bs=1 count={size} 2>/dev/null)\n\
+                 cat '{draft}'\n\
+                 stty raw -echo min 0 time 9\n\
+                 {read}\n\
                  cat '{working}'\n\
                  sleep 0.08\n\
-                 stty -icanon -echo min 0 time 3\n\
+                 stty raw -echo min 0 time 3\n\
                  cat '{idle}'\n\
                  more=$(dd bs=64 count=1 2>/dev/null | od -An -tx1 | tr -d ' \\n')\n\
-                 printf \"\\033[2J\\033[HTYPED: %s\\r\\nAFTER more=[%s]\\r\\n\" \"$line\" \"$more\"\n\
+                 printf \"\\033[2J\\033[HTYPED: %s\\r\\nENTER=[%s]\\r\\nAFTER more=[%s]\\r\\n\" \"$line\" \"$key\" \"$more\"\n\
                  exit 0\n",
+                size = CONTINUE_PROMPT.len(),
+                draft = frame_file(&dir, "echo", &draft),
+                read = read_key("key"),
                 working = frame_file(&dir, "working", samples::CLAUDE_WORKING),
                 idle = frame_file(&dir, "idle", samples::CLAUDE_IDLE),
                 transcript = transcript.to_string_lossy(),
@@ -2241,6 +2273,7 @@ mod unix_e2e {
             .unwrap();
         let mut config = RunnerConfig::new(ProviderKind::Claude, cwd);
         config.session_id = SessionId("e2e-continue-1".to_string());
+        config.cols = 160;
         config.continue_policy.first_wait_ms = 0;
         config.pace = fast_pace();
         config.pace.idle_settle = Duration::from_millis(60);
@@ -2264,6 +2297,8 @@ mod unix_e2e {
             captured.contains(&format!("TYPED: {CONTINUE_PROMPT}")),
             "the interrupted turn should be continued:\n{captured}"
         );
+        let expected = if matching { "ENTER=[0d]" } else { "ENTER=[]" };
+        assert!(captured.contains(expected), "captured:\n{captured}");
         assert!(
             captured.contains("AFTER more=[]"),
             "one failure is continued once, however often it is read again:\n{captured}"
@@ -4185,18 +4220,67 @@ mod unix_e2e {
     /// with subagent rollouts), the structured `usage_limit_exceeded` record in the child's
     /// open root rollout still rotates the session and stages its turns into the handoff.
     fn real_pty_rotates_from_rollout_usage_limit_when_screen_layout_is_unrecognized() {
+        check_rollout_limit(false);
+    }
+
+    fn real_pty_original_progress_during_admission_cancels_the_rotation() {
+        check_rollout_limit(true);
+    }
+
+    // Keep the original alive through the last recheck, even on a busy host.
+    // Let it finish only when the runner releases a lease.
+    struct SignalOnRelease {
+        store: LocalPoolStore,
+        signal: fs::File,
+    }
+
+    impl vapor_core::contracts::PoolTransport for SignalOnRelease {
+        fn acquire_lease(
+            &self,
+            req: vapor_proto::AcquireLeaseRequest,
+        ) -> Result<Option<vapor_proto::Lease>, String> {
+            self.store.acquire_lease(req)
+        }
+        fn renew_lease(&self, token: vapor_proto::LeaseToken, ttl: u64) -> Result<bool, String> {
+            self.store.renew_lease(token, ttl)
+        }
+        fn release_lease(&self, token: vapor_proto::LeaseToken) -> Result<(), String> {
+            self.store.release_lease(token)?;
+            (&self.signal).write_all(b"released\n").unwrap();
+            Ok(())
+        }
+        fn list_accounts(&self) -> Result<Vec<AccountRecord>, String> {
+            self.store.list_accounts()
+        }
+    }
+
+    fn check_rollout_limit(resumed: bool) {
         let dir = unique_temp_dir("rollout-limit-fallback");
+        let fifo = dir.join("retired.fifo");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let signal = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&fifo)
+            .unwrap();
         let store = LocalPoolStore::in_memory();
-        let managed_home = dir.join("managed-seat-home");
-        let sessions_day = managed_home.join("sessions/2026/12/12");
+        let profile_a = dir.join("profile-a");
+        let sessions_day = profile_a.join("sessions/2026/12/12");
         let cfg_b = dir.join("cfg-b");
         let handoff_dir = dir.join("handoffs");
         fs::create_dir_all(&sessions_day).unwrap();
         fs::create_dir_all(&cfg_b).unwrap();
 
-        let mut seat_a = make_claude_account("codex:a", "Codex Seat A", &managed_home);
+        // A regular Codex harness without a folder uses CODEX_HOME or ~/.codex.
+        // Bind this launcher to the profile that holds the synthetic conversation.
+        let mut seat_a = make_claude_account("codex:a", "Codex Seat A", &profile_a);
         seat_a.provider = ProviderKind::Codex;
-        seat_a.config_dir = None;
         store.upsert_account(seat_a).unwrap();
 
         let mut seat_b = make_claude_account("codex:b", "Codex Seat B", &cfg_b);
@@ -4204,15 +4288,15 @@ mod unix_e2e {
         store.upsert_account(seat_b).unwrap();
 
         let root_rollout = sessions_day
-            .join("rollout-2026-12-12T00-00-00-01a26313-a47c-7a50-93bb-82c9e20db3df.jsonl");
+            .join("rollout-2026-12-12T00-00-00-11111111-2222-4333-8444-000000000001.jsonl");
         let subagent_rollout = sessions_day
-            .join("rollout-2026-12-12T00-00-01-01a2631f-56e2-78d2-8de9-2073c2ff3595.jsonl");
+            .join("rollout-2026-12-12T00-00-01-11111111-2222-4333-8444-000000000002.jsonl");
         let side_chat_rollout = sessions_day
-            .join("rollout-2026-12-12T00-00-02-01a26484-9b99-7120-a110-4b8b517f0001.jsonl");
+            .join("rollout-2026-12-12T00-00-02-11111111-2222-4333-8444-000000000003.jsonl");
         let cwd_str = dir.to_string_lossy().into_owned();
 
-        // Launcher spawns a grandchild holding primary, spawned subagent, and `tui_side_chat`
-        // writable rollouts open, while drawing an unfamiliar screen classified as `Unknown`.
+        // A grandchild holds the main, worker, and side conversation open for writing
+        // while drawing an unfamiliar screen that `vapor-vt` classifies as `Unknown`.
         let child_client = dir.join("mock_codex_child.sh");
         write_executable_script(
             &child_client,
@@ -4220,21 +4304,22 @@ mod unix_e2e {
                 "#!/bin/sh\n\
                  exec 3>>'{root}' 4>>'{sub}' 5>>'{side}'\n\
                  now=$({STAMP})\n\
-                 printf '{{\"timestamp\":\"%s\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"01a26313-a47c-7a50-93bb-82c9e20db3df\",\"cwd\":\"{cwd}\",\"source\":\"cli\",\"thread_source\":\"user\",\"model_provider\":\"openai\"}}}}\\n' \"$now\" >&3\n\
+                 printf '{{\"timestamp\":\"%s\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"11111111-2222-4333-8444-000000000001\",\"cwd\":\"{cwd}\",\"source\":\"cli\",\"model_provider\":\"openai\"}}}}\\n' \"$now\" >&3\n\
                  printf '{{\"timestamp\":\"%s\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"verify release budgets\"}}]}}}}\\n' \"$now\" >&3\n\
                  printf '{{\"timestamp\":\"%s\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"task_complete\",\"last_agent_message\":null,\"error\":{{\"message\":\"You hit your usage limit.\",\"codex_error_info\":\"usage_limit_exceeded\"}}}}}}\\n' \"$now\" >&3\n\
-                 printf '{{\"timestamp\":\"%s\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"01a2631f-56e2-78d2-8de9-2073c2ff3595\",\"cwd\":\"{cwd}\",\"source\":{{\"subagent\":{{\"thread_spawn\":{{\"parent_thread_id\":\"01a26313-a47c-7a50-93bb-82c9e20db3df\"}}}}}},\"thread_source\":\"subagent\",\"model_provider\":\"openai\"}}}}\\n' \"$now\" >&4\n\
-                 printf '{{\"timestamp\":\"%s\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"01a26484-9b99-7120-a110-4b8b517f0001\",\"cwd\":\"{cwd}\",\"source\":\"cli\",\"thread_source\":\"tui_side_chat\",\"forked_from_id\":\"01a26313-a47c-7a50-93bb-82c9e20db3df\",\"model_provider\":\"openai\"}}}}\\n' \"$now\" >&5\n\
-                 printf '{{\"timestamp\":\"%s\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"side chat must not be handed off\"}}]}}}}\\n' \"$now\" >&5\n\
+                 printf '{{\"timestamp\":\"%s\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"11111111-2222-4333-8444-000000000002\",\"cwd\":\"{cwd}\",\"source\":{{\"subagent\":{{\"thread_spawn\":{{\"parent_thread_id\":\"11111111-2222-4333-8444-000000000001\"}}}}}},\"model_provider\":\"openai\"}}}}\\n' \"$now\" >&4\n\
+                 printf '{{\"timestamp\":\"%s\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"11111111-2222-4333-8444-000000000003\",\"cwd\":\"{cwd}\",\"source\":\"cli\",\"thread_source\":\"tui_side_chat\",\"forked_from_id\":\"11111111-2222-4333-8444-000000000001\",\"model_provider\":\"openai\"}}}}\\n' \"$now\" >&5\n\
+                 printf '{{\"timestamp\":\"%s\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"sentinel from side chat\"}}]}}}}\\n' \"$now\" >&5\n\
                  printf 'Unrecognized future split UI :: quota exhausted\\r\\n[pane-left] :: [pane-right]\\r\\n'\n\
-                 sleep 2\n",
+                 IFS= read -r ack < retired.fifo || exit 8\n\
+                 printf 'ORIGINAL_FINISHED\\r\\n'\n",
                 root = root_rollout.display(),
                 sub = subagent_rollout.display(),
                 side = side_chat_rollout.display(),
                 cwd = cwd_str,
             ),
         );
-        let launcher_a = dir.join("mock_diocles_launcher.sh");
+        let launcher_a = dir.join("mock_profile_launcher.sh");
         write_executable_script(
             &launcher_a,
             &format!(
@@ -4266,11 +4351,25 @@ mod unix_e2e {
             script_b.to_string_lossy().into_owned(),
         );
         let host_out = SharedBuf::default();
-        let outcome = PtySessionRunner::new(config, store)
+        let replacement_attempted = Arc::new(AtomicBool::new(false));
+        let attempted = replacement_attempted.clone();
+        let (events, sink) = event_log();
+        let outcome = PtySessionRunner::new(config, SignalOnRelease { store, signal })
+            .with_event_callback(sink)
             .with_spawn_customizer(move |account, mut spec| {
                 spec.program = if account.id.0 == "codex:a" {
                     a.clone()
                 } else {
+                    attempted.store(true, Ordering::SeqCst);
+                    if resumed {
+                        let mut original = fs::OpenOptions::new()
+                            .append(true)
+                            .open(&root_rollout)
+                            .unwrap();
+                        writeln!(original, "{}",serde_json::json!({
+                            "type":"event_msg","payload":{"type":"task_started","turn_id":"next"}
+                        })).unwrap();
+                    }
                     b.clone()
                 };
                 spec.argv.clear();
@@ -4281,6 +4380,31 @@ mod unix_e2e {
 
         let captured = host_out.as_string();
         assert_eq!(outcome.exit_code, 0, "captured:\n{captured}");
+        assert!(
+            replacement_attempted.load(Ordering::SeqCst),
+            "captured:\n{captured}"
+        );
+        if resumed {
+            assert_eq!(outcome.swap_epoch, SwapEpoch(0));
+            assert_eq!(outcome.active_account_id, AccountId("codex:a".to_owned()));
+            assert!(captured.contains("ORIGINAL_FINISHED"), "{captured}");
+            assert!(!captured.contains("CODEX_RECEIVED_HANDOFF"));
+            assert!(!captured.contains("No harness has capacity"));
+            assert!(
+                !events
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|event| matches!(event, PoolEvent::HandoffCommitted(_)))
+            );
+            assert!(!fs::read_dir(&handoff_dir).unwrap().flatten().any(|entry| {
+                entry
+                    .path()
+                    .extension()
+                    .is_some_and(|suffix| suffix == "json")
+            }));
+            return;
+        }
         assert_eq!(outcome.swap_epoch, SwapEpoch(1), "captured:\n{captured}");
         assert_eq!(outcome.active_account_id, AccountId("codex:b".to_string()));
         assert!(
@@ -4295,13 +4419,10 @@ mod unix_e2e {
             .find(|path| path.extension().and_then(|e| e.to_str()) == Some("json"))
             .expect("handoff JSON written");
         let handoff_json = fs::read_to_string(handoff_file).expect("read handoff JSON");
+        assert!(!handoff_json.contains("sentinel from side chat"));
         assert!(
             handoff_json.contains("verify release budgets"),
-            "managed Codex rollout turns should be staged into handoff JSON: {handoff_json}"
-        );
-        assert!(
-            !handoff_json.contains("side chat must not be handed off"),
-            "tui_side_chat rollout turns must not be handed off: {handoff_json}"
+            "the active Codex turns should be staged into handoff JSON: {handoff_json}"
         );
         assert!(
             handoff_json.contains("staged-transcripts"),
@@ -4354,6 +4475,7 @@ mod unix_e2e {
         // About 0.7 to 1.1 s each; together about half of the timed run's PTY waiting:
         // each holds a slot through several settle windows or a full rotation.
         real_pty_rotation_passes_over_a_replacement_that_never_reaches_its_prompt,
+        real_pty_skips_an_empty_editor_that_reports_a_turn_in_progress,
         real_pty_rotation_sends_the_handoff_with_an_enter_of_its_own,
         real_pty_inbox_presses_enter_again_when_the_client_swallowed_the_first,
         real_pty_rotation_reports_an_unsent_handoff_until_the_person_submits_it,
@@ -4368,7 +4490,9 @@ mod unix_e2e {
         // The four slowest left in the timed run, 0.6 to 0.8 s each of settle windows and
         // pacing waits, moved when the timed run neared its budget again.
         real_pty_continues_a_turn_that_failed_transiently_and_only_once,
+        real_pty_does_not_submit_a_replaced_continuation,
         real_pty_rotates_from_rollout_usage_limit_when_screen_layout_is_unrecognized,
+        real_pty_original_progress_during_admission_cancels_the_rotation,
         real_pty_rotation_sends_no_more_keys_into_a_different_draft,
         real_pty_rotation_keeps_an_unknown_response_unconfirmed,
         real_pty_rotation_resumes_a_reopened_session_on_the_next_harness,
