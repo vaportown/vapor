@@ -439,12 +439,12 @@ pub(crate) mod tests {
     fn staging_and_activating_links_every_command_through_current() {
         let root = temp("activate");
         let layout = layout(&root);
-        let archive = fake_archive(&root, "0.8.0", "vapor-trail-0.3.1");
+        let archive = fake_archive(&root, "0.8.0", "vapor-trail-0.6.2");
         let first = layout.stage(&v("0.8.0"), &archive).unwrap();
         assert_eq!(first.name, "0.8.0");
         layout.activate(&first).unwrap();
         assert_eq!(layout.current_version(), Some(v("0.8.0")));
-        for name in ["vapor", "vapord", "vapor-plugin-host", "vapor-trail-0.3.1"] {
+        for name in ["vapor", "vapord", "vapor-plugin-host", "vapor-trail-0.6.2"] {
             let link = layout.bin_dir.join(name);
             assert_eq!(
                 std::fs::read_link(&link).unwrap(),
@@ -459,15 +459,15 @@ pub(crate) mod tests {
 
         // The next release renames its companion: the old link goes, the new one comes.
         std::fs::write(layout.bin_dir.join("vapor-browser"), "another program").unwrap();
-        let archive = fake_archive(&root, "0.9.0", "vapor-trail-0.6.2");
+        let archive = fake_archive(&root, "0.9.0", "vapor-trail-0.6.4");
         let second = layout.stage(&v("0.9.0"), &archive).unwrap();
         layout.activate(&second).unwrap();
         assert_eq!(
             reported_version(&layout.bin_dir.join("vapor")),
             Some(v("0.9.0"))
         );
-        assert!(layout.bin_dir.join("vapor-trail-0.6.2").exists());
-        assert!(std::fs::symlink_metadata(layout.bin_dir.join("vapor-trail-0.3.1")).is_err());
+        assert!(layout.bin_dir.join("vapor-trail-0.6.4").exists());
+        assert!(std::fs::symlink_metadata(layout.bin_dir.join("vapor-trail-0.6.2")).is_err());
         assert_eq!(
             std::fs::read_to_string(layout.bin_dir.join("vapor-browser")).unwrap(),
             "another program"

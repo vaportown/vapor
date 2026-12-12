@@ -1,0 +1,128 @@
+name: Release build cache
+
+# Seed default-branch Cargo caches for the four release archive targets and the
+# five-slice Apple app-core XCFramework whenever Cargo manifests, lockfile, or
+# toolchain change on main. Pull requests and release tags restore these exact
+# shared-key entries in release-build.yml instead of compiling cold.
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "docs/**"
+  workflow_dispatch:
+
+concurrency:
+  group: release-cache-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  PYTHONDONTWRITEBYTECODE: "1"
+
+jobs:
+  warm-release:
+    name: Warm release cache (${{ matrix.target }})
+    if: github.ref == 'refs/heads/main'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-24.04
+            musl: false
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-24.04
+            musl: true
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-24.04-arm
+            musl: true
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            musl: false
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Check for an existing release cache entry
+        id: lookup
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: release-${{ matrix.os }}-${{ matrix.target }}
+          lookup-only: true
+          save-if: false
+
+      - name: Install musl toolchain
+        if: matrix.musl && steps.lookup.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+
+      - name: Restore fallback cache and save updated dependencies
+        if: steps.lookup.outputs.cache-hit != 'true'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: release-${{ matrix.os }}-${{ matrix.target }}
+
+      - name: Compile release dependencies
+        if: steps.lookup.outputs.cache-hit != 'true'
+        env:
+          VAPOR_BUILD_COMMIT: ${{ github.sha }}
+        run: |
+          cargo build --release --locked --target "${{ matrix.target }}" --bin vapor-runtime --bin vapor-plugin-host
+
+  warm-apple-framework:
+    name: Warm Apple XCFramework cache
+    if: github.ref == 'refs/heads/main'
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+          targets: aarch64-apple-darwin,x86_64-apple-darwin,aarch64-apple-ios,aarch64-apple-ios-sim,x86_64-apple-ios
+
+      - name: Check for an existing Apple XCFramework cache entry
+        id: lookup
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: apple-framework-${{ runner.os }}
+          lookup-only: true
+          save-if: false
+
+      - name: Cache uniffi-bindgen 0.33.0
+        if: steps.lookup.outputs.cache-hit != 'true'
+        id: bindgen
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: ~/.cache/vapor-uniffi-0.33.0
+          key: ${{ runner.os }}-uniffi-bindgen-0.33.0
+
+      - name: Build uniffi-bindgen 0.33.0 on cache miss
+        if: steps.lookup.outputs.cache-hit != 'true' && steps.bindgen.outputs.cache-hit != 'true'
+        run: |
+          cargo install --locked --version 0.33.0 --features cli --bin uniffi-bindgen --root "$HOME/.cache/vapor-uniffi-0.33.0" uniffi
+
+      - name: Restore fallback cache and save updated Apple dependencies
+        if: steps.lookup.outputs.cache-hit != 'true'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: apple-framework-${{ runner.os }}
+
+      - name: Compile Apple app-core slices
+        if: steps.lookup.outputs.cache-hit != 'true'
+        run: |
+          VAPOR_UNIFFI_BINDGEN="$HOME/.cache/vapor-uniffi-0.33.0/bin/uniffi-bindgen" bash scripts/package-app-core-xcframework.sh "$RUNNER_TEMP/apple-dist"
