@@ -2,12 +2,115 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 use crate::client::{DEFAULT_DAEMON_URL, VaporClient};
+use serde::Deserialize;
 use std::io::Read;
+mod evidence;
+use vapor_proto::field_evidence::{EvidenceSearch, matches_read};
+use vapor_proto::field_memory::{
+    MemoryEntry, MemoryRead, MemoryWrite, MemoryWriteResult, exact_reference,
+};
+
+const INVALID_REPLY: &str = "Invalid Field response";
+
+enum MemoryRequest {
+    Read(MemoryRead),
+    Search(EvidenceSearch),
+    Write(MemoryWrite),
+    Management,
+}
+
+impl MemoryRequest {
+    fn parse(op: &str, bytes: &[u8]) -> Result<Self, &'static str> {
+        match op {
+            "search" => {
+                let search: EvidenceSearch =
+                    serde_json::from_slice(bytes).map_err(|_| "Invalid Field search")?;
+                if search.valid() {
+                    Ok(Self::Search(search))
+                } else {
+                    Err("Invalid Field search")
+                }
+            }
+            "read" => serde_json::from_slice(bytes)
+                .map(Self::Read)
+                .map_err(|_| "Invalid Field read"),
+            "write" => serde_json::from_slice(bytes)
+                .map(Self::Write)
+                .map_err(|_| "Invalid Field write"),
+            "grant" | "revoke" => Ok(Self::Management),
+            _ => Err("Invalid Field operation"),
+        }
+    }
+
+    fn pass_request(&self) -> Result<(&'static str, serde_json::Value), &'static str> {
+        match self {
+            Self::Search(q) => serde_json::to_value(q).map(|v| ("field/search", v)),
+            Self::Read(q) => serde_json::to_value(q).map(|v| ("field/read", v)),
+            Self::Write(w) => serde_json::to_value(w).map(|v| ("field/write", v)),
+            Self::Management => return Err("Only the person manages Field memory grants"),
+        }
+        .map_err(|_| "Invalid Field request")
+    }
+
+    fn checked_reply(&self, bytes: &[u8], markdown: bool) -> Result<String, &'static str> {
+        if bytes.len() > 32 * 1024 {
+            return Err(INVALID_REPLY);
+        }
+        match self {
+            Self::Search(q) => return evidence::reply(q, bytes, markdown),
+            Self::Read(q) => {
+                let row: MemoryEntry = serde_json::from_slice(bytes).map_err(|_| INVALID_REPLY)?;
+                if !matches_read(q, &row) {
+                    return Err(INVALID_REPLY);
+                }
+                serde_json::to_string(&row)
+            }
+            Self::Write(w) => {
+                let result: MemoryWriteResult =
+                    serde_json::from_slice(bytes).map_err(|_| INVALID_REPLY)?;
+                let matches = match &result {
+                    MemoryWriteResult::Saved { receipt } => {
+                        receipt.sequence > 0
+                            && exact_reference(&receipt.reference).is_some_and(|(name, rev)| {
+                                name == w.reference
+                                    && Some(rev) == w.expected_revision.checked_add(1)
+                            })
+                    }
+                    MemoryWriteResult::Conflict {
+                        current: Some(reference),
+                    } => exact_reference(reference).is_some_and(|(name, _)| name == w.reference),
+                    MemoryWriteResult::Conflict { current: None }
+                    | MemoryWriteResult::Unavailable => true,
+                };
+                if !matches {
+                    return Err(INVALID_REPLY);
+                }
+                serde_json::to_string(&result)
+            }
+            Self::Management => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Applied {
+                    applied: bool,
+                }
+                let result: Applied = serde_json::from_slice(bytes).map_err(|_| INVALID_REPLY)?;
+                return if result.applied {
+                    Ok(r#"{"applied":true}"#.into())
+                } else {
+                    Err(INVALID_REPLY)
+                };
+            }
+        }
+        .map_err(|_| INVALID_REPLY)
+    }
+}
 
 mod selection;
 
 pub(crate) async fn run(args: &[String]) -> Result<i32, String> {
-    let usage = "usage: vapor field {quotes (prepare|save|search|forget) | selection (prepare|confirm|status|cancel)} --stdin";
+    let usage = "usage: vapor field {quotes (prepare|save|search|forget) | memory (grant|revoke|write|read) | selection (prepare|confirm|status|cancel)} --stdin\n       vapor field memory search --stdin [--markdown]";
+    let markdown = matches!(args,[kind,op,flag,format] if kind=="memory" && op=="search" && flag=="--stdin" && format=="--markdown");
+    let args = if markdown { &args[..3] } else { args };
     let [kind, op, input] = args else {
         return Err(usage.into());
     };
@@ -17,29 +120,140 @@ pub(crate) async fn run(args: &[String]) -> Result<i32, String> {
     if kind == "selection" {
         return selection::run(op).await;
     }
-    let path = match (kind.as_str(), op.as_str()) {
-        ("quotes", "prepare") => "/v1/field/forum-quotes/prepare",
-        ("quotes", "save") => "/v1/field/forum-quotes/save",
-        ("quotes", "search") => "/v1/field/forum-quotes/search",
-        ("quotes", "forget") => "/v1/field/forum-quotes/forget",
+    let (path, purpose) = match (kind.as_str(), op.as_str()) {
+        ("quotes", "prepare") => ("/v1/field/forum-quotes/prepare", "Forum quotes"),
+        ("quotes", "save") => ("/v1/field/forum-quotes/save", "Forum quotes"),
+        ("quotes", "search") => ("/v1/field/forum-quotes/search", "Forum quotes"),
+        ("quotes", "forget") => ("/v1/field/forum-quotes/forget", "Forum quotes"),
+        ("memory", "grant") => ("/v1/field/memory/grant", "Field memory"),
+        ("memory", "revoke") => ("/v1/field/memory/revoke", "Field memory"),
+        ("memory", "write") => ("/v1/field/memory/write", "Field memory"),
+        ("memory", "search") => ("/v1/field/memory/search", "Field memory"),
+        ("memory", "read") => ("/v1/field/memory/read", "Field memory"),
         _ => return Err(usage.into()),
     };
-    let home = crate::client::local_person_home("Forum quotes")?;
+    let in_pass = kind == "memory" && std::env::var_os("VAPOR_TASK_ID").is_some();
+    let home = if in_pass {
+        if !matches!(op.as_str(), "read" | "write" | "search") {
+            return Err("Only the person manages Field memory grants".into());
+        }
+        None
+    } else {
+        Some(crate::client::local_person_home(purpose)?)
+    };
     let mut body = Vec::new();
     std::io::stdin()
         .lock()
         .take(32 * 1024 + 1)
         .read_to_end(&mut body)
-        .map_err(|_| "Cannot read the quote request")?;
+        .map_err(|_| "Cannot read the Field request")?;
     if body.len() > 32 * 1024 || serde_json::from_slice::<serde_json::Value>(&body).is_err() {
-        return Err("Invalid quote request".into());
+        return Err("Invalid Field request".into());
     }
-    let client = VaporClient::new(DEFAULT_DAEMON_URL, None)?;
-    let answer = client
-        .actor_request("POST", path, Some(&body), None, None, || {
-            crate::trigger_cli::write_token(true, None, None, Some(&home))
-        })
-        .await?;
-    println!("{answer}");
+    let memory = if kind == "memory" {
+        Some(MemoryRequest::parse(op, &body)?)
+    } else {
+        None
+    };
+    let bytes = if let Some(home) = home {
+        let client = VaporClient::new(DEFAULT_DAEMON_URL, None)?;
+        client
+            .actor_response(
+                "POST",
+                path,
+                Some(&body),
+                None,
+                None,
+                Box::new(|| crate::trigger_cli::write_token(true, None, None, Some(&home))),
+            )
+            .await?
+    } else {
+        let (resource, value) = memory.as_ref().ok_or(usage)?.pass_request()?;
+        crate::mission_checkpoint::field(resource, value).await?
+    };
+    if let Some(memory) = memory {
+        println!("{}", memory.checked_reply(&bytes, markdown)?);
+    } else {
+        let answer: serde_json::Value = serde_json::from_slice(&bytes)
+            .map_err(|err| format!("Invalid mission answer: {err}"))?;
+        println!("{answer}");
+    }
     Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    fn check(op: &str, req: &Value, reply: &Value) -> Result<String, &'static str> {
+        MemoryRequest::parse(op, &serde_json::to_vec(req).unwrap())?
+            .checked_reply(&serde_json::to_vec(reply).unwrap(), false)
+    }
+
+    #[test]
+    fn field_read_only_prints_the_selected_project_record_and_time_window() {
+        let mut request = json!({"project":"books","reference":"observation/blue","known_through":5,"effective_at":8,"purpose":"review"});
+        let row = json!({"project":"books","scope":"fixture","actor":"person","receipt":{"reference":"observation/blue#r2","recorded_at":7,"sequence":5},"effective_at":8,
+            "body":{"kind":"observation","source":{"kind":"firsthand"},"text":"synthetic marker"},"witnesses":[]});
+        assert!(check("read", &request, &row).is_ok());
+        for (path, bad) in [
+            ("/project", json!("unrelated")),
+            ("/receipt/reference", json!("observation/other#r2")),
+            ("/receipt/reference", json!("observation/blue#r02")),
+            ("/receipt/sequence", json!(0)),
+            ("/receipt/sequence", json!(6)),
+            ("/effective_at", json!(9)),
+            ("/effective_at", Value::Null),
+            ("/body/kind", json!("SYNTHETIC_UNREVIEWED_MARKER")),
+        ] {
+            let mut other = row.clone();
+            *other.pointer_mut(path).unwrap() = bad;
+            assert_eq!(check("read", &request, &other), Err(INVALID_REPLY));
+        }
+        request["reference"] = json!("observation/blue#r1");
+        assert_eq!(check("read", &request, &row), Err(INVALID_REPLY));
+        request["reference"] = json!("observation/blue#r2");
+        assert!(check("read", &request, &row).is_ok());
+    }
+
+    #[test]
+    fn field_writes_only_print_compatible_opaque_receipts() {
+        let write = json!({"project":"books","scope":"fixture","reference":"observation/red","operation_id":"write","expected_revision":1,"body":{"kind":"withdraw","reason":"fixture"}});
+        let saved = json!({"status":"saved","receipt":{"reference":"observation/red#r2","recorded_at":7,"sequence":5}});
+        assert!(check("write", &write, &saved).is_ok());
+        for reference in [
+            "observation/other#r2",
+            "observation/red#r3",
+            "observation/red#r02",
+        ] {
+            let mut wrong = saved.clone();
+            wrong["receipt"]["reference"] = json!(reference);
+            assert_eq!(check("write", &write, &wrong), Err(INVALID_REPLY));
+        }
+        assert!(
+            check(
+                "write",
+                &write,
+                &json!({"status":"conflict","current":"observation/red#r3"})
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            check(
+                "write",
+                &write,
+                &json!({"status":"conflict","current":"observation/other#r3"})
+            ),
+            Err(INVALID_REPLY)
+        );
+        assert_eq!(
+            check(
+                "grant",
+                &json!({}),
+                &json!({"applied":true,"unrelated":"marker"})
+            ),
+            Err(INVALID_REPLY)
+        );
+    }
 }

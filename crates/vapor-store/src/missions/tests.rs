@@ -1371,4 +1371,277 @@ fn mission_passes_list_two_passes_started_in_one_second_newest_first() {
     );
 }
 
+#[test]
+fn field_memory_is_attributed_limited_and_rechecked_for_each_active_pass() {
+    use vapor_proto::field_memory::*;
+    let db = VaporStore::open_in_memory(HOST).unwrap();
+    let start = |name: &str| {
+        db.mission_command(
+            HOST,
+            &command(
+                name,
+                name,
+                0,
+                MissionAction::Create {
+                    brief: brief(MissionWake::At { at_secs: 100 }),
+                },
+            ),
+            100,
+        )
+        .unwrap();
+        let run = db.mission_admit(HOST, 100).unwrap().unwrap();
+        assert!(db.mission_claim_launch(HOST, &run.id).unwrap());
+        run.id
+    };
+    let first = start("reporter");
+    let second = start("editor");
+    let grant = |run: &str, readable: Vec<String>| MemoryGrant {
+        project: "vapor".into(),
+        run_id: run.into(),
+        scope: "linux".into(),
+        readable,
+        quotes: vec![],
+        allow_firsthand: true,
+        allow_claims: true,
+        max_writes: 1,
+        expires_at: 200,
+        retain_until: 300,
+        disclosure: Some(MemoryDisclosure {
+            purpose: "Review the guide".into(),
+            records: vec!["observation/guide#r1".into(), "claim/first-step#r1".into()],
+            quotes: vec![],
+            expires_at: 190,
+        }),
+    };
+    let write = MemoryWrite {
+        project: "vapor".into(),
+        scope: "linux".into(),
+        reference: "observation/guide".into(),
+        operation_id: "saw-guide".into(),
+        expected_revision: 0,
+        reported_at: None,
+        effective_at: None,
+        body: MemoryBody::Observation {
+            text: "The exercise worked".into(),
+            source: MemorySource::Firsthand,
+        },
+    };
+    let allow = |_: &str| Ok(true);
+    let act = |run: &str, req: &MemoryWrite, now: u64| {
+        db.write_field_memory(HOST, Some(run), req, || now, &allow)
+            .unwrap()
+    };
+    assert_eq!(act(&first, &write, 100), MemoryWriteResult::Unavailable);
+    let g = grant(&first, vec![]);
+    assert!(db.grant_field_memory(HOST, &g, || 100, &allow).unwrap());
+    // Expiry during a protected-text check rolls back the write and its budget.
+    let late = std::cell::Cell::new(100);
+    assert_eq!(
+        db.write_field_memory(HOST, Some(&first), &write, || late.get(), &|s| {
+            if s == "The exercise worked" {
+                late.set(200);
+            }
+            Ok(true)
+        })
+        .unwrap(),
+        MemoryWriteResult::Unavailable
+    );
+    let receipt = act(&first, &write, 102);
+    assert!(matches!(receipt, MemoryWriteResult::Saved { .. }));
+    assert_eq!(act(&first, &write, 110), receipt);
+    assert!(db.grant_field_memory(HOST, &g, || 110, &allow).unwrap());
+    let mut extra = write.clone();
+    extra.reference = "observation/second".into();
+    extra.operation_id = "extra".into();
+    assert_eq!(act(&first, &extra, 110), MemoryWriteResult::Unavailable);
+    let reference = "observation/guide#r1".to_owned();
+    let q = MemoryRead {
+        project: "vapor".into(),
+        reference: reference.clone(),
+        effective_at: None,
+        known_through: None,
+        purpose: Some("Review the guide".into()),
+    };
+    let lookup = |run: Option<&str>, q: &MemoryRead, now: u64| {
+        db.read_field_memory(HOST, run, q, || now, &allow).unwrap()
+    };
+    assert!(lookup(Some(&second), &q, 105).is_none());
+    assert!(
+        db.grant_field_memory(
+            HOST,
+            &grant(&second, vec![reference.clone()]),
+            || 105,
+            &allow
+        )
+        .unwrap()
+    );
+    let mut wrong = q.clone();
+    wrong.purpose = Some("Other use".into());
+    assert!(lookup(Some(&second), &wrong, 105).is_none());
+    assert!(lookup(Some(&second), &q, 190).is_none());
+    let late = std::cell::Cell::new(105);
+    assert!(
+        db.read_field_memory(HOST, Some(&second), &q, || late.get(), &|text| {
+            if text == "The exercise worked" {
+                late.set(191);
+            }
+            Ok(true)
+        })
+        .unwrap()
+        .is_none()
+    );
+    // A producing pass identifier can itself become protected after the write.
+    assert!(
+        db.read_field_memory(HOST, None, &q, || 105, &|s| Ok(!s.contains(first.as_str())))
+            .unwrap()
+            .is_none()
+    );
+    let observer = start("observer");
+    let mut read_only = grant(&observer, vec![reference.clone()]);
+    read_only.max_writes = 0;
+    // Expiry between validating and recording a grant must not consume the one-time slot.
+    let tick = std::cell::Cell::new(105);
+    assert!(
+        !db.grant_field_memory(HOST, &read_only, || tick.replace(200), &allow)
+            .unwrap()
+    );
+    assert!(
+        db.grant_field_memory(HOST, &read_only, || 105, &allow)
+            .unwrap()
+    );
+    assert!(lookup(Some(&observer), &q, 105).is_some());
+    assert_eq!(act(&observer, &extra, 105), MemoryWriteResult::Unavailable);
+    let private = start("private");
+    let mut no_disclosure = grant(&private, vec![reference.clone()]);
+    no_disclosure.disclosure = None;
+    assert!(
+        db.grant_field_memory(HOST, &no_disclosure, || 105, &allow)
+            .unwrap()
+    );
+    assert!(lookup(Some(&private), &q, 105).is_none());
+    let cited = lookup(Some(&second), &q, 105).unwrap();
+    assert_eq!(cited.actor, "mission/reporter");
+    assert_eq!(cited.producing_pass.as_deref(), Some(first.as_str()));
+    let mut claim = write.clone();
+    claim.reference = "claim/first-step".into();
+    claim.operation_id = "review".into();
+    claim.body = MemoryBody::Claim {
+        proposition: "guide".into(),
+        statement: "Guide works here".into(),
+        evidence: vec![MemoryEdge {
+            observation: reference,
+            relation: Relation::Supports,
+        }],
+    };
+    assert!(matches!(
+        act(&second, &claim, 110),
+        MemoryWriteResult::Saved { .. }
+    ));
+    let claim_q = MemoryRead {
+        reference: "claim/first-step".into(),
+        ..q.clone()
+    };
+    assert_eq!(
+        lookup(Some(&second), &claim_q, 112).unwrap().actor,
+        "mission/editor"
+    );
+    assert!(lookup(Some(&first), &claim_q, 112).is_none());
+    assert!(db.revoke_field_memory(HOST, "vapor", &second).unwrap());
+    assert!(lookup(Some(&second), &q, 115).is_none());
+    let mut search = vapor_proto::field_evidence::EvidenceSearch {
+        project: q.project.clone(),
+        pins: vec![q.reference.clone()],
+        text: None,
+        links_to: None,
+        purpose: q.purpose.clone(),
+        known_through: None,
+        effective_at: None,
+        offset: 0,
+    };
+    let search_at = |run: Option<&str>, query: &_, initial, delivery| {
+        let clock = std::cell::Cell::new(initial);
+        db.search_field_memory(HOST, run, query, || clock.replace(delivery), &allow)
+            .unwrap()
+    };
+    assert_eq!(
+        search_at(Some(&first), &search, 189, 189)
+            .unwrap()
+            .rows
+            .len(),
+        1
+    );
+    assert!(search_at(Some(&first), &search, 189, 190).is_none());
+    assert!(lookup(Some(&first), &q, 200).is_none());
+    assert!(search_at(None, &search, 299, 300).is_none());
+    // A nonmatching pin reaching its own retention deadline cannot change a page.
+    search.text = Some("a different result".into());
+    assert!(search_at(None, &search, 299, 300).unwrap().rows.is_empty());
+    assert!(lookup(None, &claim_q, 299).is_some());
+    assert!(lookup(None, &claim_q, 300).is_none());
+    assert!(lookup(None, &q, 300).is_none());
+}
+
+#[test]
+fn completed_pass_cannot_reappear_after_restoring_a_primary_only_field_snapshot() {
+    use vapor_proto::field_memory::*;
+    let dir = std::env::temp_dir().join(format!(
+        "vapor-field-pass-restore-{}",
+        crate::mission_shadow::mint_id(1).unwrap()
+    ));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("store.db");
+    let db = VaporStore::open(&path, HOST).unwrap();
+    let wake = MissionWake::At { at_secs: 100 };
+    create(&db, wake.clone());
+    let run = db.mission_admit(HOST, 100).unwrap().unwrap();
+    assert!(db.mission_claim_launch(HOST, &run.id).unwrap());
+    let grant = MemoryGrant {
+        project: "vapor".into(),
+        run_id: run.id.clone(),
+        scope: "guide".into(),
+        readable: vec![],
+        quotes: vec![],
+        allow_firsthand: true,
+        allow_claims: false,
+        max_writes: 2,
+        expires_at: 200,
+        retain_until: 300,
+        disclosure: None,
+    };
+    assert!(
+        db.grant_field_memory(HOST, &grant, || 101, &|_| Ok(true))
+            .unwrap()
+    );
+    let write = MemoryWrite {
+        project: "vapor".into(),
+        scope: "guide".into(),
+        operation_id: "first".into(),
+        reference: "observation/report".into(),
+        expected_revision: 0,
+        reported_at: None,
+        effective_at: None,
+        body: MemoryBody::Observation {
+            text: "The guide opened".into(),
+            source: MemorySource::Firsthand,
+        },
+    };
+    let act = |s: &VaporStore| {
+        s.write_field_memory(HOST, Some(&run.id), &write, || 110, &|_| Ok(true))
+            .unwrap()
+    };
+    assert!(matches!(act(&db), MemoryWriteResult::Saved { .. }));
+    drop(db);
+    let saved = std::fs::read(&path).unwrap();
+    let db = VaporStore::open(&path, HOST).unwrap();
+    db.mission_checkpoint(HOST, &checkpoint(&run.id, wake), 115)
+        .unwrap();
+    db.mission_settle(HOST, &run.id, Some(0), 116).unwrap();
+    assert_eq!(act(&db), MemoryWriteResult::Unavailable);
+    drop(db);
+    std::fs::write(&path, saved).unwrap();
+    let restored = VaporStore::open(&path, HOST).unwrap();
+    assert_eq!(act(&restored), MemoryWriteResult::Unavailable);
+    drop(restored);
+    std::fs::remove_dir_all(dir).unwrap();
+}
 mod fuel_window;

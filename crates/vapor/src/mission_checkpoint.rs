@@ -16,12 +16,12 @@ fn home() -> Result<PathBuf, String> {
         .ok_or_else(|| "missing HOME".into())
 }
 
-async fn private_post<T: DeserializeOwned>(
+async fn private_bytes(
     client: &VaporClient,
     run: &str,
     resource: &str,
     mut body: Value,
-) -> Result<T, String> {
+) -> Result<Vec<u8>, String> {
     if !client.allows_standalone_view() || std::env::var("VAPOR_TASK_ID").as_deref() != Ok(run) {
         return Err("this command requires the local Mission pass wrapper".into());
     }
@@ -29,10 +29,14 @@ async fn private_post<T: DeserializeOwned>(
     let token = mission_receipts::capability(&home()?, run)
         .map_err(|_| "missing Mission pass capability")?;
     body["capability"] = json!(token);
+    let collection = match resource {
+        "field/read" | "field/write" | "field/search" => "passes",
+        _ => "runs",
+    };
     let response = http_request_async_with_auth(
         endpoint,
         "POST",
-        &format!("/v1/missions/runs/{run}/{resource}"),
+        &format!("/v1/missions/{collection}/{run}/{resource}"),
         Some(&serde_json::to_vec(&body).map_err(|e| e.to_string())?),
         client.bearer_token(),
         Duration::from_secs(2),
@@ -45,7 +49,17 @@ async fn private_post<T: DeserializeOwned>(
             response.status
         ));
     }
-    serde_json::from_slice(&response.body).map_err(|e| e.to_string())
+    Ok(response.body)
+}
+
+async fn private_post<T: DeserializeOwned>(
+    client: &VaporClient,
+    run: &str,
+    resource: &str,
+    body: Value,
+) -> Result<T, String> {
+    let bytes = private_bytes(client, run, resource, body).await?;
+    serde_json::from_slice(&bytes).map_err(|e| e.to_string())
 }
 
 pub async fn checkpoint(client: &VaporClient, input: MissionCheckpoint) -> Result<Mission, String> {
@@ -76,4 +90,15 @@ pub async fn ask(
 ) -> Result<vapor_proto::ForumQuestion, String> {
     let run = std::env::var("VAPOR_TASK_ID").map_err(|_| "this command requires a Mission pass")?;
     private_post(client, &run, "question", json!({"question":question})).await
+}
+
+/// A wrapped Mission always addresses its own pass and supplies the capability through the normal private path.
+pub(crate) async fn field(resource: &str, request: Value) -> Result<Vec<u8>, String> {
+    if !matches!(resource, "field/read" | "field/write" | "field/search") {
+        return Err("A Mission pass can only read or write its granted Field memory".into());
+    }
+    let run = std::env::var("VAPOR_TASK_ID")
+        .map_err(|_| "Field memory needs the assigned Mission pass")?;
+    let client = VaporClient::from_env()?;
+    private_bytes(&client, &run, resource, json!({"request": request})).await
 }
