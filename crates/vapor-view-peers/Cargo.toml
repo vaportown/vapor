@@ -3,6 +3,8 @@ name = "vapor-view-peers"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+homepage.workspace = true
+repository.workspace = true
 publish = false
 
 # Tests only: two WebRTC peers of `vapor-view` through the seeded network, the TURN

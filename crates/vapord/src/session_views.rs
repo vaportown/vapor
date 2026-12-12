@@ -24,7 +24,7 @@ use std::{sync::Arc, time::Duration};
 use tokio::sync::Semaphore;
 use vapor_proto::session_views::*;
 use vapor_store::VaporStore;
-mod fuel;
+pub(crate) mod fuel;
 type Error = StatusCode;
 const READ_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_SUBSCRIPTIONS: usize = 8;
