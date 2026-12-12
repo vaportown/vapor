@@ -103,3 +103,20 @@ impl Capture {
         .await
     }
 }
+
+#[test]
+fn dispatch_capture_rejects_invalid_text_before_admission() {
+    for invalid in [
+        &b""[..],
+        b"null\0byte",
+        b"\xff",
+        b"password=supersecretpassword",
+        &vec![b'x'; 262_145],
+    ] {
+        let capture = Capture {
+            kind: Format::Text,
+            data: STANDARD.encode(invalid),
+        };
+        assert!(capture.decode().is_err());
+    }
+}

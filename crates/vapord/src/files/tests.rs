@@ -1264,15 +1264,6 @@ async fn dispatch_capture_imports_reviewed_bytes_without_a_device_path() {
         )
         .unwrap()
     };
-    for invalid in [
-        &b""[..],
-        b"null\0byte",
-        b"\xff",
-        b"password=supersecretpassword",
-        &vec![b'x'; 262_145],
-    ] {
-        assert!(capture(invalid).import(f.state.clone()).await.is_err());
-    }
     let id = capture(input).import(f.state.clone()).await.unwrap();
     assert_eq!(capture(input).import(f.state.clone()).await.unwrap(), id);
     let (status, _, bytes) = fetch(
