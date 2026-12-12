@@ -188,29 +188,45 @@ jobs:
           bash scripts/stage-trail.sh "$RUNNER_TEMP/mission-release"
           python3 - "$RUNNER_TEMP/mission-release" <<'PY'
           from concurrent.futures import ThreadPoolExecutor
-          import subprocess, sys
+          import os, subprocess, sys
 
           rel = sys.argv[1]
           suites = [
-              ["python3", "scripts/test-mission-lifecycle.py", rel],
-              ["python3", "scripts/test-mission-shadow-plan.py", f"{rel}/vapor"],
-              ["python3", "scripts/test-local-file-commands.py", rel],
+              (["python3", "-u", "scripts/test-mission-lifecycle.py", rel], 240),
+              (["python3", "-u", "scripts/test-mission-shadow-plan.py", f"{rel}/vapor"], 180),
+              (["python3", "-u", "scripts/test-local-file-commands.py", rel], 180),
           ]
 
-          def run_one(cmd):
-              p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-              return cmd, p.returncode, p.stdout
+          def run_one(entry):
+              cmd, limit = entry
+              env = {**os.environ, "PYTHONUNBUFFERED": "1"}
+              try:
+                  p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=limit, env=env)
+                  return cmd, p.returncode, p.stdout, False
+              except subprocess.TimeoutExpired as exc:
+                  out = exc.stdout.decode(errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+                  return cmd, 124, out, True
 
           with ThreadPoolExecutor(max_workers=len(suites)) as pool:
               results = list(pool.map(run_one, suites))
 
-          for cmd, code, out in results:
+          failed = []
+          for cmd, code, out, timed_out in results:
               if out:
                   sys.stdout.write(out)
                   if not out.endswith("\n"):
                       sys.stdout.write("\n")
-              if code != 0:
-                  raise subprocess.CalledProcessError(code, cmd)
+              if timed_out:
+                  sys.stderr.write(f"TIMED OUT: {' '.join(cmd)}\n")
+                  failed.append((cmd, code))
+              elif code != 0:
+                  sys.stderr.write(f"FAILED (exit {code}): {' '.join(cmd)}\n")
+                  failed.append((cmd, code))
+          sys.stdout.flush()
+          sys.stderr.flush()
+          if failed:
+              cmd, code = failed[0]
+              raise subprocess.CalledProcessError(code, cmd)
           PY
 
   local-files:

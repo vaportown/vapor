@@ -33,8 +33,13 @@ source = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True, timeou
 
 def run_isolated(entry):
     cmd, limit = entry
-    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=limit)
-    return cmd, proc.returncode, proc.stdout
+    env = {**os.environ, "PYTHONUNBUFFERED": "1"}
+    try:
+        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=limit, env=env)
+        return cmd, proc.returncode, proc.stdout, False
+    except subprocess.TimeoutExpired as exc:
+        out = exc.stdout.decode(errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+        return cmd, 124, out, True
 with tempfile.TemporaryDirectory(prefix="vapor-release-") as temporary:
     root = Path(temporary)
     extracted = root / f"vapor-{tag}-{target}"
@@ -116,13 +121,23 @@ with tempfile.TemporaryDirectory(prefix="vapor-release-") as temporary:
         workers = min(4, len(suites), os.cpu_count() or 2)
         with ThreadPoolExecutor(max_workers=workers) as pool:
             results = list(pool.map(run_isolated, suites))
-        for cmd, code, out in results:
+        failed = []
+        for cmd, code, out, timed_out in results:
             if out:
                 sys.stdout.write(out)
                 if not out.endswith("\n"):
                     sys.stdout.write("\n")
-            if code != 0:
-                raise subprocess.CalledProcessError(code, cmd)
+            if timed_out:
+                sys.stderr.write(f"TIMED OUT: {' '.join(cmd)}\n")
+                failed.append((cmd, code))
+            elif code != 0:
+                sys.stderr.write(f"FAILED (exit {code}): {' '.join(cmd)}\n")
+                failed.append((cmd, code))
+        sys.stdout.flush()
+        sys.stderr.flush()
+        if failed:
+            cmd, code = failed[0]
+            raise subprocess.CalledProcessError(code, cmd)
     plugins = root / "plugins"
     plugins.mkdir()
     sock = root / "smoke.sock"

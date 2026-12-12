@@ -159,10 +159,17 @@ jobs:
 
       - name: Compile Windows qualification dependency graph
         if: steps.lookup.outputs.cache-hit != 'true'
+        shell: pwsh
         run: |
-          cargo test --locked --no-run -p vapor-core -p vapor-proto --lib
-          cargo test --locked --no-run -p vapor-providers --test onboarding --test private_login
-          cargo test --locked --no-run -p vapor-tui --test session_journey
-          cargo build --locked -p vapor-os --example qualify_keep_awake
-          cargo test --locked --no-run -p vapor-os --features host-health --lib
-          cargo build --locked -p vapor -p vapord --bins --example qualify_session_reader
+          foreach ($args in @(
+            @('test', '--locked', '--no-run', '-p', 'vapor-core', '-p', 'vapor-proto', '--lib'),
+            @('test', '--locked', '--no-run', '-p', 'vapor-providers', '--test', 'onboarding', '--test', 'private_login'),
+            @('test', '--locked', '--no-run', '-p', 'vapor-tui', '--test', 'session_journey'),
+            @('build', '--locked', '-p', 'vapor-os', '--example', 'qualify_keep_awake'),
+            @('test', '--locked', '--no-run', '-p', 'vapor-os', '--features', 'host-health', '--lib'),
+            @('build', '--locked', '-p', 'vapor', '-p', 'vapord', '--bins'),
+            @('build', '--locked', '-p', 'vapord', '--example', 'qualify_session_reader')
+          )) {
+            & cargo @args
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }

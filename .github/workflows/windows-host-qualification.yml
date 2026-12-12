@@ -42,7 +42,7 @@ jobs:
       - name: Build and start the Windows CLI and daemon version commands
         shell: pwsh
         run: |
-          cargo build --locked -p vapor -p vapord --bins --example qualify_session_reader
+          cargo build --locked -p vapor -p vapord --bins
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $metadata = cargo metadata --no-deps --locked --format-version 1 | ConvertFrom-Json
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -62,4 +62,4 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python scripts/test-host-health-record.py ./target/debug/vapor.exe
       - name: Read an authenticated session with the Windows CLI and daemon HTTP server
-        run: .\target\debug\examples\qualify_session_reader.exe .\target\debug\vapor.exe
+        run: cargo run --locked -p vapord --example qualify_session_reader -- ./target/debug/vapor.exe
