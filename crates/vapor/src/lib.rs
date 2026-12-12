@@ -32,6 +32,7 @@ pub mod notification_cli;
 pub mod plugin_scaffold;
 pub mod prs_cli;
 pub mod rex;
+pub mod session_approval;
 mod sessions_view;
 pub mod surface_session;
 pub mod swap;

@@ -106,7 +106,7 @@ jobs:
           RELEASE="$RELEASE"'|scripts/(check-(linux-gnu|apple-sqlite)-abi\.py|package-app-core-xcframework\.sh|test-release-archive\.py|test-install[^/]*\.py)$'
           RELEASE="$RELEASE"'|scripts/(test-install-containers\.sh|check-static-binary\.sh|check-static-perf\.sh|pull-image\.sh)$'
           RELEASE="$RELEASE"'|scripts/(test-runtime-footprint\.py|test-trail\.py|runtime-footprint-child\.c)$'
-          RELEASE="$RELEASE"'|scripts/test-(daemon-restart-guard|prompt-history-package|chapter-reader|mission-lifecycle|turn-system-mission)\.py$'
+          RELEASE="$RELEASE"'|scripts/test-(daemon-restart-guard|prompt-history-package|chapter-reader|mission-lifecycle|turn-system-mission|selection-disclosure|session-approval)\.py$'
           RELEASE="$RELEASE"'|\.github/workflows/(ci|release|release-build)\.yml$)'
           grep -Eq "$RELEASE" <<< "$DIFF" && echo "release=true" >> "$GITHUB_OUTPUT" || echo "release=false" >> "$GITHUB_OUTPUT"
 

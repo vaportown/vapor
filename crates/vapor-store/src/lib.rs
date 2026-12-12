@@ -42,6 +42,7 @@ pub mod plugins;
 pub mod scrub;
 mod search_source;
 pub mod selection_effects;
+pub mod session_approval;
 pub mod session_views;
 pub use search_source::{
     SEARCH_LOG_CAP, SearchLogBounds, SearchSource, SearchSourceChange, SearchSourceChanges,

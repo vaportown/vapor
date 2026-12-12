@@ -151,7 +151,7 @@ jobs:
             exec runuser -u "$SUDO_USER" -- python3 scripts/test-prompt-history-package.py "$1" "$2"
           ' sh "$stage/$archive" "$(stat -Lc %i /proc/self/ns/net)"
 
-      - name: Deliver one reviewed passage through the packaged personal CLI and wrapper
+      - name: Exercise reviewed Field delivery and session approval through the packaged personal CLI
         if: ${{ !cancelled() && matrix.target == 'x86_64-unknown-linux-gnu' && steps.archive.outcome == 'success' }}
         run: |
           sudo unshare --net -- sh -ec '

@@ -23,6 +23,8 @@ Vapor types prompts only at an empty prompt, and never while the person is typin
 - **The launch question.** Vapor answers the harness's question about trusting the launch folder. It answers for that folder only.
 - **Permission requests.** With approvals set to `auto`, a judge on another of the person's harnesses decides each permission request, and Vapor allows it once when the judge does. A request can be answered without the person watching.
 
+The person can turn Vapor Approve off for one local session. That pauses automatic permission answers, launch answers, and transient retries. Turning it on keeps the limits the person chose at launch. The person can inspect the setting with `vapor sessions approve read --stdin` and change it with `vapor sessions approve set --stdin`. Both commands take a JSON request from the person outside a session. See `vapor sessions approve --help` for the fields.
+
 ## Pull requests
 
 `vapor land` hands a pushed pull or merge request to the Vapor daemon, so you can end your turn instead of watching the checks. It supports GitHub, GitHub Enterprise, GitLab, Bitbucket, Forgejo/Gitea/Codeberg, Azure DevOps, SourceHut, Gerrit, Phabricator/Phorge, Tangled, and AWS CodeCommit URLs (`vapor land --forges` lists merge and recall support per forge).

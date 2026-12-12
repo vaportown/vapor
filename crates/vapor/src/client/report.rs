@@ -136,6 +136,15 @@ struct State {
     types_at: Option<tokio::time::Instant>,
 }
 
+impl State {
+    fn wrapper_for(&self, session: &str) -> Option<String> {
+        self.wrapper
+            .as_ref()
+            .filter(|(_, owner)| owner == session)
+            .map(|(token, _)| token.clone())
+    }
+}
+
 /// Where a report goes when the route is not served: through v1, unless the daemon was
 /// already known not to list its type and only asked again in case it was upgraded. Such a
 /// report is dropped, as before the asking.
@@ -267,11 +276,11 @@ impl Reports {
         if !state.selection_actions {
             return None;
         }
-        state
-            .wrapper
-            .as_ref()
-            .filter(|(_, owner)| owner == session)
-            .map(|(token, _)| token.clone())
+        state.wrapper_for(session)
+    }
+
+    pub(super) async fn session_approval_token(&self, session: &str) -> Option<String> {
+        self.state.lock().await.wrapper_for(session)
     }
 
     /// The session token the daemon issued for `session`, once a report brought it.

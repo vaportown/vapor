@@ -243,6 +243,8 @@ const MAX_MOVES: u32 = 4;
 pub enum LeftToPerson {
     /// A person typed in this terminal: the session is theirs.
     Typed,
+    /// The person turned off automatic answers while this question stood.
+    Disabled,
     /// The question names a folder other than the one the session was started in, or an
     /// account other than the one the profile is signed in to.
     OtherFolder,
@@ -357,6 +359,13 @@ impl<Q: LaunchQuestion> LaunchAnswerer<Q> {
     #[must_use]
     pub fn left_to_person(&self) -> Option<LeftToPerson> {
         self.left
+    }
+
+    /// Preserve a question already being answered for the person after a policy change.
+    pub(crate) fn yield_current(&mut self) {
+        if self.first_seen.is_some() && !self.answered && self.left.is_none() {
+            self.left = Some(LeftToPerson::Disabled);
+        }
     }
 
     /// Whether Enter went to the accepting choice.
@@ -545,6 +554,15 @@ impl AccountCopier {
         self.confirm
             .left_to_person()
             .or(self.other.left_to_person())
+    }
+
+    pub(crate) fn yield_current(&mut self) {
+        self.other.yield_current();
+        self.confirm.yield_current();
+        if self.other.answered() && !self.confirm.answered() {
+            self.confirm.left = Some(LeftToPerson::Disabled);
+        }
+        self.login_pending = false;
     }
 
     /// Whether this copier answers at all.
@@ -2042,6 +2060,28 @@ mod tests {
             ContinueAction::Type(CONTINUE_PROMPT.as_bytes().to_vec())
         );
         (c, typed_at, typed_ms)
+    }
+
+    #[test]
+    fn disabling_vapor_approve_after_typing_never_sends_the_unfinished_enter() {
+        let (mut continuation, at, millis) = typed_and_awaiting_enter();
+        assert!(continuation.typing());
+        continuation.client_replaced(millis + 1);
+        let seen = Observed {
+            now: at + ENTER_DELAY,
+            now_ms: millis + 150,
+            at_empty_prompt: true,
+            working: false,
+            last_typed_ms: None,
+            clear_to_submit: true,
+        };
+        assert!(!continuation.typing());
+        assert_eq!(
+            continuation.tick(seen, &TermModes::default(), &mut || panic!(
+                "retired failure was polled"
+            )),
+            ContinueAction::Nothing
+        );
     }
 
     #[test]

@@ -470,6 +470,7 @@ struct RuntimeNotes {
     reports: StdMutex<()>,
     /// The approval requests wrappers reported, for timelines.
     approvals: crate::approvals::ApprovalHistory,
+    approval_controls: crate::session_approval::Sessions,
     /// The forge landings read and the supervisor's wake.
     landing: crate::landing::LandingNotes,
     /// The usage pass `POST /v1/probe` starts or joins.
@@ -541,6 +542,7 @@ impl Default for RuntimeNotes {
             notifications: crate::notifications_v2::NotificationNotes::default(),
             reports: StdMutex::default(),
             approvals: crate::approvals::ApprovalHistory::default(),
+            approval_controls: crate::session_approval::Sessions::default(),
             landing: crate::landing::LandingNotes::default(),
             usage_pass: crate::shared_pass::SharedPass::default(),
             rex_sessions: Mutex::default(),
@@ -4482,6 +4484,21 @@ impl DaemonState {
 
     pub(crate) fn runtime_scoped(&self) -> &crate::scoped_settings::ScopedNotes {
         &self.inner.runtime.scoped
+    }
+
+    /// Keep the live task identity fixed through a session-control handoff or settings
+    /// transaction. Reattachment uses the write side of this same lock.
+    pub(crate) fn with_approval_task<T>(
+        &self,
+        id: &str,
+        operation: impl FnOnce(&TaskRecord) -> T,
+    ) -> Option<T> {
+        let tasks = self.inner.tasks.read().ok()?;
+        Some(operation(tasks.by_id(id)?))
+    }
+
+    pub(crate) fn approval_controls(&self) -> &crate::session_approval::Sessions {
+        &self.inner.runtime.approval_controls
     }
 
     pub(crate) fn runtime_connections(&self) -> &crate::connections::ConnectionNotes {

@@ -414,6 +414,7 @@ pub fn checked_out_branch(folder: &Path) -> Option<String> {
 #[derive(Debug)]
 pub struct Approver {
     mode: ApprovalMode,
+    session_enabled: bool,
     pace: Pace,
     session_id: SessionId,
     seq: u64,
@@ -431,6 +432,7 @@ impl Approver {
     pub fn new(mode: ApprovalMode, session_id: SessionId, pace: Pace) -> Self {
         Self {
             mode,
+            session_enabled: true,
             pace,
             session_id,
             seq: 0,
@@ -478,11 +480,36 @@ impl Approver {
         self.mode
     }
 
+    /// Apply the person's current master switch without widening the launch policy.
+    /// A judge can finish after the switch has gone off and on again. Leave that
+    /// particular prompt with the person and preserve evidence of any earlier Enter.
+    pub(crate) fn apply_session_policy(
+        &mut self,
+        enabled: bool,
+        interrupted: bool,
+        now_secs: u64,
+    ) -> Option<ApprovalRecord> {
+        self.session_enabled = enabled;
+        let pending = self.current.as_mut()?;
+        if !interrupted || !matches!(pending.phase, Phase::Judging | Phase::Approving) {
+            return None;
+        }
+        pending.phase = Phase::Escalated;
+        pending.enter_handed = None;
+        pending.record = settled(
+            pending.record.clone(),
+            ApprovalState::Escalated,
+            Some("Vapor Approve was switched off for this session."),
+            now_secs,
+        );
+        Some(pending.record.clone())
+    }
+
     /// Whether Vapor judges requests at all. When it does, a request on screen is not
     /// reported as waiting on the person until Vapor has left it to them.
     #[must_use]
     pub const fn handles_requests(&self) -> bool {
-        !matches!(self.mode, ApprovalMode::Off)
+        self.session_enabled && !matches!(self.mode, ApprovalMode::Off)
     }
 
     /// Whether Vapor is still dealing with the request on screen itself. While it is, the
@@ -860,7 +887,12 @@ impl Approver {
                     hard_floor_with(kind, text, &floor_facts)
                 }
             });
-        let (phase, judge) = match (self.mode, floor) {
+        let mode = if self.session_enabled {
+            self.mode
+        } else {
+            ApprovalMode::Off
+        };
+        let (phase, judge) = match (mode, floor) {
             _ if facts.private_mailbox => {
                 record.rationale =
                     Some("This pass received a private answer. You decide in the terminal.".into());
@@ -1024,6 +1056,36 @@ mod tests {
                     .unwrap()
                     .contains(marker)
             );
+        }
+    }
+
+    #[test]
+    fn a_private_mailbox_pass_keeps_its_limits_after_session_approval_is_reenabled() {
+        for mode in [ApprovalMode::Auto, ApprovalMode::Review, ApprovalMode::Off] {
+            for fast in [false, true] {
+                let mut rig = Rig::new(mode);
+                rig.approver = rig.approver.with_fast_allow(fast);
+                rig.facts.private_mailbox = true;
+                let marker = "private-reply-marker";
+                rig.facts.task = Some(marker.into());
+                rig.approver.apply_session_policy(false, true, 1_000);
+                let disabled = rig.at(0, Some(&request("echo private-reply-marker", 0)), None);
+                assert!(disabled.judge.is_none() && disabled.keys.is_none());
+                let private_reason = &disabled.records.last().unwrap().rationale;
+                rig.approver.apply_session_policy(true, false, 1_001);
+                let mut safe = request("cargo test -p vapor-vt", 0);
+                safe.reason = Some(marker.into());
+                let enabled = rig.at(1_000, Some(&safe), None);
+                assert!(enabled.judge.is_none() && enabled.keys.is_none());
+                let settled = enabled.records.last().unwrap();
+                assert_eq!(settled.state, ApprovalState::Escalated);
+                assert_eq!(&settled.rationale, private_reason);
+                assert!(settled.client_reason.is_none());
+                assert!(rig.at(1_500, Some(&safe), None).keys.is_none());
+                for records in [disabled.records, enabled.records] {
+                    assert!(!serde_json::to_string(&records).unwrap().contains(marker));
+                }
+            }
         }
     }
 
@@ -1278,6 +1340,60 @@ mod tests {
             judge(),
         ));
         assert!(rig.approver.judged(id, verdict, 1_001).is_none());
+    }
+
+    #[test]
+    fn turning_off_during_judgment_keeps_the_question_with_the_person_after_reenable() {
+        let mut rig = Rig::new(ApprovalMode::Auto);
+        let first = request("echo first", 0);
+        let id = rig.at(0, Some(&first), None).judge.unwrap().0;
+        let record = rig
+            .approver
+            .apply_session_policy(false, true, 1001)
+            .unwrap();
+        assert_eq!(record.state, ApprovalState::Escalated);
+        assert!(rig.approver.waiting_on_person().is_some());
+        rig.approver.apply_session_policy(true, false, 1002);
+        let late = rig.approver.judged(
+            &id,
+            Ok((
+                Verdict::Approve {
+                    rationale: "checked".into(),
+                },
+                judge(),
+            )),
+            1003,
+        );
+        assert!(late.is_none());
+        assert!(rig.at(4000, Some(&first), None).keys.is_none());
+        assert!(
+            rig.at(4100, Some(&request("echo second", 0)), None)
+                .judge
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn enabled_session_never_widens_an_explicit_review_or_off_policy() {
+        for mode in [ApprovalMode::Off, ApprovalMode::Review] {
+            let mut rig = Rig::new(mode);
+            rig.approver.apply_session_policy(false, true, 1001);
+            rig.approver.apply_session_policy(true, false, 1002);
+            let question = request("echo first", 0);
+            let observed = rig.at(0, Some(&question), None);
+            if let Some((id, _)) = observed.judge {
+                let verdict = Verdict::Approve {
+                    rationale: "checked".into(),
+                };
+                assert!(
+                    rig.approver
+                        .judged(&id, Ok((verdict, judge())), 1003)
+                        .is_some()
+                );
+            }
+            assert!(rig.at(1200, Some(&question), None).keys.is_none());
+            assert!(rig.approver.waiting_on_person().is_some());
+        }
     }
 
     /// A rig whose request the judge approved, with the request on screen.
