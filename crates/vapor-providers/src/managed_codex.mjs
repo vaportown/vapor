@@ -233,41 +233,54 @@ async function run() {
   }
   if (op === "models") {
     if (!row.ready || !sha(row.identity)) denied(row.reason);
+    const { readCodexProfileLimits } = await module("resets");
+    if (typeof readCodexProfileLimits !== "function") denied("unavailable");
     const version = revision();
     const current = await loadSeat();
     const bound = await profiles.resolveCodexProfile({ config: current, id: p.id });
     if (bound.profileKey !== key || bound.accountKey !== row.identity ||
         (await sessions.managedSessions(bound)).open.length) denied("unavailable");
     const until = Date.now() + 8000;
-    let catalog, reader, stamp;
+    let catalog, reader, stamp, inspected;
     const result = await profiles.inspectCodexProfile({
       config: current,
       id: p.id,
       createClient: options => catalogClient(options, bound, until, async client => {
         if (reader) denied("unavailable");
         reader = client;
-        const read = () => client.request("account/read", { refreshToken: false });
-        const before = await read();
+        // The manager can move an idle folder to a newer verified build under
+        // its lock. Bind the catalog to the build it actually started, then
+        // require the same qualified binding again after collection.
+        inspected = { ...bound, executable: options.executable, version: client.clientVersion };
+        const before = await client.request("account/read", { refreshToken: false });
         if (before.account.email?.trim().toLowerCase() !== p.email.trim().toLowerCase()) denied("unavailable");
+        const identify = () => readCodexProfileLimits(client, before.account, () => Date.now() / 1000);
         stamp = client.authRevision;
-        const rows = await readModels(client, until);
-        await read();
-        catalog = rows;
+        let proof = await identify();
+        // A delayed startup notification can cross the first reading. Discard
+        // it only if the observed account matched, then require a stable read.
+        if (stamp === 0 && client.authRevision === 1 && proof.observedKey === row.identity) {
+          stamp = client.authRevision;
+          proof = await identify();
+        }
+        if (stamp !== client.authRevision || proof.observedKey !== row.identity ||
+            proof.status?.accountKey !== row.identity) denied("unavailable");
+        catalog = await readModels(client, until);
       }),
     });
-    if (!catalog || reader.authRevision !== stamp || result?.state !== "collected" ||
+    if (!catalog || !reader.finished || reader.authRevision !== stamp || result?.state !== "collected" ||
         result.custodyCollected !== true || result.identity?.id !== p.id ||
         result.identity.emailMatchesExpected !== true || result.identity.accountKey !== row.identity ||
         result.status?.accountKey !== row.identity || capacity.summarizeCodexWindows(result.status, Date.now()).quotaLimited)
       denied("unavailable");
     const latest = await profiles.resolveCodexProfile({ config: await loadSeat(), id: p.id });
-    if (!sameBinding(bound, latest)) denied("unavailable");
+    if (!sameBinding(inspected, latest)) denied("unavailable");
     const ledger = await files.readJSON(join(latest.lockDir, "runtime-state.json"), { optional: true });
     const now = Date.now();
     if (ledger?.uncertain || ledger?.retryAfter > now) denied("unavailable");
     const models = catalog.filter(row => !capacity.modelHold(ledger, row.model, now));
     unchanged(version);
-    return report({ identity: routeBinding(bound), models });
+    return report({ identity: routeBinding(latest), models });
   }
   if (op === "observe") {
     const none = { reason: row.reason, usage: null, payer_key: null, plan: null };
@@ -543,12 +556,12 @@ async function run() {
 async function catalogClient(options, bound, until, collect) {
   const { executable, cwd, env, onStarted, profileContext } = options;
   if (profileContext !== true || typeof onStarted !== "function" ||
-      executable !== bound.executable || cwd !== bound.cwd || env.CODEX_HOME !== bound.home ||
+      cwd !== bound.cwd || env.CODEX_HOME !== bound.home ||
       env.CODEX_SQLITE_HOME !== bound.sqliteHome) denied("unavailable");
   const child = spawn(executable, [...clientArgs([]).argv, "app-server", "--listen", "stdio://"],
     { cwd, env, detached: true, stdio: ["pipe", "pipe", "ignore"] });
   const custody = { pid: child.pid, pgid: child.pid };
-  let stopped = false, sequence = 0, revision = 0, failed = false;
+  let stopped = false, sequence = 0, revision = 0, failed = false, finished = false;
   const exited = new Promise(resolve => {
     const done = () => { stopped = true; resolve(); };
     child.once("error", done);
@@ -565,6 +578,15 @@ async function catalogClient(options, bound, until, collect) {
   const close = async () => {
     child.stdin.end();
     const giveUp = setTimeout(stop, 1500);
+    // A final account notification can follow the last reply in the same
+    // buffer. Drain to EOF before accepting a stable identity.
+    try {
+      for await (const msg of messages) {
+        if (!notification(msg)) denied("unavailable");
+      }
+    } catch {
+      stop();
+    }
     await exited;
     clearTimeout(giveUp);
     clearTimeout(timer);
@@ -578,6 +600,7 @@ async function catalogClient(options, bound, until, collect) {
       if (Date.now() >= deadline) break;
       await delay(25);
     }
+    finished = !failed && stopped && groupGone;
     return { stopped, groupGone };
   };
   // Reject oversized lines before parsing. No prompt, approval, or token
@@ -598,9 +621,15 @@ async function catalogClient(options, bound, until, collect) {
       }
       tail = bytes.subarray(start);
     }
+    if (tail.length) denied("unavailable");
   }
   const messages = replies();
   let account;
+  function notification(msg) {
+    if (typeof msg?.method !== "string" || msg.id !== undefined) return false;
+    if (msg.method === "account/updated") revision++;
+    return true;
+  }
   const write = value => child.stdin.write(JSON.stringify(value) + "\n");
   const request = async (method, params) => {
     if (!["initialize", "account/read", "account/rateLimits/read", "model/list"].includes(method) ||
@@ -611,10 +640,7 @@ async function catalogClient(options, bound, until, collect) {
     for (;;) {
       const { value: msg } = await messages.next();
       if (!msg || typeof msg !== "object" || failed || Date.now() >= until) denied("unavailable");
-      if (typeof msg.method === "string" && msg.id === undefined) {
-        if (msg.method === "account/updated") revision++;
-        continue;
-      }
+      if (notification(msg)) continue;
       if (msg.id !== id || msg.method !== undefined || msg.error || !msg.result) denied("unavailable");
       // The manager reads the identity again after the catalog. An email can
       // belong to several workspaces, so compare every field across both reads.
@@ -626,14 +652,17 @@ async function catalogClient(options, bound, until, collect) {
       return msg.result;
     }
   };
-  const client = { request, close, custody, get authRevision() { return revision; } };
+  const client = { request, close, custody,
+    get authRevision() { return revision; },
+    get finished() { return finished; },
+  };
   try {
     if (!(child.pid > 1)) denied("unavailable");
     await onStarted(custody);
     const hello = await request("initialize", { clientInfo: { name: "vapor", title: "Vapor", version: "1.0.0" } });
     client.clientVersion = /^(?:vapor|codex(?:_cli_rs)?)\/(\d+\.\d+\.\d+)(?:\s|$)/.exec(hello.userAgent)?.[1];
     client.codexHome = hello.codexHome;
-    if (!client.clientVersion || client.clientVersion !== bound.version || client.codexHome !== bound.home)
+    if (!client.clientVersion || client.codexHome !== bound.home)
       denied("unavailable");
     write({ method: "initialized", params: {} });
     await collect(client);

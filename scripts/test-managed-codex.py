@@ -59,7 +59,12 @@ export const qualifyCodexProfile=async options=>{
  }
  if(flag('expired'))unlinkSync(join(base,'expired'));return{state:'collected'};
 };
-export const resolveCodexProfile=async({config})=>({id:'one',version:'0.99.1',cwd:base,profileKey:'1'.repeat(64),accountKey:'3'.repeat(64),executable:join(base,'client'),lockDir:base,home:config.changedHome?join(base,'changed-home'):base,sqliteHome:join(base,'sqlite')});
+let moved=false;
+export const resolveCodexProfile=async({config})=>({
+  id:'one',version:moved?'0.99.2':'0.99.1',cwd:base,profileKey:'1'.repeat(64),accountKey:'3'.repeat(64),
+  executable:join(base,moved?'client-next':'client'),lockDir:base,
+  home:config.changedHome?join(base,'changed-home'):base,sqliteHome:join(base,'sqlite'),
+});
 export const directCodexEnvironment=(p,env)=>({...env,CODEX_HOME:p.home,CODEX_SQLITE_HOME:p.sqliteHome});
 export const verifyCodexProfileAuth=async()=>{
  if(flag('removeSeatAtAuth')){const path=configPath();const cfg=JSON.parse(readFileSync(path));cfg.localCodex.profiles=cfg.localCodex.profiles.filter(s=>s.id!=='one');writeFileSync(path,JSON.stringify(cfg));}
@@ -68,6 +73,15 @@ export const verifyCodexProfileAuth=async()=>{
 };
 // The installed profile manager's reset client rejects model/list.
 export const withQualifiedClient=async()=>{throw Error('Unsupported reset-client method.')};
+export const readCodexProfileLimits=async(client,account)=>{
+ if(account.email!=='one@example.test')throw Error('Unexpected identity');
+ const stamp=client.authRevision;
+ await client.request('account/read',{refreshToken:false});
+ await client.request('account/rateLimits/read');
+ await client.request('account/read',{refreshToken:false});
+ const observedKey=flag('earlyConflict')?'4'.repeat(64):'3'.repeat(64);
+ return {observedKey,status:{accountKey:stamp===client.authRevision?observedKey:null}};
+};
 export const createCodexClient=async({signal})=>{
  let done;
  const collected=new Promise(resolve=>{done=resolve;});
@@ -107,12 +121,17 @@ export const inspectCodexProfile=async(options)=>{
  if(process.argv[1]==='observe')writeFileSync(join(base,'inspected'),'');
  if(process.argv[1]==='models'){
    if(flag('lostAuthority'))return {state:'blocked'};
+   // Only the manager holding its runtime lock can move an idle profile to a new build.
+   moved=flag('moveBuild')||flag('retargetAfterRead');
    const profile=await resolveCodexProfile(options);
+   const intent=join(base,'catalog-launching');
+   writeFileSync(intent,'',{flag:'wx'});
    const client=await options.createClient({
      executable:profile.executable,cwd:profile.cwd,env:directCodexEnvironment(profile,process.env),profileContext:true,
      onStarted:async({pid,pgid})=>{
        if(pid<=1||pid!==pgid)throw Error('invalid group');
        writeFileSync(join(base,'catalog-pid'),String(pid));
+       unlinkSync(intent);
      },
    });
    try{
@@ -120,10 +139,12 @@ export const inspectCodexProfile=async(options)=>{
      const login=await client.request('account/read',{refreshToken:false});
      if(login.account.email!=='one@example.test')throw Error('wrong sign-in');
      await client.request('account/rateLimits/read',{});
+     await client.request('account/read',{refreshToken:false});
    }finally{
      const collected=await client.close();
      if(!collected.stopped||!collected.groupGone)throw Error('client not collected');
    }
+   if(flag('retargetAfterRead'))moved=false;
  }else{
    const client=await options.createClient({});
    await client.close();
@@ -164,21 +185,24 @@ from pathlib import Path
 h=Path(os.environ['CODEX_HOME'])
 if 'app-server' in sys.argv:
     assert 'forced_login_method="chatgpt"' in sys.argv
-    count=0
+    count=0;listed=False;finalRead=False
     for line in sys.stdin:
         assert int((h/'catalog-pid').read_text())==os.getpid()==os.getpgrp()
         m=json.loads(line); method=m['method']; params=m.get('params',{})
         if method=='initialize':
-            value={'userAgent':'vapor/0.99.1 (test)','codexHome':str(h)}
+            version='0.99.2' if sys.argv[0].endswith('client-next') else '0.99.1'
+            value={'userAgent':'vapor/'+version+' (test)','codexHome':str(h)}
         elif method=='initialized':continue
         elif method=='account/read':
             count+=1
             assert params=={'refreshToken':False}
             email='other@example.test' if (h/'switchLogin').exists() and count>1 else 'one@example.test'
             value={'account':{'type':'chatgpt','email':email},'requiresOpenaiAuth':True}
-            if (h/'changeWorkspace').exists() and count>2:value['account']['workspaceId']='different'
-        elif method=='account/rateLimits/read':value={}
+            if (h/'changeWorkspace').exists() and finalRead:value['account']['workspaceId']='different'
+        elif method=='account/rateLimits/read':finalRead=listed;value={}
         elif method=='model/list':
+            listed=True
+            if (h/'earlyConflict').exists():(h/'listedAfterMismatch').touch()
             assert params['includeHidden']==False and params['limit']==100
             second=params['cursor']=='second'
             if second and (h/'changeSeatDuringModels').exists():
@@ -192,10 +216,14 @@ if 'app-server' in sys.argv:
             value={'data':[model(13)] if second else [model(12),dict(model(99),hidden=True)],'nextCursor':None if second and not (h/'endless').exists() else 'second'}
             if (h/'badHidden').exists():value['data'].append(dict(model(100),hidden='true'))
         else:raise AssertionError(method)
-        print(json.dumps({'id':m['id'],'result':value}),flush=True)
+        reply=json.dumps({'id':m['id'],'result':value})
+        if method=='account/read' and ((count==1 and (h/'lateStartup').exists()) or (finalRead and (h/'trailingUpdate').exists())):
+            reply+='\\n'+json.dumps({'method':'account/updated'})
+        print(reply,flush=True)
     sys.exit(0)
 (h/'native-ran').touch();r=json.loads((h/'record').read_text());assert os.tcgetpgrp(0)==os.getpgrp()==os.getpid()==r['pid']==r['pgid'];assert os.environ['CODEX_SQLITE_HOME']==str(h/'sqlite');assert 'forced_login_method="chatgpt"' in sys.argv;(h/'native-argv.json').write_text(json.dumps(sys.argv[1:]));print('BOUND-PTY-OK');
 ''');client.chmod(0o700)
+    shutil.copy2(client,home/'client-next')
 
 
 def run_on_pty(argv, env=None):
@@ -244,11 +272,20 @@ def main(binary):
         (home/'expired').touch(); assert read('qualify',FOREIGN)['reason']=='other_machine' and (home/'expired').exists(); assert read('qualify',KEY)['ready']
         catalog=read('models',KEY)
         assert len(catalog['identity'])==64 and [row['model'] for row in catalog['models']]==['gpt-12-astra','gpt-13-astra']
-        for flag in ['live','uncollected','identityConflict','finalChanged','malformed','oversized','serverRequest','switchLogin','changeWorkspace','changeRevision','endless','limited','open','badHidden','heldModel']:
+        for flag in [
+            'live', 'lateStartup', 'trailingUpdate', 'moveBuild', 'retargetAfterRead',
+            'uncollected', 'identityConflict', 'earlyConflict', 'finalChanged', 'malformed', 'oversized', 'serverRequest',
+            'switchLogin', 'changeWorkspace', 'changeRevision', 'endless', 'limited', 'open', 'badHidden', 'heldModel',
+        ]:
             (home/flag).touch()
             check=subprocess.run(command('models',KEY),capture_output=True,timeout=5)
-            if flag in ['live','badHidden']:
+            assert not (home/'catalog-launching').exists(),flag
+            assert not (home/'listedAfterMismatch').exists(),flag
+            if flag in ['live','badHidden','lateStartup']:
                 assert check.returncode==0 and json.loads(check.stdout)==catalog
+            elif flag=='moveBuild':
+                settled=json.loads(check.stdout)
+                assert settled['models']==catalog['models'] and settled['identity']!=catalog['identity']
             elif flag=='heldModel':
                 assert check.returncode==0 and json.loads(check.stdout)['models']==catalog['models'][:1]
             else:
