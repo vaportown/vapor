@@ -27,14 +27,48 @@ pub(crate) fn routes() -> Router<DaemonState> {
         .layer(DefaultBodyLimit::max(2 * 1024 * 1024))
 }
 
+#[derive(serde::Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum Input {
+    Prompt(RoutedDispatchRequest),
+    WithCapture {
+        capture: crate::files::capture::Capture,
+        prompt: String,
+        project: Option<String>,
+        cwd: Option<String>,
+        host_id: vapor_proto::HostId,
+        route: vapor_proto::dispatch::DispatchRoute,
+    },
+}
+
 async fn dispatch(
     State(state): State<DaemonState>,
     Extension(rule): Extension<HostRule>,
     writer: Option<Extension<crate::tokens::Writer>>,
     peer: Option<Extension<ConnectInfo<crate::http::Peer>>>,
     headers: HeaderMap,
-    Json(req): Json<RoutedDispatchRequest>,
+    Json(input): Json<Input>,
 ) -> Result<Json<DispatchResponse>, (StatusCode, Json<Value>)> {
+    let (mut req, capture) = match input {
+        Input::Prompt(request) => (request, None),
+        Input::WithCapture {
+            prompt,
+            project,
+            cwd,
+            host_id,
+            route,
+            capture,
+        } => (
+            RoutedDispatchRequest {
+                prompt,
+                project,
+                cwd,
+                host_id: Some(host_id),
+                route,
+            },
+            Some(capture),
+        ),
+    };
     let refused = |status, reason: &str| (status, Json(json!({"error": reason})));
     if rule == HostRule::Relay {
         crate::events_v2::check_page_headers(rule, &Method::POST, &headers)
@@ -73,6 +107,39 @@ async fn dispatch(
             StatusCode::UNPROCESSABLE_ENTITY,
             "This host has no qualified Ultra launch mode. Turn off Ultra or select another host.",
         ));
+    }
+    if let Some(capture) = capture {
+        if rule != HostRule::Relay {
+            return Err(refused(
+                StatusCode::FORBIDDEN,
+                "Attach files from a paired device.",
+            ));
+        }
+        // The generated file instruction must never stand in for the person's prompt.
+        if vapor_core::dispatch::extract_at_project(&req.prompt)
+            .1
+            .is_empty()
+        {
+            return Err(refused(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "Write a prompt before attaching a file.",
+            ));
+        }
+        // Reserve the reference before importing. No mobile path or original
+        // file name enters the prompt, task, or event log.
+        let reference = |id: &str| {
+            format!("\n\nRead the attached file on this host with `vapor files path {id}`.")
+        };
+        if req.prompt.len() + reference("f_00000000000000000000000000").len()
+            > vapor_core::dispatch::MAX_DIRECT_PROMPT_BYTES
+        {
+            return Err(refused(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "Shorten the prompt to fit the file reference.",
+            ));
+        }
+        let id = capture.import(state.clone()).await?;
+        req.prompt.push_str(&reference(id.as_str()));
     }
     let result = crate::spawn_background(async move { state.dispatch_routed(req).await })
         .await

@@ -70,7 +70,7 @@ esac
     let profile = home.join(".gemini/antigravity-cli");
     std::fs::create_dir_all(&profile).unwrap();
     let host = vapor_proto::HostId("paired-studio".into());
-    let state = DaemonState::new(Default::default(), None, None)
+    let state = DaemonState::new(Default::default(), Some(home.join("state.json")), None)
         .with_home_dir(home.clone())
         .with_host_id(host.clone())
         .with_plugins(vapord::plugins::PluginRegistry::load_from_dir(
@@ -114,8 +114,11 @@ esac
                       target: &str,
                       choice: &str,
                       prompt: &str| {
-        let frame = json!({"type":"rpc_request","request_id":"dispatch","method":"POST","path":"/v2/dispatch",
+        let mut frame = json!({"type":"rpc_request","request_id":"dispatch","method":"POST","path":"/v2/dispatch",
             "body":{"host_id":target,"prompt":prompt,"cwd":home,"route":{"choice":choice,"ultra":false}}});
+        if prompt == "read the file" {
+            frame["body"]["capture"] = json!({"kind":"text","data":"YWJj"});
+        }
         wire.send(Message::Text(frame.to_string().into()))
             .await
             .unwrap();
@@ -173,6 +176,11 @@ esac
     assert_eq!(routing["choice"], "hydrogen");
     assert_eq!(routing["family_order"], json!(["hydrogen"]));
     assert_eq!(state.list_tasks().len(), 1);
+    let (status, receipt) = send(&mut wire, &host.0, "hydrogen", "read the file").await;
+    assert_eq!(status, 200, "{receipt}");
+    let prompt = receipt["task"]["prompt"].as_str().unwrap();
+    assert!(prompt.contains("vapor files path f_"));
+    assert!(!receipt.to_string().contains("YWJj"));
     shutdown.send(true).unwrap();
     assert_eq!(relay.await.unwrap(), RelaySessionOutcome::Shutdown);
 }

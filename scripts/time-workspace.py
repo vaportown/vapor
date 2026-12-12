@@ -13,12 +13,15 @@ import time
 from pathlib import Path
 
 
-def run(command):
+STORE = Path(__file__).resolve().parents[1] / "crates" / "vapor-store"
+
+
+def run(command, *, cwd=None):
     binaries = []
-    current = None
+    current = "vapor-store unit tests" if cwd == STORE else None
     mark = time.monotonic()
     with subprocess.Popen(
-        command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT
+        command, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT
     ) as process:
         for raw in process.stdout:
             now = time.monotonic()
@@ -37,32 +40,47 @@ def run(command):
     return code, binaries
 
 
+def run_suites(cargo, targets):
+    integrations = {r["target"]["name"] for r in targets if r["target"]["kind"] == ["test"]}
+    pty = "e2e_pty_rotation"
+    integrations.remove(pty)
+    units = cargo + ["--lib", "--bins", "--examples", "--benches"]
+    # The integration group finishes several seconds before the unit group.
+    # Give it the store library from the same warm build. Building the package
+    # separately would select different dependency features. Keep Cargo in
+    # charge of the whole package if it gains another non-integration target.
+    store = [r for r in targets if r["target"]["kind"] != ["test"]
+             and Path(r["manifest_path"]).resolve().parent == STORE]
+    split = len(store) == 1 and store[0]["target"]["kind"] == ["lib"] and store[0]["profile"]["test"]
+    if split:
+        units += ["--exclude", "vapor-store"]
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        unit_run = pool.submit(run, units + ["--", "--quiet"])
+        results = []
+        # Start the store before the daemon tests reach their write-heavy phase.
+        if split:
+            results.append(run([store[0]["executable"], "--quiet"], cwd=STORE))
+        if integrations:
+            selectors = [arg for name in sorted(integrations) for arg in ("--test", name)]
+            results.append(run(cargo + selectors + ["--", "--quiet"]))
+        results.append(unit_run.result())
+    # The PTY mocks need their own settle windows inside the same timer.
+    results.append(run(cargo + ["--test", pty, "--", "--quiet"]))
+    return results
+
+
 def main():
     out_path, targets_path, *cargo = sys.argv[1:]
     cargo.append("--no-fail-fast")
-    # The warm build lists the integration targets that this workspace selection
-    # actually compiled, including any added in a new crate.
     with open(targets_path) as reports:
-        integrations = {
-            record["target"]["name"]
-            for line in reports
+        targets = [
+            record for line in reports
             if (record := json.loads(line))["reason"] == "compiler-artifact"
             and record.get("executable")
-            and record["target"]["kind"] == ["test"]
-        }
-    # The PTY mocks have real settle windows. Run their binary alone, after both
-    # other groups finish, inside the same timed window.
-    pty = "e2e_pty_rotation"
-    integrations.remove(pty)
-    groups = [cargo + ["--lib", "--bins", "--examples", "--benches"]]
-    if integrations:
-        selectors = [arg for name in sorted(integrations) for arg in ("--test", name)]
-        groups.append(cargo + selectors)
+        ]
     start = time.monotonic()
-    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-        futures = [pool.submit(run, group + ["--", "--quiet"]) for group in groups]
-        results = [future.result() for future in futures]
-    results.append(run(cargo + ["--test", pty, "--", "--quiet"]))
+    results = run_suites(cargo, targets)
     elapsed = time.monotonic() - start
     Path(out_path).write_text(str(int(elapsed * 1000)))
     binaries = [entry for _, group in results for entry in group]
