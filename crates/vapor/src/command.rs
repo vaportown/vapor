@@ -2709,9 +2709,32 @@ async fn run_provider(
     let (approval_control, approval_watcher) =
         client.watch_session_approval(config.session_id.0.clone(), attach_task_id.clone(), limits);
 
+    let reminder = config.mission_run_id.clone().filter(|_| config.auto_continue)
+        .zip(approval_control.instance().map(str::to_owned))
+        .map(|(run, instance)| {
+            let client = client.clone();
+            let runtime = handle.clone();
+            crate::checkpoint_reminder::Reminder::new(move |after_ms,witness| {
+                let (mut tx, rx) = tokio::sync::oneshot::channel();
+                let client = client.clone();
+                let request = vapor_proto::session_approval::CheckpointReminder {
+                    run: run.clone(), instance: instance.clone(), after_ms, witness
+                };
+                runtime.spawn(async move {
+                    tokio::select! {
+                        biased;
+                        _ = tx.closed() => {},
+                        verdict = client.checkpoint_reminder(request) => { let _ = tx.send(verdict); }
+                    }
+                });
+                rx
+            })
+        });
+
     let outcome = tokio::task::spawn_blocking(move || {
         let mut runner = PtySessionRunner::new(config, client)
             .with_session_approval(approval_control)
+            .with_checkpoint_reminder(reminder)
             .with_event_callback(move |event| {
                 let mut limit_receipt = None;
                 let settled = if matches!(

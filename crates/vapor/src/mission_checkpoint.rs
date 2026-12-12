@@ -77,3 +77,8 @@ pub async fn ask(
     let run = std::env::var("VAPOR_TASK_ID").map_err(|_| "this command requires a Mission pass")?;
     private_post(client, &run, "question", json!({"question":question})).await
 }
+
+pub(crate) fn reminder_submitted(run: &str) -> std::io::Result<()> {
+    let home = home().map_err(std::io::Error::other)?;
+    mission_receipts::checkpoint_reminder_submitted(&home, run)
+}

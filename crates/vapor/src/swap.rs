@@ -1213,6 +1213,10 @@ impl LivePty {
     /// A retry belongs only to the draft we just typed. Clients wrap or clip long
     /// pastes, so compare the visible text of the recognized composer.
     fn shows_prompt(&self, prompt: &str) -> bool {
+        self.composer_matches(prompt, false)
+    }
+
+    fn composer_matches(&self, prompt: &str, require_complete: bool) -> bool {
         if !shows_draft(to_vt_provider(self.provider), &self.screen) {
             return false;
         }
@@ -1233,6 +1237,22 @@ impl LivePty {
             .iter()
             .map(|line| line.trim())
             .take_while(|line| !line.is_empty() && !line.starts_with("────"));
+        if require_complete {
+            let mut remaining = prompt;
+            for part in std::iter::once(first.trim()).chain(rest) {
+                if let Some(tail) = remaining.strip_prefix(part) {
+                    remaining = tail;
+                } else if let Some(tail) = remaining
+                    .strip_prefix(' ')
+                    .and_then(|s| s.strip_prefix(part))
+                {
+                    remaining = tail;
+                } else {
+                    return false;
+                }
+            }
+            return remaining.is_empty();
+        }
         // Wrapping can split a word or add indentation. Every visible draft character
         // must agree, including the later rows of two drafts with the same opening.
         let shown: String = std::iter::once(first)
@@ -1841,6 +1861,7 @@ pub struct PtySessionRunner<T: PoolTransport> {
     on_spawn: Option<SpawnCallback>,
     session_token: Option<SessionTokenSource>,
     approval_control: SessionApproval,
+    checkpoint_reminder: Option<crate::checkpoint_reminder::Reminder>,
     size_source: Option<SizeSource>,
     /// Size every child PTY is created with and kept at; follows the host terminal.
     size: Cell<TermSize>,
@@ -1875,6 +1896,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             on_spawn: None,
             session_token: None,
             approval_control: SessionApproval::new(true),
+            checkpoint_reminder: None,
             size_source: None,
             size: Cell::new(size),
             limited: RefCell::new(BTreeMap::new()),
@@ -1981,6 +2003,14 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
 
     /// The local host controls automatic answers for this wrapper through this handle.
     #[must_use]
+    pub(crate) fn with_checkpoint_reminder(
+        mut self,
+        reminder: Option<crate::checkpoint_reminder::Reminder>,
+    ) -> Self {
+        self.checkpoint_reminder = reminder;
+        self
+    }
+
     pub fn with_session_approval(mut self, control: SessionApproval) -> Self {
         self.approval_control = control;
         self
@@ -2139,7 +2169,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
     /// Runs the PTY session forwarding all host terminal output (including OSC 7501
     /// and swap banners) into `host_out`.
     pub fn run_with_writer<W: Write>(
-        self,
+        mut self,
         mut host_out: W,
         host_in: Option<mpsc::Receiver<Vec<u8>>>,
     ) -> Result<SessionOutcome, String> {
@@ -2978,7 +3008,64 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     exit_requested = true;
                 }
             }
-            let next_action = if exit_requested || !policy.enabled {
+            // A message accepted for this wrapper always takes priority over a checkpoint reminder.
+            if let Some(link) = inbox_link {
+                while let Ok(message) = link.messages.try_recv() {
+                    inbox.offer(message);
+                }
+            }
+            let mut reminder_owns_frame = false;
+            if let Some(reminder) = self.checkpoint_reminder.as_mut() {
+                use crate::checkpoint_reminder::{Action, Frame, MESSAGE};
+                let input = router.input_generation();
+                let blocked = exit_requested
+                    || tracker.hold_kind().is_some()
+                    || rotation.phase() != RotationPhase::Running
+                    || view.approval.is_some()
+                    || view.account_copy.is_some()
+                    || view.folder_question.is_some()
+                    || inbox.holding()
+                    || continuation.typing()
+                    || active.blocked_handoff.is_some()
+                    || offers_paid_usage(&active.screen);
+                let complete = active.screen.drawn_since_resize() && active.screen.frame_complete();
+                let action = reminder.tick(Frame {
+                    seen,
+                    policy,
+                    input,
+                    blocked,
+                    epoch: active.screen.screen_epoch(),
+                    exact_draft: complete
+                        && reminder.holds_composer()
+                        && active.composer_matches(MESSAGE, true),
+                });
+                reminder_owns_frame = reminder.holds_composer() || action != Action::None;
+                if action != Action::None {
+                    let bytes = match action {
+                        Action::Paste => active.modes.typed_text(MESSAGE).ok(),
+                        Action::Enter => Some(vec![b'\r']),
+                        Action::None => None,
+                    };
+                    let wrote = complete
+                        && bytes.is_some_and(|bytes| {
+                            matches!(
+                                self.approval_control.if_current(policy, || router
+                                    .write_if_unchanged(&active.writer, input, &bytes)),
+                                Some(Ok(true))
+                            )
+                        });
+                    if !wrote {
+                        reminder.retire();
+                    }
+                    if wrote && action == Action::Enter {
+                        active.enters_written.set(active.enters_written.get() + 1);
+                        if let Some(run) = self.config.mission_run_id.as_deref() {
+                            let _ = crate::mission_checkpoint::reminder_submitted(run);
+                        }
+                    }
+                }
+            }
+            let next_action = if exit_requested || !policy.enabled || reminder_owns_frame {
                 ContinueAction::Nothing
             } else {
                 // A message being typed owns the composer until it is settled.
@@ -3007,9 +3094,6 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
 
             // Messages the daemon holds for this session, typed under the same rules.
             if let Some(link) = inbox_link {
-                while let Ok(message) = link.messages.try_recv() {
-                    inbox.offer(message);
-                }
                 if let Some(supports_btw) = &link.supports_btw {
                     let cap = active.provider.supports_btw();
                     if supports_btw.load(Ordering::Relaxed) != cap {
@@ -3023,6 +3107,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     && tracker.hold_kind().is_none()
                     && rotation.phase() == RotationPhase::Running
                     && !continuation.typing()
+                    && !reminder_owns_frame
                     && !exit_requested;
                 let (inbox_seen, _, _) = compute_inbox_readiness(
                     seen,

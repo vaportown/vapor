@@ -21,9 +21,9 @@ use vapor_store::ChapterBinding;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Receipt {
-    exchange_id: String,
-    ended_at_ms: u64,
+pub(crate) struct Receipt {
+    pub(crate) exchange_id: String,
+    pub(crate) ended_at_ms: u64,
 }
 
 #[derive(Deserialize)]
@@ -53,30 +53,31 @@ pub(super) fn parse(data: &[u8], now_ms: u64) -> Option<Option<Receipt>> {
 
 async fn permitted(path: &Path, host: &str, sid: &str) -> Result<bool, ()> {
     let (path, host, sid) = (path.to_owned(), host.to_owned(), sid.to_owned());
-    crate::blocking::run(move || {
-        match std::fs::symlink_metadata(&path) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return match std::fs::symlink_metadata(path.parent().ok_or(())?) {
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(true),
-                    Ok(dir)
-                        if dir.is_dir()
-                            && vapor_os::private_file::is_private(&dir) == Some(true) =>
-                    {
-                        Ok(true)
-                    }
-                    _ => Err(()),
-                };
-            }
-            Err(_) => return Err(()),
-            Ok(_) => (),
+    crate::blocking::run(move || permitted_on_disk(&path, &host, &sid))
+        .await
+        .map_err(|_| ())?
+}
+
+pub(super) fn permitted_on_disk(path: &Path, host: &str, sid: &str) -> Result<bool, ()> {
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return match std::fs::symlink_metadata(path.parent().ok_or(())?) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(true),
+                Ok(dir)
+                    if dir.is_dir() && vapor_os::private_file::is_private(&dir) == Some(true) =>
+                {
+                    Ok(true)
+                }
+                _ => Err(()),
+            };
         }
-        SearchIndex::open_history(&path, false)
-            .and_then(|db| db.history_session_has_exclusions(&host, &sid))
-            .map(|excluded| !excluded)
-            .map_err(|_| ())
-    })
-    .await
-    .map_err(|_| ())?
+        Err(_) => return Err(()),
+        Ok(_) => (),
+    }
+    SearchIndex::open_history(path, false)
+        .and_then(|db| db.history_session_has_exclusions(host, sid))
+        .map(|excluded| !excluded)
+        .map_err(|_| ())
 }
 
 pub(super) async fn read(
@@ -85,38 +86,64 @@ pub(super) async fn read(
     selected: &(ChapterBinding, String),
     path: PathBuf,
 ) -> Response {
+    let receipt = match verified(state, &query, selected, &path).await {
+        Ok(receipt) => receipt,
+        Err(reason) => return unavailable(reason),
+    };
     let sid = &selected.1;
-    match permitted(&path, &query.host_id, sid).await {
-        Ok(true) => (),
-        Ok(false) => return unavailable("withheld"),
-        Err(()) => return unavailable("host_unavailable"),
-    }
-    let Some(bin) = crate::trail::executable() else {
-        return unavailable("reader_unavailable");
-    };
-    let mut cmd = tokio::process::Command::new(bin);
-    cmd.args(["chapters", "--from-session", sid, "--completion-only"]);
-    let Some(bytes) = pipe(cmd, None, 1024).await else {
-        return unavailable("source_unavailable");
-    };
+    ([(header::CACHE_CONTROL,"no-store")], Json(json!({"state":"ready","host_id":query.host_id,
+        "task_id":query.task_id,"session_id":selected.0.wrapper,"trail_session_id":sid,"latest_completed":receipt}))).into_response()
+}
+
+pub(super) async fn verified(
+    state: &DaemonState,
+    query: &ChapterQuery,
+    selected: &(ChapterBinding, String),
+    path: &Path,
+) -> Result<Option<Receipt>, &'static str> {
+    let bytes = verified_bytes(state, query, selected, path, &["--completion-only"]).await?;
     let Some(now_ms) = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .ok()
         .and_then(|d| u64::try_from(d.as_millis()).ok())
     else {
-        return unavailable("host_unavailable");
+        return Err("host_unavailable");
     };
     let Some(receipt) = parse(&bytes, now_ms) else {
-        return unavailable("source_unavailable");
+        return Err("source_unavailable");
     };
-    if !matches!(binding(state,&query).await, Ok(Some(ref now)) if now==selected) {
-        return unavailable("scope_changed");
-    }
-    match permitted(&path, &query.host_id, sid).await {
+    Ok(receipt)
+}
+
+pub(super) async fn verified_bytes(
+    state: &DaemonState,
+    query: &ChapterQuery,
+    selected: &(ChapterBinding, String),
+    path: &Path,
+    arguments: &[&str],
+) -> Result<Vec<u8>, &'static str> {
+    let sid = &selected.1;
+    match permitted(path, &query.host_id, sid).await {
         Ok(true) => (),
-        Ok(false) => return unavailable("withheld"),
-        Err(()) => return unavailable("host_unavailable"),
+        Ok(false) => return Err("withheld"),
+        Err(()) => return Err("host_unavailable"),
     }
-    ([(header::CACHE_CONTROL,"no-store")], Json(json!({"state":"ready","host_id":query.host_id,
-        "task_id":query.task_id,"session_id":selected.0.wrapper,"trail_session_id":sid,"latest_completed":receipt}))).into_response()
+    let Some(bin) = crate::trail::executable() else {
+        return Err("reader_unavailable");
+    };
+    let mut cmd = tokio::process::Command::new(bin);
+    cmd.args(["chapters", "--from-session", sid])
+        .args(arguments);
+    let Some(bytes) = pipe(cmd, None, 1024).await else {
+        return Err("source_unavailable");
+    };
+    if !matches!(binding(state,query).await, Ok(Some(ref now)) if now==selected) {
+        return Err("scope_changed");
+    }
+    match permitted(path, &query.host_id, sid).await {
+        Ok(true) => (),
+        Ok(false) => return Err("withheld"),
+        Err(()) => return Err("host_unavailable"),
+    }
+    Ok(bytes.to_vec())
 }

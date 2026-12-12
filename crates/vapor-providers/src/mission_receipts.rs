@@ -223,3 +223,82 @@ pub fn record_rex(home: &Path, run: &str, session: &str, block: &str) -> io::Res
 pub fn rex_identity(home: &Path, run: &str) -> Option<(String, String)> {
     serde_json::from_slice(&fs::read(run_dir(home, run).ok()?.join("rex")).ok()?).ok()
 }
+
+/// Fence the one checkpoint reminder outside the mutable database. A restored
+/// older database cannot reserve a second reminder for this pass.
+pub fn claim_checkpoint_reminder(
+    home: &Path,
+    run: &str,
+    pid: u32,
+    exchange: &str,
+    ended_at_ms: u64,
+) -> io::Result<bool> {
+    let dir = run_dir(home, run)?;
+    let mut owner = String::new();
+    use std::io::Read;
+    private_file::open_regular_below(&dir, Path::new("wrapper"))?
+        .take(24)
+        .read_to_string(&mut owner)?;
+    if owner != pid.to_string()
+        || dir.join("checkpoint").try_exists()?
+        || dir.join("finished").try_exists()?
+    {
+        return Ok(false);
+    }
+    let receipt = serde_json::to_vec(&(exchange, ended_at_ms))?;
+    match publish(&dir.join("checkpoint-reminder"), &receipt) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+pub fn checkpoint_reminder_submitted(home: &Path, run: &str) -> io::Result<()> {
+    mark(&run_dir(home, run)?.join("checkpoint-reminder-submitted"))
+}
+
+/// Reports the local handoff separately from the eventual checkpoint outcome.
+pub fn checkpoint_reminder_state(home: &Path, run: &str) -> Option<&'static str> {
+    let dir = run_dir(home, run).ok()?;
+    private_file::open_regular_below(&dir, Path::new("checkpoint-reminder")).ok()?;
+    if private_file::open_regular_below(&dir, Path::new("checkpoint-reminder-submitted")).is_ok() {
+        Some("submitted")
+    } else {
+        Some("delivery_unconfirmed")
+    }
+}
+
+#[cfg(test)]
+mod reminder_tests {
+    use super::*;
+
+    #[test]
+    fn only_the_same_live_pass_can_claim_one_reminder_and_publish_its_write_state() {
+        let home = std::env::temp_dir().join(format!(
+            "vapor-mission-reminder-{:032x}",
+            rand::random::<u128>()
+        ));
+        let run = "mission-0123456789abcdef0123456789abcdef";
+        prepare(&home, run).unwrap();
+        let pid = std::process::id();
+        claim_wrapper(&home, run, pid).unwrap();
+        let claim = |owner| {
+            claim_checkpoint_reminder(&home, run, owner, "e_0123456789abcdef01234567", 4).unwrap()
+        };
+        assert!(!claim(pid + 1));
+        assert!(checkpoint_reminder_state(&home, run).is_none());
+        assert!(claim(pid));
+        assert_eq!(
+            checkpoint_reminder_state(&home, run),
+            Some("delivery_unconfirmed")
+        );
+        assert!(!claim(pid));
+        checkpoint_reminder_submitted(&home, run).unwrap();
+        assert_eq!(checkpoint_reminder_state(&home, run), Some("submitted"));
+        let dir = run_dir(&home, run).unwrap();
+        fs::remove_file(dir.join("checkpoint-reminder")).unwrap();
+        mark_checkpoint(&home, run).unwrap();
+        assert!(!claim(pid));
+        fs::remove_dir_all(home).unwrap();
+    }
+}

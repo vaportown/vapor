@@ -10,6 +10,7 @@ pub use command::run_from_env;
 
 pub mod approvals;
 pub mod autopilot;
+mod checkpoint_reminder;
 pub mod client;
 pub mod cloud;
 pub mod connection_cli;
