@@ -25,6 +25,7 @@ use tokio::sync::Semaphore;
 use vapor_proto::session_views::*;
 use vapor_store::VaporStore;
 pub(crate) mod fuel;
+mod fuel_field;
 type Error = StatusCode;
 const READ_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_SUBSCRIPTIONS: usize = 8;
@@ -41,6 +42,8 @@ pub(crate) fn management(state: DaemonState) -> Router<DaemonState> {
         .route("/session-views/revoke", post(manage))
         .layer(DefaultBodyLimit::max(8192))
         .merge(fuel::management())
+        // spec[impl grant.acting-session]
+        .merge(fuel_field::routes())
         .route_layer(middleware::from_fn_with_state(state, person))
 }
 
@@ -476,6 +479,63 @@ mod tests {
                 "{path}"
             );
         }
+    }
+
+    // spec[verify grant.acting-session]
+    #[tokio::test]
+    async fn field_fuel_receipts_require_an_independent_local_person_operation() {
+        let person = "fixture-person";
+        let state =
+            DaemonState::new(Default::default(), None, None).with_host_id(HostId("host".into()));
+        let (wrapper, session) = state.tokens().issue("reader", "fixture").unwrap().unwrap();
+        // Use ordinary session authentication as well as a host-wide bearer. The
+        // latter refuses the request before it reaches the person-only route.
+        state.set_local_token(person.into());
+        let local = crate::http::router(state.clone());
+        let app = crate::http::router_with_auth(state, Some(person.into()));
+        let key = json!({"host_id":"host","request_id":format!("{:032x}",1)});
+        let token = format!("vapor-fuel-{}", "a".repeat(64));
+        for op in ["prepare", "save", "status", "search", "forget"] {
+            let path = format!("/v2/field/fuel-marks/{op}");
+            for actor in [&wrapper, &session] {
+                assert_eq!(
+                    call(app.clone(), &path, actor, key.clone(), false).await.0,
+                    StatusCode::UNAUTHORIZED
+                );
+                assert_eq!(
+                    call(local.clone(), &path, actor, key.clone(), false)
+                        .await
+                        .0,
+                    StatusCode::FORBIDDEN
+                );
+            }
+            assert_eq!(
+                call(app.clone(), &path, &token, key.clone(), false).await.0,
+                StatusCode::UNAUTHORIZED
+            );
+            assert_eq!(
+                call(app.clone(), &path, person, key.clone(), true).await.0,
+                StatusCode::FORBIDDEN
+            );
+        }
+        let (status, reply) = call(
+            app.clone(),
+            "/v2/field/fuel-marks/status",
+            person,
+            key.clone(),
+            false,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(reply, json!({"state":"unavailable"}));
+        let mut wrong = key;
+        wrong["host_id"] = json!("elsewhere");
+        assert_eq!(
+            call(app, "/v2/field/fuel-marks/status", person, wrong, false)
+                .await
+                .0,
+            StatusCode::NOT_FOUND
+        );
     }
 
     #[tokio::test]
