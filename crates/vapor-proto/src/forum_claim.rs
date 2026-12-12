@@ -53,9 +53,9 @@ pub enum ClaimOperation {
     TakeOver {
         lease_secs: u32,
     },
-    Release,
-    Expire,
-    Complete,
+    Release {},
+    Expire {},
+    Complete {},
 }
 
 /// A receipt describes the committed operation. A client reads the current task
@@ -90,4 +90,27 @@ pub fn valid_key(key: &str) -> bool {
         && key
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ClaimOperation;
+    use serde_json::json;
+
+    #[test]
+    fn a_terminal_claim_operation_has_only_its_kind() {
+        for kind in ["release", "expire", "complete"] {
+            let shape = json!({"kind":kind});
+            let op = serde_json::from_value::<ClaimOperation>(shape.clone()).unwrap();
+            assert_eq!(serde_json::to_value(op).unwrap(), shape);
+            for extra in ["lease_secs", "title", "unrecognized"] {
+                let mut edited = shape.clone();
+                edited[extra] = json!(20);
+                assert!(
+                    serde_json::from_value::<ClaimOperation>(edited).is_err(),
+                    "{kind} {extra}"
+                );
+            }
+        }
+    }
 }

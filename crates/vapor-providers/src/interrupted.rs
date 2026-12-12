@@ -344,6 +344,9 @@ fn codex_transient(error: &Value) -> bool {
 
 fn codex_usage_limit(error: &Value) -> bool {
     error["codex_error_info"] == "usage_limit_exceeded"
+        || error["codex_error_info"]
+            .as_object()
+            .is_some_and(|kinds| kinds.contains_key("usage_limit_exceeded"))
 }
 
 fn codex_summary(error: &Value) -> String {
@@ -355,20 +358,25 @@ fn codex_summary(error: &Value) -> String {
             _ => "Codex stream disconnected before completion",
         }
         .to_owned(),
-        Value::Object(kinds) => match kinds.iter().next() {
-            Some((kind, detail)) => {
-                let cause = match kind.as_str() {
-                    "http_connection_failed" => "Codex connection failed",
-                    "response_stream_connection_failed" => {
-                        "Codex response stream failed to connect"
-                    }
-                    "response_stream_disconnected" => "Codex response stream disconnected",
-                    _ => "Codex gave up after repeated failed attempts",
-                };
-                with_status(cause, &detail["http_status_code"])
+        Value::Object(kinds) => {
+            if kinds.contains_key("usage_limit_exceeded") {
+                return "Codex usage limit reached".to_owned();
             }
-            None => "Codex turn failed".to_owned(),
-        },
+            match kinds.iter().next() {
+                Some((kind, detail)) => {
+                    let cause = match kind.as_str() {
+                        "http_connection_failed" => "Codex connection failed",
+                        "response_stream_connection_failed" => {
+                            "Codex response stream failed to connect"
+                        }
+                        "response_stream_disconnected" => "Codex response stream disconnected",
+                        _ => "Codex gave up after repeated failed attempts",
+                    };
+                    with_status(cause, &detail["http_status_code"])
+                }
+                None => "Codex turn failed".to_owned(),
+            }
+        }
         _ => "Codex turn failed".to_owned(),
     }
 }

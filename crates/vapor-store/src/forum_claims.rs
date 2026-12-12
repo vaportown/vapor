@@ -42,7 +42,7 @@ pub(super) fn display_status(status: &str, deadline: Option<u64>, now: u64) -> &
 
 fn read_task(db: &SqliteConn, id: &str) -> Result<Option<ForumTask>, String> {
     let sql = "SELECT id,project,title,status,assignee,fence,advisory_paths_json,updated_at_secs,
-        json_extract(envelope_json,'$.depends_on'),json_extract(envelope_json,'$.expires_at_secs') FROM plugin_forum__tasks WHERE id=?1";
+        json_extract(envelope_json,'$.depends_on'),json_extract(envelope_json,'$.expires_at_secs') FROM _vapor_forum_tasks WHERE id=?1";
     let Some(row) = db.query(sql, &[id.into()])?.pop() else {
         return Ok(None);
     };
@@ -79,7 +79,7 @@ fn check_holder(current: &ForumTask, expected: &ForumTask) -> Result<(), String>
 fn overlapping(db: &SqliteConn, task: &ForumTask, now: u64) -> Result<Vec<String>, String> {
     let rows = db.query(
         &format!(
-            "SELECT id,advisory_paths_json FROM plugin_forum__tasks
+            "SELECT id,advisory_paths_json FROM _vapor_forum_tasks
             WHERE {ACTIVE_AT} AND project=?2 AND id!=?3 ORDER BY id"
         ),
         &[

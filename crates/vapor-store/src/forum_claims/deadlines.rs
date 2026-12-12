@@ -123,9 +123,9 @@ fn transition(
             Some(actor.to_owned()),
             Some(deadline(now, *lease_secs)?),
         ),
-        Release if owns => ("ready", None, None),
-        Expire if expired => ("ready", None, None),
-        Complete if owns => ("done", None, None),
+        Release {} if owns => ("ready", None, None),
+        Expire {} if expired => ("ready", None, None),
+        Complete {} if owns => ("done", None, None),
         _ => return Err("Reload the holder and deadline before changing this Forum claim".into()),
     };
     task.fence = task
@@ -152,7 +152,7 @@ fn advisory_conflicts(
     let paths = serde_json::to_string(&task.advisory_paths).map_err(|e| e.to_string())?;
     let rows = db.query_cached(
         &format!(
-            "SELECT t.id FROM plugin_forum__tasks t
+            "SELECT t.id FROM _vapor_forum_tasks t
          WHERE {ACTIVE_AT} AND t.project=?2 AND t.id!=?3
            AND EXISTS (SELECT 1 FROM json_each(t.advisory_paths_json) a, json_each(?4) b
              WHERE trim(trim(a.value),'/')!='' AND trim(trim(b.value),'/')!=''
@@ -250,7 +250,7 @@ impl VaporStore {
         }
         let rows = db.query_cached(
             "SELECT fence, assignee, status, json_extract(envelope_json,'$.expires_at_secs')
-             FROM plugin_forum__tasks WHERE id=?1 AND project=?2 AND status!='unconfirmed'
+             FROM _vapor_forum_tasks WHERE id=?1 AND project=?2 AND status!='unconfirmed'
                AND json_extract(envelope_json,'$.claim_protocol')='host-v1'",
             &[
                 lookup.work_item_id.as_str().into(),

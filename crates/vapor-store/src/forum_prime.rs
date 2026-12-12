@@ -18,40 +18,43 @@ pub(super) fn build(
     let scope = if all { "" } else { " AND project=?" };
     let values = [SqlVal::from(now), SqlVal::from(project)];
     let params = |table: &str| match (table, all) {
-        ("tasks", false) => &values[..],
-        ("tasks", true) => &values[..1],
+        ("_vapor_forum_tasks", false) => &values[..],
+        ("_vapor_forum_tasks", true) => &values[..1],
         (_, false) => &values[1..],
         (_, true) => &[],
     };
     let mut brief = format!("# Vapor Forum Prime — `{project}`");
     let count = |table: &str, condition: &str| -> Result<usize, String> {
         Ok(conn.query(
-            &format!("SELECT COUNT(*) FROM plugin_forum__{table} WHERE {condition}{scope}"),
+            &format!("SELECT COUNT(*) FROM {table} WHERE {condition}{scope}"),
             params(table),
         )?[0]
             .get_u64(0) as usize)
     };
-    let kept = count("decisions", "status='kept'")?;
-    let open = count("questions", "answer IS NULL AND audience='owner'")?;
-    let active = count("tasks", ACTIVE_AT)?;
+    let kept = count("plugin_forum__decisions", "status='kept'")?;
+    let open = count(
+        "plugin_forum__questions",
+        "answer IS NULL AND audience='owner'",
+    )?;
+    let active = count("_vapor_forum_tasks", ACTIVE_AT)?;
     let sections = [
         (
             "Kept Decisions",
-            "decisions",
+            "plugin_forum__decisions",
             "status='kept'",
             "substr(title,1,1024) || ': ' || substr(summary,1,8192)",
             100,
         ),
         (
             "Open Questions",
-            "questions",
+            "plugin_forum__questions",
             "answer IS NULL",
             "'[' || audience || '] (' || substr(author,1,256) || ') ' || substr(question,1,8192)",
             100,
         ),
         (
             "Active Fenced Claims",
-            "tasks",
+            "_vapor_forum_tasks",
             ACTIVE_AT,
             "id || ' (' || coalesce(assignee,'unassigned') || ', fence=' || fence ||
                coalesce(', due=' || strftime('%Y-%m-%d %H:%M:%S UTC',json_extract(envelope_json,'$.expires_at_secs'),'unixepoch'),'') ||
@@ -60,14 +63,14 @@ pub(super) fn build(
         ),
         (
             "Recent Answers",
-            "questions",
+            "plugin_forum__questions",
             "answer IS NOT NULL",
             "substr(question,1,1024) || ': ' || substr(answer,1,8192)",
             5,
         ),
         (
             "Recent Threads",
-            "threads",
+            "plugin_forum__threads",
             "1",
             "id || ' [' || status || '] ' || substr(title,1,1024)",
             5,
@@ -78,7 +81,7 @@ pub(super) fn build(
             break;
         }
         let sql = format!(
-            "SELECT {line} FROM plugin_forum__{table} WHERE {condition}{scope}
+            "SELECT {line} FROM {table} WHERE {condition}{scope}
             ORDER BY updated_at_secs DESC,id LIMIT {limit}"
         );
         let rows = conn.query(&sql, params(table))?;

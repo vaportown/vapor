@@ -36,6 +36,7 @@ pub mod sqlite_alloc;
 pub use events::{Deadline, EventFilter, SystemClock, WaitClock};
 pub use offers::{MAX_PACKAGE_BYTES, SignedPackage, SignedPluginOffer, verify_package_publisher};
 pub use plugins::{FIRST_PARTY_PUBLISHER, RegistryPreview};
+pub mod fuel_field;
 pub mod fuel_views;
 pub mod plugins;
 pub mod scrub;
@@ -137,6 +138,7 @@ struct StoreInner {
     forum_events: Option<String>,
     mission_shadow_host: Option<String>,
     mission_effects_enabled: bool,
+    fuel_previews: fuel_field::Previews,
 }
 
 // Replace the original trigger once, atomically, so reopening an existing database
@@ -173,6 +175,7 @@ fn migrate(conn: &SqliteConn) -> Result<bool, String> {
     conn.exec_batch(include_str!("missions.sql"))?;
     missions::migrate_price_basis(conn)?;
     conn.exec_batch(include_str!("fuel_views.sql"))?;
+    conn.exec_batch(include_str!("fuel_field.sql"))?;
     conn.exec_batch(include_str!("events.sql"))?;
     conn.exec_batch(include_str!("triggers.sql"))?;
     conn.exec_batch(include_str!("landings.sql"))?;
@@ -751,6 +754,7 @@ impl VaporStore {
                 forum_events: None,
                 mission_shadow_host: None,
                 mission_effects_enabled: false,
+                fuel_previews: Default::default(),
             })),
         }
     }
@@ -1859,13 +1863,13 @@ impl VaporStore {
         let task_rows = if filter_all {
             guard.conn.query(
                 "SELECT id, project, title, status, assignee, fence, advisory_paths_json, updated_at_secs, json_extract(envelope_json,'$.depends_on'), json_extract(envelope_json,'$.expires_at_secs')
-                 FROM plugin_forum__tasks ORDER BY updated_at_secs DESC LIMIT 100",
+                 FROM _vapor_forum_tasks ORDER BY updated_at_secs DESC LIMIT 100",
                 &[],
             )?
         } else {
             guard.conn.query(
                 "SELECT id, project, title, status, assignee, fence, advisory_paths_json, updated_at_secs, json_extract(envelope_json,'$.depends_on'), json_extract(envelope_json,'$.expires_at_secs')
-                 FROM plugin_forum__tasks WHERE project = ?1 ORDER BY updated_at_secs DESC LIMIT 100",
+                 FROM _vapor_forum_tasks WHERE project = ?1 ORDER BY updated_at_secs DESC LIMIT 100",
                 &[SqlVal::from(project)],
             )?
         };
@@ -2704,7 +2708,12 @@ fn apply_remote_core_task(
             if col == "pid" || col == "id" || col.starts_with('_') {
                 continue;
             }
-            if own && keeps_own_field(&col, remote_obj) {
+            // A synced wrapper identifier cannot prove that this host launched Rex.
+            // Keep ordinary records' field clocks and cross-host updates intact.
+            if own
+                && (keeps_own_field(&col, remote_obj)
+                    || (col == "session_id" && session_views::reserved_launch(conn, &ch.pk)?))
+            {
                 report.skipped_stale_fields += 1;
                 continue;
             }

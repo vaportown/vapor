@@ -104,7 +104,7 @@ fn a_released_claim_accepts_the_dependencies_shown_in_its_snapshot() {
     *depends_on = vec!["b".into(), "a".into(), "a".into()];
     let start = command(&db, "start", 0, operation.clone());
     db.forum_apply_claim("first", &start, 100).unwrap();
-    db.forum_apply_claim("first", &command(&db, "release", 1, Release), 102)
+    db.forum_apply_claim("first", &command(&db, "release", 1, Release {}), 102)
         .unwrap();
     let row = db.forum_snapshot("demo").unwrap().tasks.remove(0);
     assert_eq!(row.depends_on, ["a", "b"]);
@@ -172,7 +172,7 @@ fn read_one_host_fence_after_one_hundred_newer_items_push_it_off_the_page() {
     let current = read(121);
     assert_eq!(current.fence, 2);
     assert_eq!(current.holder.as_deref(), Some("next"));
-    let stale = command(&db, "stale", receipt.fence, Complete);
+    let stale = command(&db, "stale", receipt.fence, Complete {});
     assert!(db.forum_apply_claim("next", &stale, 121).is_err());
     assert_eq!(read(121), current);
 }
@@ -220,12 +220,12 @@ fn timed_forum_claims_race_reopen_expire_and_recover_the_same_receipt() {
             .expires_at_secs,
         Some(130)
     );
-    let changed = command(&db, "renew", 1, Release);
+    let changed = command(&db, "renew", 1, Release {});
     assert!(db.forum_apply_claim(first, &changed, 105).is_err());
     let take = command(&db, "take", 2, TakeOver { lease_secs: 10 });
     assert!(db.forum_apply_claim(next, &take, 129).is_err());
     assert!(
-        db.forum_apply_claim(first, &command(&db, "late", 2, Complete), 130)
+        db.forum_apply_claim(first, &command(&db, "late", 2, Complete {}), 130)
             .is_err()
     );
     drop(db);
@@ -233,25 +233,29 @@ fn timed_forum_claims_race_reopen_expire_and_recover_the_same_receipt() {
     let successor = db.forum_apply_claim(next, &take, 130).unwrap();
     assert_eq!(db.forum_apply_claim(first, &claim, 131).unwrap(), receipt);
     assert_eq!(db.forum_apply_claim(next, &take, 132).unwrap(), successor);
-    for op in [Release, Complete, Renew { lease_secs: 20 }] {
+    for op in [Release {}, Complete {}, Renew { lease_secs: 20 }] {
         assert!(
             db.forum_apply_claim(first, &command(&db, "stale", 2, op), 135)
                 .is_err()
         );
     }
     assert!(
-        db.forum_apply_claim(first, &command(&db, "early-expiry", 3, Expire), 139)
+        db.forum_apply_claim(first, &command(&db, "early-expiry", 3, Expire {}), 139)
             .is_err()
     );
     let expired = db
-        .forum_apply_claim(first, &command(&db, "expiry", 3, Expire), 140)
+        .forum_apply_claim(first, &command(&db, "expiry", 3, Expire {}), 140)
         .unwrap();
     assert!(expired.holder.is_none());
     let again = db
         .forum_apply_claim(next, &command(&db, "reclaim", 4, acquire()), 141)
         .unwrap();
     let done = db
-        .forum_apply_claim(next, &command(&db, "complete", again.fence, Complete), 142)
+        .forum_apply_claim(
+            next,
+            &command(&db, "complete", again.fence, Complete {}),
+            142,
+        )
         .unwrap();
     assert_eq!(done.status, "done");
     assert!(
@@ -273,6 +277,87 @@ fn timed_forum_claims_race_reopen_expire_and_recover_the_same_receipt() {
         6
     );
     drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_claim_received_by_an_older_replica_is_advisory_after_upgrade() {
+    let dir =
+        std::env::temp_dir().join(format!("vapor-forum-claim-upgrade-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("vapor.db");
+    let host = VaporStore::open_in_memory("workstation").unwrap();
+    let cmd = command(&host, "start", 0, acquire());
+    let now = 4_000_000_000;
+    host.forum_apply_claim("first", &cmd, now).unwrap();
+    let op = host.pending_outbox_ops(1).unwrap().remove(0);
+    let original = SyncChange {
+        server_seq: 1,
+        op: op.op,
+        namespace: op.namespace,
+        table: op.table,
+        pk: op.pk,
+        hlc: op.hlc,
+        changed_cols: vec![],
+        col_hlcs: Default::default(),
+        device_id: Some(host.device_id()),
+        fence: op.fence,
+        envelope: op.envelope,
+    };
+    let replica = VaporStore::open(&path, "phone").unwrap();
+    // The previous reader stored the sender's status alongside the raw envelope.
+    crate::apply_remote_forum_task(
+        &replica.inner.lock().unwrap().conn,
+        &original,
+        &mut crate::ApplySyncReport::default(),
+        false,
+    )
+    .unwrap();
+    let before = replica.pending_outbox_ops(10).unwrap();
+    drop(replica);
+    let replica = VaporStore::open(&path, "phone").unwrap();
+    for replayed in [false, true] {
+        if replayed {
+            replica
+                .apply_remote_changes(std::slice::from_ref(&original), (now + 1) * 1000)
+                .unwrap();
+        }
+        let task = replica.forum_snapshot("demo").unwrap().tasks.remove(0);
+        assert_eq!(task.status, "unconfirmed");
+        assert_eq!(task.fence, original.fence);
+        assert_eq!(task.assignee.as_deref(), Some("first"));
+        for project in ["demo", "*"] {
+            assert_eq!(replica.forum_prime(project, 1000).unwrap().active_tasks, 0);
+        }
+        assert_eq!(replica.pending_outbox_ops(10).unwrap(), before);
+    }
+    let next = replica
+        .forum_claim_task(
+            "demo",
+            "other",
+            "Other work",
+            "peer",
+            &["src".into()],
+            &[],
+            now + 1,
+        )
+        .unwrap();
+    assert!(next.overlapping_tasks.is_empty());
+    let local = command(&replica, "local", 0, acquire());
+    let granted = replica
+        .forum_apply_claim("person", &local, now + 2)
+        .unwrap();
+    assert_eq!(granted.overlapping_tasks, ["other"]);
+    drop(replica);
+    // A second process can open the same local store with a different label.
+    let helper = VaporStore::open(&path, "bundle-installer").unwrap();
+    assert_eq!(helper.forum_prime("demo", 1000).unwrap().active_tasks, 2);
+    let tasks = helper.forum_snapshot("*").unwrap().tasks;
+    let status = |id: &str| tasks.iter().find(|t| t.id == id).unwrap().status.as_str();
+    assert_eq!(status(&cmd.work_item_id), "unconfirmed");
+    assert_eq!(status(&local.work_item_id), "claimed");
+    assert_eq!(status("other"), "claimed");
+    drop(helper);
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -319,7 +404,7 @@ fn offline_forum_reports_are_visible_and_excluded_from_active_work() {
     let brief = phone.forum_prime("demo", 1000).unwrap();
     assert_eq!(brief.active_tasks, 0);
     assert!(!brief.markdown.contains("due="));
-    let release = command(&host, "release", 1, Release);
+    let release = command(&host, "release", 1, Release {});
     assert!(phone.person_forum_claim("phone", &release, || 20).is_err());
     let released = host.forum_apply_claim("first", &release, 20).unwrap();
     assert_eq!(snapshot(&phone).assignee.as_deref(), Some("first"));
@@ -399,7 +484,7 @@ fn a_free_form_id_from_an_older_host_remains_editable_when_it_matches_the_new_sp
     };
     assert!(db.read_forum_claim("host", None, &lookup, || 3).is_err());
     assert!(
-        db.forum_apply_claim("second", &command(&db, "no-adoption", 3, Complete), 4)
+        db.forum_apply_claim("second", &command(&db, "no-adoption", 3, Complete {}), 4)
             .is_err()
     );
 }

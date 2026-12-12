@@ -955,6 +955,8 @@ async fn delete_ends_a_landing_and_a_new_registration_starts_another() {
                     session_id: Some(SessionId("w1".into())),
                     task_id: None,
                     merge: true,
+                    upgrade_merge: false,
+                    merge_method: vapor_proto::MergeMethod::Squash,
                     types_lines: false,
                 })
                 .unwrap(),
@@ -1989,4 +1991,84 @@ async fn a_merge_is_typed_after_a_new_registration_replaced_its_landing() {
     let (key, text) = world.claim("w1").await.unwrap();
     assert_eq!(key, format!("landing/{first}/merged"));
     assert_eq!(text, "Pull request vaportown/vapor#84 merged.");
+}
+
+#[tokio::test]
+async fn explicit_merge_upgrade_enables_merging_and_sets_method_in_place() {
+    let mut world = World::new("upgrade-merge").await;
+    world.session("w1").await;
+    world.forge.set(|a| {
+        a.required = Ok(vec!["Required".into()]);
+        a.checks = Ok(vec![check("Required", Bucket::Pass)]);
+    });
+
+    // Register watch-only first.
+    let (status, body) = world
+        .call(
+            "POST",
+            "/v1/landings",
+            Some(serde_json::json!({
+                "repo": REPO,
+                "pr": PR,
+                "url": "",
+                "session_id": "w1",
+                "merge": false,
+            })),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let reply: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(reply["created"], true);
+    assert_eq!(reply["landing"]["merge"], false);
+    let id = reply["landing"]["id"].as_str().unwrap().to_owned();
+
+    // Ticking does not queue a merge while watch-only.
+    world.tick().await;
+    assert!(world.forge.merges().is_empty());
+
+    // Plain join without upgrade_merge leaves it watch-only.
+    let (status, body) = world
+        .call(
+            "POST",
+            "/v1/landings",
+            Some(serde_json::json!({
+                "repo": REPO,
+                "pr": PR,
+                "url": "",
+                "session_id": "w1",
+                "merge": true,
+            })),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let reply: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(reply["created"], false);
+    assert_eq!(reply["landing"]["id"], id);
+    assert_eq!(reply["landing"]["merge"], false);
+
+    // Explicit upgrade_merge with rebase switches the running landing to merge in place.
+    let (status, body) = world
+        .call(
+            "POST",
+            "/v1/landings",
+            Some(serde_json::json!({
+                "repo": REPO,
+                "pr": PR,
+                "url": "",
+                "session_id": "w1",
+                "merge": true,
+                "upgrade_merge": true,
+                "merge_method": "rebase",
+            })),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let reply: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(reply["created"], false);
+    assert_eq!(reply["landing"]["id"], id);
+    assert_eq!(reply["landing"]["merge"], true);
+    assert_eq!(reply["landing"]["merge_method"], "rebase");
+
+    world.tick().await;
+    assert_eq!(world.forge.merges(), [(REPO.into(), PR, SHA_A.into())]);
 }
