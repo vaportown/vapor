@@ -47,7 +47,7 @@ For longer-lived internal or external upstream change requests across GitHub/GHE
 - Its exit code says what happened: 0 when the person answered, 2 when the wait ran out, and 3 when the question expired. It exits 4 when the question was withdrawn or replaced, and 5 when the person dismissed it.
 - A shell tool may stop a long wait. Add `--key <key>` so asking again finds the open question, or `--no-wait` to return at once.
 - `vapor report "<title>" --body "<text>"` leaves a report the person reads later. It never interrupts. Add `--problem` when something went wrong.
-- `vapor notification ls` lists what needs the person on this host.
+- `vapor notification ls` lists what needs the person on this host. The local person’s app uses `vapor notification form list|show|answer` to review and answer an offered request. A wrapped session can ask the person and wait for their reply.
 
 ## Resume a Claude conversation
 
