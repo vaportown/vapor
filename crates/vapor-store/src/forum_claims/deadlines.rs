@@ -4,7 +4,9 @@
 //! Host-owned timed claims. A replica can show the projected task. Only the
 //! originating host commits transitions, recording each request in its own WAL.
 use super::*;
-use vapor_proto::forum_claim::{ClaimCommand, ClaimOperation, ClaimReceipt, authority, valid_key};
+use vapor_proto::forum_claim::{
+    ClaimCommand, ClaimLookup, ClaimOperation, ClaimReceipt, ClaimView, authority, valid_key,
+};
 
 fn valid_text(value: &str, limit: usize) -> bool {
     !value.trim().is_empty() && value.len() <= limit && !value.chars().any(char::is_control)
@@ -38,7 +40,30 @@ fn transition(
     if current.as_ref().is_some_and(|t| now < t.updated_at_secs) {
         return Err("The host clock precedes the last Forum claim transition".into());
     }
-    let mut task = match (&command.operation, current) {
+    // The snapshot projects a dependency set. Normalize it here, after hashing
+    // the caller's request, so a released item accepts its displayed values.
+    let mut operation = command.operation.clone();
+    if let Claim {
+        title,
+        advisory_paths,
+        depends_on,
+        ..
+    } = &mut operation
+    {
+        if !valid_text(title, 512)
+            || advisory_paths.len() > 32
+            || depends_on.len() > 32
+            || advisory_paths.iter().any(|p| !valid_text(p, 256))
+            || depends_on
+                .iter()
+                .any(|id| !valid_text(id, 192) || id == &command.work_item_id)
+        {
+            return Err("Supply a title and up to 32 valid advisory paths and dependencies".into());
+        }
+        depends_on.sort_unstable();
+        depends_on.dedup();
+    }
+    let mut task = match (&operation, current) {
         (
             Claim {
                 title,
@@ -47,39 +72,29 @@ fn transition(
                 ..
             },
             None,
-        ) => {
-            if !valid_text(title, 512)
-                || advisory_paths.len() > 32
-                || depends_on.len() > 32
-                || advisory_paths.iter().any(|p| !valid_text(p, 256))
-                || depends_on
-                    .iter()
-                    .any(|id| !valid_text(id, 192) || id == &command.work_item_id)
-            {
-                return Err(
-                    "Supply a title and up to 32 valid advisory paths and dependencies".into(),
-                );
-            }
-            ForumTask {
-                id: command.work_item_id.clone(),
-                project: command.project.clone(),
-                title: title.clone(),
-                status: "ready".into(),
-                assignee: None,
-                fence: 0,
-                advisory_paths: advisory_paths.clone(),
-                depends_on: depends_on.clone(),
-                updated_at_secs: now,
-                expires_at_secs: None,
-            }
+        ) => ForumTask {
+            id: command.work_item_id.clone(),
+            project: command.project.clone(),
+            title: title.clone(),
+            status: "ready".into(),
+            assignee: None,
+            fence: 0,
+            advisory_paths: advisory_paths.clone(),
+            depends_on: depends_on.clone(),
+            updated_at_secs: now,
+            expires_at_secs: None,
+        },
+        (_, Some(mut t)) => {
+            t.depends_on.sort_unstable();
+            t.depends_on.dedup();
+            t
         }
-        (_, Some(t)) => t,
         (_, None) => return Err("Create the Forum work item with a claim and fence zero".into()),
     };
     let held = active(&task);
     let expired = held && task.expires_at_secs.is_some_and(|end| now >= end);
     let owns = held && !expired && task.assignee.as_deref() == Some(actor);
-    let (status, holder, until) = match &command.operation {
+    let (status, holder, until) = match &operation {
         Claim {
             title,
             advisory_paths,
@@ -136,18 +151,19 @@ fn advisory_conflicts(
     }
     let paths = serde_json::to_string(&task.advisory_paths).map_err(|e| e.to_string())?;
     let rows = db.query_cached(
-        "SELECT t.id FROM plugin_forum__tasks t
-         WHERE t.project=?1 AND t.id!=?2 AND t.status IN ('claimed','in_progress','running')
-           AND coalesce(json_extract(t.envelope_json,'$.expires_at_secs'),9223372036854775807)>?3
+        &format!(
+            "SELECT t.id FROM plugin_forum__tasks t
+         WHERE {ACTIVE_AT} AND t.project=?2 AND t.id!=?3
            AND EXISTS (SELECT 1 FROM json_each(t.advisory_paths_json) a, json_each(?4) b
              WHERE trim(trim(a.value),'/')!='' AND trim(trim(b.value),'/')!=''
              AND (instr(trim(trim(a.value),'/')||'/',trim(trim(b.value),'/')||'/')=1
                OR instr(trim(trim(b.value),'/')||'/',trim(trim(a.value),'/')||'/')=1))
-         ORDER BY t.id LIMIT 33",
+         ORDER BY t.id LIMIT 33"
+        ),
         &[
+            now.into(),
             task.project.as_str().into(),
             task.id.as_str().into(),
-            now.into(),
             paths.into(),
         ],
     )?;
@@ -190,7 +206,72 @@ fn record_transition(
         .ok_or_else(|| "Forum claim event was not recorded".into())
 }
 
+fn require_host(device: &str, host: &str, id: &str) -> Result<(), String> {
+    if crate::normalize_device_hex16(host) != device || authority(id) != Some(device) {
+        return Err("Send the Forum claim to the host that owns this work item".into());
+    }
+    Ok(())
+}
+
+fn require_pass(db: &SqliteConn, host: &str, run: &str, project: &str) -> Result<(), String> {
+    let eligible = db.query_cached(
+        "SELECT 1 FROM mission_runs r JOIN mission_records m ON m.id=r.mission_id AND m.host=r.host
+         WHERE r.host=?1 AND r.id=?2 AND r.launch_claimed=1 AND r.settled=0 AND r.checkpoint IS NULL
+           AND m.project=?3 AND json_extract(r.admission,'$.brief.project')=m.project
+           AND json_extract(m.data,'$.mission.active_run_id')=r.id AND json_extract(m.data,'$.mission.status')='active'
+           AND json_extract(m.data,'$.brief_generation')=r.brief_generation",
+        &[host.into(), run.into(), project.into()],
+    )?;
+    if eligible.is_empty() {
+        return Err("The current Mission pass cannot access this project's Forum claims".into());
+    }
+    Ok(())
+}
+
 impl VaporStore {
+    /// Read one fence on its host. The local person or the current Mission
+    /// pass can recover it even after the work item leaves the recent index.
+    pub fn read_forum_claim(
+        &self,
+        host: &str,
+        run: Option<&str>,
+        lookup: &ClaimLookup,
+        clock: impl FnOnce() -> u64,
+    ) -> Result<ClaimView, String> {
+        if !valid_text(&lookup.project, 256) {
+            return Err("Supply the Forum work item's project".into());
+        }
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        require_host(guard.clock.device_hex16(), host, &lookup.work_item_id)?;
+        let db = &guard.conn;
+        let _snapshot = db.read_snapshot()?;
+        if let Some(id) = run {
+            require_pass(db, host, id, &lookup.project)?;
+        }
+        let rows = db.query_cached(
+            "SELECT fence, assignee, status, json_extract(envelope_json,'$.expires_at_secs')
+             FROM plugin_forum__tasks WHERE id=?1 AND project=?2 AND status!='unconfirmed'
+               AND json_extract(envelope_json,'$.claim_protocol')='host-v1'",
+            &[
+                lookup.work_item_id.as_str().into(),
+                lookup.project.as_str().into(),
+            ],
+        )?;
+        let row = rows
+            .first()
+            .ok_or("No timed Forum claim for this work item in this project")?;
+        let expires_at_secs = row.0[3].as_i64().and_then(|n| n.try_into().ok());
+        let as_of_secs = clock();
+        Ok(ClaimView {
+            work_item_id: lookup.work_item_id.clone(),
+            fence: row.get_i64(0),
+            holder: row.get_opt_string(1),
+            status: display_status(&row.get_string(2), expires_at_secs, as_of_secs).into(),
+            expires_at_secs,
+            as_of_secs,
+        })
+    }
+
     /// A claimed, active Mission pass may coordinate advisory work within its
     /// current project. It cannot authorize effects by acquiring a Forum claim.
     pub fn mission_forum_claim(
@@ -201,18 +282,7 @@ impl VaporStore {
         clock: impl FnOnce() -> u64,
     ) -> Result<ClaimReceipt, String> {
         self.apply_forum_claim(host, run, command, clock, |db| {
-            let eligible = db.query_cached(
-                "SELECT 1 FROM mission_runs r JOIN mission_records m ON m.id=r.mission_id AND m.host=r.host
-                 WHERE r.host=?1 AND r.id=?2 AND r.launch_claimed=1 AND r.settled=0 AND r.checkpoint IS NULL
-                   AND m.project=?3 AND json_extract(r.admission,'$.brief.project')=m.project
-                   AND json_extract(m.data,'$.mission.active_run_id')=r.id AND json_extract(m.data,'$.mission.status')='active'
-                   AND json_extract(m.data,'$.brief_generation')=r.brief_generation",
-                &[host.into(), run.into(), command.project.as_str().into()],
-            )?;
-            if eligible.is_empty() {
-                return Err("The current Mission pass cannot change this project's Forum claims".into());
-            }
-            Ok(())
+            require_pass(db, host, run, &command.project)
         })
     }
 
@@ -251,11 +321,7 @@ impl VaporStore {
             return Err("Invalid Forum claim request, project, holder or fence".into());
         }
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if crate::normalize_device_hex16(host) != guard.clock.device_hex16()
-            || authority(&command.work_item_id) != Some(guard.clock.device_hex16())
-        {
-            return Err("Send the Forum claim to the host that owns this work item".into());
-        }
+        require_host(guard.clock.device_hex16(), host, &command.work_item_id)?;
         let encoded = serde_json::to_vec(command).map_err(|e| e.to_string())?;
         if encoded.len() > 16 * 1024 {
             return Err("Forum claim request exceeds 16 KiB".into());

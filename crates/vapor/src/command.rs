@@ -4541,6 +4541,7 @@ mod tests {
         assert!(parse_args(vec_s(&["guide", "extra"])).is_err());
         assert!(GUIDE.starts_with("# Working in a Vapor session"));
         assert!(GUIDE.contains("vapor land --no-merge"));
+        assert!(GUIDE.contains("vapor mission forum-claim-show <project> <work-item-id>"));
         assert!(GUIDE.contains("--no-primer"));
         assert!(!GUIDE.contains('\u{2014}'), "no em dashes");
     }

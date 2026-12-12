@@ -10,11 +10,12 @@ async fn request(
     mut stream: impl AsyncRead + AsyncWrite + Unpin,
     authority: &str,
     key: &str,
+    path: &str,
     command: &Value,
 ) -> (u16, Option<Value>) {
     let data = command.to_string();
     let request = format!(
-        "POST /v1/forum/claims HTTP/1.1\r\nHost: {authority}\r\nAuthorization: Bearer {key}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{data}",
+        "POST {path} HTTP/1.1\r\nHost: {authority}\r\nAuthorization: Bearer {key}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{data}",
         data.len()
     );
     stream.write_all(request.as_bytes()).await.unwrap();
@@ -70,6 +71,7 @@ async fn one_committed_claim_across_the_persons_unix_and_loopback_connections() 
         TcpStream::connect(addr).await.unwrap(),
         &addr.to_string(),
         KEYS[1],
+        "/v1/forum/claims",
         &command,
     )
     .await;
@@ -79,6 +81,7 @@ async fn one_committed_claim_across_the_persons_unix_and_loopback_connections() 
         UnixStream::connect(&socket).await.unwrap(),
         "localhost",
         KEYS[0],
+        "/v1/forum/claims",
         &command,
     )
     .await;
@@ -92,12 +95,43 @@ async fn one_committed_claim_across_the_persons_unix_and_loopback_connections() 
         TcpStream::connect(addr).await.unwrap(),
         &addr.to_string(),
         KEYS[0],
+        "/v1/forum/claims",
         &command,
     )
     .await;
-    assert_eq!(replay, (200, Some(receipt)));
+    assert_eq!(replay.0, 200);
+    assert_eq!(replay.1.as_ref(), Some(&receipt));
     assert_eq!(store.event_head().unwrap(), head);
     assert_eq!(store.forum_snapshot("books").unwrap().tasks.len(), 1);
+    let lookup = json!({"project":"books","work_item_id":command["work_item_id"]});
+    let path = "/v1/forum/claims/read";
+    let local = async |key: &str, body: &Value| {
+        request(
+            UnixStream::connect(&socket).await.unwrap(),
+            "localhost",
+            key,
+            path,
+            body,
+        )
+        .await
+    };
+    assert!(matches!(local(KEYS[1], &lookup).await.0, 401 | 403));
+    let other = json!({"project":"music","work_item_id":command["work_item_id"]});
+    assert_eq!(local(KEYS[0], &other).await.0, 409);
+    let (code, result) = local(KEYS[0], &lookup).await;
+    assert_eq!(code, 200);
+    let view = result.unwrap();
+    for field in [
+        "work_item_id",
+        "holder",
+        "fence",
+        "status",
+        "expires_at_secs",
+    ] {
+        assert_eq!(view[field], receipt[field]);
+    }
+    assert!(view.get("title").is_none() && view.get("advisory_paths").is_none());
+    assert_eq!(store.event_head().unwrap(), head);
     unix_server.abort();
     tcp_server.abort();
     let _ = tokio::join!(unix_server, tcp_server);

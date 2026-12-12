@@ -26,6 +26,20 @@ fn active(task: &ForumTask) -> bool {
     matches!(task.status.as_str(), "claimed" | "in_progress" | "running")
 }
 
+// The first bound value is one sample of host time for the whole read.
+pub(super) const ACTIVE_AT: &str = "status IN ('claimed','in_progress','running')
+    AND coalesce(json_extract(envelope_json,'$.expires_at_secs') > ?1, 1)";
+
+// Expiry changes the display, never the recorded holder or fence. The host
+// checks its own clock again when a caller requests a transition.
+pub(super) fn display_status(status: &str, deadline: Option<u64>, now: u64) -> &str {
+    if status == "claimed" && deadline.is_some_and(|end| now >= end) {
+        "expired"
+    } else {
+        status
+    }
+}
+
 fn read_task(db: &SqliteConn, id: &str) -> Result<Option<ForumTask>, String> {
     let sql = "SELECT id,project,title,status,assignee,fence,advisory_paths_json,updated_at_secs,
         json_extract(envelope_json,'$.depends_on'),json_extract(envelope_json,'$.expires_at_secs') FROM plugin_forum__tasks WHERE id=?1";
@@ -62,8 +76,18 @@ fn check_holder(current: &ForumTask, expected: &ForumTask) -> Result<(), String>
     Ok(())
 }
 
-fn overlapping(db: &SqliteConn, task: &ForumTask) -> Result<Vec<String>, String> {
-    let rows=db.query("SELECT id,advisory_paths_json FROM plugin_forum__tasks WHERE project=?1 AND id!=?2 AND status IN ('claimed','in_progress','running') ORDER BY id",&[task.project.as_str().into(),task.id.as_str().into()])?;
+fn overlapping(db: &SqliteConn, task: &ForumTask, now: u64) -> Result<Vec<String>, String> {
+    let rows = db.query(
+        &format!(
+            "SELECT id,advisory_paths_json FROM plugin_forum__tasks
+            WHERE {ACTIVE_AT} AND project=?2 AND id!=?3 ORDER BY id"
+        ),
+        &[
+            now.into(),
+            task.project.as_str().into(),
+            task.id.as_str().into(),
+        ],
+    )?;
     let mut peers = Vec::new();
     for row in rows {
         let paths: Vec<String> = row.json(1).map_err(|e| e.to_string())?;
@@ -131,7 +155,7 @@ impl VaporStore {
                         return Err("Use the current fence to edit this Forum claim".into());
                     }
                     return Ok(ForumClaimOutcome {
-                        overlapping_tasks: overlapping(db, &current)?,
+                        overlapping_tasks: overlapping(db, &current, now_secs)?,
                         task: current,
                     });
                 }
@@ -156,7 +180,7 @@ impl VaporStore {
                 expires_at_secs: None,
                 fence: next,
             };
-            let overlapping_tasks = overlapping(db, &task)?;
+            let overlapping_tasks = overlapping(db, &task, now_secs)?;
             write_claim(db, &stamp, &task, false)?;
             Ok(ForumClaimOutcome {
                 task,
@@ -187,7 +211,7 @@ impl VaporStore {
                 .fence
                 .checked_add(1)
                 .ok_or("Forum claim fence overflow")?;
-            let overlapping_tasks = overlapping(db, &task)?;
+            let overlapping_tasks = overlapping(db, &task, now)?;
             write_claim(db, &stamp, &task, false)?;
             Ok(ForumClaimOutcome {
                 task,

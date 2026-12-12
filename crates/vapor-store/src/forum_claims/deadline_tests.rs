@@ -16,7 +16,7 @@ fn a_replica_cannot_allocate_a_host_owned_forum_claim_through_the_legacy_writer(
 }
 
 use ClaimOperation::*;
-use vapor_proto::forum_claim::{ClaimCommand, ClaimOperation};
+use vapor_proto::forum_claim::{ClaimCommand, ClaimLookup, ClaimOperation};
 
 fn command(db: &VaporStore, key: &str, fence: i64, operation: ClaimOperation) -> ClaimCommand {
     ClaimCommand {
@@ -35,6 +35,146 @@ fn acquire() -> ClaimOperation {
         depends_on: vec![],
         lease_secs: 20,
     }
+}
+
+#[test]
+fn a_deadline_removes_work_from_the_brief_without_committing_a_transition() {
+    let db = VaporStore::open_in_memory("host").unwrap();
+    db.forum_claim_task("demo", "prior", "Untimed work", "other", &[], &[], 90)
+        .unwrap();
+    let claim = command(&db, "start", 0, acquire());
+    let receipt = db.forum_apply_claim("first", &claim, 100).unwrap();
+    for scope in ["demo", "*"] {
+        for time in [119, 120, 121] {
+            let guard = db.inner.lock().unwrap();
+            let brief = crate::forum_prime::build(&guard.conn, scope, 1000, time).unwrap();
+            assert_eq!(brief.active_tasks, 1 + usize::from(time < 120));
+            assert!(brief.markdown.contains("Untimed work"));
+            assert_eq!(brief.markdown.contains("Review the report"), time < 120);
+            assert_eq!(brief.markdown.contains("due="), time < 120);
+        }
+        let brief = db.forum_prime(scope, 1000).unwrap();
+        assert_eq!(brief.active_tasks, 1);
+        assert!(brief.markdown.contains("Untimed work"));
+        assert!(!brief.markdown.contains("Review the report"));
+    }
+    for view in [db.forum_snapshot("demo"), db.forum_index("demo")] {
+        let task = &view.unwrap().tasks[0];
+        assert_eq!(task.status, "expired");
+        assert_eq!(task.fence, receipt.fence);
+        assert_eq!(task.assignee.as_deref(), Some("first"));
+        assert_eq!(task.expires_at_secs, Some(120));
+    }
+    assert_eq!(db.event_head().unwrap(), receipt.event_seq);
+    let take = command(&db, "take", receipt.fence, TakeOver { lease_secs: 15 });
+    assert_eq!(db.forum_apply_claim("second", &take, 120).unwrap().fence, 2);
+}
+
+#[test]
+fn legacy_overlap_warnings_end_at_the_timed_claim_deadline() {
+    let db = VaporStore::open_in_memory("host").unwrap();
+    let claim = command(&db, "start", 0, acquire());
+    db.forum_apply_claim("first", &claim, 100).unwrap();
+    for time in [119, 120, 121] {
+        let result = db
+            .forum_claim_task(
+                "demo",
+                "prior",
+                "Untimed work",
+                "other",
+                &["src".into()],
+                &[],
+                time,
+            )
+            .unwrap();
+        assert_eq!(
+            result.overlapping_tasks.contains(&claim.work_item_id),
+            time < 120
+        );
+    }
+}
+
+#[test]
+fn a_released_claim_accepts_the_dependencies_shown_in_its_snapshot() {
+    let db = VaporStore::open_in_memory("host").unwrap();
+    let mut operation = acquire();
+    let Claim { depends_on, .. } = &mut operation else {
+        unreachable!()
+    };
+    *depends_on = vec!["b".into(), "a".into(), "a".into()];
+    let start = command(&db, "start", 0, operation.clone());
+    db.forum_apply_claim("first", &start, 100).unwrap();
+    db.forum_apply_claim("first", &command(&db, "release", 1, Release), 102)
+        .unwrap();
+    let row = db.forum_snapshot("demo").unwrap().tasks.remove(0);
+    assert_eq!(row.depends_on, ["a", "b"]);
+    let Claim { depends_on, .. } = &mut operation else {
+        unreachable!()
+    };
+    *depends_on = row.depends_on;
+    let reordered = command(&db, "start", 0, operation.clone());
+    assert!(db.forum_apply_claim("first", &reordered, 103).is_err());
+    let different = command(&db, "different", row.fence, acquire());
+    assert!(db.forum_apply_claim("second", &different, 103).is_err());
+    let next = command(&db, "next", row.fence, operation);
+    assert_eq!(db.forum_apply_claim("second", &next, 103).unwrap().fence, 3);
+}
+
+// spec[verify forum.hold.stale-fence]
+#[test]
+fn read_one_host_fence_after_one_hundred_newer_items_push_it_off_the_page() {
+    let db = VaporStore::open_in_memory("host").unwrap();
+    let start = command(&db, "start", 0, acquire());
+    let receipt = db.forum_apply_claim("first", &start, 100).unwrap();
+    let lookup = ClaimLookup {
+        project: start.project,
+        work_item_id: start.work_item_id,
+    };
+    for index in 0..100 {
+        db.forum_claim_task(
+            "demo",
+            &format!("item-{index}"),
+            "Review",
+            "other",
+            &[],
+            &[],
+            101,
+        )
+        .unwrap();
+    }
+    let page = db.forum_snapshot("demo").unwrap();
+    assert_eq!(page.tasks.len(), 100);
+    assert!(page.tasks.iter().all(|task| task.id != lookup.work_item_id));
+    let pending = db.pending_outbox_ops(200).unwrap();
+    let read = |time| db.read_forum_claim("host", None, &lookup, || time).unwrap();
+    for time in [119, 120, 121] {
+        let view = read(time);
+        assert_eq!(view.work_item_id, receipt.work_item_id);
+        assert_eq!(view.fence, receipt.fence);
+        assert_eq!(view.holder, receipt.holder);
+        assert_eq!(view.expires_at_secs, receipt.expires_at_secs);
+        assert_eq!(view.as_of_secs, time);
+        assert_eq!(view.status, if time < 120 { "claimed" } else { "expired" });
+    }
+    let other = ClaimLookup {
+        project: "elsewhere".into(),
+        ..lookup.clone()
+    };
+    assert!(db.read_forum_claim("host", None, &other, || 120).is_err());
+    assert!(
+        db.read_forum_claim("another", None, &lookup, || 120)
+            .is_err()
+    );
+    assert_eq!(db.event_head().unwrap(), receipt.event_seq);
+    assert_eq!(db.pending_outbox_ops(200).unwrap(), pending);
+    let take = command(&db, "take", read(120).fence, TakeOver { lease_secs: 20 });
+    db.forum_apply_claim("next", &take, 120).unwrap();
+    let current = read(121);
+    assert_eq!(current.fence, 2);
+    assert_eq!(current.holder.as_deref(), Some("next"));
+    let stale = command(&db, "stale", receipt.fence, Complete);
+    assert!(db.forum_apply_claim("next", &stale, 121).is_err());
+    assert_eq!(read(121), current);
 }
 
 #[test]
@@ -165,6 +305,17 @@ fn offline_forum_reports_are_visible_and_excluded_from_active_work() {
         .unwrap();
     assert_eq!(snapshot(&phone).expires_at_secs, Some(30));
     assert_eq!(snapshot(&phone).status, "unconfirmed");
+    let lookup = ClaimLookup {
+        project: cmd.project.clone(),
+        work_item_id: cmd.work_item_id.clone(),
+    };
+    for host_name in ["phone", "workstation"] {
+        assert!(
+            phone
+                .read_forum_claim(host_name, None, &lookup, || 10)
+                .is_err()
+        );
+    }
     let brief = phone.forum_prime("demo", 1000).unwrap();
     assert_eq!(brief.active_tasks, 0);
     assert!(!brief.markdown.contains("due="));
@@ -242,6 +393,11 @@ fn a_free_form_id_from_an_older_host_remains_editable_when_it_matches_the_new_sp
         .forum_claim_task("demo", &legacy.id, "Still legacy", "second", &[], &[], 3)
         .unwrap();
     assert_eq!(saved.task.fence, 3);
+    let lookup = ClaimLookup {
+        project: legacy.project,
+        work_item_id: legacy.id,
+    };
+    assert!(db.read_forum_claim("host", None, &lookup, || 3).is_err());
     assert!(
         db.forum_apply_claim("second", &command(&db, "no-adoption", 3, Complete), 4)
             .is_err()

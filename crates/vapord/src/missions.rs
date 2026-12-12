@@ -56,6 +56,10 @@ pub(crate) fn routes(local: bool) -> Router<DaemonState> {
                 "/v1/missions/runs/{id}/forum-claim",
                 post(forum_claim).layer(axum::extract::DefaultBodyLimit::max(20 * 1024)),
             )
+            .route(
+                "/v1/missions/runs/{id}/forum-claim-show",
+                post(forum_claim_show).layer(axum::extract::DefaultBodyLimit::max(4096)),
+            )
             .route("/v1/missions/runs/{id}/capacity", post(capacity::lease))
     } else {
         routes
@@ -394,6 +398,25 @@ async fn forum_claim(
 ) -> Result<Json<vapor_proto::forum_claim::ClaimReceipt>, ApiError> {
     authorize(&state, &id, &body.capability)?;
     crate::forum_claims::apply(state, Some(id), body.command)
+        .await
+        .map(Json)
+        .map_err(|(status, message)| failure(status, message))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ForumClaimLookup {
+    capability: String,
+    lookup: vapor_proto::forum_claim::ClaimLookup,
+}
+
+async fn forum_claim_show(
+    State(state): State<DaemonState>,
+    Path(id): Path<String>,
+    Json(body): Json<ForumClaimLookup>,
+) -> Result<Json<vapor_proto::forum_claim::ClaimView>, ApiError> {
+    authorize(&state, &id, &body.capability)?;
+    crate::forum_claims::read(state, Some(id), body.lookup)
         .await
         .map(Json)
         .map_err(|(status, message)| failure(status, message))
@@ -1210,6 +1233,23 @@ exit 1
                 .1,
             receipt
         );
+        let lookup_path = format!("{claim_path}-show");
+        let read = async |token: &str, project: &str| {
+            let lookup = json!({"project": project,"work_item_id":command["work_item_id"]});
+            post(
+                app.clone(),
+                &lookup_path,
+                json!({"capability":token,"lookup":lookup}),
+                Some("owner"),
+            )
+            .await
+        };
+        assert_eq!(read("wrong", "sample").await.0, 403);
+        assert_eq!(read(&cap, "elsewhere").await.0, 409);
+        let (code, current) = read(&cap, "sample").await;
+        assert_eq!(code, 200);
+        assert_eq!(current["fence"], receipt["fence"]);
+        assert_eq!(current["holder"], receipt["holder"]);
 
         // An already admitted wrapper may work past the grace period. A lost
         // Rex acknowledgement cannot cancel it or return its fuel.

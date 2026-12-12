@@ -6,6 +6,25 @@ use serde::{Deserialize, Serialize};
 
 pub const FEATURE: &str = "local-forum-claim-deadlines-v1";
 
+/// Read a host's current fence without relying on the bounded Forum index.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClaimLookup {
+    pub project: String,
+    pub work_item_id: String,
+}
+
+/// A point-in-time view supplies no proof of a committed operation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClaimView {
+    pub work_item_id: String,
+    pub fence: i64,
+    pub holder: Option<String>,
+    pub status: String,
+    pub expires_at_secs: Option<u64>,
+    pub as_of_secs: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClaimCommand {

@@ -937,6 +937,11 @@ fn forum_claims_show_the_holder_fence_and_deadline_at_two_terminal_widths() {
                 "id": "claim.fixture", "title": "Check the guide",
                 "subtitle": "pass-one · fence 7 · due 2026-12-11 10:11:12 UTC"
             }]
+        }, {
+            "id": "expired_claims", "title": "Expired claims", "items": [{
+                "id": "claim.past", "title": "Review release notes",
+                "subtitle": "pass-two · fence 9 · due 2026-12-11 08:00:00 UTC"
+            }]
         }]
     }))
     .unwrap();
@@ -948,6 +953,10 @@ fn forum_claims_show_the_holder_fence_and_deadline_at_two_terminal_widths() {
             "pass-one",
             "fence 7",
             "2026-12-11 10:11:12 UTC",
+            "Expired claims",
+            "pass-two",
+            "fence 9",
+            "2026-12-11 08:00:00 UTC",
         ] {
             assert!(screen.contains(text), "{width} columns, missing {text}");
         }

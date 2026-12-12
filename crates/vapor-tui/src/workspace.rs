@@ -1051,7 +1051,10 @@ fn forum(frame: &mut Frame, area: Rect, state: &TuiState) {
                     if section.id == "threads" && i == state.forum_selection {
                         selected = Some(lines.len());
                     }
-                    if matches!(section.id.as_str(), "fenced_tasks" | "reported_claims") {
+                    if matches!(
+                        section.id.as_str(),
+                        "fenced_tasks" | "reported_claims" | "expired_claims"
+                    ) {
                         let width = usize::from(area.width.saturating_sub(2).max(1));
                         forum_lines(&mut lines, &item.title, width, Style::default());
                         if let Some(details) = &item.subtitle {

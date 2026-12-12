@@ -66,6 +66,7 @@ export default definePlugin({
         const questions = (state?.questions ?? []).filter((q: any) => !q.answer);
         const tasks = (state?.tasks ?? []).filter((t: any) => t.status === "claimed" || t.status === "in_progress" || t.status === "running");
         const unconfirmed = (state?.tasks ?? []).filter((t: any) => t.status === "unconfirmed");
+        const expired = (state?.tasks ?? []).filter((t: any) => t.status === "expired");
 
         return {
           kind: "section_list",
@@ -106,6 +107,18 @@ export default definePlugin({
                 accent_hex: "#8b7cf6",
               })),
             },
+            ...(expired.length ? [{
+              id: "expired_claims",
+              title: "Expired claims",
+              badge: String(expired.length),
+              items: expired.map((t: any) => ({
+                id: t.id,
+                title: t.title,
+                subtitle: claimSubtitle(t),
+                badge: "EXPIRED",
+                accent_hex: "#e0a63a",
+              })),
+            }] : []),
             ...(unconfirmed.length ? [{
               id: "reported_claims",
               title: "Synced claims awaiting host confirmation",

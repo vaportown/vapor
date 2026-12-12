@@ -1869,6 +1869,7 @@ impl VaporStore {
                 &[SqlVal::from(project)],
             )?
         };
+        let now = now_ms_system() / 1000;
         let mut tasks = Vec::with_capacity(task_rows.len());
         for r in task_rows {
             let tid = r.get_string(0);
@@ -1885,16 +1886,17 @@ impl VaporStore {
             deps.sort_unstable();
             deps.dedup();
             let advisory_paths: Vec<String> = r.json(6).unwrap_or_default();
+            let expires_at_secs = r.0[9].as_i64().and_then(|n| n.try_into().ok());
             tasks.push(ForumTask {
                 id: tid,
                 project: r.get_string(1),
                 title: r.get_string(2),
-                status: r.get_string(3),
+                status: forum_claims::display_status(&r.get_string(3), expires_at_secs, now).into(),
                 assignee: r.get_opt_string(4),
                 fence: r.get_i64(5),
                 advisory_paths,
                 depends_on: deps,
-                expires_at_secs: r.0[9].as_i64().and_then(|n| n.try_into().ok()),
+                expires_at_secs,
                 updated_at_secs: r.get_u64(7),
             });
         }
@@ -1970,7 +1972,7 @@ impl VaporStore {
         max_tokens: usize,
     ) -> Result<ForumPrimeContext, String> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        forum_prime::build(&guard.conn, project, max_tokens)
+        forum_prime::build(&guard.conn, project, max_tokens, now_ms_system() / 1000)
     }
 
     // -------------------------------------------------------------------------

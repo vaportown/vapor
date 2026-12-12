@@ -574,9 +574,13 @@ mod tests {
         assert_eq!(badge, 1);
         match page_node {
             ViewNode::SectionList { sections } => {
-                assert_eq!(sections.len(), 4);
+                assert_eq!(sections.len(), 5);
+                assert_eq!(sections[2].id, "fenced_tasks");
+                assert!(sections[2].items.is_empty());
+                assert_eq!(sections[3].id, "expired_claims");
+                assert_eq!(sections[3].items[0].badge.as_deref(), Some("EXPIRED"));
                 assert_eq!(
-                    sections[2].items[0].subtitle.as_deref(),
+                    sections[3].items[0].subtitle.as_deref(),
                     Some("person · fence 1 · due 1970-01-01 00:04:20 UTC")
                 );
                 assert_eq!(sections[0].items.len(), 1);

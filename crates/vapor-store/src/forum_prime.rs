@@ -2,31 +2,38 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 //! Read active Forum context independently of the display snapshot's recent history.
-use crate::{ForumPrimeContext, SqlVal, SqliteConn};
+use crate::{ForumPrimeContext, SqlVal, SqliteConn, forum_claims::ACTIVE_AT};
 use std::fmt::Write;
 
 pub(super) fn build(
     conn: &SqliteConn,
     project: &str,
     max_tokens: usize,
+    now: u64,
 ) -> Result<ForumPrimeContext, String> {
+    let _snapshot = conn.read_snapshot()?;
     let budget = max_tokens.clamp(32, 8192);
     let bytes = budget * 4;
     let all = project.trim().is_empty() || project == "*";
-    let scope = if all { "" } else { " AND project=?1" };
-    let project_param = [SqlVal::from(project)];
-    let params = if all { &[][..] } else { &project_param[..] };
+    let scope = if all { "" } else { " AND project=?" };
+    let values = [SqlVal::from(now), SqlVal::from(project)];
+    let params = |table: &str| match (table, all) {
+        ("tasks", false) => &values[..],
+        ("tasks", true) => &values[..1],
+        (_, false) => &values[1..],
+        (_, true) => &[],
+    };
     let mut brief = format!("# Vapor Forum Prime — `{project}`");
     let count = |table: &str, condition: &str| -> Result<usize, String> {
         Ok(conn.query(
             &format!("SELECT COUNT(*) FROM plugin_forum__{table} WHERE {condition}{scope}"),
-            params,
+            params(table),
         )?[0]
             .get_u64(0) as usize)
     };
     let kept = count("decisions", "status='kept'")?;
     let open = count("questions", "answer IS NULL AND audience='owner'")?;
-    let active = count("tasks", "status IN ('claimed','in_progress','running')")?;
+    let active = count("tasks", ACTIVE_AT)?;
     let sections = [
         (
             "Kept Decisions",
@@ -45,7 +52,7 @@ pub(super) fn build(
         (
             "Active Fenced Claims",
             "tasks",
-            "status IN ('claimed','in_progress','running')",
+            ACTIVE_AT,
             "id || ' (' || coalesce(assignee,'unassigned') || ', fence=' || fence ||
                coalesce(', due=' || strftime('%Y-%m-%d %H:%M:%S UTC',json_extract(envelope_json,'$.expires_at_secs'),'unixepoch'),'') ||
                '): ' || substr(title,1,1024) || ' paths=' || substr(advisory_paths_json,1,2048)",
@@ -74,7 +81,7 @@ pub(super) fn build(
             "SELECT {line} FROM plugin_forum__{table} WHERE {condition}{scope}
             ORDER BY updated_at_secs DESC,id LIMIT {limit}"
         );
-        let rows = conn.query(&sql, params)?;
+        let rows = conn.query(&sql, params(table))?;
         if !rows.is_empty() {
             write!(brief, "\n\n## {label}").unwrap();
         }
