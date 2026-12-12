@@ -851,14 +851,33 @@ impl Continuation {
         self.pending_enter.is_some()
     }
 
-    /// One supervision step.
-    ///
-    /// `read_failure` reads the latest failure from the session's own conversation.
+    /// Discard the planned Enter if the text write failed or lost its permission.
+    /// A partial write may have reached the editor. Keep the attempt charged.
+    pub(crate) fn withheld(&mut self) {
+        self.pending_enter = None;
+        self.idle_since = None;
+        self.next_read = None;
+    }
+
+    /// One supervision step. When Enter is due, clear_to_submit must also
+    /// certify that only this sentence is in the focused editor.
     pub fn tick(
         &mut self,
         seen: Observed,
         modes: &TermModes,
         read_failure: &mut dyn FnMut() -> Option<TurnFailure>,
+    ) -> ContinueAction {
+        self.tick_in_editor(seen, modes, read_failure, |_| seen.clear_to_submit)
+    }
+
+    /// The terminal can distinguish a safe frame from the exact echoed draft.
+    /// Wait briefly for a client that paints the sentence in several frames.
+    pub(crate) fn tick_in_editor(
+        &mut self,
+        seen: Observed,
+        modes: &TermModes,
+        read_failure: &mut dyn FnMut() -> Option<TurnFailure>,
+        draft_shown: impl FnOnce(&str) -> bool,
     ) -> ContinueAction {
         let Observed {
             now,
@@ -884,17 +903,20 @@ impl Continuation {
             // stopped the sentence itself.
             let person_typed_since =
                 last_typed_ms.is_some_and(|at| at.saturating_add(TYPED_SLACK_MS) >= typed_ms);
-            let withheld = person_typed_since || !clear_to_submit || working;
-            if !withheld && now < due {
+            if person_typed_since
+                || !clear_to_submit
+                || working
+                || now.saturating_duration_since(due) >= self.pace.answer_grace
+            {
+                self.withheld();
+                return ContinueAction::Nothing;
+            }
+            if now < due || !draft_shown(self.prompt) {
                 return ContinueAction::Nothing;
             }
             self.pending_enter = None;
-            // Read again from scratch once the retried turn has had time to start.
             self.idle_since = None;
             self.next_read = None;
-            if withheld {
-                return ContinueAction::Nothing;
-            }
             return ContinueAction::Type(b"\r".to_vec());
         }
         if !at_empty_prompt || !self.turn_seen {
@@ -2042,6 +2064,49 @@ mod tests {
             ContinueAction::Type(CONTINUE_PROMPT.as_bytes().to_vec())
         );
         (c, typed_at, typed_ms)
+    }
+
+    #[test]
+    fn continuation_enter_needs_a_successful_write_and_a_matching_echo_in_time() {
+        for (written, delay, enter) in [
+            (false, Duration::ZERO, false),
+            (true, Duration::ZERO, true),
+            (true, Pace::default().answer_grace, false),
+        ] {
+            let (mut c, at, ms) = typed_and_awaiting_enter();
+            let seen = Observed {
+                now: at + ENTER_DELAY,
+                now_ms: ms + 150,
+                at_empty_prompt: false,
+                working: false,
+                last_typed_ms: None,
+                clear_to_submit: true,
+            };
+            if !written {
+                c.withheld();
+            }
+            let modes = TermModes::default();
+            let mut read = || panic!("no new failure is due");
+            assert_eq!(
+                c.tick_in_editor(seen, &modes, &mut read, |_| false),
+                ContinueAction::Nothing
+            );
+            assert_eq!(c.typing(), written);
+            let later = Observed {
+                now: seen.now + delay,
+                ..seen
+            };
+            let action = c.tick_in_editor(later, &modes, &mut read, |text| text == CONTINUE_PROMPT);
+            assert_eq!(
+                action,
+                if enter {
+                    ContinueAction::Type(b"\r".to_vec())
+                } else {
+                    ContinueAction::Nothing
+                }
+            );
+            assert!(!c.typing());
+        }
     }
 
     #[test]

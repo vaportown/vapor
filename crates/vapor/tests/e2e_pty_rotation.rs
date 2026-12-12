@@ -791,6 +791,23 @@ mod unix_e2e {
     /// ready. The replacement is passed over, and the session moves to the next harness.
     fn real_pty_rotation_passes_over_a_replacement_that_never_reaches_its_prompt() {
         // spec[verify session.rotation.at-limit]
+        check_unavailable_replacement(
+            "\x1b[2J\x1b[H Fable 5.2 now runs on usage credits. Switch models?\r\n\r\n \
+                     ❯ 1. Continue with usage credits\r\n   2. Stay on Fable 5.2\r\n\r\n \
+                     Enter to confirm · Esc to cancel",
+        );
+    }
+
+    fn real_pty_skips_an_empty_editor_that_reports_a_turn_in_progress() {
+        // spec[verify session.rotation.at-limit]
+        check_unavailable_replacement(&format!(
+            "{}{}",
+            samples::CLAUDE_IDLE,
+            vapor_vt::encode_osc_7501(vapor_vt::ProgramStatus::Working, "")
+        ));
+    }
+
+    fn check_unavailable_replacement(initial: &str) {
         let dir = unique_temp_dir("stuck-replacement");
         let handoff_dir = dir.join("handoffs");
         let store = LocalPoolStore::in_memory();
@@ -810,21 +827,14 @@ mod unix_e2e {
                 frame_file(&dir, "limit", &fable_limit_menu())
             ),
         );
-        // A launch dialog the wrapper does not answer, such as a question about paying for
-        // the default model, keeps this client off its prompt until it exits. Admission
-        // ends the same way when its wait runs out; an exit gets there without the wait.
+        // A launch dialog or a busy report keeps the second client unavailable.
+        // An exit ends admission without waiting for its deadline.
         let stuck = dir.join("mock_claude_b.sh");
         write_executable_script(
             &stuck,
             &format!(
                 "#!/bin/sh\n{WATCHDOG}\nstty -icanon -echo\ncat '{}'\nsleep 0.3\nexit 0\n",
-                frame_file(
-                    &dir,
-                    "launch-dialog",
-                    "\x1b[2J\x1b[H Fable 5.2 now runs on usage credits. Switch models?\r\n\r\n \
-                     ❯ 1. Continue with usage credits\r\n   2. Stay on Fable 5.2\r\n\r\n \
-                     Enter to confirm · Esc to cancel",
-                )
+                frame_file(&dir, "unavailable", initial)
             ),
         );
         let ready = dir.join("mock_claude_c.sh");
@@ -1482,13 +1492,16 @@ mod unix_e2e {
 
     fn real_pty_rotation_reports_an_unsent_handoff_until_the_person_submits_it() {
         let dir = unique_temp_dir("rotation-draft");
+        // Startup finishes before this client can accept a handoff. Only a new
+        // working report after the person submits the draft can clear the hold.
         let idle = frame_file(
             &dir,
             "idle",
             &format!(
-                "{}{}",
+                "{}{}{}",
                 samples::CLAUDE_IDLE,
-                vapor_vt::encode_osc_7501(vapor_vt::ProgramStatus::Working, "")
+                vapor_vt::encode_osc_7501(vapor_vt::ProgramStatus::Working, ""),
+                vapor_vt::encode_osc_7501(vapor_vt::ProgramStatus::Idle, "")
             ),
         );
         let draft = frame_file(
@@ -2199,6 +2212,14 @@ mod unix_e2e {
     }
 
     fn real_pty_continues_a_turn_that_failed_transiently_and_only_once() {
+        check_continuation(true);
+    }
+
+    fn real_pty_does_not_submit_a_replaced_continuation() {
+        check_continuation(false);
+    }
+
+    fn check_continuation(matching: bool) {
         let dir = unique_temp_dir("auto-continue");
         let cfg = dir.join("cfg");
         let cwd = dir.to_string_lossy().into_owned();
@@ -2206,10 +2227,14 @@ mod unix_e2e {
         fs::create_dir_all(&project).unwrap();
         let transcript = project.join("conversation.jsonl");
 
-        // Runs a turn, records an API failure the client marks as transient, and returns to
-        // an empty prompt. The first line typed there is echoed back. The mock then runs
-        // another turn and returns to the prompt with that same failure still the last
-        // thing in the conversation, and reports anything typed in the next 0.6 s.
+        // Draw the client's editor explicitly. A different draft can replace a
+        // continuation before its Enter without a keystroke from the person.
+        let echo = if matching {
+            CONTINUE_PROMPT
+        } else {
+            "A different draft"
+        };
+        let draft = samples::CLAUDE_IDLE.replace("❯ ", &format!("❯ {echo}"));
         let script = dir.join("mock_claude.sh");
         write_executable_script(
             &script,
@@ -2220,15 +2245,22 @@ mod unix_e2e {
                  sleep 0.08\n\
                  now=$({STAMP})\n\
                  printf '{{\"type\":\"assistant\",\"isApiErrorMessage\":true,\"error\":\"rate_limit\",\"apiError\":null,\"apiErrorStatus\":429,\"apiErrorIsTransient\":true,\"sessionId\":\"s\",\"timestamp\":\"%s\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"text\",\"text\":\"API Error\"}}]}}}}\\n' \"$now\" > '{transcript}'\n\
+                 stty raw -echo\n\
                  cat '{idle}'\n\
-                 IFS= read -r line\n\
+                 line=$(dd bs=1 count={size} 2>/dev/null)\n\
+                 cat '{draft}'\n\
+                 stty raw -echo min 0 time 9\n\
+                 {read}\n\
                  cat '{working}'\n\
                  sleep 0.08\n\
-                 stty -icanon -echo min 0 time 3\n\
+                 stty raw -echo min 0 time 3\n\
                  cat '{idle}'\n\
                  more=$(dd bs=64 count=1 2>/dev/null | od -An -tx1 | tr -d ' \\n')\n\
-                 printf \"\\033[2J\\033[HTYPED: %s\\r\\nAFTER more=[%s]\\r\\n\" \"$line\" \"$more\"\n\
+                 printf \"\\033[2J\\033[HTYPED: %s\\r\\nENTER=[%s]\\r\\nAFTER more=[%s]\\r\\n\" \"$line\" \"$key\" \"$more\"\n\
                  exit 0\n",
+                size = CONTINUE_PROMPT.len(),
+                draft = frame_file(&dir, "echo", &draft),
+                read = read_key("key"),
                 working = frame_file(&dir, "working", samples::CLAUDE_WORKING),
                 idle = frame_file(&dir, "idle", samples::CLAUDE_IDLE),
                 transcript = transcript.to_string_lossy(),
@@ -2241,6 +2273,7 @@ mod unix_e2e {
             .unwrap();
         let mut config = RunnerConfig::new(ProviderKind::Claude, cwd);
         config.session_id = SessionId("e2e-continue-1".to_string());
+        config.cols = 160;
         config.continue_policy.first_wait_ms = 0;
         config.pace = fast_pace();
         config.pace.idle_settle = Duration::from_millis(60);
@@ -2264,6 +2297,8 @@ mod unix_e2e {
             captured.contains(&format!("TYPED: {CONTINUE_PROMPT}")),
             "the interrupted turn should be continued:\n{captured}"
         );
+        let expected = if matching { "ENTER=[0d]" } else { "ENTER=[]" };
+        assert!(captured.contains(expected), "captured:\n{captured}");
         assert!(
             captured.contains("AFTER more=[]"),
             "one failure is continued once, however often it is read again:\n{captured}"
@@ -4434,6 +4469,7 @@ mod unix_e2e {
         // About 0.7 to 1.1 s each; together about half of the timed run's PTY waiting:
         // each holds a slot through several settle windows or a full rotation.
         real_pty_rotation_passes_over_a_replacement_that_never_reaches_its_prompt,
+        real_pty_skips_an_empty_editor_that_reports_a_turn_in_progress,
         real_pty_rotation_sends_the_handoff_with_an_enter_of_its_own,
         real_pty_inbox_presses_enter_again_when_the_client_swallowed_the_first,
         real_pty_rotation_reports_an_unsent_handoff_until_the_person_submits_it,
@@ -4448,6 +4484,7 @@ mod unix_e2e {
         // The four slowest left in the timed run, 0.6 to 0.8 s each of settle windows and
         // pacing waits, moved when the timed run neared its budget again.
         real_pty_continues_a_turn_that_failed_transiently_and_only_once,
+        real_pty_does_not_submit_a_replaced_continuation,
         real_pty_rotates_from_rollout_usage_limit_when_screen_layout_is_unrecognized,
         real_pty_original_progress_during_admission_cancels_the_rotation,
         real_pty_rotation_sends_no_more_keys_into_a_different_draft,
