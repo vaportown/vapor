@@ -10,6 +10,7 @@ use std::cell::Cell;
 use std::collections::BTreeSet;
 use vapor_proto::field_memory::*;
 
+pub mod feedback;
 mod search;
 #[cfg(test)]
 mod tests;

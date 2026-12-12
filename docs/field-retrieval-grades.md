@@ -1,6 +1,6 @@
 # Grade a sample of Field retrievals
 
-This offline evaluator takes a frozen, local cohort from one project, time window and retrieval profile. It selects invitations and scores optional responses. The host collector and agent feedback action are separate integration work. The commands run on Python 3 with no dependencies or model calls.
+This offline evaluator takes a frozen, local cohort from one project, time window and retrieval profile. It selects invitations and scores optional responses. The local host can collect receipts and after-use judgments for an explicitly enrolled project. The commands run on Python 3 with no dependencies or model calls.
 
 ## Invitation policy
 
@@ -65,3 +65,29 @@ Start the on-device pilot after an installed host has demonstrated an authorized
 In version 2, both commands report the pass sampling fraction as an exact numerator and denominator, or null for an empty cohort. Conditional on selecting a pass with L lookups, each of its lookups has a 1/L chance of selection. The invitation list gives each invited lookup’s overall inclusion probability across both stages as the pass sampling fraction divided by L. These probabilities describe the frozen cohort. A trusted host must separately record cap exclusions and all projects under the same person’s daily limit. The score includes no lookup or pass IDs.
 
 Input is limited to 8 MiB and 10,000 receipts. Both the seed and IDs have exactly 32 lowercase hexadecimal digits. Emit opaque, random receipt IDs. Never encode query text, source paths, endpoints, sign-in names, content hashes or transcript excerpts in an ID. Keep cohort inputs and the capability to resolve a rank locally under the owner's retention and disclosure rules. The score output contains aggregates and the cohort digest. Delete the local receipts when their retention period expires.
+
+## Collect feedback on an enrolled host
+
+The local person starts one project window with `vapor field feedback enroll --stdin`. Supply a project, `mode` of `standard` or `intensive`, and `until` as an absolute Unix second within the next 14 days. The default is off. Replaying the same enrollment preserves its selection seed. Send `{"project":"example","mode":"off"}` to stop and erase that project's receipts, grades and rank maps. Beginning a different window requires an explicit stop. Standard and intensive enrollments have separate summaries.
+
+In an admitted Mission pass, use a fresh 32-character lowercase hex `lookup_id` for each logical `vapor field memory search --stdin` operation. Keep it through retries and pagination, including after reconnecting. Two intentional searches may have identical query text and distinct IDs. Legacy unkeyed reads remain available. Their pass appears under incomplete coverage because the host cannot distinguish a retry from a new lookup. A search from the person's own shell is outside this cohort.
+
+At an existing after-use opportunity in the same pass, run `vapor field feedback offer --stdin` with the project. A returned invitation identifies the caller's lookup, the host receipt, its profile, the number returned, the expiry, and the number of eligible lookups in the pass. No invitation requires a response. If the pass performs another logical lookup or sees different results for a captured page, a previously offered sample becomes ineligible. An interrupted pass that never requested its invitation is visible in coverage. This API starts no agent or additional turn.
+
+Respond with `vapor field feedback grade --stdin` while the same pass, grant and source revisions remain current. For example:
+
+```json
+{"project":"example","receipt_id":"0123456789abcdef0123456789abcdef","response":{"kind":"grade","usefulness":"helpful","rank":1,"evidence":"supported"}}
+```
+
+Use `{"kind":"skip"}` to decline. An unchecked passage uses a null rank and `"unchecked"`. The first answer stands. An identical retry can recover its acknowledgment while authority remains current. Results must belong to the contiguous pages actually returned to the pass. Source withdrawal, conflicting or expired results, foreign passes and forged ranks cannot produce an accepted grade.
+
+Standard enrollment targets 1% of passes and limits standard invitations to one per local host owner per UTC day across projects. Intensive enrollment targets all eligible passes. The uniform lookup draw uses the offline scorer's version 2 lookup priority with the host's private window seed. A standard window also applies its daily cap at the actual opportunity. Window size, expiry, grant loss and missed opportunities can reduce observed coverage.
+
+`vapor field feedback coverage --stdin` takes a project and returns aggregate counts, usefulness labels, local observed lookup latency, eligibility and missing coverage. Unknown independent citations, work outcomes and grading cost remain null. An agent's evidence label never establishes an independent citation or outcome. The read-only offline scorer continues to support historical version 1 and frozen version 2 cohorts. An unsolicited report cannot enter the sampled grade endpoint.
+
+The rank map stays in local unsynced SQLite tables. Each receipt records the returned exact revision, sequence and page order. A keyed equality check distinguishes query or grant changes without recording the query, body or policy. Mapping access expires at the earliest of its data/grant deadlines, the window deadline and 24 hours. Expired maps are cleared opportunistically in batches. At most 16 windows, 512 passes, 4,096 lookups and 32 lookups per pass fit on one installation. Capacity exclusions, ambiguous reads and observer failures leave ordinary search available.
+
+At the deadline, the local person can still read the final counts for 30 days. The host removes pass IDs, lookup IDs, source mappings, grades and the window seed as it finalizes the summary. Explicit Off erases both active data and the final summary. An observer failure prevents further sampling in that window. The CLI continues to serve ordinary permitted results.
+
+During an active intensive window, the local person can use `vapor field feedback export --stdin` to produce the published v2 cohort for the offline sampler and scorer. Export requires one search profile and complete, identifiable observations. Its opaque IDs and independent sample seed allow the scorer to reproduce the selected lookup without revealing the collection key, project, run, query, source IDs or text. The cohort may include an eligible pass that never reached its after-use opportunity. Compare the scorer's invitations with the host's actual offered and unanswered counts. Standard enrollment uses its real opportunity and daily cap and is reported through coverage.

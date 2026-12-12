@@ -34,6 +34,7 @@ USAGE:
   vapor dispatch --choice <auto|frontier|standard|light|family> [--ultra] [--prompt-stdin] [--json] [--host <host-id>] [--project <p>] [--cwd <dir>] [-- <prompt...>]
   vapor dispatch [--host <host-id>] [--project <p>] [--cwd <dir>] [--provider <claude|codex|agy>] <prompt...>
   vapor guide                             Print the reference for agents in a Vapor session
+  vapor field feedback (enroll|coverage|export|offer|grade) --stdin   Manage optional local retrieval feedback
   vapor field quotes (prepare|save|search|forget) --stdin   Manage personal selections on this host
   vapor field selection (prepare|confirm|status|cancel) --stdin   Review a disclosure to an existing session
   vapor history prompts --query-stdin     Search private prompts on this host

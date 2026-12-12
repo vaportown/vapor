@@ -30,7 +30,7 @@ async fn private_bytes(
         .map_err(|_| "missing Mission pass capability")?;
     body["capability"] = json!(token);
     let collection = match resource {
-        "field/read" | "field/write" | "field/search" => "passes",
+        "field/read" | "field/write" | "field/search" | "field/offer" | "field/grade" => "passes",
         _ => "runs",
     };
     let response = http_request_async_with_auth(
@@ -94,7 +94,10 @@ pub async fn ask(
 
 /// A wrapped Mission always addresses its own pass and supplies the capability through the normal private path.
 pub(crate) async fn field(resource: &str, request: Value) -> Result<Vec<u8>, String> {
-    if !matches!(resource, "field/read" | "field/write" | "field/search") {
+    if !matches!(
+        resource,
+        "field/read" | "field/write" | "field/search" | "field/offer" | "field/grade"
+    ) {
         return Err("A Mission pass can only read or write its granted Field memory".into());
     }
     let run = std::env::var("VAPOR_TASK_ID")
