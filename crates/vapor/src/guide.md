@@ -8,6 +8,7 @@ Vapor started this session. It wraps the harness you run in, keeps your work goi
 - `VAPOR_SESSION_ID` is set in every session Vapor starts. It stays the same when Vapor switches the session to another harness.
 - `VAPOR_ACCOUNT_ID` names the harness the session runs on. It changes after a switch.
 - `VAPOR_TASK_ID` is set only in sessions Vapor started in a Rex pane, such as a dispatched session or a Mission run.
+- From outside a session, the person can add `--request-id` (32 lowercase hexadecimal digits) to `vapor dispatch --host <host-id> --prompt-stdin --json` on a local host that offers launch receipts. To check the result without opening a pane, repeat the same inputs and ID with `--check-receipt`. A missing receipt leaves the outcome unknown. Check Rex before starting a different request.
 - `vapor doctor` reports whether the Vapor daemon, Rex, and Vapor Browser are reachable. Add `--json` for output a program can read.
 - `vapor facts --json` reports which harness, Rex, and Vapor Browser commands are present on this process’s search path. `vapor describe fact --json` lists the evidence each result carries and when it expires.
 
