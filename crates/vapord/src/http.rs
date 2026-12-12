@@ -213,7 +213,9 @@ fn scoped_router(
     if local {
         protected = protected
             .merge(crate::events_v2::guarded_read(
-                crate::prompt_history::routes().merge(crate::forum_quotes::routes(state.clone())),
+                crate::prompt_history::routes()
+                    .merge(crate::forum_quotes::routes(state.clone()))
+                    .merge(crate::forum_claims::routes(state.clone())),
                 state.clone(),
                 rule,
                 auth_token.clone(),

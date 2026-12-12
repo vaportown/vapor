@@ -52,6 +52,14 @@ pub(crate) fn routes(local: bool) -> Router<DaemonState> {
             .route("/v1/missions/runs/{id}/checkpoint", post(checkpoint))
             .route("/v1/missions/runs/{id}/context", post(context))
             .route("/v1/missions/runs/{id}/question", post(ask))
+            .route(
+                "/v1/missions/runs/{id}/forum-claim",
+                post(forum_claim).layer(axum::extract::DefaultBodyLimit::max(20 * 1024)),
+            )
+            .route(
+                "/v1/missions/runs/{id}/forum-claim-show",
+                post(forum_claim_show).layer(axum::extract::DefaultBodyLimit::max(4096)),
+            )
             .route("/v1/missions/runs/{id}/capacity", post(capacity::lease))
     } else {
         routes
@@ -374,6 +382,44 @@ pub(crate) fn authorize(
 struct Ask {
     capability: String,
     question: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ForumClaimBody {
+    capability: String,
+    command: vapor_proto::forum_claim::ClaimCommand,
+}
+
+async fn forum_claim(
+    State(state): State<DaemonState>,
+    Path(id): Path<String>,
+    Json(body): Json<ForumClaimBody>,
+) -> Result<Json<vapor_proto::forum_claim::ClaimReceipt>, ApiError> {
+    authorize(&state, &id, &body.capability)?;
+    crate::forum_claims::apply(state, Some(id), body.command)
+        .await
+        .map(Json)
+        .map_err(|(status, message)| failure(status, message))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ForumClaimLookup {
+    capability: String,
+    lookup: vapor_proto::forum_claim::ClaimLookup,
+}
+
+async fn forum_claim_show(
+    State(state): State<DaemonState>,
+    Path(id): Path<String>,
+    Json(body): Json<ForumClaimLookup>,
+) -> Result<Json<vapor_proto::forum_claim::ClaimView>, ApiError> {
+    authorize(&state, &id, &body.capability)?;
+    crate::forum_claims::read(state, Some(id), body.lookup)
+        .await
+        .map(Json)
+        .map_err(|(status, message)| failure(status, message))
 }
 
 async fn ask(
@@ -1161,6 +1207,49 @@ exit 1
             post(app.clone(), &path, selected, Some("owner")).await.0,
             409
         );
+
+        let claim_path = format!("/v1/missions/runs/{id}/forum-claim");
+        let command = json!({
+            "project":"sample","work_item_id":format!("claim.{}.review", db.device_id()),
+            "request_id":"release-review","expected_fence":0,
+            "operation":{"kind":"claim","title":"Review guide","lease_secs":300}
+        });
+        let (refused, _) = post(
+            app.clone(),
+            &claim_path,
+            json!({"capability":"wrong","command":command}),
+            Some("owner"),
+        )
+        .await;
+        assert_eq!(refused, 403);
+        let authorized = json!({"capability":cap,"command":command});
+        let (accepted, receipt) =
+            post(app.clone(), &claim_path, authorized.clone(), Some("owner")).await;
+        assert_eq!(accepted, 200);
+        assert_eq!(receipt["holder"].as_str(), Some(id.as_str()));
+        assert_eq!(
+            post(app.clone(), &claim_path, authorized, Some("owner"))
+                .await
+                .1,
+            receipt
+        );
+        let lookup_path = format!("{claim_path}-show");
+        let read = async |token: &str, project: &str| {
+            let lookup = json!({"project": project,"work_item_id":command["work_item_id"]});
+            post(
+                app.clone(),
+                &lookup_path,
+                json!({"capability":token,"lookup":lookup}),
+                Some("owner"),
+            )
+            .await
+        };
+        assert_eq!(read("wrong", "sample").await.0, 403);
+        assert_eq!(read(&cap, "elsewhere").await.0, 409);
+        let (code, current) = read(&cap, "sample").await;
+        assert_eq!(code, 200);
+        assert_eq!(current["fence"], receipt["fence"]);
+        assert_eq!(current["holder"], receipt["holder"]);
 
         // An already admitted wrapper may work past the grace period. A lost
         // Rex acknowledgement cannot cancel it or return its fuel.

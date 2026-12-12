@@ -98,6 +98,55 @@ pub async fn ask(
     private_post(client, &run, "question", json!({"question":question})).await
 }
 
+fn forum_pass() -> Result<Option<String>, String> {
+    std::env::var_os("VAPOR_TASK_ID")
+        .map(|id| {
+            id.into_string()
+                .map_err(|_| "Invalid local Mission pass".to_owned())
+        })
+        .transpose()
+}
+
+async fn local_claim<T: DeserializeOwned>(
+    path: &str,
+    input: &impl serde::Serialize,
+) -> Result<T, String> {
+    let home = crate::client::local_person_home("Forum claims")?;
+    let local = VaporClient::new(crate::client::DEFAULT_DAEMON_URL, None)?;
+    let body = serde_json::to_vec(input).map_err(|e| e.to_string())?;
+    let result = local
+        .actor_request("POST", path, Some(&body), None, None, || {
+            crate::trigger_cli::write_token(true, None, None, Some(&home))
+        })
+        .await?;
+    serde_json::from_value(result).map_err(|e| e.to_string())
+}
+
+pub async fn forum_claim(
+    client: &VaporClient,
+    command: &vapor_proto::forum_claim::ClaimCommand,
+) -> Result<vapor_proto::forum_claim::ClaimReceipt, String> {
+    if let Some(run) = forum_pass()? {
+        return private_post(client, &run, "forum-claim", json!({"command":command})).await;
+    }
+    local_claim("/v1/forum/claims", command).await
+}
+
+pub async fn forum_claim_show(
+    client: &VaporClient,
+    lookup: &vapor_proto::forum_claim::ClaimLookup,
+) -> Result<vapor_proto::forum_claim::ClaimView, String> {
+    let view: vapor_proto::forum_claim::ClaimView = if let Some(run) = forum_pass()? {
+        private_post(client, &run, "forum-claim-show", json!({"lookup":lookup})).await?
+    } else {
+        local_claim("/v1/forum/claims/read", lookup).await?
+    };
+    if view.work_item_id != lookup.work_item_id {
+        return Err("The host returned a different Forum work item".into());
+    }
+    Ok(view)
+}
+
 /// A wrapped Mission always addresses its own pass and supplies the capability through the normal private path.
 pub(crate) async fn field(resource: &str, request: Value) -> Result<Vec<u8>, String> {
     if !matches!(resource, "field/read" | "field/write") {

@@ -170,7 +170,7 @@ impl ThreadView {
 }
 
 /// Every offset is a UTF-8 grapheme boundary. Preserve whitespace and prefer word breaks.
-fn row_starts(text: &str, width: usize) -> Vec<usize> {
+pub(crate) fn row_starts(text: &str, width: usize) -> Vec<usize> {
     let mut starts = vec![0];
     let mut base = 0;
     for line in text.split_inclusive('\n') {

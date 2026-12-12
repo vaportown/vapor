@@ -1,17 +1,16 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-use crate::{events_v2::Guard, http::Peer, state::DaemonState};
+use crate::state::DaemonState;
 use axum::{
-    Extension, Json, Router,
-    extract::{ConnectInfo, DefaultBodyLimit, Request, State, rejection::JsonRejection},
-    http::{HeaderValue, StatusCode, header},
-    middleware::{self, Next},
-    response::Response,
+    Json, Router,
+    extract::{DefaultBodyLimit, State, rejection::JsonRejection},
+    http::StatusCode,
+    middleware,
     routing::post,
 };
 use serde::Deserialize;
-use std::sync::Arc;
+
 use vapor_store::{
     VaporStore,
     forum_quotes::{QuoteScope, QuoteSelection, QuoteSource, QuoteWrite},
@@ -24,28 +23,10 @@ pub(crate) fn routes(state: DaemonState) -> Router<DaemonState> {
         .route("/v1/field/forum-quotes/search", post(search))
         .route("/v1/field/forum-quotes/forget", post(forget))
         .layer(DefaultBodyLimit::max(32 * 1024))
-        .route_layer(middleware::from_fn_with_state(state, person))
-}
-
-// spec[ref field.agents.visibility+2]
-async fn person(
-    State(state): State<DaemonState>,
-    Extension(guard): Extension<Arc<Guard>>,
-    peer: Option<Extension<ConnectInfo<Peer>>>,
-    request: Request,
-    next: Next,
-) -> Response {
-    let mut response = if let Some(refused) =
-        crate::http::local_person_refusal(&state, &guard, request.headers(), peer.map(|p| p.0.0))
-    {
-        refused
-    } else {
-        next.run(request).await
-    };
-    response
-        .headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    response
+        .route_layer(middleware::from_fn_with_state(
+            state,
+            crate::local_auth::person_only,
+        ))
 }
 
 async fn with_store<T: Send + 'static>(
@@ -249,7 +230,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(saved.status(), StatusCode::OK);
-        assert_eq!(saved.headers()[header::CACHE_CONTROL], "no-store");
+        assert_eq!(
+            saved.headers()[axum::http::header::CACHE_CONTROL],
+            "no-store"
+        );
         let get = app
             .clone()
             .oneshot(req("search", "owner-fixture", &query))

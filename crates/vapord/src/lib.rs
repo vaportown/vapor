@@ -16,6 +16,7 @@ pub mod events_v2;
 mod field_memory;
 mod files;
 mod forge_client;
+mod forum_claims;
 mod forum_quotes;
 pub mod http;
 pub mod inbox;

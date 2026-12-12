@@ -7,6 +7,7 @@
 pub mod chapters;
 pub mod dispatch;
 pub mod field_memory;
+pub mod forum_claim;
 pub mod fuel_views;
 pub mod messaging_shepherd;
 pub mod missions;
@@ -1908,6 +1909,9 @@ pub struct ForumTask {
     pub fence: i64,
     #[serde(default)]
     pub advisory_paths: Vec<String>,
+    /// Claim deadline in Unix seconds. An unconfirmed replica carries a reported deadline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_secs: Option<u64>,
     #[serde(default)]
     pub depends_on: Vec<String>,
     pub updated_at_secs: u64,

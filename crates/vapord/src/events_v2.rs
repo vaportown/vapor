@@ -969,6 +969,7 @@ async fn meta(
             vapor_proto::dispatch::DISPATCH_RECEIPTS_FEATURE,
             vapor_proto::session_views::READ_FEATURE,
             vapor_proto::session_views::SUBSCRIPTIONS_FEATURE,
+            vapor_proto::forum_claim::FEATURE,
             vapor_proto::fuel_views::READ_FEATURE,
             "local-field-fuel-marks-v1",
             vapor_notify::LOCAL_ANSWER_FEATURE,

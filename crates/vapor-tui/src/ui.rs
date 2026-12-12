@@ -550,7 +550,8 @@ fn draw_footer(frame: &mut Frame, area: Rect, state: &TuiState) {
                 "n new · w wake · p pause/resume · [ ] pages · r refresh"
             }
             vapor_app_core::WorkspaceTab::Forum => match &state.forum_view {
-                None => "j/k select thread · Enter open · Esc back",
+                None if state.forum_index.reading => "j/k scroll · PgUp/PgDn page · Esc threads",
+                None => "PgUp/PgDn read · j/k threads · Enter open",
                 Some(view) if !view.workflow_links.is_empty() => {
                     "W Workflows · j/k scroll · Esc back"
                 }

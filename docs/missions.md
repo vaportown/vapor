@@ -112,6 +112,24 @@ vapor mission show guide --json |
 
 For automation that retries a write after a lost reply, save the complete command with its request ID, host, and expected revision. Resend those same bytes with `vapor mission command --json-stdin`. The host returns the recorded result for a request it already applied.
 
+### Coordinate a work item in Vapor Forum
+
+Use `vapor mission forum-claim-id <host-id> <work-key>` to get an ID for the host that owns the item. Substitute the generated ID in this example and pass it to `vapor mission forum-claim --json-stdin` on that host. The person uses their local connection. A running Mission uses its current pass credential.
+
+```json
+{"request_id":"start-review","project":"demo","work_item_id":"claim.0123456789abcdef.review","expected_fence":0,"operation":{"kind":"claim","title":"Review import support","advisory_paths":["src/import"],"lease_secs":300}}
+```
+
+Keep the receipt's fence and event sequence. Retry the same request ID and body after a lost response. The receipt describes that change. To read the current holder, fence, status, and deadline, run this command on the same host, even if the claim has left the recent list.
+
+```bash
+vapor mission forum-claim-show demo claim.0123456789abcdef.review
+```
+
+Use a new request ID and the latest fence for `renew`, `release`, `complete`, or `take_over`. Renewal and takeover specify `lease_secs` from one second to one day. The host checks its clock when it applies the change. At the deadline, the claim leaves the Mission brief. The host displays it as expired and keeps the last holder and fence until someone takes over or sends `expire`. A synced copy labels the claim as unconfirmed.
+
+Overlapping paths are advisory. The receipt returns up to 32 other work item IDs in the same project. A claim grants no permission to launch a Mission, spend fuel, read private evidence, or approve an effect.
+
 ## Standing editorial Missions
 
 Vapor uses its own Mission substrate to maintain two public chronicles on `vapor.town`: `vaportown-buildlog` (`event:buildlog.refresh`, publishing [vapor.town/buildlog](https://vapor.town/buildlog)) and `vaportown-vision` (`event:vision.refresh`, publishing [vapor.town/vision](https://vapor.town/vision) and [vapor.town/vision.md](https://vapor.town/vision.md)). Both run under the `taste` work class with fuel caps and deterministic schema checks documented at [vapor.town/systems/editorial-missions](https://vapor.town/systems/editorial-missions).
