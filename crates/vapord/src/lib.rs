@@ -26,6 +26,7 @@ mod missions;
 mod prompt_history;
 mod routing_preview;
 mod selection_effects;
+mod session_approval;
 mod session_views;
 mod shared_pass;
 pub mod shepherd;

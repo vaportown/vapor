@@ -1,0 +1,82 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+//! Local, per-session control over the wrapper's automatic answers.
+
+use serde::{Deserialize, Serialize};
+
+pub const FEATURE: &str = "local-session-vapor-approve-v1";
+
+/// A host-local record and the exact wrapper session currently attached to it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Subject {
+    pub host_id: String,
+    pub task_id: String,
+    pub created_at_secs: u64,
+    pub session_id: String,
+}
+
+impl Subject {
+    pub fn valid(&self) -> bool {
+        [&self.host_id, &self.task_id, &self.session_id]
+            .into_iter()
+            .all(|id| !id.is_empty() && id.len() <= 256 && !id.chars().any(char::is_control))
+            && self.created_at_secs <= i64::MAX as u64
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionMode {
+    Auto,
+    Review,
+    Off,
+}
+
+/// The wrapper's existing launch restrictions. Turning the master on preserves them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Limits {
+    pub permissions: PermissionMode,
+    pub launch_questions: bool,
+    pub transient_retries: bool,
+}
+
+/// Only the enrolled wrapper sends this, with the credential reserved for its process.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Synchronize {
+    pub sequence: u64,
+    pub session_id: String,
+    pub instance: String,
+    pub limits: Limits,
+    pub applied_revision: Option<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Change {
+    pub subject: Subject,
+    pub instance: String,
+    pub seen_revision: u32,
+    pub enabled: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Status {
+    pub subject: Subject,
+    pub instance: String,
+    pub revision: u32,
+    pub enabled: bool,
+    pub applied: bool,
+    pub limits: Limits,
+}
+
+pub fn valid_instance(value: &str) -> bool {
+    value.len() == 32
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+}

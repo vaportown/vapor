@@ -165,6 +165,10 @@ impl EventLogNotes {
         *self.closing.borrow()
     }
 
+    pub(crate) fn closing(&self) -> watch::Receiver<bool> {
+        self.closing.subscribe()
+    }
+
     /// How many broadcasts the log failed to record, and when the latest was lost.
     pub(crate) fn lost(&self) -> (u64, Option<Timestamp>) {
         let lost = self.lost.load(Ordering::Relaxed);
@@ -846,6 +850,7 @@ pub(crate) fn routes(
     let routes = if matches!(rule, HostRule::Socket | HostRule::Loopback(_)) {
         routes
             .merge(crate::mission_commands::routes().layer(axum::Extension(guard.clone())))
+            .merge(crate::session_approval::routes().layer(axum::Extension(guard.clone())))
             .merge(
                 crate::session_views::management(guard.state.clone())
                     .merge(crate::selection_effects::routes())
@@ -961,6 +966,7 @@ async fn meta(
         for name in [
             vapor_proto::selection_effects::FEATURE,
             vapor_proto::selection_effects::FUEL_FEATURE,
+            vapor_proto::session_approval::FEATURE,
             vapor_proto::session_views::READ_FEATURE,
             vapor_proto::session_views::SUBSCRIPTIONS_FEATURE,
             vapor_proto::fuel_views::READ_FEATURE,

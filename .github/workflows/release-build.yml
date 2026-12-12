@@ -130,13 +130,15 @@ jobs:
             exec runuser -u "$SUDO_USER" -- python3 scripts/test-prompt-history-package.py "$1" "$2"
           ' sh "$stage/$archive" "$(stat -Lc %i /proc/self/ns/net)"
 
-      - name: Deliver one reviewed passage through the packaged personal CLI and wrapper
+      - name: Exercise reviewed Field delivery and session approval through the packaged personal CLI
         if: ${{ !cancelled() && matrix.target == 'x86_64-unknown-linux-gnu' && steps.archive.outcome == 'success' }}
         run: |
-          sudo unshare --net -- sh -ec '
-            ip link set lo up
-            exec runuser -u "$SUDO_USER" -- python3 scripts/test-selection-disclosure.py --person-cli "$2" "$1"
-          ' sh dist/vapor-*-x86_64-unknown-linux-gnu.tar.gz "$(stat -Lc %i /proc/self/ns/net)"
+          for journey in scripts/test-selection-disclosure.py scripts/test-session-approval.py; do
+            sudo unshare --net -- sh -ec '
+              ip link set lo up
+              exec runuser -u "$SUDO_USER" -- python3 "$3" --person-cli "$2" "$1"
+            ' sh dist/vapor-*-x86_64-unknown-linux-gnu.tar.gz "$(stat -Lc %i /proc/self/ns/net)" "$journey"
+          done
 
       # Check the tag-only compile setting on release-candidate PRs (`release/*`)
       # without doubling release build wall time on every ordinary pull request.

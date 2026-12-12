@@ -73,6 +73,7 @@ pub const AUTH_TOKEN_ENV: &str = "VAPOR_AUTH_TOKEN";
 pub const CLOUD_TOKEN_ENV: &str = "VAPOR_CLOUD_TOKEN";
 
 mod report;
+mod session_approval;
 
 pub(crate) use report::{local_token_path, read_token, session_token_from_env};
 

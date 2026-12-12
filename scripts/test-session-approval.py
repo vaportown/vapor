@@ -1,0 +1,208 @@
+#!/usr/bin/env python3
+# Copyright 2026 XTE Industries LLC
+# SPDX-License-Identifier: FSL-1.1-MIT
+
+"""Exercise Vapor Approve with a real local host and wrapper in a disposable HOME.
+
+Use python3 scripts/test-session-approval.py target/debug after building vapor and vapord.
+The normal journey uses a private Unix socket. The optional Linux --person-cli flag also
+exercises the installed CLI spelling inside an explicitly isolated loopback-only namespace.
+"""
+
+import argparse
+import ast
+import contextlib
+import http.client
+import json
+import os
+from pathlib import Path
+import re
+import runpy
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+
+# The other real wrapper journey owns the shared Unix connection, private process teardown
+# and network-namespace guard. Loading it as a module does not start either fixture.
+helpers = runpy.run_path(str(Path(__file__).with_name("test-selection-disclosure.py")))
+UnixHost = helpers["UnixHost"]
+process = helpers["process"]
+wait_for = helpers["wait_for"]
+
+CHILD = """
+import os, select, sys, tty
+from pathlib import Path
+home = Path(os.environ["HOME"])
+if not os.isatty(0) or any(a in ["-p", "--print", "--version", "auth"] for a in sys.argv[1:]):
+    sys.exit(1)
+tty.setraw(0)
+state = None
+(home / "child-started").touch()
+while True:
+    wanted = (home / "show").read_text()
+    if wanted != state:
+        state = wanted
+        os.write(1, (home / state).read_bytes())
+        (home / "drawn").write_text(state)
+    if select.select([0], [], [], .03)[0]:
+        data = os.read(0, 1024)
+        if not data:
+            break
+        with (home / "input").open("ab") as captured:
+            captured.write(data)
+"""
+
+
+def exercise(binaries, home, parent_namespace):
+    if parent_namespace is not None:
+        helpers["check_namespace"](parent_namespace)
+    project, shim, profile = [home / name for name in ("project", "bin", "profile")]
+    config = home / ".config/vapor"
+    for directory in (project, shim, profile, config):
+        directory.mkdir(parents=True, mode=0o700)
+    (config / "host-id").write_text("fixture-host\n")
+    (config / "host-id").chmod(0o600)
+    samples = (Path(__file__).resolve().parents[1] / "crates/vapor-vt/src/samples.rs").read_text()
+
+    def frame(name):
+        match = re.search(r'pub const ' + name + r': &str = (".*?");', samples, re.S)
+        return ast.literal_eval(match.group(1))
+
+    folder = frame("CLAUDE_FOLDER_QUESTION").replace("/tmp/vapor-fixture/project", str(project))
+    folder = folder.replace(" ❯ No, exit", "   No, exit")
+    folder = folder.replace("   Yes, I trust this folder", " ❯ Yes, I trust this folder")
+    (home / "folder").write_text(folder)
+    (home / "idle").write_text(frame("CLAUDE_IDLE"))
+    (home / "show").write_text("idle")
+    harness = shim / "claude"
+    harness.write_text("#!" + sys.executable + "\n" + CHILD)
+    harness.chmod(0o700)
+    endpoint = home / "host.sock"
+    env = {
+        "HOME": str(home), "TMPDIR": str(home), "PATH": str(shim) + ":/usr/bin:/bin",
+        "VAPOR_CLAUDE_BIN": str(harness), "TERM": "xterm",
+        "VAPOR_TELEMETRY": "0", "DO_NOT_TRACK": "1",
+        "VAPOR_HANDOFF_DIR": str(home / "handoffs"),
+    }
+    host = [binaries / "vapord", "--state", config / "pool.json", "--probe-interval-secs", "0"]
+    if parent_namespace is None:
+        env["VAPOR_DAEMON_URL"] = "unix://" + str(endpoint)
+        host += ["--socket", endpoint]
+    token_path = home / ".local/share/vapor/local-token"
+
+    def request(path, body=None, owner=False):
+        conn = UnixHost(endpoint) if parent_namespace is None else http.client.HTTPConnection("127.0.0.1", 7845, timeout=3)
+        headers = {"Content-Type": "application/json"}
+        if owner:
+            headers["Authorization"] = "Bearer " + token_path.read_text().strip()
+        with contextlib.closing(conn):
+            conn.request("GET" if body is None else "POST", path, None if body is None else json.dumps(body), headers)
+            response = conn.getresponse()
+            data = response.read(1024 * 1024)
+            return response.status, json.loads(data) if data.startswith((b"{", b"[")) else None
+
+    def ready():
+        try:
+            return token_path.is_file() and request("/v2/meta")[0] == 200
+        except OSError:
+            return False
+
+    def approval(op, data):
+        route = "/v2/session-approval/" + op
+        if parent_namespace is None or op == "sync":
+            return request(route, data, True)
+        result = subprocess.run([binaries / "vapor", "sessions", "approve", op, "--stdin"],
+                                input=json.dumps(data).encode(), cwd=project, env=env,
+                                capture_output=True, timeout=5)
+        if result.returncode == 0:
+            return 200, json.loads(result.stdout)
+        return None, None
+
+    def draw(name):
+        staged = home / "next"
+        staged.write_text(name)
+        staged.replace(home / "show")
+        witness = home / "drawn"
+        wait_for(lambda: witness.is_file() and witness.read_text() == name, "missing fixture redraw")
+
+    def received():
+        captured = home / "input"
+        return captured.read_bytes() if captured.is_file() else b""
+
+    def running(pid):
+        data = request("/v1/tasks")[1]
+        tasks = data if isinstance(data, list) else data.get("tasks", [])
+        return next((r for r in tasks if r["pid"] == pid), None)
+
+    account = {"id": "claude:fixture", "label": "Fixture", "provider": "claude", "config_dir": str(profile),
+               "readiness": "ready", "usage": None, "active_sessions": 0, "active_frontier_sessions": 0, "supports_images": True}
+    with process(host, project, env) as daemon:
+        wait_for(ready, "private daemon did not start")
+        assert "local-session-vapor-approve-v1" in [r["name"] for r in request("/v2/meta")[1]["features"]]
+        assert request("/v1/accounts", account)[0] // 100 == 2
+        with process([binaries / "vapor", "claude", "--no-primer", "--approvals", "off"], project, env) as wrapper:
+            wait_for((home / "child-started").is_file, "no private PTY")
+            task = wait_for(lambda: running(wrapper.pid), "no enrolled wrapper")
+            subject = dict(host_id="fixture-host", task_id=task["id"], session_id=task["session_id"], created_at_secs=task["created_at_secs"])
+
+            def effective(on):
+                code, status = approval("read", subject)
+                return status if code == 200 and status["applied"] and status["enabled"] == on else None
+
+            first = wait_for(lambda: effective(True), "no initial acknowledgment")
+            assert first["limits"] == {"permissions": "off", "launch_questions": True, "transient_retries": True}
+            change = dict(subject=subject, instance=first["instance"], seen_revision=first["revision"], enabled=False)
+            assert approval("set", dict(change, instance="3" * 32))[0] in (None, 409)
+            assert approval("sync", dict(sequence=999, session_id=subject["session_id"], instance=first["instance"],
+                                         limits=first["limits"], applied_revision=first["revision"]))[0] == 403
+            code, status = approval("set", change)
+            assert code == 200 and not status["applied"]
+            off = wait_for(lambda: effective(False), "no Off acknowledgment")
+            draw("folder")
+            time.sleep(1.3)
+            assert received() == b""
+            draw("idle")
+            time.sleep(.25)
+            assert approval("set", dict(change, seen_revision=off["revision"], enabled=True))[0] == 200
+            on = wait_for(lambda: effective(True), "no On acknowledgment")
+            draw("folder")
+            wait_for(lambda: b"\r" in received(), "the witnessed folder choice was not selected")
+            draw("idle")
+            time.sleep(.3)
+            assert received() == b"\r"
+            assert approval("set", change)[0] in (None, 409)
+            assert approval("set", dict(change, seen_revision=on["revision"]))[0] == 200
+            off = wait_for(lambda: effective(False), "missing pre-restart acknowledgment")
+            daemon.terminate()
+            daemon.wait(timeout=5)
+            draw("folder")
+            time.sleep(1)
+            assert received() == b"\r"
+            with process(host, project, env):
+                wait_for(ready, "private host did not restart")
+                draw("idle")
+                time.sleep(.6)
+                draw("folder")
+                again = wait_for(lambda: effective(False), "private wrapper did not rebind the Off choice")
+                assert (again["subject"], again["instance"], again["revision"]) == (subject, off["instance"], off["revision"])
+                assert received() == b"\r"
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("package", type=Path, help="extracted binaries or a verified release archive")
+    parser.add_argument("--person-cli", type=int, metavar="PARENT_NETNS_INODE")
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory(prefix="vsa-", dir="/tmp") as temporary:
+        home = Path(temporary).resolve()
+        package = args.package.resolve()
+        if not package.is_dir():
+            extracted = home / "package"
+            extracted.mkdir(mode=0o700)
+            with tarfile.open(package) as archive:
+                archive.extractall(extracted, filter="data")
+            (package,) = extracted.iterdir()
+        exercise(package, home, args.person_cli)
+    print("Session approval, PTY, private host restart and exact wrapper acknowledgment passed.")

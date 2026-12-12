@@ -38,6 +38,7 @@ enum Command {
     History(Vec<String>),
     Field(Vec<String>),
     SessionsView(Vec<String>),
+    SessionApproval(Vec<String>),
     FuelView(Vec<String>),
     Workflow(Vec<String>),
     Event(Vec<String>),
@@ -298,6 +299,7 @@ where
         "sessions" | "session" => match iter.next().as_deref() {
             None => Ok(Command::Tasks),
             Some("view") => Ok(Command::SessionsView(iter.collect())),
+            Some("approve") => Ok(Command::SessionApproval(iter.collect())),
             Some("-h" | "--help") => Ok(Command::Help),
             Some("rename") => parse_task_rename_args(iter),
             Some("resume") => parse_session_resume_args(iter),
@@ -1268,6 +1270,7 @@ USAGE:
   vapor sessions
   vapor fuel view --help                         Review and read a host Fuel chart
   vapor workflow list                     List bundled workflows and their pinned links
+  vapor sessions approve --help                  Read or change Vapor Approve for one session
   vapor sessions view --help                     Review sources or open a saved Sessions view
   vapor sessions rename <session-id> <title...>  Pin a name; automatic renaming leaves it alone
   vapor sessions resume [<session-id>... | <conversation-id>... | --all]
@@ -1374,6 +1377,7 @@ pub async fn run_from_env() -> ExitCode {
                 | Command::Version
                 | Command::Help
                 | Command::SessionsView(_)
+                | Command::SessionApproval(_)
                 | Command::FuelView(_)
                 | Command::Workflow(_)
                 | Command::HostHealth
@@ -1402,6 +1406,7 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
         Command::Field(args) => crate::field_cli::run(&args).await,
         Command::FuelView(args) => crate::fuel_view::run(&args).await,
         Command::SessionsView(args) => crate::sessions_view::run(&args).await,
+        Command::SessionApproval(args) => crate::session_approval::run(&args).await,
         Command::Trail(args) => crate::trail::run(args).await,
         Command::Event(args) => crate::event_cli::run(&args).await,
         Command::Files(args) => crate::file_cli::run(&args).await,
@@ -2706,9 +2711,27 @@ async fn run_provider(
     let token_client = client.clone();
     let token_session = config.session_id.0.clone();
     let attach_task_id = task_id.map(str::to_owned);
+    let limits = vapor_proto::session_approval::Limits {
+        permissions: match config.approvals.mode {
+            crate::approvals::ApprovalMode::Auto => {
+                vapor_proto::session_approval::PermissionMode::Auto
+            }
+            crate::approvals::ApprovalMode::Review => {
+                vapor_proto::session_approval::PermissionMode::Review
+            }
+            crate::approvals::ApprovalMode::Off => {
+                vapor_proto::session_approval::PermissionMode::Off
+            }
+        },
+        launch_questions: config.auto_approve_folder,
+        transient_retries: config.auto_continue,
+    };
+    let (approval_control, approval_watcher) =
+        client.watch_session_approval(config.session_id.0.clone(), attach_task_id.clone(), limits);
 
     let outcome = tokio::task::spawn_blocking(move || {
         let mut runner = PtySessionRunner::new(config, client)
+            .with_session_approval(approval_control)
             .with_event_callback(move |event| {
                 let mut limit_receipt = None;
                 let settled = if matches!(
@@ -2792,6 +2815,10 @@ async fn run_provider(
     .await
     .map_err(|e| format!("session runner task panicked: {e}"))
     .and_then(|result| result);
+    if let Some(watcher) = approval_watcher {
+        watcher.abort();
+        let _ = watcher.await;
+    }
     // The runner is gone. A request already on its way to the daemon may still come
     // back with a message, which the poller then reports as not typed.
     if let Some((mut poller, stop)) = inbox_poller {
