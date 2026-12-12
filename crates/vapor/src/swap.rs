@@ -2682,7 +2682,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 router.forget_draft();
                 let enters_before = router.enters() + active.enters_written.get();
                 let input_before_walk = router.input_generation();
-                let swapped = self.drive_rotation_effects(
+                let outcome = self.drive_rotation_effects(
                     effects,
                     &mut rotation,
                     &mut active,
@@ -2700,79 +2700,94 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     rotation.active_lease().map(|lease| lease.token),
                     active.trail_source.clone(),
                 );
-                if swapped {
-                    if let Some(fid) = transcript_failure_id {
-                        consumed_transcript_failures.insert(fid);
-                    }
-                    // A verdict for the old PTY cannot answer a prompt in its replacement.
-                    if let Some(record) = approver.client_exited(now_secs(), LastScreen::Unread) {
-                        self.emit_event(PoolEvent::ApprovalUpdated(record));
-                    }
-                    oversight = session_oversight(active.provider);
-                    approver.set_oversight(oversight);
-                    let updated_judges = self.config.approvals.judges.effective_for(oversight);
-                    approver.set_judge_deadline(judge_deadline_for(&updated_judges));
-                    park = None;
-                    limit_input = None;
-                    last_work_input = input_before_walk;
-                    suppressed_limit_epoch = None;
-                    parked_transcript_failure = None;
-                    reset_tried_epoch = None;
-                    reset_tried_transcript_id = None;
-                    limit = LimitLatch::default();
-                    // A new client is on screen; it was admitted before the swap.
-                    answerer = FolderAnswerer::finished(Instant::now());
-                    continuation.client_replaced(unix_ms(active.started_at));
-                    inbox.client_replaced();
-                    failures = FailureReader::new(&active, &self.config.cwd);
-                    tracker = StatusTracker::new(
-                        self.config.session_id.clone(),
-                        Instant::now(),
-                        self.config.pace,
-                    );
-                    view = ScreenView::read(&active);
-                } else {
-                    suppressed_limit_epoch = Some(active.screen.screen_epoch());
-                    if let Some(fid) = &transcript_failure_id {
-                        parked_transcript_failure = Some(fid.clone());
-                    }
-                    limit.set_walked(enters_before);
-                    // The rotation may have taken in more of the client's output
-                    // while it waited: a turn that began meanwhile ends the latch.
-                    view = ScreenView::read(&active);
-                    if at_work(view.classification) {
+                match outcome {
+                    RotationOutcome::Swapped => {
+                        if let Some(fid) = transcript_failure_id {
+                            consumed_transcript_failures.insert(fid);
+                        }
+                        // A verdict for the old PTY cannot answer a prompt in its replacement.
+                        if let Some(record) = approver.client_exited(now_secs(), LastScreen::Unread)
+                        {
+                            self.emit_event(PoolEvent::ApprovalUpdated(record));
+                        }
+                        oversight = session_oversight(active.provider);
+                        approver.set_oversight(oversight);
+                        let updated_judges = self.config.approvals.judges.effective_for(oversight);
+                        approver.set_judge_deadline(judge_deadline_for(&updated_judges));
+                        park = None;
+                        limit_input = None;
+                        last_work_input = input_before_walk;
+                        suppressed_limit_epoch = None;
                         parked_transcript_failure = None;
-                    }
-                    let still_at_limit = is_limit_state(view.classification).is_some()
-                        || parked_transcript_failure.is_some();
-                    router.set_at_limit(still_at_limit);
-                    let _ = limit.read(
-                        view.classification,
-                        router.enters() + active.enters_written.get(),
-                    );
-                    // Nothing to switch to. The session waits for the earliest reset
-                    // Vapor knows of and walks the pool again then; Claude's own menu is
-                    // answered with its choice to wait here.
-                    if still_at_limit {
-                        let wait = self.rewalk_wait(&active.account.id);
-                        park = Some(Park::new(Instant::now() + wait));
-                        let notice = format!(
-                            "\r\n[vapor] No harness has capacity. Waiting for a limit to \
-                             reset; Vapor tries the other harnesses again in {}.\r\n",
-                            wait_words(wait)
+                        reset_tried_epoch = None;
+                        reset_tried_transcript_id = None;
+                        limit = LimitLatch::default();
+                        // A new client is on screen; it was admitted before the swap.
+                        answerer = FolderAnswerer::finished(Instant::now());
+                        continuation.client_replaced(unix_ms(active.started_at));
+                        inbox.client_replaced();
+                        failures = FailureReader::new(&active, &self.config.cwd);
+                        tracker = StatusTracker::new(
+                            self.config.session_id.clone(),
+                            Instant::now(),
+                            self.config.pace,
                         );
-                        host_out
-                            .write_all(notice.as_bytes())
-                            .and_then(|()| host_out.flush())
-                            .map_err(|e| format!("failed to write wait notice: {e}"))?;
-                        tracker.set_hold(Some(Status::needs_you(
-                            AttentionKind::Limit,
-                            rotation_failed_headline(
-                                reason,
-                                claude_limited_model(&active.screen).as_ref(),
-                                &self.switch_misses.borrow(),
-                            ),
-                        )));
+                        view = ScreenView::read(&active);
+                    }
+                    RotationOutcome::Withdrew => {
+                        // Original session recovered (draft typed, work resumed, or transcript
+                        // advanced); stay on the current harness without marking the pool
+                        // exhausted or suppressing Enter.
+                        view = ScreenView::read(&active);
+                        router.set_at_limit(is_limit_state(view.classification).is_some());
+                        let _ = limit.read(
+                            view.classification,
+                            router.enters() + active.enters_written.get(),
+                        );
+                    }
+                    RotationOutcome::Exhausted => {
+                        suppressed_limit_epoch = Some(active.screen.screen_epoch());
+                        if let Some(fid) = &transcript_failure_id {
+                            parked_transcript_failure = Some(fid.clone());
+                        }
+                        limit.set_walked(enters_before);
+                        // The rotation may have taken in more of the client's output
+                        // while it waited: a turn that began meanwhile ends the latch.
+                        view = ScreenView::read(&active);
+                        if at_work(view.classification) {
+                            parked_transcript_failure = None;
+                        }
+                        let still_at_limit = is_limit_state(view.classification).is_some()
+                            || parked_transcript_failure.is_some();
+                        router.set_at_limit(still_at_limit);
+                        let _ = limit.read(
+                            view.classification,
+                            router.enters() + active.enters_written.get(),
+                        );
+                        // Nothing to switch to. The session waits for the earliest reset
+                        // Vapor knows of and walks the pool again then; Claude's own menu is
+                        // answered with its choice to wait here.
+                        if still_at_limit {
+                            let wait = self.rewalk_wait(&active.account.id);
+                            park = Some(Park::new(Instant::now() + wait));
+                            let notice = format!(
+                                "\r\n[vapor] No harness has capacity. Waiting for a limit to \
+                                 reset; Vapor tries the other harnesses again in {}.\r\n",
+                                wait_words(wait)
+                            );
+                            host_out
+                                .write_all(notice.as_bytes())
+                                .and_then(|()| host_out.flush())
+                                .map_err(|e| format!("failed to write wait notice: {e}"))?;
+                            tracker.set_hold(Some(Status::needs_you(
+                                AttentionKind::Limit,
+                                rotation_failed_headline(
+                                    reason,
+                                    claude_limited_model(&active.screen).as_ref(),
+                                    &self.switch_misses.borrow(),
+                                ),
+                            )));
+                        }
                     }
                 }
             }
@@ -3234,9 +3249,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         transcript_failure_id: Option<&str>,
         active_conversation: Option<&Path>,
         failures: &mut FailureReader,
-    ) -> Result<bool, String> {
+    ) -> Result<RotationOutcome, String> {
         let mut queue: VecDeque<RotationEffect> = initial_effects.into();
-        let mut swapped = false;
+        let mut outcome = RotationOutcome::Exhausted;
 
         while let Some(effect) = queue.pop_front() {
             match effect {
@@ -3461,7 +3476,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                                 && check_view.account_copy.is_none()
                                 && check_view.approval.is_none()
                                 && !shows_draft(to_vt_provider(active.provider), &active.screen)
-                                && (check_view.at_empty_prompt || !router.has_draft())
+                                && !router.has_draft()
                                 && failures
                                     .read_fresh_usage_limit(active.last_output)
                                     .is_some_and(|failure| failure.id == expected_id)
@@ -3472,6 +3487,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         .map(|wm| !stage::watermark_unchanged(wm).unwrap_or(true))
                         .unwrap_or(false);
                     let quota_renewed = false;
+                    if !still_limited || transcript_advanced || quota_renewed {
+                        outcome = RotationOutcome::Withdrew;
+                    }
 
                     let (next, _) = rotation.step(RotationInput::OriginalCheckResult {
                         now_secs: now_secs(),
@@ -3614,12 +3632,14 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         cb(&receipt);
                     }
                     handoff_receipts.push(receipt);
-                    swapped = true;
+                    outcome = RotationOutcome::Swapped;
                 }
             }
         }
 
-        if swapped && let Some(blocked) = &active.blocked_handoff {
+        if matches!(outcome, RotationOutcome::Swapped)
+            && let Some(blocked) = &active.blocked_handoff
+        {
             emit_osc_force(
                 host_out,
                 ProgramStatus::Blocked,
@@ -3627,7 +3647,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 last_osc_status,
             )?;
         }
-        Ok(swapped)
+        Ok(outcome)
     }
 
     fn acquire(&self, req: AcquireLeaseRequest) -> Result<Option<vapor_proto::Lease>, String> {
@@ -4506,6 +4526,14 @@ fn parse_provider_failure(provider: ProviderKind, tail: &str) -> Option<TurnFail
         ProviderKind::Codex => codex_turn_failure(tail),
         ProviderKind::Antigravity => antigravity_turn_failure(tail),
     }
+}
+
+/// Outcome of driving one rotation walk to completion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RotationOutcome {
+    Swapped,
+    Withdrew,
+    Exhausted,
 }
 
 /// Reads the latest failed turn from the conversation the active client is writing.

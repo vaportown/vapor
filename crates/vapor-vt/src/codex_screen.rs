@@ -311,11 +311,7 @@ pub(crate) fn shows_draft(lines: &[String]) -> bool {
     if let Some((left, right)) = split_side_panes(lines) {
         let (l_read, r_read) = (read_pane(&left), read_pane(&right));
         let (l_draft, r_draft) = (shows_draft_pane(&left), shows_draft_pane(&right));
-        if l_read != Reading::Unknown || r_read != Reading::Unknown || l_draft || r_draft {
-            return l_read != Reading::Working
-                && r_read != Reading::Working
-                && (l_draft || r_draft);
-        }
+        return l_read != Reading::Working && r_read != Reading::Working && (l_draft || r_draft);
     }
     shows_draft_pane(lines)
 }
@@ -747,25 +743,23 @@ pub(crate) fn read(lines: &[String]) -> Reading {
     if let Some((left, right)) = split_side_panes(lines) {
         let (l_read, r_read) = (read_pane(&left), read_pane(&right));
         let (l_draft, r_draft) = (shows_draft_pane(&left), shows_draft_pane(&right));
-        if l_read != Reading::Unknown || r_read != Reading::Unknown || l_draft || r_draft {
-            if l_read == Reading::Working || r_read == Reading::Working {
-                return Reading::Working;
-            }
-            if l_draft || r_draft {
-                return Reading::Unknown;
-            }
-            if l_read == Reading::UsageLimit || r_read == Reading::UsageLimit {
-                return Reading::UsageLimit;
-            }
-            if l_read == Reading::Idle
-                && main_holds_focus(&left, &right)
-                && (r_read == Reading::Idle
-                    || editor(&right).is_some_and(|e| e.empty && !dialog_above(&right, e.row)))
-            {
-                return Reading::Idle;
-            }
+        if l_read == Reading::Working || r_read == Reading::Working {
+            return Reading::Working;
+        }
+        if l_draft || r_draft {
             return Reading::Unknown;
         }
+        if l_read == Reading::UsageLimit || r_read == Reading::UsageLimit {
+            return Reading::UsageLimit;
+        }
+        if l_read == Reading::Idle
+            && main_holds_focus(&left, &right)
+            && (r_read == Reading::Idle
+                || editor(&right).is_some_and(|e| e.empty && !dialog_above(&right, e.row)))
+        {
+            return Reading::Idle;
+        }
+        return Reading::Unknown;
     }
     read_pane(lines)
 }
@@ -1423,5 +1417,21 @@ mod tests {
             read(&join_side_by_side(&left_idle, &right_with_dialog, 72)),
             Reading::Unknown
         );
+
+        // Verified split screen where both panes read `Unknown` with empty editors must not fall
+        // through to single-pane parsing and mistake the `│›` separator for a typed draft.
+        let left_dialog_empty = [
+            "Approve command?",
+            "› 1. Yes",
+            "  2. No",
+            "» Ask Codex to do anything",
+            "",
+            "  GPT-6.2-Astra ultra · ~/src/vapor · Main [default]",
+            "  · for agents · ? for shortcuts · ⌃/ for side",
+        ];
+        let right_no_footer_empty = ["", "", "", "›", "", "", ""];
+        let split_both_unknown = join_side_by_side(&left_dialog_empty, &right_no_footer_empty, 72);
+        assert_eq!(read(&split_both_unknown), Reading::Unknown);
+        assert!(!shows_draft(&split_both_unknown));
     }
 }
