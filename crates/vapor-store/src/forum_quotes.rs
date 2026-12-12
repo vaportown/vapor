@@ -93,7 +93,7 @@ fn request_digest(host: &str, id: &str) -> String {
     format!("{:x}", hash.finalize())
 }
 
-pub(super) fn valid_project(project: &str) -> bool {
+pub(crate) fn valid_project(project: &str) -> bool {
     !project.trim().is_empty()
         && project != "*"
         && project.len() <= 1024
@@ -481,6 +481,102 @@ pub(super) mod tests {
             end_utf8: start + "café".len() as u32,
             comment: "Second mention".into(),
         }
+    }
+
+    #[test]
+    fn field_claim_rechecks_each_saved_quote_even_when_both_quote_the_same_occurrence() {
+        use vapor_proto::field_memory::*;
+        let dir =
+            std::env::temp_dir().join(format!("vapor-field-quote-lineage-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("field.db");
+        let db = VaporStore::open(&path, "desk").unwrap();
+        let first = fixture(&db);
+        let second = QuoteSelection {
+            request_id: format!("{:032x}", 2),
+            ..first.clone()
+        };
+        for quote in [&first, &second] {
+            assert_eq!(db.save_forum_quote(quote).unwrap(), QuoteWrite::Saved);
+        }
+        let save = |name: &str, body: MemoryBody| {
+            let write = MemoryWrite {
+                project: "books".into(),
+                scope: "annotations".into(),
+                operation_id: name.replace('/', "-"),
+                reference: name.into(),
+                expected_revision: 0,
+                reported_at: None,
+                effective_at: Some(1),
+                body,
+            };
+            assert!(matches!(
+                db.write_field_memory("desk", None, &write, || 2, &|_| Ok(true))
+                    .unwrap(),
+                MemoryWriteResult::Saved { .. }
+            ));
+        };
+        for (name, quote) in [("observation/a", &first), ("observation/b", &second)] {
+            save(
+                name,
+                MemoryBody::Observation {
+                    text: "I marked the passage".into(),
+                    source: MemorySource::Quote {
+                        request_id: quote.request_id.clone(),
+                    },
+                },
+            );
+        }
+        save(
+            "claim/reading",
+            MemoryBody::Claim {
+                proposition: "passage".into(),
+                statement: "Both notes cite the second mention".into(),
+                evidence: ["observation/a#r1", "observation/b#r1"]
+                    .map(|observation| MemoryEdge {
+                        observation: observation.into(),
+                        relation: Relation::Supports,
+                    })
+                    .into(),
+            },
+        );
+        let read = |store: &VaporStore, reference: &str| {
+            store
+                .read_field_memory(
+                    "desk",
+                    None,
+                    &MemoryRead {
+                        project: "books".into(),
+                        reference: reference.into(),
+                        known_through: None,
+                        effective_at: None,
+                        purpose: None,
+                    },
+                    || 4,
+                    &|_| Ok(true),
+                )
+                .unwrap()
+        };
+        let witnesses = read(&db, "claim/reading").unwrap().witnesses;
+        assert_eq!(
+            witnesses,
+            [format!(
+                "post/{}#{}:{}-{}",
+                first.post_id, first.source_revision, first.start_utf8, first.end_utf8
+            )]
+        );
+        assert!(db.forget_forum_quote("desk", &first.request_id).unwrap());
+        assert!(read(&db, "claim/reading").is_none());
+        drop(db);
+        let reopened = VaporStore::open(&path, "desk").unwrap();
+        assert!(read(&reopened, "claim/reading#r1").is_none());
+        assert!(read(&reopened, "observation/a#r1").is_none());
+        assert_eq!(
+            read(&reopened, "observation/b#r1").unwrap().witnesses,
+            witnesses
+        );
+        drop(reopened);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -231,6 +231,20 @@ fn wake_readers(state: &DaemonState, db: &VaporStore) {
     }
 }
 
+// Dispositions are durable. Notify the scheduler only for a Mission mailbox
+// that can have become ready, including when its deadline fired after restart.
+fn note_mailbox_disposition(state: &DaemonState, response: &Value) {
+    let notification = &response["notification"];
+    if notification["refs"]["mission"].is_string()
+        && matches!(
+            notification["resolution"]["reason"].as_str(),
+            Some("answered" | "expired")
+        )
+    {
+        state.mission_wake().notify_one();
+    }
+}
+
 /// One clock tick at `at`: every record whose expiry, snooze end, or reminder has
 /// come takes its step. Returns how many changed.
 pub(crate) fn tick(state: &DaemonState, at: Timestamp) -> Result<usize, String> {
@@ -241,7 +255,8 @@ pub(crate) fn tick(state: &DaemonState, at: Timestamp) -> Result<usize, String> 
             now: at,
             ..write(state, None, "", Trust::Internal)
         };
-        if let Ok(Some(_)) = db.notification_step(w, &id, &Step::Due)? {
+        if let Ok(Some(response)) = db.notification_step(w, &id, &Step::Due)? {
+            note_mailbox_disposition(state, &response);
             changed += 1;
         }
     }
@@ -490,6 +505,10 @@ async fn list(State(state): State<DaemonState>, RawQuery(raw): RawQuery) -> Resp
     };
     for (key, value) in pairs {
         match key {
+            "mailbox_for" if value == "mac" => query.mac_mailbox = true,
+            "before" if vapor_notify::form::record_id(value) => {
+                query.before = Some(value.to_owned())
+            }
             "all" if matches!(value, "" | "1" | "true") => query.all = true,
             "count_only" if matches!(value, "" | "1" | "true") => count_only = true,
             "session" if !value.is_empty() && value.len() <= 256 => {
@@ -508,13 +527,35 @@ async fn list(State(state): State<DaemonState>, RawQuery(raw): RawQuery) -> Resp
             }
         }
     }
+    if (query.before.is_some() && !query.mac_mailbox)
+        || (query.mac_mailbox
+            && (query.all || count_only || query.limit > vapor_notify::form::LIST_LIMIT))
+    {
+        return bad_request(
+            "mailbox pages use a limit of 1 to 32 with an optional previous notification",
+        )
+        .into_response();
+    }
     on_pool(state, move |_, db| {
         let count = db.needs_you_count().map_err(unavailable)?;
         if count_only {
             return Ok(json!({ "needs_you": count }));
         }
-        let rows = db.notifications(&query).map_err(unavailable)?;
+        // Fetch one extra eligible row to determine whether another page exists.
+        let page_size = query.limit;
+        if query.mac_mailbox {
+            query.limit += 1;
+        }
+        let mut rows = db.notifications(&query).map_err(unavailable)?;
+        let has_more = rows.len() > page_size;
+        rows.truncate(page_size);
         let views: Vec<_> = rows.iter().map(NotificationRow::view).collect();
+        if query.mac_mailbox {
+            let next_before = rows.last().filter(|_| has_more).map(|row| &row.id);
+            return Ok(
+                json!({ "notifications": views, "needs_you": count, "next_before": next_before }),
+            );
+        }
         Ok(json!({ "notifications": views, "needs_you": count }))
     })
     .await
@@ -935,6 +976,9 @@ pub(crate) async fn change(
         wake_readers(state, db);
         match done {
             Ok(Some(receipt)) => {
+                if row.life.resolution.is_none() {
+                    note_mailbox_disposition(state, &receipt.response);
+                }
                 if let Some(action) = &answered
                     && receipt.applied
                 {

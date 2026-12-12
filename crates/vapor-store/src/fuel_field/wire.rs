@@ -96,12 +96,12 @@ pub fn reply(
         Operation::Search => {
             let input: FieldFuelSearch = decode(&request, REQUEST)?;
             let output: FieldFuelPage = decode(&reply, REPLY)?;
-            let mut seen = std::collections::HashSet::new();
-            let valid = output.items.len() <= 8
+            let term = input.normalized_term();
+            let valid = output.items.len() <= super::PAGE
                 && output
                     .next_before
                     .is_none_or(|n| n > 0 && input.before.is_none_or(|old| n < old))
-                && output.items.iter().all(|item| {
+                && output.items.iter().enumerate().all(|(index, item)| {
                     let sel = &item.selection;
                     sel.source.host_id == input.host_id
                         && sel.source.project == input.project
@@ -111,9 +111,12 @@ pub fn reply(
                                     && field.id == *origin
                             })
                         })
-                        && seen.insert(&sel.request_id)
+                        && !output.items[..index]
+                            .iter()
+                            .any(|prior| prior.selection.request_id == sel.request_id)
                         && sel.valid()
                         && point(sel, &item.mark, item.end_secs)
+                        && item.matches_term(&term).unwrap_or(false)
                 });
             checked(output, valid)
         }
@@ -195,6 +198,45 @@ mod tests {
             assert!(page(&changed, vec![item.clone()]).is_err());
         }
     }
+    #[test]
+    fn search_rows_must_match_the_requested_comment_or_amount() {
+        let (mut item, preview) = fixture();
+        item["mark"] = preview["mark"].clone();
+        item["end_secs"] = preview["end_secs"].clone();
+        let page = wire(&json!({"items":[item],"next_before":null}));
+        let search = |term: &str| {
+            let query = json!({"host_id":"studio","project":"research","q":term});
+            reply(Operation::Search, wire(&query), page.clone())
+        };
+        for term in ["", " LOCAL ", "0.455000 FUEL"] {
+            assert!(search(term).is_ok());
+        }
+        assert!(search("other note").is_err());
+        assert!(search("1.455000").is_err());
+    }
+
+    #[test]
+    fn a_search_row_rejects_surplus_and_duplicate_fields() {
+        let (mut item, preview) = fixture();
+        item["mark"] = preview["mark"].clone();
+        item["end_secs"] = preview["end_secs"].clone();
+        let query = wire(&json!({"host_id":"studio","project":"research"}));
+        let admit = |row: String| {
+            let page = format!(r#"{{"items":[{row}]}}"#);
+            reply(Operation::Search, query.clone(), page.into_bytes())
+        };
+        let row = item.to_string();
+        assert!(admit(row.clone()).is_ok());
+        for extra in [
+            r#""comment":"duplicate""#,
+            r#""end_secs":200"#,
+            r#""private_unapproved_key":"private_value""#,
+        ] {
+            let changed = row.replacen('{', &format!("{{{extra},"), 1);
+            assert_eq!(admit(changed).unwrap_err(), "Field request unavailable");
+        }
+    }
+
     #[test]
     fn operation_shapes_cannot_cross_and_do_not_echo_untrusted_fields() {
         let (request, _) = fixture();

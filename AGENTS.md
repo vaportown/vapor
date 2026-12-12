@@ -45,7 +45,7 @@ All coding and writing agents must read and obey synced [`WRITING.md`](WRITING.m
 
 | Crate / directory | Required verification | Explicitly out of scope |
 | :--- | :--- | :--- |
-| **`vapor-core`** | Rust newtypes + **`proptest` PBT** + **`vapor-sim` DST** + **TLA+** (when changing `InPlaceRotation` / `PoolLease` protocol) + **Lean 4** (only when changing `usage::rank` or lease conservation laws) | None |
+| **`vapor-core`** | Rust newtypes + **`proptest` PBT** + **`vapor-sim` DST** + **TLA+** (when changing `InPlaceRotation` / `PoolLease` protocol) + **Lean 4** (`proofs/check.sh`: kernel axiom audit + differential `proptest` parity against `vapor-proofs-oracle` when changing `ranking.rs` or `lease.rs`) | None |
 | **`vapor-vt`** | Rust types + **`proptest` PBT** (arbitrary byte-chunk invariance) + **Kani** (bounded memory, index, and panic freedom on untrusted terminal bytes) | TLA+, Lean 4 |
 | **`vapor-app-core`** | Presenter, slot-advice, worktree folding, and QuickJS-NG TypeScript lens tests + UniFFI C-ABI checks | Lean 4, Kani |
 | **`vapor-store`** | SQLite WAL, FTS5, vector index, Ed25519 `.vpkg` bundle verification, and outbox/sync unit tests | Lean 4, Kani |
@@ -64,9 +64,14 @@ All coding and writing agents must read and obey synced [`WRITING.md`](WRITING.m
 
 **Anneal** ([`google/anneal`](https://github.com/google/anneal)), evaluated on 2026-12-09 at `anneal-v0.2.0-alpha.16`. Not adopted in any Vapor repository. Do not add Anneal jobs, specs, or proof modules until the revisit conditions below hold.
 
-- **What it would offer.** Anneal proves properties of the compiled MIR of Rust functions against Lean 4 specifications. That would close one gap in this matrix: the Lean 4 models in `proofs/` restate `ranking.rs` and `lease.rs` by hand, and nothing checks that the Rust matches them.
+- **What it would offer.** Anneal proves properties of the compiled MIR of Rust functions against Lean 4 specifications. Today, `proofs/check.sh` tests `proofs/` against `ranking.rs` and `lease.rs` empirically with differential `proptest` runs over `vapor-proofs-oracle`. Anneal would replace that empirical bridge with universal proofs on the compiled Rust.
 - **Why not today.** Its main target is `unsafe` code, and these crates contain none. Profile v1 admits only scalars and fieldless enums (no structs, references, `String`, `Vec`, `Option`, or floats), and experimental Profile v2 does not admit `String`, so every ranking and lease entry point is refused: each takes a reference to a struct with `String` fields (the `vapor-proto` record types, or `PoolLedger`). Whole-crate checks refuse crates with normal dependencies (`vapor-core` depends on `serde`). It runs only on `x86_64-unknown-linux-gnu` from a Nix-built pinned toolchain, and its authors state that alpha results are not a production guarantee. It checks sequential functions, so it does not replace TLA+, DST, PBT, or Kani.
 - **Revisit when** Anneal reaches its Stage 1 milestone ([`google/anneal#27`](https://github.com/google/anneal/issues/27)), admits `String` and references to structs that hold it, and verifies selected functions in crates with ordinary Cargo dependencies. The first target then is replacing the hand-written Lean models of `rank_key` and lease conservation with proofs about the Rust itself, in a path-gated Linux CI job.
+
+**Dafny** ([`dafny-lang/dafny`](https://github.com/dafny-lang/dafny)), evaluated on 2026-12-11. Not adopted in any Vapor repository. Do not add `.dfy` modules or a `.NET` and Z3 job.
+
+- **What it would offer.** SMT-backed `requires` and `ensures` contracts discharge sequential proof search through Boogie and Z3 without manual tactic scripts. Its built-in `dafny audit` command also flags axiom escape hatches.
+- **Why not today.** Code from `dafny translate rs` pulls in `dafny-runtime` wrappers and non-idiomatic types. Those wrappers conflict with near-zero-dependency builds in `vapor-proto` and `vapor-core` and with UniFFI in `vapor-app-core`. Used as a sidecar model beside handwritten Rust, Dafny keeps the restatement gap while adding `.NET`, Z3, and SMT quantifier timeouts. Vapor's Lean 4 modules skip Mathlib, compile a native differential oracle (`vapor-proofs-oracle`), and enforce kernel-only axioms in `VaporProofs/Audit.lean` (`proofs/check.sh`). Concurrency, crash recovery, and byte safety belong in TLA+, `vapor-sim`, and Kani.
 
 ---
 
@@ -86,7 +91,7 @@ The workspace is structured with explicit crate boundaries so parallel agents ca
 - `cargo test --workspace` does not run ignored tests, and the slow tests the timed CI run leaves out are ignored (or in the PTY harness's `LONG_RUN` list). After touching the daemon's plugins, probes, auto-claim, Rex client or HTTP API, PTY rotation, or the program engine, also run `bash scripts/long-tests.sh`, which runs every one of them. `scripts/verify-repo.sh` fails on an ignored test that no CI step runs, unless `scripts/check-ignored-tests.py` names it as run by hand, with its reason.
 - A budget in `budgets.json` that names a `"crate"` is for a crate the timed workspace run leaves out (`vapor-view-peers`). `scripts/verify-repo.sh` fails if such a crate is not a workspace member, is named by two budgets, or is not tested by a `cargo test` command in its runner's script, and if `scripts/check-budgets.sh` leaves out any crate that no budget names.
 - When touching `specs/` or `InPlaceRotation` transitions, also run `bash specs/check.sh`.
-- When touching `proofs/` or ranking and lease math, also run `cd proofs && lake build` (zero `sorry`).
+- When touching `proofs/` or ranking and lease math, also run `bash proofs/check.sh` (kernel-only axiom audit plus differential `proptest` parity against `vapor-core`).
 - When touching `vapor-vt`, also run `cargo kani -p vapor-vt` when `kani` is available.
 
 ---

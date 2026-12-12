@@ -20,6 +20,7 @@ fn route(args: &[String]) -> Option<(Operation, &'static str)> {
     })
 }
 
+// spec[impl fuel.cli.machine-readable]
 pub(crate) async fn run(args: &[String]) -> Result<i32, String> {
     let (op, path) = route(args)
         .ok_or("usage: vapor field fuel-marks (prepare|save|status|search|forget) --stdin")?;
