@@ -258,6 +258,37 @@ pub fn command_file_in(dir: &std::path::Path, name: &str) -> Option<bool> {
     result
 }
 
+/// File identity and change times for comparing two observations of a program.
+/// Package managers can preserve the size and modification time of a replacement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ProgramVersion {
+    device: u64,
+    inode: u64,
+    length: u64,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+
+/// Returns no version for a non-executable or an unsupported filesystem interface.
+pub fn program_version(metadata: &Metadata) -> Option<ProgramVersion> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        (metadata.is_file() && is_executable(metadata) == Some(true)).then(|| ProgramVersion {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            length: metadata.len(),
+            modified: (metadata.mtime(), metadata.mtime_nsec()),
+            changed: (metadata.ctime(), metadata.ctime_nsec()),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = metadata;
+        None
+    }
+}
+
 /// Whether the file `metadata` describes may be run as a program by someone. `None` where
 /// this platform has no such mark on a file.
 pub fn is_executable(metadata: &Metadata) -> Option<bool> {
@@ -709,6 +740,18 @@ fn watch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn program_version_requires_an_executable_file() {
+        let program = std::env::current_exe().unwrap();
+        let version = program_version(&program.metadata().unwrap());
+        assert_eq!(version.is_some(), cfg!(unix));
+        assert_eq!(version, program_version(&program.metadata().unwrap()));
+        assert_eq!(
+            program_version(&program.parent().unwrap().metadata().unwrap()),
+            None
+        );
+    }
 
     #[test]
     fn the_thread_cpu_clock_reads_and_never_goes_back() {

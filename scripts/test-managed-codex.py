@@ -214,7 +214,10 @@ if 'app-server' in sys.argv:
             if (h/'serverRequest').exists():print(json.dumps({'id':m['id'],'method':'approval/request'}),flush=True);continue
             def model(n):return {'model':f'gpt-{n}-astra','supportedReasoningEfforts':[{'reasoningEffort':'ultra'}]}
             value={'data':[model(13)] if second else [model(12),dict(model(99),hidden=True)],'nextCursor':None if second and not (h/'endless').exists() else 'second'}
-            if (h/'badHidden').exists():value['data'].append(dict(model(100),hidden='true'))
+            if (h/'badHidden').exists():
+                value['data'].append(dict(model(100),hidden='true'))
+                value['data'].append(dict(model(101),model=None,id='gpt-101-astra'))
+                value['data'].append(dict(model(102),hidden=None))
         else:raise AssertionError(method)
         reply=json.dumps({'id':m['id'],'result':value})
         if method=='account/read' and ((count==1 and (h/'lateStartup').exists()) or (finalRead and (h/'trailingUpdate').exists())):

@@ -306,6 +306,7 @@ pub(crate) fn mission_models(
     let before = identity(&mut client)?;
     let mut models = Vec::new();
     let mut cursor = None::<String>;
+    let mut seen = std::collections::BTreeSet::new();
     for _ in 0..8 {
         let page = client.call(
             "model/list",
@@ -316,13 +317,15 @@ pub(crate) fn mission_models(
             .as_array()
             .filter(|rows| rows.len() <= 100)
             .ok_or("Invalid Codex model page")?;
-        models.extend(rows.iter().filter(|row| row["hidden"] != true).cloned());
+        models.extend(rows.iter().cloned());
         match &page["nextCursor"] {
             Value::Null => {
                 verify_account_stable(&before, &identity(&mut client)?)?;
                 return Ok(models);
             }
-            Value::String(s) if !s.is_empty() && s.len() <= 256 => cursor = Some(s.clone()),
+            Value::String(s) if !s.is_empty() && s.len() <= 256 && seen.insert(s.clone()) => {
+                cursor = Some(s.clone())
+            }
             _ => return Err("Invalid Codex model cursor".into()),
         }
     }

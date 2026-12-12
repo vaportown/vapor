@@ -676,6 +676,7 @@ async function catalogClient(options, bound, until, collect) {
 
 async function readModels(client, until) {
   const models = [];
+  const seen = new Set();
   let cursor = null;
   for (let i = 0; i < 8; i++) {
     if (Date.now() >= until) denied("unavailable");
@@ -683,14 +684,15 @@ async function readModels(client, until) {
     if (!Array.isArray(page?.data) || page.data.length > 100) denied("unavailable");
     for (const model of page.data) {
       if (model?.hidden !== undefined && model.hidden !== false) continue;
-      const id = model?.model ?? model?.id;
+      const id = model?.model === undefined ? model?.id : model.model;
       if (typeof id !== "string" || id.length > 160 || !Array.isArray(model?.supportedReasoningEfforts)) continue;
       models.push({ model: id, supportedReasoningEfforts: model.supportedReasoningEfforts.slice(0, 16).map(e => ({
         reasoningEffort: typeof e?.reasoningEffort === "string" ? e.reasoningEffort.slice(0, 16) : null,
       })) });
     }
     if (page.nextCursor == null) return models;
-    if (typeof page.nextCursor !== "string" || !page.nextCursor || page.nextCursor.length > 256) denied("unavailable");
+    if (typeof page.nextCursor !== "string" || !page.nextCursor || Buffer.byteLength(page.nextCursor) > 256 || seen.has(page.nextCursor)) denied("unavailable");
+    seen.add(page.nextCursor);
     cursor = page.nextCursor;
   }
   denied("unavailable");
