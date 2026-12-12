@@ -192,6 +192,7 @@ const EFFORTS: [&str; 13] = [
     "medium",
     "high",
     "xhigh",
+    "persistent",
     "max",
     "ultra",
     "default",

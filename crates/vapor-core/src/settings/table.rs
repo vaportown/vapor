@@ -150,8 +150,8 @@ pub const EFFORTS: &[&str] = &[
     "medium",
     "high",
     "xhigh",
-    "max",
     "persistent",
+    "max",
 ];
 /// Ultra mode sizes, narrowest first.
 pub const SIZES: &[&str] = &["small", "medium", "large"];

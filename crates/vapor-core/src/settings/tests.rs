@@ -339,7 +339,7 @@ fn problems_are_reported_as_data_and_the_value_is_ignored() {
             wrong(
                 Layer::Global,
                 "/route/effort",
-                "one of minimal, low, medium, high, xhigh, max, persistent",
+                "one of minimal, low, medium, high, xhigh, persistent, max",
             ),
             Problem {
                 layer: Layer::Global,

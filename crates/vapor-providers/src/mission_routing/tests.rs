@@ -427,13 +427,52 @@ fn model_route_from_the_seeded_definition_matches_the_file_for_every_work_class(
 }
 
 #[test]
-fn codex_prefers_persistent_effort_over_max() {
+fn codex_astra_defaults_to_persistent_while_effort_order_keeps_max_and_ultra_above() {
     assert_eq!(
-        highest(["low", "medium", "high", "xhigh", "max", "persistent"].iter()),
-        Some("persistent")
+        highest(
+            [
+                "low",
+                "medium",
+                "high",
+                "xhigh",
+                "persistent",
+                "max",
+                "ultra"
+            ]
+            .iter()
+        ),
+        Some("ultra")
     );
     assert_eq!(
-        highest(["low", "medium", "high", "xhigh", "max"].iter()),
+        highest(["low", "medium", "high", "xhigh", "persistent", "max"].iter()),
         Some("max")
     );
+    let rows = vec![
+        serde_json::json!({
+            "model": "gpt-6.3-astra",
+            "supportedReasoningEfforts": [
+                {"reasoningEffort": "low"},
+                {"reasoningEffort": "medium"},
+                {"reasoningEffort": "high"},
+                {"reasoningEffort": "xhigh"},
+                {"reasoningEffort": "persistent"},
+                {"reasoningEffort": "max"},
+                {"reasoningEffort": "ultra"},
+            ]
+        }),
+        serde_json::json!({
+            "model": "gpt-6.2-sol",
+            "supportedReasoningEfforts": [
+                {"reasoningEffort": "low"},
+                {"reasoningEffort": "persistent"},
+                {"reasoningEffort": "max"},
+            ]
+        }),
+    ];
+    let offers = codex_offers(&rows);
+    assert_eq!(offers.len(), 2);
+    assert_eq!(offers[0].model, "gpt-6.3-astra");
+    assert_eq!(offers[0].effort, "persistent");
+    assert_eq!(offers[1].model, "gpt-6.2-sol");
+    assert_eq!(offers[1].effort, "max");
 }
