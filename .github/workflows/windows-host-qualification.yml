@@ -31,14 +31,29 @@ jobs:
       - name: Skip -O2 workspace crate codegen for fast Windows smoke builds
         shell: pwsh
         run: |
-          $dir = Join-Path $env:USERPROFILE ".cargo"
+          $dir = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE ".cargo" }
           New-Item -ItemType Directory -Force -Path $dir | Out-Null
-          $crates = @('vapor-vt', 'vapor-core', 'vapor-tui', 'vapor-store', 'vapor-sim', 'vapor-kernel', 'vapor-device', 'vapor-providers', 'vapor-search')
-          $lines = @("") + (foreach ($c in $crates) {
-            "[profile.dev.package.$c]"
-            "opt-level = 0"
-          })
-          Add-Content -Path (Join-Path $dir "config.toml") -Value ($lines -join "`n")
+          Add-Content -Path (Join-Path $dir "config.toml") -Value @'
+
+          [profile.dev.package.vapor-vt]
+          opt-level = 0
+          [profile.dev.package.vapor-core]
+          opt-level = 0
+          [profile.dev.package.vapor-tui]
+          opt-level = 0
+          [profile.dev.package.vapor-store]
+          opt-level = 0
+          [profile.dev.package.vapor-sim]
+          opt-level = 0
+          [profile.dev.package.vapor-kernel]
+          opt-level = 0
+          [profile.dev.package.vapor-device]
+          opt-level = 0
+          [profile.dev.package.vapor-providers]
+          opt-level = 0
+          [profile.dev.package.vapor-search]
+          opt-level = 0
+          '@
       - name: Test the production routing and wire crates
         run: cargo test --locked -p vapor-core -p vapor-proto --lib
       - name: Test provider enrollment and private login requirements
