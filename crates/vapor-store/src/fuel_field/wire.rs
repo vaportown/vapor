@@ -6,7 +6,11 @@ use super::{
     FieldFuelKey, FieldFuelPage, FieldFuelSearch, FieldFuelSelection, FieldFuelState,
     FieldFuelStatus, FuelPreview, SaveFieldFuel,
 };
-use serde::{Serialize, de::DeserializeOwned};
+use serde::{
+    Deserializer, Serialize,
+    de::{DeserializeOwned, MapAccess, Visitor, value::MapAccessDeserializer},
+};
+use std::marker::PhantomData;
 use vapor_proto::fuel_views::{FuelMark, FuelSeries, FuelWindow};
 use vapor_proto::session_views::opaque_id;
 
@@ -19,11 +23,32 @@ pub enum Operation {
     Forget,
 }
 
+// The Field wire format names every field. Serde also accepts positional arrays
+// for a derived struct unless its input is restricted to a map.
+struct Object<T>(PhantomData<T>);
+
+impl<'de, T: DeserializeOwned> Visitor<'de> for Object<T> {
+    type Value = T;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a Field object")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, fields: A) -> Result<T, A::Error> {
+        T::deserialize(MapAccessDeserializer::new(fields))
+    }
+}
+
 fn decode<T: DeserializeOwned>(bytes: &[u8], limit: usize) -> Result<T, &'static str> {
     if bytes.len() > limit {
         return Err("Field request unavailable");
     }
-    serde_json::from_slice(bytes).map_err(|_| "Field request unavailable")
+    let mut json = serde_json::Deserializer::from_slice(bytes);
+    let value = json
+        .deserialize_map(Object(PhantomData))
+        .map_err(|_| "Field request unavailable")?;
+    json.end().map_err(|_| "Field request unavailable")?;
+    Ok(value)
 }
 
 fn checked<T: Serialize>(value: T, valid: bool) -> Result<Vec<u8>, &'static str> {
@@ -154,6 +179,24 @@ mod tests {
             json!({"request_id":hex,"receipt":format!("p-{hex}"),"mark":mark,"end_secs":200});
         (request, preview)
     }
+    #[test]
+    fn operations_require_named_fields_and_one_complete_json_document() {
+        let key = json!({"host_id":"studio", "request_id":"a".repeat(32)});
+        let pair = wire(&json!(["studio", "a".repeat(32)]));
+        let saved = wire(&json!({"state":"saved"}));
+        let array = wire(&json!(["saved"]));
+        let mut two = saved.clone();
+        two.extend_from_slice(&saved);
+        assert!(request(Operation::Status, pair.clone()).is_err());
+        assert!(reply(Operation::Status, pair, saved.clone()).is_err());
+        assert!(reply(Operation::Status, wire(&key), array).is_err());
+        assert!(reply(Operation::Status, wire(&key), two).is_err());
+        assert_eq!(
+            reply(Operation::Status, wire(&key), saved.clone()).unwrap(),
+            saved
+        );
+    }
+
     #[test]
     fn previews_require_same_request_mark_revision_and_an_admitted_amount() {
         let (request, preview) = fixture();
