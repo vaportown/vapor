@@ -214,15 +214,22 @@ fn extract_text_content(content: &Value) -> Option<String> {
     }
 }
 
-/// Finds the most recently modified regular `.jsonl` rollout file under `<codex_home>/sessions`.
+/// Finds the most recently modified regular `.jsonl` rollout file under `<codex_home>/sessions`,
+/// preferring top-level rollouts over spawned subagent rollouts when both exist.
 pub fn find_latest_rollout(codex_home: &Path) -> Option<PathBuf> {
     let sessions_dir = codex_home.join("sessions");
-    let mut best: Option<(SystemTime, PathBuf)> = None;
-    walk_rollouts(&sessions_dir, 0, &mut best);
-    best.map(|(_, p)| p)
+    let mut best_root: Option<(SystemTime, PathBuf)> = None;
+    let mut best_any: Option<(SystemTime, PathBuf)> = None;
+    walk_rollouts(&sessions_dir, 0, &mut best_root, &mut best_any);
+    best_root.or(best_any).map(|(_, p)| p)
 }
 
-fn walk_rollouts(dir: &Path, depth: usize, best: &mut Option<(SystemTime, PathBuf)>) {
+fn walk_rollouts(
+    dir: &Path,
+    depth: usize,
+    best_root: &mut Option<(SystemTime, PathBuf)>,
+    best_any: &mut Option<(SystemTime, PathBuf)>,
+) {
     if depth > MAX_WALK_DEPTH {
         return;
     }
@@ -239,7 +246,7 @@ fn walk_rollouts(dir: &Path, depth: usize, best: &mut Option<(SystemTime, PathBu
             continue;
         }
         if meta.file_type().is_dir() {
-            walk_rollouts(&path, depth + 1, best);
+            walk_rollouts(&path, depth + 1, best_root, best_any);
             continue;
         }
         if !meta.file_type().is_file() {
@@ -254,16 +261,119 @@ fn walk_rollouts(dir: &Path, depth: usize, best: &mut Option<(SystemTime, PathBu
         }
 
         let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-        let is_newer = match best {
-            None => true,
-            Some((best_time, best_path)) => {
-                modified > *best_time || (modified == *best_time && path > *best_path)
+        let update = |slot: &mut Option<(SystemTime, PathBuf)>| {
+            let is_newer = match slot {
+                None => true,
+                Some((best_time, best_path)) => {
+                    modified > *best_time || (modified == *best_time && path > *best_path)
+                }
+            };
+            if is_newer {
+                *slot = Some((modified, path.clone()));
             }
         };
-        if is_newer {
-            *best = Some((modified, path));
+        update(best_any);
+        if !crate::conversation::is_subagent_codex_rollout(&path) {
+            update(best_root);
         }
     }
+}
+
+/// Builds a Codex handoff bundle, preferring `explicit_rollout` (such as the wrapped child's
+/// verified open root rollout on a managed seat without `config_dir`) before scanning
+/// `source_account.config_dir`.
+pub fn build_handoff_with_rollout(
+    session_id: &SessionId,
+    cwd: &str,
+    source_account: &AccountRecord,
+    target_account: &AccountRecord,
+    screen_tail: &str,
+    handoff_dir: &Path,
+    explicit_rollout: Option<&Path>,
+) -> Result<HandoffBundle, String> {
+    let handoff_id = generate_handoff_id(session_id, &source_account.id, &target_account.id);
+    let handoff_path = handoff_json_path(handoff_dir, &handoff_id);
+
+    let mut watermark = None;
+    let mut staged_transcript_path = None;
+    let mut recent_turns = Vec::new();
+
+    let resolved_rollout = explicit_rollout
+        .filter(|path| path.is_file())
+        .map(Path::to_path_buf)
+        .or_else(|| {
+            source_account
+                .config_dir
+                .as_deref()
+                .filter(|d| !d.is_empty())
+                .and_then(|codex_home| find_latest_rollout(Path::new(codex_home)))
+        });
+
+    if let Some(src_rollout) = resolved_rollout {
+        let wm = capture_watermark(&src_rollout)
+            .map_err(|err| format!("failed to capture Codex rollout watermark: {err}"))?;
+        watermark = Some(wm);
+
+        if let Ok(raw) = fs::read_to_string(&src_rollout) {
+            recent_turns = extract_public_turns(&raw, MAX_RECENT_TURNS);
+        }
+
+        // Only expose/stage native Codex rollout transcript paths when the target is Codex.
+        if target_account.provider == ProviderKind::Codex
+            && let Some(file_name) = src_rollout.file_name()
+        {
+            let staged_dst = handoff_dir
+                .join("staged-transcripts")
+                .join(&handoff_id)
+                .join(file_name);
+            stage_file_atomic(&src_rollout, &staged_dst)
+                .map_err(|err| format!("failed to stage Codex rollout: {err}"))?;
+            staged_transcript_path = Some(staged_dst.to_string_lossy().into_owned());
+        }
+    }
+
+    let active_prompt = recent_turns
+        .iter()
+        .rev()
+        .find(|t| t.role == "user")
+        .map(|t| t.text.clone());
+
+    let extra_note = if let Some(staged) = &staged_transcript_path {
+        Some(format!(
+            "Staged Codex rollout available at {}.",
+            vapor_core::typed_input::quote_path(staged)
+        ))
+    } else if target_account.provider != ProviderKind::Codex {
+        Some(
+            "Cross-provider handoff from Codex: public conversation turns are included in the handoff bundle."
+                .to_string(),
+        )
+    } else {
+        None
+    };
+
+    let continuation_prompt = build_continuation_prompt(cwd, &handoff_path, extra_note.as_deref());
+
+    let bundle = HandoffBundle {
+        handoff_id,
+        session_id: session_id.clone(),
+        cwd: cwd.to_string(),
+        source_provider: source_account.provider,
+        source_account: source_account.id.clone(),
+        target_provider: target_account.provider,
+        target_account: target_account.id.clone(),
+        active_prompt,
+        recent_turns,
+        redacted_screen_tail: screen_tail.to_string(),
+        staged_transcript_path,
+        watermark,
+        continuation_prompt,
+    };
+
+    write_handoff_json(handoff_dir, &bundle)
+        .map_err(|err| format!("failed to write Codex handoff JSON: {err}"))?;
+
+    Ok(bundle)
 }
 
 impl ProviderAdapter for CodexAdapter {
@@ -334,84 +444,15 @@ impl ProviderAdapter for CodexAdapter {
         screen_tail: &str,
         handoff_dir: &Path,
     ) -> Result<HandoffBundle, String> {
-        let handoff_id = generate_handoff_id(session_id, &source_account.id, &target_account.id);
-        let handoff_path = handoff_json_path(handoff_dir, &handoff_id);
-
-        let mut watermark = None;
-        let mut staged_transcript_path = None;
-        let mut recent_turns = Vec::new();
-
-        if let Some(codex_home) = source_account
-            .config_dir
-            .as_deref()
-            .filter(|d| !d.is_empty())
-            && let Some(src_rollout) = find_latest_rollout(Path::new(codex_home))
-        {
-            let wm = capture_watermark(&src_rollout)
-                .map_err(|err| format!("failed to capture Codex rollout watermark: {err}"))?;
-            watermark = Some(wm);
-
-            if let Ok(raw) = fs::read_to_string(&src_rollout) {
-                recent_turns = extract_public_turns(&raw, MAX_RECENT_TURNS);
-            }
-
-            // Only expose/stage native Codex rollout transcript paths when the target is Codex.
-            if target_account.provider == ProviderKind::Codex
-                && let Some(file_name) = src_rollout.file_name()
-            {
-                let staged_dst = handoff_dir
-                    .join("staged-transcripts")
-                    .join(&handoff_id)
-                    .join(file_name);
-                stage_file_atomic(&src_rollout, &staged_dst)
-                    .map_err(|err| format!("failed to stage Codex rollout: {err}"))?;
-                staged_transcript_path = Some(staged_dst.to_string_lossy().into_owned());
-            }
-        }
-
-        let active_prompt = recent_turns
-            .iter()
-            .rev()
-            .find(|t| t.role == "user")
-            .map(|t| t.text.clone());
-
-        let extra_note = if let Some(staged) = &staged_transcript_path {
-            Some(format!(
-                "Staged Codex rollout available at {}.",
-                vapor_core::typed_input::quote_path(staged)
-            ))
-        } else if target_account.provider != ProviderKind::Codex {
-            Some(
-                "Cross-provider handoff from Codex: public conversation turns are included in the handoff bundle."
-                    .to_string(),
-            )
-        } else {
-            None
-        };
-
-        let continuation_prompt =
-            build_continuation_prompt(cwd, &handoff_path, extra_note.as_deref());
-
-        let bundle = HandoffBundle {
-            handoff_id,
-            session_id: session_id.clone(),
-            cwd: cwd.to_string(),
-            source_provider: source_account.provider,
-            source_account: source_account.id.clone(),
-            target_provider: target_account.provider,
-            target_account: target_account.id.clone(),
-            active_prompt,
-            recent_turns,
-            redacted_screen_tail: screen_tail.to_string(),
-            staged_transcript_path,
-            watermark,
-            continuation_prompt,
-        };
-
-        write_handoff_json(handoff_dir, &bundle)
-            .map_err(|err| format!("failed to write Codex handoff JSON: {err}"))?;
-
-        Ok(bundle)
+        build_handoff_with_rollout(
+            session_id,
+            cwd,
+            source_account,
+            target_account,
+            screen_tail,
+            handoff_dir,
+            None,
+        )
     }
 }
 

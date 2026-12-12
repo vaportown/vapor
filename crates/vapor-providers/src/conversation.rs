@@ -52,7 +52,7 @@ pub fn session_conversation(
                 since,
                 &mut found,
             );
-            found.retain(|path| rollout_cwd(path).is_some_and(|dir| same_folder(&dir, cwd)));
+            found.retain(|path| root_rollout_cwd(path).is_some_and(|dir| same_folder(&dir, cwd)));
             found
         }
         ProviderKind::Antigravity => Vec::new(),
@@ -105,8 +105,60 @@ fn collect_changed(
     }
 }
 
-/// The folder a Codex rollout was started in, from its first record.
-fn rollout_cwd(path: &Path) -> Option<String> {
+fn is_codex_subagent_record(record: &serde_json::Value) -> bool {
+    record
+        .get("payload")
+        .and_then(|payload| payload.get("source"))
+        .or_else(|| record.get("source"))
+        .is_some_and(|source| {
+            source.as_str() == Some("subagent")
+                || source.get("subagent").is_some_and(|sub| !sub.is_null())
+        })
+}
+
+/// Whether `path` is a top-level Codex rollout (`session_meta` first record, not a subagent).
+#[must_use]
+pub fn is_root_codex_rollout(path: &Path) -> bool {
+    let Ok(file) = fs::File::open(path) else {
+        return false;
+    };
+    let mut first = String::new();
+    if BufReader::new(file)
+        .take(256 * 1024)
+        .read_line(&mut first)
+        .is_err()
+    {
+        return false;
+    }
+    let Ok(record) = serde_json::from_str::<serde_json::Value>(first.trim()) else {
+        return false;
+    };
+    record.get("type").and_then(serde_json::Value::as_str) == Some("session_meta")
+        && !is_codex_subagent_record(&record)
+}
+
+/// Whether a Codex `.jsonl` rollout has a `session_meta` marking it as a spawned subagent.
+#[must_use]
+pub fn is_subagent_codex_rollout(path: &Path) -> bool {
+    let Ok(file) = fs::File::open(path) else {
+        return false;
+    };
+    let mut first = String::new();
+    if BufReader::new(file)
+        .take(256 * 1024)
+        .read_line(&mut first)
+        .is_err()
+    {
+        return false;
+    }
+    serde_json::from_str::<serde_json::Value>(first.trim())
+        .ok()
+        .is_some_and(|record| is_codex_subagent_record(&record))
+}
+
+/// The folder a top-level Codex rollout was started in, from its first record.
+/// Subagent rollouts share the parent's `cwd` and are excluded.
+fn root_rollout_cwd(path: &Path) -> Option<String> {
     let file = fs::File::open(path).ok()?;
     let mut first = String::new();
     BufReader::new(file)
@@ -114,6 +166,9 @@ fn rollout_cwd(path: &Path) -> Option<String> {
         .read_line(&mut first)
         .ok()?;
     let record: serde_json::Value = serde_json::from_str(first.trim()).ok()?;
+    if is_codex_subagent_record(&record) {
+        return None;
+    }
     record
         .get("payload")
         .and_then(|payload| payload.get("cwd"))
@@ -238,6 +293,36 @@ mod tests {
         assert_eq!(
             session_conversation(ProviderKind::Codex, &home, "/work/app", started),
             None
+        );
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn codex_subagent_rollouts_do_not_hide_the_root_conversation() {
+        let home = temp_dir("codex-subagents");
+        let day = home.join("sessions").join("2026").join("12").join("11");
+        let started = SystemTime::now();
+        let root =
+            day.join("rollout-2026-12-11T00-00-00-01a26313-a47c-7a50-93bb-82c9e20db3df.jsonl");
+        write_at(
+            &root,
+            "{\"type\":\"session_meta\",\"payload\":{\"id\":\"01a26313-a47c-7a50-93bb-82c9e20db3df\",\"cwd\":\"/work/app\",\"source\":\"cli\"}}\n",
+            started,
+        );
+        write_at(
+            &day.join("rollout-2026-12-11T00-01-00-01a2631f-56e2-78d2-8de9-2073c2ff3595.jsonl"),
+            "{\"type\":\"session_meta\",\"payload\":{\"id\":\"01a2631f-56e2-78d2-8de9-2073c2ff3595\",\"cwd\":\"/work/app\",\"source\":{\"subagent\":{\"thread_spawn\":{\"parent_thread_id\":\"01a26313-a47c-7a50-93bb-82c9e20db3df\"}}}}}\n",
+            started,
+        );
+        write_at(
+            &day.join("rollout-2026-12-11T00-02-00-01a26343-1a6c-7323-9d9c-3b900c93f8b1.jsonl"),
+            "{\"type\":\"session_meta\",\"payload\":{\"id\":\"01a26343-1a6c-7323-9d9c-3b900c93f8b1\",\"cwd\":\"/work/app\",\"source\":\"subagent\"}}\n",
+            started,
+        );
+
+        assert_eq!(
+            session_conversation(ProviderKind::Codex, &home, "/work/app", started),
+            Some(root)
         );
         let _ = fs::remove_dir_all(home);
     }
