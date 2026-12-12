@@ -14,6 +14,8 @@ USAGE:
         [--no-primer] [--approvals <auto|review|off>] [args...]
   vapor agy [--session <session-id>] [--no-auto-approve] [--no-auto-continue]
         [--no-primer] [--approvals <auto|review|off>] [args...]
+      Each command starts the client you named. Run `vapor harness ls` to check
+      which harnesses are ready. A running session can switch clients at a usage limit.
       By default a wrapped session answers the client's launch question about working in
       the folder it was started in, and retries a turn that died of a transient API error.
       A Claude conversation resumed on another harness is copied to it when Claude asks,
