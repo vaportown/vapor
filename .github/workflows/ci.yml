@@ -91,7 +91,7 @@ jobs:
           grep -Eq '^specs/((GroupChain|GroupRecovery|Removal|ClockSkew)[^/]*|check\.sh|tla2tools\.py)$' <<< "$DIFF" && echo "tlaheavy=true" >> "$GITHUB_OUTPUT" || echo "tlaheavy=false" >> "$GITHUB_OUTPUT"
           grep -Evq '^docs/|^$' <<< "$DIFF" && echo "code=true" >> "$GITHUB_OUTPUT" || echo "code=false" >> "$GITHUB_OUTPUT"
           grep -Eq '^(specs/|crates/vapor-core/|crates/vapor-store/src/missions|crates/vapord/src/missions|crates/vapor-proto/src/missions|\.github/workflows/ci\.yml)' <<< "$DIFF" && echo "tla=true" >> "$GITHUB_OUTPUT" || echo "tla=false" >> "$GITHUB_OUTPUT"
-          grep -Eq '^(proofs/|crates/vapor-core/|\.github/workflows/ci\.yml)' <<< "$DIFF" && echo "lean=true" >> "$GITHUB_OUTPUT" || echo "lean=false" >> "$GITHUB_OUTPUT"
+          grep -Eq '^(proofs/|crates/vapor-(core|proto)/|Cargo\.(toml|lock)$|\.github/workflows/ci\.yml)' <<< "$DIFF" && echo "lean=true" >> "$GITHUB_OUTPUT" || echo "lean=false" >> "$GITHUB_OUTPUT"
           grep -Eq '^(crates/vapor-vt/|\.github/workflows/ci\.yml)' <<< "$DIFF" && echo "kani=true" >> "$GITHUB_OUTPUT" || echo "kani=false" >> "$GITHUB_OUTPUT"
           grep -Eq '^(specs/tamarin/|\.github/workflows/ci\.yml)' <<< "$DIFF" && echo "tamarin=true" >> "$GITHUB_OUTPUT" || echo "tamarin=false" >> "$GITHUB_OUTPUT"
           grep -Eq '^(crates/(vapor|vapord|vapor-os|vapor-store|vapor-search|vapor-app-core|vapor-runtime|vapor-view|vapor-view-peers)/|Cargo\.(toml|lock)|scripts/(install\.sh|stage-runtime\.sh|test-install[^/]*\.py|test-runtime-footprint\.py|check-view-budgets\.sh|long-tests\.sh)|\.github/workflows/(ci|release)\.yml)' <<< "$DIFF" && echo "macos=true" >> "$GITHUB_OUTPUT" || echo "macos=false" >> "$GITHUB_OUTPUT"
@@ -116,7 +116,7 @@ jobs:
     uses: ./.github/workflows/windows-host-qualification.yml
 
   fast:
-    name: Fast (Linux fmt + clippy + unit + PBT + DST + budgets)
+    name: Fast (Linux fmt + clippy + unit + PBT + DST)
     needs: changes
     if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
@@ -129,6 +129,8 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Ensure system libsqlite3-dev
         run: |
           if ! dpkg -s libsqlite3-dev >/dev/null 2>&1; then
@@ -151,16 +153,81 @@ jobs:
           command: check advisories licenses bans sources
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --exclude vapor-view-peers --exclude vapor-vocab --exclude vapor-client --all-targets -- -D warnings
-      - name: Run workspace tests & enforce performance budgets
-        run: bash scripts/check-budgets.sh
-      - name: Verify Mission recovery and spare-capacity admission
+      - name: Observe logind idle inhibition and process-death cleanup
+        run: |
+          cargo build --locked -p vapor-os --example qualify_keep_awake
+          python3 scripts/test-keep-awake.py target/debug/examples/qualify_keep_awake
+      - name: Run workspace tests & enforce workspace time budget
+        run: bash scripts/check-budgets.sh --dev
+
+  fast-release:
+    name: Fast (Linux release budgets & host qualification)
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: fast-release
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Ensure system libsqlite3-dev
+        run: |
+          if ! dpkg -s libsqlite3-dev >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y --no-install-recommends libsqlite3-dev
+          fi
+      - name: Run release performance, wide DST, and binary size budgets
+        run: bash scripts/check-budgets.sh --release
+      - name: Verify Mission recovery, spare-capacity admission, and packaged file commands
         run: |
           sh scripts/stage-runtime.sh target/release "$RUNNER_TEMP/mission-release"
           bash scripts/stage-trail.sh "$RUNNER_TEMP/mission-release"
-          python3 scripts/test-mission-lifecycle.py "$RUNNER_TEMP/mission-release"
-          python3 scripts/test-mission-shadow-plan.py "$RUNNER_TEMP/mission-release/vapor"
-      - name: Exercise packaged file commands against the local daemon
-        run: python3 scripts/test-local-file-commands.py "$RUNNER_TEMP/mission-release"
+          python3 - "$RUNNER_TEMP/mission-release" <<'PY'
+          from concurrent.futures import ThreadPoolExecutor
+          import os, subprocess, sys
+
+          rel = sys.argv[1]
+          suites = [
+              (["python3", "-u", "scripts/test-mission-lifecycle.py", rel], 240),
+              (["python3", "-u", "scripts/test-mission-shadow-plan.py", f"{rel}/vapor"], 180),
+              (["python3", "-u", "scripts/test-local-file-commands.py", rel], 180),
+          ]
+
+          def run_one(entry):
+              cmd, limit = entry
+              env = {**os.environ, "PYTHONUNBUFFERED": "1"}
+              try:
+                  p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=limit, env=env)
+                  return cmd, p.returncode, p.stdout, False
+              except subprocess.TimeoutExpired as exc:
+                  out = exc.stdout.decode(errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+                  return cmd, 124, out, True
+
+          with ThreadPoolExecutor(max_workers=len(suites)) as pool:
+              results = list(pool.map(run_one, suites))
+
+          failed = []
+          for cmd, code, out, timed_out in results:
+              if out:
+                  sys.stdout.write(out)
+                  if not out.endswith("\n"):
+                      sys.stdout.write("\n")
+              if timed_out:
+                  sys.stderr.write(f"TIMED OUT: {' '.join(cmd)}\n")
+                  failed.append((cmd, code))
+              elif code != 0:
+                  sys.stderr.write(f"FAILED (exit {code}): {' '.join(cmd)}\n")
+                  failed.append((cmd, code))
+          sys.stdout.flush()
+          sys.stderr.flush()
+          if failed:
+              cmd, code = failed[0]
+              raise subprocess.CalledProcessError(code, cmd)
+          PY
 
   local-files:
     name: Qualify local file import
@@ -174,6 +241,8 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Check the local library has no filesystem watcher dependency
         run: |
           cargo tree --locked -p vapor-files --edges normal --prefix none > "$RUNNER_TEMP/file-deps"
@@ -193,6 +262,8 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: |
           cargo test --locked --release -p vapor-store --lib mission_shadow::tests:: -- --nocapture --test-threads=1
 
@@ -284,7 +355,7 @@ jobs:
         run: bash specs/tamarin/check.sh
 
   formal-lean:
-    name: Formal (Lean 4 proofs)
+    name: Formal (Lean 4 proofs & differential oracle)
     needs: changes
     if: needs.changes.outputs.lean == 'true'
     runs-on: ubuntu-latest
@@ -293,6 +364,8 @@ jobs:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
           persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Cache Lean toolchain and build artifacts
         uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         with:
@@ -302,17 +375,13 @@ jobs:
           key: ${{ runner.os }}-lean-${{ hashFiles('proofs/lean-toolchain', 'proofs/lakefile.*') }}
           restore-keys: |
             ${{ runner.os }}-lean-
-      - name: Install elan and verify proofs
+      - name: Install elan, audit axioms, and run differential oracle
         run: |
-          if [ -f proofs/lakefile.toml ] || [ -f proofs/lakefile.lean ]; then
-            if [ ! -x "$HOME/.elan/bin/lake" ]; then
-              curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain stable
-            fi
-            export PATH="$HOME/.elan/bin:$PATH"
-            cd proofs && lake build
-          else
-            echo "proofs/ pending"
+          if [ ! -x "$HOME/.elan/bin/lake" ]; then
+            curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
           fi
+          export PATH="$HOME/.elan/bin:$PATH"
+          bash proofs/check.sh
 
   formal-kani:
     name: Formal (Kani vapor-vt bounds)
@@ -326,6 +395,8 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Cache Kani verifier & CBMC
         uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         with:
@@ -352,14 +423,20 @@ jobs:
     name: macOS Smoke Test
     needs: changes
     if: needs.changes.outputs.macos == 'true'
-    runs-on: macos-latest
+    runs-on: macos-latest # cost-lint: native-surface
     timeout-minutes: 15
+    env:
+      # Keep line-table backtraces while skipping per-binary dsymutil .dSYM packing.
+      CARGO_PROFILE_DEV_SPLIT_DEBUGINFO: unpacked
+      CARGO_PROFILE_TEST_SPLIT_DEBUGINFO: unpacked
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo test --workspace
       - name: Tests left out of the timed run (PTY, daemon API, daemon unit tests)
         run: bash scripts/long-tests.sh pty daemon_api vapord_lib
@@ -382,6 +459,8 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo clippy -p vapor-vocab --all-targets -- -D warnings
       - run: bash scripts/check-vocab.sh
       - name: Check the unpublished program declarations
@@ -395,7 +474,9 @@ jobs:
     if: needs.changes.outputs.client == 'true'
     strategy:
       matrix:
-        os: [ubuntu-latest, macos-15]
+        os:
+          - ubuntu-latest
+          - macos-15 # cost-lint: native-surface
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
@@ -404,6 +485,8 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo clippy -p vapor-client --all-targets --locked -- -D warnings
       - run: bash scripts/check-client.sh
 
@@ -419,6 +502,8 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo clippy -p vapor-view-peers --all-targets -- -D warnings
       - name: Run the WebRTC peer and TURN input tests and enforce their time budget
         run: bash scripts/check-view-peers.sh
@@ -437,7 +522,7 @@ jobs:
   required:
     name: Required
     if: always()
-    needs: [changes, fast, windows, local-files, mission-shadow, formal-tla, formal-tamarin, formal-lean, formal-kani, macos-smoke, view-peers, vocab, client, release]
+    needs: [changes, fast, fast-release, windows, local-files, mission-shadow, formal-tla, formal-tamarin, formal-lean, formal-kani, macos-smoke, view-peers, vocab, client, release]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -446,14 +531,18 @@ jobs:
           CHANGES: ${{ needs.changes.result }}
           CODE: ${{ needs.changes.outputs.code }}
           FAST: ${{ needs.fast.result }}
+          FAST_RELEASE: ${{ needs.fast-release.result }}
           WINDOWS_SCOPE: ${{ needs.changes.outputs.windows }}
           WINDOWS: ${{ needs.windows.result }}
           SCOPED: ${{ needs.local-files.result }} ${{ needs.mission-shadow.result }} ${{ needs.formal-tla.result }} ${{ needs.formal-tamarin.result }} ${{ needs.formal-lean.result }} ${{ needs.formal-kani.result }} ${{ needs.macos-smoke.result }} ${{ needs.view-peers.result }} ${{ needs.vocab.result }} ${{ needs.client.result }} ${{ needs.release.result }}
         run: |
           set -euo pipefail
-          echo "changes=$CHANGES code=$CODE fast=$FAST scoped=$SCOPED"
-          [[ "$CHANGES" == success ]]
-          if [[ "$CODE" == false ]]; then [[ "$FAST" == skipped ]]; else [[ "$FAST" == success ]]; fi
+          echo "changes=$CHANGES code=$CODE fast=$FAST fast_release=$FAST_RELEASE scoped=$SCOPED"
+          [[ "$CHANGES" == success ]] || exit 1
+          case "$CODE/$FAST/$FAST_RELEASE" in
+            true/success/success|false/skipped/skipped) ;;
+            *) echo "Unexpected Fast result: $CODE/$FAST/$FAST_RELEASE"; exit 1 ;;
+          esac
           case "$WINDOWS_SCOPE/$WINDOWS" in
             true/success|false/skipped) ;;
             *) echo "Unexpected Windows result: $WINDOWS_SCOPE/$WINDOWS"; exit 1 ;;

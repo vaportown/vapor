@@ -71,7 +71,9 @@ fn read_regular(path: &Path) -> Result<std::fs::File, String> {
         .map_err(|_| "Cannot open the selected file".into())
 }
 
-pub(super) fn read_protected<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, String> {
+pub(super) fn protected_bytes(
+    path: &Path,
+) -> Result<vapor_os::secrets::Zeroizing<Vec<u8>>, String> {
     let file = read_regular(path)?;
     if !vapor_os::private_file::owned_private_regular(&file).unwrap_or(false) {
         return Err("The Sessions profile must be a private file owned by this user".into());
@@ -83,7 +85,11 @@ pub(super) fn read_protected<T: serde::de::DeserializeOwned>(path: &Path) -> Res
     if bytes.len() > 8192 {
         return Err("Invalid Sessions profile".into());
     }
-    serde_json::from_slice(&bytes).map_err(|_| "Invalid view profile".into())
+    Ok(bytes)
+}
+
+pub(super) fn read_protected<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, String> {
+    serde_json::from_slice(&protected_bytes(path)?).map_err(|_| "Invalid view profile".into())
 }
 
 pub(super) fn read_profile(path: &Path) -> Result<ProfileFile, String> {
@@ -101,14 +107,18 @@ async fn person(op: &str, body: &Value) -> Result<Vec<u8>, String> {
 }
 
 pub(super) async fn person_view_request(path: &str, body: &Value) -> Result<Vec<u8>, String> {
+    let bytes = serde_json::to_vec(body).map_err(|_| "Invalid view request")?;
+    person_view_bytes(path, &bytes).await
+}
+
+pub(super) async fn person_view_bytes(path: &str, bytes: &[u8]) -> Result<Vec<u8>, String> {
     let home = crate::client::local_person_home("View management")?;
     let client = VaporClient::new(DEFAULT_DAEMON_URL, None)?;
-    let bytes = serde_json::to_vec(body).map_err(|_| "Invalid view request")?;
     let answer = client
         .actor_response(
             "POST",
             path,
-            Some(&bytes),
+            Some(bytes),
             None,
             None,
             Box::new(|| crate::trigger_cli::write_token(true, None, None, Some(&home))),

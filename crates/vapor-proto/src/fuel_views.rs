@@ -182,3 +182,37 @@ pub struct ResolvedFuelMark {
     pub mark: FuelMark,
     pub end_secs: u64,
 }
+
+pub const PAIRED_FUEL_AUDIENCE: &str = "vapor.fuel.paired.v1";
+pub const PAIRED_FUEL_READ_FEATURE: &str = "fuel-window-paired-read-v1";
+
+/// The local person names the destination of a separately reviewed financial grant.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FuelRecipient<T> {
+    pub device_id: String,
+    pub review: T,
+}
+
+/// Public coordinates of one admitted financial display. The device signs in separately.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PairedFuelLocator {
+    pub version: u8,
+    pub issuer: String,
+    pub audience: String,
+    pub host_id: String,
+    pub grant_id: String,
+}
+
+impl PairedFuelLocator {
+    pub fn valid(&self) -> bool {
+        self.version == 1
+            && self.issuer == crate::session_views::PAIRED_ISSUER
+            && self.audience == PAIRED_FUEL_AUDIENCE
+            && !self.host_id.is_empty()
+            && self.host_id.len() <= 256
+            && !self.host_id.chars().any(char::is_control)
+            && opaque_id(&self.grant_id, "f-")
+    }
+}
