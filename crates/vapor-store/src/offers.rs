@@ -301,6 +301,33 @@ mod tests {
     }
 
     #[test]
+    fn package_review_and_sync_refuse_unrecognized_installation_data() {
+        let (key, publisher) = generate_ed25519_keypair().unwrap();
+        let package: serde_json::Value =
+            serde_json::from_slice(&signed("export default {}", &key)).unwrap();
+        let store = VaporStore::open_in_memory("left").unwrap();
+        for pointer in ["/permissions", ""] {
+            let mut input = package.clone();
+            input.pointer_mut(pointer).unwrap()["local_state"] =
+                serde_json::json!({"project":"private fixture"});
+            let bytes = serde_json::to_vec(&input).unwrap();
+            assert!(
+                store.stage_signed_package(&bytes, &publisher).is_err(),
+                "staged data at {pointer}"
+            );
+            assert!(
+                store
+                    .install_signed_package(&bytes, &publisher, true, 1)
+                    .is_err()
+            );
+            assert!(store.shareable_registry_index().unwrap().is_empty());
+            assert!(store.local_registry_index().unwrap().is_empty());
+            assert!(store.list_registered_plugins().unwrap().is_empty());
+            assert_eq!(store.outbox_len().unwrap(), 0);
+        }
+    }
+
+    #[test]
     fn signed_offer_preserves_bytes_and_requires_local_approval() {
         let (key, publisher) = generate_ed25519_keypair().unwrap();
         for n in [8, 16_384] {
