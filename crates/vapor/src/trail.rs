@@ -660,14 +660,18 @@ pub(crate) fn local_subscription(spec: &vapor_core::SpawnSpec, kind: ProviderKin
     // A queued prompt follows "--". It can contain arbitrary prose. The primer is the
     // same in every launch, so it does not change what the launch is billed as.
     let mut options = vapor_providers::primer::launch_options(kind, &spec.argv);
-    if kind == ProviderKind::Codex {
-        // The automatic reviewer changes permission handling, not billing.
-        // The adapter may prepend the model before the generated permission options.
+    // The automatic reviewer changes permission handling, not billing.
+    // The adapter may prepend the model before the generated permission options.
+    let reviewer: Option<&[&str]> = match kind {
+        ProviderKind::Codex => Some(&crate::approvals::CODEX_AUTO_REVIEW_ARGS),
+        ProviderKind::Claude => Some(&crate::approvals::CLAUDE_AUTO_REVIEW_ARGS),
+        ProviderKind::Antigravity => None,
+    };
+    if let Some(reviewer) = reviewer {
         let start = match options.as_slice() {
             ["--model" | "-m", _, ..] => 2,
             _ => 0,
         };
-        let reviewer = &crate::approvals::CODEX_AUTO_REVIEW_ARGS;
         if options[start..].starts_with(reviewer) {
             options.drain(start..start + reviewer.len());
         }
@@ -959,6 +963,69 @@ mod tests {
                 .argv
                 .extend(["-c".into(), r#"model_provider="other""#.into()]);
             assert!(!local_subscription(&custom_billing, kind));
+        }
+    }
+
+    #[test]
+    fn native_claude_review_preserves_subscription_evidence() {
+        let kind = ProviderKind::Claude;
+        let spec = |argv: &[&str]| vapor_core::SpawnSpec {
+            program: "claude".into(),
+            argv: argv.iter().map(|arg| (*arg).into()).collect(),
+            env: Vec::new(),
+            cwd: "/".into(),
+            initial_prompt_via_queue: true,
+        };
+        let settings = r#"{"skipWorkflowUsageWarning":true}"#;
+        for (plain, reviewed) in [
+            (spec(&[]), spec(&["--permission-mode", "auto"])),
+            (
+                spec(&[
+                    "--model",
+                    "claude-fable-20-1",
+                    "--effort",
+                    "max",
+                    "--settings",
+                    settings,
+                ]),
+                spec(&[
+                    "--permission-mode",
+                    "auto",
+                    "--model",
+                    "claude-fable-20-1",
+                    "--effort",
+                    "max",
+                    "--settings",
+                    settings,
+                ]),
+            ),
+            (
+                spec(&[
+                    "--model",
+                    "claude-fable-20-1",
+                    "--effort",
+                    "max",
+                    "--settings",
+                    settings,
+                ]),
+                spec(&[
+                    "--model",
+                    "claude-fable-20-1",
+                    "--permission-mode",
+                    "auto",
+                    "--effort",
+                    "max",
+                    "--settings",
+                    settings,
+                ]),
+            ),
+        ] {
+            assert_eq!(
+                local_subscription(&reviewed, kind),
+                local_subscription(&plain, kind),
+                "{:?}",
+                reviewed.argv
+            );
         }
     }
 

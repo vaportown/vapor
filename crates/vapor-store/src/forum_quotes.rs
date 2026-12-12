@@ -76,7 +76,7 @@ pub enum QuoteWrite {
     Invalid,
 }
 
-fn valid_request_id(id: &str) -> bool {
+pub(super) fn valid_request_id(id: &str) -> bool {
     id.len() == 32
         && id
             .bytes()
@@ -100,7 +100,7 @@ pub(crate) fn valid_project(project: &str) -> bool {
         && !project.chars().any(char::is_control)
 }
 
-fn valid_field_id(id: &str) -> bool {
+pub(super) fn valid_field_id(id: &str) -> bool {
     !id.trim().is_empty() && id.len() <= 256 && !id.chars().any(char::is_control)
 }
 

@@ -4291,26 +4291,31 @@ mod unix_e2e {
             .join("rollout-2026-12-12T00-00-00-11111111-2222-4333-8444-000000000001.jsonl");
         let subagent_rollout = sessions_day
             .join("rollout-2026-12-12T00-00-01-11111111-2222-4333-8444-000000000002.jsonl");
+        let side_chat_rollout = sessions_day
+            .join("rollout-2026-12-12T00-00-02-11111111-2222-4333-8444-000000000003.jsonl");
         let cwd_str = dir.to_string_lossy().into_owned();
 
-        // Launcher spawns a grandchild holding both root and subagent writable rollouts open,
+        // A grandchild holds the main, worker, and side conversation open for writing
         // while drawing an unfamiliar screen that `vapor-vt` classifies as `Unknown`.
         let child_client = dir.join("mock_codex_child.sh");
         write_executable_script(
             &child_client,
             &format!(
                 "#!/bin/sh\n\
-                 exec 3>>'{root}' 4>>'{sub}'\n\
+                 exec 3>>'{root}' 4>>'{sub}' 5>>'{side}'\n\
                  now=$({STAMP})\n\
                  printf '{{\"timestamp\":\"%s\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"11111111-2222-4333-8444-000000000001\",\"cwd\":\"{cwd}\",\"source\":\"cli\",\"model_provider\":\"openai\"}}}}\\n' \"$now\" >&3\n\
                  printf '{{\"timestamp\":\"%s\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"verify release budgets\"}}]}}}}\\n' \"$now\" >&3\n\
                  printf '{{\"timestamp\":\"%s\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"task_complete\",\"last_agent_message\":null,\"error\":{{\"message\":\"You hit your usage limit.\",\"codex_error_info\":\"usage_limit_exceeded\"}}}}}}\\n' \"$now\" >&3\n\
                  printf '{{\"timestamp\":\"%s\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"11111111-2222-4333-8444-000000000002\",\"cwd\":\"{cwd}\",\"source\":{{\"subagent\":{{\"thread_spawn\":{{\"parent_thread_id\":\"11111111-2222-4333-8444-000000000001\"}}}}}},\"model_provider\":\"openai\"}}}}\\n' \"$now\" >&4\n\
+                 printf '{{\"timestamp\":\"%s\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"11111111-2222-4333-8444-000000000003\",\"cwd\":\"{cwd}\",\"source\":\"cli\",\"thread_source\":\"tui_side_chat\",\"forked_from_id\":\"11111111-2222-4333-8444-000000000001\",\"model_provider\":\"openai\"}}}}\\n' \"$now\" >&5\n\
+                 printf '{{\"timestamp\":\"%s\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"sentinel from side chat\"}}]}}}}\\n' \"$now\" >&5\n\
                  printf 'Unrecognized future split UI :: quota exhausted\\r\\n[pane-left] :: [pane-right]\\r\\n'\n\
                  IFS= read -r ack < retired.fifo || exit 8\n\
                  printf 'ORIGINAL_FINISHED\\r\\n'\n",
                 root = root_rollout.display(),
                 sub = subagent_rollout.display(),
+                side = side_chat_rollout.display(),
                 cwd = cwd_str,
             ),
         );
@@ -4414,6 +4419,7 @@ mod unix_e2e {
             .find(|path| path.extension().and_then(|e| e.to_str()) == Some("json"))
             .expect("handoff JSON written");
         let handoff_json = fs::read_to_string(handoff_file).expect("read handoff JSON");
+        assert!(!handoff_json.contains("sentinel from side chat"));
         assert!(
             handoff_json.contains("verify release budgets"),
             "the active Codex turns should be staged into handoff JSON: {handoff_json}"

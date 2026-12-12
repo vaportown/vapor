@@ -36,41 +36,29 @@ pub fn session_conversation(
     started: SystemTime,
 ) -> Option<PathBuf> {
     let since = started.checked_sub(START_SLACK).unwrap_or(started);
-    let mut candidates = match provider {
-        ProviderKind::Claude => {
-            let dir = config_dir.join("projects").join(slug_for_cwd(cwd));
-            let mut found = Vec::new();
-            collect_changed(&dir, 0, 0, since, &mut found);
-            found
-        }
-        ProviderKind::Codex => {
-            let mut found = Vec::new();
-            collect_changed(
-                &config_dir.join("sessions"),
-                0,
-                MAX_WALK_DEPTH,
-                since,
-                &mut found,
-            );
-            found.retain(|path| root_rollout_cwd(path).is_some_and(|dir| same_folder(&dir, cwd)));
-            found
-        }
-        ProviderKind::Antigravity => Vec::new(),
+    let (dir, depth) = match provider {
+        ProviderKind::Claude => (config_dir.join("projects").join(slug_for_cwd(cwd)), 0),
+        ProviderKind::Codex => (config_dir.join("sessions"), MAX_WALK_DEPTH),
+        ProviderKind::Antigravity => return None,
     };
-    if candidates.len() == 1 {
-        candidates.pop()
-    } else {
-        None
-    }
+    let mut candidate = None;
+    let mut ambiguous = false;
+    visit_changed(&dir, depth, since, &mut |path, _| {
+        if !ambiguous
+            && (provider != ProviderKind::Codex || is_root_codex_rollout_for_cwd(&path, cwd))
+        {
+            ambiguous = candidate.replace(path).is_some();
+        }
+    });
+    candidate.filter(|_| !ambiguous)
 }
 
 /// Regular, non-hidden `.jsonl` files under `dir` modified at or after `since`.
-fn collect_changed(
+fn visit_changed(
     dir: &Path,
-    depth: usize,
-    max_depth: usize,
+    remaining: usize,
     since: SystemTime,
-    found: &mut Vec<PathBuf>,
+    visit: &mut impl FnMut(PathBuf, SystemTime),
 ) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
@@ -85,8 +73,8 @@ fn collect_changed(
             continue;
         }
         if kind.is_dir() {
-            if depth < max_depth {
-                collect_changed(&path, depth + 1, max_depth, since, found);
+            if remaining > 0 {
+                visit_changed(&path, remaining - 1, since, visit);
             }
             continue;
         }
@@ -99,10 +87,21 @@ fn collect_changed(
         if name.starts_with('.') || !name.ends_with(".jsonl") {
             continue;
         }
-        if meta.modified().is_ok_and(|modified| modified >= since) {
-            found.push(path);
+        if let Ok(modified) = meta.modified()
+            && modified >= since
+        {
+            visit(path, modified);
         }
     }
+}
+
+pub(crate) fn visit_codex_rollouts(home: &Path, mut visit: impl FnMut(PathBuf, SystemTime)) {
+    visit_changed(
+        &home.join("sessions"),
+        MAX_WALK_DEPTH,
+        SystemTime::UNIX_EPOCH,
+        &mut visit,
+    );
 }
 
 /// A writable rollout can belong to a side chat or a worker even when the
@@ -151,10 +150,32 @@ pub fn primary_codex_source(record: &serde_json::Value, cwd: &str) -> bool {
 /// Whether a rollout started in the given folder belongs to a primary Codex session.
 #[must_use]
 pub fn is_root_codex_rollout_for_cwd(path: &Path, cwd: &str) -> bool {
-    root_rollout_cwd(path).is_some_and(|dir| same_folder(&dir, cwd))
+    codex_rollout_matches_primary_cwd(path, cwd) == Some(true)
 }
 
-pub(crate) fn root_rollout_cwd(path: &Path) -> Option<String> {
+/// A valid record without a session header has no folder evidence. An
+/// unreadable file or a mismatched header is a definite non-match.
+#[must_use]
+pub fn codex_rollout_matches_primary_cwd(path: &Path, cwd: &str) -> Option<bool> {
+    let Some(record) = read_first_json_record(path) else {
+        return Some(false);
+    };
+    if record.get("type").and_then(serde_json::Value::as_str) != Some("session_meta") {
+        return None;
+    }
+    Some(primary_cwd(&record).is_some_and(|dir| same_folder(dir, cwd)))
+}
+
+/// Whether the session header identifies a worker or side conversation.
+#[must_use]
+pub fn is_secondary_codex_rollout(path: &Path) -> bool {
+    read_first_json_record(path).is_some_and(|record| {
+        record.get("type").and_then(serde_json::Value::as_str) == Some("session_meta")
+            && primary_meta(&record).is_none()
+    })
+}
+
+fn read_first_json_record(path: &Path) -> Option<serde_json::Value> {
     const LIMIT: u64 = 256 * 1024;
     if !fs::symlink_metadata(path).ok()?.file_type().is_file() {
         return None;
@@ -169,8 +190,7 @@ pub(crate) fn root_rollout_cwd(path: &Path) -> Option<String> {
     {
         return None;
     }
-    let record: serde_json::Value = serde_json::from_str(&first).ok()?;
-    primary_cwd(&record).map(str::to_owned)
+    serde_json::from_str(&first).ok()
 }
 
 fn same_folder(a: &str, b: &str) -> bool {
@@ -320,6 +340,17 @@ mod tests {
             2,
         );
         let root = |path| is_root_codex_rollout_for_cwd(path, "/work/app");
+        let matches = |path| codex_rollout_matches_primary_cwd(path, "/work/app");
+        assert_eq!(matches(&main), Some(true));
+        assert_eq!(matches(&side), Some(false));
+        assert_eq!(matches(&other), None);
+        assert_eq!(
+            codex_rollout_matches_primary_cwd(&main, "/work/other"),
+            Some(false)
+        );
+        assert!(is_secondary_codex_rollout(&side));
+        assert!(!is_secondary_codex_rollout(&main));
+        assert!(!is_secondary_codex_rollout(&other));
         assert!(root(&main));
         assert!(
             !root(&side),

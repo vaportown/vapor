@@ -966,9 +966,11 @@ async fn meta(
     if matches!(rule, HostRule::Socket | HostRule::Loopback(_)) {
         for name in [
             vapor_proto::selection_effects::FEATURE,
+            vapor_proto::dispatch::DISPATCH_RECEIPTS_FEATURE,
             vapor_proto::session_views::READ_FEATURE,
             vapor_proto::session_views::SUBSCRIPTIONS_FEATURE,
             vapor_proto::fuel_views::READ_FEATURE,
+            "local-field-fuel-marks-v1",
             vapor_notify::LOCAL_ANSWER_FEATURE,
             "local-forum-quotes-v1",
             "local-forum-quotes-origin-session-v1",

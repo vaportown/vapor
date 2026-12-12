@@ -249,6 +249,50 @@ fn extract_text_content(content: &Value) -> Option<String> {
     }
 }
 
+/// Finds the newest conversation outside a worker or side chat for history
+/// readers. The live wrapper supplies its own writer to the handoff.
+#[must_use]
+pub fn find_latest_rollout(codex_home: &Path) -> Option<PathBuf> {
+    let mut best = None;
+    crate::conversation::visit_codex_rollouts(codex_home, |path, modified| {
+        let candidate = (modified, path);
+        if best.as_ref().is_none_or(|current| candidate > *current)
+            && !crate::conversation::is_secondary_codex_rollout(&candidate.1)
+        {
+            best = Some(candidate);
+        }
+    });
+    best.map(|(_, path)| path)
+}
+
+/// Finds the newest primary record in the requested folder. A legacy
+/// history with no session headers can supply its newest unscoped entry.
+#[must_use]
+pub fn find_latest_rollout_for_cwd(codex_home: &Path, cwd: &str) -> Option<PathBuf> {
+    let mut best = None;
+    let mut legacy = None;
+    let mut saw_header = false;
+    crate::conversation::visit_codex_rollouts(codex_home, |path, modified| {
+        let candidate = (modified, path);
+        if best.as_ref().is_some_and(|current| candidate <= *current) {
+            return;
+        }
+        match crate::conversation::codex_rollout_matches_primary_cwd(&candidate.1, cwd) {
+            Some(matches) => {
+                saw_header = true;
+                if matches {
+                    best = Some(candidate);
+                }
+            }
+            None if !saw_header && legacy.as_ref().is_none_or(|current| candidate > *current) => {
+                legacy = Some(candidate);
+            }
+            None => {}
+        }
+    });
+    if saw_header { best } else { legacy }.map(|(_, path)| path)
+}
+
 /// Stages only the file the wrapper identified. Losing that file must not
 /// substitute a different conversation from the same folder or profile.
 pub fn build_handoff_with_rollout(
@@ -691,6 +735,190 @@ mod tests {
             "handoff JSON leaked source profile directory: {persisted}"
         );
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_a_headerless_history_can_supply_an_unscoped_result() {
+        let home = unique_temp_dir("legacy-rollout");
+        let day = home.join("sessions");
+        fs::create_dir_all(&day).unwrap();
+        let before = day.join("rollout-a.jsonl");
+        let after = day.join("rollout-b.jsonl");
+        let now = SystemTime::now();
+        for path in [&before, &after] {
+            fs::write(path, r#"{"type":"event_msg"}"#).unwrap();
+            fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(now)
+                .unwrap();
+        }
+        assert_eq!(find_latest_rollout_for_cwd(&home, "/work/app"), Some(after));
+        fs::write(
+            before,
+            r#"{"type":"session_meta","payload":{"cwd":"/work/other"}}"#,
+        )
+        .unwrap();
+        assert!(find_latest_rollout_for_cwd(&home, "/work/app").is_none());
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn build_handoff_excludes_side_chat_subagent_and_other_cwd_rollouts() {
+        let dir = unique_temp_dir("primary-handoff-filter");
+        let codex_home = dir.join("codex-home");
+        let handoff_dir = dir.join("handoffs");
+        let rollout_dir = codex_home
+            .join("sessions")
+            .join("2026")
+            .join("12")
+            .join("12");
+        fs::create_dir_all(&rollout_dir).unwrap();
+
+        let now = SystemTime::now();
+        let write_timed = |name: &str, body: &str, offset_secs: u64| {
+            let path = rollout_dir.join(name);
+            fs::write(&path, body).unwrap();
+            let file = fs::File::options().write(true).open(&path).unwrap();
+            file.set_modified(now + std::time::Duration::from_secs(offset_secs))
+                .unwrap();
+            path
+        };
+
+        let primary = write_timed(
+            "rollout-2026-12-12T00-00-00-main.jsonl",
+            concat!(
+                r#"{"type":"session_meta","payload":{"id":"main","cwd":"/work/demo","source":"cli","thread_source":"user"}}"#,
+                "\n",
+                r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"primary release verification"}]}}"#,
+                "\n"
+            ),
+            0,
+        );
+        let side_chat = write_timed(
+            "rollout-2026-12-12T00-05-00-side.jsonl",
+            concat!(
+                r#"{"type":"session_meta","payload":{"id":"side","cwd":"/work/demo","source":"cli","thread_source":"tui_side_chat","forked_from_id":"main"}}"#,
+                "\n",
+                r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"side chat late completion"}]}}"#,
+                "\n"
+            ),
+            30,
+        );
+        let subagent = write_timed(
+            "rollout-2026-12-12T00-06-00-child.jsonl",
+            concat!(
+                r#"{"type":"session_meta","payload":{"id":"child","cwd":"/work/demo","source":{"subagent":{"thread_spawn":{"parent_thread_id":"main"}}},"thread_source":"subagent"}}"#,
+                "\n",
+                r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"spawned helper task"}]}}"#,
+                "\n"
+            ),
+            45,
+        );
+        let other = write_timed(
+            "rollout-2026-12-12T00-07-00-other.jsonl",
+            concat!(
+                r#"{"type":"session_meta","payload":{"id":"other","cwd":"/work/other","source":"cli","thread_source":"user"}}"#,
+                "\n",
+                r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"unrelated repo work"}]}}"#,
+                "\n"
+            ),
+            60,
+        );
+
+        assert_eq!(find_latest_rollout(&codex_home).as_ref(), Some(&other));
+        assert_eq!(
+            find_latest_rollout_for_cwd(&codex_home, "/work/demo").as_ref(),
+            Some(&primary)
+        );
+        assert!(find_latest_rollout_for_cwd(&codex_home, "/work/missing").is_none());
+        let src = account_for(ProviderKind::Codex, "codex:src", Some(&codex_home));
+        let dst = account_for(ProviderKind::Codex, "codex:dst", None);
+        let adapter = CodexAdapter::new();
+
+        // Picks the primary rollout for `/work/demo`, ignoring newer side-chat,
+        // subagent, and other-folder rollouts.
+        let bundle = adapter
+            .build_handoff(
+                &SessionId("sess-primary".to_string()),
+                "/work/demo",
+                &src,
+                &dst,
+                "usage limit hit",
+                &handoff_dir,
+            )
+            .unwrap();
+        assert_eq!(bundle.recent_turns.len(), 1);
+        assert_eq!(bundle.recent_turns[0].text, "primary release verification");
+
+        // Does not fall back to an arbitrary latest rollout when no primary rollout matches `cwd`.
+        let missing = adapter
+            .build_handoff(
+                &SessionId("sess-missing".to_string()),
+                "/work/missing",
+                &src,
+                &dst,
+                "usage limit hit",
+                &handoff_dir,
+            )
+            .unwrap();
+        assert!(missing.recent_turns.is_empty());
+        assert!(missing.staged_transcript_path.is_none());
+
+        for bad in [&side_chat, &subagent, &other] {
+            assert!(
+                build_handoff_with_rollout(
+                    &SessionId("explicit".into()),
+                    "/work/demo",
+                    &src,
+                    &dst,
+                    "limit",
+                    &handoff_dir,
+                    Some(bad)
+                )
+                .is_err()
+            );
+        }
+        let second = fs::read_to_string(&primary)
+            .unwrap()
+            .replace("primary release verification", "a second root");
+        write_timed("rollout-peer.jsonl", &second, 90);
+        let ambiguous = adapter
+            .build_handoff(
+                &SessionId("ambiguous".into()),
+                "/work/demo",
+                &src,
+                &dst,
+                "limit",
+                &handoff_dir,
+            )
+            .unwrap();
+        assert!(
+            ambiguous.recent_turns.is_empty()
+                && ambiguous.staged_transcript_path.is_none()
+                && ambiguous.watermark.is_none()
+        );
+        let managed = account_for(
+            ProviderKind::Codex,
+            &format!("codex:managed:{}", "a".repeat(64)),
+            None,
+        );
+        let exact = build_handoff_with_rollout(
+            &SessionId("exact".into()),
+            "/work/demo",
+            &managed,
+            &dst,
+            "limit",
+            &handoff_dir,
+            Some(&primary),
+        )
+        .unwrap();
+        assert!(exact.watermark.is_none());
+        assert_eq!(exact.recent_turns.len(), 1);
+        assert_eq!(exact.recent_turns[0].text, "primary release verification");
+        assert!(exact.staged_transcript_path.is_some());
         let _ = fs::remove_dir_all(&dir);
     }
 }

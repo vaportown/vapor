@@ -13,8 +13,8 @@ use serde_json::{Value, json};
 use std::path::PathBuf;
 use vapor_core::mission_routing::{MissionRoutingPreferences, ModelFamily};
 use vapor_proto::{
-    DispatchResponse, ProviderKind,
-    dispatch::{ModelChoice, RoutedDispatchRequest},
+    ProviderKind,
+    dispatch::{ModelChoice, RoutedDispatchRequest, RoutedDispatchResponse},
     missions::WorkClass,
 };
 
@@ -48,7 +48,7 @@ async fn dispatch(
     peer: Option<Extension<ConnectInfo<crate::http::Peer>>>,
     headers: HeaderMap,
     Json(input): Json<Input>,
-) -> Result<Json<DispatchResponse>, (StatusCode, Json<Value>)> {
+) -> Result<Json<RoutedDispatchResponse>, (StatusCode, Json<Value>)> {
     let (mut req, capture) = match input {
         Input::Prompt(request) => (request, None),
         Input::WithCapture {
@@ -65,6 +65,7 @@ async fn dispatch(
                 cwd,
                 host_id: Some(host_id),
                 route,
+                receipt: None,
             },
             Some(capture),
         ),
@@ -98,6 +99,17 @@ async fn dispatch(
                 "Starting this session requires the person.",
             ));
         }
+    }
+    // A launch receipt belongs to the person on one local host. Run the same caller
+    // checks on a receipt read and on a start, including after the session attaches.
+    if req.receipt.is_some()
+        && (!matches!(rule, HostRule::Socket | HostRule::Loopback(_))
+            || req.host_id.as_ref() != Some(state.host_id()))
+    {
+        return Err(refused(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Select the local host for this launch receipt.",
+        ));
     }
     if let Err(reason) = vapor_core::dispatch::check_direct_prompt(&req.prompt) {
         return Err(refused(StatusCode::UNPROCESSABLE_ENTITY, &reason));
@@ -141,6 +153,7 @@ async fn dispatch(
         let id = capture.import(state.clone()).await?;
         req.prompt.push_str(&reference(id.as_str()));
     }
+    let receipt = req.receipt.clone();
     let result = crate::spawn_background(async move { state.dispatch_routed(req).await })
         .await
         .map_err(|_| {
@@ -149,10 +162,12 @@ async fn dispatch(
                 "The host did not confirm the session start.",
             )
         })?;
-    result.map(Json).map_err(|error| match error {
+    result.map(|response| Json(RoutedDispatchResponse { task:response.task, receipt })).map_err(|error| match error {
         DispatchError::BadRequest(detail) => {
             let message = match detail.as_str() {
                 NO_ELIGIBLE_MODEL => NO_ELIGIBLE_MODEL,
+                crate::state::DISPATCH_KEY_CONFLICT => crate::state::DISPATCH_KEY_CONFLICT,
+                crate::state::REX_PREFLIGHT_FAILED => crate::state::REX_PREFLIGHT_FAILED,
                 crate::rex_client::MODEL_WRAPPER_UNAVAILABLE => crate::rex_client::MODEL_WRAPPER_UNAVAILABLE,
                 "prompt must not be empty" => "Enter a prompt.",
                 "dispatch targets a different host" => "Select the host that will run this session.",
