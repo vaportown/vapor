@@ -149,7 +149,27 @@ class RequiredWindows(unittest.TestCase):
         ]:
             with self.subTest(scope=scope, result=result):
                 env = {**os.environ, "CHANGES": "success", "CODE": "true", "FAST": "success",
-                       "SCOPED": "success skipped", "WINDOWS_SCOPE": scope, "WINDOWS": result}
+                       "FAST_RELEASE": "success", "SCOPED": "success skipped",
+                       "WINDOWS_SCOPE": scope, "WINDOWS": result}
+                code = subprocess.run(["bash", "-c", script], env=env, capture_output=True).returncode
+                self.assertEqual(code == 0, passes)
+
+    def test_both_fast_legs_track_code_scope(self):
+        step = WORKFLOW.read_text().split("      - name: Check every result\n", 1)[1]
+        script = textwrap.dedent(step.split("        run: |\n", 1)[1])
+        for code_scope, fast, fast_release, passes in [
+            ("true", "success", "success", True),
+            ("false", "skipped", "skipped", True),
+            ("true", "success", "skipped", False),
+            ("true", "skipped", "success", False),
+            ("true", "success", "failure", False),
+            ("false", "success", "skipped", False),
+            ("false", "skipped", "success", False),
+        ]:
+            with self.subTest(code=code_scope, fast=fast, fast_release=fast_release):
+                env = {**os.environ, "CHANGES": "success", "CODE": code_scope, "FAST": fast,
+                       "FAST_RELEASE": fast_release, "SCOPED": "success skipped",
+                       "WINDOWS_SCOPE": "false", "WINDOWS": "skipped"}
                 code = subprocess.run(["bash", "-c", script], env=env, capture_output=True).returncode
                 self.assertEqual(code == 0, passes)
 
