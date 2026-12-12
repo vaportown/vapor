@@ -22,6 +22,7 @@ mod fuel_view;
 mod history_cli;
 pub mod host_tty;
 pub mod land_cli;
+mod launch_choice;
 mod media;
 pub mod mission;
 pub mod mission_checkpoint;

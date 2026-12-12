@@ -140,7 +140,10 @@ def exercise(binaries, home, parent_namespace):
                "readiness": "ready", "usage": None, "active_sessions": 0, "active_frontier_sessions": 0, "supports_images": True}
     with process(host, project, env) as daemon:
         wait_for(ready, "private daemon did not start")
-        assert "local-session-vapor-approve-v1" in [r["name"] for r in request("/v2/meta")[1]["features"]]
+        meta = request("/v2/meta")[1]
+        assert "local-session-vapor-approve-v1" in [r["name"] for r in meta["features"]]
+        launch = [t for t in meta["event_types"] if t["name"] == "approval.launch.observed"]
+        assert len(launch) == 1 and launch[0]["emitted"] and launch[0]["guarantee"] == "observed"
         assert request("/v1/accounts", account)[0] // 100 == 2
         with process([binaries / "vapor", "claude", "--no-primer", "--approvals", "off"], project, env) as wrapper:
             wait_for((home / "child-started").is_file, "no private PTY")
@@ -152,6 +155,10 @@ def exercise(binaries, home, parent_namespace):
                 return status if code == 200 and status["applied"] and status["enabled"] == on else None
 
             first = wait_for(lambda: effective(True), "no initial acknowledgment")
+            # Even the fixture person credential cannot impersonate the wrapper's PTY observation.
+            forged = dict(session_id=subject["session_id"], instance=first["instance"], ordinal=1,
+                          kind="folder_trust", phase="client_advanced")
+            assert request("/v2/session-approval/launch-choice", forged, owner=True)[0] == 403
             assert first["limits"] == {"permissions": "off", "launch_questions": True, "transient_retries": True}
             change = dict(subject=subject, instance=first["instance"], seen_revision=first["revision"], enabled=False)
             assert approval("set", dict(change, instance="3" * 32))[0] in (None, 409)
@@ -175,6 +182,22 @@ def exercise(binaries, home, parent_namespace):
             assert approval("set", change)[0] in (None, 409)
             assert approval("set", dict(change, seen_revision=on["revision"]))[0] == 200
             off = wait_for(lambda: effective(False), "missing pre-restart acknowledgment")
+            def launch_choice_trace():
+                code, page = request("/v2/events?after=0&limit=500")
+                assert code == 200 and page["host"] == "fixture-host"
+                observations = [e["data"] for e in page["events"] if e["type"] == "approval.launch.observed"
+                                and e["trust"] == "internal" and e["data"].get("wrapper_session") == subject["session_id"]]
+                if not any(o["phase"] == "client_advanced" for o in observations):
+                    return None
+                assert all(set(o) == {"wrapper_session", "choice_id", "kind", "phase"} for o in observations)
+                assert all(o["kind"] == "folder_trust" for o in observations)
+                observed = {}
+                for o in observations:
+                    observed.setdefault(o["choice_id"], []).append(o["phase"])
+                assert ["presented", "waiting_for_person", "withdrawn"] in observed.values()
+                assert ["presented", "input_written", "client_advanced"] in observed.values()
+                return observed
+            trace = wait_for(launch_choice_trace, "no scoped, confirmed launch-choice receipt")
             daemon.terminate()
             daemon.wait(timeout=5)
             draw("folder")
@@ -188,6 +211,8 @@ def exercise(binaries, home, parent_namespace):
                 again = wait_for(lambda: effective(False), "private wrapper did not rebind the Off choice")
                 assert (again["subject"], again["instance"], again["revision"]) == (subject, off["instance"], off["revision"])
                 assert received() == b"\r"
+                after_restart = launch_choice_trace()
+                assert all(after_restart.get(key) == phases for key, phases in trace.items())
 
 
 if __name__ == "__main__":
