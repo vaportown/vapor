@@ -10,6 +10,7 @@
 //! is unresolved, its key names no other unresolved record, so a need reported
 //! again updates the record it opened.
 
+pub mod form;
 pub mod machine;
 pub mod record;
 
