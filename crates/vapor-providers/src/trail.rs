@@ -11,7 +11,7 @@ use std::{
 use vapor_proto::ProviderKind;
 
 /// The `trail` binary from the pinned vapor-trail release, staged beside `vapor` and `vapord`.
-pub const EXECUTABLE: &str = "vapor-trail-0.6.2";
+pub const EXECUTABLE: &str = "vapor-trail-0.6.4";
 
 pub fn executable_path() -> io::Result<PathBuf> {
     let path = std::env::current_exe()?.with_file_name(EXECUTABLE);

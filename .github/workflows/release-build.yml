@@ -112,11 +112,23 @@ jobs:
           git rev-parse HEAD > "$STAGE/SOURCE_COMMIT"
           # Explicit ordering makes vapord the hardlink on both BSD and GNU tar.
           prefix="vapor-${TAG}-${TARGET}"
-          COPYFILE_DISABLE=1 tar -C dist -czf "dist/${ARCHIVE}" "$prefix/vapor" "$prefix/vapord" "$prefix/vapor-plugin-host" "$prefix/vapor-trail-0.6.2" "$prefix/LICENSE" "$prefix/README.md" "$prefix/SOURCE_COMMIT"
+          COPYFILE_DISABLE=1 tar -C dist -czf "dist/${ARCHIVE}" "$prefix/vapor" "$prefix/vapord" "$prefix/vapor-plugin-host" "$prefix/vapor-trail-0.6.4" "$prefix/LICENSE" "$prefix/README.md" "$prefix/SOURCE_COMMIT"
           rm -rf "$STAGE"
 
       - name: Smoke-test the packaged native binaries
         run: python3 scripts/test-release-archive.py "${{ matrix.target }}"
+
+      - name: Qualify installed History import on a private local endpoint
+        if: ${{ !cancelled() && matrix.target == 'x86_64-unknown-linux-gnu' && steps.archive.outcome == 'success' }}
+        run: |
+          archive="vapor-${{ steps.tag.outputs.value }}-x86_64-unknown-linux-gnu"
+          stage=$(mktemp -d)
+          trap 'rm -rf "$stage"' EXIT
+          tar -xzf "dist/$archive.tar.gz" -C "$stage"
+          sudo unshare --net -- sh -ec '
+            ip link set lo up
+            exec runuser -u "$SUDO_USER" -- python3 scripts/test-prompt-history-package.py "$1" "$2"
+          ' sh "$stage/$archive" "$(stat -Lc %i /proc/self/ns/net)"
 
       - name: Deliver one reviewed passage through the packaged personal CLI and wrapper
         if: ${{ !cancelled() && matrix.target == 'x86_64-unknown-linux-gnu' && steps.archive.outcome == 'success' }}

@@ -1366,17 +1366,19 @@ pub async fn run_from_env() -> ExitCode {
         }
     };
 
-    if !matches!(
-        cmd,
-        Command::Update(_)
-            | Command::Version
-            | Command::Help
-            | Command::SessionsView(_)
-            | Command::FuelView(_)
-            | Command::Workflow(_)
-            | Command::HostHealth
-            | Command::HostHealthRecord(_)
-    ) {
+    if !telemetry.is_trail_wait_report()
+        && !matches!(
+            cmd,
+            Command::Update(_)
+                | Command::Version
+                | Command::Help
+                | Command::SessionsView(_)
+                | Command::FuelView(_)
+                | Command::Workflow(_)
+                | Command::HostHealth
+                | Command::HostHealthRecord(_)
+        )
+    {
         crate::update_cli::daily_notice();
     }
     match run_command(cmd).await {
