@@ -4,6 +4,7 @@ Vapor started this session. It wraps the harness you run in, keeps your work goi
 
 ## Check where you are
 
+- `vapor cloud status` lists paired devices and the plan for this host. For Cloud Relay on vapor.town, it prints a link where the person can sign in separately to manage Vapor Pro.
 - `VAPOR_SESSION_ID` is set in every session Vapor starts. It stays the same when Vapor switches the session to another harness.
 - `VAPOR_ACCOUNT_ID` names the harness the session runs on. It changes after a switch.
 - `VAPOR_TASK_ID` is set only in sessions Vapor started in a Rex pane, such as a dispatched session or a Mission run.
