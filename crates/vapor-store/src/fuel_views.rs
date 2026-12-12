@@ -3,6 +3,7 @@
 
 //! Exact, host-local Mission Fuel projections. Source records and pass identities never
 //! cross the read boundary. Personal layout, renderers and replay have no write capability.
+mod paired;
 use super::forum_quotes::TextCheck;
 use super::session_views::{checked_epoch, displayable, reader_hash};
 use super::{SqlVal, SqliteConn, VaporStore, hex_encode, normalize_device_hex16};
@@ -12,6 +13,7 @@ use ring::{
 };
 use sha2::{Digest, Sha256};
 use vapor_proto::fuel_views::*;
+use vapor_proto::session_views::paired::PairedSessionAudience;
 use vapor_proto::session_views::{MAX_MEMBERS, opaque_id};
 
 const INSERT_VIEW: &str = "INSERT INTO _vapor_fuel_views(id,parent,start,width,buckets,salt,receipt)
@@ -21,7 +23,7 @@ const INSERT_VIEW: &str = "INSERT INTO _vapor_fuel_views(id,parent,start,width,b
 const SELECT_VIEW: &str = "SELECT f.start,f.width,f.buckets,f.salt,g.project,f.preview
     FROM _vapor_fuel_views f CROSS JOIN _vapor_view_grants g
     WHERE f.id=?1 AND g.id=f.parent AND g.host=?2 AND
-    ((?3 IS NOT NULL AND f.receipt=?3) OR (?4 IS NOT NULL AND f.receipt IS NULL AND f.credential_hash=?4))";
+    ((?3 IS NOT NULL AND f.receipt=?3) OR (f.receipt IS NULL AND ((?4 IS NOT NULL AND f.credential_hash=?4) OR (?5 AND f.credential_hash IS NULL))))";
 const SOURCES: &str = "SELECT m.id,m.revision,w.reviewed_revision,m.name,m.project_label,r.started,r.actual,s.incarnation,v.revision
     FROM _vapor_fuel_members w CROSS JOIN _vapor_fuel_views f CROSS JOIN _vapor_view_members m
     CROSS JOIN _vapor_view_sources s CROSS JOIN _vapor_fuel_births b CROSS JOIN mission_runs r
@@ -49,14 +51,29 @@ struct Projection {
     preview: Vec<u8>,
 }
 
+enum Access<'a> {
+    Review(&'a str),
+    Local(&'a str),
+    Paired(&'a PairedSessionAudience),
+}
+
 fn project(
     conn: &SqliteConn,
     host: &str,
     view: &str,
-    receipt: Option<&str>,
-    hash: Option<&str>,
+    access: Access<'_>,
     check: &TextCheck<'_>,
 ) -> Result<Option<Projection>, String> {
+    let (receipt, hash, paired) = match access {
+        Access::Review(receipt) => (Some(receipt), None, false),
+        Access::Local(hash) => (None, Some(hash), false),
+        Access::Paired(a) => {
+            if !a.valid_for_fuel() || a.host_id != host || !paired::bound(conn, view, a)? {
+                return Ok(None);
+            }
+            (None, None, true)
+        }
+    };
     let config = conn.query_cached(
         SELECT_VIEW,
         &[
@@ -64,6 +81,7 @@ fn project(
             host.into(),
             receipt.map(str::to_owned).into(),
             hash.map(str::to_owned).into(),
+            i64::from(paired).into(),
         ],
     )?;
     let Some(config) = config.first() else {
@@ -159,10 +177,58 @@ fn proof(series: &FuelSeries) -> Vec<u8> {
     digest.finalize().to_vec()
 }
 
+fn ready(
+    tx: &SqliteConn,
+    request: &AdmitFuelWindow,
+    check: &TextCheck<'_>,
+) -> Result<bool, String> {
+    if !opaque_id(&request.grant_id, "f-") || !opaque_id(&request.receipt, "p-") {
+        return Ok(false);
+    }
+    let parent = tx.query_cached(
+        "SELECT 1 FROM _vapor_fuel_views WHERE id=?1 AND parent=?2 AND receipt=?3",
+        &[
+            request.grant_id.as_str().into(),
+            request.sessions_grant_id.as_str().into(),
+            request.receipt.as_str().into(),
+        ],
+    )?;
+    if parent.is_empty() {
+        return Ok(false);
+    }
+    let Some(p) = project(
+        tx,
+        &request.host_id,
+        &request.grant_id,
+        Access::Review(&request.receipt),
+        check,
+    )?
+    else {
+        return Ok(false);
+    };
+    let expected = tx.query_cached(
+        "SELECT count(*) FROM _vapor_fuel_members WHERE view=?1",
+        &[request.grant_id.as_str().into()],
+    )?[0]
+        .get_u64(0) as usize;
+    Ok((1..=MAX_MEMBERS).contains(&expected)
+        && p.members == expected
+        && proof(&p.series) == p.preview)
+}
+
 impl VaporStore {
     pub fn prepare_fuel_window(
         &self,
         review: &ReviewFuelWindow,
+        check: &TextCheck<'_>,
+    ) -> Result<Option<PreparedFuelWindow>, String> {
+        self.prepare_fuel(review, None, check)
+    }
+
+    fn prepare_fuel(
+        &self,
+        review: &ReviewFuelWindow,
+        target: Option<&PairedSessionAudience>,
         check: &TextCheck<'_>,
     ) -> Result<Option<PreparedFuelWindow>, String> {
         if !review.valid() {
@@ -192,6 +258,9 @@ impl VaporStore {
             };
             let id = created.get_string(0);
             let receipt = created.get_string(1);
+            if let Some(target) = target {
+                paired::bind(tx, &id, target)?;
+            }
             for row in &review.rows {
                 tx.execute_cached(
                     "INSERT INTO _vapor_fuel_members VALUES(?1,?2,?3)",
@@ -202,7 +271,7 @@ impl VaporStore {
                     ],
                 )?;
             }
-            let projected = project(tx, &review.host_id, &id, Some(&receipt), None, check)?;
+            let projected = project(tx, &review.host_id, &id, Access::Review(&receipt), check)?;
             let Some(p) = projected.filter(|p| p.members == review.rows.len()) else {
                 tx.execute_cached("DELETE FROM _vapor_fuel_views WHERE id=?1", &[id.into()])?;
                 return Ok(None);
@@ -236,21 +305,8 @@ impl VaporStore {
                 return Ok(None);
             }
             let grant = request.grant_id.as_str();
-            let parent = tx.query_cached(
-                "SELECT 1 FROM _vapor_fuel_views WHERE id=?1 AND parent=?2 AND receipt=?3",
-                &[grant.into(), request.sessions_grant_id.as_str().into(), request.receipt.as_str().into()],
-            )?;
-            if parent.is_empty() {
-                return Ok(None);
-            }
-            let Some(preview) = project(tx, &request.host_id, grant, Some(&request.receipt), None, check)? else {
-                return Ok(None);
-            };
-            let count = tx.query_cached("SELECT count(*) FROM _vapor_fuel_members WHERE view=?1", &[grant.into()])?;
-            let expected = count[0].get_u64(0) as usize;
-            if !(1..=MAX_MEMBERS).contains(&expected) || preview.members != expected || proof(&preview.series) != preview.preview {
-                return Ok(None);
-            }
+            let paired = tx.query_cached("SELECT 1 FROM _vapor_fuel_paired WHERE view=?1", &[grant.into()])?;
+            if !paired.is_empty() || !ready(tx,request,check)? {return Ok(None);}
             let mut random = [0; 32];
             SystemRandom::new().fill(&mut random).map_err(|_| "Fuel credential unavailable")?;
             let credential = format!("vapor-fuel-{}", hex_encode(&random));
@@ -288,8 +344,7 @@ impl VaporStore {
             &db.conn,
             &request.host_id,
             &request.grant_id,
-            None,
-            Some(&reader_hash(token)),
+            Access::Local(&reader_hash(token)),
             check,
         )?
         .map(|p| p.series))
@@ -362,8 +417,7 @@ pub(super) fn resolve_mark_in_snapshot(
         conn,
         &reference.host_id,
         &reference.grant_id,
-        None,
-        Some(&grant.get_string(0)),
+        Access::Local(&grant.get_string(0)),
         check,
     )?
     else {

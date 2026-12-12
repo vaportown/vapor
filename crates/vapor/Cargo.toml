@@ -3,6 +3,9 @@ name = "vapor"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+description = "Pool coding agent subscriptions, shepherd PRs across forges, and run Missions from the CLI."
 
 [dependencies]
 vapor-proto = { workspace = true }

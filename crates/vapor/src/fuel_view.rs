@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 use crate::client::DEFAULT_DAEMON_URL;
-use crate::sessions_view::{ProfileFile, person_view_request, read_profile, read_protected};
+use crate::sessions_view::{
+    ProfileFile, person_view_bytes, protected_bytes, read_profile, read_protected,
+};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     io::{Read, Write},
@@ -18,12 +20,15 @@ const HELP: &str = "Review and read a host Fuel chart.
 
   vapor fuel view prepare SESSIONS_PROFILE --stdin
   vapor fuel view admit SESSIONS_PROFILE FUEL_PROFILE --stdin
+  vapor fuel view prepare-paired SESSIONS_PROFILE DEVICE_ID --stdin
+  vapor fuel view admit-paired SESSIONS_PROFILE DEVICE_ID LOCATOR --stdin
   vapor fuel view read FUEL_PROFILE
-  vapor fuel view revoke FUEL_PROFILE
+  vapor fuel view revoke FUEL_PROFILE_OR_LOCATOR
 
 Prepare takes JSON with rows (reviewed Sessions id and revision) and window (start_secs,
 bucket_secs and buckets). Review the measured and unpriced pass counts. Pass the grant_id
 and receipt to admit. The new profile permits display of that one live, fixed UTC window.
+For a paired phone, review its device ID with the chart. Admit saves a public locator.
 Read returns the exact chart as JSON. Revoking withdraws the permission.";
 
 fn input<T: DeserializeOwned>() -> Result<T, String> {
@@ -40,11 +45,15 @@ fn input<T: DeserializeOwned>() -> Result<T, String> {
 }
 
 async fn person<T: Serialize, R: DeserializeOwned>(op: &str, body: &T) -> Result<R, String> {
-    let value = serde_json::to_value(body).map_err(|_| "Invalid Fuel request")?;
-    let result = person_view_request(&format!("/v2/fuel-views/{op}"), &value)
+    let bytes = serde_json::to_vec(body).map_err(|_| "Invalid Fuel request")?;
+    let reply = exchange(op, &bytes).await?;
+    serde_json::from_slice(&reply).map_err(|_| "Invalid host response".into())
+}
+
+async fn exchange(op: &str, bytes: &[u8]) -> Result<Vec<u8>, String> {
+    person_view_bytes(&format!("/v2/fuel-views/{op}"), bytes)
         .await
-        .map_err(|_| "Fuel review unavailable")?;
-    serde_json::from_slice(&result).map_err(|_| "Invalid host response".into())
+        .map_err(|_| "Fuel review unavailable".into())
 }
 
 fn default_host(endpoint: &str) -> Result<(), String> {
@@ -54,7 +63,7 @@ fn default_host(endpoint: &str) -> Result<(), String> {
     Ok(())
 }
 
-async fn prepare(path: &Path) -> Result<(), String> {
+async fn prepare(path: &Path, device: Option<&str>) -> Result<(), String> {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Selection {
@@ -73,7 +82,19 @@ async fn prepare(path: &Path) -> Result<(), String> {
     if !request.valid() {
         return Err("Invalid Fuel selection".into());
     }
-    let result: PreparedFuelWindow = person("prepare", &request).await?;
+    let result: PreparedFuelWindow = if let Some(device) = device {
+        let input = FuelRecipient {
+            device_id: device.to_owned(),
+            review: &request,
+        };
+        let output: FuelRecipient<PreparedFuelWindow> = person("prepare-paired", &input).await?;
+        if output.device_id != device {
+            return Err("Wrong Fuel recipient".into());
+        }
+        output.review
+    } else {
+        person("prepare", &request).await?
+    };
     if result.series.window != request.window
         || !result.series.valid()
         || !opaque_id(&result.receipt, "p-")
@@ -81,11 +102,19 @@ async fn prepare(path: &Path) -> Result<(), String> {
     {
         return Err("Invalid Fuel review".into());
     }
-    println!("{}", serde_json::to_string(&result).unwrap());
+    let preview = if let Some(device) = device {
+        serde_json::to_string(&FuelRecipient {
+            device_id: device.to_owned(),
+            review: result,
+        })
+    } else {
+        serde_json::to_string(&result)
+    };
+    println!("{}", preview.map_err(|_| "Invalid Fuel review")?);
     Ok(())
 }
 
-async fn admit(source: &Path, destination: &Path) -> Result<(), String> {
+async fn admit(source: &Path, destination: &Path, device: Option<&str>) -> Result<(), String> {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Receipt {
@@ -116,16 +145,34 @@ async fn admit(source: &Path, destination: &Path) -> Result<(), String> {
         grant_id: receipt.grant_id,
         receipt: receipt.receipt,
     };
-    let reader: FuelViewProfile = person("admit", &request).await?;
-    if !reader.valid() || reader.host_id != request.host_id || reader.grant_id != request.grant_id {
-        return Err("Invalid host profile".into());
-    }
-    let target = ProfileFile {
-        endpoint: profile.endpoint,
-        reader,
+    let data = if let Some(device) = device {
+        let input = FuelRecipient {
+            device_id: device.to_owned(),
+            review: &request,
+        };
+        let locator: PairedFuelLocator = person("admit-paired", &input).await?;
+        if !locator.valid()
+            || locator.host_id != request.host_id
+            || locator.grant_id != request.grant_id
+        {
+            return Err("Invalid host locator".into());
+        }
+        serde_json::to_vec(&locator)
+    } else {
+        let reader: FuelViewProfile = person("admit", &request).await?;
+        if !reader.valid()
+            || reader.host_id != request.host_id
+            || reader.grant_id != request.grant_id
+        {
+            return Err("Invalid host profile".into());
+        }
+        serde_json::to_vec(&ProfileFile {
+            endpoint: profile.endpoint,
+            reader,
+        })
     };
     let persist = || -> std::io::Result<()> {
-        serde_json::to_writer(&mut file, &target)?;
+        file.write_all(&data?)?;
         file.write_all(b"\n")?;
         file.as_file().sync_all()?;
         file.persist_noclobber(destination)?;
@@ -184,30 +231,49 @@ pub(super) async fn run(args: &[String]) -> Result<i32, String> {
         [] => println!("{HELP}"),
         [flag] if flag == "--help" || flag == "-h" => println!("{HELP}"),
         [op, source, flag] if op == "prepare" && flag == "--stdin" => {
-            prepare(Path::new(source)).await?
+            prepare(Path::new(source), None).await?
         }
         [op, source, dest, flag] if op == "admit" && flag == "--stdin" => {
-            admit(Path::new(source), Path::new(dest)).await?
+            admit(Path::new(source), Path::new(dest), None).await?
         }
-        [op, path] if op == "read" || op == "revoke" => {
+        [op, source, device, flag] if op == "prepare-paired" && flag == "--stdin" => {
+            prepare(Path::new(source), Some(device)).await?
+        }
+        [op, source, device, dest, flag] if op == "admit-paired" && flag == "--stdin" => {
+            admit(Path::new(source), Path::new(dest), Some(device)).await?
+        }
+        [op, path] if op == "read" => {
             let p: ProfileFile<FuelViewProfile> = read_protected(Path::new(path))?;
             if !p.reader.valid() {
                 return Err("Invalid Fuel profile".into());
             }
-            if op == "read" {
-                open(p).await?
-            } else {
-                default_host(&p.endpoint)?;
-                let result: SessionViewApplied = person(
-                    "revoke",
-                    &RevokeFuelWindow {
+            open(p).await?;
+        }
+        [op, path] if op == "revoke" => {
+            let bytes = protected_bytes(Path::new(path))?;
+            let request =
+                if let Ok(p) = serde_json::from_slice::<ProfileFile<FuelViewProfile>>(&bytes) {
+                    if !p.reader.valid() {
+                        return Err("Invalid Fuel view".into());
+                    }
+                    default_host(&p.endpoint)?;
+                    RevokeFuelWindow {
                         host_id: p.reader.host_id,
                         grant_id: p.reader.grant_id,
-                    },
-                )
-                .await?;
-                println!("{}", serde_json::to_string(&result).unwrap());
-            }
+                    }
+                } else {
+                    let p: PairedFuelLocator =
+                        serde_json::from_slice(&bytes).map_err(|_| "Invalid view profile")?;
+                    if !p.valid() {
+                        return Err("Invalid Fuel view".into());
+                    }
+                    RevokeFuelWindow {
+                        host_id: p.host_id,
+                        grant_id: p.grant_id,
+                    }
+                };
+            let result: SessionViewApplied = person("revoke", &request).await?;
+            println!("{}", serde_json::to_string(&result).unwrap());
         }
         _ => return Err(HELP.into()),
     }

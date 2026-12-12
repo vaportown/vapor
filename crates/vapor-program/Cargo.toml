@@ -4,6 +4,8 @@ description = "Runs a mission's pure JavaScript step function on QuickJS-NG unde
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+homepage.workspace = true
+repository.workspace = true
 
 [dependencies]
 # QuickJS-NG 0.18.0, vendored in rquickjs-sys 0.15.0. Only `std` (error file names):

@@ -4,6 +4,8 @@ description = "The one place Vapor's host code asks the operating system: folder
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+homepage.workspace = true
+repository.workspace = true
 
 [features]
 # On-demand desktop host measurements, linked only by clients that read them.
@@ -51,7 +53,7 @@ landlock = "0.4.8"
 seccompiler = "0.5"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_System_SystemInformation"] }
+windows-sys = { version = "0.61", features = ["Win32_System_SystemInformation", "Win32_System_Power", "Win32_System_Threading"] }
 
 [dev-dependencies]
 base64 = { workspace = true }

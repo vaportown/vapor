@@ -54,6 +54,7 @@ pub mod host;
 #[cfg(feature = "host-health")]
 pub mod host_health;
 pub mod import_file;
+pub mod keep_awake;
 pub mod object_dir;
 pub mod paths;
 pub mod peer;
