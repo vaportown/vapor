@@ -263,6 +263,33 @@ pub(super) struct Watch {
     cursor: String,
 }
 
+pub(super) enum Request {
+    View(Incoming),
+    Notification(notifications::Incoming),
+}
+
+impl Request {
+    // Only answers can carry the larger form. Let the view schema select its
+    // operations so a new view cannot be missed by a second list in the relay.
+    pub(super) fn decode(kind: Option<&str>, text: &str) -> Option<Self> {
+        match kind? {
+            "paired_notification" if text.len() <= 32 * 1024 => {
+                serde_json::from_str(text).ok().map(Self::Notification)
+            }
+            "rpc_request" => None,
+            _ if text.len() <= 8192 => serde_json::from_str(text).ok().map(Self::View),
+            _ => None,
+        }
+    }
+
+    pub(super) async fn answer(self, state: &DaemonState, cfg: &RelayConfig) -> Option<String> {
+        match self {
+            Self::View(view) => answer(state, cfg, view).await,
+            Self::Notification(message) => notifications::handle(state, cfg, message).await,
+        }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(tag = "type", deny_unknown_fields)]
 pub(super) enum Incoming {
@@ -338,11 +365,7 @@ fn checked_changes(
     current().then_some(changed)
 }
 
-pub(super) async fn answer(
-    state: &DaemonState,
-    cfg: &RelayConfig,
-    incoming: Incoming,
-) -> Option<String> {
+async fn answer(state: &DaemonState, cfg: &RelayConfig, incoming: Incoming) -> Option<String> {
     let (state, cfg) = (state.clone(), cfg.clone());
     crate::blocking::run(move || {
         let (id, target, valid) = match &incoming {

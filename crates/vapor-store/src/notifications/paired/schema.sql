@@ -16,9 +16,18 @@ END;
 CREATE TRIGGER IF NOT EXISTS vapor_paired_answer_removed AFTER DELETE ON _vapor_paired_answers BEGIN
     UPDATE _vapor_view_epoch SET stamp=lower(hex(randomblob(16))) WHERE slot=1;
 END;
--- A write by any ordinary notification path retires the reviewed generation. This also
--- catches a source changing and changing back under the same millisecond stamp.
-CREATE TRIGGER IF NOT EXISTS vapor_paired_answer_source_updated AFTER UPDATE ON notifications BEGIN
+-- Reminders and duplicate reports update delivery counters without replacing the form.
+-- Compare nullable source fields too, even if the timestamp did not advance.
+DROP TRIGGER IF EXISTS vapor_paired_answer_source_updated;
+CREATE TRIGGER IF NOT EXISTS vapor_paired_answer_source_revision AFTER UPDATE ON notifications
+WHEN (OLD.id,OLD.key,OLD.kind,OLD.need,OLD.origin,OLD.signal,OLD.urgency,OLD.session,OLD.mission,
+      OLD.harness,OLD.title,OLD.body,OLD.detail,OLD.request,OLD.refs,OLD.grp,OLD.state,
+      OLD.snoozed_until,OLD.resolution,OLD.opened,OLD.updated)
+  IS NOT
+     (NEW.id,NEW.key,NEW.kind,NEW.need,NEW.origin,NEW.signal,NEW.urgency,NEW.session,NEW.mission,
+      NEW.harness,NEW.title,NEW.body,NEW.detail,NEW.request,NEW.refs,NEW.grp,NEW.state,
+      NEW.snoozed_until,NEW.resolution,NEW.opened,NEW.updated)
+BEGIN
     UPDATE _vapor_paired_answers SET state=CASE WHEN NEW.state='resolved' AND state='active'
         THEN 'elsewhere' ELSE 'withdrawn' END
         WHERE notification=OLD.id AND state IN ('pending','active');

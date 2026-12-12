@@ -409,6 +409,57 @@ fn one_reviewed_generation_and_action_survive_a_lost_reply_without_disclosing_th
 }
 
 #[test]
+fn reminding_the_person_preserves_the_reviewed_mailbox_generation() {
+    // spec[ref notification.answer.seen-version]
+    let db = VaporStore::open_in_memory(HOST).unwrap();
+    let review = issue(&db);
+    let loc = &review.locator;
+    let other = Audience {
+        device_id: "tablet".into(),
+        ..who()
+    };
+    let pending = another_review(&db, &other).unwrap();
+    let due = db
+        .notification(SOURCE)
+        .unwrap()
+        .unwrap()
+        .life
+        .remind_at
+        .unwrap();
+    let tick = Write {
+        writer: "daemon",
+        trust: Trust::Internal,
+        now: due,
+        ..write()
+    };
+    db.notification_step(tick, SOURCE, &Step::Due)
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let life = db.notification(SOURCE).unwrap().unwrap().life;
+    assert_eq!(life.updated, loc.seen_updated);
+    assert!(life.remind_at.unwrap() > due);
+    assert_eq!(
+        db.show_paired_notification(&who(), loc, due, &|_| Ok(true))
+            .unwrap(),
+        Some(review.form),
+    );
+    assert!(
+        db.approve_notification_pair(&other, &pending.locator, due, &|_| Ok(true), &|| Some(due),)
+            .unwrap()
+    );
+    let answer = db
+        .answer_notification_pair(&who(), loc, &sub(loc), due, &|_| Ok(true), &|| Some(due))
+        .unwrap();
+    assert_eq!(answer.disposition, Disposition::Applied);
+    assert_eq!(
+        db.notification_pair_receipt(&other, &pending.locator, ID, due, &|_| Ok(true))
+            .unwrap(),
+        Disposition::AlreadyResolvedElsewhere
+    );
+}
+
+#[test]
 fn identical_timestamp_and_restored_form_bytes_never_resurrect_a_grant() {
     let db = VaporStore::open_in_memory(HOST).unwrap();
     let loc = issue(&db).locator;
