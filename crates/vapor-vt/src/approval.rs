@@ -244,8 +244,8 @@ fn read_every_way(
 const MAX_TEXT: usize = 16_384;
 /// Most choices a request offers.
 const MAX_CHOICES: usize = 6;
-/// Most rows one choice's label may wrap onto.
-const MAX_WRAPPED_ROWS: usize = 3;
+/// Most continuation lines a single wrapped choice label may span.
+const MAX_WRAPPED_ROWS: usize = 16;
 
 /// Choices read upward from just above the key row: `(selected, count, first row)`.
 /// Each choice is `<pointer?><n>. <label>`; rows indented deeper than the choices continue
@@ -2442,6 +2442,39 @@ mod tests {
         let request = read_approval_request_lines(ProviderKind::Codex, &rows, 120).unwrap();
         assert!(request.unclear.is_some());
         assert_eq!(request.summary, "echo safe\nrm -rf ~");
+    }
+
+    // Regression: Codex choice 2 ("Yes, and don't ask again for commands that start with ...")
+    // wraps past 4 rows in narrow split panes and previously made choices() return None.
+    #[test]
+    fn codex_choice_wrapping_past_four_rows_is_still_read() {
+        let rows: Vec<String> = [
+            "  Would you like to run the following command?",
+            "",
+            "  Environment: local",
+            "",
+            "  Reason: Verify merge status and checks.",
+            "",
+            "  $ gh pr view 272 --json state,mergedAt,mergeCommit,headRefOid,mergeStateStatus",
+            "",
+            "› 1. Yes, proceed (y)",
+            "  2. Yes, and don't ask again for commands that start with `gh pr view 272 --json",
+            "     'url,mergedAt,state,mergeCommit,headRefOid,autoMergeRequest,mergeStateStatus'",
+            "     --jq '{state,mergedAt,mergeCommit,headRefOid,autoMerge:(.autoMergeRequest!=",
+            "     null),mergeStateStatus,total:(.statusCheckRollup|length),remaining:[.status",
+            "     CheckRollup[]|select(.conclusion!=\"SUCCESS\")|[.name,.status]]}'` (p)",
+            "  3. No, and tell Codex what to do differently (esc)",
+            "",
+            "  Press enter to confirm or esc to cancel",
+        ]
+        .map(String::from)
+        .to_vec();
+        let request = read_approval_request_lines(ProviderKind::Codex, &rows, 96).unwrap();
+        assert_eq!(request.kind, ApprovalKind::Command);
+        assert_eq!(request.selected, 0);
+        assert_eq!(request.approve_once, 0);
+        assert_eq!(request.choice_count, 3);
+        assert_eq!(request.unclear, None);
     }
 
     // Regression: Claude's "Read file" dialog read as an edit.
