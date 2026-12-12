@@ -4,6 +4,8 @@ description = "The one place Vapor's host code asks the operating system: folder
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+homepage.workspace = true
+repository.workspace = true
 
 [features]
 # On-demand desktop host measurements, linked only by clients that read them.

@@ -36,6 +36,8 @@ members = [
 version = "0.7.21"
 edition = "2024"
 license = "FSL-1.1-MIT"
+homepage = "https://vapor.town/harness"
+repository = "https://github.com/vaportown/vapor"
 
 [workspace.dependencies]
 vapor-proto = { version = "0.7.21", path = "crates/vapor-proto" }

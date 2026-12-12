@@ -3,6 +3,8 @@ name = "vapor-kernel"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+homepage.workspace = true
+repository.workspace = true
 
 # The mission actor without I/O: the state record, the mailbox and its keys, the
 # step, the effect journal's protocol, supervision of children, the Decision as

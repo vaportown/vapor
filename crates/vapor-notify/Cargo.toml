@@ -3,6 +3,8 @@ name = "vapor-notify"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+homepage.workspace = true
+repository.workspace = true
 
 # Notification records without I/O: the record's shape and its checks, the
 # lifecycle as one state machine, the answer rules, and the reminder schedule. The
