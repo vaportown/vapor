@@ -1551,9 +1551,11 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                             let project = state
                                 .selected_task()
                                 .map_or("", |task| task.project.as_str());
-                            match handle
-                                .block_on(client.forum_page(project, state.forum_thread.as_deref()))
-                            {
+                            match handle.block_on(client.forum_page_at(
+                                project,
+                                state.forum_thread.as_deref(),
+                                state.forum_cursor(),
+                            )) {
                                 Ok(page) => {
                                     state.set_forum_page(Some(page));
                                     state.status_message = None;
