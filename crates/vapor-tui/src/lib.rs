@@ -11,6 +11,7 @@ mod external_editor;
 mod forum_panel;
 mod forum_thread;
 pub mod graphics;
+mod keep_awake;
 mod pointer;
 pub mod sessions_view;
 pub mod surface_feed;
@@ -244,6 +245,12 @@ where
         config.rex_summary,
         config.daemon_label,
     );
+    let keep_awake = keep_awake::Controller::start();
+    state.keep_awake = vapor_os::keep_awake::TERMINAL_CONTROL.then_some(if keep_awake.is_some() {
+        keep_awake::Status::Applying
+    } else {
+        keep_awake::Status::WorkerUnavailable
+    });
     state.voice.no_color = std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty());
     let term = std::env::var("TERM").unwrap_or_default();
     let raw_program = std::env::var("TERM_PROGRAM").unwrap_or_default();
@@ -265,6 +272,9 @@ where
     while !state.should_quit && signals.received().is_none() {
         // Time the loop spends on other work is not time a held key could have repeated.
         let busy = Instant::now();
+        if let Some(controller) = &keep_awake {
+            controller.refresh(&mut state);
+        }
         apply_updates(&mut state);
         state.voice_stall(busy.elapsed());
         if std::mem::take(&mut state.external_editor_requested)
