@@ -115,6 +115,16 @@ async fn dispatch(
                 "Attach files from a paired device.",
             ));
         }
+        // The generated file instruction must never stand in for the person's prompt.
+        if vapor_core::dispatch::extract_at_project(&req.prompt)
+            .1
+            .is_empty()
+        {
+            return Err(refused(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "Write a prompt before attaching a file.",
+            ));
+        }
         // Reserve the reference before importing. No mobile path or original
         // file name enters the prompt, task, or event log.
         let reference = |id: &str| {

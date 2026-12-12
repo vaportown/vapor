@@ -1315,6 +1315,20 @@ async fn dispatch_capture_requires_a_paired_host_and_a_closed_request() {
     input["host_id"] = json!("other");
     assert_eq!(send(&paired, &input, None).await, StatusCode::CONFLICT);
     input["host_id"] = json!(f.state.host_id());
+    for prompt in ["@vapor", " @vapor:  ", "  "] {
+        input["prompt"] = json!(prompt);
+        assert_eq!(
+            send(&paired, &input, None).await,
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+    }
+    let service = Service::open(&f.state).unwrap();
+    assert!(
+        manifest::list(&service.db, &Default::default())
+            .unwrap()
+            .is_empty()
+    );
+    input["prompt"] = json!("Read this");
     input["unexpected"] = json!(true);
     assert_eq!(
         send(&paired, &input, None).await,
