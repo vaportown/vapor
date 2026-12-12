@@ -50,6 +50,7 @@ For longer-lived internal or external upstream change requests across GitHub/GHE
 - A shell tool may stop a long wait. Add `--key <key>` so asking again finds the open question, or `--no-wait` to return at once.
 - `vapor report "<title>" --body "<text>"` leaves a report the person reads later. It never interrupts. Add `--problem` when something went wrong.
 - `vapor notification ls` lists what needs the person on this host. The local person’s app uses `vapor notification form list|show|answer` to review and answer an offered request. A wrapped session can ask the person and wait for their reply.
+- The person can share one offered form with a paired device. `vapor notification paired prepare --stdin` shows the recipient and form. Only the person can use `vapor notification paired approve --stdin` to grant access, `vapor notification paired grants --stdin` to find grant IDs on this host, or `vapor notification paired revoke --stdin` to withdraw access.
 
 ## Resume a Claude conversation
 

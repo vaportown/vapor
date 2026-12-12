@@ -63,6 +63,7 @@ pub(super) fn open_authority(conn: &SqliteConn) -> Result<(), String> {
           END;";
     conn.with_tx(|tx| {
         tx.exec_batch(PAIRED_SCHEMA)?;
+        tx.exec_batch(include_str!("notifications/paired/schema.sql"))?;
         // ATTACH ':memory:' creates a private, empty witness for this connection.
         let fresh = anonymous || fresh_file_witness(tx)?;
         if fresh {
@@ -78,14 +79,14 @@ pub(super) fn open_authority(conn: &SqliteConn) -> Result<(), String> {
             // On an empty store there is nothing to revoke. Preparing these
             // deletions also compiles all dependent member and Fuel triggers.
             let has_state = !tx.query(
-                "SELECT 1 WHERE EXISTS(SELECT 1 FROM _vapor_view_grants) OR EXISTS(SELECT 1 FROM _vapor_view_sources) OR EXISTS(SELECT 1 FROM _vapor_selection_effects)",
+                "SELECT 1 WHERE EXISTS(SELECT 1 FROM _vapor_view_grants) OR EXISTS(SELECT 1 FROM _vapor_view_sources) OR EXISTS(SELECT 1 FROM _vapor_selection_effects) OR EXISTS(SELECT 1 FROM _vapor_paired_answers)",
                 &[],
             )?.is_empty();
             if has_state {
                 // An in-flight disclosure can outlive the last authorized source.
                 tx.exec_batch("UPDATE _vapor_selection_effects SET phase='outcome_unknown', settled=coalesce(settled,0), generation=''
                     WHERE phase IN ('prepared','queued','outcome_unknown');
-                    DELETE FROM _vapor_view_grants; DELETE FROM _vapor_view_sources;")?;
+                    DELETE FROM _vapor_paired_answers; DELETE FROM _vapor_view_grants; DELETE FROM _vapor_view_sources;")?;
             }
             tx.exec_batch(RESET_EPOCH)?;
         }

@@ -6,6 +6,8 @@
 //! `notification.*` event in the same transaction, the deliveries the built-in
 //! triggers write, and the request ids that make each route write idempotent.
 
+pub mod paired;
+
 use serde_json::{Value, json};
 use vapor_events::{Append, Draft, Origin, Subject, Timestamp, Trust};
 use vapor_notify::machine::{self, Command, Effect, Lifecycle, Refusal};
@@ -679,100 +681,107 @@ impl VaporStore {
         surface: Option<&str>,
     ) -> Result<Result<Option<StepReceipt>, Refusal>, String> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.conn.with_tx(|conn| {
-            let digest = step.answer_digest(surface)?;
-            if let Some(answer) = repeated(conn, &w, step.verb(), Some(id))? {
-                if let (Ok(response), Some(request), Some(digest)) =
-                    (&answer, w.request_id, &digest)
-                {
-                    let stored = conn.query_cached(
-                        "SELECT digest FROM _vapor_notification_answer_inputs WHERE request_id=?1",
-                        &[request.into()],
-                    )?;
-                    let matches = match stored.first() {
-                        Some(row) => row.0[0].as_blob() == Some(digest.as_slice()),
-                        None => {
-                            surface.is_none()
-                                && step.matches_legacy_answer(&response["notification"])
-                        }
-                    };
-                    if !matches {
-                        return Ok(Err(Refusal::Invalid(
-                            "this request id was used for another answer".into(),
-                        )));
-                    }
-                }
-                return Ok(answer.map(|response| {
-                    Some(StepReceipt {
-                        response,
-                        applied: false,
-                    })
-                }));
-            }
-            let Some(row) = by(conn, "id = ?1", id)? else {
-                return Ok(Ok(None));
-            };
-            // Settle the deadline in the same transaction even if the timer was
-            // suspended. A late person action receives the recorded disposition.
-            if matches!(step, Step::Answer { .. })
-                && row.life.resolution.is_none()
-                && row
-                    .content
-                    .request
-                    .as_ref()
-                    .and_then(|r| r.expires)
-                    .is_some_and(|expiry| expiry <= w.now)
-            {
-                let (expired, _) = step_in(conn, &w, row, &Step::Due)?
-                    .map_err(|_| "due notification refused its deadline")?;
-                let reason = expired
-                    .life
-                    .resolution
-                    .ok_or("notification deadline did not resolve")?;
-                return Ok(Err(Refusal::Resolved(reason)));
-            }
-            if matches!(step, Step::Answer { .. })
-                && row.life.resolution.is_none()
-                && row
-                    .content
-                    .request
-                    .as_ref()
-                    .is_none_or(|r| r.answer_path != vapor_notify::AnswerPath::Mailbox)
-            {
-                return Ok(Err(Refusal::Invalid(
-                    "this request no longer accepts mailbox answers".into(),
-                )));
-            }
-            if let (Some(surface), Step::Answer { given, .. }) = (surface, step)
-                && row.life.resolution.is_none()
-                && !row.content.request.as_ref().is_some_and(|r| {
-                    r.actions.iter().any(|a| {
-                        a.id == given.action
-                            && (a.surfaces.is_empty() || a.surfaces.iter().any(|s| s == surface))
-                    })
-                })
-            {
-                return Ok(Err(Refusal::Invalid(
-                    "this action is unavailable on this surface".into(),
-                )));
-            }
-            let (row, effect) = match step_in(conn, &w, row, step)? {
-                Ok(done) => done,
-                Err(refusal) => return Ok(Err(refusal)),
-            };
-            let response = json!({ "notification": row.view() });
-            remember(conn, &w, step.verb(), &row.id, &response)?;
-            if let (Some(request), Some(digest)) = (w.request_id, digest) {
-                conn.execute_cached(
-                    "INSERT INTO _vapor_notification_answer_inputs VALUES(?1,?2)",
-                    &[request.into(), digest.into()],
+        guard
+            .conn
+            .with_tx(|conn| Self::notification_step_in(conn, w, id, step, surface))
+    }
+
+    fn notification_step_in(
+        conn: &SqliteConn,
+        w: Write<'_>,
+        id: &str,
+        step: &Step,
+        surface: Option<&str>,
+    ) -> Result<Result<Option<StepReceipt>, Refusal>, String> {
+        let digest = step.answer_digest(surface)?;
+        if let Some(answer) = repeated(conn, &w, step.verb(), Some(id))? {
+            if let (Ok(response), Some(request), Some(digest)) = (&answer, w.request_id, &digest) {
+                let stored = conn.query_cached(
+                    "SELECT digest FROM _vapor_notification_answer_inputs WHERE request_id=?1",
+                    &[request.into()],
                 )?;
+                let matches = match stored.first() {
+                    Some(row) => row.0[0].as_blob() == Some(digest.as_slice()),
+                    None => {
+                        surface.is_none() && step.matches_legacy_answer(&response["notification"])
+                    }
+                };
+                if !matches {
+                    return Ok(Err(Refusal::Invalid(
+                        "this request id was used for another answer".into(),
+                    )));
+                }
             }
-            Ok(Ok(Some(StepReceipt {
-                response,
-                applied: effect != Effect::Nothing,
-            })))
-        })
+            return Ok(answer.map(|response| {
+                Some(StepReceipt {
+                    response,
+                    applied: false,
+                })
+            }));
+        }
+        let Some(row) = by(conn, "id = ?1", id)? else {
+            return Ok(Ok(None));
+        };
+        // Settle the deadline in the same transaction even if the timer was
+        // suspended. A late person action receives the recorded disposition.
+        if matches!(step, Step::Answer { .. })
+            && row.life.resolution.is_none()
+            && row
+                .content
+                .request
+                .as_ref()
+                .and_then(|r| r.expires)
+                .is_some_and(|expiry| expiry <= w.now)
+        {
+            let (expired, _) = step_in(conn, &w, row, &Step::Due)?
+                .map_err(|_| "due notification refused its deadline")?;
+            let reason = expired
+                .life
+                .resolution
+                .ok_or("notification deadline did not resolve")?;
+            return Ok(Err(Refusal::Resolved(reason)));
+        }
+        if matches!(step, Step::Answer { .. })
+            && row.life.resolution.is_none()
+            && row
+                .content
+                .request
+                .as_ref()
+                .is_none_or(|r| r.answer_path != vapor_notify::AnswerPath::Mailbox)
+        {
+            return Ok(Err(Refusal::Invalid(
+                "this request no longer accepts mailbox answers".into(),
+            )));
+        }
+        if let (Some(surface), Step::Answer { given, .. }) = (surface, step)
+            && row.life.resolution.is_none()
+            && !row.content.request.as_ref().is_some_and(|r| {
+                r.actions.iter().any(|a| {
+                    a.id == given.action
+                        && (a.surfaces.is_empty() || a.surfaces.iter().any(|s| s == surface))
+                })
+            })
+        {
+            return Ok(Err(Refusal::Invalid(
+                "this action is unavailable on this surface".into(),
+            )));
+        }
+        let (row, effect) = match step_in(conn, &w, row, step)? {
+            Ok(done) => done,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let response = json!({ "notification": row.view() });
+        remember(conn, &w, step.verb(), &row.id, &response)?;
+        if let (Some(request), Some(digest)) = (w.request_id, digest) {
+            conn.execute_cached(
+                "INSERT INTO _vapor_notification_answer_inputs VALUES(?1,?2)",
+                &[request.into(), digest.into()],
+            )?;
+        }
+        Ok(Ok(Some(StepReceipt {
+            response,
+            applied: effect != Effect::Nothing,
+        })))
     }
 
     /// The unresolved record with `key`, if there is one.

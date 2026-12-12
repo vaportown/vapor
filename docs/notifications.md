@@ -79,3 +79,55 @@ vapor report <title...> [--body <text>] [--problem]
 ## Retention
 
 Records stay on this host and are not synced. Thirty days after a record resolves, its body, its detail, a declared record's title, and any answer text are cleared, and the request ids that changed it are forgotten. Events about records carry ids and states, never text an agent or a person wrote.
+
+## Review one mailbox form for a paired iPhone
+
+The host owner can review one `needs_you` mailbox request for one signed-in iPhone. The review names the host, device, notification, exact `updated` timestamp, and actions offered on iOS. Preparing and approving a review require a relay configured for the paired mailbox audience.
+
+Use a local terminal outside a session. Put the identifiers and timestamp from the request into `source.json`.
+
+```json
+{
+  "host_id": "example-host",
+  "device_id": "example-phone",
+  "notification_id": "ntf_example",
+  "seen_updated": "2026-12-01T12:00:00.000Z",
+  "actions": ["reply"]
+}
+```
+
+```sh
+umask 077
+work=$(mktemp -d)
+vapor notification paired prepare --stdin < source.json > "$work/review.json"
+jq '{locator, form}' "$work/review.json"
+```
+
+Check the recipient, timestamp, question, and offered actions. Preparing the same pending review again returns its grant ID. The iPhone cannot read the form until you approve that review.
+
+If you want to share this form with that iPhone, approve the locator.
+
+```sh
+jq '.locator' "$work/review.json" > "$work/locator.json"
+vapor notification paired approve --stdin < "$work/locator.json"
+```
+
+Open `locator.json` on the reviewed iPhone. The phone signs in with its own device identity. A replacement, an expired request, or a changed form can require a new review.
+
+### Find or withdraw a grant
+
+You can find or revoke grants on the host while the phone is offline. If you lost the locator, list the grant IDs, devices, notifications, and stored states. The list omits questions, answers, and credentials.
+
+```sh
+jq '{host_id}' source.json | vapor notification paired grants --stdin
+```
+
+A page holds up to 64 grants. If it includes `next`, pass its value as `after` alongside `host_id` to get the following page. The host keeps up to 1,024 records. At capacity, it can reuse a withdrawn slot. To free a different slot, select a grant you want to retire and send its `host_id` and `grant_id` to `revoke`. Revoking a grant also removes access to its answer receipt.
+
+```sh
+jq '{host_id, grant_id}' "$work/locator.json" | vapor notification paired revoke --stdin
+```
+
+The relay admits the phone's request when the current connected host claims it. The host separately checks the local grant and original form when it commits the answer. If the phone is unpaired after that commitment, the relay withholds the receipt and the host retains the completed answer.
+
+An interrupted submission is recovered through the original request's opaque receipt. A status of `applied` belongs to that submission. A status of `already_resolved_elsewhere` omits the other writer's answer. Complete revocation withdraws further form and receipt access. The ordinary notification and Mission checkpoint remain authoritative on the originating host.
