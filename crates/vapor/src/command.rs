@@ -2473,8 +2473,15 @@ async fn run_provider(
     let mission_run =
         task_id.filter(|id| launch == SessionLaunch::Provider && crate::mission::is_run_id(id));
     if let Some(run) = mission_run {
+        use vapor_proto::missions::MissionLaunchContext;
         let (prompt, class, path, spare) =
-            crate::mission_checkpoint::launch_context(&client, run).await?;
+            match crate::mission_checkpoint::launch_context(&client, run).await? {
+                MissionLaunchContext::Ordinary(context) => context,
+                MissionLaunchContext::Private { private_mailbox_v1 } => {
+                    config.private_mailbox = true;
+                    private_mailbox_v1
+                }
+            };
         if !extra_args.is_empty() || cwd.canonicalize().ok().as_ref() != Some(&path) {
             crate::mission_checkpoint::wrapper_finished(run, false)?;
             return Err(

@@ -1618,3 +1618,4 @@ fn completed_pass_cannot_reappear_after_restoring_a_primary_only_field_snapshot(
     std::fs::remove_dir_all(dir).unwrap();
 }
 mod fuel_window;
+mod mailbox_wait;

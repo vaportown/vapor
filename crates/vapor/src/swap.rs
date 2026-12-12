@@ -576,6 +576,8 @@ pub struct RunnerConfig {
     pub mission_class: Option<WorkClass>,
     pub launch_orders: Option<vapor_core::mission_routing::MissionRoutingPreferences>,
     pub mission_run_id: Option<String>,
+    /// Only the authenticated host context can mark this pass private.
+    pub private_mailbox: bool,
     pub spare_capacity: bool,
     pub extra_args: Vec<String>,
     pub initial_prompt: Option<String>,
@@ -632,6 +634,7 @@ impl RunnerConfig {
             mission_class: None,
             launch_orders: None,
             mission_run_id: None,
+            private_mailbox: false,
             spare_capacity: false,
             extra_args: Vec::new(),
             initial_prompt: None,
@@ -2285,10 +2288,12 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let effective_judges = self.config.approvals.judges.effective_for(oversight);
         // Each judge gets its own time; past all of them, and a margin, the person decides.
         let judge_deadline = judge_deadline_for(&effective_judges);
-        let prewarm_owned = !matches!(
-            self.config.approvals.mode,
-            crate::approvals::ApprovalMode::Off
-        ) && self.judge.is_none()
+        let prewarm_owned = !self.config.private_mailbox
+            && !matches!(
+                self.config.approvals.mode,
+                crate::approvals::ApprovalMode::Off
+            )
+            && self.judge.is_none()
             && self.spawn_customizer.is_none();
         // Dropped when the session is over, however this function is left.
         let mut approver = ApproverAtExit {
@@ -2319,12 +2324,14 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         }
         let (judged_tx, judged_rx) = mpsc::channel::<(String, JudgeResult)>();
         let mut facts = SessionFacts {
+            private_mailbox: self.config.private_mailbox,
             cwd: self.config.cwd.clone(),
             home: std::env::var("HOME").ok(),
             task: self
                 .config
                 .initial_prompt
                 .as_deref()
+                .filter(|_| !self.config.private_mailbox)
                 .map(|p| p.chars().take(2_000).collect()),
         };
 
@@ -3041,7 +3048,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             if let Some(event) = tracker.poll(now, now_secs(), answering) {
                 self.emit_event(event);
             }
-            if let Some(title) = titles.take_due(now) {
+            if let Some(title) = titles
+                .take_due(now)
+                .filter(|_| !self.config.private_mailbox)
+            {
                 facts.task = Some(title.clone());
                 self.emit_event(PoolEvent::SessionTitle {
                     session_id: self.config.session_id.clone(),
@@ -3063,7 +3073,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             let _ = self.report_approval(record, &active, &mut host_out, &mut last_osc_status);
         }
         // A title the client set shortly before it exited is its last name.
-        if let Some(title) = titles.take_last() {
+        if let Some(title) = titles.take_last().filter(|_| !self.config.private_mailbox) {
             self.emit_event(PoolEvent::SessionTitle {
                 session_id: self.config.session_id.clone(),
                 title,
@@ -3981,6 +3991,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             None => self.config.extra_args.clone(),
         };
         if account.provider == ProviderKind::Codex
+            && !self.config.private_mailbox
             && self.config.native_auto_review
             && self.config.approvals.mode == crate::approvals::ApprovalMode::Auto
         {
