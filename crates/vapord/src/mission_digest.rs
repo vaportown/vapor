@@ -175,13 +175,12 @@ async fn qualified(
     let home = state.effective_home_dir();
     let routes = crate::blocking::run(move || {
         let prefs = MissionRoutingPreferences::fixed_order(vec![ModelFamily::Sonnet]);
-        mission_routing::resolve_ordered(
+        mission_routing::resolve_for_admission(
             &home,
             &home,
             WorkClass::Routine,
             &candidates,
-            false,
-            Some(&prefs),
+            &prefs,
         )
     })
     .await

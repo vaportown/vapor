@@ -26,7 +26,14 @@ async fn selected_model_uses_the_paired_hosts_catalog_before_opening_rex() {
         let home = temp.path();
         vapor_test_support::write_executable(
             home.join("agy"),
-            "#!/bin/sh\n[ \"$1\" = models ] || exit 1\nprintf 'gemini-10-hydrogen-max\\tHydrogen\\n'\n",
+            r#"#!/bin/sh
+[ "$1" = models ] || exit 1
+if [ -f "$HOME/withdrawn" ]; then
+    printf 'gemini-10-carbon-max\tCarbon\n'
+else
+    printf 'gemini-10-hydrogen-max\tHydrogen\n'
+fi
+"#,
             0o700,
         );
         let output = std::process::Command::new(std::env::current_exe().unwrap())
@@ -170,6 +177,13 @@ esac
 "#,
         0o700,
     );
+    // spec[ref routing.explain.output] A release can disappear and return without a CLI update.
+    std::fs::write(home.join("withdrawn"), "").unwrap();
+    let (status, reason) = send(&mut wire, &host.0, "hydrogen", prompt).await;
+    assert_eq!(status, 422, "{reason}");
+    assert!(!home.join("pane-argv").exists());
+    assert!(state.list_tasks().is_empty());
+    std::fs::remove_file(home.join("withdrawn")).unwrap();
     let (status, receipt) = send(&mut wire, &host.0, "hydrogen", prompt).await;
     assert_eq!(status, 200, "{receipt}");
     let task = &receipt["task"];
