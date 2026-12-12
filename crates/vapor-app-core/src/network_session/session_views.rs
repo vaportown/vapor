@@ -106,6 +106,14 @@ pub struct SessionsViewReader {
     stop: watch::Sender<bool>,
 }
 
+pub(super) fn valid_device_bearer(device_bearer: &str) -> bool {
+    device_bearer.strip_prefix("vpt_").is_some_and(|s| {
+        s.len() == 64
+            && s.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
+}
+
 #[uniffi::export]
 impl SessionsViewReader {
     #[uniffi::constructor]
@@ -142,11 +150,7 @@ impl SessionsViewReader {
         if locator.version != 1
             || locator.issuer != PAIRED_ISSUER
             || locator.audience != PAIRED_AUDIENCE
-            || !device_bearer.strip_prefix("vpt_").is_some_and(|s| {
-                s.len() == 64
-                    && s.bytes()
-                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-            })
+            || !valid_device_bearer(&device_bearer)
         {
             return Err(invalid("invalid paired Sessions reader"));
         }
