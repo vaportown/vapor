@@ -27,8 +27,9 @@ const RECEIVER: &str = "SELECT s.incarnation,json_extract(t.record_json,'$.sessi
          FROM _vapor_view_sources s JOIN core_tasks t ON t.id=s.task JOIN task_history_origins o ON o.task_rowid=t.rowid
          WHERE s.task=?1 AND s.project=?2 AND s.origin='h:'||?3 AND s.origin=o.origin AND s.live=1 AND t.deleted=0
            AND s.state IN ('working','waiting','idle')";
-const ENTRY: &str = "SELECT project,quote,revision,task,incarnation,wrapper,pid,destination,receipt,phase,expires,generation,started IS NOT NULL,settled IS NOT NULL
-        FROM _vapor_selection_effects WHERE host=?1 AND request=?2";
+const ENTRY: &str = "SELECT project,quote,revision,task,incarnation,wrapper,pid,destination,receipt,phase,expires,generation,started IS NOT NULL,settled IS NOT NULL,
+        m.fuel_grant,m.mark FROM _vapor_selection_effects e LEFT JOIN _vapor_selection_marks m USING(host,request)
+        WHERE e.host=?1 AND e.request=?2";
 const REFUSE: &str = "UPDATE _vapor_selection_effects SET phase='refused',settled=?3 WHERE host=?1 AND request=?2 AND phase IN ('queued','prepared')";
 const REQUEST_DIGEST: &str =
     "SELECT args FROM _vapor_selection_effects WHERE host=?1 AND request=?2";
@@ -139,32 +140,70 @@ fn receiver(
 
 fn passage(
     tx: &SqliteConn,
+    device: &str,
     host: &str,
     project: &str,
     source: &SelectionSource,
     check: &TextCheck<'_>,
 ) -> Result<String> {
-    let SelectionSource::FieldForumQuote { quote_id, revision } = source;
-    let quote = scoped_quotes(
-        tx,
-        host,
-        project,
-        "",
-        None,
-        QuoteScope::Request(quote_id),
-        check,
-    )?
-    .and_then(|mut page| page.items.pop())
-    .filter(|q| q.selection.source_revision == *revision)
-    .ok_or(Refusal::Unavailable)?;
-    // The terminal must transmit the exact reviewed bytes. A selection that cannot fit its
-    // one-line composer must be narrowed by the person, never truncated or rewritten.
-    if inbox_line_with_limit(&quote.text, MAX_TYPED - PREFIX.len()) != quote.text
-        || !check(&format!("{PREFIX}{}", quote.text))?
-    {
-        return Err(Refusal::Unavailable);
+    match source {
+        SelectionSource::FieldForumQuote { quote_id, revision } => {
+            let quote = scoped_quotes(
+                tx,
+                host,
+                project,
+                "",
+                None,
+                QuoteScope::Request(quote_id),
+                check,
+            )?
+            .and_then(|mut page| page.items.pop())
+            .filter(|q| q.selection.source_revision == *revision)
+            .ok_or(Refusal::Unavailable)?;
+            // The terminal must transmit the exact reviewed bytes. A selection that cannot fit its
+            // one-line composer must be narrowed by the person, never truncated or rewritten.
+            if inbox_line_with_limit(&quote.text, MAX_TYPED - PREFIX.len()) != quote.text
+                || !check(&format!("{PREFIX}{}", quote.text))?
+            {
+                return Err(Refusal::Unavailable);
+            }
+            Ok(quote.text)
+        }
+        SelectionSource::ReviewedFuelMark {
+            grant_id,
+            mark_id,
+            revision,
+        } => {
+            let reference = vapor_proto::fuel_views::FuelMarkReference {
+                host_id: host.into(),
+                project: project.into(),
+                grant_id: grant_id.clone(),
+                mark_id: mark_id.clone(),
+                revision: revision.clone(),
+            };
+            for value in [host, project, grant_id, mark_id, revision] {
+                if !check(value)? {
+                    return Err(Refusal::Unavailable);
+                }
+            }
+            let current =
+                crate::fuel_views::resolve_mark_in_snapshot(tx, device, &reference, check)?
+                    .ok_or(Refusal::Unavailable)?;
+            let mark = current.mark;
+            let line = format!(
+                "UTC [{},{}) {} microfuel ({} priced, {} unpriced)",
+                mark.start_secs,
+                current.end_secs,
+                mark.measured_microfuel,
+                mark.measured_passes,
+                mark.unpriced_passes
+            );
+            if !check(&line)? || !check(&format!("{PREFIX}{line}"))? {
+                return Err(Refusal::Unavailable);
+            }
+            Ok(line)
+        }
     }
-    Ok(quote.text)
 }
 
 struct Entry {
@@ -194,9 +233,21 @@ fn entry(tx: &SqliteConn, host: &str, id: &str) -> Result<Entry> {
             host_id: host.to_owned(),
             project: r.get_string(0),
             request_id: id.to_owned(),
-            source: SelectionSource::FieldForumQuote {
-                quote_id: r.get_string(1),
-                revision: r.get_string(2),
+            source: match (r.get_string(1), r.get_opt_string(14), r.get_opt_string(15)) {
+                (quote_id, None, None) if !quote_id.is_empty() => {
+                    SelectionSource::FieldForumQuote {
+                        quote_id,
+                        revision: r.get_string(2),
+                    }
+                }
+                (empty, Some(grant_id), Some(mark_id)) if empty.is_empty() => {
+                    SelectionSource::ReviewedFuelMark {
+                        grant_id,
+                        mark_id,
+                        revision: r.get_string(2),
+                    }
+                }
+                _ => return Err(Refusal::Unavailable),
             },
             recipient: SelectionRecipient {
                 task_id: r.get_string(3),
@@ -221,6 +272,7 @@ impl Entry {
     fn current(
         &self,
         tx: &SqliteConn,
+        device: &str,
         now: u64,
         check: &TextCheck<'_>,
         generation: &WrapperGeneration<'_>,
@@ -239,7 +291,7 @@ impl Entry {
         {
             return Err(Refusal::Unavailable);
         }
-        passage(tx, &r.host_id, &r.project, &r.source, check)
+        passage(tx, device, &r.host_id, &r.project, &r.source, check)
     }
     fn status(&self) -> SelectionStatus {
         SelectionStatus {
@@ -282,17 +334,18 @@ impl VaporStore {
     fn selection_tx<T>(
         &self,
         host: &str,
-        work: impl FnOnce(&SqliteConn) -> Result<T>,
+        work: impl FnOnce(&SqliteConn, &str) -> Result<T>,
     ) -> Result<T> {
         let db = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if db.clock.device_hex16() != normalize_device_hex16(host) {
+        let device = db.clock.device_hex16();
+        if device != normalize_device_hex16(host) {
             return Err(Refusal::Unavailable);
         }
         db.conn.with_tx(|tx| {
             if !checked_epoch(tx)? {
                 return Ok(Err(Refusal::Unavailable));
             }
-            match work(tx) {
+            match work(tx, device) {
                 Err(Refusal::Storage) => Err("selection storage unavailable".to_owned()),
                 result => Ok(result),
             }
@@ -352,7 +405,7 @@ impl VaporStore {
         let Some(expected) = expected else {
             return Ok(false);
         };
-        match e.current(&db.conn, now, check, generation) {
+        match e.current(&db.conn, device, now, check, generation) {
             Ok(current) => Ok(current == expected),
             Err(Refusal::Unavailable) => Ok(false),
             Err(error) => Err(error),
@@ -366,8 +419,8 @@ impl VaporStore {
         check: &TextCheck<'_>,
         generation: &WrapperGeneration<'_>,
     ) -> Result<SelectionPreview> {
-        self.selection_tx(&r.host_id, |tx| {
-            if !request_id(&r.request_id) || !checked_text(&r.project, 1024, check)? {
+        self.selection_tx(&r.host_id, |tx, device| {
+            if !request_id(&r.request_id) || !r.source.valid() || !checked_text(&r.project, 1024, check)? {
                 return Err(Refusal::Unavailable);
             }
             let args = format!("{:x}", Sha256::digest(encoded(r)?.as_bytes()));
@@ -388,8 +441,15 @@ impl VaporStore {
                     check,
                     generation,
                 )?;
-                passage(tx, &r.host_id, &r.project, &r.source, check)?;
-                let SelectionSource::FieldForumQuote { quote_id, revision } = &r.source;
+                passage(tx, device, &r.host_id, &r.project, &r.source, check)?;
+                let (quote_id, revision) = match &r.source {
+                    SelectionSource::FieldForumQuote {quote_id,revision} => (quote_id.as_str(), revision),
+                    SelectionSource::ReviewedFuelMark {grant_id,mark_id,revision} => {
+                        tx.execute_cached("INSERT INTO _vapor_selection_marks(host,request,fuel_grant,mark) VALUES(?1,?2,?3,?4)",
+                            &[r.host_id.as_str().into(), r.request_id.as_str().into(), grant_id.as_str().into(), mark_id.as_str().into()])?;
+                        ("", revision)
+                    }
+                };
                 // The first admitted row and its source/witness guards commit together.
                 // A competing writer cannot observe either half of this transaction.
                 if tx
@@ -408,7 +468,7 @@ impl VaporStore {
                         r.request_id.as_str().into(),
                         args.into(),
                         r.project.as_str().into(),
-                        quote_id.as_str().into(),
+                        quote_id.into(),
                         revision.as_str().into(),
                         r.recipient.task_id.as_str().into(),
                         dest.incarnation.into(),
@@ -424,7 +484,7 @@ impl VaporStore {
             if e.phase != SelectionPhase::Prepared {
                 return Err(Refusal::Conflict);
             }
-            let text = e.current(tx, now, check, generation)?;
+            let text = e.current(tx, device, now, check, generation)?;
             Ok(SelectionPreview {
                 request_id: r.request_id.clone(),
                 receipt: e.receipt,
@@ -442,13 +502,13 @@ impl VaporStore {
         check: &TextCheck<'_>,
         generation: &WrapperGeneration<'_>,
     ) -> Result<SelectionStatus> {
-        self.selection_tx(&r.host_id, |tx| {
+        self.selection_tx(&r.host_id, |tx, device| {
             let mut e = entry(tx, &r.host_id, &r.request_id)?;
             if e.receipt != r.receipt {
                 return Err(Refusal::Unavailable);
             }
             if e.phase == SelectionPhase::Prepared {
-                match e.current(tx, now, check, generation) {
+                match e.current(tx, device, now, check, generation) {
                     Ok(_) => {}
                     Err(Refusal::Unavailable) => {
                         refuse(tx, &r.host_id, &r.request_id, now)?;
@@ -480,13 +540,13 @@ impl VaporStore {
         check: &TextCheck<'_>,
         generation: &WrapperGeneration<'_>,
     ) -> Result<SelectionStatus> {
-        self.selection_tx(&r.host_id, |tx| {
+        self.selection_tx(&r.host_id, |tx, device| {
             let mut e = entry(tx, &r.host_id, &r.request_id)?;
             if matches!(e.phase, SelectionPhase::Prepared | SelectionPhase::Queued) {
                 let current = if cancel {
                     Err(Refusal::Unavailable)
                 } else {
-                    e.current(tx, now, check, generation)
+                    e.current(tx, device, now, check, generation)
                 };
                 match current {
                     Err(Refusal::Unavailable) => {
@@ -512,7 +572,7 @@ impl VaporStore {
         check: &TextCheck<'_>,
         generation: &WrapperGeneration<'_>,
     ) -> Result<Option<ClaimedSelection>> {
-        self.selection_tx(host, |tx| {
+        self.selection_tx(host, |tx, device| {
             const NEXT: &str =
                 "SELECT request FROM _vapor_selection_effects WHERE host=?1 AND wrapper=?2
                 AND phase='queued' AND expires>?3 ORDER BY expires,request LIMIT 1";
@@ -522,7 +582,7 @@ impl VaporStore {
             };
             let id = row.get_string(0);
             let effect = entry(tx, host, &id)?;
-            let checked = effect.current(tx, now, check, generation);
+            let checked = effect.current(tx, device, now, check, generation);
             let passage = match checked {
                 Ok(text) => text,
                 Err(Refusal::Unavailable) => {
@@ -560,7 +620,7 @@ impl VaporStore {
         now: u64,
         generation: &WrapperGeneration<'_>,
     ) -> Result<SelectionStatus> {
-        self.selection_tx(host, |tx| {
+        self.selection_tx(host, |tx, _| {
             let mut e = entry(tx, host, &r.request_id)?;
             if !e.started
                 || e.receiver.wrapper != wrapper
