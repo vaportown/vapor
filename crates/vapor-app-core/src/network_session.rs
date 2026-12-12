@@ -5,6 +5,7 @@
 pub mod fuel_field;
 pub mod fuel_views;
 pub mod notification_form;
+pub mod paired_notifications;
 pub mod session_views;
 #[cfg(test)]
 mod tests;
