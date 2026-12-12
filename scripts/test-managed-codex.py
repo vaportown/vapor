@@ -59,30 +59,28 @@ export const qualifyCodexProfile=async options=>{
  }
  if(flag('expired'))unlinkSync(join(base,'expired'));return{state:'collected'};
 };
-export const resolveCodexProfile=async({config})=>({profileKey:'1'.repeat(64),accountKey:'3'.repeat(64),executable:join(base,'client'),lockDir:base,home:config.changedHome?join(base,'changed-home'):base,sqliteHome:join(base,'sqlite')});
+let moved=false;
+export const resolveCodexProfile=async({config})=>({
+  id:'one',version:moved?'0.99.2':'0.99.1',cwd:base,profileKey:'1'.repeat(64),accountKey:'3'.repeat(64),
+  executable:join(base,moved?'client-next':'client'),lockDir:base,
+  home:config.changedHome?join(base,'changed-home'):base,sqliteHome:join(base,'sqlite'),
+});
 export const directCodexEnvironment=(p,env)=>({...env,CODEX_HOME:p.home,CODEX_SQLITE_HOME:p.sqliteHome});
 export const verifyCodexProfileAuth=async()=>{
  if(flag('removeSeatAtAuth')){const path=configPath();const cfg=JSON.parse(readFileSync(path));cfg.localCodex.profiles=cfg.localCodex.profiles.filter(s=>s.id!=='one');writeFileSync(path,JSON.stringify(cfg));}
  if(flag('enableReserveAtAuth')){const path=configPath();const cfg=JSON.parse(readFileSync(path));cfg.reserveLastAccount=true;writeFileSync(path,JSON.stringify(cfg));}
  return {identityVerified:true,accountKey:'3'.repeat(64),status:{}};
 };
-export const withQualifiedClient=async(_args,fn)=>{
- if(process.argv[1]!=='models'){
-   writeFileSync(join(base,'unsafe-generic'),'');throw Error('Generic operations are forbidden for observation');
- }
- const client={request:async(n,params)=>{
-   if(n!=='model/list')throw Error('Unexpected model discovery RPC');
-   if(params.includeHidden!==false || params.limit!==100) throw Error('Unexpected discovery parameters');
-   if(params.cursor==='second' && flag('changeSeatDuringModels')) {
-     const current=configPath(), cfg=JSON.parse(readFileSync(current));
-     cfg.changedHome=true;writeFileSync(current,JSON.stringify(cfg));
-   }
-   const model=id=>({model:id,supportedReasoningEfforts:[{reasoningEffort:'ultra'}]});
-   return params.cursor===null
-     ? {data:[model('gpt-12-astra'),{...model('gpt-99-astra'),hidden:true}],nextCursor:'second'}
-     : {data:[model('gpt-13-astra')],nextCursor:null};
- }};
- return {state:flag('lostAuthority')?'blocked':'collected',result:await fn(client,{emailMatchesExpected:true,accountKey:'3'.repeat(64)})};
+// The installed profile manager's reset client rejects model/list.
+export const withQualifiedClient=async()=>{throw Error('Unsupported reset-client method.')};
+export const readCodexProfileLimits=async(client,account)=>{
+ if(account.email!=='one@example.test')throw Error('Unexpected identity');
+ const stamp=client.authRevision;
+ await client.request('account/read',{refreshToken:false});
+ await client.request('account/rateLimits/read');
+ await client.request('account/read',{refreshToken:false});
+ const observedKey=flag('earlyConflict')?'4'.repeat(64):'3'.repeat(64);
+ return {observedKey,status:{accountKey:stamp===client.authRevision?observedKey:null}};
 };
 export const createCodexClient=async({signal})=>{
  let done;
@@ -92,6 +90,7 @@ export const createCodexClient=async({signal})=>{
 };
 export const withQualifiedUsage=flag('genericOnly')?undefined:async(options,read)=>{
  if(flag('fenced')) return {state:'blocked',reason:'profile_quarantined'};
+ if(flag('live')||flag('locked')) return {state:'blocked',reason:'profile_busy',noClientLaunched:!flag('uncertain')};
  if(flag('abandoned-passive')) unlinkSync(join(base,'abandoned-passive'));
  const client=await options.createClient({});
  const lock=join(base,'reader-lock');writeFileSync(lock,'',{flag:'wx'});
@@ -113,11 +112,48 @@ export const withQualifiedUsage=flag('genericOnly')?undefined:async(options,read
  }finally { await client.close(); unlinkSync(lock); }
 };
 export const summarizeCodexWindows=()=>({quotaLimited:flag('limited')});
-export const modelHold=()=>null;
+export const modelHold=(_ledger,model)=>flag('heldModel')&&model==='gpt-13-astra'?Date.now()+5000:null;
 export const readJSON=async()=>null;
 export const applyCodexQuota=()=>true;
 export const writePrivate=async()=>{if (flag('watchQuotaWrite'))writeFileSync(join(base,'quota-written'),'');};
-export const managedSessions=async()=>({live:[],open:flag('fenced')?[null]:[]});
+export const managedSessions=async()=>({live:flag('live')?[{state:'live'}]:[],open:flag('fenced')||flag('open')?[null]:[]});
+export const inspectCodexProfile=async(options)=>{
+ if(process.argv[1]==='observe')writeFileSync(join(base,'inspected'),'');
+ if(process.argv[1]==='models'){
+   if(flag('lostAuthority'))return {state:'blocked'};
+   // Only the manager holding its runtime lock can move an idle profile to a new build.
+   moved=flag('moveBuild')||flag('retargetAfterRead');
+   const profile=await resolveCodexProfile(options);
+   const intent=join(base,'catalog-launching');
+   writeFileSync(intent,'',{flag:'wx'});
+   const client=await options.createClient({
+     executable:profile.executable,cwd:profile.cwd,env:directCodexEnvironment(profile,process.env),profileContext:true,
+     onStarted:async({pid,pgid})=>{
+       if(pid<=1||pid!==pgid)throw Error('invalid group');
+       writeFileSync(join(base,'catalog-pid'),String(pid));
+       unlinkSync(intent);
+     },
+   });
+   try{
+     if(client.clientVersion!==profile.version||client.codexHome!==profile.home)throw Error('wrong client');
+     const login=await client.request('account/read',{refreshToken:false});
+     if(login.account.email!=='one@example.test')throw Error('wrong sign-in');
+     await client.request('account/rateLimits/read',{});
+     await client.request('account/read',{refreshToken:false});
+   }finally{
+     const collected=await client.close();
+     if(!collected.stopped||!collected.groupGone)throw Error('client not collected');
+   }
+   if(flag('retargetAfterRead'))moved=false;
+ }else{
+   const client=await options.createClient({});
+   await client.close();
+ }
+ const key=flag('identityConflict')?'4'.repeat(64):'3'.repeat(64);
+ return {state:flag('finalChanged')?'blocked':'collected',custodyCollected:!flag('uncollected'),
+   identity:{id:options.id,accountKey:key,emailMatchesExpected:true},
+   status:{accountKey:key,windows:[{kind:'primary',usedPercent:19,windowDurationMins:300,resetsAt:2100000000}]}};
+};
 export const managedProfileLock=async(_p,fn)=>{
  if (flag('retargetWhileWaiting')) {const file=configPath(),cfg=JSON.parse(readFileSync(file));cfg.changedHome=true;writeFileSync(file,JSON.stringify(cfg));}
  return await fn();
@@ -146,8 +182,48 @@ def setup(home):
     client=home/'client';client.write_text('''#!/usr/bin/env python3
 import json,os,sys
 from pathlib import Path
-h=Path(os.environ['CODEX_HOME']);(h/'native-ran').touch();r=json.loads((h/'record').read_text());assert os.tcgetpgrp(0)==os.getpgrp()==os.getpid()==r['pid']==r['pgid'];assert os.environ['CODEX_SQLITE_HOME']==str(h/'sqlite');assert 'forced_login_method="chatgpt"' in sys.argv;(h/'native-argv.json').write_text(json.dumps(sys.argv[1:]));print('BOUND-PTY-OK');
+h=Path(os.environ['CODEX_HOME'])
+if 'app-server' in sys.argv:
+    assert 'forced_login_method="chatgpt"' in sys.argv
+    count=0;listed=False;finalRead=False
+    for line in sys.stdin:
+        assert int((h/'catalog-pid').read_text())==os.getpid()==os.getpgrp()
+        m=json.loads(line); method=m['method']; params=m.get('params',{})
+        if method=='initialize':
+            version='0.99.2' if sys.argv[0].endswith('client-next') else '0.99.1'
+            value={'userAgent':'vapor/'+version+' (test)','codexHome':str(h)}
+        elif method=='initialized':continue
+        elif method=='account/read':
+            count+=1
+            assert params=={'refreshToken':False}
+            email='other@example.test' if (h/'switchLogin').exists() and count>1 else 'one@example.test'
+            value={'account':{'type':'chatgpt','email':email},'requiresOpenaiAuth':True}
+            if (h/'changeWorkspace').exists() and finalRead:value['account']['workspaceId']='different'
+        elif method=='account/rateLimits/read':finalRead=listed;value={}
+        elif method=='model/list':
+            listed=True
+            if (h/'earlyConflict').exists():(h/'listedAfterMismatch').touch()
+            assert params['includeHidden']==False and params['limit']==100
+            second=params['cursor']=='second'
+            if second and (h/'changeSeatDuringModels').exists():
+                current=h/'.config/oh/config.json'
+                config=json.loads(current.read_text());config['changedHome']=True;current.write_text(json.dumps(config))
+            if (h/'changeRevision').exists():print(json.dumps({'method':'account/updated'}),flush=True)
+            if (h/'malformed').exists():print('malformed',flush=True);continue
+            if (h/'oversized').exists():print('a'*4_300_000,flush=True);continue
+            if (h/'serverRequest').exists():print(json.dumps({'id':m['id'],'method':'approval/request'}),flush=True);continue
+            def model(n):return {'model':f'gpt-{n}-astra','supportedReasoningEfforts':[{'reasoningEffort':'ultra'}]}
+            value={'data':[model(13)] if second else [model(12),dict(model(99),hidden=True)],'nextCursor':None if second and not (h/'endless').exists() else 'second'}
+            if (h/'badHidden').exists():value['data'].append(dict(model(100),hidden='true'))
+        else:raise AssertionError(method)
+        reply=json.dumps({'id':m['id'],'result':value})
+        if method=='account/read' and ((count==1 and (h/'lateStartup').exists()) or (finalRead and (h/'trailingUpdate').exists())):
+            reply+='\\n'+json.dumps({'method':'account/updated'})
+        print(reply,flush=True)
+    sys.exit(0)
+(h/'native-ran').touch();r=json.loads((h/'record').read_text());assert os.tcgetpgrp(0)==os.getpgrp()==os.getpid()==r['pid']==r['pgid'];assert os.environ['CODEX_SQLITE_HOME']==str(h/'sqlite');assert 'forced_login_method="chatgpt"' in sys.argv;(h/'native-argv.json').write_text(json.dumps(sys.argv[1:]));print('BOUND-PTY-OK');
 ''');client.chmod(0o700)
+    shutil.copy2(client,home/'client-next')
 
 
 def run_on_pty(argv, env=None):
@@ -196,6 +272,25 @@ def main(binary):
         (home/'expired').touch(); assert read('qualify',FOREIGN)['reason']=='other_machine' and (home/'expired').exists(); assert read('qualify',KEY)['ready']
         catalog=read('models',KEY)
         assert len(catalog['identity'])==64 and [row['model'] for row in catalog['models']]==['gpt-12-astra','gpt-13-astra']
+        for flag in [
+            'live', 'lateStartup', 'trailingUpdate', 'moveBuild', 'retargetAfterRead',
+            'uncollected', 'identityConflict', 'earlyConflict', 'finalChanged', 'malformed', 'oversized', 'serverRequest',
+            'switchLogin', 'changeWorkspace', 'changeRevision', 'endless', 'limited', 'open', 'badHidden', 'heldModel',
+        ]:
+            (home/flag).touch()
+            check=subprocess.run(command('models',KEY),capture_output=True,timeout=5)
+            assert not (home/'catalog-launching').exists(),flag
+            assert not (home/'listedAfterMismatch').exists(),flag
+            if flag in ['live','badHidden','lateStartup']:
+                assert check.returncode==0 and json.loads(check.stdout)==catalog
+            elif flag=='moveBuild':
+                settled=json.loads(check.stdout)
+                assert settled['models']==catalog['models'] and settled['identity']!=catalog['identity']
+            elif flag=='heldModel':
+                assert check.returncode==0 and json.loads(check.stdout)['models']==catalog['models'][:1]
+            else:
+                assert check.returncode and not check.stdout,flag
+            (home/flag).unlink()
         original=canonical.read_text()
         (home/'changeSeatDuringModels').touch()
         interrupted=subprocess.run(command('models',KEY),capture_output=True,timeout=5)
@@ -225,6 +320,26 @@ def main(binary):
         (home/'pauseVerify').unlink(); assert read('qualify',KEY)['ready']
         obs=read('observe',KEY); assert obs['usage']['five_hour']['used']==1200 and obs['usage']['weekly']['window_secs']==604800
         assert obs['payer_key']=='8'*64 and obs['plan']=='plus'
+        # A read reserved for idle profiles can decline before starting a client.
+        # A live, qualified managed session permits a separate read-only inspection.
+        (home/'locked').touch()
+        idle_locked=read('observe',KEY)
+        assert idle_locked['reason']!='ready' and not (home/'inspected').exists()
+        (home/'locked').unlink()
+        (home/'live').touch()
+        assert read('inventory')[0]['ready']
+        active=read('observe',KEY)
+        assert active['reason']=='ready' and active['usage']['five_hour']['used']==1900, active
+        assert active['payer_key'] is None and active['plan'] is None
+        for flag in ['open','uncertain','fenced','uncollected','identityConflict','finalChanged','limited']:
+            (home/'inspected').unlink(missing_ok=True)
+            (home/flag).touch()
+            attempt=subprocess.run(command('observe',KEY),capture_output=True,timeout=5)
+            assert attempt.returncode or json.loads(attempt.stdout)['reason']!='ready',flag
+            if flag in ['open','uncertain','fenced']:
+                assert not (home/'inspected').exists(),flag
+            (home/flag).unlink()
+        (home/'live').unlink()
         settings_changed = home / 'settings-changed'
         settings_changed.touch()
         assert read('inventory')[0]['reason']=='unavailable' and settings_changed.exists()

@@ -2161,7 +2161,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
 
         let initial_lease = self.acquire(initial_req)?.ok_or_else(|| {
             format!(
-                "no eligible harness in the pool for provider `{}`",
+                "No eligible harness for `{}`. Run `vapor harness ls` to check availability.",
                 self.config.provider.as_str()
             )
         })?;
@@ -3805,6 +3805,13 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         initial: bool,
     ) -> Result<LivePty, String> {
         let account = self.find_account(&lease.account_id)?;
+        if account.provider != lease.provider
+            || (initial
+                && self.config.pin_initial_provider
+                && lease.provider != self.config.provider)
+        {
+            return Err("The harness does not match the selected provider. Run `vapor harness ls` and retry.".into());
+        }
         // A conversation placed for a launch that never started is taken back.
         let spawned = self.spawn_placed(lease, account, initial);
         let placement = self.placed.take();
@@ -6742,8 +6749,34 @@ mod tests {
 
         assert_eq!(
             runner.run_with_writer(Vec::new(), None).err().as_deref(),
-            Some("no eligible harness in the pool for provider `claude`"),
+            Some("No eligible harness for `claude`. Run `vapor harness ls` to check availability."),
         );
+    }
+
+    #[test]
+    fn a_pinned_launch_rechecks_the_lease_and_enrollment_before_spawn() {
+        let store = LocalPoolStore::in_memory();
+        let account = codex_account("codex:other", "Other", Path::new("/fixture/other"), false);
+        store.upsert_account(account.clone()).unwrap();
+        let mut config = RunnerConfig::new(ProviderKind::Claude, "/fixture/project");
+        config.pin_initial_provider = true;
+        let mut lease = vapor_proto::Lease {
+            token: vapor_proto::LeaseToken(1),
+            session_id: config.session_id.clone(),
+            host_id: config.host_id.clone(),
+            account_id: account.id,
+            provider: ProviderKind::Codex,
+            tier: config.tier,
+            acquired_at_secs: 1,
+            expires_at_secs: 120,
+        };
+        let runner = PtySessionRunner::new(config, store)
+            .with_spawn_customizer(|_, _| panic!("built a launch for a different provider"));
+        // A different provider in a daemon reply and a changed enrollment
+        // after acquisition must both stop before constructing client arguments.
+        assert!(runner.spawn_for_lease(&lease, true).is_err());
+        lease.provider = ProviderKind::Claude;
+        assert!(runner.spawn_for_lease(&lease, true).is_err());
     }
 
     #[test]

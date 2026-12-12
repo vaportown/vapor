@@ -140,6 +140,17 @@ esac
         send(&mut wire, "other-studio", "hydrogen", prompt).await.0,
         409
     );
+    // spec[ref routing.explain.output] The composer can offer another choice
+    // after a refusal, but cannot send a pinned prompt to the available client.
+    let (status, reason) = send(&mut wire, &host.0, "astra", prompt).await;
+    assert_eq!(status, 422, "{reason}");
+    let message = reason["error"].as_str().unwrap();
+    assert!(
+        message.contains("Codex") && message.contains("Auto"),
+        "{message}"
+    );
+    assert!(!home.join("pane-argv").exists());
+    assert!(state.list_tasks().is_empty());
     let (status, reason) = send(&mut wire, &host.0, "sonnet", prompt).await;
     assert_eq!(status, 422, "{reason}");
     assert!(state.list_tasks().is_empty());

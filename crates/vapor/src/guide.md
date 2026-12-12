@@ -4,6 +4,7 @@ Vapor started this session. It wraps the harness you run in, keeps your work goi
 
 ## Check where you are
 
+- `vapor codex`, `vapor claude`, and `vapor agy` start the named client. If it has no ready harness, check `vapor harness ls`. A session that reaches a usage limit can switch providers under the host’s routing rules.
 - `vapor cloud status` lists paired devices and the plan for this host. For Cloud Relay on vapor.town, it prints a link where the person can sign in separately to manage Vapor Pro.
 - `VAPOR_SESSION_ID` is set in every session Vapor starts. It stays the same when Vapor switches the session to another harness.
 - `VAPOR_ACCOUNT_ID` names the harness the session runs on. It changes after a switch.

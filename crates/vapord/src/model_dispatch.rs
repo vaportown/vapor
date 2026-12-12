@@ -20,6 +20,9 @@ use vapor_proto::{
 
 const NO_ELIGIBLE_MODEL: &str =
     "No ready subscription on this host offers the selected model under your routing rules.";
+const NO_CODEX: &str = "No Codex harness is ready on this host. Check Harnesses for limits or sign-in, or choose Auto to let Vapor pick a model.";
+const NO_CLAUDE: &str = "No Claude Code harness is ready on this host. Check Harnesses for limits or sign-in, or choose Auto to let Vapor pick a model.";
+const NO_ANTIGRAVITY: &str = "No Antigravity harness is ready on this host. Check Harnesses for limits or sign-in, or choose Auto to let Vapor pick a model.";
 
 pub(crate) fn routes() -> Router<DaemonState> {
     Router::new()
@@ -165,7 +168,7 @@ async fn dispatch(
     result.map(|response| Json(RoutedDispatchResponse { task:response.task, receipt })).map_err(|error| match error {
         DispatchError::BadRequest(detail) => {
             let message = match detail.as_str() {
-                NO_ELIGIBLE_MODEL => NO_ELIGIBLE_MODEL,
+                NO_ELIGIBLE_MODEL | NO_CODEX | NO_CLAUDE | NO_ANTIGRAVITY => detail.as_str(),
                 crate::state::DISPATCH_KEY_CONFLICT => crate::state::DISPATCH_KEY_CONFLICT,
                 crate::state::REX_PREFLIGHT_FAILED => crate::state::REX_PREFLIGHT_FAILED,
                 crate::rex_client::MODEL_WRAPPER_UNAVAILABLE => crate::rex_client::MODEL_WRAPPER_UNAVAILABLE,
@@ -211,6 +214,20 @@ pub(crate) async fn admit(
                 .map_err(|_| unavailable())?,
         };
         let mut order = prefs.choice_order(class, choice);
+        // Explain a missing provider only for an explicit family. A catalog
+        // miss or a full frontier allowance does not mean the harness is down.
+        if let [family] = order.as_slice()
+            && choice != ModelChoice::Auto
+            && pinned_provider.is_none()
+            && !accounts.iter().any(|a| a.provider == family.provider())
+        {
+            let reason = match family.provider() {
+                ProviderKind::Codex => NO_CODEX,
+                ProviderKind::Claude => NO_CLAUDE,
+                ProviderKind::Antigravity => NO_ANTIGRAVITY,
+            };
+            return Err(DispatchError::BadRequest(reason.into()));
+        }
         order.retain(|family| pinned_provider.is_none_or(|p| family.provider() == p));
         if order.is_empty() || accounts.is_empty() {
             return Err(unavailable());
