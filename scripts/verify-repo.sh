@@ -23,6 +23,7 @@ export PYTHONDONTWRITEBYTECODE=1
 python3 "$ROOT_DIR/scripts/generate-surface.py" --check || FAIL=1
 # 0. No compiled Python and no real home-folder path in tracked files; the test proves the check.
 python3 -I "$ROOT_DIR/scripts/test-check-tracked-files.py" || FAIL=1
+python3 -I "$ROOT_DIR/scripts/test-release-package.py" || FAIL=1
 python3 -I "$ROOT_DIR/scripts/test-turn-digest-eval.py" || FAIL=1
 python3 -I -B "$ROOT_DIR/scripts/test-field-retrieval-eval.py" || FAIL=1
 python3 -I -B "$ROOT_DIR/scripts/test-check-test-hygiene.py" >/dev/null || FAIL=1
