@@ -39,6 +39,9 @@ CREATE UNIQUE INDEX IF NOT EXISTS notifications_one_open ON notifications(key) W
 CREATE INDEX IF NOT EXISTS notifications_due ON notifications(due) WHERE due IS NOT NULL;
 CREATE INDEX IF NOT EXISTS notifications_session ON notifications(session, key) WHERE state <> 'resolved';
 CREATE INDEX IF NOT EXISTS notifications_resolved ON notifications(changed) WHERE state = 'resolved';
+-- Native answer forms page eligible records in stable creation order.
+CREATE INDEX IF NOT EXISTS notifications_mailbox_opened ON notifications(opened DESC, id)
+    WHERE state <> 'resolved' AND kind = 'needs_you' AND json_extract(request, '$.answer_path') = 'mailbox';
 -- Each write through a route names a request id, so a repeat answers as the first did.
 -- The writer is `user` or `session/<id>`: a repeat from another writer is refused.
 CREATE TABLE IF NOT EXISTS notification_commands (
