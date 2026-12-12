@@ -15,7 +15,16 @@ use vapor_core::mission_routing::{MissionRoutingPreferences, ModelFamily};
 use vapor_os::private_file::{self, Create};
 use vapor_proto::{AccountId, AccountReadiness, AccountRecord, ProviderKind, missions::WorkClass};
 
-const EFFORTS: [&str; 7] = ["minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
+const EFFORTS: [&str; 8] = [
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+    "ultra",
+    "persistent",
+];
 const PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 const MAX_OUTPUT: u64 = 4 * 1024 * 1024;
 pub(crate) const WORKFLOW_CONSENT: &str = r#"{"skipWorkflowUsageWarning":true}"#;
@@ -326,7 +335,7 @@ fn codex_offers(rows: &[Value]) -> Vec<Offer> {
 /// native ID shape. Only Trail can confirm that this exact release has a price.
 pub fn forecast_model(provider: ProviderKind, native_id: &str) -> Option<&str> {
     let candidate = if provider == ProviderKind::Antigravity
-        && let Some((base, "low" | "medium" | "high" | "xhigh" | "max")) =
+        && let Some((base, "low" | "medium" | "high" | "xhigh" | "max" | "persistent")) =
             native_id.rsplit_once('-')
     {
         base

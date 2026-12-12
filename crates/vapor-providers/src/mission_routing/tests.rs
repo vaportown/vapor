@@ -425,3 +425,15 @@ fn model_route_from_the_seeded_definition_matches_the_file_for_every_work_class(
         }
     }
 }
+
+#[test]
+fn codex_prefers_persistent_effort_over_max() {
+    assert_eq!(
+        highest(["low", "medium", "high", "xhigh", "max", "persistent"].iter()),
+        Some("persistent")
+    );
+    assert_eq!(
+        highest(["low", "medium", "high", "xhigh", "max"].iter()),
+        Some("max")
+    );
+}

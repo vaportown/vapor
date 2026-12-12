@@ -4135,12 +4135,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             None if foreign => Vec::new(),
             None => self.config.extra_args.clone(),
         };
-        if account.provider == ProviderKind::Codex
-            && !self.config.private_mailbox
+        if !self.config.private_mailbox
             && self.config.native_auto_review
             && self.config.approvals.mode == crate::approvals::ApprovalMode::Auto
         {
-            crate::approvals::default_codex_permissions(&mut extra);
+            crate::approvals::default_native_permissions(account.provider, &mut extra);
         }
         if include_initial_prompt
             && let Some(prompt) = self
@@ -6643,6 +6642,86 @@ mod tests {
         }
         assert_eq!(launch(&model_args, ApprovalMode::Review, true), model_args);
         assert_eq!(launch(&model_args, ApprovalMode::Auto, false), model_args);
+    }
+
+    #[test]
+    fn claude_and_antigravity_launches_default_to_native_auto_review_and_preserve_explicit_permissions()
+     {
+        use crate::approvals::ApprovalMode;
+
+        let claude = claude_account(
+            "claude:local",
+            Path::new("/fixture/claude"),
+            AccountReadiness::Ready,
+        );
+        let mut agy = codex_account(
+            "antigravity:local",
+            "Local",
+            Path::new("/fixture/agy"),
+            false,
+        );
+        agy.provider = ProviderKind::Antigravity;
+
+        let launch = |account: &AccountRecord, args: &[&str], mode, requested| {
+            let mut config = RunnerConfig::new(account.provider, "/fixture/project");
+            config.approvals.mode = mode;
+            config.native_auto_review = requested;
+            config.primer = false;
+            config.extra_args = args.iter().map(ToString::to_string).collect();
+            let runner = PtySessionRunner::new(config, LocalPoolStore::in_memory());
+            let initial = runner.build_spawn_spec(account, true).unwrap();
+            assert_eq!(
+                initial.argv,
+                runner.build_spawn_spec(account, false).unwrap().argv
+            );
+            initial.argv
+        };
+
+        let claude_settings = ["--settings", r#"{"skipWorkflowUsageWarning":true}"#];
+        assert_eq!(
+            launch(&claude, &["--model", "opus"], ApprovalMode::Auto, true),
+            [
+                &["--permission-mode", "auto", "--model", "opus"][..],
+                &claude_settings,
+            ]
+            .concat()
+        );
+        for explicit in [
+            &["--permission-mode", "plan"][..],
+            &["--permission-mode=acceptEdits"][..],
+            &["--dangerously-skip-permissions"][..],
+            &["--safe-mode"][..],
+        ] {
+            assert_eq!(
+                launch(&claude, explicit, ApprovalMode::Auto, true),
+                [explicit, &claude_settings].concat()
+            );
+        }
+        assert_eq!(
+            launch(&claude, &["--model", "opus"], ApprovalMode::Review, true),
+            [&["--model", "opus"][..], &claude_settings].concat()
+        );
+
+        assert_eq!(
+            launch(
+                &agy,
+                &["--model", "gemini-4-neon"],
+                ApprovalMode::Auto,
+                true
+            ),
+            vec!["--mode", "auto", "--model", "gemini-4-neon"]
+        );
+        for explicit in [
+            &["--mode", "plan"][..],
+            &["--mode=accept-edits"][..],
+            &["--dangerously-skip-permissions"][..],
+        ] {
+            assert_eq!(launch(&agy, explicit, ApprovalMode::Auto, true), explicit);
+        }
+        assert_eq!(
+            launch(&agy, &["--model", "gemini-4-neon"], ApprovalMode::Off, true),
+            vec!["--model", "gemini-4-neon"]
+        );
     }
 
     #[test]
