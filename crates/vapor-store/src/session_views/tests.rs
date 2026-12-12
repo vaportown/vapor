@@ -514,3 +514,117 @@ fn unrecognized_witness_stays_untouched_and_the_general_store_remains_usable() {
     assert_eq!(std::fs::read(other).unwrap(), before);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn a_dispatch_receipt_and_its_task_commit_together_and_outlive_removal() {
+    use vapor_proto::dispatch::RoutedDispatchRequest;
+    let request = |prompt: &str| {
+        let req: RoutedDispatchRequest = serde_json::from_value(serde_json::json!({
+            "prompt":prompt, "host_id":HOST, "route":{"choice":"auto", "ultra":false},
+            "receipt":{"id":"0123456789abcdef0123456789abcdef", "action":"start"}
+        }))
+        .unwrap();
+        DispatchKey::for_request(&req).unwrap().unwrap()
+    };
+    let key = request("first");
+    let dir = std::env::temp_dir().join(format!(
+        "vapor-launch-{}",
+        crate::mission_shadow::mint_id(1).unwrap()
+    ));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("store.db");
+    drop(VaporStore::open(&path, HOST).unwrap());
+    let before = std::fs::read(&path).unwrap();
+    let db = VaporStore::open(&path, HOST).unwrap();
+    let mut initial = task("task-123-1", 2);
+    initial.prompt = "first".to_string();
+    initial.rex_block = None;
+    assert!(matches!(
+        db.local_dispatch(HOST, &key).unwrap(),
+        DispatchLookup::Missing
+    ));
+    db.create_local_dispatch(HOST, &initial, Some(&key))
+        .unwrap();
+    let mut other = initial.clone();
+    other.id = "task-123-2".into();
+    assert!(db.create_local_dispatch(HOST, &other, Some(&key)).is_err());
+    assert!(
+        db.get_task(&other.id).unwrap().is_none(),
+        "a losing insert must roll back"
+    );
+    drop(db);
+    let db = VaporStore::open(&path, HOST).unwrap();
+    assert!(matches!(
+        db.local_dispatch(HOST, &key).unwrap(),
+        DispatchLookup::Unconfirmed
+    ));
+    assert!(matches!(
+        db.local_dispatch(HOST, &request("second")).unwrap(),
+        DispatchLookup::Different
+    ));
+    assert!(db.local_dispatch("another", &key).is_err());
+    // An interrupted writer may have stored an optional identifier without
+    // a usable target. Never promote that partial attachment to a receipt.
+    for (n, (pane, session)) in [
+        (Some("   "), None),
+        (None, Some("")),
+        (None, Some(" \n")),
+        (Some("block:1\r"), Some("id\0")),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut incomplete = initial.clone();
+        incomplete.updated_at_secs = 3 + n as u64;
+        incomplete.rex_block = pane.map(str::to_owned);
+        incomplete.session_id = session.map(|s| vapor_proto::SessionId(s.into()));
+        db.upsert_task(&incomplete).unwrap();
+        assert!(
+            matches!(
+                db.local_dispatch(HOST, &key).unwrap(),
+                DispatchLookup::Unconfirmed
+            ),
+            "case {n} returned an unusable launch"
+        );
+    }
+    initial.rex_block = Some("block:1".to_string());
+    initial.updated_at_secs = 10;
+    db.upsert_task(&initial).unwrap();
+    drop(db);
+    let db = VaporStore::open(&path, HOST).unwrap();
+    let DispatchLookup::Confirmed(confirmed) = db.local_dispatch(HOST, &key).unwrap() else {
+        panic!("the receipt must survive restart");
+    };
+    assert_eq!(confirmed.id, initial.id);
+    assert_eq!(confirmed.rex_block, initial.rex_block);
+    db.remove_task(&initial.id, 50).unwrap();
+    assert!(matches!(
+        db.local_dispatch(HOST, &key).unwrap(),
+        DispatchLookup::Unconfirmed
+    ));
+    initial.updated_at_secs = 60;
+    db.upsert_task(&initial).unwrap();
+    assert!(matches!(
+        db.local_dispatch(HOST, &key).unwrap(),
+        DispatchLookup::Unconfirmed
+    ));
+    assert!(db.create_local_dispatch(HOST, &other, Some(&key)).is_err());
+    assert!(db.get_task(&other.id).unwrap().is_none());
+    drop(db);
+
+    // Restoring the primary database cannot authorize a second pane.
+    std::fs::write(&path, before).unwrap();
+    let restored = VaporStore::open(&path, HOST).unwrap();
+    assert!(matches!(
+        restored.local_dispatch(HOST, &key).unwrap(),
+        DispatchLookup::Unconfirmed
+    ));
+    assert!(
+        restored
+            .create_local_dispatch(HOST, &other, Some(&key))
+            .is_err()
+    );
+    assert!(restored.get_task(&other.id).unwrap().is_none());
+    drop(restored);
+    std::fs::remove_dir_all(dir).unwrap();
+}

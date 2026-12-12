@@ -259,6 +259,19 @@ pub(crate) struct Keyed {
     pub(crate) fixed_route: bool,
 }
 
+pub(crate) const DISPATCH_KEY_CONFLICT: &str =
+    "This request ID belongs to another launch. Check the session list.";
+pub(crate) const REX_PREFLIGHT_FAILED: &str =
+    "Vapor could not read the Rex session list. Check Rex and retry.";
+
+struct RoutedLaunch {
+    choice: vapor_proto::dispatch::ModelChoice,
+    receipt: Option<(
+        vapor_store::session_views::DispatchKey,
+        vapor_proto::dispatch::ReceiptAction,
+    )>,
+}
+
 /// Error returned by [`DaemonState::dispatch_task`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DispatchError {
@@ -2328,7 +2341,12 @@ impl DaemonState {
         &self,
         req: vapor_proto::dispatch::RoutedDispatchRequest,
     ) -> Result<DispatchResponse, DispatchError> {
-        let choice = req.route.choice;
+        let key = vapor_store::session_views::DispatchKey::for_request(&req)
+            .map_err(DispatchError::Failed)?;
+        let route = RoutedLaunch {
+            choice: req.route.choice,
+            receipt: key.zip(req.receipt.map(|r| r.action)),
+        };
         let dispatch = DispatchRequest {
             prompt: req.prompt,
             project: req.project,
@@ -2336,8 +2354,7 @@ impl DaemonState {
             cwd: req.cwd,
             provider: None,
         };
-        let selection = (choice != vapor_proto::dispatch::ModelChoice::Auto).then_some(choice);
-        self.dispatch_checked(dispatch, None, None, None, selection)
+        self.dispatch_checked(dispatch, None, None, None, Some(route))
             .await
     }
 
@@ -2395,7 +2412,7 @@ impl DaemonState {
         )>,
         keyed: Option<&Keyed>,
         forum: Option<&vapor_proto::ForumDispatchRequest>,
-        selection: Option<vapor_proto::dispatch::ModelChoice>,
+        route: Option<RoutedLaunch>,
     ) -> Result<DispatchResponse, DispatchError> {
         if req
             .host_id
@@ -2416,6 +2433,37 @@ impl DaemonState {
             ));
         }
 
+        // Serialize the receipt check, first reservation, and launch with pane placement.
+        // spec[ref writing.send.once-per-request]
+        let _dispatch_guard = self.inner.dispatch_lock.lock().await;
+        let selection = route
+            .as_ref()
+            .map(|r| r.choice)
+            .filter(|&choice| choice != vapor_proto::dispatch::ModelChoice::Auto);
+        let receipt = route.and_then(|r| r.receipt);
+        if let Some((key, action)) = &receipt {
+            use vapor_store::session_views::DispatchLookup;
+            let db = self
+                .vapor_store()
+                .map_err(|e| DispatchError::Failed(e.to_string()))?;
+            let host = self.host_id().0.clone();
+            let lookup = key.clone();
+            let result = crate::blocking::run(move || db.local_dispatch(&host, &lookup))
+                .await
+                .map_err(|e| DispatchError::Failed(e.to_string()))?
+                .map_err(DispatchError::Failed)?;
+            match result {
+                DispatchLookup::Missing
+                    if *action == vapor_proto::dispatch::ReceiptAction::Start => {}
+                DispatchLookup::Different => {
+                    return Err(DispatchError::BadRequest(DISPATCH_KEY_CONFLICT.into()));
+                }
+                DispatchLookup::Confirmed(task) if task.prompt == req.prompt => {
+                    return Ok(DispatchResponse { task: *task });
+                }
+                _ => return Err(DispatchError::Failed("No confirmed launch receipt.".into())),
+            }
+        }
         let validated_cwd = match req.cwd.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             Some(cwd) => {
                 if !Path::new(cwd).is_dir() {
@@ -2428,20 +2476,19 @@ impl DaemonState {
             None => None,
         };
 
-        // Serialize list_sessions -> route_dispatch -> spawn so concurrent dispatches
-        // never race on the same Rex topology snapshot or exceed pane density caps.
-        let _dispatch_guard = self.inner.dispatch_lock.lock().await;
-
         let home = self.effective_home_dir();
         let default_cwd = home.to_string_lossy().into_owned();
         let rex_for_list = Arc::clone(&self.inner.rex_client);
         // A durable record waits on a launch that can happen: check Rex first.
-        let needs_claim = mission.is_some() || keyed.is_some();
+        let receipted = receipt.is_some();
+        let needs_claim = mission.is_some() || keyed.is_some() || receipted;
         let mut rex_sessions = crate::blocking::run(move || {
             if needs_claim {
                 rex_for_list.check_launch_available()?;
             }
             match rex_for_list.list_sessions() {
+                Err(why) if crate::rex_client::rex_not_running_error(&why) => Ok(Vec::new()),
+                Err(_) if receipted => Err(REX_PREFLIGHT_FAILED.into()),
                 // Without the list, a project that has a session would get a second one.
                 Err(why) if crate::rex_client::rex_no_answer_error(&why) => Err(
                     "Rex did not answer in time, so nothing was opened. Send the prompt again."
@@ -2452,7 +2499,13 @@ impl DaemonState {
         })
         .await
         .map_err(|error| DispatchError::Failed(error.to_string()))?
-        .map_err(DispatchError::Failed)?;
+        .map_err(|error| {
+            if receipted {
+                DispatchError::BadRequest(REX_PREFLIGHT_FAILED.into())
+            } else {
+                DispatchError::Failed(error)
+            }
+        })?;
         let home_for_scan = home.clone();
         let host_id = self.inner.host_id.clone();
         let host_for_scan = host_id.clone();
@@ -2806,10 +2859,12 @@ impl DaemonState {
                 .map_err(|error| DispatchError::Failed(error.to_string()))?;
             let host = self.host_id().0.clone();
             let initial = initial_record.clone();
-            crate::blocking::run(move || db.create_local_session_task(&host, &initial))
-                .await
-                .map_err(|error| DispatchError::Failed(error.to_string()))?
-                .map_err(DispatchError::Failed)?;
+            crate::blocking::run(move || {
+                db.create_local_dispatch(&host, &initial, receipt.as_ref().map(|(key, _)| key))
+            })
+            .await
+            .map_err(|error| DispatchError::Failed(error.to_string()))?
+            .map_err(DispatchError::Failed)?;
             self.inner
                 .tasks
                 .write()
@@ -2822,6 +2877,8 @@ impl DaemonState {
         let spawn_result = crate::blocking::run(move || {
             if native_resume {
                 rex_for_spawn.spawn_resumed_task(&plan_for_spawn, &task_id_for_spawn)
+            } else if receipted {
+                rex_for_spawn.spawn_receipted_task(&plan_for_spawn, &task_id_for_spawn, provider)
             } else {
                 crate::rex_client::spawn_task(
                     &*rex_for_spawn,
@@ -2835,6 +2892,13 @@ impl DaemonState {
         .map_err(|e| DispatchError::Failed(format!("rex dispatch task panicked: {e}")))?;
         self.forget_recent_rex_sessions();
 
+        let spawn_result = spawn_result.and_then(|spawned| {
+            if receipted && !spawned.confirms(&plan) {
+                Err("Rex did not confirm a pane.".into())
+            } else {
+                Ok(spawned)
+            }
+        });
         match spawn_result {
             Ok(spawned) => {
                 if let Some((run, _, _)) = mission
@@ -2886,8 +2950,17 @@ impl DaemonState {
                         DispatchError::Failed("task store lock poisoned".to_string())
                     })?;
                     let mut rec = store.get(&task_id).unwrap_or(initial_record);
+                    // The wrapper can attach before the Rex client loses its reply.
+                    // Do not overwrite that session or open another one.
+                    if rec.session_id.is_some() && rec.has_launch_evidence() {
+                        return Ok(DispatchResponse { task: rec });
+                    }
                     rec.state = TaskState::Failed;
-                    rec.headline = format!("Dispatch failed: {err}");
+                    rec.headline = if receipted {
+                        "Rex did not confirm the launch. Check the session list.".into()
+                    } else {
+                        format!("Dispatch failed: {err}")
+                    };
                     rec.updated_at_secs = Self::now_secs();
                     store.upsert(rec.clone());
                     rec

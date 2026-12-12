@@ -953,6 +953,16 @@ where
     let mut choice = None;
     let mut ultra = false;
     let mut prompt_stdin = false;
+    let mut request_id = None;
+    let mut check_receipt = false;
+    // A missing value must not turn a lookup into a start by consuming its flag.
+    let dispatch_value = |iter: &mut I, flag: &str| {
+        let value = next_flag_value(iter, flag)?;
+        if matches!(value.as_str(), "--check-receipt" | "--request-id") {
+            return Err(format!("flag {flag} requires a value"));
+        }
+        Ok(value)
+    };
     let mut json = false;
     let mut prompt_parts: Vec<String> = Vec::new();
     let mut parsing_flags = true;
@@ -966,15 +976,15 @@ where
                     continue;
                 }
                 "--project" | "-p" => {
-                    project = Some(next_flag_value(&mut iter, "--project")?);
+                    project = Some(dispatch_value(&mut iter, "--project")?);
                     continue;
                 }
                 "--cwd" => {
-                    cwd = Some(next_flag_value(&mut iter, "--cwd")?);
+                    cwd = Some(dispatch_value(&mut iter, "--cwd")?);
                     continue;
                 }
                 "--choice" => {
-                    let raw = next_flag_value(&mut iter, "--choice")?;
+                    let raw = dispatch_value(&mut iter, "--choice")?;
                     choice = Some(
                         serde_json::from_value::<vapor_proto::dispatch::ModelChoice>(
                             serde_json::Value::String(raw),
@@ -991,17 +1001,27 @@ where
                     json = true;
                     continue;
                 }
+                "--request-id" if request_id.is_none() => {
+                    request_id = Some(vapor_proto::dispatch::DispatchRequestId::try_from(
+                        dispatch_value(&mut iter, "--request-id")?,
+                    )?);
+                    continue;
+                }
+                "--check-receipt" if !check_receipt => {
+                    check_receipt = true;
+                    continue;
+                }
                 "--prompt-stdin" => {
                     prompt_stdin = true;
                     continue;
                 }
                 "--provider" => {
-                    let raw = next_flag_value(&mut iter, "--provider")?;
+                    let raw = dispatch_value(&mut iter, "--provider")?;
                     provider = Some(parse_provider(&raw)?);
                     continue;
                 }
                 "--host" => {
-                    host_id = Some(HostId(next_flag_value(&mut iter, "--host")?));
+                    host_id = Some(HostId(dispatch_value(&mut iter, "--host")?));
                     continue;
                 }
                 other if other.starts_with('-') && prompt_parts.is_empty() => {
@@ -1015,6 +1035,14 @@ where
         prompt_parts.push(arg);
     }
 
+    if check_receipt && request_id.is_none() {
+        return Err("Use --request-id with --check-receipt.".into());
+    }
+    if request_id.is_some()
+        && (!prompt_stdin || host_id.as_ref().is_none_or(|host| host.0.trim().is_empty()))
+    {
+        return Err("Use --host and --prompt-stdin with --request-id.".into());
+    }
     if choice.is_some() || ultra || prompt_stdin || json {
         if provider.is_some() {
             return Err("Choose either a provider or a model route.".into());
@@ -1030,6 +1058,14 @@ where
                 cwd,
                 host_id,
                 prompt: prompt_parts.join(" "),
+                receipt: request_id.map(|id| vapor_proto::dispatch::DispatchReceipt {
+                    id,
+                    action: if check_receipt {
+                        vapor_proto::dispatch::ReceiptAction::Check
+                    } else {
+                        vapor_proto::dispatch::ReceiptAction::Start
+                    },
+                }),
                 route: vapor_proto::dispatch::DispatchRoute {
                     choice: choice.unwrap_or(vapor_proto::dispatch::ModelChoice::Auto),
                     ultra,
@@ -1250,7 +1286,7 @@ USAGE:
       --approvals auto has a judge on one of your other harnesses decide, and allows it
       once when the judge does; review asks you, with what the judge would do; off
       asks you without a judge. Set it in ~/.config/vapor/approvals.json or VAPOR_APPROVALS.
-  vapor dispatch --choice <auto|frontier|standard|light|family> [--ultra] [--prompt-stdin] [--json] [--host <host-id>] [--project <p>] [--cwd <dir>] [-- <prompt...>]
+  vapor dispatch --choice <auto|frontier|standard|light|family> [--ultra] [--prompt-stdin] [--json] [--host <host-id>] [--request-id <id> [--check-receipt]] [--project <p>] [--cwd <dir>] [-- <prompt...>]
   vapor dispatch [--host <host-id>] [--project <p>] [--cwd <dir>] [--provider <claude|codex|agy>] <prompt...>
   vapor guide                             Print the reference for agents in a Vapor session
   vapor field quotes (prepare|save|search|forget) --stdin   Manage personal selections on this host
@@ -4056,6 +4092,67 @@ mod tests {
             &["plugin", "reload", "extra"],
         ] {
             assert!(parse_args(vec_s(bad)).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_receipt_check_requires_the_original_host_prompt_and_request_id() {
+        use vapor_proto::dispatch::ReceiptAction;
+        let key = "0123456789abcdef0123456789abcdef";
+        for invalid in [
+            vec![
+                "dispatch",
+                "--host",
+                "studio",
+                "--check-receipt",
+                "--prompt-stdin",
+            ],
+            vec!["dispatch", "--request-id", key, "--prompt-stdin"],
+            vec!["dispatch", "--host", "studio", "--request-id", key, "hello"],
+            vec![
+                "dispatch",
+                "--host",
+                "studio",
+                "--request-id",
+                "short",
+                "--prompt-stdin",
+            ],
+            vec![
+                "dispatch",
+                "--host",
+                "studio",
+                "--request-id",
+                key,
+                "--request-id",
+                key,
+                "--prompt-stdin",
+            ],
+        ] {
+            assert!(parse_args(vec_s(&invalid)).is_err());
+        }
+        let mut args = vec![
+            "dispatch",
+            "--host",
+            "studio",
+            "--prompt-stdin",
+            "--request-id",
+            key,
+        ];
+        for arg in ["--project", "-p", "--cwd", "--host"] {
+            for flag in ["--request-id", "--check-receipt"] {
+                let mut invalid = args.clone();
+                invalid.extend([arg, flag]);
+                assert!(parse_args(vec_s(&invalid)).is_err(), "{arg} {flag}");
+            }
+        }
+        for action in [ReceiptAction::Start, ReceiptAction::Check] {
+            let Command::RoutedDispatch { request, .. } = parse_args(vec_s(&args)).unwrap() else {
+                panic!("expected a routed dispatch")
+            };
+            let receipt = request.receipt.unwrap();
+            assert_eq!(receipt.id.as_str(), key);
+            assert_eq!(receipt.action, action);
+            args.push("--check-receipt");
         }
     }
 

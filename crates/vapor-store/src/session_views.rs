@@ -13,7 +13,7 @@ use vapor_proto::{TaskOrigin, TaskRecord, TaskState};
 
 const VALID_EPOCH: &str = "SELECT 1 FROM _vapor_view_epoch e JOIN view_witness.session_view_witness_v1 w ON w.slot=e.slot AND w.stamp=e.stamp WHERE e.slot=1";
 
-/// The witness contains just a random stamp, outside the product database. Both databases
+/// The witness keeps a random stamp and spent launch digests outside the product database. Both databases
 /// must corroborate every authority change; a torn multi-database WAL commit fails closed.
 pub(super) const PAIRED_SCHEMA: &str = include_str!("session_views/paired.sql");
 
@@ -68,6 +68,10 @@ pub(super) fn open_authority(conn: &SqliteConn) -> Result<(), String> {
         if fresh {
             tx.exec_batch(INITIALIZE_WITNESS)?;
         }
+        // A restored primary store might predate a launch. Keep spent hashes separate
+        // from the resettable grants. Never put prompt or task data in the witness.
+        tx.exec_batch("CREATE TABLE IF NOT EXISTS view_witness.spent_launch_v1(
+                       digest TEXT PRIMARY KEY) WITHOUT ROWID;")?;
         if fresh || tx.query(VALID_EPOCH, &[])?.is_empty() {
             // This is also how a fresh database, a missing witness or an interrupted commit
             // recovers. Forget both prepared and accepted interests before issuing new grants.
@@ -180,15 +184,151 @@ fn insert_grant(
     Ok(rows.first().map(|row| row.get_string(0)))
 }
 
+/// The local request id and the exact inputs that were authorized for it.
+/// The lookup action is deliberately absent from the fingerprint.
+#[derive(Clone)]
+pub struct DispatchKey {
+    id: vapor_proto::dispatch::DispatchRequestId,
+    fingerprint: String,
+}
+
+impl DispatchKey {
+    pub fn for_request(
+        request: &vapor_proto::dispatch::RoutedDispatchRequest,
+    ) -> Result<Option<Self>, String> {
+        let Some(receipt) = &request.receipt else {
+            return Ok(None);
+        };
+        let canonical = serde_json::to_vec(&(
+            "local-dispatch-v1",
+            &receipt.id,
+            &request.host_id,
+            &request.prompt,
+            &request.project,
+            &request.cwd,
+            request.route,
+        ))
+        .map_err(|_| "could not identify dispatch inputs")?;
+        Ok(Some(Self {
+            id: receipt.id.clone(),
+            fingerprint: hex_encode(&Sha256::digest(canonical)),
+        }))
+    }
+
+    fn witness(&self, host: &str) -> String {
+        hex_encode(&Sha256::digest(format!(
+            "vapor-launch-v1\0{host}\0{}",
+            self.id.as_str()
+        )))
+    }
+
+    fn record(&self, tx: &SqliteConn, host: &str, task: &str) -> Result<(), String> {
+        if !checked_epoch(tx)? {
+            return Err("local launch store unavailable".into());
+        }
+        tx.execute_cached(
+            "INSERT INTO view_witness.spent_launch_v1(digest) VALUES(?1)",
+            &[self.witness(host).as_str().into()],
+        )?;
+        let n = tx.execute_cached(
+            "INSERT INTO _vapor_dispatch_receipts(host,request_id,fingerprint,task,incarnation)
+             SELECT ?1,?2,?3,task,incarnation FROM _vapor_view_sources
+             WHERE task=?4 AND live=1 AND origin='h:'||?1",
+            &[
+                host.into(),
+                self.id.as_str().into(),
+                self.fingerprint.as_str().into(),
+                task.into(),
+            ],
+        )?;
+        if n != 1 {
+            return Err("local launch identity unavailable".into());
+        }
+        Ok(())
+    }
+}
+
+pub enum DispatchLookup {
+    Missing,
+    Different,
+    Unconfirmed,
+    Confirmed(Box<TaskRecord>),
+}
+
 impl VaporStore {
+    /// Only the original local task can prove the launch. A missing source, a tombstone,
+    /// and an interrupted launch all consume the key without confirming a session.
+    pub fn local_dispatch(&self, host: &str, key: &DispatchKey) -> Result<DispatchLookup, String> {
+        let db = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if normalize_device_hex16(host) != db.clock.device_hex16() {
+            return Err("local launch host mismatch".into());
+        }
+        db.conn.with_tx(|tx| {
+            if !checked_epoch(tx)? {
+                return Ok(DispatchLookup::Unconfirmed);
+            }
+            let spent = !tx
+                .query_cached(
+                    "SELECT 1 FROM view_witness.spent_launch_v1 WHERE digest=?1",
+                    &[key.witness(host).as_str().into()],
+                )?
+                .is_empty();
+            let rows = tx.query_cached(
+                "SELECT r.fingerprint,s.task FROM _vapor_dispatch_receipts r
+                 LEFT JOIN _vapor_view_sources s ON s.task=r.task AND s.incarnation=r.incarnation
+                      AND s.live=1 AND s.origin='h:'||r.host
+                 WHERE r.host=?1 AND r.request_id=?2",
+                &[host.into(), key.id.as_str().into()],
+            )?;
+            let Some(row) = rows.first() else {
+                return Ok(if spent {
+                    DispatchLookup::Unconfirmed
+                } else {
+                    DispatchLookup::Missing
+                });
+            };
+            if !spent {
+                return Ok(DispatchLookup::Unconfirmed);
+            }
+            if row.get_string(0) != key.fingerprint {
+                return Ok(DispatchLookup::Different);
+            }
+            let Some(id) = row.get_opt_string(1) else {
+                return Ok(DispatchLookup::Unconfirmed);
+            };
+            let Some(task) = super::get_task_locked(tx, &id)? else {
+                return Ok(DispatchLookup::Unconfirmed);
+            };
+            if task.id != id
+                || task.origin != TaskOrigin::Dispatch
+                || task.host_id.as_ref().map(|h| h.0.as_str()) != Some(host)
+                || !task.has_launch_evidence()
+            {
+                return Ok(DispatchLookup::Unconfirmed);
+            }
+            Ok(DispatchLookup::Confirmed(Box::new(task)))
+        })
+    }
+
     /// Persist the ordinary daemon-created launch and its private incarnation as one operation.
     /// Never treats a previous/imported task of the same name as a new local birth.
     pub fn create_local_session_task(&self, host: &str, task: &TaskRecord) -> Result<(), String> {
+        self.create_local_dispatch(host, task, None)
+    }
+
+    /// Reserve a request id and create its task in one transaction, before asking Rex.
+    pub fn create_local_dispatch(
+        &self,
+        host: &str,
+        task: &TaskRecord,
+        key: Option<&DispatchKey>,
+    ) -> Result<(), String> {
         let db = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if normalize_device_hex16(host) != db.clock.device_hex16()
             || task.origin != TaskOrigin::Dispatch
             || task.host_id.as_ref().map(|h| h.0.as_str()) != Some(host)
             || task.state != TaskState::Launching
+            || (key.is_some() && (task.rex_block.is_some() || task.session_id.is_some()))
         {
             return Err("local session identity mismatch".into());
         }
@@ -210,7 +350,11 @@ impl VaporStore {
                 0,
                 db.mission_shadow_host.as_deref(),
             )?;
-            birth(tx, task, host)
+            birth(tx, task, host)?;
+            if let Some(key) = key {
+                key.record(tx, host, &task.id)?;
+            }
+            Ok(())
         })
     }
 

@@ -65,6 +65,17 @@ async fn dispatch(
             ));
         }
     }
+    // A launch receipt belongs to the person on one local host. Run the same caller
+    // checks on a receipt read and on a start, including after the session attaches.
+    if req.receipt.is_some()
+        && (!matches!(rule, HostRule::Socket | HostRule::Loopback(_))
+            || req.host_id.as_ref() != Some(state.host_id()))
+    {
+        return Err(refused(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Select the local host for this launch receipt.",
+        ));
+    }
     if let Err(reason) = vapor_core::dispatch::check_direct_prompt(&req.prompt) {
         return Err(refused(StatusCode::UNPROCESSABLE_ENTITY, &reason));
     }
@@ -86,6 +97,8 @@ async fn dispatch(
         DispatchError::BadRequest(detail) => {
             let message = match detail.as_str() {
                 NO_ELIGIBLE_MODEL => NO_ELIGIBLE_MODEL,
+                crate::state::DISPATCH_KEY_CONFLICT => crate::state::DISPATCH_KEY_CONFLICT,
+                crate::state::REX_PREFLIGHT_FAILED => crate::state::REX_PREFLIGHT_FAILED,
                 crate::rex_client::MODEL_WRAPPER_UNAVAILABLE => crate::rex_client::MODEL_WRAPPER_UNAVAILABLE,
                 "prompt must not be empty" => "Enter a prompt.",
                 "dispatch targets a different host" => "Select the host that will run this session.",
