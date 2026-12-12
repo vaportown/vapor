@@ -43,7 +43,8 @@ use vapor_core::landing::{
     valid_sha,
 };
 use vapor_proto::{
-    LANDING_FACET, LandRequest, LandResponse, LandingPhase, LandingRecord, MergeRecall, TaskState,
+    LANDING_FACET, LandRequest, LandResponse, LandingPhase, LandingRecord, MergeMethod,
+    MergeRecall, TaskState,
 };
 use vapor_store::VaporStore;
 use vapor_store::landings::{
@@ -160,6 +161,7 @@ pub trait Forge: Send + Sync {
         repo: &'a str,
         pr: u64,
         sha: &'a str,
+        _method: MergeMethod,
     ) -> MergeFuture<'a> {
         self.queue_merge(repo, pr, sha)
     }
@@ -335,6 +337,7 @@ impl Forge for MultiForgeLanding {
         repo: &'a str,
         pr: u64,
         sha: &'a str,
+        method: MergeMethod,
     ) -> MergeFuture<'a> {
         if let Ok(parsed) = vapor_core::forge::parse_change_request_url(url, None) {
             if parsed.forge != vapor_proto::ForgeKind::GitHub {
@@ -346,6 +349,7 @@ impl Forge for MultiForgeLanding {
                         &parsed.repo,
                         parsed.number,
                         &sha,
+                        method,
                     )
                     .await
                     .map_err(|(refused, reason)| {
@@ -365,12 +369,13 @@ impl Forge for MultiForgeLanding {
                         &parsed.repo,
                         parsed.number,
                         &sha,
+                        method,
                     )
                     .await
                 });
             }
         }
-        GhForge.queue_merge(repo, pr, sha)
+        Box::pin(async move { GhForge::queue_merge_on_host(None, repo, pr, sha, method).await })
     }
 
     fn recall_merge_for_url<'a>(
@@ -649,19 +654,63 @@ fn log_api_args(path: &str) -> [&str; 4] {
     ["api", "--method", "GET", path]
 }
 
-/// The arguments of the call that queues the merge.
-fn merge_args<'a>(number: &'a str, repo: &'a str, sha: &'a str) -> [&'a str; 9] {
+fn merge_method_flag(method: MergeMethod) -> &'static str {
+    match method {
+        MergeMethod::Squash => "--squash",
+        MergeMethod::Merge => "--merge",
+        MergeMethod::Rebase => "--rebase",
+    }
+}
+
+/// The arguments of the call that queues auto-merge on GitHub.
+fn merge_args<'a>(
+    number: &'a str,
+    repo: &'a str,
+    sha: &'a str,
+    method: MergeMethod,
+) -> [&'a str; 9] {
     [
         "pr",
         "merge",
         number,
         "-R",
         repo,
-        "--squash",
+        merge_method_flag(method),
         "--auto",
         "--match-head-commit",
         sha,
     ]
+}
+
+/// The arguments of the direct-merge fallback when the repository does not allow
+/// auto-merge or the pull request is already clean. Still pinned to `sha`.
+fn merge_args_direct<'a>(
+    number: &'a str,
+    repo: &'a str,
+    sha: &'a str,
+    method: MergeMethod,
+) -> [&'a str; 8] {
+    [
+        "pr",
+        "merge",
+        number,
+        "-R",
+        repo,
+        merge_method_flag(method),
+        "--match-head-commit",
+        sha,
+    ]
+}
+
+/// Whether a `gh pr merge --auto` refusal means the repository does not allow
+/// auto-merge or the pull request is already clean and ready to merge directly.
+/// Policy, review, and head-SHA mismatch refusals return `false`.
+fn should_fallback_direct_merge(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("auto merge is not allowed")
+        || lower.contains("auto-merge is not enabled")
+        || lower.contains("auto-merge is not allowed")
+        || lower.contains("pull request is in clean status")
 }
 
 /// The arguments of the call that withdraws a queued merge.
@@ -726,20 +775,29 @@ impl GhForge {
         repo: &str,
         pr: u64,
         sha: &str,
+        method: MergeMethod,
     ) -> Result<(), MergeFailure> {
         if !valid_repo(repo) || !valid_sha(sha) || pr == 0 {
             let reason = "the merge names no pull request and commit gh can take";
             return Err(MergeFailure::Refused(reason.into()));
         }
         let number = pr.to_string();
-        let out = gh_json_on_host(host, &merge_args(&number, repo, sha))
+        let out = gh_json_on_host(host, &merge_args(&number, repo, sha, method))
             .await
             .map_err(MergeFailure::Unanswered)?;
         if out.status.success() {
-            Ok(())
-        } else {
-            Err(MergeFailure::Refused(gh_failure(&out)))
+            return Ok(());
         }
+        if should_fallback_direct_merge(&out.stderr) {
+            let direct = gh_json_on_host(host, &merge_args_direct(&number, repo, sha, method))
+                .await
+                .map_err(MergeFailure::Unanswered)?;
+            if direct.status.success() {
+                return Ok(());
+            }
+            return Err(MergeFailure::Refused(gh_failure(&direct)));
+        }
+        Err(MergeFailure::Refused(gh_failure(&out)))
     }
 
     async fn recall_merge_on_host(host: Option<&str>, repo: &str, pr: u64) -> Result<(), String> {
@@ -777,7 +835,9 @@ impl Forge for GhForge {
     }
 
     fn queue_merge<'a>(&'a self, repo: &'a str, pr: u64, sha: &'a str) -> MergeFuture<'a> {
-        Box::pin(async move { Self::queue_merge_on_host(None, repo, pr, sha).await })
+        Box::pin(async move {
+            Self::queue_merge_on_host(None, repo, pr, sha, MergeMethod::Squash).await
+        })
     }
 
     fn recall_merge<'a>(&'a self, repo: &'a str, pr: u64) -> ForgeFuture<'a, ()> {
@@ -954,6 +1014,7 @@ fn record(row: &LandingRow) -> LandingRecord {
         merge_recall: state.as_ref().and_then(|s| s.recall),
         detail: state.map_or_else(String::new, |s| s.detail),
         merge: row.merge,
+        merge_method: MergeMethod::parse(&row.merge_method).unwrap_or_default(),
         head_sha: row.head_sha.clone(),
         sessions: row.sessions.iter().map(|s| s.session.clone()).collect(),
         merge_queued: row.next_poll.is_some() && row.merge_sha.is_some(),
@@ -1741,7 +1802,8 @@ impl DaemonState {
             }
         }
         let now = Self::now_secs();
-        let state = LandingState::new(&repo, req.pr, &url, req.merge, now);
+        let mut state = LandingState::new(&repo, req.pr, &url, req.merge, now);
+        state.merge_method = req.merge_method;
         let state_json = serde_json::to_string(&state).map_err(store_error)?;
         let id = new_id().map_err(store_error)?;
         let new = NewLanding {
@@ -1751,6 +1813,8 @@ impl DaemonState {
             pr: req.pr,
             url: &url,
             merge: req.merge,
+            merge_method: req.merge_method.as_str(),
+            upgrade_merge: req.upgrade_merge,
             phase: state.phase.as_str(),
             state_json: &state_json,
             session: Some((&session, wrapper.as_deref())),
@@ -1763,9 +1827,11 @@ impl DaemonState {
             .map_err(store_error)?
             .ok_or(LandError::Cancelling)?;
         if let Ok(mut current) = serde_json::from_str::<LandingState>(&row.state_json) {
-            // The store decides the merge setting: a session that joined to only
-            // watch changed it, and the facet says so before the next step.
+            // The store decides the merge setting and strategy: a session that joined
+            // to watch only or explicitly upgraded with `--merge` changed them, and the
+            // facet says so before the next step.
             current.merge = row.merge;
+            current.merge_method = MergeMethod::parse(&row.merge_method).unwrap_or_default();
             self.publish_landing(&row, &current).await;
         }
         self.landing_notes().wake.notify_one();
@@ -1829,6 +1895,7 @@ impl DaemonState {
         let mut state: LandingState = serde_json::from_str(&row.state_json)
             .unwrap_or_else(|_| LandingState::new(&row.repo, row.pr, &row.url, row.merge, now));
         state.merge = row.merge;
+        state.merge_method = MergeMethod::parse(&row.merge_method).unwrap_or_default();
         state.merge_queued = row.merge_sha.is_some();
         let effects = step(&mut state, Observation::Cancelled, now);
         if effects.contains(&Effect::RecallMerge) {
@@ -1971,7 +2038,7 @@ impl DaemonState {
                     let db = self.vapor_store().map_err(|e| e.to_string())?;
                     db.landing_merge_sha(&row.id, Some(&sha))?;
                     match forge
-                        .queue_merge_for_url(&row.url, &row.repo, row.pr, &sha)
+                        .queue_merge_for_url(&row.url, &row.repo, row.pr, &sha, state.merge_method)
                         .await
                     {
                         Ok(()) => {
@@ -2085,6 +2152,7 @@ impl DaemonState {
             return db.landing_save(&save, at).map(|_| ());
         };
         state.merge = row.merge;
+        state.merge_method = MergeMethod::parse(&row.merge_method).unwrap_or_default();
         state.merge_queued = row.merge_sha.is_some();
         let effects = step(&mut state, seen, at);
         let queued = self.carry_out(forge, &row, &mut state, effects, at).await?;
@@ -2448,9 +2516,36 @@ mod tests {
             );
         }
         assert_eq!(
-            merge_args("84", repo, HEAD).join(" "),
+            merge_args("84", repo, HEAD, MergeMethod::Squash).join(" "),
             format!("pr merge 84 -R vaportown/vapor --squash --auto --match-head-commit {HEAD}")
         );
+        assert_eq!(
+            merge_args("84", repo, HEAD, MergeMethod::Merge).join(" "),
+            format!("pr merge 84 -R vaportown/vapor --merge --auto --match-head-commit {HEAD}")
+        );
+        assert_eq!(
+            merge_args("84", repo, HEAD, MergeMethod::Rebase).join(" "),
+            format!("pr merge 84 -R vaportown/vapor --rebase --auto --match-head-commit {HEAD}")
+        );
+        assert_eq!(
+            merge_args_direct("84", repo, HEAD, MergeMethod::Rebase).join(" "),
+            format!("pr merge 84 -R vaportown/vapor --rebase --match-head-commit {HEAD}")
+        );
+        assert!(should_fallback_direct_merge(
+            "GraphQL: Pull request Auto merge is not allowed for this repository (enablePullRequestAutoMerge)"
+        ));
+        assert!(should_fallback_direct_merge(
+            "GraphQL: Pull request is in clean status (enablePullRequestAutoMerge)"
+        ));
+        assert!(should_fallback_direct_merge(
+            "auto-merge is not enabled on this repository"
+        ));
+        assert!(!should_fallback_direct_merge(
+            "GraphQL: At least 1 approving review is required by reviewers with write access."
+        ));
+        assert!(!should_fallback_direct_merge(
+            "GraphQL: Head branch was modified. Review and try the merge again."
+        ));
         assert_eq!(
             recall_args("84", repo).join(" "),
             "pr merge --disable-auto 84 -R vaportown/vapor"
@@ -2757,6 +2852,8 @@ mod tests {
                 pr,
                 url: "",
                 merge: true,
+                merge_method: "squash",
+                upgrade_merge: false,
                 phase: "merged",
                 state_json: &json,
                 session: None,
@@ -2949,6 +3046,8 @@ mod tests {
             pr: 1,
             url: "",
             merge: true,
+            merge_method: "squash",
+            upgrade_merge: false,
             phase: "merged",
             state_json: &json,
             session: None,
