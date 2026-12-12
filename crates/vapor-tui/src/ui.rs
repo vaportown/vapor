@@ -565,6 +565,19 @@ fn draw_footer(frame: &mut Frame, area: Rect, state: &TuiState) {
             vapor_app_core::WorkspaceTab::Plugins => "j/k select page · Enter open",
             _ => "1 Sessions · 2 Pool · 3 Forum · 4 Plugins   5 Missions",
         };
+        let paged;
+        let help = if state.workspace == vapor_app_core::WorkspaceTab::Forum {
+            let controls = match (state.forum_cursor(), state.next_forum_cursor()) {
+                (Some(_), Some(_)) => "[ previous · ] next · ",
+                (Some(_), None) => "[ previous · ",
+                (None, Some(_)) => "] next · ",
+                _ => "",
+            };
+            paged = format!("{controls}{help}");
+            &paged
+        } else {
+            help
+        };
         frame.render_widget(
             Paragraph::new(if page_hyperlink(state, frame.area()).is_some() {
                 PAGE_LINK_LABEL

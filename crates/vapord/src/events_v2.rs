@@ -951,6 +951,12 @@ async fn meta(
             levels: Vec::new(),
         });
     }
+    if rule == HostRule::Relay && state.database_path().is_some() {
+        meta.features.push(vapor_events::Feature {
+            name: crate::files::capture::FEATURE.into(),
+            levels: Vec::new(),
+        });
+    }
     if rule != HostRule::Remote {
         meta.features.push(vapor_events::Feature {
             name: vapor_proto::dispatch::MODEL_SELECTION_FEATURE.into(),

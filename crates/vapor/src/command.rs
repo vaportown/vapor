@@ -1551,9 +1551,11 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                             let project = state
                                 .selected_task()
                                 .map_or("", |task| task.project.as_str());
-                            match handle
-                                .block_on(client.forum_page(project, state.forum_thread.as_deref()))
-                            {
+                            match handle.block_on(client.forum_page_at(
+                                project,
+                                state.forum_thread.as_deref(),
+                                state.forum_cursor(),
+                            )) {
                                 Ok(page) => {
                                     state.set_forum_page(Some(page));
                                     state.status_message = None;
@@ -2471,8 +2473,15 @@ async fn run_provider(
     let mission_run =
         task_id.filter(|id| launch == SessionLaunch::Provider && crate::mission::is_run_id(id));
     if let Some(run) = mission_run {
+        use vapor_proto::missions::MissionLaunchContext;
         let (prompt, class, path, spare) =
-            crate::mission_checkpoint::launch_context(&client, run).await?;
+            match crate::mission_checkpoint::launch_context(&client, run).await? {
+                MissionLaunchContext::Ordinary(context) => context,
+                MissionLaunchContext::Private { private_mailbox_v1 } => {
+                    config.private_mailbox = true;
+                    private_mailbox_v1
+                }
+            };
         if !extra_args.is_empty() || cwd.canonicalize().ok().as_ref() != Some(&path) {
             crate::mission_checkpoint::wrapper_finished(run, false)?;
             return Err(

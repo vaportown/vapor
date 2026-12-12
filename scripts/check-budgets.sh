@@ -83,18 +83,56 @@ if [[ "$RUN_RELEASE" -eq 1 ]]; then
   trap 'rm -rf "$stage"; rm -f "${RUN_FILE:-}" "${TARGETS_FILE:-}"' EXIT
   release="$stage/release"
   sh "$ROOT_DIR/scripts/stage-runtime.sh" "$ROOT_DIR/target/release" "$release"
-  python3 "$ROOT_DIR/scripts/test-surface-session.py" "$release"
-  python3 "$ROOT_DIR/scripts/test-managed-codex.py" --vapor "$release/vapor"
-  python3 "$ROOT_DIR/scripts/test-account-onboarding.py" "$release"
+  # Measure footprint and the legacy separate-CLI strip/upgrade path uncontended first.
   python3 "$ROOT_DIR/scripts/test-runtime-footprint.py" "$release"
-  python3 "$ROOT_DIR/scripts/test-install-target.py" "$ROOT_DIR/scripts/install.sh"
-  python3 "$ROOT_DIR/scripts/test-install-release-choice.py" "$ROOT_DIR/scripts/install.sh"
-  python3 "$ROOT_DIR/scripts/test-install.py" "$ROOT_DIR/scripts/install.sh" "$release/vapord" "$release/vapor"
-  # The same black-box upgrade with a separate CLI script and a failing copy, as installs
-  # of releases before the shared runtime: it runs here, after the timed suite, because
-  # its installs are CPU work that no other test can overlap.
   python3 "$ROOT_DIR/scripts/test-install.py" "$ROOT_DIR/scripts/install.sh" "$release/vapord"
-  python3 "$ROOT_DIR/scripts/test-install-concurrency.py" "$ROOT_DIR/scripts/install.sh" "$release"
+  # Each remaining fixture runs inside its own TemporaryDirectory and private socket.
+  python3 - "$ROOT_DIR" "$release" <<'PY'
+from concurrent.futures import ThreadPoolExecutor
+import os, subprocess, sys
+
+root, release = sys.argv[1], sys.argv[2]
+suites = [
+    (["python3", "-u", f"{root}/scripts/test-surface-session.py", release], 180),
+    (["python3", "-u", f"{root}/scripts/test-managed-codex.py", "--vapor", f"{release}/vapor"], 180),
+    (["python3", "-u", f"{root}/scripts/test-account-onboarding.py", release], 180),
+    (["python3", "-u", f"{root}/scripts/test-install-target.py", f"{root}/scripts/install.sh"], 120),
+    (["python3", "-u", f"{root}/scripts/test-install-release-choice.py", f"{root}/scripts/install.sh"], 120),
+    (["python3", "-u", f"{root}/scripts/test-install.py", f"{root}/scripts/install.sh", f"{release}/vapord", f"{release}/vapor"], 180),
+    (["python3", "-u", f"{root}/scripts/test-install-concurrency.py", f"{root}/scripts/install.sh", release], 180),
+]
+
+def run_one(entry):
+    cmd, limit = entry
+    env = {**os.environ, "PYTHONUNBUFFERED": "1"}
+    try:
+        p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=limit, env=env)
+        return cmd, p.returncode, p.stdout, False
+    except subprocess.TimeoutExpired as exc:
+        out = exc.stdout.decode(errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+        return cmd, 124, out, True
+
+with ThreadPoolExecutor(max_workers=min(4, len(suites), os.cpu_count() or 2)) as pool:
+    results = list(pool.map(run_one, suites))
+
+failed = []
+for cmd, code, out, timed_out in results:
+    if out:
+        sys.stdout.write(out)
+        if not out.endswith("\n"):
+            sys.stdout.write("\n")
+    if timed_out:
+        sys.stderr.write(f"TIMED OUT: {' '.join(cmd)}\n")
+        failed.append((cmd, code))
+    elif code != 0:
+        sys.stderr.write(f"FAILED (exit {code}): {' '.join(cmd)}\n")
+        failed.append((cmd, code))
+sys.stdout.flush()
+sys.stderr.flush()
+if failed:
+    cmd, code = failed[0]
+    raise subprocess.CalledProcessError(code, cmd)
+PY
   SIZES="$(python3 "$ROOT_DIR/scripts/runtime-sizes.py" "$ROOT_DIR/target/release" "$release")"
   printf '%s\n' "$SIZES"
   PERF_OUT="$(printf '%s\n%s\n' "$PERF_OUT" "$SIZES")"

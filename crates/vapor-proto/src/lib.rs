@@ -1456,6 +1456,14 @@ pub struct ViewSection {
     pub items: Vec<ViewListItem>,
 }
 
+/// Inclusive position in a Forum thread, with a UTF-8 byte offset into the displayed post.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForumPageCursor {
+    pub post: String,
+    #[serde(default)]
+    pub offset: usize,
+}
+
 /// Post node inside [`ViewNode::ThreadView`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ThreadPostNode {
@@ -1500,6 +1508,10 @@ pub enum ViewNode {
         title: String,
         status: String,
         posts: Vec<ThreadPostNode>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        start: Option<ForumPageCursor>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        next: Option<ForumPageCursor>,
     },
     KeyValueCard {
         title: String,
