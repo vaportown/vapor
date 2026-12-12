@@ -82,9 +82,9 @@ Records stay on this host and are not synced. Thirty days after a record resolve
 
 ## Review one mailbox form for a paired iPhone
 
-The host owner can review an existing `needs_you` mailbox request for a single signed-in iPhone. The review identifies the host, device, original notification ID, exact `updated` timestamp and subset of actions offered on iOS. This feature requires a relay configured for the paired mailbox audience.
+The host owner can review one `needs_you` mailbox request for one signed-in iPhone. The review names the host, device, notification, exact `updated` timestamp, and actions offered on iOS. Preparing and approving a review require a relay configured for the paired mailbox audience.
 
-Run the following commands from the person's normal local client. For the first step, create `source.json` with the actual identifiers and timestamp from the originating request.
+Use a local terminal outside a session. Put the identifiers and timestamp from the request into `source.json`.
 
 ```json
 {
@@ -97,16 +97,35 @@ Run the following commands from the person's normal local client. For the first 
 ```
 
 ```sh
-vapor notification paired prepare --stdin < source.json > review.json
-jq '{locator,form}' review.json
-jq '.locator' review.json > locator.json
-vapor notification paired approve --stdin < locator.json
+umask 077
+work=$(mktemp -d)
+vapor notification paired prepare --stdin < source.json > "$work/review.json"
+jq '{locator, form}' "$work/review.json"
 ```
 
-Inspect the form and recipient before approving. Open `locator.json` on the reviewed iPhone. The phone signs in using its own device identity. The approved phone can see the currently offered form for this generation. A source replacement, expiry or changed format can require a new review. The person can revoke locally even when the device is offline.
+Check the recipient, timestamp, question, and offered actions. Preparing the same pending review again returns its grant ID. The iPhone cannot read the form until you approve that review.
+
+If you want to share this form with that iPhone, approve the locator.
 
 ```sh
-jq '{host_id,grant_id}' locator.json | vapor notification paired revoke --stdin
+jq '.locator' "$work/review.json" > "$work/locator.json"
+vapor notification paired approve --stdin < "$work/locator.json"
+```
+
+Open `locator.json` on the reviewed iPhone. The phone signs in with its own device identity. A replacement, an expired request, or a changed form can require a new review.
+
+### Find or withdraw a grant
+
+You can find or revoke grants on the host while the phone is offline. If you lost the locator, list the grant IDs, devices, notifications, and stored states. The list omits questions, answers, and credentials.
+
+```sh
+jq '{host_id}' source.json | vapor notification paired grants --stdin
+```
+
+A page holds up to 64 grants. If it includes `next`, pass its value as `after` alongside `host_id` to get the following page. The host keeps up to 1,024 records. At capacity, it can reuse a withdrawn slot. To free a different slot, select a grant you want to retire and send its `host_id` and `grant_id` to `revoke`. Revoking a grant also removes access to its answer receipt.
+
+```sh
+jq '{host_id, grant_id}' "$work/locator.json" | vapor notification paired revoke --stdin
 ```
 
 The relay admits the phone's request when the current connected host claims it. The host separately checks the local grant and original form when it commits the answer. If the phone is unpaired after that commitment, the relay withholds the receipt and the host retains the completed answer.

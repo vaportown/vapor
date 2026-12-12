@@ -21,7 +21,7 @@ const HELP: &str = "Read and act on what needs you on this host.
   vapor notification show <id>
   vapor notification status
   vapor notification form (list | show ID | answer ID) --stdin
-  vapor notification paired <prepare | approve | revoke> --stdin
+  vapor notification paired <prepare | approve | grants | revoke> --stdin
   vapor notification ack <id>
   vapor notification snooze <id> --for <seconds | 10m | 2h | 1d>
   vapor notification answer <id> (--choose <option>... | --reply <text> | --action <id>) [--seen <updated>]

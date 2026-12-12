@@ -72,6 +72,197 @@ fn status(db: &VaporStore, who: &Audience, l: &Locator) -> Disposition {
     db.notification_pair_receipt(who, l, ID, now(), &|_| Ok(true))
         .unwrap()
 }
+fn another_review(db: &VaporStore, recipient: &Audience) -> Option<Review> {
+    db.prepare_notification_pair(recipient, SOURCE, now(), &["reply".into()], now(), &|_| {
+        Ok(true)
+    })
+    .unwrap()
+}
+
+#[test]
+fn a_repeated_prepare_reuses_only_an_identical_pending_review() {
+    let db = VaporStore::open_in_memory(HOST).unwrap();
+    let active = issue(&db);
+    let pending = another_review(&db, &who()).unwrap();
+    assert_ne!(active.locator, pending.locator);
+    let again = another_review(&db, &who()).unwrap();
+    assert_eq!(again.locator, pending.locator);
+    assert_eq!(again.form, pending.form);
+    for other in [
+        Audience {
+            account_id: "other-person".into(),
+            ..who()
+        },
+        Audience {
+            host_device_id: "desktop".into(),
+            ..who()
+        },
+        Audience {
+            device_id: "other-phone".into(),
+            ..who()
+        },
+    ] {
+        let independent = another_review(&db, &other).unwrap();
+        assert_ne!(independent.locator.grant_id, pending.locator.grant_id);
+        assert_eq!(
+            another_review(&db, &other).unwrap().locator,
+            independent.locator
+        );
+    }
+    assert!(
+        db.prepare_notification_pair(&who(), SOURCE, now(), &["reply".into()], now(), &|_| Ok(
+            false
+        ))
+        .unwrap()
+        .is_none()
+    );
+    assert!(
+        db.revoke_notification_pair(HOST, &pending.locator.grant_id)
+            .unwrap()
+    );
+    assert_ne!(
+        another_review(&db, &who()).unwrap().locator,
+        pending.locator
+    );
+    assert_eq!(
+        status(&db, &who(), &active.locator),
+        Disposition::NotApplied
+    );
+}
+
+// Fill a host without preparing a thousand forms. Keep the schema, mutation
+// triggers, and outside witness active throughout the transaction.
+fn fill_grants(db: &VaporStore, n: i64, state: &str) {
+    let inner = db.inner.lock().unwrap();
+    inner.conn.with_tx(|conn| {
+        conn.execute(
+            "WITH RECURSIVE seq(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM seq WHERE i<?1)
+             INSERT INTO _vapor_paired_answers(id,host,issuer,audience,account,host_device,phone,notification,seen,actions,form_digest,state)
+             SELECT 'n-'||printf('%032x',i),host,issuer,audience,account,host_device,phone,notification,seen,actions,form_digest,?2
+             FROM seq CROSS JOIN (SELECT * FROM _vapor_paired_answers LIMIT 1)",
+            &[n.into(), state.into()],
+        )?;
+        Ok(())
+    }).unwrap()
+}
+
+#[test]
+fn new_reviews_can_reclaim_withdrawn_slots_but_never_live_grants_or_receipts() {
+    let db = VaporStore::open_in_memory(HOST).unwrap();
+    let active = issue(&db);
+    fill_grants(&db, 1023, "withdrawn");
+    let pending =
+        another_review(&db, &who()).expect("withdrawn grants have no remaining authority");
+    assert_ne!(pending.locator, active.locator);
+    assert_eq!(
+        status(&db, &who(), &active.locator),
+        Disposition::NotApplied
+    );
+
+    let full = VaporStore::open_in_memory(HOST).unwrap();
+    let active = issue(&full);
+    let pending = another_review(&full, &who()).unwrap();
+    fill_grants(&full, 1022, "spent");
+    assert!(
+        another_review(
+            &full,
+            &Audience {
+                device_id: "new-phone".into(),
+                ..who()
+            }
+        )
+        .is_none()
+    );
+    assert_eq!(
+        another_review(&full, &who()).unwrap().locator,
+        pending.locator
+    );
+    assert_eq!(
+        status(&full, &who(), &active.locator),
+        Disposition::NotApplied
+    );
+    assert!(
+        full.revoke_notification_pair(HOST, &pending.locator.grant_id)
+            .unwrap()
+    );
+    assert!(another_review(&full, &who()).is_some());
+}
+
+#[test]
+fn lost_review_ids_are_paged_without_disclosing_the_answer_or_authority() {
+    let db = VaporStore::open_in_memory(HOST).unwrap();
+    let active = issue(&db);
+    let pending = another_review(&db, &who()).unwrap();
+    fill_grants(&db, 64, "spent");
+    let mut query = wire::GrantQuery {
+        host_id: HOST.into(),
+        after: None,
+    };
+    let page = db.notification_grants(&query).unwrap().unwrap();
+    assert!(page.matches(&query));
+    assert_eq!(page.grants.len(), 64);
+    let value = serde_json::to_value(&page).unwrap();
+    assert_eq!(value.as_object().unwrap().len(), 3);
+    for grant in value["grants"].as_array().unwrap() {
+        assert_eq!(grant.as_object().unwrap().len(), 4);
+        assert!(grant["grant_id"].is_string());
+        assert_eq!(grant["device_id"], "phone");
+        assert_eq!(grant["notification_id"], SOURCE);
+        assert!(grant["state"].is_string());
+    }
+
+    // An untrusted response cannot substitute a host, repeat a row, move
+    // the cursor out of order, or append a field from the original form.
+    let mut extra = value.clone();
+    extra["grants"][0]["answer"] = json!("private");
+    assert!(serde_json::from_value::<wire::GrantPage>(extra).is_err());
+    for (key, v) in [("host_id", json!("other")), ("next", json!("n-bad"))] {
+        let mut wrong = value.clone();
+        wrong[key] = v;
+        assert!(
+            !serde_json::from_value::<wire::GrantPage>(wrong)
+                .unwrap()
+                .matches(&query)
+        );
+    }
+    let mut duplicate = value.clone();
+    duplicate["grants"][1] = value["grants"][0].clone();
+    assert!(
+        !serde_json::from_value::<wire::GrantPage>(duplicate)
+            .unwrap()
+            .matches(&query)
+    );
+
+    query.after = page.next.clone();
+    assert!(query.after.is_some());
+    assert!(!page.matches(&query));
+    let tail = db.notification_grants(&query).unwrap().unwrap();
+    assert_eq!(tail.grants.len(), 2);
+    assert!(tail.next.is_none());
+    let ids: std::collections::BTreeSet<_> = page
+        .grants
+        .iter()
+        .chain(&tail.grants)
+        .map(|g| &g.grant_id)
+        .collect();
+    assert_eq!(ids.len(), 66);
+    assert!(ids.contains(&pending.locator.grant_id));
+    assert!(ids.contains(&active.locator.grant_id));
+    assert!(
+        db.revoke_notification_pair(HOST, &pending.locator.grant_id)
+            .unwrap()
+    );
+    assert_eq!(
+        status(&db, &who(), &active.locator),
+        Disposition::NotApplied
+    );
+    query.after = Some("malformed".into());
+    assert!(db.notification_grants(&query).unwrap().is_none());
+    query.after = None;
+    query.host_id = "different-host".into();
+    assert!(db.notification_grants(&query).unwrap().is_none());
+}
+
 #[test]
 fn losing_the_witness_with_only_a_paired_mailbox_grant_withdraws_it() {
     let dir = std::env::temp_dir().join(format!(

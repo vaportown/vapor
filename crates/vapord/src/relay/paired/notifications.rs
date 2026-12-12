@@ -12,7 +12,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use vapor_proto::session_views::{opaque_id, paired::device_identifier};
 use vapor_store::notifications::paired::wire::{
-    Audience, Disposition, Locator, Prepare, Receipt, Revoke, Submission,
+    Audience, Disposition, GrantQuery, Locator, Prepare, Receipt, Revoke, Submission,
 };
 
 pub(crate) const FEATURE: &str = "paired-notification-mailbox-v1";
@@ -109,6 +109,25 @@ pub(crate) async fn approve(state: DaemonState, loc: Locator) -> Result<Response
     .filter(|x| *x)
     .map(|_| Json(json!({"applied":true})).into_response())
     .ok_or(StatusCode::CONFLICT)
+}
+
+pub(crate) async fn grants(state: DaemonState, d: GrantQuery) -> Result<Response, StatusCode> {
+    if d.host_id != state.host_id().0 || !d.valid() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    crate::blocking::run(move || {
+        state
+            .vapor_store()
+            .ok()?
+            .notification_grants(&d)
+            .ok()
+            .flatten()
+    })
+    .await
+    .ok()
+    .flatten()
+    .map(|page| Json(page).into_response())
+    .ok_or(StatusCode::SERVICE_UNAVAILABLE)
 }
 
 pub(crate) async fn revoke(state: DaemonState, d: Revoke) -> Result<Response, StatusCode> {

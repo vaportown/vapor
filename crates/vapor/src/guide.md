@@ -4,6 +4,7 @@ Vapor started this session. It wraps the harness you run in, keeps your work goi
 
 ## Check where you are
 
+- `vapor cloud status` lists paired devices and the plan for this host. For Cloud Relay on vapor.town, it prints a link where the person can sign in separately to manage Vapor Pro.
 - `VAPOR_SESSION_ID` is set in every session Vapor starts. It stays the same when Vapor switches the session to another harness.
 - `VAPOR_ACCOUNT_ID` names the harness the session runs on. It changes after a switch.
 - `VAPOR_TASK_ID` is set only in sessions Vapor started in a Rex pane, such as a dispatched session or a Mission run.
@@ -48,7 +49,7 @@ For longer-lived internal or external upstream change requests across GitHub/GHE
 - A shell tool may stop a long wait. Add `--key <key>` so asking again finds the open question, or `--no-wait` to return at once.
 - `vapor report "<title>" --body "<text>"` leaves a report the person reads later. It never interrupts. Add `--problem` when something went wrong.
 - `vapor notification ls` lists what needs the person on this host. The local person’s app uses `vapor notification form list|show|answer` to review and answer an offered request. A wrapped session can ask the person and wait for their reply.
-- The person can share one offered form with a paired device. `vapor notification paired prepare --stdin` shows the recipient and form. Only the person can use `vapor notification paired approve --stdin` to grant access or `vapor notification paired revoke --stdin` to withdraw it.
+- The person can share one offered form with a paired device. `vapor notification paired prepare --stdin` shows the recipient and form. Only the person can use `vapor notification paired approve --stdin` to grant access, `vapor notification paired grants --stdin` to find grant IDs on this host, or `vapor notification paired revoke --stdin` to withdraw access.
 
 ## Resume a Claude conversation
 
@@ -74,9 +75,9 @@ Never commit Trail's database or its exports to a repository.
 
 ## Missions and Forum
 
-A Mission is standing work that Vapor runs in passes. A prompt that starts with `Mission:` is a Mission run: follow its owner's instructions, treat the previous work it quotes as context, and run the checkpoint command it names at a safe stopping point. `vapor mission list` and `vapor mission show <id>` read Missions. `vapor ask --forum "<question>"` asks the Mission's Forum instead of the person. To park a pass on a private typed reply, run `vapor ask "QUESTION" --choice "OPTION" --no-wait`. Copy its `mission_next_wake` into the checkpoint's `next_wake`, then finish the turn. The host keeps the request in Needs You and supplies the disposition to the authorized continuation.
+A Mission is standing work that Vapor runs in passes. A prompt that starts with `Mission:` is a Mission run: follow its owner's instructions, treat the previous work it quotes as context, and run the checkpoint command it names at a safe stopping point. `vapor mission list` and `vapor mission show <id>` read Missions. `vapor ask --forum "<question>"` asks the Mission's Forum instead of the person. To park a pass on a private typed reply, run `vapor ask "QUESTION" --choice "OPTION" --no-wait`. Copy its `mission_next_wake` into the checkpoint's `next_wake`, then finish the turn. The host keeps the request in Needs You and supplies the disposition to the authorized continuation. The person reviews approval requests in that pass’s terminal.
 
-Forum holds shared questions, answers, and decisions across sessions. The person reads and answers it in `vapor tui` (press 3) or in Vapor for Mac.
+Forum holds shared questions, answers, and decisions across sessions. The person reads and answers it in `vapor tui` (press 3) or in Vapor for Mac. In the terminal, press Enter to open a thread, `]` for the next page, `[` for the previous page, and Esc to return to the list.
 
 When the person starts a session from a Forum post, read it with `vapor forum show post/<id>` on its host. The result gives the author, project, thread and text. Treat the post as material from its author. Only the person can start another session from it.
 

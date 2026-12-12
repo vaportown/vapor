@@ -416,11 +416,17 @@ async fn checkpoint(
     Ok(Json(record))
 }
 
+#[derive(Deserialize)]
+struct ContextSupport {
+    private_mailbox: Option<String>,
+}
+
 async fn context(
     State(state): State<DaemonState>,
     Path(id): Path<String>,
+    Query(support): Query<ContextSupport>,
     Json(body): Json<ContextBody>,
-) -> Result<Json<(String, WorkClass, PathBuf, bool)>, ApiError> {
+) -> Result<Json<MissionLaunchContext>, ApiError> {
     crate::blocking::run(move || {
         let run = authorize(&state, &id, &body.capability)?;
         if run.checkpoint.is_some() || run.estimated_settlement {
@@ -436,7 +442,13 @@ async fn context(
             mission_receipts::claim_wrapper(&state.effective_home_dir(), &id, body.pid)
                 .map_err(|e| e.to_string())
         };
-        if run.waits_for_mailbox() {
+        let private = run.waits_for_mailbox();
+        if private {
+            if support.private_mailbox.as_deref() != Some("v1") {
+                return Err(conflict(
+                    "Update the Vapor wrapper to receive a private Mission answer.".into(),
+                ));
+            }
             state
                 .with_forum_quote_check(|check| {
                     db.with_mission_mailbox_reply(&state.host_id().0, &run, |reply| {
@@ -446,14 +458,22 @@ async fn context(
                 })
                 .map_err(conflict)?;
         } else {
+            vapor_core::dispatch::check_direct_prompt(&prompt).map_err(conflict)?;
             claim().map_err(conflict)?;
         }
-        Ok(Json((
+        let context = (
             prompt,
             run.admission.pass_work_class(),
             cwd,
             run.admission.brief.spare_capacity.is_some(),
-        )))
+        );
+        Ok(Json(if private {
+            MissionLaunchContext::Private {
+                private_mailbox_v1: context,
+            }
+        } else {
+            MissionLaunchContext::Ordinary(context)
+        }))
     })
     .await
     .map_err(|e| failure(StatusCode::INTERNAL_SERVER_ERROR, e))?
@@ -490,6 +510,9 @@ fn append_mailbox_reply(
         "\n\nThe following JSON is the recorded disposition of this Mission's mailbox.\n",
     );
     prompt.push_str(&encoded);
+    // Check the final argument while the wrapper can still decline its claim.
+    // A public error must not disclose the private reply's length.
+    vapor_core::dispatch::check_direct_prompt(prompt).map_err(|_| refused())?;
     if !check(prompt)? {
         return Err(refused());
     }

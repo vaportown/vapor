@@ -35,6 +35,7 @@ pub(crate) fn management(state: DaemonState) -> Router<DaemonState> {
     Router::new()
         .route("/paired-notifications/prepare", post(manage))
         .route("/paired-notifications/approve", post(manage))
+        .route("/paired-notifications/grants", post(manage))
         .route("/paired-notifications/revoke", post(manage))
         .route("/session-views/create", post(manage))
         .route("/session-views/create-paired", post(manage))
@@ -81,7 +82,7 @@ async fn store<T: Send + 'static>(
     .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
     .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
 }
-// All five person operations share the bounded JSON extractor, blocking job and HTTP
+// Person operations share the bounded JSON extractor, blocking job and HTTP
 // handler. Keep the original JSON bytes so typed decoding still rejects duplicate fields.
 async fn manage(
     State(state): State<DaemonState>,
@@ -93,6 +94,7 @@ async fn manage(
         return match verb {
             "prepare" => notifications::prepare(state, decode(&body)?).await,
             "approve" => notifications::approve(state, decode(&body)?).await,
+            "grants" => notifications::grants(state, decode(&body)?).await,
             "revoke" => notifications::revoke(state, decode(&body)?).await,
             _ => Err(StatusCode::NOT_FOUND),
         };
@@ -582,6 +584,57 @@ mod tests {
                 "{path}"
             );
         }
+    }
+
+    // spec[verify ui.local.origin-check]
+    #[tokio::test]
+    async fn paired_grant_ids_are_recoverable_only_by_the_local_person() {
+        let state = DaemonState::new(Default::default(), None, None)
+            .with_host_id(HostId("test-host".into()));
+        let person = "fixture-person";
+        let app = crate::http::router_with_auth(state.clone(), Some(person.into()));
+        let path = "/v2/paired-notifications/grants";
+        let body = json!({"host_id":"test-host"});
+        let (code, page) = call(app.clone(), path, person, body.clone(), false).await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(page, json!({"host_id":"test-host","grants":[]}));
+        for invalid in [
+            json!({"host_id":"elsewhere"}),
+            json!({"host_id":"test-host","after":"bad"}),
+        ] {
+            assert_eq!(
+                call(app.clone(), path, person, invalid, false).await.0,
+                StatusCode::BAD_REQUEST
+            );
+        }
+        assert_eq!(
+            call(
+                app.clone(),
+                path,
+                person,
+                json!({"host_id":"test-host","answer":"extra"}),
+                false
+            )
+            .await
+            .0,
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        assert_eq!(
+            call(app.clone(), path, "invalid", body.clone(), false)
+                .await
+                .0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            call(app, path, person, body.clone(), true).await.0,
+            StatusCode::FORBIDDEN
+        );
+        assert_ne!(
+            call(crate::http::relay_router(state), path, person, body, false)
+                .await
+                .0,
+            StatusCode::OK
+        );
     }
 
     #[tokio::test]

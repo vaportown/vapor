@@ -188,12 +188,11 @@ impl VaporStore {
             return Ok(None);
         }
         db.conn.with_tx(|conn| {
-            const FULL: &str = "SELECT 1 FROM _vapor_paired_answers LIMIT 1 OFFSET 1023";
-            if !checked_epoch(conn)? || !conn.query_cached(FULL, &[])?.is_empty() {
+            if !checked_epoch(conn)? {
                 return Ok(None);
             }
             let grant_id = conn.query_cached("SELECT 'n-'||lower(hex(randomblob(16)))", &[])?[0].get_string(0);
-            let loc = Locator {
+            let mut loc = Locator {
                 version: 1, issuer: who.issuer.clone(), audience: who.audience.clone(),
                 host_id: who.host_id.clone(), device_id: who.device_id.clone(), grant_id,
                 notification_id: notification.into(), seen_updated: seen,
@@ -201,16 +200,41 @@ impl VaporStore {
             if !who.matches(&loc) {return Ok(None);}
             let Some(row) = by(conn, "id=?1", notification)? else {return Ok(None)};
             let Some(value) = form(&row, &loc, actions, now, check)? else {return Ok(None)};
-            const CREATE: &str = "INSERT INTO _vapor_paired_answers(
-                id,host,issuer,audience,account,host_device,phone,notification,seen,actions,form_digest,state)
-                VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,'pending')";
-            let action_json = serde_json::to_string(actions).map_err(|_| "invalid actions")?;
-            conn.execute_cached(CREATE, &[
-                loc.grant_id.as_str().into(), loc.host_id.as_str().into(), who.issuer.as_str().into(),
-                who.audience.as_str().into(), who.account_id.as_str().into(), who.host_device_id.as_str().into(),
+            // A repeated prepare can follow a lost response. Reuse only a pending
+            // grant for the same account, endpoints, generation and reviewed bytes.
+            // An intervening write withdraws the row even at the same timestamp.
+            let scope = [
+                loc.host_id.as_str().into(), who.issuer.as_str().into(), who.audience.as_str().into(),
+                who.account_id.as_str().into(), who.host_device_id.as_str().into(),
                 who.device_id.as_str().into(), notification.into(), seen.millis().into(),
-                action_json.into(), digest(&value)?.into(),
-            ])?;
+                serde_json::to_string(actions).map_err(|_| "invalid actions")?.into(),
+                digest(&value)?.into(),
+            ];
+            const SAME: &str = "SELECT id FROM _vapor_paired_answers
+                WHERE host=?1 AND issuer=?2 AND audience=?3 AND account=?4 AND host_device=?5
+                AND phone=?6 AND notification=?7 AND seen=?8 AND actions=?9 AND form_digest=?10
+                AND state='pending' ORDER BY id LIMIT 1";
+            if let Some(prior) = conn.query_cached(SAME, &scope)?.first() {
+                loc.grant_id = prior.get_string(0);
+                return Ok(who.matches(&loc).then_some(Review {locator: loc, form: value}));
+            }
+
+            // Only an already withdrawn locator can be forgotten under pressure.
+            // In particular, spent entries are how a phone reconciles lost replies.
+            const FULL: &str = "SELECT 1 FROM _vapor_paired_answers LIMIT 1 OFFSET 1023";
+            const RECLAIM: &str = "DELETE FROM _vapor_paired_answers WHERE id=(
+                SELECT id FROM _vapor_paired_answers WHERE host=?1 AND state='withdrawn' LIMIT 1)";
+            if !conn.query_cached(FULL, &[])?.is_empty()
+                && conn.execute_cached(RECLAIM, &[loc.host_id.as_str().into()])? == 0
+            {
+                return Ok(None);
+            }
+            const CREATE: &str = "INSERT INTO _vapor_paired_answers(
+                host,issuer,audience,account,host_device,phone,notification,seen,actions,form_digest,id,state)
+                VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,'pending')";
+            let mut values = Vec::from(scope);
+            values.push(loc.grant_id.as_str().into());
+            conn.execute_cached(CREATE, &values)?;
             Ok(Some(Review {locator: loc, form: value}))
         })
     }
@@ -248,6 +272,50 @@ impl VaporStore {
             )?;
             Ok(true)
         })
+    }
+
+    /// Recover a lost ID for local revocation. Do not read or return forms,
+    /// answer hashes, account bindings, or the IDs used to reconcile writes.
+    pub fn notification_grants(
+        &self,
+        request: &wire::GrantQuery,
+    ) -> Result<Option<wire::GrantPage>, String> {
+        use wire::{GrantPage, GrantSummary};
+        let db = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if !request.valid() || normalize_device_hex16(&request.host_id) != db.clock.device_hex16() {
+            return Ok(None);
+        }
+        let _snapshot = db.conn.read_snapshot()?;
+        if !checked_epoch(&db.conn)? {
+            return Ok(None);
+        }
+        let rows = db.conn.query_cached(
+            "SELECT id,phone,notification,state FROM _vapor_paired_answers
+             WHERE host=?1 AND id>?2 ORDER BY id LIMIT ?3",
+            &[
+                request.host_id.as_str().into(),
+                request.after.as_deref().unwrap_or("").into(),
+                ((GrantPage::LIMIT + 1) as i64).into(),
+            ],
+        )?;
+        let next =
+            (rows.len() > GrantPage::LIMIT).then(|| rows[GrantPage::LIMIT - 1].get_string(0));
+        let grants = rows
+            .iter()
+            .take(GrantPage::LIMIT)
+            .map(|row| GrantSummary {
+                grant_id: row.get_string(0),
+                device_id: row.get_string(1),
+                notification_id: row.get_string(2),
+                state: row.get_string(3),
+            })
+            .collect();
+        let page = GrantPage {
+            host_id: request.host_id.clone(),
+            grants,
+            next,
+        };
+        Ok(page.matches(request).then_some(page))
     }
 
     /// Local-person revocation succeeds even if the paired phone is offline or was unpaired.

@@ -5,7 +5,9 @@
 use crate::client::{DEFAULT_DAEMON_URL, VaporClient, local_person_home};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::io::Read;
-use vapor_store::notifications::paired::wire::{Locator, PhoneForm, Prepare, Revoke};
+use vapor_store::notifications::paired::wire::{
+    GrantPage, GrantQuery, Locator, PhoneForm, Prepare, Revoke,
+};
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -24,11 +26,13 @@ fn parsed<T: DeserializeOwned>(body: &[u8]) -> Result<T, String> {
 }
 
 pub(super) async fn run(args: &[String]) -> Result<i32, String> {
+    const USAGE: &str =
+        "Use vapor notification paired <prepare | approve | grants | revoke> --stdin";
     let [op, stdin] = args else {
-        return Err("Use vapor notification paired <prepare | approve | revoke> --stdin".into());
+        return Err(USAGE.into());
     };
-    if stdin != "--stdin" || !matches!(op.as_str(), "prepare" | "approve" | "revoke") {
-        return Err("Use vapor notification paired <prepare | approve | revoke> --stdin".into());
+    if stdin != "--stdin" || !matches!(op.as_str(), "prepare" | "approve" | "grants" | "revoke") {
+        return Err(USAGE.into());
     }
     let home = local_person_home("Paired notification management")?;
     let mut body = Vec::new();
@@ -40,6 +44,7 @@ pub(super) async fn run(args: &[String]) -> Result<i32, String> {
     if body.len() > 8192 {
         return Err("Paired notification request exceeds 8 KiB".into());
     }
+    let mut grants = None;
     let prepare = match op.as_str() {
         "prepare" => {
             let d: Prepare = parsed(&body)?;
@@ -47,6 +52,14 @@ pub(super) async fn run(args: &[String]) -> Result<i32, String> {
                 return Err("Invalid phone review".into());
             }
             Some(d)
+        }
+        "grants" => {
+            let d: GrantQuery = parsed(&body)?;
+            if !d.valid() {
+                return Err("Invalid notification grant query".into());
+            }
+            grants = Some(d);
+            None
         }
         "approve" if parsed::<Locator>(&body)?.valid() => None,
         "revoke" if parsed::<Revoke>(&body)?.valid() => None,
@@ -84,6 +97,15 @@ pub(super) async fn run(args: &[String]) -> Result<i32, String> {
         println!(
             "{}",
             serde_json::to_string(&r).map_err(|_| "Invalid phone review")?
+        );
+    } else if let Some(query) = grants {
+        let page: GrantPage = parsed(&result)?;
+        if !page.matches(&query) {
+            return Err("The host returned a different page of notification grants".into());
+        }
+        println!(
+            "{}",
+            serde_json::to_string(&page).map_err(|_| "Invalid notification grants")?
         );
     } else {
         let r: Applied = parsed(&result)?;

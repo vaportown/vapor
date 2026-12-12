@@ -33,6 +33,68 @@ impl Prepare {
     }
 }
 
+/// Host-local recovery only. A phone never receives this index or a credential.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GrantQuery {
+    pub host_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
+}
+
+impl GrantQuery {
+    pub fn valid(&self) -> bool {
+        device_identifier(&self.host_id)
+            && self.after.as_deref().is_none_or(|id| opaque_id(id, "n-"))
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GrantSummary {
+    pub grant_id: String,
+    pub device_id: String,
+    pub notification_id: String,
+    pub state: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GrantPage {
+    pub host_id: String,
+    pub grants: Vec<GrantSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<String>,
+}
+
+impl GrantPage {
+    pub const LIMIT: usize = 64;
+
+    pub fn matches(&self, query: &GrantQuery) -> bool {
+        let mut previous = query.after.as_deref().unwrap_or("");
+        if !query.valid() || self.host_id != query.host_id || self.grants.len() > Self::LIMIT {
+            return false;
+        }
+        for grant in &self.grants {
+            if !opaque_id(&grant.grant_id, "n-")
+                || grant.grant_id.as_str() <= previous
+                || !device_identifier(&grant.device_id)
+                || !valid_notification_id(&grant.notification_id)
+                || !matches!(
+                    grant.state.as_str(),
+                    "pending" | "active" | "spent" | "elsewhere" | "withdrawn"
+                )
+            {
+                return false;
+            }
+            previous = &grant.grant_id;
+        }
+        self.next
+            .as_deref()
+            .is_none_or(|next| self.grants.len() == Self::LIMIT && next == previous)
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Revoke {

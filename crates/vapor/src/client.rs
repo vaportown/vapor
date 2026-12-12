@@ -2017,13 +2017,36 @@ impl VaporClient {
         project: &str,
         thread: Option<&str>,
     ) -> Result<vapor_proto::ViewNode, String> {
+        self.forum_page_at(project, thread, None).await
+    }
+
+    pub async fn forum_page_at(
+        &self,
+        project: &str,
+        thread: Option<&str>,
+        cursor: Option<&vapor_proto::ForumPageCursor>,
+    ) -> Result<vapor_proto::ViewNode, String> {
         let mut path = format!("/v1/forum?project={}", encode_path_segment(project));
         if let Some(thread) = thread {
             path.push_str("&thread=");
             path.push_str(&encode_path_segment(thread));
         }
+        if let Some(cursor) = cursor {
+            path.push_str("&post=");
+            path.push_str(&encode_path_segment(&cursor.post));
+            path.push_str("&offset=");
+            path.push_str(&cursor.offset.to_string());
+        }
         let body = self.workspace_resource(&path).await?;
-        serde_json::from_slice(&body).map_err(|err| format!("Invalid Forum page: {err}"))
+        let page =
+            serde_json::from_slice(&body).map_err(|err| format!("Invalid Forum page: {err}"))?;
+        if cursor.is_some()
+            && !matches!(&page, vapor_proto::ViewNode::ThreadView {thread_id, start, ..}
+            if Some(thread_id.as_str()) == thread && start.as_ref() == cursor)
+        {
+            return Err("The host could not open this page. Press Esc to return to Forum.".into());
+        }
+        Ok(page)
     }
 
     pub async fn session_slots(
