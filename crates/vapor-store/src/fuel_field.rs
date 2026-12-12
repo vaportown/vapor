@@ -3,6 +3,8 @@
 
 //! A device-local Field citation. Preparing it keeps the comment in volatile memory.
 //! Reading or confirming the citation resolves its original mark in the same snapshot.
+pub mod wire;
+
 use super::forum_quotes::{
     FieldKind, QuoteSurface, TextCheck, valid_field_id, valid_project, valid_request_id,
 };
@@ -47,11 +49,40 @@ pub enum FieldFuelState {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "FieldFuelRow")]
 pub struct FieldFuelItem {
     #[serde(flatten)]
     pub selection: FieldFuelSelection,
     pub mark: FuelMark,
     pub end_secs: u64,
+}
+
+// The wire row is flat. Deserializing via a flattened selection would silently
+// drop keys outside that selection, even when the selection denies unknown fields.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FieldFuelRow {
+    request_id: String,
+    source: FuelMarkReference,
+    comment: String,
+    surface: QuoteSurface,
+    mark: FuelMark,
+    end_secs: u64,
+}
+
+impl From<FieldFuelRow> for FieldFuelItem {
+    fn from(row: FieldFuelRow) -> Self {
+        Self {
+            selection: FieldFuelSelection {
+                request_id: row.request_id,
+                source: row.source,
+                comment: row.comment,
+                surface: row.surface,
+            },
+            mark: row.mark,
+            end_secs: row.end_secs,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -106,6 +137,10 @@ impl SaveFieldFuel {
     }
 }
 impl FieldFuelSearch {
+    fn normalized_term(&self) -> String {
+        self.q.trim().to_lowercase()
+    }
+
     pub fn valid(&self) -> bool {
         valid_field_id(&self.host_id)
             && valid_project(&self.project)
@@ -117,6 +152,21 @@ impl FieldFuelSearch {
                 .is_none_or(|v| valid_field_id(v))
     }
 }
+
+impl FieldFuelItem {
+    // The host and its clients apply the same literal filter to each saved point.
+    fn matches_term(&self, term: &str) -> Result<bool, &'static str> {
+        let fuel = self
+            .mark
+            .measured_microfuel
+            .parse::<u128>()
+            .map_err(|_| "Invalid Fuel")?;
+        Ok(term.is_empty()
+            || self.selection.comment.to_lowercase().contains(term)
+            || format!("{}.{:06} fuel", fuel / 1_000_000, fuel % 1_000_000).contains(term))
+    }
+}
+
 pub(super) struct Preview {
     selection: FieldFuelSelection,
     receipt: String,
@@ -423,7 +473,7 @@ impl VaporStore {
         if rows.len() > PAGE {
             page.next_before = Some(rows[PAGE - 1].get_i64(0));
         }
-        let term = request.q.trim().to_lowercase();
+        let term = request.normalized_term();
         let mut bytes = 64; // Page envelope, cursor and item separators.
         for row in rows.into_iter().take(PAGE) {
             let selection: FieldFuelSelection =
@@ -436,23 +486,14 @@ impl VaporStore {
             let Some(mark) = selection.resolve(conn, guard.clock.device_hex16(), check)? else {
                 continue;
             };
-            let fuel = mark
-                .mark
-                .measured_microfuel
-                .parse::<u128>()
-                .map_err(|_| "Invalid Fuel")?;
-            let value = format!("{}.{:06} Fuel", fuel / 1_000_000, fuel % 1_000_000).to_lowercase();
-            if !term.is_empty()
-                && !selection.comment.to_lowercase().contains(&term)
-                && !value.contains(&term)
-            {
-                continue;
-            }
             let item = FieldFuelItem {
                 selection,
                 mark: mark.mark,
                 end_secs: mark.end_secs,
             };
+            if !item.matches_term(&term)? {
+                continue;
+            }
             bytes += serde_json::to_vec(&item)
                 .map_err(|_| "Invalid Field citation")?
                 .len()

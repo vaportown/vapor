@@ -107,7 +107,10 @@ impl MemoryRequest {
 mod selection;
 
 pub(crate) async fn run(args: &[String]) -> Result<i32, String> {
-    let usage = "usage: vapor field {quotes (prepare|save|search|forget) | memory (grant|revoke|write|read) | selection (prepare|confirm|status|cancel)} --stdin";
+    if args.first().is_some_and(|kind| kind == "fuel-marks") {
+        return crate::field_fuel_cli::run(&args[1..]).await;
+    }
+    let usage = "usage: vapor field {quotes (prepare|save|search|forget) | fuel-marks (prepare|save|status|search|forget) | memory (grant|revoke|write|read) | selection (prepare|confirm|status|cancel)} --stdin";
     let [kind, op, input] = args else {
         return Err(usage.into());
     };

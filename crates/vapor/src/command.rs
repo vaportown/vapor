@@ -1291,6 +1291,7 @@ USAGE:
   vapor guide                             Print the reference for agents in a Vapor session
   vapor field quotes (prepare|save|search|forget) --stdin   Manage personal selections on this host
   vapor field selection (prepare|confirm|status|cancel) --stdin   Review a disclosure to an existing session
+  vapor field fuel-marks (prepare|save|status|search|forget) --stdin   Manage reviewed Fuel points in Field
   vapor history prompts --query-stdin     Search private prompts on this host
   vapor history import --after SECONDS    Preview local prompt history imports
   vapor history embed --next-batch        Prepare local prompts for search by meaning
