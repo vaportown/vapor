@@ -304,6 +304,163 @@ pub fn footprint_bytes(pid: u32) -> Option<u64> {
     }
 }
 
+/// Files held open for writing by `root_pid` or any of its live descendants (up to 64
+/// processes). Returns `None` on platforms that do not expose open file descriptors.
+pub fn tree_writable_files(root_pid: u32) -> Option<Vec<std::path::PathBuf>> {
+    if root_pid == 0 {
+        return Some(Vec::new());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let pids = linux_tree_pids(root_pid);
+        let mut out = Vec::new();
+        for pid in pids {
+            let base = std::path::PathBuf::from(format!("/proc/{pid}"));
+            let Ok(entries) = std::fs::read_dir(base.join("fd")) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let Ok(flags) =
+                    std::fs::read_to_string(base.join("fdinfo").join(entry.file_name()))
+                else {
+                    continue;
+                };
+                let Some(value) = flags.lines().find_map(|s| s.strip_prefix("flags:")) else {
+                    continue;
+                };
+                let Ok(bits) = u64::from_str_radix(value.trim(), 8) else {
+                    continue;
+                };
+                if bits & 3 == 0 {
+                    continue;
+                }
+                if let Ok(target) = std::fs::read_link(entry.path())
+                    && target.is_absolute()
+                    && !target.to_string_lossy().ends_with(" (deleted)")
+                {
+                    out.push(target);
+                }
+            }
+        }
+        Some(out)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let pids = macos_tree_pids(root_pid);
+        let joined = pids
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        let out = Command::new("/usr/sbin/lsof")
+            .args(["-nP", "-w", "-b", "-a", "-p", &joined, "-F0fan"])
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok()?;
+        let mut write = false;
+        let mut result = Vec::new();
+        for field in out.stdout.split(|&b| b == 0) {
+            let field = field.strip_prefix(b"\n").unwrap_or(field);
+            match field.first() {
+                Some(b'p' | b'f') => write = false,
+                Some(b'a') => write = matches!(&field[1..], b"w" | b"u"),
+                Some(b'n') if write => {
+                    let candidate =
+                        std::path::PathBuf::from(std::ffi::OsStr::from_bytes(&field[1..]));
+                    if candidate.is_absolute() {
+                        result.push(candidate);
+                    }
+                }
+                _ => {}
+            }
+        }
+        Some(result)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = root_pid;
+        None
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn collect_descendants(root_pid: u32, pairs: &[(u32, u32)]) -> Vec<u32> {
+    const MAX_TREE_PIDS: usize = 64;
+    let mut tree = vec![root_pid];
+    let mut cursor = 0;
+    while cursor < tree.len() && tree.len() < MAX_TREE_PIDS {
+        let parent = tree[cursor];
+        cursor += 1;
+        for &(pid, ppid) in pairs {
+            if ppid == parent && !tree.contains(&pid) {
+                tree.push(pid);
+                if tree.len() >= MAX_TREE_PIDS {
+                    break;
+                }
+            }
+        }
+    }
+    tree
+}
+
+#[cfg(target_os = "linux")]
+fn linux_tree_pids(root_pid: u32) -> Vec<u32> {
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return vec![root_pid];
+    };
+    let mut pairs = Vec::new();
+    for entry in entries.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|s| s.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+            continue;
+        };
+        let Some((_, after_comm)) = stat.rsplit_once(')') else {
+            continue;
+        };
+        let mut fields = after_comm.split_whitespace();
+        let _state = fields.next();
+        if let Some(ppid) = fields.next().and_then(|s| s.parse::<u32>().ok()) {
+            pairs.push((pid, ppid));
+        }
+    }
+    collect_descendants(root_pid, &pairs)
+}
+
+#[cfg(target_os = "macos")]
+fn macos_tree_pids(root_pid: u32) -> Vec<u32> {
+    let Ok(out) = Command::new("ps")
+        .args(["-ax", "-o", "pid=,ppid="])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+    else {
+        return vec![root_pid];
+    };
+    if !out.status.success() {
+        return vec![root_pid];
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut pairs = Vec::new();
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        if let (Some(pid), Some(ppid)) = (
+            parts.next().and_then(|s| s.parse::<u32>().ok()),
+            parts.next().and_then(|s| s.parse::<u32>().ok()),
+        ) {
+            pairs.push((pid, ppid));
+        }
+    }
+    collect_descendants(root_pid, &pairs)
+}
+
 /// The target this build runs on, as `arch-os-env` (for example
 /// `x86_64-linux-gnu`): what a measurement that depends on the compiled code, such as
 /// stack depth, is valid for.
@@ -839,5 +996,33 @@ mod tests {
         let watchdog =
             Watchdog::watch_group(i32::MAX as u32, limits, Duration::from_secs(3600)).unwrap();
         assert_eq!(watchdog.stop(), None);
+    }
+
+    #[test]
+    fn tree_writable_files_finds_files_held_open_for_writing() {
+        let path =
+            std::env::temp_dir().join(format!("vapor-os-writable-{}.tmp", std::process::id()));
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        let canonical = path.canonicalize().unwrap_or_else(|_| path.clone());
+        let listed = tree_writable_files(std::process::id());
+        drop(file);
+        let _ = std::fs::remove_file(&path);
+
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            let files = listed.expect("macOS and Linux report open writable files");
+            assert!(
+                files.iter().any(|p| p == &canonical || p == &path),
+                "expected {} in {files:?}",
+                canonical.display()
+            );
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        assert_eq!(listed, None);
     }
 }

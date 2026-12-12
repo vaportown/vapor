@@ -755,6 +755,47 @@ impl TaskRecord {
     }
 }
 
+/// Merge strategy used when `vapor land` merges a change request.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum MergeMethod {
+    #[default]
+    Squash,
+    Merge,
+    Rebase,
+}
+
+impl MergeMethod {
+    /// The wire and CLI name.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Squash => "squash",
+            Self::Merge => "merge",
+            Self::Rebase => "rebase",
+        }
+    }
+
+    /// Parses a CLI or wire merge method name.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "squash" => Some(Self::Squash),
+            "merge" => Some(Self::Merge),
+            "rebase" => Some(Self::Rebase),
+            _ => None,
+        }
+    }
+
+    /// Whether this is the default `squash` strategy.
+    #[must_use]
+    pub fn is_squash(&self) -> bool {
+        matches!(self, Self::Squash)
+    }
+}
+
 /// Request payload for `POST /v1/landings`: watch a pushed pull request for a session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LandRequest {
@@ -771,6 +812,12 @@ pub struct LandRequest {
     /// Queue the merge once the required checks pass. `false` only watches.
     #[serde(default = "default_true")]
     pub merge: bool,
+    /// Explicitly upgrade an existing watch-only landing to merge in place.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub upgrade_merge: bool,
+    /// Merge strategy (`squash`, `merge`, or `rebase`). Defaults to `squash`.
+    #[serde(default, skip_serializing_if = "MergeMethod::is_squash")]
+    pub merge_method: MergeMethod,
     /// The wrapper of the session that asked types the lines `vapord` holds for
     /// it (`VAPOR_SESSION_LINES`). A wrapper from before that marker leaves it out.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -821,6 +868,9 @@ pub struct LandingRecord {
     pub detail: String,
     /// Whether `vapord` queues the merge once the required checks pass.
     pub merge: bool,
+    /// Merge strategy (`squash`, `merge`, or `rebase`). Omitted when `squash`.
+    #[serde(default, skip_serializing_if = "MergeMethod::is_squash")]
+    pub merge_method: MergeMethod,
     /// The head commit the checks were last read for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head_sha: Option<String>,
@@ -917,7 +967,9 @@ pub struct RenameTaskRequest {
 }
 
 /// Request payload for `POST /v1/dispatch`.
+/// Ignoring a field from a newer route can turn a receipt lookup into a launch.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DispatchRequest {
     pub prompt: String,
     #[serde(default)]
@@ -2599,6 +2651,7 @@ mod tests {
                 checks_total: 5,
                 detail: "build failed".into(),
                 merge: true,
+                merge_method: MergeMethod::Squash,
                 head_sha: Some("0123abcd".into()),
                 sessions: vec!["record-1".into()],
                 merge_queued: false,

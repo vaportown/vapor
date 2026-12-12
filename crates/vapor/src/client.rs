@@ -2976,13 +2976,47 @@ pub(crate) fn local_actor_token(person_required: Option<&str>) -> Result<String,
     }
 }
 
+fn decode_dispatch_receipt(
+    request: &vapor_proto::dispatch::RoutedDispatchRequest,
+    body: &[u8],
+) -> Result<DispatchResponse, String> {
+    let receipt: vapor_proto::dispatch::RoutedDispatchResponse =
+        serde_json::from_slice(body).map_err(|_| "Invalid session start receipt.")?;
+    if receipt.receipt != request.receipt {
+        return Err("The receipt does not match this launch request.".into());
+    }
+    if request.host_id.is_some() && receipt.task.host_id != request.host_id {
+        return Err("The receipt names a different host.".into());
+    }
+    let task = &receipt.task;
+    if request.receipt.is_some()
+        && (!task.origin.is_dispatch()
+            || task.prompt != request.prompt
+            || !task.has_launch_evidence())
+    {
+        return Err("The host could not confirm the original session.".into());
+    }
+    Ok(DispatchResponse { task: receipt.task })
+}
+
 /// Return a machine-readable refusal only when the host confirms nothing launched.
 /// A lost connection may already have opened a pane, so this function never retries.
 pub(crate) async fn dispatch_with_route(
     request: &vapor_proto::dispatch::RoutedDispatchRequest,
     as_json: bool,
 ) -> Result<i32, String> {
-    let (endpoint, token) = local_dispatch_endpoint(true)?;
+    let (endpoint, token) = match local_dispatch_endpoint(true) {
+        Ok(local) => local,
+        Err(_) if as_json => {
+            // No HTTP write was attempted. Do not expose credentials or local paths.
+            println!(
+                "{}",
+                serde_json::json!({"status":403,"error":"Start this session from the local Vapor app or a terminal outside a session."})
+            );
+            return Ok(2);
+        }
+        Err(error) => return Err(error),
+    };
     let body = serde_json::to_vec(request).map_err(|_| "Could not encode the selected model.")?;
     let response = http_request_async_with_auth(
         &endpoint,
@@ -2994,6 +3028,13 @@ pub(crate) async fn dispatch_with_route(
         Duration::from_secs(60),
     )
     .await?;
+    if as_json && matches!(response.status, 401 | 403) {
+        println!(
+            "{}",
+            serde_json::json!({"status":response.status,"error":"The host could not verify permission to start a session."})
+        );
+        return Ok(2);
+    }
     if response.status == 422 {
         let message = serde_json::from_slice::<serde_json::Value>(&response.body)
             .ok()
@@ -3018,11 +3059,7 @@ pub(crate) async fn dispatch_with_route(
             response.status
         ));
     }
-    let receipt: DispatchResponse =
-        serde_json::from_slice(&response.body).map_err(|_| "Invalid session start receipt.")?;
-    if request.host_id.is_some() && receipt.task.host_id != request.host_id {
-        return Err("The receipt names a different host.".into());
-    }
+    let receipt = decode_dispatch_receipt(request, &response.body)?;
     if as_json {
         println!(
             "{}",
@@ -3491,12 +3528,29 @@ where
         .await
         .map_err(|e| format!("failed to flush HTTP request: {e}"))?;
 
+    // Local launches and form reads have bounded records. Limit the wire
+    // response before parsing headers or decoding chunks. Allow 1 MiB for
+    // framing above the largest decoded mailbox page. Other callers, including
+    // snapshots and downloads, keep their own response contracts.
+    let bounded = raw_req.starts_with(b"POST /v2/dispatch ")
+        || raw_req.starts_with(b"GET /v2/meta ")
+        || raw_req.starts_with(b"POST /v2/session-approval/")
+        || raw_req.starts_with(b"POST /v2/selection-effects/")
+        || raw_req.starts_with(b"POST /v2/field/fuel-marks/")
+        || raw_req.starts_with(b"GET /v2/notifications?mailbox_for=mac&")
+        || raw_req.starts_with(b"GET /v2/notifications/")
+        || raw_req.starts_with(b"POST /v2/paired-notifications/")
+        || raw_req.starts_with(b"POST /v2/notifications/");
+    const LIMIT: u64 = 4 * 1024 * 1024;
     let mut raw_resp = Vec::new();
     stream
+        .take(if bounded { LIMIT + 1 } else { u64::MAX })
         .read_to_end(&mut raw_resp)
         .await
         .map_err(|e| format!("failed to read HTTP response: {e}"))?;
-
+    if bounded && raw_resp.len() as u64 > LIMIT {
+        return Err("The host response exceeded 4 MiB.".to_owned());
+    }
     parse_http_response(&raw_resp)
 }
 
@@ -3617,22 +3671,29 @@ fn parse_http_response(raw: &[u8]) -> Result<HttpResponse, String> {
     let mut headers = BTreeMap::new();
     for line in lines {
         if let Some((name, value)) = line.split_once(':') {
-            headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_string());
+            let name = name.trim().to_ascii_lowercase();
+            if matches!(name.as_str(), "content-length" | "transfer-encoding")
+                && headers.contains_key(&name)
+            {
+                return Err("Repeated HTTP response framing header.".to_owned());
+            }
+            headers.insert(name, value.trim().to_string());
         }
     }
 
-    let is_chunked = headers
-        .get("transfer-encoding")
-        .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
-
-    let body = if is_chunked {
+    let body = if let Some(encoding) = headers.get("transfer-encoding") {
+        if !encoding.eq_ignore_ascii_case("chunked") || headers.contains_key("content-length") {
+            return Err("Ambiguous HTTP response framing.".to_owned());
+        }
         decode_chunked_body(body_bytes)?
     } else if let Some(cl) = headers.get("content-length") {
         let len = cl
             .parse::<usize>()
             .map_err(|e| format!("invalid Content-Length `{cl}`: {e}"))?;
-        let take = len.min(body_bytes.len());
-        body_bytes[..take].to_vec()
+        if body_bytes.len() != len {
+            return Err("HTTP response length differs from Content-Length.".to_owned());
+        }
+        body_bytes.to_vec()
     } else {
         body_bytes.to_vec()
     };
@@ -3653,13 +3714,26 @@ fn decode_chunked_body(mut input: &[u8]) -> Result<Vec<u8>, String> {
             .map_err(|e| format!("invalid hex chunk size `{size_hex}`: {e}"))?;
         input = &input[crlf + 2..];
         if size == 0 {
+            // Consume complete trailers and the empty line terminating the response.
+            while input != b"\r\n" {
+                let end = input
+                    .windows(2)
+                    .position(|w| w == b"\r\n")
+                    .ok_or("truncated HTTP trailer")?;
+                if !input[..end].contains(&b':') {
+                    return Err("invalid HTTP trailer".into());
+                }
+                input = &input[end + 2..];
+            }
             break;
         }
-        if input.len() < size + 2 {
-            return Err("truncated chunk payload".to_string());
-        }
-        out.extend_from_slice(&input[..size]);
-        input = &input[size + 2..];
+        let (chunk, rest) = input
+            .split_at_checked(size)
+            .ok_or("truncated chunk payload")?;
+        input = rest
+            .strip_prefix(b"\r\n")
+            .ok_or("missing HTTP chunk separator")?;
+        out.extend_from_slice(chunk);
     }
     Ok(out)
 }
@@ -4132,6 +4206,81 @@ exit 1
     }
 
     #[test]
+    fn a_keyed_receipt_confirms_only_the_original_launch() {
+        use serde_json::json;
+        let request: vapor_proto::dispatch::RoutedDispatchRequest = serde_json::from_value(json!({
+            "host_id": "studio", "prompt": "check the guide", "route":{"choice":"auto", "ultra": false},
+            "receipt": {"id": "0123456789abcdef0123456789abcdef", "action":"check"}
+        })).unwrap();
+        let reply = json!({"receipt":request.receipt, "task":{
+            "host_id":"studio","id":"test-1","prompt":"check the guide",
+            "title":"Test", "provider":"codex", "cwd":"/demo","project":"demo",
+            "rex_session":"s","rex_block":"b","state":"working","headline":"",
+            "created_at_secs":10, "updated_at_secs":10
+        }});
+        let read = |value: &serde_json::Value| {
+            decode_dispatch_receipt(&request, &serde_json::to_vec(value).unwrap())
+        };
+        read(&reply).unwrap();
+        let mut stale = reply.clone();
+        stale["receipt"]["id"] = json!("1123456789abcdef0123456789abcdef");
+        assert!(
+            read(&stale).is_err(),
+            "same host and prompt, different request"
+        );
+        stale["receipt"] = reply["receipt"].clone();
+        stale["receipt"]["action"] = json!("start");
+        assert!(read(&stale).is_err(), "start response on a receipt check");
+        stale["receipt"] = json!(null);
+        assert!(read(&stale).is_err());
+        stale.as_object_mut().unwrap().remove("receipt");
+        assert!(read(&stale).is_err());
+        let mut legacy = serde_json::to_value(&request).unwrap();
+        legacy.as_object_mut().unwrap().remove("receipt");
+        let unkeyed = serde_json::from_value(legacy).unwrap();
+        decode_dispatch_receipt(&unkeyed, &serde_json::to_vec(&stale).unwrap()).unwrap();
+        assert!(decode_dispatch_receipt(&unkeyed, &serde_json::to_vec(&reply).unwrap()).is_err());
+        for (field, value) in [
+            ("id", " "),
+            ("prompt", "a different launch"),
+            ("origin", "terminal"),
+            ("host_id", "another"),
+            ("rex_block", " "),
+            ("rex_block", "block:1\n"),
+            ("id", "task\0"),
+        ] {
+            let mut other = reply.clone();
+            other["task"][field] = json!(value);
+            assert!(read(&other).is_err(), "{field}");
+        }
+        let mut attached = reply;
+        attached["task"]["rex_block"] = json!(null);
+        for id in ["", "  ", "wrapper ", "wrapper\0"] {
+            attached["task"]["session_id"] = json!(id);
+            assert!(read(&attached).is_err());
+        }
+        attached["task"]["session_id"] = json!("wrapper");
+        read(&attached).unwrap();
+    }
+
+    #[test]
+    fn a_partial_or_ambiguous_http_frame_never_confirms_a_launch() {
+        for wire in [
+            "Content-Length: 3\r\n\r\n{}",
+            "Content-Length: 2\r\n\r\n{}x",
+            "Content-Length: 1\r\nContent-Length: 2\r\n\r\n{}",
+            "Transfer-Encoding: chunked\r\nContent-Length: 2\r\n\r\n2\r\n{}\r\n0\r\n\r\n",
+            "Transfer-Encoding: chunked\r\n\r\n2\r\n{}xx0\r\n\r\n",
+            "Transfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n",
+            "Transfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\nextra",
+            "Transfer-Encoding: chunked\r\n\r\nffffffffffffffff\r\n{}",
+        ] {
+            let raw = format!("HTTP/1.1 200 OK\r\n{wire}");
+            assert!(parse_http_response(raw.as_bytes()).is_err(), "{wire:?}");
+        }
+    }
+
+    #[test]
     fn decodes_chunked_http_response() {
         let raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\n{\"ok\r\n7\r\n\":true}\r\n0\r\n\r\n";
         let resp = parse_http_response(raw).unwrap();
@@ -4306,6 +4455,49 @@ exit 1
             } else {
                 assert!(result.unwrap_err().contains("timed out"));
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_launch_or_form_reply_is_bounded_before_decoding_http() {
+        let ep = DaemonEndpoint::parse("http://127.0.0.1:7845").unwrap();
+        for (method, path) in [
+            ("POST", "/v2/dispatch"),
+            ("GET", "/v2/meta"),
+            ("POST", "/v2/session-approval/sync"),
+            ("POST", "/v2/session-approval/launch-choice"),
+            ("POST", "/v2/selection-effects/confirm"),
+            ("POST", "/v2/field/fuel-marks/prepare"),
+            ("GET", "/v2/notifications?mailbox_for=mac&limit=32"),
+            ("GET", "/v2/notifications/ntf_one"),
+            ("POST", "/v2/notifications/ntf_one/answer"),
+            ("POST", "/v2/paired-notifications/prepare"),
+            ("POST", "/v2/paired-notifications/grants"),
+        ] {
+            let request = build_http_request(&ep, method, path, None, None, None);
+            let (stream, mut server) = tokio::io::duplex(64 * 1024);
+            let expected = request.clone();
+            let task = tokio::spawn(async move {
+                let mut buf = vec![0; expected.len()];
+                server.read_exact(&mut buf).await.unwrap();
+                assert_eq!(buf, expected);
+                server
+                    .write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n")
+                    .await
+                    .unwrap();
+                let block = [b'x'; 64 * 1024];
+                for _ in 0..66 {
+                    if server.write_all(&block).await.is_err() {
+                        break;
+                    }
+                }
+            });
+            let reply = exchange_http_async(stream, &request).await;
+            task.await.unwrap();
+            assert!(
+                reply.is_err_and(|error| error.contains("response exceeded")),
+                "{path}"
+            );
         }
     }
 

@@ -23,15 +23,17 @@ The agent reads the file, fixes the failure, and pushes. The daemon sees the new
 ## Commands
 
 ```console
-$ vapor land [<number> | <url>] [--repo <owner/name>] [--no-merge]
+$ vapor land [<number> | <url>] [--repo <owner/name>] [--no-merge | --merge] [--method <squash|merge|rebase>]
 $ vapor land --list
 $ vapor land --cancel [<number> | <url>] [--repo <owner/name>]
 $ vapor land --forges [--json]
 ```
 
 - With no argument, the pull request is the one `gh pr view` finds for the branch in the current folder. Any supported forge URL (GitHub/GHE, GitLab, Bitbucket, Forgejo/Gitea/Codeberg, Azure DevOps, SourceHut, Gerrit, Phabricator/Phorge, Tangled, or AWS CodeCommit; see the [forge coverage matrix](forge-coverage.md)) names the repository and number without asking `gh`. A number takes the repository from `--repo`, or from the current folder.
-- `--no-merge` watches and reports the checks and queues no merge. A landing registered that way stays watch only, whoever registers the pull request afterwards. To merge it, cancel the landing and run `vapor land` again.
-- `--list` prints each landing on this host with its phase and how many checks passed. A landing whose session [cannot be messaged](#sessions-that-cannot-be-messaged) ends with `cannot message its session`.
+- `--no-merge` watches and reports the checks and queues no merge. Running `vapor land` without `--merge` from another session leaves a running watch-only landing in watch-only mode.
+- `--merge` upgrades a running watch-only landing to merge in place without cancelling it first. Combine with `--method` to set the merge strategy at the same time.
+- `--method <squash|merge|rebase>` chooses the merge strategy (`squash` by default). On GitLab, `squash` sets `squash: true` and `merge` or `rebase` sets `squash: false`; on Bitbucket Cloud, `squash`, `merge`, and `rebase` map to `squash`, `merge_commit`, and `fast_forward`; on Forgejo/Gitea/Codeberg they map to `squash`, `merge`, and `rebase`; on Azure DevOps they map to `squash`, `noFastForward`, and `rebase`; on AWS CodeCommit they map to `merge-pull-request-by-squash`, `merge-pull-request-by-three-way`, and `merge-pull-request-by-fast-forward`. Gerrit uses the repository's configured submit strategy. SourceHut, Phabricator/Phorge, and Tangled are watch-only.
+- `--list` prints each landing on this host with its phase, how many checks passed, and any non-default merge strategy. A landing whose session [cannot be messaged](#sessions-that-cannot-be-messaged) ends with `cannot message its session`.
 - `--cancel` stops watching and recalls the merge the landing queued. With no argument it cancels the running landing that the calling session registered, so it needs a number or URL outside a session or when the session has several.
 
 ### What a cancel does to a queued merge
@@ -92,7 +94,7 @@ Each registered session's record carries the landing in its `vapor.landing` face
 
 ## When the merge is queued
 
-The daemon queues the merge with `gh pr merge <number> -R <owner/name> --squash --auto --match-head-commit <sha>`, where `<sha>` is the head commit whose checks it read. That call and the recall of that merge after a cancel are the only two it makes that change anything on the forge. It queues the merge when all of these hold on one read:
+On GitHub, the daemon queues the merge with `gh pr merge <number> -R <owner/name> --<method> --auto --match-head-commit <sha>`, where `<method>` is `squash` by default (or `merge` or `rebase` from `--method`) and `<sha>` is the head commit whose checks it read. When the repository does not allow auto-merge or the pull request is already in clean status, the daemon retries once with `gh pr merge <number> -R <owner/name> --<method> --match-head-commit <sha>`, keeping the head-commit guard intact. That call and the recall of a queued merge after a cancel are the only calls that change anything on the forge. If auto-merge was already enabled outside Vapor, the landing reports `merging` and watches the pull request through merge without queueing a duplicate merge or recalling it on `--cancel`. It queues the merge when all of these hold on one read:
 
 - The pull request is open, is not a draft, carries no `hold` label, and has no merge queued.
 - No check on the head commit failed or was cancelled, required or not.
@@ -149,7 +151,7 @@ The routes are served on this host only. Cloud Relay refuses them with 403. They
 
 | Route | Does |
 | --- | --- |
-| `POST /v1/landings` | Registers a pull request. The repository is stored in lowercase, so one pull request has one landing however its name is typed. Body: `{"repo": "owner/name", "pr": 84, "url": "https://github.com/owner/name/pull/84", "session_id": "<VAPOR_SESSION_ID>", "merge": true, "types_lines": true}`, where `types_lines` says the session's wrapper set `VAPOR_SESSION_LINES`. Answers `{"landing": {...}, "created": true}`; `created` is `false` when the session joined a running landing. 400 for a repository, number, or URL a landing does not take, 404 for a session the daemon does not know, 409 while a cancel of the pull request's landing waits to be carried out, 502 when `gh` cannot read the pull request. |
+| `POST /v1/landings` | Registers a pull request. The repository is stored in lowercase, so one pull request has one landing however its name is typed. Body: `{"repo": "owner/name", "pr": 84, "url": "https://github.com/owner/name/pull/84", "session_id": "<VAPOR_SESSION_ID>", "merge": true, "upgrade_merge": false, "merge_method": "squash", "types_lines": true}`, where `upgrade_merge` upgrades a running watch-only landing to merge in place, `merge_method` is `"squash"`, `"merge"`, or `"rebase"`, and `types_lines` says the session's wrapper set `VAPOR_SESSION_LINES`. Answers `{"landing": {...}, "created": true}`; `created` is `false` when the session joined a running landing. 400 for a repository, number, or URL a landing does not take, 404 for a session the daemon does not know, 409 while a cancel of the pull request's landing waits to be carried out, 502 when the forge cannot be read. |
 | `GET /v1/landings` | Lists this host's newest 100 landings, the newest first. With `?session_id=<VAPOR_SESSION_ID>`, only those that session registered. |
 | `DELETE /v1/landings/{id}` | Cancels a landing. 200 with the landing once it is over, 202 with it as it stands when the cancel is stored for the supervisor, which ends the landing after the read in flight or the recall of its merge, 404 for an unknown id. |
 
@@ -172,12 +174,12 @@ A landing in a list looks like this:
 }
 ```
 
-Four more fields appear only when they apply: `"merge_queued": true` while a merge the landing queued is on the forge, `"cancelling": true` while a stored cancel waits to be carried out, `"merge_recall"` on a cancelled landing that had a merge (`"recalled"`, `"merged"`, or `"failed"`), and `"cannot_message": true` while no running session registered on the landing is known to type its lines.
+Five more fields appear only when they apply: `"merge_method"` when it is `"merge"` or `"rebase"` (omitted for the default `"squash"`), `"merge_queued": true` while a merge the landing queued is on the forge, `"cancelling": true` while a stored cancel waits to be carried out, `"merge_recall"` on a cancelled landing that had a merge (`"recalled"`, `"merged"`, or `"failed"`), and `"cannot_message": true` while no running session registered on the landing is known to type its lines.
 
 ## Limits
 
-- GitHub only, on `github.com`, through `gh`. A pull request on GitHub Enterprise Server or another forge is refused.
-- The merge is always a squash merge with auto-merge. A repository that does not allow auto-merge refuses it: after three refusals for one commit the session is told, and the landing keeps watching without merging.
+- Forge capabilities vary by host: GitHub and GitHub Enterprise use `gh`; GitLab, Bitbucket, Forgejo/Gitea/Codeberg, Azure DevOps, Gerrit, and AWS CodeCommit use their forge APIs or CLI; SourceHut, Phabricator/Phorge, and Tangled are watch-only. Run `vapor land --forges` or read the [forge coverage matrix](forge-coverage.md) for per-forge merge, recall, and self-hosted details.
+- When a repository refuses a merge for policy, review, or branch-protection reasons (not because auto-merge is disabled), the daemon retries up to three times for one commit, notifies the session, and keeps watching without merging.
 - A queued merge belongs to the forge. If a commit is pushed after the merge is queued, GitHub decides whether the queued merge stays; the landing shows `checking` for the new commit and reports its failures, and it withdraws the merge only when the landing is cancelled.
 - A cancel recalls the merge the daemon recorded as its own. The daemon records the head commit before it asks the forge and forgets it only when the forge refuses, so a daemon that stopped while it queued a merge, or a `gh` that gave no answer, leaves a merge the cancel recalls. A pull request whose landing was never asked to merge it keeps a merge somebody else queued.
 - Repositories with a GitHub merge queue are not covered by the recall. `gh pr merge --disable-auto` does not take a pull request out of a merge queue, and `gh pr view` reports nothing about the queue, so a cancelled landing can read `merge recalled` for a pull request that is in the queue and merges. Take it out of the queue on GitHub.

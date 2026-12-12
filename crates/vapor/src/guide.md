@@ -8,6 +8,7 @@ Vapor started this session. It wraps the harness you run in, keeps your work goi
 - `VAPOR_SESSION_ID` is set in every session Vapor starts. It stays the same when Vapor switches the session to another harness.
 - `VAPOR_ACCOUNT_ID` names the harness the session runs on. It changes after a switch.
 - `VAPOR_TASK_ID` is set only in sessions Vapor started in a Rex pane, such as a dispatched session or a Mission run.
+- From outside a session, the person can add `--request-id` (32 lowercase hexadecimal digits) to `vapor dispatch --host <host-id> --prompt-stdin --json` on a local host that offers launch receipts. To check the result without opening a pane, repeat the same inputs and ID with `--check-receipt`. A missing receipt leaves the outcome unknown. Check Rex before starting a different request.
 - `vapor doctor` reports whether the Vapor daemon, Rex, and Vapor Browser are reachable. Add `--json` for output a program can read.
 - `vapor facts --json` reports which harness, Rex, and Vapor Browser commands are present on this process’s search path. `vapor describe fact --json` lists the evidence each result carries and when it expires.
 
@@ -26,16 +27,16 @@ The person can turn Vapor Approve off for one local session. That pauses automat
 
 ## Pull requests
 
-`vapor land` hands a pushed pull request on `github.com` to the Vapor daemon, so you can end your turn instead of watching the checks.
+`vapor land` hands a pushed pull or merge request to the Vapor daemon, so you can end your turn instead of watching the checks. It supports GitHub, GitHub Enterprise, GitLab, Bitbucket, Forgejo/Gitea/Codeberg, Azure DevOps, SourceHut, Gerrit, Phabricator/Phorge, Tangled, and AWS CodeCommit URLs (`vapor land --forges` lists merge and recall support per forge).
 
 1. Push the branch and open the pull request.
-2. Run `vapor land --no-merge` to have Vapor watch the checks and report them. Run `vapor land` only when the person or the project's instructions ask for a merge; Vapor then queues a squash merge once the required checks pass.
+2. Run `vapor land --no-merge` to have Vapor watch the checks and report them. Run `vapor land` only when the person or the project's instructions ask for a merge; Vapor then queues a squash merge once the required checks pass. Pass `--method squash`, `--method merge`, or `--method rebase` to select the merge strategy, and pass `--merge` to upgrade a running watch-only landing to merge in place.
 3. End your turn, unless other work remains. In a Mission pass, run the checkpoint command first.
 4. When a `Vapor:` line says a check failed, read the log file it names, fix the failure, and push to the same branch. Vapor follows the new commit. Do not run `vapor land` again, and do not merge the pull request yourself.
 
 Each line names its pull request with the repository, such as `vaportown/vapor#84`, and is true when it is typed: Vapor drops a failure on a commit that was replaced, a failure on the commit that merged arrives in one line with the merge, and a failure on a landing that ended after 24 hours says that Vapor stopped watching. Several pull requests that merged while you worked arrive as one line.
 
-A draft or a pull request labelled `hold` is watched and never merged. `vapor land --list` shows the pull requests Vapor is watching, and `vapor land --cancel` stops watching. If `vapor land` fails, watch the checks with `gh pr checks <number> --watch` instead. Status messages reach only a session on this computer's Vapor daemon, outside a Mission pass. Elsewhere, check the pull request again yourself before you report it done.
+A draft or a pull request labelled `hold` is watched and never merged. On GitHub, when auto-merge is disabled on the repository or the pull request is in clean status, Vapor falls back to a direct merge pinned to the passing head commit. If auto-merge was already enabled outside Vapor, Vapor watches the pull request through merge without queueing a duplicate merge or recalling it on `--cancel`. `vapor land --list` shows the pull requests Vapor is watching, and `vapor land --cancel` stops watching. If `vapor land` fails, watch the checks with `gh pr checks <number> --watch` instead. Status messages reach only a session on this computer's Vapor daemon, outside a Mission pass. Elsewhere, check the pull request again yourself before you report it done.
 
 For longer-lived internal or external upstream change requests across GitHub/GHE, GitLab, Bitbucket, Forgejo/Gitea/Codeberg, Azure DevOps, SourceHut (`sr.ht`), Gerrit, Phabricator/Phorge, Tangled, and AWS CodeCommit, register them with `vapor prs track <url | owner/repo#number> [--external] [--followup-repo <repo> --followup-goal "<goal>"]` so `vapord` babysits checks, conflicts, reviewer comments, and post-merge follow-ups across daemon restarts. Run `vapor prs list` to inspect tracked requests, `vapor prs forges` to see the forge coverage matrix, and `vapor prs sweep` to refresh them immediately.
 
