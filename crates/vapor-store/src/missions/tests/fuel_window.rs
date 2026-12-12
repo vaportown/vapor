@@ -295,6 +295,9 @@ fn a_matching_task_id_cannot_recreate_a_retired_mission_launch() {
     );
 }
 
+#[path = "fuel_field.rs"]
+mod fuel_field;
+
 #[test]
 fn restoring_the_database_alone_cannot_revive_an_unpriced_citation() {
     let dir = std::env::temp_dir().join(format!("vapor-test-fuel-restore-{}", std::process::id()));
@@ -362,5 +365,152 @@ fn restoring_the_database_alone_cannot_revive_an_unpriced_citation() {
     assert!(
         !resolves,
         "a product-database restore revived an obsolete unpriced citation"
+    );
+}
+
+#[test]
+fn financial_grants_bind_separate_reviewed_devices_and_exact_passes() {
+    use vapor_proto::session_views::paired::PairedSessionAudience;
+    let db = VaporStore::open_in_memory(HOST).unwrap();
+    create(&db, MissionWake::At { at_secs: 100 });
+    let task = pass(&db, 100, Some(9007199254740993));
+    let g = sessions(&db);
+    let source = ReviewFuelWindow {
+        host_id: HOST.into(),
+        sessions_grant_id: g.grant_id.clone(),
+        rows: vec![reviewed(&db, &g, &task)],
+        window: FuelWindow {
+            start_secs: 100,
+            bucket_secs: 60,
+            buckets: 1,
+        },
+    };
+    let phone = PairedSessionAudience {
+        issuer: PAIRED_ISSUER.into(),
+        audience: PAIRED_FUEL_AUDIENCE.into(),
+        account_id: "person".into(),
+        host_id: HOST.into(),
+        host_device_id: "issuing-host".into(),
+        device_id: "phone".into(),
+    };
+    let other = PairedSessionAudience {
+        device_id: "other".into(),
+        ..phone.clone()
+    };
+    let sessions = PairedSessionAudience {
+        audience: PAIRED_AUDIENCE.into(),
+        ..phone.clone()
+    };
+    let check = |_: &str| Ok(true);
+    assert!(
+        db.prepare_paired_fuel_window(&source, &sessions, &check)
+            .unwrap()
+            .is_none()
+    );
+    let local = db.prepare_fuel_window(&source, &check).unwrap().unwrap();
+    let paired = db
+        .prepare_paired_fuel_window(&source, &phone, &check)
+        .unwrap()
+        .unwrap();
+    let admit = |p: &PreparedFuelWindow| AdmitFuelWindow {
+        host_id: HOST.into(),
+        sessions_grant_id: g.grant_id.clone(),
+        grant_id: p.grant_id.clone(),
+        receipt: p.receipt.clone(),
+    };
+    assert!(
+        db.admit_paired_fuel_window(&admit(&local), &phone, &check)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        db.admit_paired_fuel_window(&admit(&paired), &other, &check)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        db.admit_fuel_window(&admit(&paired), &check)
+            .unwrap()
+            .is_none()
+    );
+    let profile = db
+        .admit_fuel_window(&admit(&local), &check)
+        .unwrap()
+        .unwrap();
+    let locator = db
+        .admit_paired_fuel_window(&admit(&paired), &phone, &check)
+        .unwrap()
+        .unwrap();
+    assert!(locator.valid());
+    assert_eq!(locator.grant_id, paired.grant_id);
+    assert!(
+        !serde_json::to_string(&locator)
+            .unwrap()
+            .contains("credential")
+    );
+    let mut read = ReadFuelWindow {
+        query: FuelQuery::Window,
+        host_id: HOST.into(),
+        grant_id: locator.grant_id.clone(),
+    };
+    let output = db
+        .read_paired_fuel_window(&read, &phone, &check)
+        .unwrap()
+        .unwrap();
+    assert_eq!(output, paired.series);
+    assert_eq!(output.marks[0].measured_microfuel, "9007199254740993");
+    assert_ne!(output.marks[0].id, local.series.marks[0].id);
+    for alternate in [
+        other,
+        sessions,
+        PairedSessionAudience {
+            account_id: "another".into(),
+            ..phone.clone()
+        },
+        PairedSessionAudience {
+            host_device_id: "replacement".into(),
+            ..phone.clone()
+        },
+    ] {
+        assert!(
+            db.read_paired_fuel_window(&read, &alternate, &check)
+                .unwrap()
+                .is_none()
+        );
+    }
+    assert!(
+        db.read_fuel_window(&read, &profile.credential, &check)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        db.read_paired_fuel_window(&read, &phone, &|_| Ok(false))
+            .unwrap()
+            .is_none()
+    );
+    read.grant_id = profile.grant_id.clone();
+    assert!(
+        db.read_paired_fuel_window(&read, &phone, &check)
+            .unwrap()
+            .is_none()
+    );
+    read.grant_id = locator.grant_id.clone();
+    assert!(
+        db.revoke_fuel_window(&RevokeFuelWindow {
+            host_id: HOST.into(),
+            grant_id: locator.grant_id
+        })
+        .unwrap()
+    );
+    assert!(
+        db.read_paired_fuel_window(&read, &phone, &check)
+            .unwrap()
+            .is_none()
+    );
+    read.grant_id = profile.grant_id.clone();
+    assert!(
+        db.read_fuel_window(&read, &profile.credential, &check)
+            .unwrap()
+            .is_some()
     );
 }

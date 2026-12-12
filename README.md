@@ -200,9 +200,13 @@ This table describes the main branch. Run `vapor --help` to see the commands in 
 | `vapor plugin registry list\|preview\|install` | Browse, preview permissions for, and install signed packages from `registry.vapor.town`. |
 | `vapor daemon install\|start\|restart\|stop\|status` | Manage the LaunchAgent service on macOS or the `vapord.service` systemd user service on Linux. The macOS service runs at interactive priority, so requests are answered while a build has every core busy; `vapor daemon restart` adds that setting to a LaunchAgent installed by an earlier release. `vapor daemon restart` lists running sessions and needs `--force` while any run. |
 | `vapor update [--check] [--rollback]` | Install the newest signed release beside the current one and switch to it, or go back to a kept release. See [Update](#update). |
-| `vapor login` · `vapor cloud status` | Pair this host with Cloud Relay (Vapor Pro) and inspect connection status. |
+| `vapor login` · `vapor cloud status` | Pair this host with Cloud Relay, check your devices, and follow the link to [start or manage Vapor Pro](https://vapor.town/account). |
 | `vapor trail --help` | Inspect local session costs, token fuel, and runway forecasts per provider login with the bundled [Vapor Trail](https://github.com/vaportown/vapor-trail) binary. |
+| `vapor trail session-waits --session ID` | Measure observed person-wait time from the stored approval history for one wrapper session. An unresolved request has unknown duration. |
 | `vapor trail advise --provider codex --fuel 100 [--model ID]` | Compare a proposed fuel budget with eligible local harnesses in Vapor rank order. Returns a read-only recommendation and the supporting quota windows. |
+| `vapor facts [--json]` | Find Claude Code, Codex, Antigravity, Rex, and Vapor Browser command files on this process’s search path. |
+| `vapor describe fact [--json]` | Inspect the fields, search limits, freshness, and disclosure of local setup facts. |
+| `vapor host health --json` | Read local CPU, memory, disk, interface traffic, power and available sensors. [Measurements and units](docs/host-health.md) |
 | `vapor doctor [--json]` | Verify `vapord`, Rex, Vapor Browser, and enrolled provider sign-ins. |
 | `vapor telemetry status` · `enable` · `disable` · `reset` | Show whether usage data is sent and which setting decides it, or turn it on or off for every Vapor app on this machine. See [telemetry](#telemetry). |
 
@@ -231,6 +235,12 @@ Vapor has one vocabulary for the state of a session or a mission as one list row
 </p>
 
 When a Codex harness hits a limit with a free reset banked, Vapor redeems it automatically so the session stays on that harness. It redeems at most one per limit window: if the limit shows again before that window resets, the session says so and leaves the next reset to you (`vapor harness claim-reset <harness-id>`, run in your own terminal, outside a session). This rule guards against a faulty or repeated automatic claim; it is not a check on who asks. `vapord` also redeems one without a running session when a usage check shows a native harness at 100% with more than an hour until it resets. Held harnesses and work harnesses declared by a profile manager are skipped, and attempts are at least six hours apart. To turn off these background claims, start `vapord` with `VAPOR_AUTO_CLAIM_RESET=0`. Claude offers free resets only as a button on `claude.ai`. Follow the [reset claiming guide](https://vapor.town/docs/reset-claiming) to claim one via **Claim Reset** in `Vapor.app` or `vapor harness claim-reset claude:work`.
+
+### Keep awake in the terminal
+
+On Windows and Linux, the local Vapor terminal has a **Keep awake** switch above the footer. Click it or press F12 to change it. It starts on. Terminal windows on the same computer share the saved preference and release their requests when closed. The switch concerns the machine running the terminal. A paired phone or a remote daemon is a separate host.
+
+On Windows, Vapor requests system power only. On Linux it requests an idle inhibitor through the system logind service. A missing service or refused request appears as unavailable. The display can turn off and the operating system retains its power and manual sleep policies.
 
 ### Rex session dispatch and `routing.toml`
 
@@ -380,7 +390,7 @@ Prompts, terminal output, file paths, repository, host, and branch names, comman
 | Method | Location | What it verifies |
 | --- | --- | --- |
 | **TLA+** | [`specs/`](specs/README.md) | Protocol safety invariants (`InPlaceRotation.tla`, `NoStaleOriginalStop`, `PoolLease.tla`, `NoDoubleLease`) and JSONL trace validation |
-| **Lean 4** | `proofs/` | Formal Lean 4 proofs of pool ranking total order, 5-hour window demotion, frontier cap, and lease conservation |
+| **Lean 4** | `proofs/` | Formal Lean 4 proofs of six-field pool ranking, 5-hour demotion, frontier caps, and lease conservation, paired with an axiom audit and differential oracle |
 | **Kani** | `crates/vapor-vt/` | Bounded memory, index, and panic freedom on untrusted ANSI/VT grid and scrollback streams |
 | **DST** | `crates/vapor-sim/` | Seeded deterministic simulation across flaky CLIs, network partitions, and concurrent rotation races |
 | **PBT** | `proptest` | Property-based testing on rotation state transitions, arbitrary ANSI byte chunking, and transcript parsers |

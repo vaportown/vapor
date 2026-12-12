@@ -501,6 +501,10 @@ pub struct ListQuery {
     /// Resolved records too, newest first.
     pub all: bool,
     pub session: Option<String>,
+    /// Page only unresolved requests with a mailbox answer available to this Mac.
+    pub mac_mailbox: bool,
+    /// The last notification on the preceding page, in opened-descending, ID-ascending order.
+    pub before: Option<String>,
     pub limit: usize,
 }
 
@@ -565,6 +569,36 @@ pub(crate) fn clear_in(conn: &SqliteConn, w: &Write<'_>, key: &str) -> Result<()
     Ok(())
 }
 
+/// Withdraw only the generation parked by the pass, using the ordinary event log.
+pub(crate) fn withdraw_parked_in(
+    conn: &SqliteConn,
+    host: &str,
+    now: u64,
+    id: &str,
+    seen: u64,
+    origin: &str,
+) -> Result<(), String> {
+    let Some(row) = by(conn, "id=?1", id)? else {
+        return Ok(());
+    };
+    if row.life.resolution.is_some()
+        || row.life.updated.millis() != seen
+        || row.content.refs.session.as_deref() != Some(origin)
+    {
+        return Ok(());
+    }
+    let w = Write {
+        host,
+        writer: "",
+        request_id: None,
+        trust: Trust::Internal,
+        now: Timestamp::from_millis(now.saturating_mul(1000)),
+    };
+    step_in(conn, &w, row, &Step::Resolve(Reason::Withdrawn))?
+        .map_err(|_| "cannot withdraw the parked request".to_owned())?;
+    Ok(())
+}
+
 /// Applies one step to a record in the caller's transaction.
 #[inline(never)]
 fn step_in(
@@ -612,7 +646,10 @@ impl VaporStore {
                 return Ok(answer);
             }
             let (row, opened) = open_in(conn, &w, new_id, key, content)?;
-            let response = json!({ "notification": row.view(), "opened": opened });
+            let mut response = json!({ "notification": row.view(), "opened": opened });
+            if let Some(wake) = crate::missions::request_wait::proposal(&row) {
+                response["notification"]["mission_next_wake"] = json!(wake);
+            }
             remember(conn, &w, "open", &row.id, &response)?;
             Ok(Ok(response))
         })
@@ -756,7 +793,22 @@ impl VaporStore {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let mut clauses = Vec::new();
         let mut params = Vec::new();
-        if !query.all {
+        if query.mac_mailbox {
+            clauses.push("state <> 'resolved' AND kind = 'needs_you' AND json_extract(request, '$.answer_path') = 'mailbox'".to_owned());
+            // Content::check admits known action IDs only. Open and view are navigation.
+            clauses.push("EXISTS (SELECT 1 FROM json_each(request, '$.actions') a
+                WHERE json_extract(a.value, '$.id') NOT IN ('open','view')
+                AND (coalesce(json_array_length(a.value,'$.surfaces'),0) = 0
+                     OR EXISTS (SELECT 1 FROM json_each(a.value, '$.surfaces') s WHERE s.value = 'mac')))".to_owned());
+            if let Some(before) = &query.before {
+                params.push(SqlVal::from(before.as_str()));
+                clauses.push(
+                    "(opened < (SELECT opened FROM notifications WHERE id=?1)
+                    OR (opened = (SELECT opened FROM notifications WHERE id=?1) AND id > ?1))"
+                        .to_owned(),
+                );
+            }
+        } else if !query.all {
             clauses.push("state <> 'resolved'".to_owned());
         }
         if let Some(session) = &query.session {
@@ -768,13 +820,18 @@ impl VaporStore {
         } else {
             format!("WHERE {}", clauses.join(" AND "))
         };
+        let order = if query.mac_mailbox {
+            "opened DESC, id"
+        } else {
+            "state = 'resolved', opened DESC, id"
+        };
         params.push(int(query.limit.clamp(1, 1000) as u64));
         guard
             .conn
             .query(
                 &format!(
                     "SELECT {COLUMNS} FROM notifications {filter} \
-                     ORDER BY state = 'resolved', opened DESC, id LIMIT ?{}",
+                     ORDER BY {order} LIMIT ?{}",
                     params.len()
                 ),
                 &params,
@@ -870,6 +927,18 @@ impl VaporStore {
             for row in open {
                 let from_reports = row.key.starts_with(&prefix);
                 let keep = current.as_ref().is_some_and(|(key, _)| *key == row.key);
+                if ended
+                    && !from_reports
+                    && row.content.refs.mission.is_some()
+                    && crate::missions::request_wait::keeps_notification(
+                        conn,
+                        session,
+                        &row.id,
+                        row.life.updated.millis(),
+                    )?
+                {
+                    continue;
+                }
                 let reason = match (ended, from_reports) {
                     (true, _) => Reason::Withdrawn,
                     (false, true) if !keep => Reason::Cleared,

@@ -83,7 +83,7 @@ def exercise(binaries, home, parent_namespace):
     env = {
         "HOME": str(home), "TMPDIR": str(home), "PATH": str(shim) + ":/usr/bin:/bin",
         "VAPOR_CLAUDE_BIN": str(harness), "TERM": "xterm",
-        "VAPOR_TELEMETRY": "0", "DO_NOT_TRACK": "1",
+        "VAPOR_TELEMETRY_DISABLED": "1", "DO_NOT_TRACK": "1",
         "VAPOR_HANDOFF_DIR": str(home / "handoffs"),
     }
     host = [binaries / "vapord", "--state", config / "pool.json", "--probe-interval-secs", "0"]

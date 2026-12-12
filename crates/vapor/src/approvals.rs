@@ -322,6 +322,9 @@ pub struct SessionFacts {
     pub home: Option<String>,
     /// What the session works on: its title or first prompt.
     pub task: Option<String>,
+    /// The host confined the answer to this Mission pass. Its screen, title,
+    /// and command text may repeat the reply.
+    pub private_mailbox: bool,
 }
 
 /// The branch checked out in the repository holding `folder`, read from its `HEAD`. `None`
@@ -803,6 +806,10 @@ impl Approver {
             requested_at_secs: now_secs,
             decided_at_secs: None,
         };
+        if facts.private_mailbox {
+            record.summary = "Review this request in the Mission terminal.".into();
+            record.client_reason = None;
+        }
         let branch = checked_out_branch(Path::new(&facts.cwd));
         let floor_facts = FloorFacts {
             cwd: &facts.cwd,
@@ -833,6 +840,11 @@ impl Approver {
             ApprovalMode::Off
         };
         let (phase, judge) = match (mode, floor) {
+            _ if facts.private_mailbox => {
+                record.rationale =
+                    Some("This pass received a private answer. You decide in the terminal.".into());
+                (Phase::Escalated, None)
+            }
             (ApprovalMode::Off, _) => {
                 record.rationale = Some("Auto-approval is off.".into());
                 (Phase::Escalated, None)
@@ -973,6 +985,57 @@ mod tests {
         assert_eq!(step.records[1].state, ApprovalState::Escalated);
     }
 
+    #[test]
+    fn a_private_mailbox_pass_keeps_the_approval_with_the_person() {
+        for mode in [ApprovalMode::Auto, ApprovalMode::Review, ApprovalMode::Off] {
+            let mut rig = Rig::new(mode);
+            rig.facts.private_mailbox = true;
+            let marker = "private-reply-marker";
+            rig.facts.task = Some(marker.into());
+            let mut command = request("echo private-reply-marker", 0);
+            command.reason = Some(marker.into());
+            let step = rig.at(0, Some(&command), None);
+            assert!(step.judge.is_none());
+            assert!(step.keys.is_none());
+            assert_eq!(step.records.last().unwrap().state, ApprovalState::Escalated);
+            assert!(
+                !serde_json::to_string(&step.records)
+                    .unwrap()
+                    .contains(marker)
+            );
+        }
+    }
+
+    #[test]
+    fn a_private_mailbox_pass_keeps_its_limits_after_session_approval_is_reenabled() {
+        for mode in [ApprovalMode::Auto, ApprovalMode::Review, ApprovalMode::Off] {
+            for fast in [false, true] {
+                let mut rig = Rig::new(mode);
+                rig.approver = rig.approver.with_fast_allow(fast);
+                rig.facts.private_mailbox = true;
+                let marker = "private-reply-marker";
+                rig.facts.task = Some(marker.into());
+                rig.approver.apply_session_policy(false, true, 1_000);
+                let disabled = rig.at(0, Some(&request("echo private-reply-marker", 0)), None);
+                assert!(disabled.judge.is_none() && disabled.keys.is_none());
+                let private_reason = &disabled.records.last().unwrap().rationale;
+                rig.approver.apply_session_policy(true, false, 1_001);
+                let mut safe = request("cargo test -p vapor-vt", 0);
+                safe.reason = Some(marker.into());
+                let enabled = rig.at(1_000, Some(&safe), None);
+                assert!(enabled.judge.is_none() && enabled.keys.is_none());
+                let settled = enabled.records.last().unwrap();
+                assert_eq!(settled.state, ApprovalState::Escalated);
+                assert_eq!(&settled.rationale, private_reason);
+                assert!(settled.client_reason.is_none());
+                assert!(rig.at(1_500, Some(&safe), None).keys.is_none());
+                for records in [disabled.records, enabled.records] {
+                    assert!(!serde_json::to_string(&records).unwrap().contains(marker));
+                }
+            }
+        }
+    }
+
     struct Rig {
         approver: Approver,
         start: Instant,
@@ -991,6 +1054,7 @@ mod tests {
                     cwd: "/work/site".into(),
                     home: Some("/Users/me".into()),
                     task: Some("Fix the build".into()),
+                    private_mailbox: false,
                 },
                 modes: TermModes::default(),
                 prompt: false,

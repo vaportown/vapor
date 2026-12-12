@@ -14,6 +14,7 @@ pub mod connections;
 pub mod definitions;
 pub mod events;
 pub mod facets;
+pub mod field_memory;
 mod forum_claims;
 pub mod forum_events;
 mod forum_merge;
@@ -35,6 +36,7 @@ pub mod sqlite_alloc;
 pub use events::{Deadline, EventFilter, SystemClock, WaitClock};
 pub use offers::{MAX_PACKAGE_BYTES, SignedPackage, SignedPluginOffer, verify_package_publisher};
 pub use plugins::{FIRST_PARTY_PUBLISHER, RegistryPreview};
+pub mod fuel_field;
 pub mod fuel_views;
 pub mod plugins;
 pub mod scrub;
@@ -54,7 +56,7 @@ pub mod triggers;
 pub mod vectors;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -84,15 +86,7 @@ pub use scrub::{
 use sqlite_ffi::{SqlVal, SqliteConn};
 pub use vectors::embed_text_256d;
 
-/// Default database path relative to `$HOME`: `~/.local/share/vapor/vapor.db`.
-#[must_use]
-pub fn default_vapor_db_path(home_dir: &Path) -> PathBuf {
-    home_dir
-        .join(".local")
-        .join("share")
-        .join("vapor")
-        .join("vapor.db")
-}
+pub use vapor_os::paths::default_vapor_db_path;
 
 /// Content-addressed binary blob loaded from `_vapor_blobs`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -145,6 +139,7 @@ struct StoreInner {
     forum_events: Option<String>,
     mission_shadow_host: Option<String>,
     mission_effects_enabled: bool,
+    fuel_previews: fuel_field::Previews,
 }
 
 // Replace the original trigger once, atomically, so reopening an existing database
@@ -180,6 +175,7 @@ fn migrate(conn: &SqliteConn) -> Result<bool, String> {
     conn.exec_batch(include_str!("missions.sql"))?;
     missions::migrate_price_basis(conn)?;
     conn.exec_batch(include_str!("fuel_views.sql"))?;
+    conn.exec_batch(include_str!("fuel_field.sql"))?;
     conn.exec_batch(include_str!("events.sql"))?;
     conn.exec_batch(include_str!("triggers.sql"))?;
     conn.exec_batch(include_str!("landings.sql"))?;
@@ -187,6 +183,7 @@ fn migrate(conn: &SqliteConn) -> Result<bool, String> {
     selection_effects::migrate(conn)?;
     triggers::migrate(conn)?;
     conn.exec_batch(include_str!("notifications.sql"))?;
+    conn.exec_batch(include_str!("missions/request_wait.sql"))?;
     conn.exec_batch(include_str!("definitions.sql"))?;
     conn.exec_batch(include_str!("harness_health.sql"))?;
     conn.exec_batch(include_str!("shepherd.sql"))?;
@@ -665,6 +662,18 @@ fn now_ms_system() -> u64 {
         .as_millis() as u64
 }
 
+fn forum_thread_from_row(r: sqlite_ffi::SqlRow) -> ForumThread {
+    ForumThread {
+        id: r.get_string(0),
+        project: r.get_string(1),
+        title: r.get_string(2),
+        status: r.get_string(3),
+        created_by: r.get_string(4),
+        created_at_secs: r.get_u64(5),
+        updated_at_secs: r.get_u64(6),
+    }
+}
+
 fn forum_post_from_row(r: sqlite_ffi::SqlRow) -> ForumPost {
     ForumPost {
         facets: Default::default(),
@@ -745,6 +754,7 @@ impl VaporStore {
                 forum_events: None,
                 mission_shadow_host: None,
                 mission_effects_enabled: false,
+                fuel_previews: Default::default(),
             })),
         }
     }
@@ -1740,8 +1750,75 @@ impl VaporStore {
         }))
     }
 
-    /// Loads the complete [`ForumSnapshot`] for `project` (or all projects when `project` is empty).
+    /// Match the project snapshot's post count, with one extra ID for continuation.
+    pub const FORUM_PAGE_POSTS: usize = 200;
+
+    /// Reads post IDs in display order without applying the project snapshot limit.
+    /// The inclusive anchor belongs to the requested project and thread.
+    pub fn forum_thread_post_ids(
+        &self,
+        project: &str,
+        thread: &str,
+        first_post: Option<&str>,
+    ) -> Result<Option<(ForumThread, Vec<String>)>, String> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(thread) = guard
+            .conn
+            .query_cached(
+                "SELECT id,project,title,status,created_by,created_at_secs,updated_at_secs
+             FROM plugin_forum__threads WHERE id=?1",
+                &[thread.into()],
+            )?
+            .into_iter()
+            .map(forum_thread_from_row)
+            .next()
+            .filter(|t| project.trim().is_empty() || project == "*" || t.project == project)
+        else {
+            return Ok(None);
+        };
+        let id = first_post.unwrap_or("");
+        let time = if first_post.is_some() {
+            guard.conn.query_cached(
+                "SELECT created_at_secs FROM plugin_forum__posts WHERE id=?1 AND thread_id=?2 AND project=?3",
+                &[id.into(), thread.id.as_str().into(), thread.project.as_str().into()],
+            )?.first().ok_or("post not found")?.get_i64(0)
+        } else {
+            i64::MIN
+        };
+        let ids = guard
+            .conn
+            .query_cached(
+                "SELECT id FROM plugin_forum__posts WHERE thread_id=?1 AND project=?2
+             AND (created_at_secs,id)>=(?3,?4) ORDER BY created_at_secs,id LIMIT ?5",
+                &[
+                    thread.id.as_str().into(),
+                    thread.project.as_str().into(),
+                    time.into(),
+                    id.into(),
+                    ((Self::FORUM_PAGE_POSTS + 1) as i64).into(),
+                ],
+            )?
+            .into_iter()
+            .map(|r| r.get_string(0))
+            .collect();
+        Ok(Some((thread, ids)))
+    }
+
+    /// The thread list needs no post bodies. A project can have hundreds of large posts.
+    pub fn forum_index(&self, project: &str) -> Result<ForumSnapshot, String> {
+        self.forum_snapshot_rows(project, false)
+    }
+
+    /// Loads the [`ForumSnapshot`] for `project` (or all projects when `project` is empty).
     pub fn forum_snapshot(&self, project: &str) -> Result<ForumSnapshot, String> {
+        self.forum_snapshot_rows(project, true)
+    }
+
+    fn forum_snapshot_rows(
+        &self,
+        project: &str,
+        include_posts: bool,
+    ) -> Result<ForumSnapshot, String> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let filter_all = project.trim().is_empty() || project == "*";
 
@@ -1758,20 +1835,12 @@ impl VaporStore {
                 &[SqlVal::from(project)],
             )?
         };
-        let threads: Vec<ForumThread> = thread_rows
-            .into_iter()
-            .map(|r| ForumThread {
-                id: r.get_string(0),
-                project: r.get_string(1),
-                title: r.get_string(2),
-                status: r.get_string(3),
-                created_by: r.get_string(4),
-                created_at_secs: r.get_u64(5),
-                updated_at_secs: r.get_u64(6),
-            })
-            .collect();
+        let threads: Vec<ForumThread> =
+            thread_rows.into_iter().map(forum_thread_from_row).collect();
 
-        let post_rows = if filter_all {
+        let post_rows = if !include_posts {
+            Vec::new()
+        } else if filter_all {
             guard.conn.query(
                 "SELECT id, thread_id, project, author, body, created_at_secs
                  FROM plugin_forum__posts ORDER BY created_at_secs ASC LIMIT 200",

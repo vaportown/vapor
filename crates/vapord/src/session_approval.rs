@@ -35,6 +35,7 @@ struct Presence {
     subject: Subject,
     instance: String,
     pid: u32,
+    process_birth: Option<String>,
     limits: Limits,
     sequence: u64,
     offered: u32,
@@ -168,6 +169,9 @@ fn person_setting(
             if bound != *subject {
                 return Err(Error::NOT_FOUND);
             }
+            // The wrapper can exit before the next task heartbeat. Its last
+            // acknowledgment must not speak for a process that reused the PID.
+            let birth = vapor_os::peer::process_birth(pid).ok_or(Error::NOT_FOUND)?;
             let sessions = state
                 .approval_controls()
                 .0
@@ -175,7 +179,12 @@ fn person_setting(
                 .map_err(|_| Error::SERVICE_UNAVAILABLE)?;
             let live = sessions
                 .get(&subject.session_id)
-                .filter(|l| l.subject == *subject && l.pid == pid && l.seen.elapsed() < FRESH)
+                .filter(|l| {
+                    l.subject == *subject
+                        && l.pid == pid
+                        && l.process_birth.as_ref() == Some(&birth)
+                        && l.seen.elapsed() < FRESH
+                })
                 .ok_or(Error::NOT_FOUND)?;
             let (revision, enabled) = if let Some(change) = change {
                 if change.instance != live.instance {
@@ -198,6 +207,23 @@ fn person_setting(
         .ok_or(Error::NOT_FOUND)?
 }
 
+fn peer_pid(state: &DaemonState, id: &str, peer: Option<Peer>) -> Result<u32, Error> {
+    Ok(match peer {
+        Some(Peer::Process(pid)) => pid,
+        Some(Peer::Tcp { server, client }) => {
+            let pid = state
+                .with_approval_task(id, |task| task.pid)
+                .flatten()
+                .ok_or(Error::FORBIDDEN)?;
+            if !vapor_os::peer::owns_loopback_connection(pid, client, server) {
+                return Err(Error::FORBIDDEN);
+            }
+            pid
+        }
+        _ => return Err(Error::FORBIDDEN),
+    })
+}
+
 type Poll = (Status, Option<watch::Receiver<()>>);
 fn synchronize(
     state: &DaemonState,
@@ -208,20 +234,7 @@ fn synchronize(
     let id = state
         .task_id_for_session(&req.session_id)
         .ok_or(Error::NOT_FOUND)?;
-    let caller = match peer {
-        Some(Peer::Process(pid)) => pid,
-        Some(Peer::Tcp { server, client }) => {
-            let pid = state
-                .with_approval_task(&id, |task| task.pid)
-                .flatten()
-                .ok_or(Error::FORBIDDEN)?;
-            if !vapor_os::peer::owns_loopback_connection(pid, client, server) {
-                return Err(Error::FORBIDDEN);
-            }
-            pid
-        }
-        _ => return Err(Error::FORBIDDEN),
-    };
+    let caller = peer_pid(state, &id, peer)?;
     let db = state
         .vapor_store()
         .map_err(|_| Error::SERVICE_UNAVAILABLE)?;
@@ -231,6 +244,7 @@ fn synchronize(
             if pid != caller || !subject.valid() || subject.session_id != req.session_id {
                 return Err(Error::FORBIDDEN);
             }
+            let birth = vapor_os::peer::process_birth(pid).ok_or(Error::FORBIDDEN)?;
             let mut sessions = state
                 .approval_controls()
                 .0
@@ -252,6 +266,7 @@ fn synchronize(
                 subject: subject.clone(),
                 instance: req.instance.clone(),
                 pid,
+                process_birth: Some(birth.clone()),
                 limits: req.limits,
                 sequence: 0,
                 offered: 0,
@@ -261,6 +276,7 @@ fn synchronize(
             });
             if live.subject != subject
                 || live.pid != pid
+                || live.process_birth.as_ref() != Some(&birth)
                 || live.instance != req.instance
                 || live.limits != req.limits
             {
@@ -457,5 +473,85 @@ mod tests {
             synchronize(&state, owner, &req, true),
             Err(Error::NOT_FOUND)
         ));
+    }
+
+    #[tokio::test]
+    async fn a_recycled_process_cannot_report_or_change_a_live_approval_choice() {
+        let state = DaemonState::new(RoutingPolicy::default(), None, None);
+        let pid = std::process::id();
+        let task = state
+            .adopt_session(AdoptSessionRequest {
+                pid,
+                host_id: Some(state.host_id().clone()),
+                session_id: SessionId("approval-process".into()),
+                account_id: AccountId("claude:fixture".into()),
+                provider: ProviderKind::Claude,
+                cwd: "/fixture".into(),
+                rex_session: None,
+                rex_block: None,
+                native_session_id: None,
+            })
+            .await
+            .unwrap();
+        let (subject, _) = binding(&state, &task).unwrap();
+        let mut req = Synchronize {
+            sequence: 1,
+            session_id: subject.session_id.clone(),
+            instance: "c".repeat(32),
+            limits: Limits {
+                permissions: PermissionMode::Auto,
+                launch_questions: true,
+                transient_retries: true,
+            },
+            applied_revision: None,
+        };
+        let peer = Some(Peer::Process(pid));
+        let first = synchronize(&state, peer, &req, true).unwrap().0;
+        req.sequence += 1;
+        req.applied_revision = Some(first.revision);
+        let confirmed = synchronize(&state, peer, &req, true).unwrap().0;
+        assert!(confirmed.applied && confirmed.enabled);
+        let change = Change {
+            subject: subject.clone(),
+            instance: req.instance.clone(),
+            seen_revision: confirmed.revision,
+            enabled: false,
+        };
+        let store = state.vapor_store().unwrap();
+        // Model stale host state while every client-supplied field and the PID match.
+        for birth in [Some("earlier process".to_string()), None] {
+            state
+                .approval_controls()
+                .0
+                .lock()
+                .unwrap()
+                .get_mut(&subject.session_id)
+                .unwrap()
+                .process_birth = birth;
+            assert_eq!(
+                person_setting(&state, &subject, None),
+                Err(Error::NOT_FOUND)
+            );
+            assert_eq!(
+                person_setting(&state, &subject, Some(&change)),
+                Err(Error::NOT_FOUND)
+            );
+            assert!(matches!(
+                synchronize(&state, peer, &req, false),
+                Err(Error::CONFLICT)
+            ));
+            let next = Synchronize {
+                sequence: req.sequence + 1,
+                ..req.clone()
+            };
+            assert!(matches!(
+                synchronize(&state, peer, &next, true),
+                Err(Error::CONFLICT)
+            ));
+            assert_eq!(
+                store.session_approval(&subject).unwrap(),
+                (confirmed.revision, true)
+            );
+        }
     }
 }

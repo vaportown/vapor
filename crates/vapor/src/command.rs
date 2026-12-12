@@ -184,6 +184,10 @@ enum Command {
         ids: Vec<String>,
         all: bool,
     },
+    DescribeFact,
+    LocalFacts,
+    HostHealth,
+    HostHealthRecord(crate::host_health::Recording),
     Doctor {
         json: bool,
     },
@@ -328,6 +332,23 @@ where
                 Ok(Command::Search { query, project })
             }
         }
+        "describe" => match (iter.next().as_deref(), iter.next().as_deref(), iter.next()) {
+            (Some("fact"), None | Some("--json"), None) => Ok(Command::DescribeFact),
+            _ => Err("usage: vapor describe fact [--json]".into()),
+        },
+        "facts" => match (iter.next().as_deref(), iter.next()) {
+            (None | Some("--json"), None) => Ok(Command::LocalFacts),
+            _ => Err("usage: vapor facts [--json]".into()),
+        },
+        "host" => match (iter.next().as_deref(), iter.next().as_deref()) {
+            (Some("health"), None | Some("--json")) if iter.next().is_none() => {
+                Ok(Command::HostHealth)
+            }
+            (Some("health"), Some("record")) => {
+                crate::host_health::Recording::parse(iter).map(Command::HostHealthRecord)
+            }
+            _ => Err(crate::host_health::USAGE.into()),
+        },
         "doctor" => parse_doctor_args(iter),
         "update" | "self-update" => Ok(Command::Update(iter.collect())),
         "login" => parse_login_args(iter),
@@ -1315,6 +1336,10 @@ USAGE:
   vapor rex status
   vapor search <query> [--project <name>]
   vapor index-media <PNG, JPEG or mono 16 kHz WAV file> [--project <name>]
+  vapor describe fact [--json]              List local fact kinds and their evidence
+  vapor facts [--json]                      Find setup commands on this machine
+  vapor host health [--json]                Sample this machine
+  vapor host health record --count N [--every-ms M]
   vapor doctor [--json]
   vapor telemetry [status | enable | disable | reset]
       Usage data and crash reports, on by default in release builds after a one-time
@@ -1356,16 +1381,22 @@ pub async fn run_from_env() -> ExitCode {
         }
     };
 
-    if !matches!(
-        cmd,
-        Command::Update(_)
-            | Command::Version
-            | Command::Help
-            | Command::SessionsView(_)
-            | Command::SessionApproval(_)
-            | Command::FuelView(_)
-            | Command::Workflow(_)
-    ) {
+    if !telemetry.is_trail_wait_report()
+        && !matches!(
+            cmd,
+            Command::Update(_)
+                | Command::Version
+                | Command::Help
+                | Command::DescribeFact
+                | Command::LocalFacts
+                | Command::SessionsView(_)
+                | Command::SessionApproval(_)
+                | Command::FuelView(_)
+                | Command::Workflow(_)
+                | Command::HostHealth
+                | Command::HostHealthRecord(_)
+        )
+    {
         crate::update_cli::daily_notice();
     }
     match run_command(cmd).await {
@@ -1525,9 +1556,11 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                             let project = state
                                 .selected_task()
                                 .map_or("", |task| task.project.as_str());
-                            match handle
-                                .block_on(client.forum_page(project, state.forum_thread.as_deref()))
-                            {
+                            match handle.block_on(client.forum_page_at(
+                                project,
+                                state.forum_thread.as_deref(),
+                                state.forum_cursor(),
+                            )) {
                                 Ok(page) => {
                                     state.set_forum_page(Some(page));
                                     state.status_message = None;
@@ -2341,6 +2374,17 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
             }
             Ok(0)
         }
+        Command::DescribeFact | Command::LocalFacts => {
+            let value = if cmd == Command::DescribeFact {
+                crate::host_facts::catalog()
+            } else {
+                crate::host_facts::observe()
+            };
+            println!("{value}");
+            Ok(0)
+        }
+        Command::HostHealth => crate::host_health::run(),
+        Command::HostHealthRecord(recording) => recording.run(),
         Command::Doctor { json } => {
             let report = collect_doctor_report().await;
             if json {
@@ -2434,8 +2478,15 @@ async fn run_provider(
     let mission_run =
         task_id.filter(|id| launch == SessionLaunch::Provider && crate::mission::is_run_id(id));
     if let Some(run) = mission_run {
+        use vapor_proto::missions::MissionLaunchContext;
         let (prompt, class, path, spare) =
-            crate::mission_checkpoint::launch_context(&client, run).await?;
+            match crate::mission_checkpoint::launch_context(&client, run).await? {
+                MissionLaunchContext::Ordinary(context) => context,
+                MissionLaunchContext::Private { private_mailbox_v1 } => {
+                    config.private_mailbox = true;
+                    private_mailbox_v1
+                }
+            };
         if !extra_args.is_empty() || cwd.canonicalize().ok().as_ref() != Some(&path) {
             crate::mission_checkpoint::wrapper_finished(run, false)?;
             return Err(
@@ -3805,6 +3856,38 @@ mod tests {
             parse_args(vec_s(&["land", "84", "--no-merge"])).unwrap(),
             Command::Land(vec_s(&["84", "--no-merge"]))
         );
+    }
+
+    #[test]
+    fn setup_facts_accept_only_catalog_and_local_read() {
+        for args in [vec!["facts"], vec!["facts", "--json"]] {
+            assert_eq!(parse_args(vec_s(&args)).unwrap(), Command::LocalFacts);
+        }
+        for args in [vec!["describe", "fact"], vec!["describe", "fact", "--json"]] {
+            assert_eq!(parse_args(vec_s(&args)).unwrap(), Command::DescribeFact);
+        }
+        for args in [
+            vec!["facts", "extra"],
+            vec!["describe"],
+            vec!["describe", "fact", "--json", "extra"],
+        ] {
+            assert!(parse_args(vec_s(&args)).is_err());
+        }
+    }
+
+    #[test]
+    fn parses_only_the_local_host_health_read() {
+        for args in [vec!["host", "health"], vec!["host", "health", "--json"]] {
+            assert_eq!(parse_args(vec_s(&args)).unwrap(), Command::HostHealth);
+        }
+        for args in [
+            vec!["host"],
+            vec!["host", "other"],
+            vec!["host", "health", "--other"],
+            vec!["host", "health", "--json", "extra"],
+        ] {
+            assert!(parse_args(vec_s(&args)).is_err());
+        }
     }
 
     #[test]

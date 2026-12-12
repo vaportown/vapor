@@ -208,3 +208,75 @@ async fn only_the_pinned_and_locally_granted_forum_owner_receives_the_snapshot()
     let (_, unscoped) = vapord::relay::execute_rpc(&app, "GET", "/v1/ui/pages/forum", None).await;
     assert_eq!(unscoped["label"], "minimal");
 }
+
+// spec[verify forum.view.documents]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn forum_pages_walk_an_oversize_post_and_bind_the_cursor_to_one_thread() {
+    if rerun_in_installed_layout(
+        "forum_pages_walk_an_oversize_post_and_bind_the_cursor_to_one_thread",
+    ) {
+        return;
+    }
+    use vapord::relay::execute_rpc;
+    let state = DaemonState::new(RoutingPolicy::default(), None, None);
+    let db = state.vapor_store().unwrap();
+    let body = "🍃\n\"\\\u{1f}".repeat(12_000);
+    let (thread, first) = db.forum_post("one", None, "Report", "A", &body, 1).unwrap();
+    let (_, last) = db
+        .forum_post("one", Some(&thread.id), "", "B", "Finish", 1)
+        .unwrap();
+    let (_, other) = db
+        .forum_post("one", None, "Elsewhere", "C", "Private", 1)
+        .unwrap();
+    let app = vapord::http::router(state);
+    let path = format!("/v1/forum?project=one&thread={}", thread.id);
+    let (status, page) = execute_rpc(&app, "GET", &path, None).await;
+    assert_eq!(status, 200, "{page}");
+    assert_eq!(page["kind"], "thread_view");
+    assert!(page.get("start").is_none());
+    assert!(serde_json::to_vec(&page).unwrap().len() <= 128 * 1024);
+    let prefix = page["posts"][0]["body"].as_str().unwrap();
+    assert!(!prefix.is_empty());
+    assert_eq!(
+        page["next"],
+        json!({"post":first.id, "offset":prefix.len()})
+    );
+    let anchored = format!("{path}&post={}", first.id);
+    let (status, tail) = execute_rpc(
+        &app,
+        "GET",
+        &format!("{anchored}&offset={}", prefix.len()),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(tail["start"], page["next"]);
+    assert!(tail.get("next").is_none());
+    assert_eq!(tail["posts"][0]["id"], first.id);
+    assert_eq!(
+        format!("{prefix}{}", tail["posts"][0]["body"].as_str().unwrap()),
+        first.body
+    );
+    assert_eq!(tail["posts"][1]["id"], last.id);
+    assert_eq!(tail["posts"][1]["body"], "Finish");
+    assert!(serde_json::to_vec(&tail).unwrap().len() <= 128 * 1024);
+    let (_, direct) = execute_rpc(&app, "GET", &format!("{path}&post={}", last.id), None).await;
+    assert_eq!(direct["start"], json!({"post":last.id, "offset":0}));
+    assert_eq!(direct["posts"].as_array().unwrap().len(), 1);
+    for (query, code) in [
+        (format!("{path}&post={}", other.id), 404),
+        (format!("{anchored}&host_id=elsewhere"), 404),
+        (anchored.replace("project=one", "project=two"), 404),
+        (format!("{anchored}&offset=1"), 400),
+        (format!("{anchored}&offset={}", first.body.len()), 400),
+        (format!("{anchored}&offset=18446744073709551615"), 400),
+        (format!("{path}&offset=1"), 400),
+        (format!("/v1/forum?post={}", first.id), 400),
+    ] {
+        assert_eq!(
+            execute_rpc(&app, "GET", &query, None).await.0,
+            code,
+            "{query}"
+        );
+    }
+}

@@ -25,6 +25,7 @@ use vapor_files::{
     library::{Admission, Library},
     manifest,
 };
+pub(crate) mod capture;
 mod journal;
 mod service;
 mod size;

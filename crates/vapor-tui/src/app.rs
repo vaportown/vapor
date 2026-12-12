@@ -10,7 +10,7 @@ use vapor_app_core::{
 };
 use vapor_core::rank_accounts;
 use vapor_proto::{AccountRecord, PoolSnapshot, ProviderKind};
-use vapor_proto::{PluginInfo, TaskRecord, ViewNode, ViewportClass};
+use vapor_proto::{ForumPageCursor, PluginInfo, TaskRecord, ViewNode, ViewportClass};
 
 use crate::graphics::GraphicsMode;
 
@@ -59,6 +59,8 @@ pub enum TuiAction {
 #[derive(Debug, Clone)]
 pub struct TuiState {
     pub snapshot: PoolSnapshot,
+    pub(crate) keep_awake: Option<crate::keep_awake::Status>,
+    pub(crate) keep_awake_request: Option<bool>,
     pub workspace: WorkspaceTab,
     pub editor: InputMode,
     pub draft: String,
@@ -70,6 +72,7 @@ pub struct TuiState {
     pub(crate) forum_view: Option<crate::forum_thread::ThreadView>,
     pub(crate) workflows: Option<crate::workflow_view::LinkedWorkflows>,
     pub forum_thread: Option<String>,
+    forum_cursors: Vec<ForumPageCursor>,
     pub forum_selection: usize,
     pub missions: Vec<vapor_proto::missions::Mission>,
     pub mission_selection: usize,
@@ -118,6 +121,8 @@ impl TuiState {
     ) -> Self {
         Self {
             snapshot,
+            keep_awake: None,
+            keep_awake_request: None,
             workspace: WorkspaceTab::Pool,
             editor: InputMode::Normal,
             draft: String::new(),
@@ -129,6 +134,7 @@ impl TuiState {
             forum_view: None,
             workflows: None,
             forum_thread: None,
+            forum_cursors: Vec::new(),
             forum_selection: 0,
             missions: Vec::new(),
             mission_selection: 0,
@@ -305,17 +311,30 @@ impl TuiState {
 
     /// Parse the bounded card profile once when a page arrives, outside the draw loop.
     pub fn set_forum_page(&mut self, page: Option<ViewNode>) {
-        fn thread_id(page: Option<&ViewNode>) -> Option<&str> {
+        fn position(page: Option<&ViewNode>) -> Option<(&str, Option<&ForumPageCursor>)> {
             match page {
-                Some(ViewNode::ThreadView { thread_id, .. }) => Some(thread_id),
+                Some(ViewNode::ThreadView {
+                    thread_id, start, ..
+                }) => Some((thread_id, start.as_ref())),
                 _ => None,
             }
         }
-        let same = thread_id(self.forum.as_ref()) == thread_id(page.as_ref());
+        let same = position(self.forum.as_ref()) == position(page.as_ref());
         let previous = self.forum_view.take();
         self.forum_view = match &page {
-            Some(ViewNode::ThreadView { title, posts, .. }) => {
-                let mut view = crate::forum_thread::ThreadView::new(title, posts);
+            Some(ViewNode::ThreadView {
+                title,
+                posts,
+                start,
+                next,
+                ..
+            }) => {
+                let mut view = crate::forum_thread::ThreadView::new(
+                    title,
+                    posts,
+                    start.as_ref().is_some_and(|c| c.offset > 0),
+                    next.as_ref().is_some_and(|c| c.offset > 0),
+                );
                 if let Some(old) = previous.filter(|_| same) {
                     view.offset.set(old.offset.get());
                     view.source = old.source && view.has_panels;
@@ -358,6 +377,17 @@ impl TuiState {
 
     pub fn forum_page(&self) -> Option<&ViewNode> {
         self.forum.as_ref()
+    }
+
+    pub fn forum_cursor(&self) -> Option<&ForumPageCursor> {
+        self.forum_cursors.last()
+    }
+
+    pub(crate) fn next_forum_cursor(&self) -> Option<&ForumPageCursor> {
+        match &self.forum {
+            Some(ViewNode::ThreadView { next, .. }) => next.as_ref(),
+            _ => None,
+        }
     }
 
     pub fn forum_threads(&self) -> &[vapor_proto::ViewListItem] {
@@ -410,6 +440,14 @@ impl TuiState {
             return None;
         }
         if self.editor == InputMode::Normal
+            && key == KeyCode::F(12)
+            && modifiers.is_empty()
+            && let Some(status) = self.keep_awake
+        {
+            self.keep_awake_request = status.next();
+            return None;
+        }
+        if self.editor == InputMode::Normal
             && (modifiers - KeyModifiers::SHIFT).is_empty()
             && key == KeyCode::Char('W')
         {
@@ -447,6 +485,24 @@ impl TuiState {
                 }
             }
             return None;
+        }
+        if self.workspace == WorkspaceTab::Forum
+            && self.editor == InputMode::Normal
+            && modifiers.is_empty()
+        {
+            match key {
+                KeyCode::Char(']') => {
+                    let next = self.next_forum_cursor()?.clone();
+                    self.forum_cursors.push(next);
+                    return Some(TuiAction::LoadForum);
+                }
+                KeyCode::Char('[') => {
+                    self.forum_cursors.pop()?;
+                    return Some(TuiAction::LoadForum);
+                }
+                KeyCode::Char('r') => return Some(TuiAction::LoadForum),
+                _ => {}
+            }
         }
         if self.workspace == WorkspaceTab::Missions
             && self.editor == InputMode::Normal
@@ -718,12 +774,14 @@ impl TuiState {
                 KeyIntent::Confirm if self.workspace == WorkspaceTab::Forum => {
                     self.forum_thread =
                         Some(self.forum_threads().get(self.forum_selection)?.id.clone());
+                    self.forum_cursors.clear();
                     return Some(TuiAction::LoadForum);
                 }
                 KeyIntent::Dismiss
                     if self.workspace == WorkspaceTab::Forum && self.forum_thread.is_some() =>
                 {
                     self.forum_thread = None;
+                    self.forum_cursors.clear();
                     return Some(TuiAction::LoadForum);
                 }
                 KeyIntent::Confirm | KeyIntent::CyclePane
