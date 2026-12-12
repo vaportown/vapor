@@ -223,6 +223,7 @@ async fn passes(
                         "estimated_settlement": entry.estimated_settlement,
                         "actual_microfuel": entry.actual_microfuel,
                         "price_basis": entry.price_basis,
+                        "checkpoint_reminder": mission_receipts::checkpoint_reminder_state(&home, &entry.run.id),
                         "routes": routes
                     }));
                 }

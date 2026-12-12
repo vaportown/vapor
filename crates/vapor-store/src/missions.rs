@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 //! Host-local Mission scheduling and fuel accounting.
+mod checkpoint_reminder;
+pub use checkpoint_reminder::{ReminderCheck, ReminderStep};
 mod fuel_pool;
 mod question;
 mod settlement;

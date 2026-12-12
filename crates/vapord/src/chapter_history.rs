@@ -257,6 +257,156 @@ pub(super) async fn binding(
     .map_err(|_| ())?
 }
 
+#[derive(Clone, PartialEq)]
+struct SourceFile {
+    path: PathBuf,
+    identity: vapor_os::import_file::FileVersion,
+}
+
+impl SourceFile {
+    fn observe(path: &Path) -> Option<Self> {
+        if path.canonicalize().ok()?.as_path() != path {
+            return None;
+        }
+        Some(Self {
+            path: path.to_owned(),
+            identity: vapor_os::import_file::file_version(path, 128 * 1024 * 1024).ok()?,
+        })
+    }
+
+    fn for_run(home: &Path, run: &str) -> Option<Self> {
+        let sources = vapor_providers::mission_receipts::sources(home, run).ok()??;
+        let (_, first) = sources.first()?;
+        if !sources.iter().all(|(_, source)| {
+            source.path == first.path && source.harness == first.harness && source.id == first.id
+        }) {
+            return None;
+        }
+        Self::observe(&first.path)
+    }
+}
+
+#[derive(PartialEq)]
+pub(crate) struct MissionCompletion {
+    selected: (ChapterBinding, String),
+    file: SourceFile,
+    path: PathBuf,
+    pub(crate) exchange_id: String,
+    pub(crate) ended_at_ms: u64,
+    pub(crate) revision: String,
+}
+
+impl MissionCompletion {
+    pub(crate) fn still_current(
+        &self,
+        row: Option<ChapterBinding>,
+        home: &Path,
+        host: &str,
+    ) -> bool {
+        self.selected
+            .0
+            .wrapper
+            .as_ref()
+            .is_some_and(|run| SourceFile::for_run(home, run).as_ref() == Some(&self.file))
+            && matches!(row, Some(row) if row == self.selected.0 && track(home, &row).as_ref() == Some(&self.selected.1))
+            && completion::permitted_on_disk(&self.path, host, &self.selected.1) == Ok(true)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CurrentTurn {
+    exchange_id: String,
+    ended_at_ms: u64,
+    source_revision: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CurrentResult {
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    current_completed: Option<CurrentTurn>,
+}
+
+/// Fixed, content-free witness for the checkpoint required by one enrolled Mission pass.
+pub(crate) async fn mission_completion(
+    state: &DaemonState,
+    run: &str,
+) -> Result<Option<MissionCompletion>, ()> {
+    let _slot = state.chapter_reads().admit().ok_or(())?;
+    let query = ChapterQuery {
+        host_id: state.host_id().0.clone(),
+        task_id: run.to_owned(),
+        session_id: Some(run.to_owned()),
+        expand: None,
+        completion_only: true,
+    };
+    // The wrapper samples its still-open transcript on a 15-second heartbeat.
+    // A short first turn can finish before its first sample is persisted.
+    let Some(selected) = binding(state, &query).await? else {
+        return Ok(None);
+    };
+    if selected.0.wrapper.as_deref() != Some(run) {
+        return Err(());
+    }
+    let home = state.effective_home_dir();
+    let owned_run = run.to_owned();
+    let Some(file) = crate::blocking::run(move || SourceFile::for_run(&home, &owned_run))
+        .await
+        .map_err(|_| ())?
+    else {
+        return Ok(None);
+    };
+    let path = history::path(&state.database_path().ok_or(())?);
+    let source_path = file.path.to_str().ok_or(())?;
+    let source_hash = format!(
+        "{:x}",
+        Sha256::digest(format!("{}:{}", selected.0.provider, source_path).as_bytes())
+    );
+    let bytes = match completion::verified_bytes(
+        state,
+        &query,
+        &selected,
+        &path,
+        &["--current-completion", "--source-key", &source_hash[..24]],
+    )
+    .await
+    {
+        Ok(bytes) => bytes,
+        Err("source_unavailable") => return Ok(None),
+        Err(_) => return Err(()),
+    };
+    let current: CurrentResult = serde_json::from_slice(&bytes).map_err(|_| ())?;
+    let Some(r) = current.current_completed else {
+        return Ok(None);
+    };
+    if !r.exchange_id.strip_prefix("e_").is_some_and(|id| {
+        id.len() == 24
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    }) || r.ended_at_ms == 0
+        || !vapor_proto::session_approval::valid_checkpoint_witness(&r.source_revision)
+    {
+        return Err(());
+    }
+    let before = file.clone();
+    if !crate::blocking::run(move || SourceFile::observe(&before.path).as_ref() == Some(&before))
+        .await
+        .map_err(|_| ())?
+    {
+        return Err(());
+    }
+    Ok(Some(MissionCompletion {
+        selected,
+        file,
+        path,
+        exchange_id: r.exchange_id,
+        ended_at_ms: r.ended_at_ms,
+        revision: r.source_revision,
+    }))
+}
+
 // spec[impl session.timeline.not-stored]
 pub(super) async fn read(
     State(state): State<DaemonState>,

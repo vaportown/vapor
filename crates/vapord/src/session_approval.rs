@@ -24,6 +24,8 @@ use vapor_proto::{
     session_approval::{Change, Limits, Status, Subject, Synchronize, valid_instance},
 };
 
+mod checkpoint;
+
 const WATCH: Duration = Duration::from_secs(10);
 const FRESH: Duration = Duration::from_secs(30);
 const MAX_LIVE: usize = 512;
@@ -48,6 +50,10 @@ pub(crate) fn routes() -> Router<DaemonState> {
         .route("/session-approval/read", post(read))
         .route("/session-approval/set", post(set))
         .route("/session-approval/sync", post(sync))
+        .route(
+            "/session-approval/mission-checkpoint",
+            post(checkpoint::claim),
+        )
         .layer(DefaultBodyLimit::max(4096))
 }
 
@@ -198,6 +204,23 @@ fn person_setting(
         .ok_or(Error::NOT_FOUND)?
 }
 
+fn peer_pid(state: &DaemonState, id: &str, peer: Option<Peer>) -> Result<u32, Error> {
+    Ok(match peer {
+        Some(Peer::Process(pid)) => pid,
+        Some(Peer::Tcp { server, client }) => {
+            let pid = state
+                .with_approval_task(id, |task| task.pid)
+                .flatten()
+                .ok_or(Error::FORBIDDEN)?;
+            if !vapor_os::peer::owns_loopback_connection(pid, client, server) {
+                return Err(Error::FORBIDDEN);
+            }
+            pid
+        }
+        _ => return Err(Error::FORBIDDEN),
+    })
+}
+
 type Poll = (Status, Option<watch::Receiver<()>>);
 fn synchronize(
     state: &DaemonState,
@@ -208,20 +231,7 @@ fn synchronize(
     let id = state
         .task_id_for_session(&req.session_id)
         .ok_or(Error::NOT_FOUND)?;
-    let caller = match peer {
-        Some(Peer::Process(pid)) => pid,
-        Some(Peer::Tcp { server, client }) => {
-            let pid = state
-                .with_approval_task(&id, |task| task.pid)
-                .flatten()
-                .ok_or(Error::FORBIDDEN)?;
-            if !vapor_os::peer::owns_loopback_connection(pid, client, server) {
-                return Err(Error::FORBIDDEN);
-            }
-            pid
-        }
-        _ => return Err(Error::FORBIDDEN),
-    };
+    let caller = peer_pid(state, &id, peer)?;
     let db = state
         .vapor_store()
         .map_err(|_| Error::SERVICE_UNAVAILABLE)?;
