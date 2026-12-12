@@ -1407,7 +1407,20 @@ mod tests {
             let relay = relay_router(state.clone());
             for message in [&body, &check] {
                 assert_eq!(send_routed(relay.clone(), message, "fixture").await.0, 422);
+                // A receipt cannot silently become a fresh paired dispatch.
+                // Even with no upload slots, reject it before file import.
+                let slots = state.file_upload_slots();
+                let _all = slots
+                    .try_acquire_many(slots.available_permits() as u32)
+                    .unwrap();
+                let mut mixed = message.clone();
+                mixed["capture"] = json!({"kind":"text","data":"YWJj"});
+                for route in [&app, &relay] {
+                    assert_eq!(send_routed(route.clone(), &mixed, "fixture").await.0, 422);
+                }
             }
+            assert!(state.list_tasks().is_empty());
+            assert!(listings.try_recv().is_err());
             assert_eq!(send_routed(app.clone(), &check, "fixture").await.0, 502);
             assert!(openings.try_recv().is_err());
             if list_error == Some("Rex did not answer in time") {
@@ -1421,16 +1434,17 @@ mod tests {
                 send_routed(app.clone(), &body, "fixture"),
             );
             let id = openings.try_recv().expect("Rex opened one pane");
-            for reply in [
-                first,
-                second,
-                send_routed(app.clone(), &check, "fixture").await,
+            for (request, reply) in [
+                (&body, first),
+                (&body, second),
+                (&check, send_routed(app.clone(), &check, "fixture").await),
             ] {
                 if lose_ack {
                     assert_eq!(reply.0, 502);
                     assert!(!reply.1.to_string().contains("private test"));
                 } else {
                     assert_eq!(reply.0, 200, "{reply:?}");
+                    assert_eq!(reply.1["receipt"], request["receipt"]);
                     assert_eq!(reply.1["task"]["id"], id);
                     assert_eq!(reply.1["task"]["rex_block"], "block:1");
                 }
@@ -1461,6 +1475,7 @@ mod tests {
                 let (status, reply) = send_routed(app.clone(), &check, "fixture").await;
                 assert_eq!(status, 200);
                 assert_eq!(reply["task"]["id"], id);
+                assert_eq!(reply["receipt"], check["receipt"]);
                 assert_eq!(reply["task"]["rex_block"], "block:late");
             }
             assert_eq!(send_routed(app, &check, "wrong").await.0, 401);

@@ -42,7 +42,7 @@ pub enum ReceiptAction {
     Check,
 }
 
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DispatchReceipt {
     pub id: DispatchRequestId,
@@ -92,6 +92,19 @@ pub struct RoutedDispatchRequest {
     pub cwd: Option<String>,
     pub host_id: Option<HostId>,
     pub route: DispatchRoute,
+    #[serde(
+        default,
+        deserialize_with = "decode_receipt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub receipt: Option<DispatchReceipt>,
+}
+
+/// A reply names the request and action that produced it. Two separate launches
+/// can have the same host, folder, and prompt. An unkeyed reply retains its shape.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct RoutedDispatchResponse {
+    pub task: crate::TaskRecord,
     #[serde(
         default,
         deserialize_with = "decode_receipt",

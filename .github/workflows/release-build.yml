@@ -109,11 +109,20 @@ jobs:
           mkdir -p dist
           sh scripts/stage-runtime.sh "target/${TARGET}/release" "$STAGE"
           bash scripts/stage-trail.sh "$STAGE" "$TARGET"
+          # The workflow and PR checkout can differ. Use the one helper the checkout
+          # staged against its own target digest. Never pass a wildcard to tar.
+          helpers=("$STAGE"/vapor-trail-*)
+          helper=${helpers[0]##*/}
+          if [[ ${#helpers[@]} -ne 1 || ! "$helper" =~ ^vapor-trail-[0-9]+[.][0-9]+[.][0-9]+$ ||
+                ! -f "${helpers[0]}" || -L "${helpers[0]}" || ! -x "${helpers[0]}" ]]; then
+            echo "Expected one versioned Vapor Trail executable in $STAGE" >&2
+            exit 1
+          fi
           cp LICENSE README.md "$STAGE/"
           git rev-parse HEAD > "$STAGE/SOURCE_COMMIT"
           # Explicit ordering makes vapord the hardlink on both BSD and GNU tar.
           prefix="vapor-${TAG}-${TARGET}"
-          COPYFILE_DISABLE=1 tar -C dist -czf "dist/${ARCHIVE}" "$prefix/vapor" "$prefix/vapord" "$prefix/vapor-plugin-host" "$prefix/vapor-trail-0.6.6" "$prefix/LICENSE" "$prefix/README.md" "$prefix/SOURCE_COMMIT"
+          COPYFILE_DISABLE=1 tar -C dist -czf "dist/${ARCHIVE}" "$prefix/vapor" "$prefix/vapord" "$prefix/vapor-plugin-host" "$prefix/$helper" "$prefix/LICENSE" "$prefix/README.md" "$prefix/SOURCE_COMMIT"
           rm -rf "$STAGE"
 
       - name: Smoke-test the packaged native binaries

@@ -2979,8 +2979,11 @@ fn decode_dispatch_receipt(
     request: &vapor_proto::dispatch::RoutedDispatchRequest,
     body: &[u8],
 ) -> Result<DispatchResponse, String> {
-    let receipt: DispatchResponse =
+    let receipt: vapor_proto::dispatch::RoutedDispatchResponse =
         serde_json::from_slice(body).map_err(|_| "Invalid session start receipt.")?;
+    if receipt.receipt != request.receipt {
+        return Err("The receipt does not match this launch request.".into());
+    }
     if request.host_id.is_some() && receipt.task.host_id != request.host_id {
         return Err("The receipt names a different host.".into());
     }
@@ -2992,7 +2995,7 @@ fn decode_dispatch_receipt(
     {
         return Err("The host could not confirm the original session.".into());
     }
-    Ok(receipt)
+    Ok(DispatchResponse { task: receipt.task })
 }
 
 /// Return a machine-readable refusal only when the host confirms nothing launched.
@@ -3535,6 +3538,7 @@ where
         || raw_req.starts_with(b"POST /v2/field/fuel-marks/")
         || raw_req.starts_with(b"GET /v2/notifications?mailbox_for=mac&")
         || raw_req.starts_with(b"GET /v2/notifications/")
+        || raw_req.starts_with(b"POST /v2/paired-notifications/")
         || raw_req.starts_with(b"POST /v2/notifications/");
     const LIMIT: u64 = 4 * 1024 * 1024;
     let mut raw_resp = Vec::new();
@@ -4207,7 +4211,7 @@ exit 1
             "host_id": "studio", "prompt": "check the guide", "route":{"choice":"auto", "ultra": false},
             "receipt": {"id": "0123456789abcdef0123456789abcdef", "action":"check"}
         })).unwrap();
-        let reply = json!({"task":{
+        let reply = json!({"receipt":request.receipt, "task":{
             "host_id":"studio","id":"test-1","prompt":"check the guide",
             "title":"Test", "provider":"codex", "cwd":"/demo","project":"demo",
             "rex_session":"s","rex_block":"b","state":"working","headline":"",
@@ -4217,6 +4221,24 @@ exit 1
             decode_dispatch_receipt(&request, &serde_json::to_vec(value).unwrap())
         };
         read(&reply).unwrap();
+        let mut stale = reply.clone();
+        stale["receipt"]["id"] = json!("1123456789abcdef0123456789abcdef");
+        assert!(
+            read(&stale).is_err(),
+            "same host and prompt, different request"
+        );
+        stale["receipt"] = reply["receipt"].clone();
+        stale["receipt"]["action"] = json!("start");
+        assert!(read(&stale).is_err(), "start response on a receipt check");
+        stale["receipt"] = json!(null);
+        assert!(read(&stale).is_err());
+        stale.as_object_mut().unwrap().remove("receipt");
+        assert!(read(&stale).is_err());
+        let mut legacy = serde_json::to_value(&request).unwrap();
+        legacy.as_object_mut().unwrap().remove("receipt");
+        let unkeyed = serde_json::from_value(legacy).unwrap();
+        decode_dispatch_receipt(&unkeyed, &serde_json::to_vec(&stale).unwrap()).unwrap();
+        assert!(decode_dispatch_receipt(&unkeyed, &serde_json::to_vec(&reply).unwrap()).is_err());
         for (field, value) in [
             ("id", " "),
             ("prompt", "a different launch"),
@@ -4448,6 +4470,8 @@ exit 1
             ("GET", "/v2/notifications?mailbox_for=mac&limit=32"),
             ("GET", "/v2/notifications/ntf_one"),
             ("POST", "/v2/notifications/ntf_one/answer"),
+            ("POST", "/v2/paired-notifications/prepare"),
+            ("POST", "/v2/paired-notifications/grants"),
         ] {
             let request = build_http_request(&ep, method, path, None, None, None);
             let (stream, mut server) = tokio::io::duplex(64 * 1024);
