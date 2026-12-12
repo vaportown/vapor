@@ -13,6 +13,7 @@ use axum::{
 };
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::value::RawValue;
+use vapor_proto::field_evidence::EvidenceSearch;
 use vapor_proto::field_memory::{MemoryGrant, MemoryRead, MemoryWrite};
 
 pub(crate) fn person_routes() -> Router<DaemonState> {
@@ -20,12 +21,14 @@ pub(crate) fn person_routes() -> Router<DaemonState> {
         .route("/v1/field/memory/grant", post(person))
         .route("/v1/field/memory/revoke", post(person))
         .route("/v1/field/memory/read", post(person))
+        .route("/v1/field/memory/search", post(person))
         .route("/v1/field/memory/write", post(person))
 }
 
 pub(crate) fn pass_routes() -> Router<DaemonState> {
     Router::new()
         .route("/v1/missions/passes/{id}/field/read", post(pass))
+        .route("/v1/missions/passes/{id}/field/search", post(pass))
         .route("/v1/missions/passes/{id}/field/write", post(pass))
         .layer(DefaultBodyLimit::max(32 * 1024))
         .route_layer(middleware::from_fn(private_response))
@@ -58,6 +61,7 @@ enum Operation {
     Revoke(Revoke),
     Write(MemoryWrite),
     Read(MemoryRead),
+    Search(EvidenceSearch),
 }
 
 fn decode<T: DeserializeOwned>(body: &RawValue) -> Result<T, StatusCode> {
@@ -66,6 +70,13 @@ fn decode<T: DeserializeOwned>(body: &RawValue) -> Result<T, StatusCode> {
 
 fn entry(op: &str, body: &RawValue) -> Result<Operation, StatusCode> {
     match op {
+        "search" => {
+            let query: EvidenceSearch = decode(body)?;
+            if !query.valid() {
+                return Err(StatusCode::BAD_REQUEST);
+            }
+            Ok(Operation::Search(query))
+        }
         "read" => decode(body).map(Operation::Read),
         "write" => decode(body).map(Operation::Write),
         _ => Err(StatusCode::NOT_FOUND),
@@ -127,6 +138,14 @@ async fn execute(
                 Ok(
                     Json(db.write_field_memory(host, actor, &w, DaemonState::now_secs, check)?)
                         .into_response(),
+                )
+            }),
+            Operation::Search(q) => state.with_forum_quote_check(|check| {
+                Ok(
+                    match db.search_field_memory(host, actor, &q, DaemonState::now_secs, check)? {
+                        Some(page) => Json(page).into_response(),
+                        None => StatusCode::NOT_FOUND.into_response(),
+                    },
                 )
             }),
             // Serialize the admitted entry while the current registered-value policy is still held.
@@ -302,6 +321,34 @@ mod tests {
         assert_eq!(current.1.unwrap(), "no-store");
         assert_eq!(current.2["body"]["text"], "blue jacket");
         assert_eq!(current.2["producing_pass"], run);
+        let search_route = format!("/v1/missions/passes/{run}/field/search");
+        let mut q = json!({"project":"books","pins":["observation/blue#r1","observation/unknown#r1","claim/other#r1"],"text":"BLUE","purpose":"review"});
+        assert_eq!(
+            post(&relay, &search_route, None, &wrap(&cap, &q)).await.0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            post(&relay, "/v1/field/memory/search", owner, &q.to_string())
+                .await
+                .0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            post(&app, &search_route, None, &wrap("incorrect", &q))
+                .await
+                .0,
+            StatusCode::FORBIDDEN
+        );
+        let page = post(&app, &search_route, None, &wrap(&cap, &q)).await;
+        assert_eq!(page.1.unwrap(), "no-store");
+        assert_eq!(page.2, json!({"rows":[current.2],"next_offset":2}));
+        q["purpose"] = json!("other");
+        assert_eq!(
+            post(&app, &search_route, None, &wrap(&cap, &q)).await.0,
+            StatusCode::NOT_FOUND
+        );
+        q["purpose"] = json!("review");
+
         assert_eq!(
             post(&app, "/v1/field/memory/read", owner, &read.to_string())
                 .await
@@ -315,6 +362,9 @@ mod tests {
                 .2,
             json!({"applied":true})
         );
+        let withdrawal = post(&app, &search_route, None, &wrap(&cap, &q)).await;
+        assert_eq!(withdrawal.0, StatusCode::NOT_FOUND);
+        assert_eq!(withdrawal.2, Value::Null);
         let lost = post(&app, &read_route, None, &wrap(&cap, &for_review)).await;
         assert_eq!(lost.0, StatusCode::NOT_FOUND);
         assert_eq!(lost.2, Value::Null);

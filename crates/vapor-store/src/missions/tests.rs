@@ -1548,7 +1548,63 @@ fn field_memory_is_attributed_limited_and_rechecked_for_each_active_pass() {
     assert!(lookup(Some(&first), &claim_q, 112).is_none());
     assert!(db.revoke_field_memory(HOST, "vapor", &second).unwrap());
     assert!(lookup(Some(&second), &q, 115).is_none());
+    let mut search = vapor_proto::field_evidence::EvidenceSearch {
+        order: Default::default(),
+        project: q.project.clone(),
+        pins: vec![q.reference.clone()],
+        text: None,
+        links_to: None,
+        purpose: q.purpose.clone(),
+        known_through: None,
+        effective_at: None,
+        offset: 0,
+    };
+    let search_at = |run: Option<&str>, query: &_, initial, delivery| {
+        let clock = std::cell::Cell::new(initial);
+        db.search_field_memory(HOST, run, query, || clock.replace(delivery), &allow)
+            .unwrap()
+    };
+    assert_eq!(
+        search_at(Some(&first), &search, 189, 189)
+            .unwrap()
+            .rows
+            .len(),
+        1
+    );
+    assert!(search_at(Some(&first), &search, 189, 190).is_none());
     assert!(lookup(Some(&first), &q, 200).is_none());
+    assert!(search_at(None, &search, 299, 300).is_none());
+    // A nonmatching pin reaching its own retention deadline cannot change a page.
+    search.text = Some("a different result".into());
+    assert!(search_at(None, &search, 299, 300).unwrap().rows.is_empty());
+    search.order = vapor_proto::field_evidence::EvidenceOrder::Relevance;
+    search.text = Some("exercise".into());
+    assert_eq!(
+        search_at(Some(&first), &search, 189, 189)
+            .unwrap()
+            .rows
+            .len(),
+        1
+    );
+    assert!(search_at(Some(&first), &search, 189, 190).is_none());
+    assert!(search_at(None, &search, 299, 300).unwrap().rows.is_empty());
+    // Expiry during final validation must still suppress the ranked row.
+    let ticks = std::cell::RefCell::new([189, 189, 190].into_iter());
+    let result = db
+        .search_field_memory(
+            HOST,
+            Some(&first),
+            &search,
+            || {
+                ticks
+                    .borrow_mut()
+                    .next()
+                    .expect("one observation per handoff stage")
+            },
+            &allow,
+        )
+        .unwrap();
+    assert!(result.is_none());
     assert!(lookup(None, &claim_q, 299).is_some());
     assert!(lookup(None, &claim_q, 300).is_none());
     assert!(lookup(None, &q, 300).is_none());

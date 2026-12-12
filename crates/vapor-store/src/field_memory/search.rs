@@ -1,0 +1,86 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+use super::*;
+use std::cmp::Reverse;
+use vapor_proto::field_evidence::{
+    EvidenceOrder, EvidencePage, EvidenceSearch, MAX_PAGE_BYTES, PAGE_PINS,
+};
+
+impl VaporStore {
+    /// Resolve only the supplied exact pins under one current authority, source and policy snapshot.
+    pub fn search_field_memory(
+        &self,
+        host: &str,
+        run: Option<&str>,
+        query: &EvidenceSearch,
+        clock: impl Fn() -> u64,
+        check: &TextCheck<'_>,
+    ) -> Result<Option<EvidencePage>, String> {
+        if !query.valid() {
+            return Ok(None);
+        }
+        self.field_transaction(host, None, |db| {
+            let now = clock();
+            expire(db, now)?;
+            let scope = query.read(&query.pins[query.offset]);
+            let Some(reader) = Reader::for_disclosure(db, host, &scope, run, now, check)? else {
+                return Ok(None);
+            };
+            let mut page = EvidencePage {
+                rows: Vec::new(),
+                next_offset: query.next_offset(),
+            };
+            let grant_deadline = reader.valid_until.get();
+            let ranked = query.order == EvidenceOrder::Relevance;
+            let pins = if ranked {
+                &query.pins
+            } else {
+                &query.pins[query.offset..query.next_offset().unwrap_or(query.pins.len())]
+            };
+            let mut candidates = Vec::new();
+            for pin in pins {
+                // A missing or unreviewed pin contributes no data, count or deadline to another match.
+                if reader
+                    .grant
+                    .as_ref()
+                    .and_then(|g| g.disclosure.as_ref())
+                    .is_some_and(|d| !d.records.contains(pin))
+                {
+                    continue;
+                }
+                reader.valid_until.set(grant_deadline);
+                let Some(row) = reader.read(&query.read(pin), &mut 0, 0)? else {
+                    continue;
+                };
+                if let Some(strength) = query.match_strength(&row) {
+                    candidates.push((strength, reader.valid_until.get(), row));
+                }
+            }
+            let skip = if ranked {
+                let at = clock();
+                candidates.retain(|(_, deadline, _)| at < *deadline);
+                // The stable sort preserves caller pin order on ties.
+                candidates.sort_by_key(|(strength, _, _)| Reverse(*strength));
+                query.offset
+            } else {
+                0
+            };
+            let mut delivery_deadline = grant_deadline;
+            for (position, (_, deadline, row)) in
+                candidates.into_iter().take(skip + PAGE_PINS).enumerate()
+            {
+                // Earlier results also determine which rows belong to this ranked page.
+                delivery_deadline = delivery_deadline.min(deadline);
+                if position >= skip {
+                    page.rows.push(row);
+                }
+            }
+            let wire = encode(&page)?;
+            if wire.len() > MAX_PAGE_BYTES || !safe(&wire, check)? || clock() >= delivery_deadline {
+                return Ok(None);
+            }
+            Ok(Some(page))
+        })
+    }
+}

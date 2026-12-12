@@ -4,14 +4,17 @@
 use crate::client::{DEFAULT_DAEMON_URL, VaporClient};
 use serde::Deserialize;
 use std::io::Read;
+mod evidence;
+use vapor_proto::field_evidence::{EvidenceSearch, matches_read};
 use vapor_proto::field_memory::{
-    MemoryBody, MemoryEntry, MemoryRead, MemoryWrite, MemoryWriteResult, exact_reference,
+    MemoryEntry, MemoryRead, MemoryWrite, MemoryWriteResult, exact_reference,
 };
 
 const INVALID_REPLY: &str = "Invalid Field response";
 
 enum MemoryRequest {
     Read(MemoryRead),
+    Search(EvidenceSearch),
     Write(MemoryWrite),
     Management,
 }
@@ -19,6 +22,15 @@ enum MemoryRequest {
 impl MemoryRequest {
     fn parse(op: &str, bytes: &[u8]) -> Result<Self, &'static str> {
         match op {
+            "search" => {
+                let search: EvidenceSearch =
+                    serde_json::from_slice(bytes).map_err(|_| "Invalid Field search")?;
+                if search.valid() {
+                    Ok(Self::Search(search))
+                } else {
+                    Err("Invalid Field search")
+                }
+            }
             "read" => serde_json::from_slice(bytes)
                 .map(Self::Read)
                 .map_err(|_| "Invalid Field read"),
@@ -32,6 +44,7 @@ impl MemoryRequest {
 
     fn pass_request(&self) -> Result<(&'static str, serde_json::Value), &'static str> {
         match self {
+            Self::Search(q) => serde_json::to_value(q).map(|v| ("field/search", v)),
             Self::Read(q) => serde_json::to_value(q).map(|v| ("field/read", v)),
             Self::Write(w) => serde_json::to_value(w).map(|v| ("field/write", v)),
             Self::Management => return Err("Only the person manages Field memory grants"),
@@ -39,27 +52,15 @@ impl MemoryRequest {
         .map_err(|_| "Invalid Field request")
     }
 
-    fn checked_reply(&self, bytes: &[u8]) -> Result<String, &'static str> {
+    fn checked_reply(&self, bytes: &[u8], markdown: bool) -> Result<String, &'static str> {
         if bytes.len() > 32 * 1024 {
             return Err(INVALID_REPLY);
         }
         match self {
+            Self::Search(q) => return evidence::reply(q, bytes, markdown),
             Self::Read(q) => {
                 let row: MemoryEntry = serde_json::from_slice(bytes).map_err(|_| INVALID_REPLY)?;
-                let (name, _) = exact_reference(&row.receipt.reference).ok_or(INVALID_REPLY)?;
-                let kind = match &row.body {
-                    MemoryBody::Observation { .. } => name.starts_with("observation/"),
-                    MemoryBody::Claim { .. } => name.starts_with("claim/"),
-                    MemoryBody::Withdraw { .. } => true,
-                };
-                if !kind
-                    || row.project != q.project
-                    || (q.reference != row.receipt.reference && q.reference != name)
-                    || row.receipt.sequence == 0
-                    || q.known_through.is_some_and(|s| row.receipt.sequence > s)
-                    || q.effective_at
-                        .is_some_and(|t| row.effective_at.is_none_or(|e| e > t))
-                {
+                if !matches_read(q, &row) {
                     return Err(INVALID_REPLY);
                 }
                 serde_json::to_string(&row)
@@ -107,7 +108,9 @@ impl MemoryRequest {
 mod selection;
 
 pub(crate) async fn run(args: &[String]) -> Result<i32, String> {
-    let usage = "usage: vapor field {quotes (prepare|save|search|forget) | memory (grant|revoke|write|read) | selection (prepare|confirm|status|cancel)} --stdin";
+    let usage = "usage: vapor field {quotes (prepare|save|search|forget) | memory (grant|revoke|write|read) | selection (prepare|confirm|status|cancel)} --stdin\n       vapor field memory search --stdin [--markdown]";
+    let markdown = matches!(args,[kind,op,flag,format] if kind=="memory" && op=="search" && flag=="--stdin" && format=="--markdown");
+    let args = if markdown { &args[..3] } else { args };
     let [kind, op, input] = args else {
         return Err(usage.into());
     };
@@ -125,12 +128,13 @@ pub(crate) async fn run(args: &[String]) -> Result<i32, String> {
         ("memory", "grant") => ("/v1/field/memory/grant", "Field memory"),
         ("memory", "revoke") => ("/v1/field/memory/revoke", "Field memory"),
         ("memory", "write") => ("/v1/field/memory/write", "Field memory"),
+        ("memory", "search") => ("/v1/field/memory/search", "Field memory"),
         ("memory", "read") => ("/v1/field/memory/read", "Field memory"),
         _ => return Err(usage.into()),
     };
     let in_pass = kind == "memory" && std::env::var_os("VAPOR_TASK_ID").is_some();
     let home = if in_pass {
-        if !matches!(op.as_str(), "read" | "write") {
+        if !matches!(op.as_str(), "read" | "write" | "search") {
             return Err("Only the person manages Field memory grants".into());
         }
         None
@@ -168,7 +172,7 @@ pub(crate) async fn run(args: &[String]) -> Result<i32, String> {
         crate::mission_checkpoint::field(resource, value).await?
     };
     if let Some(memory) = memory {
-        println!("{}", memory.checked_reply(&bytes)?);
+        println!("{}", memory.checked_reply(&bytes, markdown)?);
     } else {
         let answer: serde_json::Value = serde_json::from_slice(&bytes)
             .map_err(|err| format!("Invalid mission answer: {err}"))?;
@@ -184,7 +188,7 @@ mod tests {
 
     fn check(op: &str, req: &Value, reply: &Value) -> Result<String, &'static str> {
         MemoryRequest::parse(op, &serde_json::to_vec(req).unwrap())?
-            .checked_reply(&serde_json::to_vec(reply).unwrap())
+            .checked_reply(&serde_json::to_vec(reply).unwrap(), false)
     }
 
     #[test]
