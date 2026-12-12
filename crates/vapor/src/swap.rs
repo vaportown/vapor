@@ -4437,12 +4437,12 @@ fn allowed_folders_in(provider: ProviderKind, cwd: &str, home: Option<&Path>) ->
     folders
 }
 
-/// Finds the unique root conversation file held open for writing by `pid` or its descendants.
+/// Finds the unique primary conversation file held open for writing by `pid` or its descendants.
 fn child_open_conversation(pid: u32, provider: ProviderKind, cwd: &str) -> Option<PathBuf> {
     let files = vapor_os::process::tree_writable_files(pid)?;
     let expected_claude_slug =
         (provider == ProviderKind::Claude).then(|| claude::slug_for_cwd(cwd));
-    let mut matches: Vec<(SystemTime, PathBuf)> = Vec::new();
+    let mut matches: Vec<PathBuf> = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
 
     for raw in files {
@@ -4493,24 +4493,11 @@ fn child_open_conversation(pid: u32, provider: ProviderKind, cwd: &str) -> Optio
             }
         };
         if keep {
-            let modified = std::fs::metadata(&path)
-                .and_then(|m| m.modified())
-                .unwrap_or(SystemTime::UNIX_EPOCH);
-            matches.push((modified, path));
+            matches.push(path);
         }
     }
 
-    match provider {
-        // A single Codex process can hold both its initial CLI rollout and a sidecar CLI
-        // rollout open after `⌃/`; the most recently modified root rollout owns the latest turn.
-        ProviderKind::Codex => {
-            matches.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-            matches.pop().map(|(_, path)| path)
-        }
-        ProviderKind::Claude | ProviderKind::Antigravity => (matches.len() == 1)
-            .then(|| matches.pop().map(|(_, path)| path))
-            .flatten(),
-    }
+    (matches.len() == 1).then(|| matches.pop()).flatten()
 }
 
 fn parse_provider_failure(provider: ProviderKind, tail: &str) -> Option<TurnFailure> {
@@ -5255,7 +5242,7 @@ fn discover_latest_transcript(
             claude::find_latest_transcript(&dir, cwd).map(|p| p.to_string_lossy().into_owned())
         }
         ProviderKind::Codex => {
-            codex::find_latest_rollout(&dir).map(|p| p.to_string_lossy().into_owned())
+            codex::find_latest_rollout_for_cwd(&dir, cwd).map(|p| p.to_string_lossy().into_owned())
         }
         ProviderKind::Antigravity => None,
     }

@@ -4207,25 +4207,30 @@ mod unix_e2e {
             .join("rollout-2026-12-12T00-00-00-01a26313-a47c-7a50-93bb-82c9e20db3df.jsonl");
         let subagent_rollout = sessions_day
             .join("rollout-2026-12-12T00-00-01-01a2631f-56e2-78d2-8de9-2073c2ff3595.jsonl");
+        let side_chat_rollout = sessions_day
+            .join("rollout-2026-12-12T00-00-02-01a26484-9b99-7120-a110-4b8b517f0001.jsonl");
         let cwd_str = dir.to_string_lossy().into_owned();
 
-        // Launcher spawns a grandchild holding both root and subagent writable rollouts open,
-        // while drawing an unfamiliar screen that `vapor-vt` classifies as `Unknown`.
+        // Launcher spawns a grandchild holding primary, spawned subagent, and `tui_side_chat`
+        // writable rollouts open, while drawing an unfamiliar screen classified as `Unknown`.
         let child_client = dir.join("mock_codex_child.sh");
         write_executable_script(
             &child_client,
             &format!(
                 "#!/bin/sh\n\
-                 exec 3>>'{root}' 4>>'{sub}'\n\
+                 exec 3>>'{root}' 4>>'{sub}' 5>>'{side}'\n\
                  now=$({STAMP})\n\
-                 printf '{{\"timestamp\":\"%s\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"01a26313-a47c-7a50-93bb-82c9e20db3df\",\"cwd\":\"{cwd}\",\"source\":\"cli\",\"model_provider\":\"openai\"}}}}\\n' \"$now\" >&3\n\
+                 printf '{{\"timestamp\":\"%s\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"01a26313-a47c-7a50-93bb-82c9e20db3df\",\"cwd\":\"{cwd}\",\"source\":\"cli\",\"thread_source\":\"user\",\"model_provider\":\"openai\"}}}}\\n' \"$now\" >&3\n\
                  printf '{{\"timestamp\":\"%s\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"verify release budgets\"}}]}}}}\\n' \"$now\" >&3\n\
                  printf '{{\"timestamp\":\"%s\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"task_complete\",\"last_agent_message\":null,\"error\":{{\"message\":\"You hit your usage limit.\",\"codex_error_info\":\"usage_limit_exceeded\"}}}}}}\\n' \"$now\" >&3\n\
-                 printf '{{\"timestamp\":\"%s\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"01a2631f-56e2-78d2-8de9-2073c2ff3595\",\"cwd\":\"{cwd}\",\"source\":{{\"subagent\":{{\"thread_spawn\":{{\"parent_thread_id\":\"01a26313-a47c-7a50-93bb-82c9e20db3df\"}}}}}},\"model_provider\":\"openai\"}}}}\\n' \"$now\" >&4\n\
+                 printf '{{\"timestamp\":\"%s\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"01a2631f-56e2-78d2-8de9-2073c2ff3595\",\"cwd\":\"{cwd}\",\"source\":{{\"subagent\":{{\"thread_spawn\":{{\"parent_thread_id\":\"01a26313-a47c-7a50-93bb-82c9e20db3df\"}}}}}},\"thread_source\":\"subagent\",\"model_provider\":\"openai\"}}}}\\n' \"$now\" >&4\n\
+                 printf '{{\"timestamp\":\"%s\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"01a26484-9b99-7120-a110-4b8b517f0001\",\"cwd\":\"{cwd}\",\"source\":\"cli\",\"thread_source\":\"tui_side_chat\",\"forked_from_id\":\"01a26313-a47c-7a50-93bb-82c9e20db3df\",\"model_provider\":\"openai\"}}}}\\n' \"$now\" >&5\n\
+                 printf '{{\"timestamp\":\"%s\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"side chat must not be handed off\"}}]}}}}\\n' \"$now\" >&5\n\
                  printf 'Unrecognized future split UI :: quota exhausted\\r\\n[pane-left] :: [pane-right]\\r\\n'\n\
                  sleep 2\n",
                 root = root_rollout.display(),
                 sub = subagent_rollout.display(),
+                side = side_chat_rollout.display(),
                 cwd = cwd_str,
             ),
         );
@@ -4293,6 +4298,10 @@ mod unix_e2e {
         assert!(
             handoff_json.contains("verify release budgets"),
             "managed Codex rollout turns should be staged into handoff JSON: {handoff_json}"
+        );
+        assert!(
+            !handoff_json.contains("side chat must not be handed off"),
+            "tui_side_chat rollout turns must not be handed off: {handoff_json}"
         );
         assert!(
             handoff_json.contains("staged-transcripts"),
