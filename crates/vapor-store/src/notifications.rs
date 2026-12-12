@@ -501,6 +501,10 @@ pub struct ListQuery {
     /// Resolved records too, newest first.
     pub all: bool,
     pub session: Option<String>,
+    /// Page only unresolved requests with a mailbox answer available to this Mac.
+    pub mac_mailbox: bool,
+    /// The last notification on the preceding page, in opened-descending, ID-ascending order.
+    pub before: Option<String>,
     pub limit: usize,
 }
 
@@ -789,7 +793,22 @@ impl VaporStore {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let mut clauses = Vec::new();
         let mut params = Vec::new();
-        if !query.all {
+        if query.mac_mailbox {
+            clauses.push("state <> 'resolved' AND kind = 'needs_you' AND json_extract(request, '$.answer_path') = 'mailbox'".to_owned());
+            // Content::check admits known action IDs only. Open and view are navigation.
+            clauses.push("EXISTS (SELECT 1 FROM json_each(request, '$.actions') a
+                WHERE json_extract(a.value, '$.id') NOT IN ('open','view')
+                AND (coalesce(json_array_length(a.value,'$.surfaces'),0) = 0
+                     OR EXISTS (SELECT 1 FROM json_each(a.value, '$.surfaces') s WHERE s.value = 'mac')))".to_owned());
+            if let Some(before) = &query.before {
+                params.push(SqlVal::from(before.as_str()));
+                clauses.push(
+                    "(opened < (SELECT opened FROM notifications WHERE id=?1)
+                    OR (opened = (SELECT opened FROM notifications WHERE id=?1) AND id > ?1))"
+                        .to_owned(),
+                );
+            }
+        } else if !query.all {
             clauses.push("state <> 'resolved'".to_owned());
         }
         if let Some(session) = &query.session {
@@ -801,13 +820,18 @@ impl VaporStore {
         } else {
             format!("WHERE {}", clauses.join(" AND "))
         };
+        let order = if query.mac_mailbox {
+            "opened DESC, id"
+        } else {
+            "state = 'resolved', opened DESC, id"
+        };
         params.push(int(query.limit.clamp(1, 1000) as u64));
         guard
             .conn
             .query(
                 &format!(
                     "SELECT {COLUMNS} FROM notifications {filter} \
-                     ORDER BY state = 'resolved', opened DESC, id LIMIT ?{}",
+                     ORDER BY {order} LIMIT ?{}",
                     params.len()
                 ),
                 &params,

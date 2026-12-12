@@ -7,6 +7,8 @@
 //!
 //! The daemon checks every request and answers in JSON; the CLI builds one request,
 //! prints the answer, and leaves the checking to the daemon.
+mod form;
+
 use crate::VaporClient;
 use crate::trigger_cli::{answer, request_id, terminal_safe, write_token};
 use serde_json::{Value, json};
@@ -17,6 +19,7 @@ const HELP: &str = "Read and act on what needs you on this host.
   vapor notification ls [--all] [--session <session>] [--limit <n>]
   vapor notification show <id>
   vapor notification status
+  vapor notification form (list | show ID | answer ID) --stdin
   vapor notification ack <id>
   vapor notification snooze <id> --for <seconds | 10m | 2h | 1d>
   vapor notification answer <id> (--choose <option>... | --reply <text> | --action <id>) [--seen <updated>]
@@ -494,6 +497,9 @@ fn ask_exit(settled: &Value) -> i32 {
 
 /// Runs `vapor notification ...` and returns the exit code.
 pub async fn run(args: &[String]) -> Result<i32, String> {
+    if args.first().is_some_and(|name| name == "form") {
+        return form::run(&args[1..]).await;
+    }
     execute(notification(args)?).await
 }
 

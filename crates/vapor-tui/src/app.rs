@@ -59,6 +59,8 @@ pub enum TuiAction {
 #[derive(Debug, Clone)]
 pub struct TuiState {
     pub snapshot: PoolSnapshot,
+    pub(crate) keep_awake: Option<crate::keep_awake::Status>,
+    pub(crate) keep_awake_request: Option<bool>,
     pub workspace: WorkspaceTab,
     pub editor: InputMode,
     pub draft: String,
@@ -118,6 +120,8 @@ impl TuiState {
     ) -> Self {
         Self {
             snapshot,
+            keep_awake: None,
+            keep_awake_request: None,
             workspace: WorkspaceTab::Pool,
             editor: InputMode::Normal,
             draft: String::new(),
@@ -407,6 +411,14 @@ impl TuiState {
             if open.key(key) {
                 self.workflows = None;
             }
+            return None;
+        }
+        if self.editor == InputMode::Normal
+            && key == KeyCode::F(12)
+            && modifiers.is_empty()
+            && let Some(status) = self.keep_awake
+        {
+            self.keep_awake_request = status.next();
             return None;
         }
         if self.editor == InputMode::Normal

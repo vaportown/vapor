@@ -48,6 +48,7 @@ pub(crate) fn routes(local: bool) -> Router<DaemonState> {
         .route("/v1/missions/{id}/passes", get(passes));
     if local {
         routes
+            .merge(crate::field_memory::pass_routes())
             .route("/v1/missions/runs/{id}/checkpoint", post(checkpoint))
             .route("/v1/missions/runs/{id}/context", post(context))
             .route("/v1/missions/runs/{id}/question", post(ask))
@@ -348,7 +349,11 @@ struct ContextBody {
     pid: u32,
 }
 
-fn authorize(state: &DaemonState, id: &str, token: &str) -> Result<StoredMissionRun, ApiError> {
+pub(crate) fn authorize(
+    state: &DaemonState,
+    id: &str,
+    token: &str,
+) -> Result<StoredMissionRun, ApiError> {
     let local = mission_receipts::capability(&state.effective_home_dir(), id)
         .map_err(|_| failure(StatusCode::FORBIDDEN, "invalid Mission pass capability"))?;
     if !crate::http::constant_time_eq(local.as_bytes(), token.as_bytes()) {

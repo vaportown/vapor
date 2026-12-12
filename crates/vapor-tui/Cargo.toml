@@ -3,6 +3,8 @@ name = "vapor-tui"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+homepage.workspace = true
+repository.workspace = true
 
 [dependencies]
 vapor-app-core.workspace = true
