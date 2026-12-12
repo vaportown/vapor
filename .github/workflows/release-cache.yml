@@ -42,7 +42,7 @@ jobs:
             os: ubuntu-24.04-arm
             musl: true
           - target: aarch64-apple-darwin
-            os: macos-latest
+            os: macos-latest # cost-lint: native-surface
             musl: false
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
@@ -83,7 +83,7 @@ jobs:
   warm-apple-framework:
     name: Warm Apple XCFramework cache
     if: github.ref == 'refs/heads/main'
-    runs-on: macos-latest
+    runs-on: macos-latest # cost-lint: native-surface
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
@@ -126,3 +126,43 @@ jobs:
         if: steps.lookup.outputs.cache-hit != 'true'
         run: |
           VAPOR_UNIFFI_BINDGEN="$HOME/.cache/vapor-uniffi-0.33.0/bin/uniffi-bindgen" bash scripts/package-app-core-xcframework.sh "$RUNNER_TEMP/apple-dist"
+
+  warm-windows:
+    name: Warm Windows qualification cache
+    if: github.ref == 'refs/heads/main'
+    runs-on: windows-2025 # cost-lint: native-surface
+    timeout-minutes: 25
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+
+      - name: Check for an existing Windows cache entry
+        id: lookup
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: windows-host
+          lookup-only: true
+          save-if: false
+
+      - name: Restore fallback cache and save updated Windows dependencies
+        if: steps.lookup.outputs.cache-hit != 'true'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: windows-host
+
+      - name: Compile Windows qualification dependency graph
+        if: steps.lookup.outputs.cache-hit != 'true'
+        run: |
+          cargo test --locked --no-run -p vapor-core -p vapor-proto --lib
+          cargo test --locked --no-run -p vapor-providers --test onboarding --test private_login
+          cargo test --locked --no-run -p vapor-tui --test session_journey
+          cargo build --locked -p vapor-os --example qualify_keep_awake
+          cargo test --locked --no-run -p vapor-os --features host-health --lib
+          cargo build --locked -p vapor -p vapord --bins --example qualify_session_reader
