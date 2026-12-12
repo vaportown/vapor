@@ -13,13 +13,18 @@ import time
 from pathlib import Path
 
 
-STORE = Path(__file__).resolve().parents[1] / "crates" / "vapor-store"
+CRATES = Path(__file__).resolve().parents[1] / "crates"
+STORE = CRATES / "vapor-store"
+QUEUED = (CRATES / "vapor-core", CRATES / "vapor-providers")
+PTY = "e2e_pty_rotation"
 
 
-def run(command, *, cwd=None):
+def run(command, *, cwd=None, label=None):
     binaries = []
-    current = "vapor-store unit tests" if cwd == STORE else None
+    current = label
     mark = time.monotonic()
+    if label:
+        print(f"     Running {label} ({command[0]})", flush=True)
     with subprocess.Popen(
         command, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT
     ) as process:
@@ -40,33 +45,57 @@ def run(command, *, cwd=None):
     return code, binaries
 
 
+def warm_binary(candidates, kind):
+    if len(candidates) != 1:
+        return None
+    record = candidates[0]
+    if record["target"]["kind"] != [kind] or not record["profile"]["test"]:
+        return None
+    return record.get("executable")
+
+
 def run_suites(cargo, targets):
-    integrations = {r["target"]["name"] for r in targets if r["target"]["kind"] == ["test"]}
-    pty = "e2e_pty_rotation"
-    integrations.remove(pty)
+    tests = [r for r in targets if r["target"]["kind"] == ["test"]]
+    integrations = {r["target"]["name"] for r in tests} - {PTY}
+    pty = [r for r in tests if r["target"]["name"] == PTY]
     units = cargo + ["--lib", "--bins", "--examples", "--benches"]
-    # The integration group finishes several seconds before the unit group.
-    # Give it the store library from the same warm build. Building the package
-    # separately would select different dependency features. Keep Cargo in
-    # charge of the whole package if it gains another non-integration target.
-    store = [r for r in targets if r["target"]["kind"] != ["test"]
-             and Path(r["manifest_path"]).resolve().parent == STORE]
-    split = len(store) == 1 and store[0]["target"]["kind"] == ["lib"] and store[0]["profile"]["test"]
-    if split:
-        units += ["--exclude", "vapor-store"]
+    # Use the warm workspace binaries. Building each package separately
+    # would change the dependency features and add compilation to the timer.
+    libraries = {}
+    for crate in (STORE, *QUEUED):
+        # Excluding a package here also excludes its binaries, examples, and
+        # benches. Leave the package with Cargo if any appear.
+        candidates = [
+            r for r in targets if r["target"]["kind"] != ["test"]
+            and Path(r["manifest_path"]).resolve().parent == crate
+        ]
+        if executable := warm_binary(candidates, "lib"):
+            libraries[crate] = executable
+            units += ["--exclude", crate.name]
+
+    def run_library(crate):
+        return run([libraries[crate], "--quiet"], cwd=crate, label=f"{crate.name} unit tests")
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-        unit_run = pool.submit(run, units + ["--", "--quiet"])
+        jobs = [pool.submit(run, units + ["--", "--quiet"])]
         results = []
         # Start the store before the daemon tests reach their write-heavy phase.
-        if split:
-            results.append(run([store[0]["executable"], "--quiet"], cwd=STORE))
+        if STORE in libraries:
+            results.append(run_library(STORE))
         if integrations:
             selectors = [arg for name in sorted(integrations) for arg in ("--test", name)]
-            results.append(run(cargo + selectors + ["--", "--quiet"]))
-        results.append(unit_run.result())
-    # The PTY mocks need their own settle windows inside the same timer.
-    results.append(run(cargo + ["--test", pty, "--", "--quiet"]))
+            jobs.append(pool.submit(run, cargo + selectors + ["--", "--quiet"]))
+        # Whichever Cargo group finishes first can pick up the next library.
+        jobs.extend(pool.submit(run_library, crate) for crate in QUEUED if crate in libraries)
+        results.extend(job.result() for job in jobs)
+    # Run the PTY mocks alone, inside the timer. This test reads its Cargo
+    # paths at compile time. Keep Cargo in charge of any other target.
+    binary = warm_binary(pty, "test")
+    directory = CRATES / "vapor"
+    if binary and Path(pty[0]["manifest_path"]).resolve().parent == directory:
+        results.append(run([binary, "--quiet"], cwd=directory, label=f"tests/{PTY}.rs"))
+    else:
+        results.append(run(cargo + ["--test", PTY, "--", "--quiet"]))
     return results
 
 
