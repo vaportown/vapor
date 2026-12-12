@@ -186,12 +186,24 @@ TMP_META="$(mktemp -d)"
 trap 'rm -rf "$TMP_META"' EXIT
 
 tlc() { # module config
+    local meta rc=0
+    meta="$(mktemp -d "$TMP_META/meta.XXXXXX")" || return 1
     (
-        cd "$SCRIPT_DIR"
-        java -XX:+UseParallelGC -cp "$JAR_PATH" tlc2.TLC \
-            -deadlock -workers "${TLA_WORKERS:-auto}" -cleanup -noGenerateSpecTE -metadir "$TMP_META/$2" \
+        cd "$SCRIPT_DIR" &&
+        java -XX:+UseParallelGC ${TLA_JVM_FLAGS:-} -cp "$JAR_PATH" tlc2.TLC \
+            -deadlock -workers "${TLA_WORKERS:-auto}" -cleanup -noGenerateSpecTE -metadir "$meta/states" \
             -config "$2" "$1"
-    )
+    ) || rc=$?
+    rm -rf "$meta"
+    return "$rc"
+}
+
+tla_parallel_workers() {
+    local cpus
+    cpus="$(getconf _NPROCESSORS_ONLN 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 2)"
+    if [[ "$cpus" -gt 4 ]]; then cpus=4; fi
+    if [[ "$cpus" -lt 1 ]]; then cpus=1; fi
+    echo "$cpus"
 }
 
 # File retention cases are small enough to run in groups on one runner.
@@ -352,34 +364,39 @@ FAIL=(
 )
 
 expect_fail() {
-    local module="$1" config="$2" property="$3" pattern="$4"
+    local module="$1" config="$2" property="$3" pattern="$4" out
     echo "==> Expecting $config to violate $property..."
-    out="$TMP_META/$config.out"
+    out="$(mktemp "$TMP_META/out.XXXXXX")" || return 1
     if tlc "$module" "$config" >"$out" 2>&1; then
         cat "$out"
+        rm -f "$out"
         echo "$config passed, but it must violate $property." >&2
-        exit 1
+        return 1
     fi
     if ! grep -Eq "(Invariant|property) $property is violated" "$out"; then
         cat "$out"
+        rm -f "$out"
         echo "$config failed, but not by violating $property." >&2
-        exit 1
+        return 1
     fi
     # The pattern is matched against the output with whitespace runs
     # folded to one space, since TLC prints a record over several lines.
     if [[ -n "$pattern" ]] && ! tr -s ' \n\t' '   ' <"$out" | grep -Eq "$pattern"; then
         cat "$out"
+        rm -f "$out"
         echo "$config violated $property, but its counterexample does not match: $pattern" >&2
-        exit 1
+        return 1
     fi
     grep -E "^State [0-9]+: <" "$out" | sed 's/ line [0-9].*//' | sed 's/^/    /' || true
+    rm -f "$out"
+    return 0
 }
 
 check_file_case() {
     local entry="$1" module config property pattern
     if [[ "$entry" == *"|"* ]]; then
         IFS='|' read -r module config property pattern <<<"$entry"
-        TLA_WORKERS=1 expect_fail "$module" "$config" "$property" "$pattern"
+        TLA_WORKERS=1 TLA_JVM_FLAGS="-XX:TieredStopAtLevel=1" expect_fail "$module" "$config" "$property" "$pattern"
     else
         read -r module config <<<"$entry"
         TLA_WORKERS=1 tlc "$module" "$config"
@@ -389,19 +406,59 @@ check_file_case() {
 # Each process uses its own TLC working folder. Collect every result so one
 # bad configuration cannot mask a second failure or leave a checker running.
 check_files() {
-    local i j failed=0
-    local pids=() logs=()
-    for ((i=0; i<${#FILE_CASES[@]}; i++)); do
-        logs+=("$TMP_META/files-$i.log")
-        check_file_case "${FILE_CASES[$i]}" >"$TMP_META/files-$i.log" 2>&1 &
-        pids+=("$!")
-        if [[ ${#pids[@]} -eq 3 || $((i+1)) -eq ${#FILE_CASES[@]} ]]; then
-            for ((j=0; j<${#pids[@]}; j++)); do
-                if ! wait "${pids[$j]}"; then failed=1; fi
-                cat "${logs[$j]}"
+    local total="${#FILE_CASES[@]}" workers w i pid failed=0
+    workers="$(tla_parallel_workers)"
+    if [[ "$workers" -gt "$total" ]]; then workers="$total"; fi
+    local pids=()
+    for ((w=0; w<workers; w++)); do
+        (
+            set +e
+            rc=0
+            for ((i=w; i<total; i+=workers)); do
+                check_file_case "${FILE_CASES[$i]}" >"$TMP_META/files-$i.log" 2>&1 || rc=1
             done
-            pids=() logs=()
-        fi
+            exit "$rc"
+        ) &
+        pids+=("$!")
+    done
+    for pid in "${pids[@]}"; do
+        if ! wait "$pid"; then failed=1; fi
+    done
+    for ((i=0; i<total; i++)); do
+        cat "$TMP_META/files-$i.log"
+        rm -f "$TMP_META/files-$i.log"
+    done
+    return "$failed"
+}
+
+run_fail_entry() {
+    local entry="$1" module config property pattern
+    IFS='|' read -r module config property pattern <<<"$entry"
+    TLA_WORKERS=1 TLA_JVM_FLAGS="-XX:TieredStopAtLevel=1" expect_fail "$module" "$config" "$property" "$pattern"
+}
+
+run_fail_cases() {
+    local total="${#FAIL[@]}" workers w i pid failed=0
+    workers="$(tla_parallel_workers)"
+    if [[ "$workers" -gt "$total" ]]; then workers="$total"; fi
+    local pids=()
+    for ((w=0; w<workers; w++)); do
+        (
+            set +e
+            rc=0
+            for ((i=w; i<total; i+=workers)); do
+                run_fail_entry "${FAIL[$i]}" >"$TMP_META/fail-$i.log" 2>&1 || rc=1
+            done
+            exit "$rc"
+        ) &
+        pids+=("$!")
+    done
+    for pid in "${pids[@]}"; do
+        if ! wait "$pid"; then failed=1; fi
+    done
+    for ((i=0; i<total; i++)); do
+        cat "$TMP_META/fail-$i.log"
+        rm -f "$TMP_META/fail-$i.log"
     done
     return "$failed"
 }
@@ -441,10 +498,7 @@ if [[ "$TLA_SET" != main-mission ]]; then
         tlc "$module" "$config"
     done
 
-    for entry in "${FAIL[@]}"; do
-        IFS='|' read -r module config property pattern <<<"$entry"
-        expect_fail "$module" "$config" "$property" "$pattern"
-    done
+    run_fail_cases
 fi
 
 if [[ "$TLA_SET" == main-sync ]]; then
@@ -455,35 +509,78 @@ fi
 # The mission actor's models. Each liar configuration breaks one rule on
 # purpose, and TLC must report the named invariant violated.
 run_model() {
-    local module="$1" cfg="$2"
+    local module="$1" cfg="$2" meta rc=0
+    meta="$(mktemp -d "$TMP_META/meta.XXXXXX")" || return 1
     echo "==> Running TLC on $module.tla with $cfg..."
     (
-        cd "$SCRIPT_DIR"
+        cd "$SCRIPT_DIR" &&
         java -XX:+UseParallelGC -cp "$JAR_PATH" tlc2.TLC \
-            -deadlock -workers "${TLA_WORKERS:-auto}" -noGenerateSpecTE -metadir "$TMP_META/$cfg" \
+            -deadlock -workers "${TLA_WORKERS:-auto}" -noGenerateSpecTE -metadir "$meta/states" \
             -config "$cfg" "$module.tla"
-    )
+    ) || rc=$?
+    rm -rf "$meta"
+    return "$rc"
 }
 
+MISSION_VIOLATIONS=()
+
 expect_violation() {
-    local module="$1" cfg="$2" invariant="$3"
-    local out="$TMP_META/$cfg.log"
+    MISSION_VIOLATIONS+=("$1|$2|$3")
+}
+
+run_violation_entry() {
+    local entry="$1" module cfg invariant meta out
+    IFS='|' read -r module cfg invariant <<<"$entry"
+    meta="$(mktemp -d "$TMP_META/meta.XXXXXX")" || return 1
+    out="$(mktemp "$TMP_META/out.XXXXXX")" || { rm -rf "$meta"; return 1; }
     echo "==> Running TLC on $module.tla with $cfg (must fail $invariant)..."
     if (
-        cd "$SCRIPT_DIR"
-        java -XX:+UseParallelGC -cp "$JAR_PATH" tlc2.TLC \
-            -deadlock -workers "${TLA_WORKERS:-auto}" -noGenerateSpecTE -metadir "$TMP_META/$cfg" \
+        cd "$SCRIPT_DIR" &&
+        java -XX:+UseParallelGC -XX:TieredStopAtLevel=1 -cp "$JAR_PATH" tlc2.TLC \
+            -deadlock -workers 1 -noGenerateSpecTE -metadir "$meta/states" \
             -config "$cfg" "$module.tla"
     ) >"$out" 2>&1; then
+        cat "$out" >&2
+        rm -rf "$meta" "$out"
         echo "The liar configuration $cfg passed: $invariant cannot fail." >&2
-        exit 1
+        return 1
     fi
     if ! grep -q "Invariant $invariant is violated" "$out"; then
         cat "$out" >&2
+        rm -rf "$meta" "$out"
         echo "The liar configuration $cfg failed for another reason." >&2
-        exit 1
+        return 1
     fi
+    rm -rf "$meta" "$out"
     echo "==> $cfg fails $invariant, as it must."
+    return 0
+}
+
+flush_mission_violations() {
+    local total="${#MISSION_VIOLATIONS[@]}" workers w i pid failed=0
+    if [[ "$total" -eq 0 ]]; then return 0; fi
+    workers="$(tla_parallel_workers)"
+    if [[ "$workers" -gt "$total" ]]; then workers="$total"; fi
+    local pids=()
+    for ((w=0; w<workers; w++)); do
+        (
+            set +e
+            rc=0
+            for ((i=w; i<total; i+=workers)); do
+                run_violation_entry "${MISSION_VIOLATIONS[$i]}" >"$TMP_META/mission-$i.log" 2>&1 || rc=1
+            done
+            exit "$rc"
+        ) &
+        pids+=("$!")
+    done
+    for pid in "${pids[@]}"; do
+        if ! wait "$pid"; then failed=1; fi
+    done
+    for ((i=0; i<total; i++)); do
+        cat "$TMP_META/mission-$i.log"
+        rm -f "$TMP_META/mission-$i.log"
+    done
+    return "$failed"
 }
 
 run_model MissionActorStep MissionActorStep.cfg
@@ -690,5 +787,7 @@ expect_violation MissionLateBatch MissionLateBatchWitnessForkListed.cfg WitnessF
 expect_violation MissionLateBatch MissionLateBatchWitnessUpdateAfterMark.cfg WitnessUpdateAfterMark
 expect_violation MissionLateBatch MissionLateBatchWitnessChildRestarted.cfg WitnessChildRestarted
 expect_violation MissionLateBatch MissionLateBatchWitnessNotice.cfg WitnessNotice
+
+flush_mission_violations
 
 echo "==> All TLA+ checks and trace validations passed."
