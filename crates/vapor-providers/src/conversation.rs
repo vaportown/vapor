@@ -116,25 +116,11 @@ fn is_codex_subagent_record(record: &serde_json::Value) -> bool {
         })
 }
 
-/// Whether `path` is a top-level Codex rollout (`session_meta` first record, not a subagent).
+/// Whether `path` is a top-level Codex rollout (`session_meta` first record, not a subagent)
+/// started in `cwd`.
 #[must_use]
-pub fn is_root_codex_rollout(path: &Path) -> bool {
-    let Ok(file) = fs::File::open(path) else {
-        return false;
-    };
-    let mut first = String::new();
-    if BufReader::new(file)
-        .take(256 * 1024)
-        .read_line(&mut first)
-        .is_err()
-    {
-        return false;
-    }
-    let Ok(record) = serde_json::from_str::<serde_json::Value>(first.trim()) else {
-        return false;
-    };
-    record.get("type").and_then(serde_json::Value::as_str) == Some("session_meta")
-        && !is_codex_subagent_record(&record)
+pub fn is_root_codex_rollout_for_cwd(path: &Path, cwd: &str) -> bool {
+    root_rollout_cwd(path).is_some_and(|dir| same_folder(&dir, cwd))
 }
 
 /// Whether a Codex `.jsonl` rollout has a `session_meta` marking it as a spawned subagent.

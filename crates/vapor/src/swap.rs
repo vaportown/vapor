@@ -29,7 +29,7 @@ use vapor_proto::{
     SessionActivity, SessionDeliveryState, SessionId, SwapEpoch,
 };
 use vapor_providers::claude_auth::StatusLogin;
-use vapor_providers::conversation::{is_root_codex_rollout, session_conversation};
+use vapor_providers::conversation::{is_root_codex_rollout_for_cwd, session_conversation};
 use vapor_providers::interrupted::{
     ContinuationPolicy, DEFAULT_TAIL_BYTES, FailureKind, TurnFailure, antigravity_turn_failure,
     claude_turn_failure, codex_turn_failure, read_tail,
@@ -316,6 +316,7 @@ impl TurnKeys {
                         }
                         self.drafted = false;
                     }
+                    0x03 | 0x15 if !self.in_paste => self.drafted = false,
                     0x20..=0x7e | 0x80..=0xff | b'\t' => self.drafted = true,
                     _ => {}
                 },
@@ -2228,8 +2229,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let mut handoff_receipts: Vec<HandoffReceipt> = Vec::new();
         let mut last_osc_status: Option<ProgramStatus> = None;
         let mut suppressed_limit_epoch: Option<u64> = None;
-        let mut handled_transcript_limit: Option<(String, u64)> = None;
+        let mut parked_transcript_failure: Option<String> = None;
+        let mut consumed_transcript_failures: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
         let mut reset_tried_epoch: Option<u64> = None;
+        let mut reset_tried_transcript_id: Option<String> = None;
         let mut limit = LimitLatch::default();
         // When no harness could take over, how long the session waits at its limit.
         let mut park: Option<Park> = None;
@@ -2256,8 +2260,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let mut continuation =
             Continuation::new(self.config.auto_continue, unix_ms(active.started_at))
                 .with_timing(self.config.continue_policy, self.config.pace);
-        let mut failures =
-            FailureReader::new(&active, &self.config.cwd, self.config.pace.idle_settle);
+        let mut failures = FailureReader::new(&active, &self.config.cwd);
         let inbox_link = self
             .inbox
             .as_ref()
@@ -2408,7 +2411,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         last_work_input = before_display;
                         limit_input = None;
                         park = None;
-                        handled_transcript_limit = None;
+                        parked_transcript_failure = None;
+                        router.forget_draft();
                     }
                     let limit_reason = is_limit_state(cls);
                     if limit_reason.is_some() {
@@ -2426,7 +2430,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     {
                         self.emit_event(PoolEvent::ApprovalUpdated(record));
                     }
-                    router.set_at_limit(limit_reason.is_some());
+                    router.set_at_limit(
+                        limit_reason.is_some()
+                            || (limit.walked && parked_transcript_failure.is_some()),
+                    );
                     match limit.read(cls, router.enters() + active.enters_written.get()) {
                         LimitHold::Release => {
                             if tracker.hold_kind() == Some(AttentionKind::Limit) {
@@ -2522,14 +2529,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 park = None;
                 limit = LimitLatch::default();
                 suppressed_limit_epoch = None;
-                handled_transcript_limit = None;
-            }
-            let current_enters = router.enters() + active.enters_written.get();
-            if handled_transcript_limit
-                .as_ref()
-                .is_some_and(|(_, enters_at)| *enters_at != current_enters)
-            {
-                handled_transcript_limit = None;
+                parked_transcript_failure = None;
             }
             // Walks the pool when the screen shows a limit, or when the client's own
             // structured rollout/transcript recorded an unresolved usage limit after settling
@@ -2549,19 +2549,17 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 && view.account_copy.is_none()
                 && view.approval.is_none()
                 && !shows_draft(to_vt_provider(active.provider), &active.screen)
-                && !router.has_draft()
+                && (view.at_empty_prompt || !router.has_draft())
                 && router
                     .since_last_typed()
                     .is_none_or(|ago| ago >= self.config.pace.idle_settle)
             {
-                failures.read().filter(|failure| {
-                    failure.kind == FailureKind::UsageLimit
-                        && (failure.at_ms == 0
-                            || failure.at_ms.saturating_add(2_000) >= unix_ms(active.started_at))
-                        && handled_transcript_limit
-                            .as_ref()
-                            .is_none_or(|(id, _)| id != &failure.id)
-                })
+                failures
+                    .read_fresh_usage_limit(active.last_output)
+                    .filter(|failure| {
+                        !consumed_transcript_failures.contains(&failure.id)
+                            && parked_transcript_failure.as_deref() != Some(failure.id.as_str())
+                    })
             } else {
                 None
             };
@@ -2588,12 +2586,20 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     .usage
                     .as_ref()
                     .is_some_and(|u| u.earned_reset_available);
+                let claim_untried = match &transcript_failure_id {
+                    Some(fid) => reset_tried_transcript_id.as_deref() != Some(fid.as_str()),
+                    None => reset_tried_epoch != Some(screen_epoch),
+                };
                 if active.provider == ProviderKind::Codex
                     && (earned_reset_hint || self.on_claim_reset.is_some())
-                    && reset_tried_epoch != Some(screen_epoch)
+                    && claim_untried
                     && let Some(cb) = &self.on_claim_reset
                 {
-                    reset_tried_epoch = Some(screen_epoch);
+                    if let Some(fid) = &transcript_failure_id {
+                        reset_tried_transcript_id = Some(fid.clone());
+                    } else {
+                        reset_tried_epoch = Some(screen_epoch);
+                    }
                     let resp = cb(&active.account);
                     if let Some(notice) = resp
                         .as_ref()
@@ -2629,6 +2635,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             resolved_by_reset: true,
                         });
                         suppressed_limit_epoch = Some(screen_epoch);
+                        if let Some(fid) = transcript_failure_id {
+                            consumed_transcript_failures.insert(fid);
+                        }
                         router.forget_draft();
                         limit.set_redeemed(router.enters() + active.enters_written.get());
                         continue;
@@ -2652,9 +2661,18 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     &mut last_osc_status,
                 )?;
 
+                let active_conversation = failures.active_path().or_else(|| {
+                    active.child.process_id().and_then(|pid| {
+                        child_open_conversation(pid, active.provider, &self.config.cwd)
+                    })
+                });
+                let source_watermark = active_conversation
+                    .as_deref()
+                    .and_then(|path| stage::capture_watermark(path).ok());
+
                 let (effects, _trace) = rotation.step(RotationInput::LimitDetected {
                     now_secs: now_secs(),
-                    watermark: None,
+                    watermark: source_watermark,
                     reason: reason.to_string(),
                 });
 
@@ -2664,11 +2682,6 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 router.forget_draft();
                 let enters_before = router.enters() + active.enters_written.get();
                 let input_before_walk = router.input_generation();
-                let active_conversation = failures.active_path().or_else(|| {
-                    active.child.process_id().and_then(|pid| {
-                        child_open_conversation(pid, active.provider, &self.config.cwd)
-                    })
-                });
                 let swapped = self.drive_rotation_effects(
                     effects,
                     &mut rotation,
@@ -2678,8 +2691,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     &mut last_osc_status,
                     &mut handoff_receipts,
                     &router,
-                    transcript_failure_id.is_some(),
+                    transcript_failure_id.as_deref(),
                     active_conversation.as_deref(),
+                    &mut failures,
                 )?;
 
                 heartbeat.follow(
@@ -2687,6 +2701,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     active.trail_source.clone(),
                 );
                 if swapped {
+                    if let Some(fid) = transcript_failure_id {
+                        consumed_transcript_failures.insert(fid);
+                    }
                     // A verdict for the old PTY cannot answer a prompt in its replacement.
                     if let Some(record) = approver.client_exited(now_secs(), LastScreen::Unread) {
                         self.emit_event(PoolEvent::ApprovalUpdated(record));
@@ -2699,15 +2716,15 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     limit_input = None;
                     last_work_input = input_before_walk;
                     suppressed_limit_epoch = None;
-                    handled_transcript_limit = None;
+                    parked_transcript_failure = None;
                     reset_tried_epoch = None;
+                    reset_tried_transcript_id = None;
                     limit = LimitLatch::default();
                     // A new client is on screen; it was admitted before the swap.
                     answerer = FolderAnswerer::finished(Instant::now());
                     continuation.client_replaced(unix_ms(active.started_at));
                     inbox.client_replaced();
-                    failures =
-                        FailureReader::new(&active, &self.config.cwd, self.config.pace.idle_settle);
+                    failures = FailureReader::new(&active, &self.config.cwd);
                     tracker = StatusTracker::new(
                         self.config.session_id.clone(),
                         Instant::now(),
@@ -2717,14 +2734,17 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 } else {
                     suppressed_limit_epoch = Some(active.screen.screen_epoch());
                     if let Some(fid) = &transcript_failure_id {
-                        handled_transcript_limit = Some((fid.clone(), enters_before));
+                        parked_transcript_failure = Some(fid.clone());
                     }
                     limit.set_walked(enters_before);
                     // The rotation may have taken in more of the client's output
                     // while it waited: a turn that began meanwhile ends the latch.
                     view = ScreenView::read(&active);
+                    if at_work(view.classification) {
+                        parked_transcript_failure = None;
+                    }
                     let still_at_limit = is_limit_state(view.classification).is_some()
-                        || (transcript_failure_id.is_some() && !at_work(view.classification));
+                        || parked_transcript_failure.is_some();
                     router.set_at_limit(still_at_limit);
                     let _ = limit.read(
                         view.classification,
@@ -3019,11 +3039,15 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     at_empty_prompt: seen.at_empty_prompt && !inbox.typing(),
                     ..seen
                 };
-                continuation.tick(seen, &active.modes, &mut || failures.read())
+                continuation.tick(seen, &active.modes, &mut || {
+                    failures.read(active.last_output)
+                })
             };
             match next_action {
                 ContinueAction::Type(bytes) => {
-                    let _ = active.send_turn(&bytes);
+                    if let Ok(true) = active.send_turn(&bytes) {
+                        router.forget_draft();
+                    }
                 }
                 ContinueAction::GaveUp(summary) => tracker.set_hold(Some(Status::needs_you(
                     AttentionKind::Error,
@@ -3088,7 +3112,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 inbox.verify_selection_recipient(child, active.provider, &active.account.id.0);
                 match inbox.tick(inbox_seen, &active.modes, &mut draft_shown) {
                     InboxAction::Type(bytes) => match active.send_turn(&bytes) {
-                        Ok(true) => {}
+                        Ok(true) => router.forget_draft(),
                         Ok(false) => inbox.withheld(),
                         Err(_) => inbox.write_failed(),
                     },
@@ -3150,7 +3174,6 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 title,
             });
         }
-        let last_active_conversation = failures.active_path();
         drop(inbox);
         drop(heartbeat);
 
@@ -3176,11 +3199,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         );
 
         let duration_secs = started_instant.elapsed().as_secs();
-        let transcript_path = last_active_conversation
-            .map(|p| p.to_string_lossy().into_owned())
-            .or_else(|| {
-                discover_latest_transcript(&active.account, active.provider, &self.config.cwd)
-            });
+        let transcript_path =
+            discover_latest_transcript(&active.account, active.provider, &self.config.cwd);
         self.emit_event(PoolEvent::SessionEnded {
             session_id: self.config.session_id.clone(),
             account_id: active.account.id.clone(),
@@ -3211,8 +3231,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         last_osc_status: &mut Option<ProgramStatus>,
         handoff_receipts: &mut Vec<HandoffReceipt>,
         router: &InputRouter,
-        transcript_limit_active: bool,
+        transcript_failure_id: Option<&str>,
         active_conversation: Option<&Path>,
+        failures: &mut FailureReader,
     ) -> Result<bool, String> {
         let mut queue: VecDeque<RotationEffect> = initial_effects.into();
         let mut swapped = false;
@@ -3429,10 +3450,23 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         }
                     }
 
-                    let still_limited =
-                        is_limit_state(classify(to_vt_provider(active.provider), &active.screen))
-                            .is_some()
-                            || (transcript_limit_active && !active.eof_seen);
+                    let check_view = ScreenView::read(active);
+                    let screen_still_limited = is_limit_state(check_view.classification).is_some();
+                    let transcript_still_limited =
+                        transcript_failure_id.is_some_and(|expected_id| {
+                            !active.eof_seen
+                                && active.screen.frame_complete()
+                                && !at_work(check_view.classification)
+                                && check_view.folder_question.is_none()
+                                && check_view.account_copy.is_none()
+                                && check_view.approval.is_none()
+                                && !shows_draft(to_vt_provider(active.provider), &active.screen)
+                                && (check_view.at_empty_prompt || !router.has_draft())
+                                && failures
+                                    .read_fresh_usage_limit(active.last_output)
+                                    .is_some_and(|failure| failure.id == expected_id)
+                        });
+                    let still_limited = screen_still_limited || transcript_still_limited;
                     let transcript_advanced = rotation
                         .watermark()
                         .map(|wm| !stage::watermark_unchanged(wm).unwrap_or(true))
@@ -4430,7 +4464,7 @@ fn child_open_conversation(pid: u32, provider: ProviderKind, cwd: &str) -> Optio
                     && path
                         .ancestors()
                         .any(|dir| dir.file_name().and_then(|n| n.to_str()) == Some("sessions"))
-                    && is_root_codex_rollout(&path)
+                    && is_root_codex_rollout_for_cwd(&path, cwd)
             }
             ProviderKind::Claude => {
                 let slug = expected_claude_slug.as_deref().unwrap_or_default();
@@ -4479,6 +4513,14 @@ fn child_open_conversation(pid: u32, provider: ProviderKind, cwd: &str) -> Optio
     }
 }
 
+fn parse_provider_failure(provider: ProviderKind, tail: &str) -> Option<TurnFailure> {
+    match provider {
+        ProviderKind::Claude => claude_turn_failure(tail),
+        ProviderKind::Codex => codex_turn_failure(tail),
+        ProviderKind::Antigravity => antigravity_turn_failure(tail),
+    }
+}
+
 /// Reads the latest failed turn from the conversation the active client is writing.
 struct FailureReader {
     provider: ProviderKind,
@@ -4486,24 +4528,50 @@ struct FailureReader {
     config_dir: Option<PathBuf>,
     cwd: String,
     started_at: SystemTime,
-    probe_interval: Duration,
-    last_probe: Option<Instant>,
+    probed_output: Option<Instant>,
     tree_path: Option<PathBuf>,
+    /// Pre-existing file length and trailing failure id recorded when resuming or opening an
+    /// existing conversation, so a failure from an earlier harness or run never re-triggers.
+    baseline_len: Option<u64>,
+    baseline_failure_id: Option<String>,
     /// The file last parsed, its size and time, and what it held.
     last: Option<(PathBuf, u64, SystemTime, Option<TurnFailure>)>,
 }
 
 impl FailureReader {
-    fn new(pty: &LivePty, cwd: &str, idle_settle: Duration) -> Self {
+    fn new(pty: &LivePty, cwd: &str) -> Self {
+        let config_dir = provider_config_dir(&pty.account, pty.provider);
+        let initial_file = config_dir.as_deref().and_then(|dir| {
+            if pty.provider == ProviderKind::Claude
+                && let Some(id) = pty.resumed.as_deref()
+            {
+                let path = claude::conversation_path(dir, cwd, id);
+                if path.is_file() {
+                    return Some(path);
+                }
+            }
+            session_conversation(pty.provider, dir, cwd, pty.started_at)
+        });
+        let (baseline_len, baseline_failure_id) = initial_file
+            .and_then(|path| {
+                let len = std::fs::metadata(&path).ok()?.len();
+                let failure_id = read_tail(&path, DEFAULT_TAIL_BYTES)
+                    .ok()
+                    .and_then(|tail| parse_provider_failure(pty.provider, &tail))
+                    .map(|f| f.id);
+                Some((Some(len), failure_id))
+            })
+            .unwrap_or((None, None));
         Self {
             provider: pty.provider,
             child_pid: pty.child.process_id(),
-            config_dir: provider_config_dir(&pty.account, pty.provider),
+            config_dir,
             cwd: cwd.to_string(),
             started_at: pty.started_at,
-            probe_interval: idle_settle.max(Duration::from_millis(50)),
-            last_probe: None,
+            probed_output: None,
             tree_path: None,
+            baseline_len,
+            baseline_failure_id,
             last: None,
         }
     }
@@ -4516,7 +4584,7 @@ impl FailureReader {
             .filter(|path| path.is_file())
     }
 
-    fn resolve_path(&mut self) -> Option<PathBuf> {
+    fn resolve_path(&mut self, last_output: Instant) -> Option<PathBuf> {
         if let Some(config_dir) = self.config_dir.as_deref()
             && let Some(path) =
                 session_conversation(self.provider, config_dir, &self.cwd, self.started_at)
@@ -4524,36 +4592,51 @@ impl FailureReader {
             return Some(path);
         }
         let pid = self.child_pid?;
-        let now = Instant::now();
-        if self
-            .last_probe
-            .is_none_or(|at| now.duration_since(at) >= self.probe_interval)
-        {
-            self.last_probe = Some(now);
+        if self.probed_output != Some(last_output) {
+            self.probed_output = Some(last_output);
             self.tree_path = child_open_conversation(pid, self.provider, &self.cwd);
         }
         self.tree_path.clone().filter(|path| path.is_file())
     }
 
-    fn read(&mut self) -> Option<TurnFailure> {
-        let path = self.resolve_path()?;
+    fn read_with_len(&mut self, last_output: Instant) -> Option<(TurnFailure, u64)> {
+        let path = self.resolve_path(last_output)?;
         let meta = std::fs::metadata(&path).ok()?;
+        let len = meta.len();
         let modified = meta.modified().ok()?;
-        if let Some((last_path, len, at, failure)) = &self.last
+        if let Some((last_path, last_len, at, failure)) = &self.last
             && *last_path == path
-            && *len == meta.len()
+            && *last_len == len
             && *at == modified
         {
-            return failure.clone();
+            return failure.clone().map(|f| (f, len));
         }
         let tail = read_tail(&path, DEFAULT_TAIL_BYTES).ok()?;
-        let failure = match self.provider {
-            ProviderKind::Claude => claude_turn_failure(&tail),
-            ProviderKind::Codex => codex_turn_failure(&tail),
-            ProviderKind::Antigravity => antigravity_turn_failure(&tail),
+        let failure = parse_provider_failure(self.provider, &tail);
+        self.last = Some((path, len, modified, failure.clone()));
+        failure.map(|f| (f, len))
+    }
+
+    fn read(&mut self, last_output: Instant) -> Option<TurnFailure> {
+        self.read_with_len(last_output).map(|(failure, _)| failure)
+    }
+
+    /// Reads an unresolved [`FailureKind::UsageLimit`] produced during this launch, excluding
+    /// any failure already present in a resumed or copied conversation before this launch.
+    fn read_fresh_usage_limit(&mut self, last_output: Instant) -> Option<TurnFailure> {
+        let (failure, len) = self.read_with_len(last_output)?;
+        if failure.kind != FailureKind::UsageLimit {
+            return None;
+        }
+        if self.baseline_failure_id.as_deref() == Some(failure.id.as_str()) {
+            return None;
+        }
+        let fresh = if failure.at_ms > 0 {
+            failure.at_ms >= unix_ms(self.started_at)
+        } else {
+            self.baseline_len.is_none() && len > 0
         };
-        self.last = Some((path, meta.len(), modified, failure.clone()));
-        failure
+        fresh.then_some(failure)
     }
 }
 
@@ -7591,8 +7674,74 @@ esac
         assert!(!router.has_draft(), "navigation keys draft nothing");
         router.forward(b"draft text");
         assert!(router.has_draft(), "printable input sets draft guard");
+        router.forward(b"\x03");
+        assert!(!router.has_draft(), "Ctrl+C clears draft guard");
+        router.forward(b"draft again");
+        assert!(router.has_draft());
+        router.forward(b"\x15");
+        assert!(!router.has_draft(), "Ctrl+U clears draft guard");
+        router.forward(b"final draft");
+        assert!(router.has_draft());
         router.forward(b"\r");
         assert!(!router.has_draft(), "submitting clears draft guard");
+
+        // Pre-existing UsageLimit at the tail of a resumed conversation is ignored at launch,
+        // while a newer UsageLimit written after launch is reported.
+        let sessions = dir.join("sessions/2026/12/12");
+        fs::create_dir_all(&sessions).unwrap();
+        let rollout =
+            sessions.join("rollout-2026-12-12T00-00-00-01a26313-a47c-7a50-93bb-82c9e20db3df.jsonl");
+        let cwd_str = dir.to_string_lossy().into_owned();
+        fs::write(
+            &rollout,
+            format!(
+                "{{\"timestamp\":\"2026-12-12T01:00:00.000Z\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"01a26313-a47c-7a50-93bb-82c9e20db3df\",\"cwd\":\"{cwd_str}\",\"source\":\"cli\"}}}}\n\
+                 {{\"timestamp\":\"2026-12-12T01:00:05.000Z\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"task_complete\",\"last_agent_message\":null,\"error\":{{\"message\":\"limit\",\"codex_error_info\":\"usage_limit_exceeded\"}}}}}}\n"
+            ),
+        )
+        .unwrap();
+        let initial_tail = read_tail(&rollout, DEFAULT_TAIL_BYTES).unwrap();
+        let initial_failure = parse_provider_failure(ProviderKind::Codex, &initial_tail).unwrap();
+        let started_after = UNIX_EPOCH + Duration::from_millis(initial_failure.at_ms + 1_000);
+        let mut reader = FailureReader {
+            provider: ProviderKind::Codex,
+            child_pid: None,
+            config_dir: Some(dir.clone()),
+            cwd: cwd_str.clone(),
+            started_at: started_after,
+            probed_output: None,
+            tree_path: None,
+            baseline_len: Some(fs::metadata(&rollout).unwrap().len()),
+            baseline_failure_id: Some(initial_failure.id.clone()),
+            last: None,
+        };
+        // Set mtime >= started_after so `session_conversation` finds the resumed rollout.
+        let file = fs::File::options().write(true).open(&rollout).unwrap();
+        file.set_modified(started_after).unwrap();
+        drop(file);
+        assert_eq!(
+            reader.read_fresh_usage_limit(Instant::now()),
+            None,
+            "pre-existing UsageLimit from before launch must not trigger rotation"
+        );
+
+        // Append a new turn and a new UsageLimit stamped after `started_after`.
+        let mut append = fs::OpenOptions::new().append(true).open(&rollout).unwrap();
+        writeln!(
+            append,
+            "{{\"timestamp\":\"2026-12-12T01:00:10.000Z\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"task_started\"}}}}\n\
+             {{\"timestamp\":\"2026-12-12T01:00:12.000Z\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"task_complete\",\"last_agent_message\":null,\"error\":{{\"message\":\"limit\",\"codex_error_info\":\"usage_limit_exceeded\"}}}}}}"
+        )
+        .unwrap();
+        append
+            .set_modified(started_after + Duration::from_secs(5))
+            .unwrap();
+        drop(append);
+        let fresh = reader
+            .read_fresh_usage_limit(Instant::now())
+            .expect("fresh UsageLimit after launch must be reported");
+        assert_ne!(fresh.id, initial_failure.id);
+        assert_eq!(fresh.kind, FailureKind::UsageLimit);
         let _ = fs::remove_dir_all(dir);
     }
 }

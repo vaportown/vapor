@@ -328,13 +328,16 @@ pub fn tree_writable_files(root_pid: u32) -> Option<Vec<std::path::PathBuf>> {
                 let Some(value) = flags.lines().find_map(|s| s.strip_prefix("flags:")) else {
                     continue;
                 };
-                let Ok(bits) = u32::from_str_radix(value.trim(), 8) else {
+                let Ok(bits) = u64::from_str_radix(value.trim(), 8) else {
                     continue;
                 };
                 if bits & 3 == 0 {
                     continue;
                 }
-                if let Ok(target) = std::fs::read_link(entry.path()) {
+                if let Ok(target) = std::fs::read_link(entry.path())
+                    && target.is_absolute()
+                    && !target.to_string_lossy().ends_with(" (deleted)")
+                {
                     out.push(target);
                 }
             }
@@ -361,11 +364,15 @@ pub fn tree_writable_files(root_pid: u32) -> Option<Vec<std::path::PathBuf>> {
         for field in out.stdout.split(|&b| b == 0) {
             let field = field.strip_prefix(b"\n").unwrap_or(field);
             match field.first() {
-                Some(b'f') => write = false,
+                Some(b'p' | b'f') => write = false,
                 Some(b'a') => write = matches!(&field[1..], b"w" | b"u"),
-                Some(b'n') if write => result.push(std::path::PathBuf::from(
-                    std::ffi::OsStr::from_bytes(&field[1..]),
-                )),
+                Some(b'n') if write => {
+                    let candidate =
+                        std::path::PathBuf::from(std::ffi::OsStr::from_bytes(&field[1..]));
+                    if candidate.is_absolute() {
+                        result.push(candidate);
+                    }
+                }
                 _ => {}
             }
         }

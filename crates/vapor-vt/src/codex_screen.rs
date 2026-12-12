@@ -605,23 +605,24 @@ fn limit_advice(lines: &[String]) -> bool {
     false
 }
 
-/// Splits `line` at an interior `│` divider located at character column `char_col` or
-/// display width `disp_col`.
-fn split_at_divider(line: &str, char_col: usize, disp_col: usize) -> Option<(&str, &str)> {
+/// Splits `line` at an interior `│` divider located at character column `col` or display
+/// width `col`, tolerating rows drawn either sequentially or via `CSI row;col H` across wide
+/// glyphs.
+fn split_at_divider(line: &str, col: usize) -> Option<(&str, &str)> {
     if line.starts_with('│') {
         return None;
     }
     let mut chars = 0usize;
     let mut width = 0usize;
     for (byte_idx, ch) in line.char_indices() {
-        if ch == '│' && (chars == char_col || width == disp_col) {
+        if ch == '│' && (chars == col || width == col) {
             let left = line[..byte_idx].trim_end();
             let right = line[byte_idx + ch.len_utf8()..].trim_end();
             return Some((left, right));
         }
         chars += 1;
         width += display_width(ch);
-        if chars > char_col && width > disp_col {
+        if chars > col && width > col {
             break;
         }
     }
@@ -629,47 +630,80 @@ fn split_at_divider(line: &str, char_col: usize, disp_col: usize) -> Option<(&st
 }
 
 /// Projects Codex's side-by-side agent split (`⌃/ for side`) into its left (Main) and right
-/// (side thread) panes when a full-height interior `│` column divides every row up to the
-/// bottom of the screen.
+/// (side thread) panes when a contiguous bottom-anchored `│` column divides at least the
+/// bottom viewport (`>= 4` rows ending at `last`), including under `--no-alt-screen` where
+/// earlier shell output sits above the inline TUI viewport.
 fn split_side_panes(lines: &[String]) -> Option<(Vec<String>, Vec<String>)> {
+    const MIN_SPLIT_ROWS: usize = 4;
     let last = lines.iter().rposition(|l| !is_blank(l))?;
-    if last < 2 || lines[last].starts_with('│') {
+    if last + 1 < MIN_SPLIT_ROWS || lines[last].starts_with('│') {
         return None;
     }
     let mut candidates = Vec::new();
-    let mut chars = 0usize;
     let mut width = 0usize;
-    for (_, ch) in lines[last].char_indices() {
-        if ch == '│' && chars >= 8 {
-            candidates.push((chars, width));
-        }
-        chars += 1;
-        width += display_width(ch);
-    }
-    for (char_col, disp_col) in candidates {
-        let mut left = Vec::with_capacity(last + 1);
-        let mut right = Vec::with_capacity(last + 1);
-        let mut all_split = true;
-        for row in &lines[..=last] {
-            if let Some((l, r)) = split_at_divider(row, char_col, disp_col) {
-                left.push(l.to_string());
-                right.push(r.to_string());
-            } else {
-                all_split = false;
-                break;
+    for (chars, ch) in lines[last].chars().enumerate() {
+        if ch == '│' {
+            if chars >= 8 && !candidates.contains(&chars) {
+                candidates.push(chars);
+            }
+            if width >= 8 && !candidates.contains(&width) {
+                candidates.push(width);
             }
         }
-        if all_split {
+        width += display_width(ch);
+    }
+    for col in candidates {
+        let mut start = last + 1;
+        while start > 0 && split_at_divider(&lines[start - 1], col).is_some() {
+            start -= 1;
+        }
+        let span = last + 1 - start;
+        if span < MIN_SPLIT_ROWS {
+            continue;
+        }
+        let mut left = Vec::with_capacity(span);
+        let mut right = Vec::with_capacity(span);
+        for row in &lines[start..=last] {
+            let (l, r) = split_at_divider(row, col)?;
+            left.push(l.to_string());
+            right.push(r.to_string());
+        }
+        // At least one side must hold a Codex editor with its model footer (or a limit
+        // picker/suggestion) so a table printed in a shell never masquerades as a split TUI.
+        let has_codex_pane = editor(&left).is_some_and(|e| e.model_footer)
+            || editor(&right).is_some_and(|e| e.model_footer)
+            || workspace_limit_picker(&left)
+            || workspace_limit_picker(&right)
+            || limit_advice(&left)
+            || limit_advice(&right);
+        if has_codex_pane {
             return Some((left, right));
         }
     }
     None
 }
 
-/// Whether the right-hand side pane holds keyboard focus (`»` on the right while Main shows `›`).
-fn side_holds_focus(left: &[String], right: &[String]) -> bool {
-    editor(left).is_some_and(|l| left[l.row].starts_with('›'))
-        && editor(right).is_some_and(|r| right[r.row].starts_with('»'))
+/// Whether Main (the left pane) positively holds keyboard focus rather than the side pane.
+fn main_holds_focus(left: &[String], right: &[String]) -> bool {
+    let Some(l_ed) = editor(left) else {
+        return false;
+    };
+    let l_line = &left[l_ed.row];
+    let r_line = editor(right).map(|r_ed| right[r_ed.row].as_str());
+    if l_line.starts_with('»') {
+        return !r_line.is_some_and(|r| r.starts_with('»'));
+    }
+    // When neither pane uses `»`, require Main to show its full placeholder while the side
+    // pane shows only an unfocused bare `›` mark.
+    if r_line.is_some_and(|r| r.starts_with('»')) {
+        return false;
+    }
+    let l_rest = l_line.strip_prefix(PROMPTS).unwrap_or("").trim();
+    let r_rest = r_line
+        .and_then(|r| r.strip_prefix(PROMPTS))
+        .unwrap_or("")
+        .trim();
+    !l_rest.is_empty() && r_rest.is_empty()
 }
 
 /// Reads the bottom of a single Codex pane.
@@ -724,8 +758,9 @@ pub(crate) fn read(lines: &[String]) -> Reading {
                 return Reading::UsageLimit;
             }
             if l_read == Reading::Idle
-                && !side_holds_focus(&left, &right)
-                && (r_read == Reading::Idle || editor(&right).is_some_and(|e| e.empty))
+                && main_holds_focus(&left, &right)
+                && (r_read == Reading::Idle
+                    || editor(&right).is_some_and(|e| e.empty && !dialog_above(&right, e.row)))
             {
                 return Reading::Idle;
             }
@@ -1339,5 +1374,54 @@ mod tests {
         let split_with_draft = join_side_by_side(&left_limited, &right_draft, 96);
         assert!(shows_draft(&split_with_draft));
         assert_eq!(read(&split_with_draft), Reading::Unknown);
+
+        // Under `--no-alt-screen`, unsplit shell output above the inline split viewport neither
+        // hides `UsageLimit` nor poisons `shows_draft`.
+        let mut inline_viewport = vec![
+            "$ vapor codex --no-alt-screen".to_string(),
+            "Launching inline viewport...".to_string(),
+            String::new(),
+        ];
+        inline_viewport.extend(split_main_focused.clone());
+        assert_eq!(read(&inline_viewport), Reading::UsageLimit);
+        assert!(!shows_draft(&inline_viewport));
+
+        // When both panes draw `›`, focus cannot be assumed on Main if the right pane shows
+        // a placeholder (`› Ask a follow-up question`), and a dialog in the right pane also
+        // withholds `Idle`.
+        let left_chevron_only = [
+            "• All checks pass.",
+            "›",
+            "",
+            "  GPT-6.2-Astra ultra · ~/src/vapor",
+        ];
+        let right_chevron_placeholder = [
+            "  Worked for 5s",
+            "› Ask a follow-up question",
+            "",
+            "  GPT-6.2-Astra ultra · ~/src/vapor · Side",
+        ];
+        assert_eq!(
+            read(&join_side_by_side(
+                &left_chevron_only,
+                &right_chevron_placeholder,
+                60
+            )),
+            Reading::Unknown
+        );
+
+        let right_with_dialog = [
+            "Approve command?",
+            "› 1. Yes",
+            "  2. No",
+            "›",
+            "",
+            "  GPT-6.2-Astra ultra · ~/src/vapor · Side",
+            "",
+        ];
+        assert_eq!(
+            read(&join_side_by_side(&left_idle, &right_with_dialog, 72)),
+            Reading::Unknown
+        );
     }
 }

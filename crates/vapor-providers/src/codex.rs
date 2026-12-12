@@ -261,20 +261,17 @@ fn walk_rollouts(
         }
 
         let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-        let update = |slot: &mut Option<(SystemTime, PathBuf)>| {
-            let is_newer = match slot {
-                None => true,
-                Some((best_time, best_path)) => {
-                    modified > *best_time || (modified == *best_time && path > *best_path)
-                }
-            };
-            if is_newer {
-                *slot = Some((modified, path.clone()));
+        let is_newer_than = |slot: &Option<(SystemTime, PathBuf)>| match slot {
+            None => true,
+            Some((best_time, best_path)) => {
+                modified > *best_time || (modified == *best_time && &path > best_path)
             }
         };
-        update(best_any);
-        if !crate::conversation::is_subagent_codex_rollout(&path) {
-            update(best_root);
+        if is_newer_than(best_any) {
+            *best_any = Some((modified, path.clone()));
+        }
+        if is_newer_than(best_root) && !crate::conversation::is_subagent_codex_rollout(&path) {
+            *best_root = Some((modified, path));
         }
     }
 }
@@ -299,7 +296,7 @@ pub fn build_handoff_with_rollout(
     let mut recent_turns = Vec::new();
 
     let resolved_rollout = explicit_rollout
-        .filter(|path| path.is_file())
+        .filter(|path| fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_file()))
         .map(Path::to_path_buf)
         .or_else(|| {
             source_account
@@ -309,10 +306,24 @@ pub fn build_handoff_with_rollout(
                 .and_then(|codex_home| find_latest_rollout(Path::new(codex_home)))
         });
 
+    let owner_home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_default();
+    let source_is_managed = source_account
+        .id
+        .0
+        .starts_with(crate::managed_codex::PREFIX)
+        || resolved_rollout
+            .as_deref()
+            .is_some_and(|p| crate::managed_codex::owns_profile(&owner_home, p));
+
     if let Some(src_rollout) = resolved_rollout {
-        let wm = capture_watermark(&src_rollout)
-            .map_err(|err| format!("failed to capture Codex rollout watermark: {err}"))?;
-        watermark = Some(wm);
+        // Never persist private Diocles profile paths inside the on-disk handoff JSON.
+        if !source_is_managed {
+            let wm = capture_watermark(&src_rollout)
+                .map_err(|err| format!("failed to capture Codex rollout watermark: {err}"))?;
+            watermark = Some(wm);
+        }
 
         if let Ok(raw) = fs::read_to_string(&src_rollout) {
             recent_turns = extract_public_turns(&raw, MAX_RECENT_TURNS);
@@ -603,6 +614,37 @@ mod tests {
             .as_deref()
             .expect("staged rollout path for Codex target");
         assert_eq!(fs::read_to_string(staged).unwrap(), rollout_body);
+
+        // Managed Codex source seat without `config_dir`: stages public turns and rollout copy
+        // without persisting the private profile path in `watermark`.
+        let managed_src = account_for(
+            ProviderKind::Codex,
+            &format!("codex:managed:{}", "1".repeat(64)),
+            None,
+        );
+        let managed_bundle = build_handoff_with_rollout(
+            &SessionId("sess-managed".to_string()),
+            "/Users/dev/src/vapor",
+            &managed_src,
+            &codex_dst,
+            "usage limit hit",
+            &handoff_dir,
+            Some(&rollout_path),
+        )
+        .unwrap();
+        assert_eq!(managed_bundle.recent_turns.len(), 2);
+        assert!(managed_bundle.staged_transcript_path.is_some());
+        assert!(
+            managed_bundle.watermark.is_none(),
+            "managed seat handoff JSON must not persist private profile watermark path"
+        );
+        let persisted =
+            fs::read_to_string(handoff_json_path(&handoff_dir, &managed_bundle.handoff_id))
+                .unwrap();
+        assert!(
+            !persisted.contains(&rollout_dir.to_string_lossy().into_owned()),
+            "handoff JSON leaked source profile directory: {persisted}"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
