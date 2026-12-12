@@ -388,7 +388,7 @@ Prompts, terminal output, file paths, repository, host, and branch names, comman
 | Method | Location | What it verifies |
 | --- | --- | --- |
 | **TLA+** | [`specs/`](specs/README.md) | Protocol safety invariants (`InPlaceRotation.tla`, `NoStaleOriginalStop`, `PoolLease.tla`, `NoDoubleLease`) and JSONL trace validation |
-| **Lean 4** | `proofs/` | Formal Lean 4 proofs of pool ranking total order, 5-hour window demotion, frontier cap, and lease conservation |
+| **Lean 4** | `proofs/` | Formal Lean 4 proofs of six-field pool ranking, 5-hour demotion, frontier caps, and lease conservation, paired with an axiom audit and differential oracle |
 | **Kani** | `crates/vapor-vt/` | Bounded memory, index, and panic freedom on untrusted ANSI/VT grid and scrollback streams |
 | **DST** | `crates/vapor-sim/` | Seeded deterministic simulation across flaky CLIs, network partitions, and concurrent rotation races |
 | **PBT** | `proptest` | Property-based testing on rotation state transitions, arbitrary ANSI byte chunking, and transcript parsers |
