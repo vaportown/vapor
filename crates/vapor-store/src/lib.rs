@@ -54,7 +54,7 @@ pub mod triggers;
 pub mod vectors;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -84,15 +84,7 @@ pub use scrub::{
 use sqlite_ffi::{SqlVal, SqliteConn};
 pub use vectors::embed_text_256d;
 
-/// Default database path relative to `$HOME`: `~/.local/share/vapor/vapor.db`.
-#[must_use]
-pub fn default_vapor_db_path(home_dir: &Path) -> PathBuf {
-    home_dir
-        .join(".local")
-        .join("share")
-        .join("vapor")
-        .join("vapor.db")
-}
+pub use vapor_os::paths::default_vapor_db_path;
 
 /// Content-addressed binary blob loaded from `_vapor_blobs`.
 #[derive(Debug, Clone, PartialEq, Eq)]
