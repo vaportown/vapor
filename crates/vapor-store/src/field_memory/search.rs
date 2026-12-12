@@ -2,7 +2,10 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 use super::*;
-use vapor_proto::field_evidence::{EvidencePage, EvidenceSearch, MAX_PAGE_BYTES, PAGE_PINS};
+use std::cmp::Reverse;
+use vapor_proto::field_evidence::{
+    EvidenceOrder, EvidencePage, EvidenceSearch, MAX_PAGE_BYTES, PAGE_PINS,
+};
 
 impl VaporStore {
     /// Resolve only the supplied exact pins under one current authority, source and policy snapshot.
@@ -29,8 +32,14 @@ impl VaporStore {
                 next_offset: query.next_offset(),
             };
             let grant_deadline = reader.valid_until.get();
-            let mut delivery_deadline = grant_deadline;
-            for pin in query.pins.iter().skip(query.offset).take(PAGE_PINS) {
+            let ranked = query.order == EvidenceOrder::Relevance;
+            let pins = if ranked {
+                &query.pins
+            } else {
+                &query.pins[query.offset..query.next_offset().unwrap_or(query.pins.len())]
+            };
+            let mut candidates = Vec::new();
+            for pin in pins {
                 // A missing or unreviewed pin contributes no data, count or deadline to another match.
                 if reader
                     .grant
@@ -44,8 +53,26 @@ impl VaporStore {
                 let Some(row) = reader.read(&query.read(pin), &mut 0, 0)? else {
                     continue;
                 };
-                if query.matches(&row) {
-                    delivery_deadline = delivery_deadline.min(reader.valid_until.get());
+                if let Some(strength) = query.match_strength(&row) {
+                    candidates.push((strength, reader.valid_until.get(), row));
+                }
+            }
+            let skip = if ranked {
+                let at = clock();
+                candidates.retain(|(_, deadline, _)| at < *deadline);
+                // The stable sort preserves caller pin order on ties.
+                candidates.sort_by_key(|(strength, _, _)| Reverse(*strength));
+                query.offset
+            } else {
+                0
+            };
+            let mut delivery_deadline = grant_deadline;
+            for (position, (_, deadline, row)) in
+                candidates.into_iter().take(skip + PAGE_PINS).enumerate()
+            {
+                // Earlier results also determine which rows belong to this ranked page.
+                delivery_deadline = delivery_deadline.min(deadline);
+                if position >= skip {
                     page.rows.push(row);
                 }
             }

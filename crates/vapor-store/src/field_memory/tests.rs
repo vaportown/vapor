@@ -240,3 +240,55 @@ fn explicit_pins_match_only_current_authorized_text_and_typed_backlinks() {
     q["pins"] = serde_json::json!(["observation/linux", "claim/linux#r1"]);
     assert!(run(&q, &all).is_none());
 }
+
+#[test]
+fn relevance_orders_only_current_admitted_pins_across_input_windows() {
+    let db = VaporStore::open_in_memory(HOST).unwrap();
+    let save = |name: &str, text: &str| {
+        let w = write(
+            name,
+            &format!("observation/{name}"),
+            observed(text, MemorySource::Firsthand),
+        );
+        assert!(matches!(person(&db, &w, 5), Saved { .. }));
+    };
+    save("first", "A fern grew.");
+    save("tie", "A FERN grew.");
+    save("repeat", "Fern beside a fern.");
+    save("whole", "fErN");
+    let pins =
+        ["first", "tie", "hidden", "repeat", "whole"].map(|name| format!("observation/{name}#r1"));
+    let read_page = |offset, order| {
+        let params = serde_json::json!({"project":PROJECT,"pins":pins,"order":order,"text":"Fern","offset":offset});
+        let q = serde_json::from_value(params).unwrap();
+        let page = db
+            .search_field_memory(HOST, None, &q, || 10, &|s| Ok(!s.contains("hidden")))
+            .unwrap()
+            .unwrap();
+        assert!(q.accepts(&page));
+        serde_json::to_value(page).unwrap()
+    };
+    let pages = || [0, 2, 4].map(|offset| read_page(offset, "relevance"));
+    let ranked = pages();
+    let refs = |page: &serde_json::Value| {
+        page["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["receipt"]["reference"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(refs(&ranked[0]), [&pins[4], &pins[3]].map(String::as_str));
+    assert_eq!(refs(&ranked[1]), [&pins[0], &pins[1]].map(String::as_str));
+    assert!(refs(&ranked[2]).is_empty());
+    assert_eq!(ranked[0]["next_offset"], 2);
+    assert_eq!(ranked[1]["next_offset"], 4);
+    assert!(ranked[2]["next_offset"].is_null());
+    save("hidden", "fern");
+    save("unrequested", "fern");
+    assert_eq!(pages(), ranked);
+    assert_eq!(
+        refs(&read_page(0, "pins")),
+        [&pins[0], &pins[1]].map(String::as_str)
+    );
+}
