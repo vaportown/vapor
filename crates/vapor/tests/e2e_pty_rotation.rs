@@ -514,6 +514,56 @@ mod unix_e2e {
         }
     }
 
+    // spec[ref session.rotation.at-limit]
+    // A named command starts on that provider. Rotation belongs to a running session.
+    fn real_pty_named_command_never_starts_another_provider() {
+        for (command, other) in [
+            ("codex", ProviderKind::Antigravity),
+            ("claude", ProviderKind::Antigravity),
+            ("agy", ProviderKind::Claude),
+        ] {
+            let home = unique_temp_dir("named-provider");
+            let path = home.join(".config/vapor/pool.json");
+            let store = LocalPoolStore::open(path).unwrap();
+            let mut account = make_claude_account("other", "Other", &home);
+            account.provider = other;
+            store.upsert_account(account).unwrap();
+            let mock = home.join("claude");
+            write_executable_script(&mock, "#!/bin/sh\n: > launched\n");
+            let output = std::process::Command::new(env!("CARGO_BIN_EXE_vapor"))
+                .current_dir(&*home)
+                .env_clear()
+                .env("HOME", &*home)
+                .env(
+                    "PATH",
+                    std::env::join_paths([
+                        home.as_path(),
+                        Path::new("/usr/bin"),
+                        Path::new("/bin"),
+                    ])
+                    .unwrap(),
+                )
+                .env(
+                    "VAPOR_DAEMON_URL",
+                    format!("unix://{}/absent.sock", home.display()),
+                )
+                .env("VAPOR_AGY_BIN", &mock)
+                .args([command, "--no-primer", "--approvals", "off"])
+                .output()
+                .unwrap();
+            assert!(
+                !home.join("launched").exists(),
+                "{command} started {other:?}"
+            );
+            assert!(
+                !output.status.success(),
+                "{command} should refuse the launch"
+            );
+            let error = String::from_utf8_lossy(&output.stderr);
+            assert!(error.contains("vapor harness ls"), "{command}: {error}");
+        }
+    }
+
     fn real_pty_rotates_in_place_on_usage_limit_and_delivers_handoff() {
         let dir = unique_temp_dir("rotation");
         let cfg_a = dir.join("cfg-a");
@@ -4314,6 +4364,7 @@ mod unix_e2e {
     /// order, so the list runs from slowest to fastest: a long test started last would
     /// keep the binary running after the others finish.
     pub(crate) const TRIALS: &[crate::harness::Trial] = trials![
+        real_pty_named_command_never_starts_another_provider,
         real_pty_refuses_a_fork_named_by_something_else_than_a_session_id,
         real_pty_rotates_in_place_on_usage_limit_and_delivers_handoff,
         real_pty_types_nothing_when_auto_continue_is_off,

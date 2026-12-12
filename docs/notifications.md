@@ -78,7 +78,9 @@ vapor report <title...> [--body <text>] [--problem]
 
 ## Retention
 
-Records stay on this host and are not synced. Thirty days after a record resolves, its body, its detail, a declared record's title, and any answer text are cleared, and the request ids that changed it are forgotten. Events about records carry ids and states, never text an agent or a person wrote.
+The host keeps notification records locally. Thirty days after a record resolves, the host removes its body, detail, answer text, and any title an agent supplied. It also removes local command request IDs and their saved responses after thirty days. Events carry IDs and states without the text an agent or a person wrote.
+
+A paired iPhone can check whether its answer reached the host after the text expires. The grant keeps the phone's request ID and a fingerprint of the submission so the host can recognize an identical retry. The receipt contains no answer text. Revoke the grant to remove the receipt.
 
 ## Review one mailbox form for a paired iPhone
 

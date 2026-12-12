@@ -374,6 +374,17 @@ fn one_reviewed_generation_and_action_survive_a_lost_reply_without_disclosing_th
         .unwrap();
     assert_eq!(first.disposition, Disposition::Applied);
     assert!(first.into_newly_applied().is_some());
+    let original = db.notification(SOURCE).unwrap().unwrap();
+    assert_eq!(original.life.resolution.unwrap().text, sub(loc).text);
+    // A receipt identifies the original submission after its text expires.
+    // spec[ref notification.answer.first-wins]
+    assert_eq!(
+        db.prune_notification_text(now().millis() + 1, 10).unwrap(),
+        1
+    );
+    let pruned = db.notification(SOURCE).unwrap().unwrap();
+    assert!(pruned.content.body.is_none());
+    assert!(pruned.life.resolution.unwrap().text.is_none());
     let lost = db
         .answer_notification_pair(
             &who(),
