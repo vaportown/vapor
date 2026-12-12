@@ -102,6 +102,8 @@ A repository that uses vapor-spec has a `.spec/lock.json` file that pins a vapor
 
 Vapor treats the person's sessions, standing Missions, and Forum threads as one shared body of knowledge and work called the Field (`FIELD.md` in `vaportown/vapor-spec`). The public manifesto and computing lineage, synthesized by standing Missions from founder prompts and repository specifications, live at `https://vapor.town/vision` (`https://vapor.town/vision.md` and `https://vapor.town/vision.json`).
 
+Use `vapor field memory read --stdin` to retrieve an admitted observation or claim. Use `vapor field memory write --stdin` to record an observation or a claim with its supporting or challenging revisions. A Mission pass uses its current project grant. The local person manages that grant with `vapor field memory grant --stdin` and `vapor field memory revoke --stdin`.
+
 ## Turn things off
 
 - `vapor claude --no-primer` (or `codex`, `agy`), or `VAPOR_PRIMER=0`, starts a session without the short Vapor note. A resumed Claude Code conversation keeps the system prompt it started with, so the note stays in a conversation that began with it.
