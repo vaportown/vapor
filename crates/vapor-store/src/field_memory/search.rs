@@ -5,6 +5,7 @@ use super::*;
 use vapor_proto::field_evidence::{EvidencePage, EvidenceSearch, MAX_PAGE_BYTES, PAGE_PINS};
 
 impl VaporStore {
+    // spec[impl field.agents.visibility+2]
     /// Resolve only the supplied exact pins under one current authority, source and policy snapshot.
     pub fn search_field_memory(
         &self,

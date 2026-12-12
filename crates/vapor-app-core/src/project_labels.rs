@@ -136,7 +136,7 @@ pub fn project_labels<'a>(
                         limit.saturating_sub(suffix.len() + 1),
                     )
                     .concat();
-                    let marked = if head.is_empty() {
+                    let marked = if head.width() == 0 {
                         suffix
                     } else {
                         format!("{head}…{suffix}")
@@ -168,6 +168,17 @@ mod tests {
             proptest::prop_assert!(labels.values().all(|label| label.width() <= cells));
             proptest::prop_assert_eq!(labels, project_labels(names.rev(), cells));
         }
+    }
+
+    #[test]
+    fn a_zero_width_prefix_leaves_the_last_cell_for_the_collision_number() {
+        let names = ["\u{0bd7} \u{fffc}", "\u{0bd7}🪀", ""];
+        let labels = project_labels(names.into_iter(), 1);
+        assert!(
+            labels.values().all(|label| label.width() <= 1),
+            "{labels:?}"
+        );
+        assert_eq!(labels[names[1]], "1");
     }
 
     #[test]

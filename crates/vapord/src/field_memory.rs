@@ -57,8 +57,13 @@ struct Revoke {
 }
 
 enum Operation {
-    Grant(MemoryGrant),
     Revoke(Revoke),
+    Checked(CheckedOperation),
+}
+
+// Every operation that can carry person or Mission text takes the current matcher.
+enum CheckedOperation {
+    Grant(MemoryGrant),
     Write(MemoryWrite),
     Read(MemoryRead),
     Search(EvidenceSearch),
@@ -68,17 +73,17 @@ fn decode<T: DeserializeOwned>(body: &RawValue) -> Result<T, StatusCode> {
     serde_json::from_slice(body.get().as_bytes()).map_err(|_| StatusCode::BAD_REQUEST)
 }
 
-fn entry(op: &str, body: &RawValue) -> Result<Operation, StatusCode> {
+fn entry(op: &str, body: &RawValue) -> Result<CheckedOperation, StatusCode> {
     match op {
         "search" => {
             let query: EvidenceSearch = decode(body)?;
             if !query.valid() {
                 return Err(StatusCode::BAD_REQUEST);
             }
-            Ok(Operation::Search(query))
+            Ok(CheckedOperation::Search(query))
         }
-        "read" => decode(body).map(Operation::Read),
-        "write" => decode(body).map(Operation::Write),
+        "read" => decode(body).map(CheckedOperation::Read),
+        "write" => decode(body).map(CheckedOperation::Write),
         _ => Err(StatusCode::NOT_FOUND),
     }
 }
@@ -90,9 +95,9 @@ async fn person(
 ) -> Result<Response, StatusCode> {
     let Json(body) = body.map_err(|e| e.status())?;
     let op = match uri.path().rsplit('/').next().unwrap_or_default() {
-        "grant" => Operation::Grant(decode(&body)?),
+        "grant" => Operation::Checked(CheckedOperation::Grant(decode(&body)?)),
         "revoke" => Operation::Revoke(decode(&body)?),
-        other => entry(other, &body)?,
+        other => Operation::Checked(entry(other, &body)?),
     };
     execute(state, None, op).await
 }
@@ -108,7 +113,7 @@ async fn pass(
         uri.path().rsplit('/').next().unwrap_or_default(),
         &body.request,
     )?;
-    execute(state, Some((run, body.capability)), op).await
+    execute(state, Some((run, body.capability)), Operation::Checked(op)).await
 }
 
 async fn execute(
@@ -127,35 +132,41 @@ async fn execute(
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         // Revocation must remain possible when the registered-value matcher is unavailable.
         match op {
-            Operation::Grant(g) => state.with_forum_quote_check(|check| {
-                db.grant_field_memory(host, &g, DaemonState::now_secs, check)
-                    .map(applied)
-            }),
             Operation::Revoke(r) => db
                 .revoke_field_memory(host, &r.project, &r.run_id)
                 .map(applied),
-            Operation::Write(w) => state.with_forum_quote_check(|check| {
-                Ok(
-                    Json(db.write_field_memory(host, actor, &w, DaemonState::now_secs, check)?)
-                        .into_response(),
-                )
-            }),
-            Operation::Search(q) => state.with_forum_quote_check(|check| {
-                Ok(
-                    match db.search_field_memory(host, actor, &q, DaemonState::now_secs, check)? {
-                        Some(page) => Json(page).into_response(),
-                        None => StatusCode::NOT_FOUND.into_response(),
-                    },
-                )
-            }),
-            // Serialize the admitted entry while the current registered-value policy is still held.
-            Operation::Read(r) => state.with_forum_quote_check(|check| {
-                Ok(
-                    match db.read_field_memory(host, actor, &r, DaemonState::now_secs, check)? {
-                        Some(row) => Json(row).into_response(),
-                        None => StatusCode::NOT_FOUND.into_response(),
-                    },
-                )
+            Operation::Checked(op) => state.with_forum_quote_check(|check| {
+                Ok(match op {
+                    CheckedOperation::Grant(g) => {
+                        applied(db.grant_field_memory(host, &g, DaemonState::now_secs, check)?)
+                    }
+                    CheckedOperation::Write(w) => Json(db.write_field_memory(
+                        host,
+                        actor,
+                        &w,
+                        DaemonState::now_secs,
+                        check,
+                    )?)
+                    .into_response(),
+                    CheckedOperation::Search(q) => {
+                        match db.search_field_memory(
+                            host,
+                            actor,
+                            &q,
+                            DaemonState::now_secs,
+                            check,
+                        )? {
+                            Some(page) => Json(page).into_response(),
+                            None => StatusCode::NOT_FOUND.into_response(),
+                        }
+                    }
+                    CheckedOperation::Read(r) => {
+                        match db.read_field_memory(host, actor, &r, DaemonState::now_secs, check)? {
+                            Some(row) => Json(row).into_response(),
+                            None => StatusCode::NOT_FOUND.into_response(),
+                        }
+                    }
+                })
             }),
         }
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)

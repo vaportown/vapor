@@ -1371,6 +1371,7 @@ fn mission_passes_list_two_passes_started_in_one_second_newest_first() {
     );
 }
 
+// spec[verify field.agents.visibility+2]
 #[test]
 fn field_memory_is_attributed_limited_and_rechecked_for_each_active_pass() {
     use vapor_proto::field_memory::*;
@@ -1570,6 +1571,14 @@ fn field_memory_is_attributed_limited_and_rechecked_for_each_active_pass() {
             .len(),
         1
     );
+    // The first pass can see its own observation. Its grant names the other
+    // pass's claim for disclosure but gives it no permission to read that claim.
+    search.pins.push("claim/first-step#r1".into());
+    let page = |q: &_| serde_json::to_vec(&search_at(Some(&first), q, 189, 189).unwrap()).unwrap();
+    let hidden = page(&search);
+    search.pins[1] = "claim/absent#r1".into();
+    assert_eq!(hidden, page(&search));
+    search.pins.pop();
     assert!(search_at(Some(&first), &search, 189, 190).is_none());
     assert!(lookup(Some(&first), &q, 200).is_none());
     assert!(search_at(None, &search, 299, 300).is_none());

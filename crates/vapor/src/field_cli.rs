@@ -42,14 +42,20 @@ impl MemoryRequest {
         }
     }
 
-    fn pass_request(&self) -> Result<(&'static str, serde_json::Value), &'static str> {
+    fn pass_request(
+        &self,
+        original: serde_json::Value,
+    ) -> Result<(&'static str, serde_json::Value), &'static str> {
         match self {
-            Self::Search(q) => serde_json::to_value(q).map(|v| ("field/search", v)),
-            Self::Read(q) => serde_json::to_value(q).map(|v| ("field/read", v)),
-            Self::Write(w) => serde_json::to_value(w).map(|v| ("field/write", v)),
-            Self::Management => return Err("Only the person manages Field memory grants"),
+            Self::Search(_) => Ok(("field/search", original)),
+            Self::Read(_) => Ok(("field/read", original)),
+            // The legacy firsthand source accepts and discards extra metadata. Forward
+            // only the typed write, preserving that behavior for earlier clients.
+            Self::Write(w) => serde_json::to_value(w)
+                .map(|value| ("field/write", value))
+                .map_err(|_| "Invalid Field request"),
+            Self::Management => Err("Only the person manages Field memory grants"),
         }
-        .map_err(|_| "Invalid Field request")
     }
 
     fn checked_reply(&self, bytes: &[u8], markdown: bool) -> Result<String, &'static str> {
@@ -147,15 +153,18 @@ pub(crate) async fn run(args: &[String]) -> Result<i32, String> {
         .take(32 * 1024 + 1)
         .read_to_end(&mut body)
         .map_err(|_| "Cannot read the Field request")?;
-    if body.len() > 32 * 1024 || serde_json::from_slice::<serde_json::Value>(&body).is_err() {
+    if body.len() > 32 * 1024 {
         return Err("Invalid Field request".into());
     }
+    let value: serde_json::Value =
+        serde_json::from_slice(&body).map_err(|_| "Invalid Field request")?;
     let memory = if kind == "memory" {
         Some(MemoryRequest::parse(op, &body)?)
     } else {
         None
     };
     let bytes = if let Some(home) = home {
+        drop(value);
         let client = VaporClient::new(DEFAULT_DAEMON_URL, None)?;
         client
             .actor_response(
@@ -168,7 +177,8 @@ pub(crate) async fn run(args: &[String]) -> Result<i32, String> {
             )
             .await?
     } else {
-        let (resource, value) = memory.as_ref().ok_or(usage)?.pass_request()?;
+        // The typed parse above checks the original bytes, including duplicate fields.
+        let (resource, value) = memory.as_ref().ok_or(usage)?.pass_request(value)?;
         crate::mission_checkpoint::field(resource, value).await?
     };
     if let Some(memory) = memory {
@@ -215,6 +225,34 @@ mod tests {
         assert_eq!(check("read", &request, &row), Err(INVALID_REPLY));
         request["reference"] = json!("observation/blue#r2");
         assert!(check("read", &request, &row).is_ok());
+    }
+
+    #[test]
+    fn pass_queries_reject_duplicate_keys_and_unselected_metadata() {
+        for request in [
+            r#"{"project":"books","project":"other","pins":["claim/p#r1"]}"#,
+            r#"{"project":"books","pins":["claim/p#r1"],"extra":"unselected"}"#,
+            r#"{"project":"books","pins":["claim/p#r1"],"links_to":{"observation":"observation/o#r1","extra":"unselected"}}"#,
+        ] {
+            assert!(MemoryRequest::parse("search", request.as_bytes()).is_err());
+        }
+        for request in [
+            r#"{"project":"books","reference":"claim/p#r1","reference":"claim/p#r2"}"#,
+            r#"{"project":"books","reference":"claim/p#r1","extra":"unselected"}"#,
+        ] {
+            assert!(MemoryRequest::parse("read", request.as_bytes()).is_err());
+        }
+    }
+
+    #[test]
+    fn a_pass_drops_unmodeled_firsthand_write_metadata_before_transmission() {
+        let input = json!({"project":"books","scope":"one","reference":"observation/read",
+            "operation_id":"one","expected_revision":0,"body":{"kind":"observation",
+            "text":"selected","source":{"kind":"firsthand","extra":"unselected"}}});
+        let memory = MemoryRequest::parse("write", &serde_json::to_vec(&input).unwrap()).unwrap();
+        let (resource, send) = memory.pass_request(input).unwrap();
+        assert_eq!(resource, "field/write");
+        assert_eq!(send["body"]["source"], json!({"kind":"firsthand"}));
     }
 
     #[test]

@@ -1244,6 +1244,8 @@ USAGE:
   vapor dispatch [--host <host-id>] [--project <p>] [--cwd <dir>] [--provider <claude|codex|agy>] <prompt...>
   vapor guide                             Print the reference for agents in a Vapor session
   vapor field quotes (prepare|save|search|forget) --stdin   Manage personal selections on this host
+  vapor field memory (grant|revoke|write|read) --stdin   Manage access, observations, and claims
+  vapor field memory search --stdin [--markdown]         Search exact Field revisions
   vapor field selection (prepare|confirm|status|cancel) --stdin   Review a disclosure to an existing session
   vapor history prompts --query-stdin     Search private prompts on this host
   vapor history import --after SECONDS    Preview local prompt history imports
