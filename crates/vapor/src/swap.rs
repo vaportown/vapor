@@ -734,6 +734,7 @@ struct LivePty {
     redraw_restore: Option<Instant>,
     /// When the client's copy question was first on screen.
     copy_asked_at: Option<Instant>,
+    choice_audit: crate::launch_choice::Tracker,
 }
 
 /// Whether a person typed while the client's copy question was on screen: since `asked`,
@@ -977,7 +978,28 @@ impl LivePty {
             resumed: None,
             forks: false,
             copy_asked_at: None,
+            choice_audit: Default::default(),
         })
+    }
+
+    fn observe_launch_choice(&mut self, gate: &SessionApproval, view: &ScreenView, input: u64) {
+        if self.screen.frame_complete() && self.screen.drawn_since_resize() {
+            self.choice_audit.observe(
+                gate.audit.as_ref(),
+                view.folder_question.as_ref(),
+                view.account_copy.as_ref(),
+                view.at_empty_prompt || at_work(view.classification),
+                self.last_change,
+                input,
+            );
+        }
+    }
+
+    fn send_launch_key(&mut self, key: &[u8], input: u64) {
+        let result = self.send_keys(key);
+        if key == b"\r" {
+            self.choice_audit.entered(&result, input);
+        }
     }
 
     /// Answers the client's questions about a conversation another account started.
@@ -989,6 +1011,7 @@ impl LivePty {
         now: Instant,
         question: Option<&AccountCopyQuestion>,
         typed_ago: Option<Duration>,
+        input: u64,
     ) {
         if question.is_some() && self.copy_asked_at.is_none() {
             self.copy_asked_at = Some(now);
@@ -1013,7 +1036,7 @@ impl LivePty {
             person_typed,
             &self.modes,
         ) {
-            let _ = self.send_keys(key);
+            self.send_launch_key(key, input);
         }
     }
 
@@ -2716,6 +2739,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     }
                 });
             }
+            let launch_input = router.input_generation();
+            active.observe_launch_choice(&self.approval_control, &view, launch_input);
             self.approval_control.if_current(policy, || {
                 if let Some(key) = answerer.observe(
                     now,
@@ -2724,10 +2749,18 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     typed_ago.is_some(),
                     &active.modes,
                 ) {
-                    let _ = active.send_keys(key);
+                    active.send_launch_key(key, launch_input);
                 }
-                active.answer_copy(now, view.account_copy.as_ref(), typed_ago);
+                active.answer_copy(now, view.account_copy.as_ref(), typed_ago, launch_input);
             });
+            if (!policy.enabled && (view.folder_question.is_some() || view.account_copy.is_some()))
+                || (view.folder_question.is_some()
+                    && (!self.config.auto_approve_folder || answerer.left_to_person().is_some()))
+                || (view.account_copy.is_some()
+                    && (!active.copier.enabled() || active.copier.left_to_person().is_some()))
+            {
+                active.choice_audit.waiting();
+            }
             // A session parked at its limit answers Claude's limit menu with the choice to
             // wait here, so the client continues on its own at its reset. One key at a time,
             // each read back before the next, and Enter only on that choice. Never a paid
@@ -4197,6 +4230,7 @@ fn wait_for_replacement_admission(
         }
 
         let now = Instant::now();
+        rep.observe_launch_choice(gate, &view, 0);
         let permitted = gate.if_current(admitted_policy, || {
             if let Some(key) = answerer.observe(
                 now,
@@ -4205,10 +4239,16 @@ fn wait_for_replacement_admission(
                 false,
                 &rep.modes,
             ) {
-                let _ = rep.send_keys(key);
+                rep.send_launch_key(key, 0);
             }
-            rep.answer_copy(now, view.account_copy.as_ref(), None);
+            rep.answer_copy(now, view.account_copy.as_ref(), None, 0);
         });
+        if (permitted.is_none() && (view.folder_question.is_some() || view.account_copy.is_some()))
+            || (view.folder_question.is_some() && answerer.left_to_person().is_some())
+            || (view.account_copy.is_some() && rep.copier.left_to_person().is_some())
+        {
+            rep.choice_audit.waiting();
+        }
         if permitted.is_none() && (view.folder_question.is_some() || view.account_copy.is_some()) {
             return AdmissionResult::TimedOut;
         }
