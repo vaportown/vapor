@@ -231,6 +231,20 @@ fn wake_readers(state: &DaemonState, db: &VaporStore) {
     }
 }
 
+// Dispositions are durable. Notify the scheduler only for a Mission mailbox
+// that can have become ready, including when its deadline fired after restart.
+fn note_mailbox_disposition(state: &DaemonState, response: &Value) {
+    let notification = &response["notification"];
+    if notification["refs"]["mission"].is_string()
+        && matches!(
+            notification["resolution"]["reason"].as_str(),
+            Some("answered" | "expired")
+        )
+    {
+        state.mission_wake().notify_one();
+    }
+}
+
 /// One clock tick at `at`: every record whose expiry, snooze end, or reminder has
 /// come takes its step. Returns how many changed.
 pub(crate) fn tick(state: &DaemonState, at: Timestamp) -> Result<usize, String> {
@@ -241,7 +255,8 @@ pub(crate) fn tick(state: &DaemonState, at: Timestamp) -> Result<usize, String> 
             now: at,
             ..write(state, None, "", Trust::Internal)
         };
-        if let Ok(Some(_)) = db.notification_step(w, &id, &Step::Due)? {
+        if let Ok(Some(response)) = db.notification_step(w, &id, &Step::Due)? {
+            note_mailbox_disposition(state, &response);
             changed += 1;
         }
     }
@@ -961,6 +976,9 @@ pub(crate) async fn change(
         wake_readers(state, db);
         match done {
             Ok(Some(receipt)) => {
+                if row.life.resolution.is_none() {
+                    note_mailbox_disposition(state, &receipt.response);
+                }
                 if let Some(action) = &answered
                     && receipt.applied
                 {
