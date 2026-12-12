@@ -4180,6 +4180,135 @@ mod unix_e2e {
         assert_eq!(receipt.to_provider, ProviderKind::Codex);
     }
 
+    /// Even when a Codex release draws a screen layout `vapor-vt` does not recognize and the
+    /// harness has no `config_dir` (as on a managed seat whose launcher spawns a child client
+    /// with subagent rollouts), the structured `usage_limit_exceeded` record in the child's
+    /// open root rollout still rotates the session and stages its turns into the handoff.
+    fn real_pty_rotates_from_rollout_usage_limit_when_screen_layout_is_unrecognized() {
+        let dir = unique_temp_dir("rollout-limit-fallback");
+        let store = LocalPoolStore::in_memory();
+        let managed_home = dir.join("managed-seat-home");
+        let sessions_day = managed_home.join("sessions/2026/12/12");
+        let cfg_b = dir.join("cfg-b");
+        let handoff_dir = dir.join("handoffs");
+        fs::create_dir_all(&sessions_day).unwrap();
+        fs::create_dir_all(&cfg_b).unwrap();
+
+        let mut seat_a = make_claude_account("codex:a", "Codex Seat A", &managed_home);
+        seat_a.provider = ProviderKind::Codex;
+        seat_a.config_dir = None;
+        store.upsert_account(seat_a).unwrap();
+
+        let mut seat_b = make_claude_account("codex:b", "Codex Seat B", &cfg_b);
+        seat_b.provider = ProviderKind::Codex;
+        store.upsert_account(seat_b).unwrap();
+
+        let root_rollout = sessions_day
+            .join("rollout-2026-12-12T00-00-00-01a26313-a47c-7a50-93bb-82c9e20db3df.jsonl");
+        let subagent_rollout = sessions_day
+            .join("rollout-2026-12-12T00-00-01-01a2631f-56e2-78d2-8de9-2073c2ff3595.jsonl");
+        let side_chat_rollout = sessions_day
+            .join("rollout-2026-12-12T00-00-02-01a26484-9b99-7120-a110-4b8b517f0001.jsonl");
+        let cwd_str = dir.to_string_lossy().into_owned();
+
+        // Launcher spawns a grandchild holding primary, spawned subagent, and `tui_side_chat`
+        // writable rollouts open, while drawing an unfamiliar screen classified as `Unknown`.
+        let child_client = dir.join("mock_codex_child.sh");
+        write_executable_script(
+            &child_client,
+            &format!(
+                "#!/bin/sh\n\
+                 exec 3>>'{root}' 4>>'{sub}' 5>>'{side}'\n\
+                 now=$({STAMP})\n\
+                 printf '{{\"timestamp\":\"%s\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"01a26313-a47c-7a50-93bb-82c9e20db3df\",\"cwd\":\"{cwd}\",\"source\":\"cli\",\"thread_source\":\"user\",\"model_provider\":\"openai\"}}}}\\n' \"$now\" >&3\n\
+                 printf '{{\"timestamp\":\"%s\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"verify release budgets\"}}]}}}}\\n' \"$now\" >&3\n\
+                 printf '{{\"timestamp\":\"%s\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"task_complete\",\"last_agent_message\":null,\"error\":{{\"message\":\"You hit your usage limit.\",\"codex_error_info\":\"usage_limit_exceeded\"}}}}}}\\n' \"$now\" >&3\n\
+                 printf '{{\"timestamp\":\"%s\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"01a2631f-56e2-78d2-8de9-2073c2ff3595\",\"cwd\":\"{cwd}\",\"source\":{{\"subagent\":{{\"thread_spawn\":{{\"parent_thread_id\":\"01a26313-a47c-7a50-93bb-82c9e20db3df\"}}}}}},\"thread_source\":\"subagent\",\"model_provider\":\"openai\"}}}}\\n' \"$now\" >&4\n\
+                 printf '{{\"timestamp\":\"%s\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"01a26484-9b99-7120-a110-4b8b517f0001\",\"cwd\":\"{cwd}\",\"source\":\"cli\",\"thread_source\":\"tui_side_chat\",\"forked_from_id\":\"01a26313-a47c-7a50-93bb-82c9e20db3df\",\"model_provider\":\"openai\"}}}}\\n' \"$now\" >&5\n\
+                 printf '{{\"timestamp\":\"%s\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"side chat must not be handed off\"}}]}}}}\\n' \"$now\" >&5\n\
+                 printf 'Unrecognized future split UI :: quota exhausted\\r\\n[pane-left] :: [pane-right]\\r\\n'\n\
+                 sleep 2\n",
+                root = root_rollout.display(),
+                sub = subagent_rollout.display(),
+                side = side_chat_rollout.display(),
+                cwd = cwd_str,
+            ),
+        );
+        let launcher_a = dir.join("mock_diocles_launcher.sh");
+        write_executable_script(
+            &launcher_a,
+            &format!(
+                "#!/bin/sh\n{WATCHDOG}\n'{}' &\nchild=$!\ntrap 'kill -TERM $child 2>/dev/null' TERM INT HUP EXIT\nwait $child\n",
+                child_client.display()
+            ),
+        );
+
+        let idle = frame_file(&dir, "idle", samples::CODEX_IDLE);
+        let script_b = dir.join("mock_codex_b.sh");
+        write_executable_script(
+            &script_b,
+            &format!(
+                "#!/bin/sh\n{WATCHDOG}\nstty raw -echo\ncat '{idle}'\n{READ_HANDOFF}\n{READ_ENTER}\n\
+                 printf '\\033[2J\\033[HCODEX_RECEIVED_HANDOFF\\r\\n'\nexit 0\n"
+            ),
+        );
+
+        let mut config = RunnerConfig::new(ProviderKind::Codex, &cwd_str);
+        config.session_id = SessionId("e2e-rollout-fallback-1".to_string());
+        config.pace = fast_pace();
+        config.pace.idle_settle = Duration::from_millis(60);
+        config.handoff_dir = handoff_dir.clone();
+        config.admission_timeout = Duration::from_secs(5);
+        config.primer = false;
+
+        let (a, b) = (
+            launcher_a.to_string_lossy().into_owned(),
+            script_b.to_string_lossy().into_owned(),
+        );
+        let host_out = SharedBuf::default();
+        let outcome = PtySessionRunner::new(config, store)
+            .with_spawn_customizer(move |account, mut spec| {
+                spec.program = if account.id.0 == "codex:a" {
+                    a.clone()
+                } else {
+                    b.clone()
+                };
+                spec.argv.clear();
+                spec
+            })
+            .run_with_writer(host_out.clone(), None)
+            .expect("session should run");
+
+        let captured = host_out.as_string();
+        assert_eq!(outcome.exit_code, 0, "captured:\n{captured}");
+        assert_eq!(outcome.swap_epoch, SwapEpoch(1), "captured:\n{captured}");
+        assert_eq!(outcome.active_account_id, AccountId("codex:b".to_string()));
+        assert!(
+            captured.contains("CODEX_RECEIVED_HANDOFF"),
+            "captured:\n{captured}"
+        );
+
+        let handoff_file = fs::read_dir(&handoff_dir)
+            .expect("handoff dir exists")
+            .flatten()
+            .map(|entry| entry.path())
+            .find(|path| path.extension().and_then(|e| e.to_str()) == Some("json"))
+            .expect("handoff JSON written");
+        let handoff_json = fs::read_to_string(handoff_file).expect("read handoff JSON");
+        assert!(
+            handoff_json.contains("verify release budgets"),
+            "managed Codex rollout turns should be staged into handoff JSON: {handoff_json}"
+        );
+        assert!(
+            !handoff_json.contains("side chat must not be handed off"),
+            "tui_side_chat rollout turns must not be handed off: {handoff_json}"
+        );
+        assert!(
+            handoff_json.contains("staged-transcripts"),
+            "root rollout should be staged for Codex target: {handoff_json}"
+        );
+    }
+
     /// Every test in the timed run. The harness at the top refuses to run while a
     /// `real_pty_` function here is missing from this list and from `LONG_RUN`. It starts the tests in this
     /// order, so the list runs from slowest to fastest: a long test started last would
@@ -4239,6 +4368,7 @@ mod unix_e2e {
         // The four slowest left in the timed run, 0.6 to 0.8 s each of settle windows and
         // pacing waits, moved when the timed run neared its budget again.
         real_pty_continues_a_turn_that_failed_transiently_and_only_once,
+        real_pty_rotates_from_rollout_usage_limit_when_screen_layout_is_unrecognized,
         real_pty_rotation_sends_no_more_keys_into_a_different_draft,
         real_pty_rotation_keeps_an_unknown_response_unconfirmed,
         real_pty_rotation_resumes_a_reopened_session_on_the_next_harness,

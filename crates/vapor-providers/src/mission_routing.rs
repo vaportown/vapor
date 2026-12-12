@@ -15,7 +15,16 @@ use vapor_core::mission_routing::{MissionRoutingPreferences, ModelFamily};
 use vapor_os::private_file::{self, Create};
 use vapor_proto::{AccountId, AccountReadiness, AccountRecord, ProviderKind, missions::WorkClass};
 
-const EFFORTS: [&str; 7] = ["minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
+const EFFORTS: [&str; 8] = [
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "persistent",
+    "max",
+    "ultra",
+];
 const PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 const MAX_OUTPUT: u64 = 4 * 1024 * 1024;
 pub(crate) const WORKFLOW_CONSENT: &str = r#"{"skipWorkflowUsageWarning":true}"#;
@@ -307,11 +316,34 @@ fn claude_offers(value: &Value) -> Vec<Offer> {
         .collect()
 }
 
+fn codex_default_effort(
+    family: ModelFamily,
+    levels: impl Iterator<Item = impl AsRef<str>>,
+) -> Option<&'static str> {
+    let mut best: Option<usize> = None;
+    let mut has_persistent = false;
+    for level in levels {
+        let level = level.as_ref();
+        if level == "persistent" {
+            has_persistent = true;
+        }
+        if let Some(pos) = EFFORTS.iter().position(|&e| e == level) {
+            best = Some(best.map_or(pos, |b| b.max(pos)));
+        }
+    }
+    if family == ModelFamily::Astra && has_persistent {
+        return Some("persistent");
+    }
+    best.map(|i| EFFORTS[i])
+}
+
 fn codex_offers(rows: &[Value]) -> Vec<Offer> {
     rows.iter()
         .filter_map(|m| {
             let id = m["model"].as_str().or_else(|| m["id"].as_str())?;
-            let effort = highest(
+            let (family, _) = ModelFamily::release(id)?;
+            let effort = codex_default_effort(
+                family,
                 m["supportedReasoningEfforts"]
                     .as_array()?
                     .iter()
@@ -326,7 +358,7 @@ fn codex_offers(rows: &[Value]) -> Vec<Offer> {
 /// native ID shape. Only Trail can confirm that this exact release has a price.
 pub fn forecast_model(provider: ProviderKind, native_id: &str) -> Option<&str> {
     let candidate = if provider == ProviderKind::Antigravity
-        && let Some((base, "low" | "medium" | "high" | "xhigh" | "max")) =
+        && let Some((base, "low" | "medium" | "high" | "xhigh" | "max" | "persistent")) =
             native_id.rsplit_once('-')
     {
         base

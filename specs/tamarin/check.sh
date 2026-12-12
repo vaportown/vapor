@@ -132,31 +132,38 @@ prove() {
     fi
 }
 
-# falsify label theory lemma: the lemma must be falsified (for an
+# falsify label theory lemma...: each named lemma must be falsified (for an
 # exists-trace lemma: no run is found).
 falsify() {
-    echo "==> Expecting $1 to falsify $3..."
+    local label="$1" theory="$2"
+    shift 2
+    local args=()
+    for l in "$@"; do args+=("--prove=$l"); done
+    echo "==> Expecting $label to falsify $*..."
     local out="$WORK/out"
-    "$TAMARIN" "--prove=$3" "$2" >"$out" 2>&1 || true
-    grep -E "^ *$3 \(" "$out" || true
-    if ! grep -Eq "^ *$3 \((all-traces|exists-trace)\): falsified" "$out"; then
-        echo "==> $1: $3 was not falsified." >&2
-        tail -40 "$out" >&2
-        status=1
-    fi
+    "$TAMARIN" "${args[@]}" "$theory" >"$out" 2>&1 || true
+    for l in "$@"; do
+        grep -E "^ *$l \(" "$out" || true
+        if ! grep -Eq "^ *$l \((all-traces|exists-trace)\): falsified" "$out"; then
+            echo "==> $label: $l was not falsified." >&2
+            tail -40 "$out" >&2
+            status=1
+        fi
+    done
 }
 
 J="$SCRIPT_DIR/join.spthy"
 G="$SCRIPT_DIR/group.spthy"
 RC="$SCRIPT_DIR/recovery.spthy"
 
-# TAMARIN_SET picks what to run: "join", "group", "mutants", "recovery", or
-# "all" (the default). CI runs the first four as parallel jobs.
+# TAMARIN_SET picks what to run: "join", "group", "mutants" (or its three CI
+# slices "mutants-join", "mutants-seal", and "mutants-rotate"), "recovery", or
+# "all" (the default).
 TAMARIN_SET="${TAMARIN_SET:-all}"
 case "$TAMARIN_SET" in
-    join | group | mutants | recovery | all) ;;
+    join | group | mutants | mutants-join | mutants-seal | mutants-rotate | recovery | all) ;;
     *)
-        echo "TAMARIN_SET must be join, group, mutants, recovery, or all, not $TAMARIN_SET." >&2
+        echo "TAMARIN_SET must be join, group, mutants, mutants-join, mutants-seal, mutants-rotate, recovery, or all, not $TAMARIN_SET." >&2
         exit 1
         ;;
 esac
@@ -248,15 +255,16 @@ if [[ "$TAMARIN_SET" == recovery || "$TAMARIN_SET" == all ]]; then
         "$WORK/rec-item-group.spthy" no_confusion_item
 fi
 
-if [[ "$TAMARIN_SET" == mutants || "$TAMARIN_SET" == all ]]; then
+if [[ "$TAMARIN_SET" == mutants || "$TAMARIN_SET" == mutants-join || "$TAMARIN_SET" == all ]]; then
     # Each mutant must falsify the lemma it is kept for (see sync-models.md).
     # Only the commitment mutant needs the short-code equations (the relay
-    # chooses its nonce to match a code); the others start from the copy
-    # without them, where Tamarin finds the attack faster.
+    # chooses its nonce to match a code); falsifying both lemmas in one run
+    # saturates the equations once. The others start from the copy without
+    # them, where Tamarin finds the attack faster.
     mutate "$J" "$WORK/join-no-commit.spthy" "Eq(C, h(<'commit', pkN, rN>)), " ""
     unreuse "$WORK/join-no-commit.spthy"
-    falsify "join without the commitment check" "$WORK/join-no-commit.spthy" relay_key_never_added
-    falsify "join without the commitment check" "$WORK/join-no-commit.spthy" add_needs_both_confirmations
+    falsify "join without the commitment check" "$WORK/join-no-commit.spthy" \
+        relay_key_never_added add_needs_both_confirmations
     mutate "$WORK/join-noeq.spthy" "$WORK/join-no-mac.spthy" "Eq(m, mac(~rA, <'qr', pkN, pkA, head>)), " ""
     unreuse "$WORK/join-no-mac.spthy"
     falsify "join without the QR MAC check" "$WORK/join-no-mac.spthy" relay_key_never_added
@@ -267,6 +275,13 @@ if [[ "$TAMARIN_SET" == mutants || "$TAMARIN_SET" == all ]]; then
         "Out(<v, sign(v, ltkA), aenc(~ek, pkN)>), Out(~ek) ]"
     unreuse "$WORK/join-clear-epoch.spthy"
     falsify "join sending the epoch key unsealed" "$WORK/join-clear-epoch.spthy" epoch_key_secret
+    mutate "$G" "$WORK/group-no-verify.spthy" \
+        "NIn(D, x, 'AB'), Eq(verify(sig, v, spk), true)," "NIn(D, x, 'AB'),"
+    unreuse "$WORK/group-no-verify.spthy"
+    falsify "group accepting an unsigned addition" "$WORK/group-no-verify.spthy" no_member_without_a_person
+fi
+
+if [[ "$TAMARIN_SET" == mutants || "$TAMARIN_SET" == mutants-seal || "$TAMARIN_SET" == all ]]; then
     mutate "$G" "$WORK/group-seal-puppet.spthy" \
         "Out(aenc(~e2, pkA)), Out(aenc(~e2, pkB)), Out(aenc(~e2, rpk)) ]
 
@@ -276,10 +291,9 @@ restriction Only_A_or_B_remove" \
 restriction Only_A_or_B_remove"
     unreuse "$WORK/group-seal-puppet.spthy"
     falsify "group sealing to a device R added" "$WORK/group-seal-puppet.spthy" removed_cannot_read_new_epoch
-    mutate "$G" "$WORK/group-no-verify.spthy" \
-        "NIn(D, x, 'AB'), Eq(verify(sig, v, spk), true)," "NIn(D, x, 'AB'),"
-    unreuse "$WORK/group-no-verify.spthy"
-    falsify "group accepting an unsigned addition" "$WORK/group-no-verify.spthy" no_member_without_a_person
+fi
+
+if [[ "$TAMARIN_SET" == mutants || "$TAMARIN_SET" == mutants-rotate || "$TAMARIN_SET" == all ]]; then
     mutate "$G" "$WORK/group-rotate-member.spthy" \
         "[ View(D, hd, sR, x, by, rpk), In(<v, sig>) ]
   --[ NIn(D, x, by), Eq(verify(sig, v, rpk), true), AcceptRotate" \

@@ -172,17 +172,20 @@ async function run() {
     const version = revision();
     const config = await loadSeat();
     unchanged(version);
-    if (observer.signal.aborted) denied("unavailable");
+    if (observer?.signal.aborted) denied("unavailable");
     // The manager backs up the settings and repairs only an idle, unfenced work profile.
     // The ordinary qualification and quota checks still decide whether to publish a meter.
     // spec[ref harness.credentials.untouched]
     await profiles.restoreCodexProfileConfig({ config, id: p.id });
     unchanged(version);
-    if (observer.signal.aborted) denied("unavailable");
+    if (observer?.signal.aborted) denied("unavailable");
     pool = await getPool(config);
     return profiles.inspectCodexProfileQualification({ config, id: p.id });
   }
-  const row = await inspect(p, op === "observe" ? inspectForUsage : undefined);
+  const row = await inspect(
+    p,
+    op === "observe" || op === "launch" ? inspectForUsage : undefined,
+  );
   // Route selection can outlive this bridge invocation. Match the qualified
   // account and launcher from discovery without exporting private profile paths.
   const routeBinding = (profile) => createHash("sha256")
