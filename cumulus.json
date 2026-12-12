@@ -1,0 +1,41 @@
+{
+  "version": 1,
+  "documents": [
+    "AGENTS.md",
+    "crates/vapor/src/guide.md",
+    "docs/field-memory.md",
+    "docs/landing.md",
+    "docs/mission-delivery.md"
+  ],
+  "claims": {
+    "land.forges": {
+      "statement": "The CLI lists forge support for watching, merging, and recalling changes.",
+      "sources": [
+        {"path": "crates/vapor/src/land_cli.rs", "contains": "vapor land --forges"},
+        {"path": "crates/vapor-core/src/forge.rs"}
+      ],
+      "targets": [
+        {"path": "docs/landing.md", "quote": "Forge capabilities vary by host"},
+        {"path": "crates/vapor/src/guide.md", "quote": "lists merge and recall support per forge"}
+      ],
+      "terms": ["GitHub only", "on `github.com`"],
+      "review": "Compare vapor land --forges with the limitations and the agent guide. Distinguish watch-only support from merge support."
+    },
+    "field.evidence": {
+      "statement": "A Field claim accepts up to eight observations.",
+      "sources": [
+        {"path": "crates/vapor-store/src/field_memory.rs", "contains": "(1..=8).contains(&evidence.len())"}
+      ],
+      "targets": [
+        {"path": "docs/field-memory.md", "quote": "Each claim accepts up to eight"}
+      ],
+      "review": "Read the observation count check and confirm which supporting and challenging observations count toward the limit."
+    },
+    "mission.replay": {
+      "statement": "The Mission lifecycle replay runs from the project root.",
+      "sources": [{"path": "vlint.journeys.json", "pointer": "/journeys/mission-lifecycle/run"}],
+      "mentions": ["vlint walk mission-lifecycle"],
+      "review": "Compare the replay command and prerequisites with the registered steps. Use an isolated daemon for the replay."
+    }
+  }
+}
