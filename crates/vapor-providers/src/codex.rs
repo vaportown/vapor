@@ -15,7 +15,6 @@ use vapor_core::contracts::{ProviderAdapter, SpawnSpec};
 use vapor_proto::{AccountRecord, HandoffBundle, ProviderKind, PublicTurn, SessionId};
 
 const MAX_RECENT_TURNS: usize = 20;
-const MAX_WALK_DEPTH: usize = 6;
 
 /// Provider adapter for OpenAI's Codex CLI.
 #[derive(Debug, Default, Clone, Copy)]
@@ -153,6 +152,42 @@ pub fn extract_public_turns(jsonl: &str, max_turns: usize) -> Vec<PublicTurn> {
     turns
 }
 
+/// Read one record at a time. A long session can occupy hundreds of MiB,
+/// including single tool outputs larger than the public handoff.
+fn read_public_turns(path: &Path) -> std::io::Result<Vec<PublicTurn>> {
+    use std::io::{BufRead, BufReader, Read};
+    const RECORD_LIMIT: u64 = 2 * 1024 * 1024;
+    let mut turns = std::collections::VecDeque::with_capacity(MAX_RECENT_TURNS);
+    let mut reader = BufReader::new(fs::File::open(path)?);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        if reader
+            .by_ref()
+            .take(RECORD_LIMIT + 1)
+            .read_until(b'\n', &mut line)?
+            == 0
+        {
+            break;
+        }
+        if line.len() as u64 > RECORD_LIMIT {
+            if !line.ends_with(b"\n") {
+                reader.skip_until(b'\n')?;
+            }
+            continue;
+        }
+        if let Ok(record) = serde_json::from_slice(&line)
+            && let Some(turn) = parse_codex_turn(&record)
+        {
+            if turns.len() == MAX_RECENT_TURNS {
+                turns.pop_front();
+            }
+            turns.push_back(turn);
+        }
+    }
+    Ok(turns.into())
+}
+
 fn parse_codex_turn(val: &Value) -> Option<PublicTurn> {
     let target = val.get("payload").unwrap_or(val);
     let item_type = target.get("type").and_then(Value::as_str);
@@ -214,56 +249,107 @@ fn extract_text_content(content: &Value) -> Option<String> {
     }
 }
 
-/// Finds the most recently modified regular `.jsonl` rollout file under `<codex_home>/sessions`.
-pub fn find_latest_rollout(codex_home: &Path) -> Option<PathBuf> {
-    let sessions_dir = codex_home.join("sessions");
-    let mut best: Option<(SystemTime, PathBuf)> = None;
-    walk_rollouts(&sessions_dir, 0, &mut best);
-    best.map(|(_, p)| p)
-}
+/// Stages only the file the wrapper identified. Losing that file must not
+/// substitute a different conversation from the same folder or profile.
+pub fn build_handoff_with_rollout(
+    session_id: &SessionId,
+    cwd: &str,
+    source_account: &AccountRecord,
+    target_account: &AccountRecord,
+    screen_tail: &str,
+    handoff_dir: &Path,
+    explicit_rollout: Option<&Path>,
+) -> Result<HandoffBundle, String> {
+    let handoff_id = generate_handoff_id(session_id, &source_account.id, &target_account.id);
+    let handoff_path = handoff_json_path(handoff_dir, &handoff_id);
 
-fn walk_rollouts(dir: &Path, depth: usize, best: &mut Option<(SystemTime, PathBuf)>) {
-    if depth > MAX_WALK_DEPTH {
-        return;
+    let mut watermark = None;
+    let mut staged_transcript_path = None;
+    let mut recent_turns = Vec::new();
+
+    if explicit_rollout
+        .is_some_and(|path| !crate::conversation::is_root_codex_rollout_for_cwd(path, cwd))
+    {
+        return Err("The active Codex conversation changed before handoff.".to_string());
     }
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
+    let resolved_rollout = explicit_rollout;
+
+    let owner_home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_default();
+    let source_is_managed = source_account
+        .id
+        .0
+        .starts_with(crate::managed_codex::PREFIX)
+        || resolved_rollout.is_some_and(|p| crate::managed_codex::owns_profile(&owner_home, p));
+
+    if let Some(src_rollout) = resolved_rollout {
+        // Never persist private Diocles profile paths inside the on-disk handoff JSON.
+        if !source_is_managed {
+            let wm = capture_watermark(src_rollout)
+                .map_err(|err| format!("failed to capture Codex rollout watermark: {err}"))?;
+            watermark = Some(wm);
+        }
+
+        recent_turns = read_public_turns(src_rollout)
+            .map_err(|_| "Could not read the active Codex conversation.".to_owned())?;
+
+        // Only expose/stage native Codex rollout transcript paths when the target is Codex.
+        if target_account.provider == ProviderKind::Codex
+            && let Some(file_name) = src_rollout.file_name()
+        {
+            let staged_dst = handoff_dir
+                .join("staged-transcripts")
+                .join(&handoff_id)
+                .join(file_name);
+            stage_file_atomic(src_rollout, &staged_dst)
+                .map_err(|err| format!("failed to stage Codex rollout: {err}"))?;
+            staged_transcript_path = Some(staged_dst.to_string_lossy().into_owned());
+        }
+    }
+
+    let active_prompt = recent_turns
+        .iter()
+        .rev()
+        .find(|t| t.role == "user")
+        .map(|t| t.text.clone());
+
+    let extra_note = if let Some(staged) = &staged_transcript_path {
+        Some(format!(
+            "Staged Codex rollout available at {}.",
+            vapor_core::typed_input::quote_path(staged)
+        ))
+    } else if target_account.provider != ProviderKind::Codex {
+        Some(
+            "Cross-provider handoff from Codex: public conversation turns are included in the handoff bundle."
+                .to_string(),
+        )
+    } else {
+        None
     };
 
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Ok(meta) = fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if meta.file_type().is_symlink() {
-            continue;
-        }
-        if meta.file_type().is_dir() {
-            walk_rollouts(&path, depth + 1, best);
-            continue;
-        }
-        if !meta.file_type().is_file() {
-            continue;
-        }
+    let continuation_prompt = build_continuation_prompt(cwd, &handoff_path, extra_note.as_deref());
 
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        if name.starts_with('.') || !name.ends_with(".jsonl") {
-            continue;
-        }
+    let bundle = HandoffBundle {
+        handoff_id,
+        session_id: session_id.clone(),
+        cwd: cwd.to_string(),
+        source_provider: source_account.provider,
+        source_account: source_account.id.clone(),
+        target_provider: target_account.provider,
+        target_account: target_account.id.clone(),
+        active_prompt,
+        recent_turns,
+        redacted_screen_tail: screen_tail.to_string(),
+        staged_transcript_path,
+        watermark,
+        continuation_prompt,
+    };
 
-        let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-        let is_newer = match best {
-            None => true,
-            Some((best_time, best_path)) => {
-                modified > *best_time || (modified == *best_time && path > *best_path)
-            }
-        };
-        if is_newer {
-            *best = Some((modified, path));
-        }
-    }
+    write_handoff_json(handoff_dir, &bundle)
+        .map_err(|err| format!("failed to write Codex handoff JSON: {err}"))?;
+
+    Ok(bundle)
 }
 
 impl ProviderAdapter for CodexAdapter {
@@ -334,84 +420,29 @@ impl ProviderAdapter for CodexAdapter {
         screen_tail: &str,
         handoff_dir: &Path,
     ) -> Result<HandoffBundle, String> {
-        let handoff_id = generate_handoff_id(session_id, &source_account.id, &target_account.id);
-        let handoff_path = handoff_json_path(handoff_dir, &handoff_id);
-
-        let mut watermark = None;
-        let mut staged_transcript_path = None;
-        let mut recent_turns = Vec::new();
-
-        if let Some(codex_home) = source_account
+        // This adapter has no process handle. Without one, accept only an
+        // unambiguous folder match. Live PTY callers supply the exact file.
+        let candidate = source_account
             .config_dir
             .as_deref()
-            .filter(|d| !d.is_empty())
-            && let Some(src_rollout) = find_latest_rollout(Path::new(codex_home))
-        {
-            let wm = capture_watermark(&src_rollout)
-                .map_err(|err| format!("failed to capture Codex rollout watermark: {err}"))?;
-            watermark = Some(wm);
-
-            if let Ok(raw) = fs::read_to_string(&src_rollout) {
-                recent_turns = extract_public_turns(&raw, MAX_RECENT_TURNS);
-            }
-
-            // Only expose/stage native Codex rollout transcript paths when the target is Codex.
-            if target_account.provider == ProviderKind::Codex
-                && let Some(file_name) = src_rollout.file_name()
-            {
-                let staged_dst = handoff_dir
-                    .join("staged-transcripts")
-                    .join(&handoff_id)
-                    .join(file_name);
-                stage_file_atomic(&src_rollout, &staged_dst)
-                    .map_err(|err| format!("failed to stage Codex rollout: {err}"))?;
-                staged_transcript_path = Some(staged_dst.to_string_lossy().into_owned());
-            }
-        }
-
-        let active_prompt = recent_turns
-            .iter()
-            .rev()
-            .find(|t| t.role == "user")
-            .map(|t| t.text.clone());
-
-        let extra_note = if let Some(staged) = &staged_transcript_path {
-            Some(format!(
-                "Staged Codex rollout available at {}.",
-                vapor_core::typed_input::quote_path(staged)
-            ))
-        } else if target_account.provider != ProviderKind::Codex {
-            Some(
-                "Cross-provider handoff from Codex: public conversation turns are included in the handoff bundle."
-                    .to_string(),
-            )
-        } else {
-            None
-        };
-
-        let continuation_prompt =
-            build_continuation_prompt(cwd, &handoff_path, extra_note.as_deref());
-
-        let bundle = HandoffBundle {
-            handoff_id,
-            session_id: session_id.clone(),
-            cwd: cwd.to_string(),
-            source_provider: source_account.provider,
-            source_account: source_account.id.clone(),
-            target_provider: target_account.provider,
-            target_account: target_account.id.clone(),
-            active_prompt,
-            recent_turns,
-            redacted_screen_tail: screen_tail.to_string(),
-            staged_transcript_path,
-            watermark,
-            continuation_prompt,
-        };
-
-        write_handoff_json(handoff_dir, &bundle)
-            .map_err(|err| format!("failed to write Codex handoff JSON: {err}"))?;
-
-        Ok(bundle)
+            .filter(|dir| !dir.is_empty())
+            .and_then(|dir| {
+                crate::conversation::session_conversation(
+                    ProviderKind::Codex,
+                    Path::new(dir),
+                    cwd,
+                    SystemTime::UNIX_EPOCH,
+                )
+            });
+        build_handoff_with_rollout(
+            session_id,
+            cwd,
+            source_account,
+            target_account,
+            screen_tail,
+            handoff_dir,
+            candidate.as_deref(),
+        )
     }
 }
 
@@ -499,6 +530,43 @@ mod tests {
     }
 
     #[test]
+    fn an_oversized_rollout_record_cannot_supply_a_turn_or_hide_the_next_line() {
+        use std::io::Write as _;
+        let dir = unique_temp_dir("bounded-turns");
+        let path = dir.join("history.jsonl");
+        let mut file = fs::File::create(&path).unwrap();
+        for n in 0..MAX_RECENT_TURNS + 9 {
+            writeln!(
+                file,
+                "{}",
+                serde_json::json!({"type":"user_message","message":n.to_string()})
+            )
+            .unwrap();
+        }
+        // A suffix that looks like a complete record belongs to the oversized line.
+        file.write_all(&vec![b' '; 2 * 1024 * 1024 + 1]).unwrap();
+        writeln!(
+            file,
+            "{}",
+            serde_json::json!({"type":"user_message","message":"wrong"})
+        )
+        .unwrap();
+        write!(
+            file,
+            "{}",
+            serde_json::json!({"type":"agent_message","message":"last"})
+        )
+        .unwrap();
+        drop(file);
+        let turns = read_public_turns(&path).unwrap();
+        assert_eq!(turns.len(), MAX_RECENT_TURNS);
+        assert_eq!(turns[0].text, "10");
+        assert!(turns.iter().all(|t| t.text != "wrong"));
+        assert_eq!(turns.last().unwrap().text, "last");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn build_handoff_withholds_native_path_for_non_codex_target() {
         let dir = unique_temp_dir("cross-provider");
         let codex_home = dir.join("codex-home");
@@ -512,6 +580,8 @@ mod tests {
 
         let rollout_path = rollout_dir.join("rollout-2026-12-04.jsonl");
         let rollout_body = concat!(
+            r#"{"type":"session_meta","payload":{"cwd":"/Users/dev/src/vapor","source":"cli","thread_source":"user"}}"#,
+            "\n",
             r#"{"type":"response_item","payload":{"type":"message","role":"developer","content":[{"type":"input_text","text":"internal system prompt"}]}}"#,
             "\n",
             r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Refactor the router"}]}}"#,
@@ -525,6 +595,33 @@ mod tests {
         let claude_dst = account_for(ProviderKind::Claude, "claude:dst", None);
         let codex_dst = account_for(ProviderKind::Codex, "codex:dst", None);
         let adapter = CodexAdapter::new();
+
+        // A live session may only use its own file. Another conversation in the same
+        // folder must never be staged when the active one disappears or is unknown.
+        let missing = rollout_dir.join("rollout-missing.jsonl");
+        let lost = build_handoff_with_rollout(
+            &SessionId("closed".into()),
+            "/Users/dev/src/vapor",
+            &src,
+            &codex_dst,
+            "limit",
+            &handoff_dir,
+            Some(&missing),
+        );
+        assert!(lost.is_err());
+        let unknown = build_handoff_with_rollout(
+            &SessionId("unknown".into()),
+            "/Users/dev/src/vapor",
+            &src,
+            &codex_dst,
+            "limit",
+            &handoff_dir,
+            None,
+        )
+        .unwrap();
+        assert!(unknown.staged_transcript_path.is_none());
+        assert!(unknown.recent_turns.is_empty());
+        assert!(unknown.watermark.is_none());
 
         // Non-Codex target: public turns exported, native transcript path withheld.
         let cross = adapter
@@ -562,6 +659,37 @@ mod tests {
             .as_deref()
             .expect("staged rollout path for Codex target");
         assert_eq!(fs::read_to_string(staged).unwrap(), rollout_body);
+
+        // Managed Codex source seat without `config_dir`: stages public turns and rollout copy
+        // without persisting the private profile path in `watermark`.
+        let managed_src = account_for(
+            ProviderKind::Codex,
+            &format!("codex:managed:{}", "1".repeat(64)),
+            None,
+        );
+        let managed_bundle = build_handoff_with_rollout(
+            &SessionId("sess-managed".to_string()),
+            "/Users/dev/src/vapor",
+            &managed_src,
+            &codex_dst,
+            "usage limit hit",
+            &handoff_dir,
+            Some(&rollout_path),
+        )
+        .unwrap();
+        assert_eq!(managed_bundle.recent_turns.len(), 2);
+        assert!(managed_bundle.staged_transcript_path.is_some());
+        assert!(
+            managed_bundle.watermark.is_none(),
+            "managed seat handoff JSON must not persist private profile watermark path"
+        );
+        let persisted =
+            fs::read_to_string(handoff_json_path(&handoff_dir, &managed_bundle.handoff_id))
+                .unwrap();
+        assert!(
+            !persisted.contains(&rollout_dir.to_string_lossy().into_owned()),
+            "handoff JSON leaked source profile directory: {persisted}"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

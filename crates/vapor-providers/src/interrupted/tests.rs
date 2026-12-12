@@ -169,6 +169,36 @@ fn codex_summaries_name_the_cause_and_its_status() {
         summary(json!("usage_limit_exceeded")),
         "Codex usage limit reached"
     );
+    assert_eq!(
+        summary(json!({"usage_limit_exceeded":{"resets_at":1797510606}})),
+        "Codex usage limit reached"
+    );
+}
+
+#[test]
+fn only_one_well_formed_codex_error_can_trigger_a_switch() {
+    for info in [
+        json!({"usage_limit_exceeded":false}),
+        json!({"usage_limit_exceeded":null}),
+        json!({"usage_limit_exceeded":["unexpected"]}),
+        json!({"usage_limit_exceeded":"no"}),
+        json!({"usage_limit_exceeded":{}, "unrelated":{}}),
+        json!({"http_connection_failed":{"http_status_code":503},"usage_limit_exceeded":{}}),
+    ] {
+        for event in [
+            failed(5_000, info.clone()),
+            codex(
+                5_000,
+                json!({"type":"error","message":"limit","codex_error_info":info}),
+            ),
+        ] {
+            assert_eq!(
+                codex_turn_failure(&lines(&[started(9_000), event])),
+                None,
+                "{info}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -196,6 +226,16 @@ fn a_codex_usage_limit_is_never_transient() {
             started(9_000),
             bare.clone(),
             complete.clone()
+        ]))),
+        Some(FailureKind::UsageLimit)
+    );
+    assert_eq!(
+        kind(codex_turn_failure(&lines(&[
+            started(9_000),
+            failed(
+                5_000,
+                json!({"usage_limit_exceeded":{"resets_at":1797510606}})
+            )
         ]))),
         Some(FailureKind::UsageLimit)
     );

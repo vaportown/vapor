@@ -250,17 +250,18 @@ impl NativeSource {
     /// The daemon measures a pass only when every segment has a source, so the wrapper
     /// calls this once right after the client starts, before it can report the pass
     /// finished. A Claude client launched with `--session-id` is named at once; other
-    /// clients are named once they open their transcript, by later samples.
+    /// clients may open their transcript after launch. Returns false only if
+    /// this Mission segment needs another sample.
     pub(crate) fn record_mission_source(
         &self,
         home: &std::path::Path,
         token: vapor_proto::LeaseToken,
-    ) {
+    ) -> bool {
         let Some(run) = self.mission_run_id.as_deref() else {
-            return;
+            return true;
         };
         let Some((id, path)) = self.receipt_source() else {
-            return;
+            return false;
         };
         let harness = match self.kind {
             ProviderKind::Codex => "codex",
@@ -272,8 +273,11 @@ impl NativeSource {
             id,
             path,
         };
-        let _ = vapor_providers::mission_receipts::observe(home, run, token, &receipt);
+        if vapor_providers::mission_receipts::observe(home, run, token, &receipt).is_err() {
+            return false;
+        }
         let _ = vapor_providers::mission_routing::observe_route(home, run, token, &receipt);
+        true
     }
 
     pub(crate) fn receipt_source(&self) -> Option<(String, std::path::PathBuf)> {
@@ -315,13 +319,16 @@ impl NativeSource {
         .ok()?;
 
         let mut matches = std::collections::BTreeSet::new();
-        for path in writable_files(self.pid) {
+        for path in vapor_os::process::writable_files(self.pid)? {
+            if path.extension().and_then(|ext| ext.to_str()) != Some("jsonl")
+                || !std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_file())
+            {
+                continue;
+            }
             let Ok(path) = path.canonicalize() else {
                 continue;
             };
-            if !path.starts_with(&root)
-                || path.extension().and_then(|p| p.to_str()) != Some("jsonl")
-            {
+            if !path.starts_with(&root) {
                 continue;
             }
             let Some(stem) = path.file_stem().and_then(|p| p.to_str()) else {
@@ -348,7 +355,9 @@ impl NativeSource {
                 _ => None,
             };
             if let Some(id) = id.filter(|s| uuid(s)) {
-                if self.kind == ProviderKind::Codex && !codex_subscription_rollout(&path, id) {
+                if self.kind == ProviderKind::Codex
+                    && !codex_subscription_rollout(&path, id, &self.cwd)
+                {
                     continue;
                 }
                 matches.insert((id.to_owned(), path));
@@ -358,7 +367,7 @@ impl NativeSource {
     }
 }
 
-fn codex_subscription_rollout(path: &std::path::Path, id: &str) -> bool {
+fn codex_subscription_rollout(path: &std::path::Path, id: &str, cwd: &str) -> bool {
     use std::io::{BufRead, BufReader, Read};
     let Ok(file) = std::fs::File::open(path) else {
         return false;
@@ -374,60 +383,9 @@ fn codex_subscription_rollout(path: &std::path::Path, id: &str) -> bool {
     let Ok(value) = serde_json::from_slice::<serde_json::Value>(&line) else {
         return false;
     };
-    value["type"] == "session_meta"
+    vapor_providers::conversation::primary_codex_source(&value, cwd)
         && value["payload"]["id"] == id
         && value["payload"]["model_provider"] == "openai"
-}
-
-#[cfg(target_os = "linux")]
-fn writable_files(pid: u32) -> Vec<std::path::PathBuf> {
-    let base = std::path::PathBuf::from(format!("/proc/{pid}"));
-    let Ok(entries) = std::fs::read_dir(base.join("fd")) else {
-        return Vec::new();
-    };
-    entries
-        .flatten()
-        .filter_map(|e| {
-            let flags = std::fs::read_to_string(base.join("fdinfo").join(e.file_name())).ok()?;
-            let value = flags.lines().find_map(|s| s.strip_prefix("flags:"))?.trim();
-            if u32::from_str_radix(value, 8).ok()? & 3 == 0 {
-                return None;
-            }
-            std::fs::read_link(e.path()).ok()
-        })
-        .collect()
-}
-
-#[cfg(target_os = "macos")]
-fn writable_files(pid: u32) -> Vec<std::path::PathBuf> {
-    use std::os::unix::ffi::OsStrExt;
-    let Ok(out) = std::process::Command::new("/usr/sbin/lsof")
-        .args(["-nP", "-w", "-b", "-a", "-p", &pid.to_string(), "-F0fan"])
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .output()
-    else {
-        return Vec::new();
-    };
-    let mut write = false;
-    let mut result = Vec::new();
-    for field in out.stdout.split(|&b| b == 0) {
-        let field = field.strip_prefix(b"\n").unwrap_or(field);
-        match field.first() {
-            Some(b'f') => write = false,
-            Some(b'a') => write = matches!(&field[1..], b"w" | b"u"),
-            Some(b'n') if write => result.push(std::path::PathBuf::from(
-                std::ffi::OsStr::from_bytes(&field[1..]),
-            )),
-            _ => {}
-        }
-    }
-    result
-}
-
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn writable_files(_: u32) -> Vec<std::path::PathBuf> {
-    Vec::new()
 }
 
 type Receipt = (String, std::path::PathBuf);
@@ -488,9 +446,6 @@ impl Tracker {
         session: &vapor_proto::SessionId,
         source: &NativeSource,
     ) {
-        if let Some(home) = std::env::var_os("HOME") {
-            source.record_mission_source(std::path::Path::new(&home), token);
-        }
         self.native_conversation = None;
         let previous = self.previous.take();
         let Some(binding) = transport.trail_binding(token) else {
@@ -902,6 +857,48 @@ mod tests {
     }
 
     #[test]
+    fn native_codex_source_cannot_name_a_worker_or_side_chat() {
+        // A side chat may be the only rollout with an open writer while the
+        // primary editor is idle. The lease belongs to the primary session.
+        let id = vapor_providers::trail::new_claude_id(&[]).unwrap();
+        let profile = std::env::temp_dir().join(format!("vapor-trail-child-{id}"));
+        let sessions = profile.join("sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        let path = sessions.join(format!("rollout-fixture-{id}.jsonl"));
+        let source = NativeSource {
+            mission_run_id: None,
+            kind: ProviderKind::Codex,
+            bin: "codex".into(),
+            cwd: "/repo".into(),
+            explicit_id: None,
+            pid: std::process::id(),
+            profile_key: vapor_providers::trail::profile_key(&profile).unwrap(),
+            profile: profile.clone(),
+        };
+        let writer = std::fs::File::create(&path).unwrap();
+        let mut observations = Vec::new();
+        for (thread, cwd) in [
+            ("subagent", "/repo"),
+            ("tui_side_chat", "/repo"),
+            ("user", "/another"),
+            ("user", "/repo"),
+        ] {
+            std::fs::write(
+                &path,
+                serde_json::json!({"type":"session_meta",
+                "payload":{"id":id, "model_provider":"openai","source":"cli",
+                "thread_source":thread,"cwd":cwd}})
+                .to_string(),
+            )
+            .unwrap();
+            observations.push(source.receipt_source().is_some());
+        }
+        drop(writer);
+        std::fs::remove_dir_all(profile).unwrap();
+        assert_eq!(observations, [false, false, false, true]);
+    }
+
+    #[test]
     fn verify_native_codex_rollout_identity_and_billing_route() {
         use std::io::Write;
         let id = "8842a3a5-b05f-49eb-82c5-afc979c92bd0";
@@ -921,10 +918,10 @@ mod tests {
             serde_json::json!({"type":"session_meta","payload":{"id":id,"model_provider":"custom"}})
         )
         .unwrap();
-        assert!(!codex_subscription_rollout(&path, id));
+        assert!(!codex_subscription_rollout(&path, id, "/"));
         std::fs::write(&path, serde_json::json!({"type":"session_meta","payload":{"id":id,"model_provider":"openai"}}).to_string()).unwrap();
-        assert!(codex_subscription_rollout(&path, id));
-        assert!(!codex_subscription_rollout(&path, "another-id"));
+        assert!(codex_subscription_rollout(&path, id, "/"));
+        assert!(!codex_subscription_rollout(&path, "another-id", "/"));
         drop(f);
         std::fs::remove_file(&path).unwrap();
     }
