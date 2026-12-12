@@ -6,9 +6,8 @@
 //!
 //! When `VAPOR_LEAN_ORACLE` is set (as in `bash proofs/check.sh` and the
 //! `formal-lean` CI job), missing or failing oracle binaries fail the suite
-//! unconditionally. When unset, the suite uses `proofs/.lake/build/bin/vapor-proofs-oracle`
-//! if prebuilt locally and still exercises wire encoding and invariant checks
-//! on machines without `elan`.
+//! unconditionally. When unset, `cargo test --workspace` exercises wire
+//! formatting without spawning stale or cross-architecture binaries.
 
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -69,24 +68,14 @@ impl OracleClient {
 }
 
 fn resolve_oracle_path() -> Option<PathBuf> {
-    if let Some(raw) = std::env::var_os("VAPOR_LEAN_ORACLE") {
-        let path = PathBuf::from(raw);
-        assert!(
-            path.is_file(),
-            "VAPOR_LEAN_ORACLE points to missing file: {}",
-            path.display()
-        );
-        return Some(path);
-    }
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let bin_dir = manifest_dir.join("../../proofs/.lake/build/bin");
-    for candidate in ["vapor-proofs-oracle", "vapor-proofs-oracle.exe"] {
-        let full = bin_dir.join(candidate);
-        if full.is_file() {
-            return Some(full);
-        }
-    }
-    None
+    let raw = std::env::var_os("VAPOR_LEAN_ORACLE")?;
+    let path = PathBuf::from(raw);
+    assert!(
+        path.is_file(),
+        "VAPOR_LEAN_ORACLE points to missing file: {}",
+        path.display()
+    );
+    Some(path)
 }
 
 fn shared_oracle() -> Option<&'static Mutex<OracleClient>> {
@@ -522,6 +511,123 @@ fn oracle_catches_planted_rust_disagreements() {
     let boundary_9000 = oracle.request("RANK_KEY\t1000\t0\ta\t9000,18000,2000\t-");
     assert!(boundary_8999.starts_with("OK\tRANK_KEY\t0\t"));
     assert!(boundary_9000.starts_with("OK\tRANK_KEY\t1\t"));
+
+    // 4. `window_limited` boundaries on full (`10_000` bps) windows:
+    //    - resetless full window blocks for `now - observed <= 900`, unblocks at `901`,
+    //      and unblocks when `now < observed`;
+    //    - full window with `resets_at_secs = 2000` blocks at `1999`, unblocks at `2000`.
+    assert_eq!(oracle.request("RESET"), "OK\tRESET");
+    let mut ledger = PoolLedger::new();
+    let full_resetless = AccountRecord {
+        facets: Default::default(),
+        id: AccountId("claude:resetless".into()),
+        label: "claude:resetless".into(),
+        provider: ProviderKind::Claude,
+        host_id: None,
+        pinned_host: None,
+        config_dir: None,
+        readiness: AccountReadiness::Ready,
+        usage: Some(UsageSnapshot {
+            observed_at_secs: 1_000,
+            five_hour: Some(QuotaWindow {
+                used: BasisPoints::FULL,
+                resets_at_secs: None,
+                window_secs: 18_000,
+            }),
+            weekly: None,
+            groups: Vec::new(),
+            earned_reset_available: false,
+        }),
+        active_sessions: 0,
+        active_frontier_sessions: 0,
+        supports_images: true,
+    };
+    assert_eq!(
+        oracle.request(&format_upsert_cmd(&full_resetless)),
+        "OK\tUPSERT\t0\t0"
+    );
+    ledger.upsert_account(full_resetless);
+    let policy = RoutingPolicy::default();
+    for (now, should_acquire) in [
+        (999u64, true),
+        (1_000, false),
+        (1_900, false),
+        (1_901, true),
+    ] {
+        let req = AcquireLeaseRequest {
+            session_id: SessionId(format!("s-{now}")),
+            host_id: HostId("host-1".into()),
+            provider: ProviderKind::Claude,
+            tier: ModelTier::Standard,
+            ttl_secs: 60,
+            has_queued_images: false,
+            exclude_accounts: Vec::new(),
+            allow_model_fallback: false,
+            allow_cross_provider: false,
+        };
+        let rust_got = ledger.acquire(&req, now, &policy);
+        let lean_got = oracle.request(&format_acquire_cmd(now, &req, &policy));
+        assert_eq!(rust_got.is_some(), should_acquire, "now={now}");
+        if let Some(lease) = rust_got {
+            assert!(lean_got.starts_with(&format!("OK\tLEASE\t{}\t", lease.token.0)));
+            assert!(ledger.release(lease.token).is_some());
+            assert_eq!(
+                oracle.request(&format!("RELEASE\t{}", lease.token.0)),
+                "OK\tRELEASE\t1"
+            );
+        } else {
+            assert_eq!(lean_got, "OK\tNONE");
+        }
+    }
+
+    assert_eq!(oracle.request("RESET"), "OK\tRESET");
+    let mut ledger2 = PoolLedger::new();
+    let full_timed = AccountRecord {
+        facets: Default::default(),
+        id: AccountId("claude:timed".into()),
+        label: "claude:timed".into(),
+        provider: ProviderKind::Claude,
+        host_id: None,
+        pinned_host: None,
+        config_dir: None,
+        readiness: AccountReadiness::Ready,
+        usage: Some(UsageSnapshot {
+            observed_at_secs: 1_000,
+            five_hour: None,
+            weekly: Some(QuotaWindow {
+                used: BasisPoints::FULL,
+                resets_at_secs: Some(2_000),
+                window_secs: 604_800,
+            }),
+            groups: Vec::new(),
+            earned_reset_available: false,
+        }),
+        active_sessions: 0,
+        active_frontier_sessions: 0,
+        supports_images: true,
+    };
+    assert_eq!(
+        oracle.request(&format_upsert_cmd(&full_timed)),
+        "OK\tUPSERT\t0\t0"
+    );
+    ledger2.upsert_account(full_timed);
+    for (now, should_acquire) in [(1_999u64, false), (2_000, true)] {
+        let req = AcquireLeaseRequest {
+            session_id: SessionId(format!("st-{now}")),
+            host_id: HostId("host-1".into()),
+            provider: ProviderKind::Claude,
+            tier: ModelTier::Standard,
+            ttl_secs: 60,
+            has_queued_images: false,
+            exclude_accounts: Vec::new(),
+            allow_model_fallback: false,
+            allow_cross_provider: false,
+        };
+        let rust_got = ledger2.acquire(&req, now, &policy);
+        let lean_got = oracle.request(&format_acquire_cmd(now, &req, &policy));
+        assert_eq!(rust_got.is_some(), should_acquire, "now={now}");
+        assert_eq!(lean_got == "OK\tNONE", !should_acquire);
+    }
 }
 
 proptest! {
