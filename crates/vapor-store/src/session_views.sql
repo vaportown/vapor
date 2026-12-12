@@ -85,3 +85,4 @@ CREATE TABLE IF NOT EXISTS _vapor_dispatch_receipts(
     task TEXT NOT NULL, incarnation TEXT NOT NULL,
     PRIMARY KEY(host, request_id)
 ) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS vapor_dispatch_by_task ON _vapor_dispatch_receipts(task);

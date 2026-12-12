@@ -189,7 +189,10 @@ fn scoped_router(
         .merge(crate::registry::routes())
         .route("/v1/tasks", get(list_tasks))
         .route("/v1/tasks/{id}", get(get_task).delete(dismiss_task))
-        .route("/v1/tasks/{id}/attach", post(attach_task))
+        .route(
+            "/v1/tasks/{id}/attach",
+            post(attach_task).layer(axum::Extension(rule)),
+        )
         .route("/v1/tasks/{id}/approvals", get(task_approvals))
         .route("/v1/sessions/adopt", post(adopt_session))
         .route("/v1/tasks/{id}/focus", post(focus_task))
@@ -934,8 +937,17 @@ fn registration_error(err: io::Error) -> (StatusCode, String) {
 async fn attach_task(
     State(state): State<DaemonState>,
     Path(id): Path<String>,
+    axum::Extension(rule): axum::Extension<HostRule>,
     Json(req): Json<AttachTaskRequest>,
 ) -> Result<Json<TaskRecord>, (StatusCode, String)> {
+    if matches!(rule, HostRule::Remote | HostRule::Relay)
+        && req.host_id.as_ref() == Some(state.host_id())
+    {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "Register the wrapper on its own host.".into(),
+        ));
+    }
     match state
         .attach_task(&id, req)
         .await
@@ -1500,6 +1512,27 @@ mod tests {
                     account_id: vapor_proto::AccountId("codex:fixture".into()),
                     rex_block: Some("block:late".into()),
                 };
+                for (host_id, pid) in [
+                    (Some(vapor_proto::HostId("other".into())), attach.pid),
+                    (None, attach.pid),
+                    (attach.host_id.clone(), 0),
+                ] {
+                    let mut foreign = attach.clone();
+                    foreign.host_id = host_id;
+                    foreign.pid = pid;
+                    assert!(state.attach_task(&id, foreign).await.unwrap().is_none());
+                    assert_eq!(send_routed(app.clone(), &check, "fixture").await.0, 502);
+                }
+                let remote = scoped_router(state.clone(), None, false, HostRule::Remote);
+                let (status, _) = send_dispatch(
+                    remote,
+                    &format!("/v1/tasks/{id}/attach"),
+                    &serde_json::to_value(&attach).unwrap(),
+                    "fixture",
+                )
+                .await;
+                assert_eq!(status, 403);
+                assert_eq!(send_routed(app.clone(), &check, "fixture").await.0, 502);
                 state.attach_task(&id, attach).await.unwrap().unwrap();
                 let (status, reply) = send_routed(app.clone(), &check, "fixture").await;
                 assert_eq!(status, 200);

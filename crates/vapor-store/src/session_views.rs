@@ -255,7 +255,22 @@ pub enum DispatchLookup {
     Confirmed(Box<TaskRecord>),
 }
 
+pub(super) fn reserved_launch(conn: &SqliteConn, task: &str) -> Result<bool, String> {
+    Ok(!conn
+        .query_cached(
+            "SELECT 1 FROM _vapor_dispatch_receipts WHERE task=?1 LIMIT 1",
+            &[task.into()],
+        )?
+        .is_empty())
+}
+
 impl VaporStore {
+    /// A wrapper for this launch must register on the host that reserved it.
+    pub fn requires_local_attachment(&self, task: &str) -> Result<bool, String> {
+        let db = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        reserved_launch(&db.conn, task)
+    }
+
     /// Only the original local task can prove the launch. A missing source, a tombstone,
     /// and an interrupted launch all consume the key without confirming a session.
     pub fn local_dispatch(&self, host: &str, key: &DispatchKey) -> Result<DispatchLookup, String> {

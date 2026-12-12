@@ -2345,7 +2345,7 @@ impl DaemonState {
             .map_err(DispatchError::Failed)?;
         let route = RoutedLaunch {
             choice: req.route.choice,
-            receipt: key.zip(req.receipt.map(|r| r.action)),
+            receipt: key.clone().zip(req.receipt.map(|r| r.action)),
         };
         let dispatch = DispatchRequest {
             prompt: req.prompt,
@@ -2354,8 +2354,34 @@ impl DaemonState {
             cwd: req.cwd,
             provider: None,
         };
-        self.dispatch_checked(dispatch, None, None, None, Some(route))
+        let response = self
+            .dispatch_checked(dispatch, None, None, None, Some(route))
+            .await?;
+        // A wrapper can attach while Rex loses its reply. Before reporting success,
+        // require the same durable local receipt that a reconnecting client would see.
+        let Some(key) = key else { return Ok(response) };
+        match self.lookup_launch(key).await? {
+            vapor_store::session_views::DispatchLookup::Confirmed(task)
+                if task.id == response.task.id && task.prompt == response.task.prompt =>
+            {
+                Ok(DispatchResponse { task: *task })
+            }
+            _ => Err(DispatchError::Failed("No confirmed launch receipt.".into())),
+        }
+    }
+
+    async fn lookup_launch(
+        &self,
+        key: vapor_store::session_views::DispatchKey,
+    ) -> Result<vapor_store::session_views::DispatchLookup, DispatchError> {
+        let db = self
+            .vapor_store()
+            .map_err(|e| DispatchError::Failed(e.to_string()))?;
+        let host = self.host_id().0.clone();
+        crate::blocking::run(move || db.local_dispatch(&host, &key))
             .await
+            .map_err(|e| DispatchError::Failed(e.to_string()))?
+            .map_err(DispatchError::Failed)
     }
 
     pub(crate) async fn dispatch_forum(
@@ -2443,16 +2469,7 @@ impl DaemonState {
         let receipt = route.and_then(|r| r.receipt);
         if let Some((key, action)) = &receipt {
             use vapor_store::session_views::DispatchLookup;
-            let db = self
-                .vapor_store()
-                .map_err(|e| DispatchError::Failed(e.to_string()))?;
-            let host = self.host_id().0.clone();
-            let lookup = key.clone();
-            let result = crate::blocking::run(move || db.local_dispatch(&host, &lookup))
-                .await
-                .map_err(|e| DispatchError::Failed(e.to_string()))?
-                .map_err(DispatchError::Failed)?;
-            match result {
+            match self.lookup_launch(key.clone()).await? {
                 DispatchLookup::Missing
                     if *action == vapor_proto::dispatch::ReceiptAction::Start => {}
                 DispatchLookup::Different => {
@@ -3121,17 +3138,31 @@ impl DaemonState {
                 .find(|l| l.session_id == req.session_id)
                 .map(|l| l.tier)
         };
-        let updated = {
-            let mut store = self
+        let state = self.clone();
+        let id = id.to_owned();
+        let updated = crate::blocking::run(move || -> io::Result<Option<TaskRecord>> {
+            let db = state.vapor_store()?;
+            let mut store = state
                 .inner
                 .tasks
                 .write()
                 .map_err(|_| io::Error::other("task store lock poisoned"))?;
-            if req.host_id.as_ref().is_none_or(|h| h == self.host_id()) {
-                store.allow_pane_registration(req.rex_block.as_deref(), Some(id))?;
+            if (req.host_id.as_ref() != Some(state.host_id())
+                || req.pid == 0
+                || !vapor_proto::dispatch::usable_launch_id(&req.session_id.0))
+                && db
+                    .requires_local_attachment(&id)
+                    .map_err(io::Error::other)?
+            {
+                return Ok(None);
             }
-            store.attach(id, &req, Some(&self.inner.host_id), active_tier, now)
-        };
+            if req.host_id.as_ref().is_none_or(|h| h == state.host_id()) {
+                store.allow_pane_registration(req.rex_block.as_deref(), Some(&id))?;
+            }
+            Ok(store.attach(&id, &req, Some(state.host_id()), active_tier, now))
+        })
+        .await
+        .map_err(io::Error::other)??;
 
         if let Some(ref task) = updated {
             self.persist_tasks().await?;

@@ -516,6 +516,49 @@ fn unrecognized_witness_stays_untouched_and_the_general_store_remains_usable() {
 }
 
 #[test]
+fn a_replica_cannot_supply_or_replace_a_local_launch_attachment() {
+    let db = VaporStore::open_in_memory(HOST).unwrap();
+    let request = serde_json::from_value(serde_json::json!({
+        "prompt":"review", "host_id":HOST, "route":{"choice":"auto", "ultra":false},
+        "receipt":{"id":"0123456789abcdef0123456789abcdef", "action":"start"}
+    }))
+    .unwrap();
+    let key = DispatchKey::for_request(&request).unwrap().unwrap();
+    let mut local = task("task-123-1", 2);
+    local.prompt = "review".into();
+    local.rex_block = None;
+    db.create_local_dispatch(HOST, &local, Some(&key)).unwrap();
+    let sync = |seq: u64| {
+        let change: SyncChange = serde_json::from_value(serde_json::json!({
+            "serverSeq":seq, "namespace":"core", "table":"core_tasks", "pk":local.id,
+            "op":"upsert", "hlc":vapor_proto::HlcStamp::format(4000 * seq, 0, "abcdef0000000001"),
+            "fence":seq+1, "envelope":{
+                "id":local.id, "session_id":"replica-session", "rex_block":"replica-pane",
+                "title_pinned":true, "title":format!("Reviewed {seq}")
+            },
+            "changedCols":["session_id","rex_block","title_pinned","title"]
+        }))
+        .unwrap();
+        db.apply_remote_changes(&[change], seq).unwrap();
+    };
+    sync(1);
+    assert!(matches!(
+        db.local_dispatch(HOST, &key).unwrap(),
+        DispatchLookup::Unconfirmed
+    ));
+    local.session_id = Some(vapor_proto::SessionId("local-wrapper".into()));
+    local.updated_at_secs = 3;
+    db.upsert_task_fenced(&local, 2, 6_000).unwrap();
+    sync(2);
+    let DispatchLookup::Confirmed(record) = db.local_dispatch(HOST, &key).unwrap() else {
+        panic!("the local wrapper is attached")
+    };
+    assert_eq!(record.session_id, local.session_id);
+    assert_eq!(record.rex_block, None);
+    assert_eq!(record.title, "Reviewed 2");
+}
+
+#[test]
 fn a_dispatch_receipt_and_its_task_commit_together_and_outlive_removal() {
     use vapor_proto::dispatch::RoutedDispatchRequest;
     let request = |prompt: &str| {
