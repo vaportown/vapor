@@ -34,6 +34,7 @@ tokio-rustls = { workspace = true, optional = true }
 tokio-tungstenite = { workspace = true, optional = true }
 webpki-roots = { workspace = true, optional = true }
 vapor-tls = { workspace = true, optional = true }
+vapor-notify = { workspace = true }
 vapor-proto = { workspace = true }
 vapor-core = { workspace = true }
 vapor-store = { workspace = true }
