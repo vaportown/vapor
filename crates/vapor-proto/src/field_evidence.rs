@@ -4,10 +4,24 @@
 //! Read-only searches within explicit, exact Field revisions. No input can name a file or SQL.
 use crate::field_memory::{MemoryBody, MemoryEntry, MemoryRead, Relation, exact_reference};
 use serde::{Deserialize, Serialize};
+use std::cmp::Reverse;
 
 pub const MAX_PINS: usize = 16;
 pub const PAGE_PINS: usize = 2;
 pub const MAX_PAGE_BYTES: usize = 32 * 1024;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EvidenceOrder {
+    #[default]
+    Pins,
+    Relevance,
+}
+impl EvidenceOrder {
+    fn is_pins(&self) -> bool {
+        *self == Self::Pins
+    }
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -22,6 +36,8 @@ pub struct EvidenceSearch {
     pub project: String,
     pub pins: Vec<String>,
     pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "EvidenceOrder::is_pins")]
+    pub order: EvidenceOrder,
     pub links_to: Option<EvidenceLink>,
     pub purpose: Option<String>,
     pub known_through: Option<u64>,
@@ -34,7 +50,7 @@ pub struct EvidenceSearch {
 #[serde(deny_unknown_fields)]
 pub struct EvidencePage {
     pub rows: Vec<MemoryEntry>,
-    /// Position in the caller's own pin list. Independent of matches, their size or visibility.
+    /// Advance by a fixed page width, bounded by the number of input pins, independent of matches.
     pub next_offset: Option<usize>,
 }
 
@@ -69,6 +85,7 @@ impl EvidenceSearch {
                 !p.trim().is_empty() && p.len() <= 256 && !p.chars().any(char::is_control)
             })
             && (1..=MAX_PINS).contains(&self.pins.len())
+            && (self.order != EvidenceOrder::Relevance || self.text.is_some())
             && self.offset < self.pins.len()
             && self.offset.is_multiple_of(PAGE_PINS)
             && self
@@ -100,40 +117,82 @@ impl EvidenceSearch {
         }
     }
 
-    pub fn matches(&self, row: &MemoryEntry) -> bool {
+    /// A whole-field literal match precedes a partial match. Count nonoverlapping occurrences
+    /// in visible content only. The producer and consuming CLI use the same ordering.
+    pub fn match_strength(&self, row: &MemoryEntry) -> Option<(bool, usize)> {
         if let Some(link) = &self.links_to {
             let MemoryBody::Claim { evidence, .. } = &row.body else {
-                return false;
+                return None;
             };
             if !evidence.iter().any(|e| {
                 e.observation == link.observation && link.relation.is_none_or(|r| e.relation == r)
             }) {
-                return false;
+                return None;
             }
         }
-        let Some(text) = &self.text else { return true };
+        let Some(text) = &self.text else {
+            return Some((false, 0));
+        };
         let needle = text.to_lowercase();
-        let contains = |s: &str| s.to_lowercase().contains(&needle);
-        match &row.body {
-            MemoryBody::Observation { text, .. } => contains(text),
+        let fields: [&str; 2] = match &row.body {
+            MemoryBody::Observation { text, .. } => [text, ""],
             MemoryBody::Claim {
                 proposition,
                 statement,
                 ..
-            } => contains(proposition) || contains(statement),
-            MemoryBody::Withdraw { reason } => contains(reason),
+            } => [proposition, statement],
+            MemoryBody::Withdraw { reason } => [reason, ""],
+        };
+        if self.order == EvidenceOrder::Pins {
+            return fields
+                .iter()
+                .any(|s| s.to_lowercase().contains(&needle))
+                .then_some((false, 0));
         }
+        let mut whole = false;
+        let mut count = 0;
+        for field in fields {
+            let folded = field.to_lowercase();
+            whole |= folded == needle;
+            count += folded.matches(&needle).count();
+        }
+        (count > 0).then_some((whole, count))
+    }
+
+    pub fn matches(&self, row: &MemoryEntry) -> bool {
+        self.match_strength(row).is_some()
     }
 
     pub fn accepts(&self, page: &EvidencePage) -> bool {
-        if !self.valid() || page.next_offset != self.next_offset() || page.rows.len() > PAGE_PINS {
+        if !self.valid()
+            || page.next_offset != self.next_offset()
+            || page.rows.len() > PAGE_PINS.min(self.pins.len() - self.offset)
+        {
             return false;
         }
-        let mut pins = self.pins.iter().skip(self.offset).take(PAGE_PINS);
-        page.rows.iter().all(|row| {
-            pins.any(|pin| pin == &row.receipt.reference)
-                && matches_read(&self.read(&row.receipt.reference), row)
-                && self.matches(row)
+        let mut previous = None;
+        page.rows.iter().enumerate().all(|(index, row)| {
+            if page.rows[..index]
+                .iter()
+                .any(|prior| prior.receipt.reference == row.receipt.reference)
+            {
+                return false;
+            }
+            let Some(pin) = self.pins.iter().position(|p| p == &row.receipt.reference) else {
+                return false;
+            };
+            if self.order == EvidenceOrder::Pins
+                && !(self.offset..self.offset + PAGE_PINS).contains(&pin)
+            {
+                return false;
+            }
+            let Some(strength) = self.match_strength(row) else {
+                return false;
+            };
+            let key = (Reverse(strength), pin);
+            let ordered = previous.is_none_or(|prior| prior < key);
+            previous = Some(key);
+            ordered && matches_read(&self.read(&row.receipt.reference), row)
         })
     }
 }
@@ -151,6 +210,7 @@ mod tests {
             project: "books".into(),
             pins,
             text: None,
+            order: EvidenceOrder::Pins,
             links_to: None,
             purpose: None,
             known_through: None,

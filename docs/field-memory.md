@@ -84,3 +84,8 @@ Use `vapor field memory search --stdin` with up to sixteen exact revision pins. 
 ```
 
 `text` matches a literal case-insensitive substring in an observation, a claim's proposition or statement, or a withdrawal reason. `links_to` selects claims with a direct edge to the exact observation. Omit `relation` to match either supporting or challenging evidence. Both filters are optional. Supply `known_through` and `effective_at` for a historical view under current source access. Result order follows the supplied pins. Add `--markdown` after `--stdin` to print a readable report with literal source text and exact references. Searches stay on the host and create no derived index.
+
+
+Add `"order": "relevance"` and a nonempty `text` to rank matching evidence across the supplied pins. A whole-field literal match comes first, followed by the number of nonoverlapping matches in the record’s visible text. Matching ignores letter case. Equal-strength records keep their original pin order. For a claim, the host examines its proposition and statement. The default order remains `pins`.
+
+Ranked pages return up to two records. Each request checks at most sixteen exact pins and their current source grants, lineage, protected text and expiry. Only those admitted records can affect the order. Continue using the supplied offset with the same query. Each page is a fresh read, so withdrawals between requests can move a record into an earlier page. Restart at offset zero for an updated first page. The continuation depends only on the number of supplied pins and can lead to an empty page.

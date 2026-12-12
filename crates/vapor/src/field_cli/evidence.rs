@@ -4,7 +4,7 @@
 use super::INVALID_REPLY;
 use std::fmt::Write;
 use vapor_proto::{
-    field_evidence::{EvidencePage, EvidenceSearch},
+    field_evidence::{EvidenceOrder, EvidencePage, EvidenceSearch},
     field_memory::{MemoryBody, Relation},
 };
 
@@ -61,7 +61,11 @@ pub(super) fn reply(
         }
     }
     if let Some(offset) = page.next_offset {
-        writeln!(out, "\nContinue at input offset {offset}.").unwrap();
+        let position = match query.order {
+            EvidenceOrder::Pins => "input offset",
+            EvidenceOrder::Relevance => "ranked offset",
+        };
+        writeln!(out, "\nContinue at {position} {offset}.").unwrap();
     }
     Ok(out)
 }
@@ -97,5 +101,53 @@ mod tests {
         q.offset = 0;
         row["body"]["text"] = json!("mark\u{001b}clear");
         assert_eq!(reply(&q, &page(row), true), Err(INVALID_REPLY));
+    }
+    #[test]
+    fn relevance_rejects_wrong_order_and_duplicate_pins_even_with_altered_text() {
+        let query = json!({"project":"book","pins":["observation/a#r1","observation/b#r1","observation/c#r1"],"text":"Fern"});
+        let default: EvidenceSearch = serde_json::from_value(query.clone()).unwrap();
+        assert!(
+            serde_json::to_value(default)
+                .unwrap()
+                .get("order")
+                .is_none()
+        );
+        let mut ranked = query;
+        ranked["order"] = json!("relevance");
+        let mut ranked: EvidenceSearch = serde_json::from_value(ranked).unwrap();
+        let row = |pin: &str, text: &str| {
+            json!({
+                "project":"book","scope":"read","actor":"person","receipt":{"reference":pin,"sequence":1,"recorded_at":1},
+                "body":{"kind":"observation","source":{"kind":"firsthand"},"text":text},"witnesses":[]
+            })
+        };
+        let whole = row("observation/c#r1", "fern");
+        let partial = row("observation/a#r1", "A fern.");
+        let page = |rows: Value, next: Option<usize>| {
+            serde_json::to_vec(&json!({"rows":rows,"next_offset":next})).unwrap()
+        };
+        let good = page(json!([whole, partial]), Some(2));
+        assert!(
+            reply(&ranked, &good, true)
+                .unwrap()
+                .contains("Continue at ranked offset 2.")
+        );
+        for bad in [
+            json!([partial, whole]),
+            json!([whole, row("observation/c#r1", "A fern.")]),
+            json!([whole, row("observation/outside#r1", "A fern.")]),
+        ] {
+            assert_eq!(
+                reply(&ranked, &page(bad, Some(2)), false),
+                Err(INVALID_REPLY)
+            );
+        }
+        ranked.offset = 2;
+        assert_eq!(
+            reply(&ranked, &page(json!([whole, partial]), None), false),
+            Err(INVALID_REPLY)
+        );
+        ranked.text = None;
+        assert!(!ranked.valid());
     }
 }
