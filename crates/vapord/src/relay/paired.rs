@@ -16,7 +16,10 @@ use std::{
     path::Path,
     time::Duration,
 };
-use vapor_proto::session_views::{paired::*, *};
+use vapor_proto::{
+    fuel_views::{FuelSeries, PAIRED_FUEL_READ_FEATURE, ReadFuelWindow},
+    session_views::{paired::*, *},
+};
 
 fn trusted_origin(cloud: &CloudConfig) -> bool {
     if cloud.relay_url == PAIRED_ISSUER {
@@ -102,6 +105,7 @@ pub(super) async fn features(state: &DaemonState, cfg: &RelayConfig) -> Vec<&'st
         vec![
             PAIRED_READ_FEATURE,
             PAIRED_SUBSCRIPTIONS_FEATURE,
+            PAIRED_FUEL_READ_FEATURE,
             notifications::FEATURE,
         ]
     } else {
@@ -109,8 +113,22 @@ pub(super) async fn features(state: &DaemonState, cfg: &RelayConfig) -> Vec<&'st
     }
 }
 
-async fn eligible(cloud: &CloudConfig, id: &str) -> Option<PairedSessionAudience> {
-    let path = format!("/api/relay/v2/session-views/recipient?device_id={id}");
+#[derive(Clone, Copy)]
+enum Purpose {
+    Sessions,
+    Fuel,
+}
+
+async fn eligible(
+    cloud: &CloudConfig,
+    id: &str,
+    purpose: Purpose,
+) -> Option<PairedSessionAudience> {
+    let prefix = match purpose {
+        Purpose::Sessions => "session-views",
+        Purpose::Fuel => "fuel-views",
+    };
+    let path = format!("/api/relay/v2/{prefix}/recipient?device_id={id}");
     serde_json::from_slice(&current_issuer(cloud, &path, None).await?).ok()
 }
 
@@ -160,11 +178,32 @@ async fn current_issuer(cloud: &CloudConfig, path: &str, body: Option<Vec<u8>>) 
     .flatten()
 }
 
-pub(crate) async fn create(
-    state: DaemonState,
-    d: CreatePairedSessionView,
-) -> Result<SessionViewLocator, StatusCode> {
-    if !device_identifier(&d.device_id) || d.host_id != state.host_id().0 {
+pub(crate) struct ConfirmedFuelDevice {
+    cloud: CloudConfig,
+    target: PairedSessionAudience,
+}
+impl ConfirmedFuelDevice {
+    pub(crate) fn current(&self, state: &DaemonState) -> Option<&PairedSessionAudience> {
+        (pairing(state).as_ref() == Some(&self.cloud)).then_some(&self.target)
+    }
+}
+
+pub(crate) async fn confirm_fuel_device(
+    state: &DaemonState,
+    host: &str,
+    device: &str,
+) -> Result<ConfirmedFuelDevice, StatusCode> {
+    let (cloud, target) = confirm(state, host, device, Purpose::Fuel).await?;
+    Ok(ConfirmedFuelDevice { cloud, target })
+}
+
+async fn confirm(
+    state: &DaemonState,
+    host: &str,
+    device: &str,
+    purpose: Purpose,
+) -> Result<(CloudConfig, PairedSessionAudience), StatusCode> {
+    if !device_identifier(device) || host != state.host_id().0 {
         return Err(StatusCode::BAD_REQUEST);
     }
     let s = state.clone();
@@ -173,18 +212,28 @@ pub(crate) async fn create(
         .ok()
         .flatten()
         .ok_or(StatusCode::FORBIDDEN)?;
-    let target = tokio::time::timeout(Duration::from_secs(8), eligible(&cloud, &d.device_id))
+    let target = tokio::time::timeout(Duration::from_secs(8), eligible(&cloud, device, purpose))
         .await
         .ok()
         .flatten()
         .ok_or(StatusCode::FORBIDDEN)?;
-    if !target.valid()
-        || target.device_id != d.device_id
-        || target.host_id != d.host_id
+    if !match purpose {
+        Purpose::Sessions => target.valid(),
+        Purpose::Fuel => target.valid_for_fuel(),
+    } || target.device_id != device
+        || target.host_id != host
         || Some(target.host_device_id.as_str()) != cloud.device_id.as_deref()
     {
         return Err(StatusCode::FORBIDDEN);
     }
+    Ok((cloud, target))
+}
+
+pub(crate) async fn create(
+    state: DaemonState,
+    d: CreatePairedSessionView,
+) -> Result<SessionViewLocator, StatusCode> {
+    let (cloud, target) = confirm(&state, &d.host_id, &d.device_id, Purpose::Sessions).await?;
     crate::blocking::run(move || {
         if pairing(&state).as_ref() != Some(&cloud) {
             return None;
@@ -217,6 +266,12 @@ pub(super) struct Watch {
 #[derive(Deserialize)]
 #[serde(tag = "type", deny_unknown_fields)]
 pub(super) enum Incoming {
+    #[serde(rename = "fuel_view_read")]
+    Fuel {
+        request_id: String,
+        authority: PairedSessionAudience,
+        request: ReadFuelWindow,
+    },
     #[serde(rename = "sessions_view_read")]
     Read {
         request_id: String,
@@ -234,6 +289,11 @@ pub(super) enum Incoming {
 #[derive(Serialize)]
 #[serde(tag = "type")]
 enum Outgoing {
+    #[serde(rename = "fuel_view_result")]
+    Fuel {
+        request_id: String,
+        series: Option<FuelSeries>,
+    },
     #[serde(rename = "sessions_view_result")]
     Result {
         request_id: String,
@@ -285,16 +345,23 @@ pub(super) async fn answer(
 ) -> Option<String> {
     let (state, cfg) = (state.clone(), cfg.clone());
     crate::blocking::run(move || {
-        let (id, target) = match &incoming {
+        let (id, target, valid) = match &incoming {
+            Incoming::Fuel {request_id,authority,..} => (request_id,authority,authority.valid_for_fuel()),
             Incoming::Read { request_id, authority, .. }
-            | Incoming::Check { request_id, authority, .. } => (request_id, authority),
+            | Incoming::Check { request_id, authority, .. } => (request_id, authority, authority.valid()),
         };
-        if !device_identifier(id) || !target.valid() || target.host_id != cfg.host_id {
+        if !device_identifier(id) || !valid || target.host_id != cfg.host_id {
             return None;
         }
         let target = target.clone();
         let link = || same_link(&state, &cfg, Some(&target.host_device_id));
         let result = match incoming {
+            Incoming::Fuel { request_id, request, .. } => {
+                let series = if request.host_id == target.host_id && link() {
+                    crate::session_views::fuel::paired_read(&state,&request,&target).filter(|_|link())
+                } else {None};
+                Outgoing::Fuel {request_id,series}
+            }
             Incoming::Read { request_id, request, .. } => {
                 let mut result = SessionViewResult::Unavailable;
                 if request.valid() && request.host_id == target.host_id && link() {

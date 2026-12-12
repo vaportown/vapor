@@ -602,3 +602,35 @@ async fn archive_and_actionable_question_admission_have_one_order() {
     drop(wrapper.stdin.take());
     assert!(wrapper.wait().await.unwrap().success());
 }
+
+#[tokio::test]
+async fn mac_mailbox_pages_find_older_questions_among_unrelated_open_records() {
+    let addr = serve(crate::refusing_state()).await;
+    async fn create(addr: SocketAddr, index: usize, kind: &str, surfaces: Vec<&str>) -> String {
+        let mut ask =
+            json!({"request_id":format!("mixed-{index}"),"kind":kind,"title":"Synthetic item"});
+        if kind == "needs_you" {
+            ask["request"] = json!({"answer":{"kind":"text"},"actions":[{"id":"reply","label":"Reply","surfaces":surfaces}],"answer_path":"mailbox"});
+        }
+        let (status, body) = post_as(addr, TOKEN, "/v2/notifications", ask).await;
+        assert_eq!(status, 200);
+        body["notification"]["id"].as_str().unwrap().to_owned()
+    }
+    let original = create(addr, 0, "needs_you", vec!["mac"]).await;
+    for i in 1..37 {
+        create(addr, i, "report", vec![]).await;
+    }
+    let phone_only = create(addr, 37, "needs_you", vec!["ios"]).await;
+    let second = create(addr, 38, "needs_you", vec![]).await;
+    let stem = "/v2/notifications?mailbox_for=mac&limit=1";
+    let first = get(addr, stem).await;
+    let visible = first["notifications"][0]["id"].as_str().unwrap();
+    assert_ne!(visible, phone_only);
+    assert!(visible == original || visible == second);
+    assert_eq!(first["next_before"], visible);
+    let page = get(addr, &format!("{stem}&before={visible}")).await;
+    let older = page["notifications"][0]["id"].as_str().unwrap();
+    assert_ne!(older, visible);
+    assert!(older == original || older == second);
+    assert!(page["next_before"].is_null());
+}

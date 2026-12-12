@@ -218,6 +218,46 @@ pub fn wait_readable(pipe: &ChildStdout, timeout: Duration) -> io::Result<bool> 
     }
 }
 
+/// Finds a named command file in one absolute search directory using metadata alone.
+/// A positive result identifies a regular file with a recognized executable form.
+/// An incomplete lookup (including a relative directory or UNC path) is unknown.
+pub fn command_file_in(dir: &std::path::Path, name: &str) -> Option<bool> {
+    if !dir.is_absolute()
+        || name.is_empty()
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+    {
+        return None;
+    }
+    #[cfg(windows)]
+    if !matches!(dir.components().next(), Some(std::path::Component::Prefix(prefix))
+        if matches!(prefix.kind(), std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_)))
+    {
+        return None;
+    }
+    #[cfg(windows)]
+    let suffixes = [".exe", ".cmd", ".bat"].as_slice();
+    #[cfg(not(windows))]
+    let suffixes = [""].as_slice();
+    let mut result = Some(false);
+    for suffix in suffixes {
+        match dir.join(format!("{name}{suffix}")).metadata() {
+            Ok(meta) if meta.is_file() && is_executable(&meta).unwrap_or(cfg!(windows)) => {
+                return Some(true);
+            }
+            Ok(_) => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) => {}
+            Err(_) => result = None,
+        }
+    }
+    result
+}
+
 /// Whether the file `metadata` describes may be run as a program by someone. `None` where
 /// this platform has no such mark on a file.
 pub fn is_executable(metadata: &Metadata) -> Option<bool> {

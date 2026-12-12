@@ -3,6 +3,8 @@ name = "vapor-providers"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+homepage.workspace = true
+repository.workspace = true
 
 [dependencies]
 libc = { workspace = true }

@@ -3,6 +3,7 @@
 
 //! Shared client session for the local daemon and authenticated cloud relay.
 pub mod fuel_views;
+pub mod notification_form;
 pub mod paired_notifications;
 pub mod session_views;
 #[cfg(test)]
