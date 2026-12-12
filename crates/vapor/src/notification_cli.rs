@@ -7,6 +7,8 @@
 //!
 //! The daemon checks every request and answers in JSON; the CLI builds one request,
 //! prints the answer, and leaves the checking to the daemon.
+mod form;
+
 use crate::VaporClient;
 use crate::trigger_cli::{answer, request_id, terminal_safe, write_token};
 use serde_json::{Value, json};
@@ -17,6 +19,7 @@ const HELP: &str = "Read and act on what needs you on this host.
   vapor notification ls [--all] [--session <session>] [--limit <n>]
   vapor notification show <id>
   vapor notification status
+  vapor notification form (list | show ID | answer ID) --stdin
   vapor notification ack <id>
   vapor notification snooze <id> --for <seconds | 10m | 2h | 1d>
   vapor notification answer <id> (--choose <option>... | --reply <text> | --action <id>) [--seen <updated>]
@@ -32,7 +35,7 @@ A session's own token cannot answer. Answers print as JSON.";
 const ASK_HELP: &str = "Ask the person a question and wait for the answer.
 
   vapor ask <question...> [--choice <option>]... [--many] [--body <text>]
-            [--wait <seconds> | --no-wait] [--key <key>]
+            [--wait <seconds> | --no-wait] [--key <key>] [--expires-at <UTC timestamp>]
   vapor ask --forum <question...>
 
 With no --choice the person answers with text. Two or more --choice options make
@@ -40,8 +43,9 @@ it a choice; --many lets the person pick several. The command waits until the
 question resolves or --wait seconds pass, prints the record's state and resolution
 as JSON, and exits 0 when the person answered, 3 when the question expired, 4 when
 it was withdrawn or replaced, 5 when the person dismissed it, and 2 when the wait
-ran out first. --no-wait prints the record at once. While a question with the same
---key is open, asking again finds it instead of opening a second one; once it is
+ran out first. --no-wait prints the record at once. --expires-at takes a UTC time
+like 2030-03-15T12:00:00.000Z and persists after the asking session exits. While
+a question with the same --key is open, asking again finds it instead of opening a second one; once it is
 answered, the same key asks anew. Keys belong to the session that asks. --forum
 asks the Mission's Forum instead.";
 
@@ -268,6 +272,7 @@ fn ask(args: &[String]) -> Result<Plan, String> {
             "--many",
             "--body",
             "--wait",
+            "--expires-at",
             "--no-wait",
             "--key",
         ],
@@ -279,29 +284,32 @@ fn ask(args: &[String]) -> Result<Plan, String> {
         .map(|(_, v)| *v)
         .collect();
     let many = value(&flags, "--many").is_some();
-    let request = match (options.len(), many) {
-        (0, false) => None,
-        (0 | 1, _) => return Err("Give two or more --choice options, or none.".into()),
-        (_, many) => {
-            let (kind, action, label) = if many {
-                ("multi", "choose_many", "Choose")
-            } else {
-                ("choice", "choose", "Choose")
-            };
-            Some(json!({
-                "answer": {"kind": kind, "options": options},
-                "actions": [
-                    {"id": action, "label": label},
-                    {"id": "dismiss", "label": "Dismiss"},
-                    {"id": "open", "label": "Open session"}
-                ],
-                "answer_path": "mailbox"
-            }))
-        }
-    };
+    let expires = value(&flags, "--expires-at")
+        .map(vapor_events::Timestamp::parse)
+        .transpose()?;
     let mut body = json!({"request_id": request_id(), "title": question});
-    if let Some(request) = request {
-        body["request"] = request;
+    if !options.is_empty() || many || expires.is_some() {
+        let (answer, action, label) = match (options.len(), many) {
+            (0, false) => (json!({"kind":"text"}), "reply", "Reply"),
+            (0 | 1, _) => return Err("Give two or more --choice options, or none.".into()),
+            (_, true) => (
+                json!({"kind":"multi","options":options}),
+                "choose_many",
+                "Choose",
+            ),
+            (_, false) => (
+                json!({"kind":"choice","options":options}),
+                "choose",
+                "Choose",
+            ),
+        };
+        body["request"] = json!({
+            "answer":answer, "answer_path":"mailbox",
+            "actions":[{"id":action,"label":label},{"id":"dismiss","label":"Dismiss"},{"id":"open","label":"Open session"}]
+        });
+        if let Some(deadline) = expires {
+            body["request"]["expires"] = json!(deadline);
+        }
     }
     if let Some(text) = value(&flags, "--body") {
         body["body"] = json!(text);
@@ -489,6 +497,9 @@ fn ask_exit(settled: &Value) -> i32 {
 
 /// Runs `vapor notification ...` and returns the exit code.
 pub async fn run(args: &[String]) -> Result<i32, String> {
+    if args.first().is_some_and(|name| name == "form") {
+        return form::run(&args[1..]).await;
+    }
     execute(notification(args)?).await
 }
 
@@ -515,6 +526,22 @@ mod tests {
             Plan::Write(path, body) => (path, body),
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn asks_persist_the_same_deadline_for_text_choices_and_parked_waits() {
+        let deadline = "2026-12-18T12:30:00.000Z";
+        for (options, kind) in [("", "text"), ("--choice first --choice second", "choice")] {
+            let Plan::Ask(body, Some(0)) = ask(&args(&format!(
+                "Ready? --no-wait {options} --expires-at {deadline}"
+            )))
+            .unwrap() else {
+                panic!()
+            };
+            assert_eq!(body["request"]["expires"], deadline);
+            assert_eq!(body["request"]["answer"]["kind"], kind);
+        }
+        assert!(ask(&args("Ready? --expires-at 2026-02-31T00:00:00.000Z")).is_err());
     }
 
     #[test]

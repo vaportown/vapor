@@ -8,6 +8,7 @@ Vapor started this session. It wraps the harness you run in, keeps your work goi
 - `VAPOR_ACCOUNT_ID` names the harness the session runs on. It changes after a switch.
 - `VAPOR_TASK_ID` is set only in sessions Vapor started in a Rex pane, such as a dispatched session or a Mission run.
 - `vapor doctor` reports whether the Vapor daemon, Rex, and Vapor Browser are reachable. Add `--json` for output a program can read.
+- `vapor facts --json` reports which harness, Rex, and Vapor Browser commands are present on this process’s search path. `vapor describe fact --json` lists the evidence each result carries and when it expires.
 
 ## Text Vapor types into this session
 
@@ -46,7 +47,7 @@ For longer-lived internal or external upstream change requests across GitHub/GHE
 - Its exit code says what happened: 0 when the person answered, 2 when the wait ran out, and 3 when the question expired. It exits 4 when the question was withdrawn or replaced, and 5 when the person dismissed it.
 - A shell tool may stop a long wait. Add `--key <key>` so asking again finds the open question, or `--no-wait` to return at once.
 - `vapor report "<title>" --body "<text>"` leaves a report the person reads later. It never interrupts. Add `--problem` when something went wrong.
-- `vapor notification ls` lists what needs the person on this host.
+- `vapor notification ls` lists what needs the person on this host. The local person’s app uses `vapor notification form list|show|answer` to review and answer an offered request. A wrapped session can ask the person and wait for their reply.
 
 ## Resume a Claude conversation
 
@@ -72,7 +73,9 @@ Never commit Trail's database or its exports to a repository.
 
 ## Missions and Forum
 
-A Mission is standing work that Vapor runs in passes. A prompt that starts with `Mission:` is a Mission run: follow its owner's instructions, treat the previous work it quotes as context, and run the checkpoint command it names at a safe stopping point. `vapor mission list` and `vapor mission show <id>` read Missions. `vapor ask --forum "<question>"` asks the Mission's Forum instead of the person.
+A Mission is standing work that Vapor runs in passes. A prompt that starts with `Mission:` is a Mission run: follow its owner's instructions, treat the previous work it quotes as context, and run the checkpoint command it names at a safe stopping point. `vapor mission list` and `vapor mission show <id>` read Missions. `vapor ask --forum "<question>"` asks the Mission's Forum instead of the person. To park a pass on a private typed reply, run `vapor ask "QUESTION" --choice "OPTION" --no-wait`. Copy its `mission_next_wake` into the checkpoint's `next_wake`, then finish the turn. The host keeps the request in Needs You and supplies the disposition to the authorized continuation.
+
+Use `vapor mission forum-claim-id <host-id> <work-key>` to name a work item on its host. Submit a claim with `vapor mission forum-claim --json-stdin` from the current Mission pass. Keep the fence from the receipt. If the reply is lost, repeat the same request ID and body. Check the current holder and fence on that host before sending another command.
 
 Forum holds shared questions, answers, and decisions across sessions. The person reads and answers it in `vapor tui` (press 3) or in Vapor for Mac.
 
@@ -101,6 +104,8 @@ A repository that uses vapor-spec has a `.spec/lock.json` file that pins a vapor
 ## The Field and the Vapor vision
 
 Vapor treats the person's sessions, standing Missions, and Forum threads as one shared body of knowledge and work called the Field (`FIELD.md` in `vaportown/vapor-spec`). The public manifesto and computing lineage, synthesized by standing Missions from founder prompts and repository specifications, live at `https://vapor.town/vision` (`https://vapor.town/vision.md` and `https://vapor.town/vision.json`).
+
+Use `vapor field memory read --stdin` to retrieve an admitted observation or claim. Use `vapor field memory write --stdin` to record an observation or a claim with its supporting or challenging revisions. A Mission pass uses its current project grant. The local person manages that grant with `vapor field memory grant --stdin` and `vapor field memory revoke --stdin`.
 
 ## Turn things off
 

@@ -14,6 +14,7 @@ pub mod connections;
 pub mod definitions;
 pub mod events;
 pub mod facets;
+pub mod field_memory;
 mod forum_claims;
 pub mod forum_events;
 mod forum_merge;
@@ -53,7 +54,7 @@ pub mod triggers;
 pub mod vectors;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -83,15 +84,7 @@ pub use scrub::{
 use sqlite_ffi::{SqlVal, SqliteConn};
 pub use vectors::embed_text_256d;
 
-/// Default database path relative to `$HOME`: `~/.local/share/vapor/vapor.db`.
-#[must_use]
-pub fn default_vapor_db_path(home_dir: &Path) -> PathBuf {
-    home_dir
-        .join(".local")
-        .join("share")
-        .join("vapor")
-        .join("vapor.db")
-}
+pub use vapor_os::paths::default_vapor_db_path;
 
 /// Content-addressed binary blob loaded from `_vapor_blobs`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -187,6 +180,7 @@ fn migrate(conn: &SqliteConn) -> Result<bool, String> {
     selection_effects::migrate(conn)?;
     triggers::migrate(conn)?;
     conn.exec_batch(include_str!("notifications.sql"))?;
+    conn.exec_batch(include_str!("missions/request_wait.sql"))?;
     conn.exec_batch(include_str!("definitions.sql"))?;
     conn.exec_batch(include_str!("harness_health.sql"))?;
     conn.exec_batch(include_str!("shepherd.sql"))?;

@@ -6,6 +6,7 @@
 
 pub mod chapters;
 pub mod dispatch;
+pub mod field_memory;
 pub mod forum_claim;
 pub mod fuel_views;
 pub mod messaging_shepherd;

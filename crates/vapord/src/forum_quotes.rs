@@ -17,7 +17,7 @@ use vapor_store::{
 };
 
 pub(crate) fn routes(state: DaemonState) -> Router<DaemonState> {
-    Router::new()
+    crate::field_memory::person_routes()
         .route("/v1/field/forum-quotes/prepare", post(prepare))
         .route("/v1/field/forum-quotes/save", post(save))
         .route("/v1/field/forum-quotes/search", post(search))
