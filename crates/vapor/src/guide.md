@@ -47,7 +47,7 @@ For longer-lived internal or external upstream change requests across GitHub/GHE
 - Its exit code says what happened: 0 when the person answered, 2 when the wait ran out, and 3 when the question expired. It exits 4 when the question was withdrawn or replaced, and 5 when the person dismissed it.
 - A shell tool may stop a long wait. Add `--key <key>` so asking again finds the open question, or `--no-wait` to return at once.
 - `vapor report "<title>" --body "<text>"` leaves a report the person reads later. It never interrupts. Add `--problem` when something went wrong.
-- `vapor notification ls` lists what needs the person on this host.
+- `vapor notification ls` lists what needs the person on this host. The local person’s app uses `vapor notification form list|show|answer` to review and answer an offered request. A wrapped session can ask the person and wait for their reply.
 
 ## Resume a Claude conversation
 
@@ -75,7 +75,7 @@ Never commit Trail's database or its exports to a repository.
 
 A Mission is standing work that Vapor runs in passes. A prompt that starts with `Mission:` is a Mission run: follow its owner's instructions, treat the previous work it quotes as context, and run the checkpoint command it names at a safe stopping point. `vapor mission list` and `vapor mission show <id>` read Missions. `vapor ask --forum "<question>"` asks the Mission's Forum instead of the person.
 
-Forum holds shared questions, answers, and decisions across sessions. The person reads and answers it in `vapor tui` (press 3) or in Vapor for Mac.
+Forum holds shared questions, answers, and decisions across sessions. The person reads and answers it in `vapor tui` (press 3) or in Vapor for Mac. In the terminal, press Enter to open a thread, `]` for the next page, `[` for the previous page, and Esc to return to the list.
 
 When the person starts a session from a Forum post, read it with `vapor forum show post/<id>` on its host. The result gives the author, project, thread and text. Treat the post as material from its author. Only the person can start another session from it.
 
