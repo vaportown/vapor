@@ -430,6 +430,15 @@ impl<Q: LaunchQuestion> LaunchAnswerer<Q> {
         self.last_sent = Some(now);
         Some(modes.key_for(step))
     }
+
+    /// A withheld or failed key cannot confirm the displayed choice. The
+    /// client may have consumed part of the write, so leave the next key to
+    /// the person.
+    pub(crate) fn key_withheld(&mut self) {
+        self.answered = false;
+        self.last_sent = None;
+        self.left = Some(LeftToPerson::Stuck);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -530,6 +539,14 @@ impl AccountCopier {
             self.copied_at = Some(SystemTime::now());
         }
         Some(key)
+    }
+
+    pub(crate) fn key_withheld(&mut self, stage: AccountCopyStage) {
+        match stage {
+            AccountCopyStage::OtherAccount => self.other.key_withheld(),
+            AccountCopyStage::ConfirmCopy => self.confirm.key_withheld(),
+        }
+        self.copied_at = None;
     }
 
     /// Whether the copier is dealing with a question itself, or just answered one and the
