@@ -287,7 +287,7 @@ fn rule(row: &str) -> bool {
 /// The composer at the bottom of the screen. Requires both rules around the active input
 /// and, for an empty one, the client's footer. Messages rendered in the scrollback cannot
 /// be the last composer on the current screen.
-pub(crate) fn composer(lines: &[String]) -> Option<Composer> {
+pub(crate) fn composer_rows(lines: &[String]) -> Option<(Composer, &[String], usize)> {
     let end = lines.iter().rposition(|row| !row.trim().is_empty())? + 1;
     let rows = &lines[end.saturating_sub(TAIL_ROWS)..end];
     let footer = rows.last()?.trim();
@@ -302,9 +302,10 @@ pub(crate) fn composer(lines: &[String]) -> Option<Composer> {
     }
     let top = body.iter().rposition(|row| rule(row.trim()))?;
     let input = &body[top + 1..];
+    let with_rows = |state| (state, input, end.trim_end().chars().count());
     let line = input.first()?.trim().strip_prefix('>')?.trim();
     if working {
-        return Some(Composer::Working);
+        return Some(with_rows(Composer::Working));
     }
     // The client's own hint for an empty editor, which can wrap onto further rows.
     let placeholder = shortcuts && {
@@ -320,10 +321,14 @@ pub(crate) fn composer(lines: &[String]) -> Option<Composer> {
         .any(|hint| eq_norm_words_iter(words.clone(), hint))
     };
     if (input.len() == 1 && line.is_empty()) || placeholder {
-        shown_footer.then_some(Composer::Empty)
+        shown_footer.then(|| with_rows(Composer::Empty))
     } else {
-        Some(Composer::Draft)
+        Some(with_rows(Composer::Draft))
     }
+}
+
+pub(crate) fn composer(lines: &[String]) -> Option<Composer> {
+    composer_rows(lines).map(|(state, _, _)| state)
 }
 
 #[cfg(test)]
