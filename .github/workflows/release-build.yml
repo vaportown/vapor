@@ -80,9 +80,10 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
+      # Keep shared-key, runner OS, and toolchain aligned with .github/workflows/release-cache.yml.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          key: release-${{ matrix.os }}-${{ matrix.target }}
+          shared-key: release-${{ matrix.os }}-${{ matrix.target }}
 
       - name: Build vapor and vapord
         shell: bash
@@ -222,16 +223,32 @@ jobs:
     runs-on: macos-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
           ref: ${{ github.event.pull_request.head.sha || inputs.tag || github.ref }}
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: stable
           targets: aarch64-apple-darwin,x86_64-apple-darwin,aarch64-apple-ios,aarch64-apple-ios-sim,x86_64-apple-ios
-      - run: bash scripts/package-app-core-xcframework.sh dist
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      # Keep shared-key, runner OS, and toolchain aligned with .github/workflows/release-cache.yml.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: apple-framework-${{ runner.os }}
+      - name: Cache uniffi-bindgen 0.33.0
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: ~/.cache/vapor-uniffi-0.33.0
+          key: ${{ runner.os }}-uniffi-bindgen-0.33.0
+      - name: Ensure uniffi-bindgen 0.33.0 and package XCFramework
+        run: |
+          set -euo pipefail
+          bindgen="$HOME/.cache/vapor-uniffi-0.33.0/bin/uniffi-bindgen"
+          if [[ ! -x "$bindgen" ]]; then
+            cargo install --locked --version 0.33.0 --features cli --bin uniffi-bindgen --root "$HOME/.cache/vapor-uniffi-0.33.0" uniffi
+          fi
+          VAPOR_UNIFFI_BINDGEN="$bindgen" bash scripts/package-app-core-xcframework.sh dist
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: apple-framework
           path: |
