@@ -45,7 +45,7 @@ jobs:
             os: ubuntu-24.04-arm
             musl: true
           - target: aarch64-apple-darwin
-            os: macos-latest
+            os: macos-latest # cost-lint: native-surface
             musl: false
 
     steps:
@@ -84,6 +84,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: release-${{ matrix.os }}-${{ matrix.target }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Build vapor and vapord
         shell: bash
@@ -116,7 +117,18 @@ jobs:
           rm -rf "$STAGE"
 
       - name: Smoke-test the packaged native binaries
-        run: python3 scripts/test-release-archive.py "${{ matrix.target }}"
+        env:
+          TARGET: ${{ matrix.target }}
+        shell: bash
+        run: |
+          if [[ "$TARGET" == "aarch64-apple-darwin" || "$TARGET" == "x86_64-unknown-linux-gnu" ]]; then
+            # apple-consumer (macos-15) and linux-consumer (ubuntu-26.04) run the full
+            # archive E2E suite on the uploaded tarball; verify layout, ABI, size budgets,
+            # provenance, versions, and isolated daemon health once here.
+            python3 scripts/test-release-archive.py --package-only "$TARGET"
+          else
+            python3 scripts/test-release-archive.py "$TARGET"
+          fi
 
       - name: Qualify installed History import on a private local endpoint
         if: ${{ !cancelled() && matrix.target == 'x86_64-unknown-linux-gnu' && steps.archive.outcome == 'success' }}
@@ -179,7 +191,7 @@ jobs:
   apple-consumer:
     name: Run the Apple archive on macOS 15
     needs: build
-    runs-on: macos-15
+    runs-on: macos-15 # cost-lint: native-surface
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
@@ -232,7 +244,7 @@ jobs:
   apple-framework:
     if: github.event_name != 'pull_request' || inputs.check_apple_sdk
     name: Build Apple app-core XCFramework
-    runs-on: macos-latest
+    runs-on: macos-latest # cost-lint: native-surface
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
@@ -247,8 +259,9 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: apple-framework-${{ runner.os }}
-      - name: Cache uniffi-bindgen 0.33.0
-        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Restore cached uniffi-bindgen 0.33.0
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         with:
           path: ~/.cache/vapor-uniffi-0.33.0
           key: ${{ runner.os }}-uniffi-bindgen-0.33.0
