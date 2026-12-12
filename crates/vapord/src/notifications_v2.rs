@@ -225,7 +225,7 @@ pub(crate) fn note_written(state: &DaemonState, db: &VaporStore) {
 }
 
 /// Tells log readers, the trigger evaluator among them, that the log grew.
-fn wake_readers(state: &DaemonState, db: &VaporStore) {
+pub(crate) fn wake_readers(state: &DaemonState, db: &VaporStore) {
     if let Ok(head) = db.event_head() {
         state.event_log().note_head(head);
     }
@@ -233,7 +233,7 @@ fn wake_readers(state: &DaemonState, db: &VaporStore) {
 
 // Dispositions are durable. Notify the scheduler only for a Mission mailbox
 // that can have become ready, including when its deadline fired after restart.
-fn note_mailbox_disposition(state: &DaemonState, response: &Value) {
+pub(crate) fn note_mailbox_disposition(state: &DaemonState, response: &Value) {
     let notification = &response["notification"];
     if notification["refs"]["mission"].is_string()
         && matches!(

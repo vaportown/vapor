@@ -89,6 +89,8 @@ def verify(bins, home, fixture):
         first = cli("pool", "import")
         assert "harness qualify codex:managed:" in first and "another machine" in first, first
         cli("pool", "qualify", "codex:managed:" + fixture["KEY"])
+        # A qualified profile can also have a live interactive session.
+        (home / "live").touch()
         second = cli("harness", "import")
         assert "Already in the pool" in second and "another machine" in second, second
         project = home / "src" / "studio"

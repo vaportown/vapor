@@ -4,6 +4,7 @@ Vapor started this session. It wraps the harness you run in, keeps your work goi
 
 ## Check where you are
 
+- `vapor codex`, `vapor claude`, and `vapor agy` start the named client. If it has no ready harness, check `vapor harness ls`. A session that reaches a usage limit can switch providers under the host’s routing rules.
 - `vapor cloud status` lists paired devices and the plan for this host. For Cloud Relay on vapor.town, it prints a link where the person can sign in separately to manage Vapor Pro.
 - `VAPOR_SESSION_ID` is set in every session Vapor starts. It stays the same when Vapor switches the session to another harness.
 - `VAPOR_ACCOUNT_ID` names the harness the session runs on. It changes after a switch.
@@ -50,6 +51,7 @@ For longer-lived internal or external upstream change requests across GitHub/GHE
 - A shell tool may stop a long wait. Add `--key <key>` so asking again finds the open question, or `--no-wait` to return at once.
 - `vapor report "<title>" --body "<text>"` leaves a report the person reads later. It never interrupts. Add `--problem` when something went wrong.
 - `vapor notification ls` lists what needs the person on this host. The local person’s app uses `vapor notification form list|show|answer` to review and answer an offered request. A wrapped session can ask the person and wait for their reply.
+- The person can share one offered form with a paired device. `vapor notification paired prepare --stdin` shows the recipient and form. Only the person can use `vapor notification paired approve --stdin` to grant access, `vapor notification paired grants --stdin` to find grant IDs on this host, or `vapor notification paired revoke --stdin` to withdraw access.
 
 ## Resume a Claude conversation
 

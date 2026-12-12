@@ -3,6 +3,8 @@
 
 // Embedded in the provider adapter. The Diocles installation owns account configuration,
 // qualification, authentication, quota and process custody. Never read native auth files.
+import { isDeepStrictEqual } from "node:util";
+import { setTimeout as delay } from "node:timers/promises";
 import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, realpathSync, statSync } from "node:fs";
@@ -231,41 +233,54 @@ async function run() {
   }
   if (op === "models") {
     if (!row.ready || !sha(row.identity)) denied(row.reason);
+    const { readCodexProfileLimits } = await module("resets");
+    if (typeof readCodexProfileLimits !== "function") denied("unavailable");
     const version = revision();
     const current = await loadSeat();
     const bound = await profiles.resolveCodexProfile({ config: current, id: p.id });
-    if (bound.profileKey !== key || bound.accountKey !== row.identity) denied("unavailable");
+    if (bound.profileKey !== key || bound.accountKey !== row.identity ||
+        (await sessions.managedSessions(bound)).open.length) denied("unavailable");
     const until = Date.now() + 8000;
-    const result = await profiles.withQualifiedClient(
-      { config: current, id: p.id },
-      async (client, identity) => {
-        if (!identity?.emailMatchesExpected || identity.accountKey !== row.identity) denied("unavailable");
-        const models = [];
-        let cursor = null;
-        for (let i = 0; i < 8; i++) {
-          if (Date.now() >= until) denied("unavailable");
-          const page = await client.request("model/list", { cursor, limit: 100, includeHidden: false });
-          if (!Array.isArray(page?.data) || page.data.length > 100) denied("unavailable");
-          for (const model of page.data) {
-            if (model?.hidden === true) continue;
-            const id = model?.model ?? model?.id;
-            if (typeof id !== "string" || id.length > 160 || !Array.isArray(model?.supportedReasoningEfforts)) continue;
-            models.push({ model: id, supportedReasoningEfforts: model.supportedReasoningEfforts.slice(0, 16).map(e => ({
-              reasoningEffort: typeof e?.reasoningEffort === "string" ? e.reasoningEffort.slice(0, 16) : null,
-            })) });
-          }
-          if (page.nextCursor == null) return models;
-          if (typeof page.nextCursor !== "string" || !page.nextCursor || page.nextCursor.length > 256) denied("unavailable");
-          cursor = page.nextCursor;
+    let catalog, reader, stamp, inspected;
+    const result = await profiles.inspectCodexProfile({
+      config: current,
+      id: p.id,
+      createClient: options => catalogClient(options, bound, until, async client => {
+        if (reader) denied("unavailable");
+        reader = client;
+        // The manager can move an idle folder to a newer verified build under
+        // its lock. Bind the catalog to the build it actually started, then
+        // require the same qualified binding again after collection.
+        inspected = { ...bound, executable: options.executable, version: client.clientVersion };
+        const before = await client.request("account/read", { refreshToken: false });
+        if (before.account.email?.trim().toLowerCase() !== p.email.trim().toLowerCase()) denied("unavailable");
+        const identify = () => readCodexProfileLimits(client, before.account, () => Date.now() / 1000);
+        stamp = client.authRevision;
+        let proof = await identify();
+        // A delayed startup notification can cross the first reading. Discard
+        // it only if the observed account matched, then require a stable read.
+        if (stamp === 0 && client.authRevision === 1 && proof.observedKey === row.identity) {
+          stamp = client.authRevision;
+          proof = await identify();
         }
-        denied("unavailable");
-      },
-    );
-    if (result.state !== "collected") denied("unavailable");
+        if (stamp !== client.authRevision || proof.observedKey !== row.identity ||
+            proof.status?.accountKey !== row.identity) denied("unavailable");
+        catalog = await readModels(client, until);
+      }),
+    });
+    if (!catalog || !reader.finished || reader.authRevision !== stamp || result?.state !== "collected" ||
+        result.custodyCollected !== true || result.identity?.id !== p.id ||
+        result.identity.emailMatchesExpected !== true || result.identity.accountKey !== row.identity ||
+        result.status?.accountKey !== row.identity || capacity.summarizeCodexWindows(result.status, Date.now()).quotaLimited)
+      denied("unavailable");
     const latest = await profiles.resolveCodexProfile({ config: await loadSeat(), id: p.id });
-    if (!sameBinding(bound, latest)) denied("unavailable");
+    if (!sameBinding(inspected, latest)) denied("unavailable");
+    const ledger = await files.readJSON(join(latest.lockDir, "runtime-state.json"), { optional: true });
+    const now = Date.now();
+    if (ledger?.uncertain || ledger?.retryAfter > now) denied("unavailable");
+    const models = catalog.filter(row => !capacity.modelHold(ledger, row.model, now));
     unchanged(version);
-    return report({ identity: routeBinding(bound), models: result.result });
+    return report({ identity: routeBinding(latest), models });
   }
   if (op === "observe") {
     const none = { reason: row.reason, usage: null, payer_key: null, plan: null };
@@ -278,54 +293,74 @@ async function run() {
     const current = await loadSeat();
     const profile = await profiles.resolveCodexProfile({ config: current, id: p.id, requireQualified: false });
     if (observer.signal.aborted || profile.profileKey !== key) return unavailable();
-    const result = await profiles.withQualifiedUsage(
-      { config: current, id: p.id, createClient, includeTrailPayer: true },
-      async (_unused, identity, status) => {
-        if (observer.signal.aborted || identity?.id !== p.id || !identity.emailMatchesExpected ||
-            identity.accountKey !== row.identity || status?.accountKey !== row.identity)
-          denied("unavailable");
-        const windows = status?.windows || [],
-          now = Math.floor(Date.now() / 1000);
-        const bucket = (kind, defaultSecs) => {
-          const w = windows.find((w) => w.kind === kind);
-          return w &&
-            Number.isFinite(w.usedPercent) &&
-            w.usedPercent >= 0 &&
-            w.usedPercent <= 100
+    const readUsage = (_unused, identity, status) => {
+      if (observer.signal.aborted || identity?.id !== p.id || !identity.emailMatchesExpected ||
+          identity.accountKey !== row.identity || status?.accountKey !== row.identity)
+        denied("unavailable");
+      const windows = status?.windows || [],
+        now = Math.floor(Date.now() / 1000);
+      const bucket = (kind, defaultSecs) => {
+        const w = windows.find((w) => w.kind === kind);
+        return w &&
+          Number.isFinite(w.usedPercent) &&
+          w.usedPercent >= 0 &&
+          w.usedPercent <= 100
+          ? {
+              used: Math.round(w.usedPercent * 100),
+              window_secs:
+                w.windowDurationMins > 0
+                  ? w.windowDurationMins * 60
+                  : defaultSecs,
+              resets_at_secs: w.resetsAt ?? null,
+            }
+          : null;
+      };
+      let five_hour = bucket("primary", 18000);
+      let weekly = bucket("secondary", 604800);
+      if (!weekly && five_hour?.window_secs === 604800) {
+        weekly = five_hour;
+        five_hour = null;
+      }
+      const quota = capacity.summarizeCodexWindows(status, Date.now());
+      const reason = quota.quotaLimited ? "quota_limited" : row.reason === "reserve_held" ? "reserve_held" : "ready";
+      return {
+        quota,
+        reason,
+        usage:
+          five_hour || weekly
             ? {
-                used: Math.round(w.usedPercent * 100),
-                window_secs:
-                  w.windowDurationMins > 0
-                    ? w.windowDurationMins * 60
-                    : defaultSecs,
-                resets_at_secs: w.resetsAt ?? null,
+                observed_at_secs: now,
+                five_hour,
+                weekly,
+                groups: [],
+                earned_reset_available: false,
               }
-            : null;
-        };
-        let five_hour = bucket("primary", 18000);
-        let weekly = bucket("secondary", 604800);
-        if (!weekly && five_hour?.window_secs === 604800) {
-          weekly = five_hour;
-          five_hour = null;
-        }
-        const quota = capacity.summarizeCodexWindows(status, Date.now());
-        const reason = quota.quotaLimited ? "quota_limited" : row.reason === "reserve_held" ? "reserve_held" : "ready";
-        return {
-          quota,
-          reason,
-          usage:
-            five_hour || weekly
-              ? {
-                  observed_at_secs: now,
-                  five_hour,
-                  weekly,
-                  groups: [],
-                  earned_reset_available: false,
-                }
-              : null,
-        };
-      },
+            : null,
+      };
+    };
+    let result = await profiles.withQualifiedUsage(
+      { config: current, id: p.id, createClient, includeTrailPayer: true },
+      readUsage,
     );
+    // An idle-only meter read can decline a profile that accepts concurrent
+    // launches. The manager's inspection has its own lock, journal, and identity
+    // checks. Never turn a lock conflict or an unresolved child into availability.
+    if (row.ready && result?.state === "blocked" && result.reason === "profile_busy" &&
+        result.noClientLaunched === true && !observer.signal.aborted &&
+        typeof profiles.inspectCodexProfile === "function") {
+      const active = await sessions.managedSessions(profile);
+      if (!active.open.length && active.live.length) {
+        const config = await loadSeat();
+        const bound = await profiles.resolveCodexProfile({ config, id: p.id });
+        if (!sameBinding({ ...profile, accountKey: row.identity }, bound)) return unavailable();
+        const check = await profiles.inspectCodexProfile({ config, id: p.id, createClient });
+        if (check?.state === "collected" && check.custodyCollected === true) {
+          const reading = readUsage(undefined, check.identity, check.status);
+          if (!reading.usage) return unavailable();
+          result = { state: "collected", custodyCollected: true, identity: check.identity, result: reading };
+        }
+      }
+    }
     if (observer.signal.aborted || result?.state !== "collected" || result.custodyCollected !== true || result.identity?.accountKey !== row.identity || !result.result)
       return waitingForCustody ? report(none) : unavailable();
     const { quota, ...observation } = result.result;
@@ -515,6 +550,152 @@ async function run() {
     process.off("SIGHUP", stopHup);
   }
 }
+// The profile manager registers the child before its first request, checks the
+// account and quota, and collects the child before returning an inspection.
+// Its reset client has no model/list method. This client can only read.
+async function catalogClient(options, bound, until, collect) {
+  const { executable, cwd, env, onStarted, profileContext } = options;
+  if (profileContext !== true || typeof onStarted !== "function" ||
+      cwd !== bound.cwd || env.CODEX_HOME !== bound.home ||
+      env.CODEX_SQLITE_HOME !== bound.sqliteHome) denied("unavailable");
+  const child = spawn(executable, [...clientArgs([]).argv, "app-server", "--listen", "stdio://"],
+    { cwd, env, detached: true, stdio: ["pipe", "pipe", "ignore"] });
+  const custody = { pid: child.pid, pgid: child.pid };
+  let stopped = false, sequence = 0, revision = 0, failed = false, finished = false;
+  const exited = new Promise(resolve => {
+    const done = () => { stopped = true; resolve(); };
+    child.once("error", done);
+    child.once("exit", done);
+  });
+  const stop = () => {
+    failed = true;
+    child.stdin.destroy();
+    child.stdout.destroy();
+    if (!stopped) child.kill("SIGKILL");
+  };
+  child.stdin.on("error", stop);
+  const timer = setTimeout(stop, Math.max(1, until - Date.now()));
+  const close = async () => {
+    child.stdin.end();
+    const giveUp = setTimeout(stop, 1500);
+    // A final account notification can follow the last reply in the same
+    // buffer. Drain to EOF before accepting a stable identity.
+    try {
+      for await (const msg of messages) {
+        if (!notification(msg)) denied("unavailable");
+      }
+    } catch {
+      stop();
+    }
+    await exited;
+    clearTimeout(giveUp);
+    clearTimeout(timer);
+    let groupGone = false;
+    // The last app-server helper can outlive its leader briefly. Only ESRCH
+    // proves the manager may close the operation.
+    const deadline = Date.now() + 1000;
+    while (custody.pgid > 1) {
+      try { process.kill(-custody.pgid, 0); }
+      catch (error) { groupGone = error.code === "ESRCH"; break; }
+      if (Date.now() >= deadline) break;
+      await delay(25);
+    }
+    finished = !failed && stopped && groupGone;
+    return { stopped, groupGone };
+  };
+  // Reject oversized lines before parsing. No prompt, approval, or token
+  // exchange belongs to this protocol.
+  async function* replies() {
+    let tail = Buffer.alloc(0), budget = 16 * 1024 * 1024;
+    for await (const chunk of child.stdout) {
+      budget -= chunk.length;
+      if (budget < 0) denied("unavailable");
+      const bytes = Buffer.concat([tail, chunk]);
+      let start = 0;
+      for (;;) {
+        const end = bytes.indexOf(10, start);
+        if ((end < 0 ? bytes.length : end) - start > 4 * 1024 * 1024) denied("unavailable");
+        if (end < 0) break;
+        yield JSON.parse(bytes.toString("utf8", start, end));
+        start = end + 1;
+      }
+      tail = bytes.subarray(start);
+    }
+    if (tail.length) denied("unavailable");
+  }
+  const messages = replies();
+  let account;
+  function notification(msg) {
+    if (typeof msg?.method !== "string" || msg.id !== undefined) return false;
+    if (msg.method === "account/updated") revision++;
+    return true;
+  }
+  const write = value => child.stdin.write(JSON.stringify(value) + "\n");
+  const request = async (method, params) => {
+    if (!["initialize", "account/read", "account/rateLimits/read", "model/list"].includes(method) ||
+        (method === "account/read" && params?.refreshToken !== false) || failed || Date.now() >= until)
+      denied("unavailable");
+    const id = ++sequence;
+    write({ id, method, params });
+    for (;;) {
+      const { value: msg } = await messages.next();
+      if (!msg || typeof msg !== "object" || failed || Date.now() >= until) denied("unavailable");
+      if (notification(msg)) continue;
+      if (msg.id !== id || msg.method !== undefined || msg.error || !msg.result) denied("unavailable");
+      // The manager reads the identity again after the catalog. An email can
+      // belong to several workspaces, so compare every field across both reads.
+      if (method === "account/read") {
+        if (msg.result.requiresOpenaiAuth !== true || msg.result.account?.type !== "chatgpt" ||
+            (account && !isDeepStrictEqual(msg.result.account, account))) denied("unavailable");
+        account = msg.result.account;
+      }
+      return msg.result;
+    }
+  };
+  const client = { request, close, custody,
+    get authRevision() { return revision; },
+    get finished() { return finished; },
+  };
+  try {
+    if (!(child.pid > 1)) denied("unavailable");
+    await onStarted(custody);
+    const hello = await request("initialize", { clientInfo: { name: "vapor", title: "Vapor", version: "1.0.0" } });
+    client.clientVersion = /^(?:vapor|codex(?:_cli_rs)?)\/(\d+\.\d+\.\d+)(?:\s|$)/.exec(hello.userAgent)?.[1];
+    client.codexHome = hello.codexHome;
+    if (!client.clientVersion || client.codexHome !== bound.home)
+      denied("unavailable");
+    write({ method: "initialized", params: {} });
+    await collect(client);
+  } catch {
+    // Return even a failed reader so the manager can collect the registered
+    // process and finish its journal. It cannot pass the identity check.
+    stop();
+  }
+  return client;
+}
+
+async function readModels(client, until) {
+  const models = [];
+  let cursor = null;
+  for (let i = 0; i < 8; i++) {
+    if (Date.now() >= until) denied("unavailable");
+    const page = await client.request("model/list", { cursor, limit: 100, includeHidden: false });
+    if (!Array.isArray(page?.data) || page.data.length > 100) denied("unavailable");
+    for (const model of page.data) {
+      if (model?.hidden !== undefined && model.hidden !== false) continue;
+      const id = model?.model ?? model?.id;
+      if (typeof id !== "string" || id.length > 160 || !Array.isArray(model?.supportedReasoningEfforts)) continue;
+      models.push({ model: id, supportedReasoningEfforts: model.supportedReasoningEfforts.slice(0, 16).map(e => ({
+        reasoningEffort: typeof e?.reasoningEffort === "string" ? e.reasoningEffort.slice(0, 16) : null,
+      })) });
+    }
+    if (page.nextCursor == null) return models;
+    if (typeof page.nextCursor !== "string" || !page.nextCursor || page.nextCursor.length > 256) denied("unavailable");
+    cursor = page.nextCursor;
+  }
+  denied("unavailable");
+}
+
 function clientArgs(input) {
   const argv = [],
     switches = [
