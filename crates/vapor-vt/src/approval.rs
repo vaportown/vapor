@@ -244,8 +244,7 @@ fn read_every_way(
 const MAX_TEXT: usize = 16_384;
 /// Most choices a request offers.
 const MAX_CHOICES: usize = 6;
-/// Most rows one choice's label may wrap onto.
-/// Maximum continuation lines a single wrapped choice label may span.
+/// Most continuation lines a single wrapped choice label may span.
 const MAX_WRAPPED_ROWS: usize = 16;
 
 /// Choices read upward from just above the key row: `(selected, count, first row)`.
