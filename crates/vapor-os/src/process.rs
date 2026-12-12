@@ -1047,23 +1047,41 @@ mod tests {
 
     #[test]
     fn tree_writable_files_finds_files_held_open_for_writing() {
-        let path =
-            std::env::temp_dir().join(format!("vapor-os-writable-{}.tmp", std::process::id()));
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .open(&path)
-            .unwrap();
-        let canonical = path.canonicalize().unwrap_or_else(|_| path.clone());
-        let listed = tree_writable_files(std::process::id());
-        let direct = writable_files(std::process::id());
         assert_eq!(writable_files(0), Some(Vec::new()));
-        drop(file);
-        let _ = std::fs::remove_file(&path);
-
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            let pid = std::process::id();
+            assert_eq!(
+                (tree_writable_files(pid), writable_files(pid)),
+                (None, None)
+            );
+        }
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
+            use std::process::Stdio;
+
+            let path =
+                std::env::temp_dir().join(format!("vapor-os-writable-{}.tmp", std::process::id()));
+            let file = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .open(&path)
+                .unwrap();
+            let canonical = path.canonicalize().unwrap_or_else(|_| path.clone());
+            // Sibling tests start and reap helpers. Losing one during a scan of
+            // the test runner's tree correctly yields no ownership evidence.
+            // Keep this writer alive on its input pipe until both probes finish.
+            let mut writer = Command::new("/bin/cat")
+                .stdin(Stdio::piped())
+                .stdout(file)
+                .spawn()
+                .unwrap();
+            let listed = tree_writable_files(writer.id());
+            let direct = writable_files(writer.id());
+            let status = writer.wait().unwrap();
+            let _ = std::fs::remove_file(&path);
+            assert!(status.success());
             let own = direct.expect("a direct writer");
             assert!(own.iter().any(|p| p == &canonical || p == &path));
             let files = listed.expect("macOS and Linux report open writable files");
@@ -1073,7 +1091,5 @@ mod tests {
                 canonical.display()
             );
         }
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-        assert_eq!((listed, direct), (None, None));
     }
 }
