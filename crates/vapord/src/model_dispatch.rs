@@ -13,13 +13,16 @@ use serde_json::{Value, json};
 use std::path::PathBuf;
 use vapor_core::mission_routing::{MissionRoutingPreferences, ModelFamily};
 use vapor_proto::{
-    DispatchResponse, ProviderKind,
-    dispatch::{ModelChoice, RoutedDispatchRequest},
+    ProviderKind,
+    dispatch::{ModelChoice, RoutedDispatchRequest, RoutedDispatchResponse},
     missions::WorkClass,
 };
 
 const NO_ELIGIBLE_MODEL: &str =
     "No ready subscription on this host offers the selected model under your routing rules.";
+const NO_CODEX: &str = "No Codex harness is ready on this host. Check Harnesses for limits or sign-in, or choose Auto to let Vapor pick a model.";
+const NO_CLAUDE: &str = "No Claude Code harness is ready on this host. Check Harnesses for limits or sign-in, or choose Auto to let Vapor pick a model.";
+const NO_ANTIGRAVITY: &str = "No Antigravity harness is ready on this host. Check Harnesses for limits or sign-in, or choose Auto to let Vapor pick a model.";
 
 pub(crate) fn routes() -> Router<DaemonState> {
     Router::new()
@@ -48,7 +51,7 @@ async fn dispatch(
     peer: Option<Extension<ConnectInfo<crate::http::Peer>>>,
     headers: HeaderMap,
     Json(input): Json<Input>,
-) -> Result<Json<DispatchResponse>, (StatusCode, Json<Value>)> {
+) -> Result<Json<RoutedDispatchResponse>, (StatusCode, Json<Value>)> {
     let (mut req, capture) = match input {
         Input::Prompt(request) => (request, None),
         Input::WithCapture {
@@ -65,6 +68,7 @@ async fn dispatch(
                 cwd,
                 host_id: Some(host_id),
                 route,
+                receipt: None,
             },
             Some(capture),
         ),
@@ -98,6 +102,17 @@ async fn dispatch(
                 "Starting this session requires the person.",
             ));
         }
+    }
+    // A launch receipt belongs to the person on one local host. Run the same caller
+    // checks on a receipt read and on a start, including after the session attaches.
+    if req.receipt.is_some()
+        && (!matches!(rule, HostRule::Socket | HostRule::Loopback(_))
+            || req.host_id.as_ref() != Some(state.host_id()))
+    {
+        return Err(refused(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Select the local host for this launch receipt.",
+        ));
     }
     if let Err(reason) = vapor_core::dispatch::check_direct_prompt(&req.prompt) {
         return Err(refused(StatusCode::UNPROCESSABLE_ENTITY, &reason));
@@ -141,6 +156,7 @@ async fn dispatch(
         let id = capture.import(state.clone()).await?;
         req.prompt.push_str(&reference(id.as_str()));
     }
+    let receipt = req.receipt.clone();
     let result = crate::spawn_background(async move { state.dispatch_routed(req).await })
         .await
         .map_err(|_| {
@@ -149,10 +165,12 @@ async fn dispatch(
                 "The host did not confirm the session start.",
             )
         })?;
-    result.map(Json).map_err(|error| match error {
+    result.map(|response| Json(RoutedDispatchResponse { task:response.task, receipt })).map_err(|error| match error {
         DispatchError::BadRequest(detail) => {
             let message = match detail.as_str() {
-                NO_ELIGIBLE_MODEL => NO_ELIGIBLE_MODEL,
+                NO_ELIGIBLE_MODEL | NO_CODEX | NO_CLAUDE | NO_ANTIGRAVITY => detail.as_str(),
+                crate::state::DISPATCH_KEY_CONFLICT => crate::state::DISPATCH_KEY_CONFLICT,
+                crate::state::REX_PREFLIGHT_FAILED => crate::state::REX_PREFLIGHT_FAILED,
                 crate::rex_client::MODEL_WRAPPER_UNAVAILABLE => crate::rex_client::MODEL_WRAPPER_UNAVAILABLE,
                 "prompt must not be empty" => "Enter a prompt.",
                 "dispatch targets a different host" => "Select the host that will run this session.",
@@ -196,6 +214,20 @@ pub(crate) async fn admit(
                 .map_err(|_| unavailable())?,
         };
         let mut order = prefs.choice_order(class, choice);
+        // Explain a missing provider only for an explicit family. A catalog
+        // miss or a full frontier allowance does not mean the harness is down.
+        if let [family] = order.as_slice()
+            && choice != ModelChoice::Auto
+            && pinned_provider.is_none()
+            && !accounts.iter().any(|a| a.provider == family.provider())
+        {
+            let reason = match family.provider() {
+                ProviderKind::Codex => NO_CODEX,
+                ProviderKind::Claude => NO_CLAUDE,
+                ProviderKind::Antigravity => NO_ANTIGRAVITY,
+            };
+            return Err(DispatchError::BadRequest(reason.into()));
+        }
         order.retain(|family| pinned_provider.is_none_or(|p| family.provider() == p));
         if order.is_empty() || accounts.is_empty() {
             return Err(unavailable());

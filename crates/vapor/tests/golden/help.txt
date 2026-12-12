@@ -14,6 +14,8 @@ USAGE:
         [--no-primer] [--approvals <auto|review|off>] [args...]
   vapor agy [--session <session-id>] [--no-auto-approve] [--no-auto-continue]
         [--no-primer] [--approvals <auto|review|off>] [args...]
+      Each command starts the client you named. Run `vapor harness ls` to check
+      which harnesses are ready. A running session can switch clients at a usage limit.
       By default a wrapped session answers the client's launch question about working in
       the folder it was started in, and retries a turn that died of a transient API error.
       A Claude conversation resumed on another harness is copied to it when Claude asks,
@@ -31,7 +33,7 @@ USAGE:
       --approvals auto has a judge on one of your other harnesses decide, and allows it
       once when the judge does; review asks you, with what the judge would do; off
       asks you without a judge. Set it in ~/.config/vapor/approvals.json or VAPOR_APPROVALS.
-  vapor dispatch --choice <auto|frontier|standard|light|family> [--ultra] [--prompt-stdin] [--json] [--host <host-id>] [--project <p>] [--cwd <dir>] [-- <prompt...>]
+  vapor dispatch --choice <auto|frontier|standard|light|family> [--ultra] [--prompt-stdin] [--json] [--host <host-id>] [--request-id <id> [--check-receipt]] [--project <p>] [--cwd <dir>] [-- <prompt...>]
   vapor dispatch [--host <host-id>] [--project <p>] [--cwd <dir>] [--provider <claude|codex|agy>] <prompt...>
   vapor guide                             Print the reference for agents in a Vapor session
   vapor field quotes (prepare|save|search|forget) --stdin   Manage personal selections on this host

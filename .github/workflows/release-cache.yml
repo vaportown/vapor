@@ -157,6 +157,34 @@ jobs:
         with:
           shared-key: windows-host
 
+      - name: Skip -O2 workspace crate codegen for fast Windows smoke builds
+        if: steps.lookup.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $dir = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE ".cargo" }
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          Add-Content -Path (Join-Path $dir "config.toml") -Value @'
+
+          [profile.dev.package.vapor-vt]
+          opt-level = 0
+          [profile.dev.package.vapor-core]
+          opt-level = 0
+          [profile.dev.package.vapor-tui]
+          opt-level = 0
+          [profile.dev.package.vapor-store]
+          opt-level = 0
+          [profile.dev.package.vapor-sim]
+          opt-level = 0
+          [profile.dev.package.vapor-kernel]
+          opt-level = 0
+          [profile.dev.package.vapor-device]
+          opt-level = 0
+          [profile.dev.package.vapor-providers]
+          opt-level = 0
+          [profile.dev.package.vapor-search]
+          opt-level = 0
+          '@
+
       - name: Compile Windows qualification dependency graph
         if: steps.lookup.outputs.cache-hit != 'true'
         shell: pwsh

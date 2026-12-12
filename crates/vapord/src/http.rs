@@ -189,7 +189,10 @@ fn scoped_router(
         .merge(crate::registry::routes())
         .route("/v1/tasks", get(list_tasks))
         .route("/v1/tasks/{id}", get(get_task).delete(dismiss_task))
-        .route("/v1/tasks/{id}/attach", post(attach_task))
+        .route(
+            "/v1/tasks/{id}/attach",
+            post(attach_task).layer(axum::Extension(rule)),
+        )
         .route("/v1/tasks/{id}/approvals", get(task_approvals))
         .route("/v1/sessions/adopt", post(adopt_session))
         .route("/v1/tasks/{id}/focus", post(focus_task))
@@ -934,8 +937,17 @@ fn registration_error(err: io::Error) -> (StatusCode, String) {
 async fn attach_task(
     State(state): State<DaemonState>,
     Path(id): Path<String>,
+    axum::Extension(rule): axum::Extension<HostRule>,
     Json(req): Json<AttachTaskRequest>,
 ) -> Result<Json<TaskRecord>, (StatusCode, String)> {
+    if matches!(rule, HostRule::Remote | HostRule::Relay)
+        && req.host_id.as_ref() == Some(state.host_id())
+    {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "Register the wrapper on its own host.".into(),
+        ));
+    }
     match state
         .attach_task(&id, req)
         .await
@@ -1216,13 +1228,18 @@ mod tests {
         listing: Mutex<Sender<()>>,
         answer: Mutex<Receiver<()>>,
         opened: Mutex<Sender<String>>,
+        lose_ack: bool,
+        list_error: Option<&'static str>,
     }
 
     impl RexClient for GatedRex {
         fn list_sessions(&self) -> Result<Vec<RexSessionInfo>, String> {
             let _ = self.listing.lock().unwrap().send(());
             let _ = self.answer.lock().unwrap().recv();
-            Ok(Vec::new())
+            match self.list_error {
+                Some(e) => Err(e.to_owned()),
+                None => Ok(Vec::new()),
+            }
         }
         fn create_session(
             &self,
@@ -1234,6 +1251,9 @@ mod tests {
             _: ProviderKind,
         ) -> Result<RexSpawnResult, String> {
             let _ = self.opened.lock().unwrap().send(task_id.to_string());
+            if self.lose_ack {
+                return Err("Rex did not return a receipt".into());
+            }
             Ok(RexSpawnResult {
                 session_id: "session:1".into(),
                 window_id: Some("window:1".into()),
@@ -1311,6 +1331,222 @@ mod tests {
         }
     }
 
+    async fn send_routed(
+        app: Router,
+        body: &serde_json::Value,
+        token: &str,
+    ) -> (u16, serde_json::Value) {
+        send_dispatch(app, "/v2/dispatch", body, token).await
+    }
+
+    async fn send_dispatch(
+        app: Router,
+        path: &str,
+        body: &serde_json::Value,
+        token: &str,
+    ) -> (u16, serde_json::Value) {
+        use axum::body::{Body, to_bytes};
+        use tower::ServiceExt;
+        let response = app
+            .oneshot(
+                axum::http::Request::post(path)
+                    .header("content-type", "application/json")
+                    .header(AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status().as_u16();
+        let body = to_bytes(response.into_body(), 32_768).await.unwrap();
+        (status, serde_json::from_slice(&body).unwrap_or_default())
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn local_dispatch_keys_round_trip_exactly_or_fail(
+            text in proptest::prop_oneof![".{0,70}", "[0-9a-f]{32}", "[0-9A-Fa-f]{30,34}"],
+            raw in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..512)
+        ) {
+            use vapor_proto::dispatch::{DispatchRequestId, DispatchReceipt};
+            let key = DispatchRequestId::try_from(text.clone());
+            let canonical = text.len() == 32 && text.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase());
+            proptest::prop_assert_eq!(key.is_ok(), canonical);
+            if let Ok(key) = key {
+                let encoded = serde_json::to_vec(&key).unwrap();
+                proptest::prop_assert_eq!(serde_json::from_slice::<DispatchRequestId>(&encoded).unwrap(),key);
+            }
+            if let Ok(receipt) = serde_json::from_slice::<DispatchReceipt>(&raw) {
+                let encoded = serde_json::to_vec(&receipt).unwrap();
+                proptest::prop_assert_eq!(serde_json::from_slice::<DispatchReceipt>(&encoded).unwrap(),receipt);
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn local_dispatch_receipts_never_repeat_a_rex_launch() {
+        use serde_json::json;
+        for (lose_ack, list_error) in [
+            (false, None),
+            (true, None),
+            (false, Some("no Rex server is running")),
+            (false, Some("Rex did not answer in time")),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (listing, listings) = channel();
+            let (_, answer) = channel();
+            let (opened, openings) = channel();
+            let state = DaemonState::new(
+                Default::default(),
+                Some(dir.path().join("state.json")),
+                None,
+            )
+            .with_home_dir(dir.path().to_owned())
+            .with_rex_client(Arc::new(GatedRex {
+                listing: Mutex::new(listing),
+                answer: Mutex::new(answer),
+                opened: Mutex::new(opened),
+                lose_ack,
+                list_error,
+            }));
+            let app = router_with_auth(state.clone(), Some("fixture".into()));
+            let body = json!({
+                "prompt":"a private test prompt",
+                "host_id":state.host_id(),
+                "route":{"choice":"auto","ultra":false},
+                "receipt":{"id":"0123456789abcdef0123456789abcdef","action":"start"}
+            });
+            let mut check = body.clone();
+            check["receipt"]["action"] = json!("check");
+            assert_eq!(send_routed(app.clone(), &body, "wrong").await.0, 401);
+            let mut untargeted = body.clone();
+            untargeted.as_object_mut().unwrap().remove("host_id");
+            assert_eq!(
+                send_routed(app.clone(), &untargeted, "fixture").await.0,
+                422
+            );
+            // A receipt check aimed at the old route must not become a new
+            // unkeyed launch. Reject even a partial or null envelope before Rex.
+            for legacy in [
+                check.clone(),
+                body.clone(),
+                json!({"prompt":"Review the guide", "receipt":check["receipt"]}),
+                json!({"prompt":"Review the guide", "receipt":null}),
+                json!({"prompt":"Review the guide", "route":body["route"]}),
+                json!({"prompt":"Review the guide", "capture":{"kind":"text","data":"YWJj"}}),
+            ] {
+                let (status, _) =
+                    send_dispatch(app.clone(), "/v1/dispatch", &legacy, "fixture").await;
+                assert!(
+                    listings.try_recv().is_err(),
+                    "listed Rex for a routed request ({status})"
+                );
+                assert!(openings.try_recv().is_err());
+                assert!(state.list_tasks().is_empty());
+                assert_eq!(status, 422);
+            }
+            let relay = relay_router(state.clone());
+            for message in [&body, &check] {
+                assert_eq!(send_routed(relay.clone(), message, "fixture").await.0, 422);
+                // A receipt cannot silently become a fresh paired dispatch.
+                // Even with no upload slots, reject it before file import.
+                let slots = state.file_upload_slots();
+                let _all = slots
+                    .try_acquire_many(slots.available_permits() as u32)
+                    .unwrap();
+                let mut mixed = message.clone();
+                mixed["capture"] = json!({"kind":"text","data":"YWJj"});
+                for route in [&app, &relay] {
+                    assert_eq!(send_routed(route.clone(), &mixed, "fixture").await.0, 422);
+                }
+            }
+            assert!(state.list_tasks().is_empty());
+            assert!(listings.try_recv().is_err());
+            assert_eq!(send_routed(app.clone(), &check, "fixture").await.0, 502);
+            assert!(openings.try_recv().is_err());
+            if list_error == Some("Rex did not answer in time") {
+                assert_eq!(send_routed(app.clone(), &body, "fixture").await.0, 422);
+                assert!(openings.try_recv().is_err());
+                assert!(state.list_tasks().is_empty());
+                continue;
+            }
+            let (first, second) = tokio::join!(
+                send_routed(app.clone(), &body, "fixture"),
+                send_routed(app.clone(), &body, "fixture"),
+            );
+            let id = openings.try_recv().expect("Rex opened one pane");
+            for (request, reply) in [
+                (&body, first),
+                (&body, second),
+                (&check, send_routed(app.clone(), &check, "fixture").await),
+            ] {
+                if lose_ack {
+                    assert_eq!(reply.0, 502);
+                    assert!(!reply.1.to_string().contains("private test"));
+                } else {
+                    assert_eq!(reply.0, 200, "{reply:?}");
+                    assert_eq!(reply.1["receipt"], request["receipt"]);
+                    assert_eq!(reply.1["task"]["id"], id);
+                    assert_eq!(reply.1["task"]["rex_block"], "block:1");
+                }
+            }
+            for (field, changed) in [
+                ("host_id", json!("other")),
+                ("prompt", json!("another")),
+                ("project", json!("other")),
+                ("cwd", json!("/")),
+                ("route", json!({"choice":"terra","ultra":false})),
+            ] {
+                let mut altered = body.clone();
+                altered[field] = changed;
+                let reply = send_routed(app.clone(), &altered, "fixture").await;
+                assert_eq!(reply.0, 422, "{field}: {reply:?}");
+                assert!(!reply.1.to_string().contains("private test"));
+            }
+            if lose_ack {
+                let attach = vapor_proto::AttachTaskRequest {
+                    native_session_id: None,
+                    pid: std::process::id(),
+                    host_id: Some(state.host_id().clone()),
+                    session_id: vapor_proto::SessionId("late".into()),
+                    account_id: vapor_proto::AccountId("codex:fixture".into()),
+                    rex_block: Some("block:late".into()),
+                };
+                for (host_id, pid) in [
+                    (Some(vapor_proto::HostId("other".into())), attach.pid),
+                    (None, attach.pid),
+                    (attach.host_id.clone(), 0),
+                ] {
+                    let mut foreign = attach.clone();
+                    foreign.host_id = host_id;
+                    foreign.pid = pid;
+                    assert!(state.attach_task(&id, foreign).await.unwrap().is_none());
+                    assert_eq!(send_routed(app.clone(), &check, "fixture").await.0, 502);
+                }
+                let remote = scoped_router(state.clone(), None, false, HostRule::Remote);
+                let (status, _) = send_dispatch(
+                    remote,
+                    &format!("/v1/tasks/{id}/attach"),
+                    &serde_json::to_value(&attach).unwrap(),
+                    "fixture",
+                )
+                .await;
+                assert_eq!(status, 403);
+                assert_eq!(send_routed(app.clone(), &check, "fixture").await.0, 502);
+                state.attach_task(&id, attach).await.unwrap().unwrap();
+                let (status, reply) = send_routed(app.clone(), &check, "fixture").await;
+                assert_eq!(status, 200);
+                assert_eq!(reply["task"]["id"], id);
+                assert_eq!(reply["receipt"], check["receipt"]);
+                assert_eq!(reply["task"]["rex_block"], "block:late");
+            }
+            assert_eq!(send_routed(app, &check, "wrong").await.0, 401);
+            assert_eq!(listings.try_iter().count(), 1);
+            assert!(openings.try_recv().is_err());
+            assert_eq!(state.list_tasks().len(), 1);
+        }
+    }
+
     /// The apps give a dispatch 60 seconds. On a busy machine Rex can take longer to
     /// answer, the client hangs up, and the server drops the request's future where it
     /// stands. A launch run inside the request stops there. It belongs to the daemon and
@@ -1332,6 +1568,8 @@ mod tests {
                 listing: Mutex::new(listing),
                 answer: Mutex::new(answer),
                 opened: Mutex::new(opened),
+                lose_ack: false,
+                list_error: None,
             }));
         let mut events = state.subscribe();
 
@@ -1399,6 +1637,8 @@ mod tests {
                 listing: Mutex::new(listing),
                 answer: Mutex::new(answer),
                 opened: Mutex::new(opened),
+                lose_ack: false,
+                list_error: None,
             }));
 
         let (projects, hosts, again) = tokio::join!(
@@ -1442,6 +1682,8 @@ mod tests {
                 listing: Mutex::new(listing),
                 answer: Mutex::new(answer),
                 opened: Mutex::new(opened),
+                lose_ack: false,
+                list_error: None,
             }));
 
         let reading = tokio::spawn(list_projects(State(state.clone())));

@@ -144,7 +144,15 @@ pub struct Key {
 }
 
 /// Vapor's effort scale, narrowest first.
-pub const EFFORTS: &[&str] = &["minimal", "low", "medium", "high", "xhigh", "max"];
+pub const EFFORTS: &[&str] = &[
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "persistent",
+    "max",
+];
 /// Ultra mode sizes, narrowest first.
 pub const SIZES: &[&str] = &["small", "medium", "large"];
 /// Model families today's routing knows.

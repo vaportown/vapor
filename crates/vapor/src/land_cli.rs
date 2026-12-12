@@ -12,10 +12,11 @@ use serde_json::{Value, json};
 use std::time::Duration;
 use vapor_core::forge::{FORGE_COVERAGE_MATRIX, parse_change_request_url};
 use vapor_core::landing::valid_repo;
+use vapor_proto::MergeMethod;
 
 const HELP: &str = "Hand a pushed pull or merge request to vapord and end the turn.
 
-  vapor land [<number> | <url>] [--repo <owner/name>] [--no-merge]
+  vapor land [<number> | <url>] [--repo <owner/name>] [--no-merge | --merge] [--method <squash|merge|rebase>]
   vapor land --list
   vapor land --cancel [<number> | <url>] [--repo <owner/name>]
   vapor land --forges [--json]
@@ -25,9 +26,13 @@ the turn. Supports GitHub (and Enterprise), GitLab (and self-managed),
 Bitbucket, Forgejo/Gitea/Codeberg, Azure DevOps, SourceHut (sr.ht), Gerrit,
 Phabricator/Phorge, Tangled, and AWS CodeCommit URLs. vapord watches the
 checks of the head commit, types one line into this session when a check fails,
-queues the squash merge when the required checks pass, and types one line when
+queues the merge when the required checks pass, and types one line when
 merged. A draft and a request labelled `hold` are watched and not merged.
---no-merge watches without merging.
+--no-merge watches without merging. --merge upgrades a running watch-only
+landing to merge in place. --method selects the merge strategy (`squash` by
+default, or `merge` or `rebase`). On GitHub, when auto-merge is disabled on
+the repository or the pull request is in clean status, vapord falls back to a
+direct merge pinned to the passing head commit.
 
 Without a number or URL, the pull request is the one `gh pr view` finds for the
 branch in this folder. --list prints this host's landings. --cancel stops
@@ -57,6 +62,8 @@ enum Plan {
         target: Option<Target>,
         repo: Option<String>,
         merge: bool,
+        upgrade_merge: bool,
+        merge_method: MergeMethod,
     },
     Help,
     Cancel {
@@ -90,13 +97,24 @@ fn number(text: &str) -> Option<u64> {
 fn parse(args: &[String]) -> Result<Plan, String> {
     let mut target = None;
     let mut repo = None;
-    let (mut merge, mut list, mut cancel, mut forges, mut json) =
-        (true, false, false, false, false);
+    let (mut no_merge, mut explicit_merge, mut list, mut cancel, mut forges, mut json) =
+        (false, false, false, false, false, false);
+    let mut merge_method: Option<MergeMethod> = None;
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         match arg.as_str() {
             "-h" | "--help" | "help" => return Ok(Plan::Help),
-            "--no-merge" => merge = false,
+            "--no-merge" => no_merge = true,
+            "--merge" => explicit_merge = true,
+            "--method" => {
+                let value = iter
+                    .next()
+                    .ok_or_else(|| format!("--method needs squash, merge, or rebase. {USE}"))?;
+                let parsed = MergeMethod::parse(value).ok_or_else(|| {
+                    format!("--method takes squash, merge, or rebase, not {value:?}. {USE}")
+                })?;
+                merge_method = Some(parsed);
+            }
             "--list" | "ls" | "list" => list = true,
             "--cancel" => cancel = true,
             "--forges" | "forges" => forges = true,
@@ -129,14 +147,21 @@ fn parse(args: &[String]) -> Result<Plan, String> {
             }
         }
     }
+    let has_merge_flags = no_merge || explicit_merge || merge_method.is_some();
     if forges {
-        if list || cancel || !merge || target.is_some() || repo.is_some() {
+        if list || cancel || has_merge_flags || target.is_some() || repo.is_some() {
             return Err(format!("--forges takes only --json. {USE}"));
         }
         return Ok(Plan::Forges { json });
     }
     if json {
         return Err(format!("--json goes with --forges. {USE}"));
+    }
+    if no_merge && explicit_merge {
+        return Err(format!("Use --merge or --no-merge, not both. {USE}"));
+    }
+    if no_merge && merge_method.is_some() {
+        return Err(format!("--method does not go with --no-merge. {USE}"));
     }
     if let (Some(Target::Url { repo: named, .. }), Some(repo)) = (&target, &repo)
         && !named.eq_ignore_ascii_case(repo)
@@ -147,16 +172,20 @@ fn parse(args: &[String]) -> Result<Plan, String> {
     }
     match (list, cancel) {
         (true, true) => Err(format!("Use --list or --cancel, not both. {USE}")),
-        (true, false) if target.is_some() || repo.is_some() || !merge => {
+        (true, false) if target.is_some() || repo.is_some() || has_merge_flags => {
             Err(format!("--list takes nothing else. {USE}"))
         }
         (true, false) => Ok(Plan::List),
-        (false, true) if !merge => Err(format!("--no-merge does not go with --cancel. {USE}")),
+        (false, true) if has_merge_flags => {
+            Err(format!("Merge flags do not go with --cancel. {USE}"))
+        }
         (false, true) => Ok(Plan::Cancel { target, repo }),
         (false, false) => Ok(Plan::Land {
             target,
             repo,
-            merge,
+            merge: !no_merge,
+            upgrade_merge: explicit_merge,
+            merge_method: merge_method.unwrap_or_default(),
         }),
     }
 }
@@ -353,6 +382,11 @@ fn line(landing: &Value) -> String {
     );
     if landing["merge"] == false {
         out.push_str("  watch only");
+    } else if let Some(method) = landing["merge_method"].as_str()
+        && method != "squash"
+    {
+        out.push_str("  ");
+        out.push_str(&terminal_safe(method));
     }
     let detail = text("detail").replace('\n', " ");
     if !detail.is_empty() {
@@ -481,9 +515,25 @@ fn registered(reply: &Value) -> String {
     let landing = &reply["landing"];
     let url = terminal_safe(landing["url"].as_str().unwrap_or("the pull request"));
     let first = if landing["merge"] == false {
-        format!("vapord is watching {url}. It queues no merge.")
+        if reply["created"] == false {
+            format!(
+                "vapord is watching {url}. It queues no merge (run `vapor land --merge` to enable merging)."
+            )
+        } else {
+            format!("vapord is watching {url}. It queues no merge.")
+        }
     } else {
-        format!("vapord is watching {url} and queues the merge when the required checks pass.")
+        match landing["merge_method"].as_str() {
+            Some("merge") => format!(
+                "vapord is watching {url} and queues a merge commit when the required checks pass."
+            ),
+            Some("rebase") => format!(
+                "vapord is watching {url} and queues a rebase merge when the required checks pass."
+            ),
+            _ => format!(
+                "vapord is watching {url} and queues the merge when the required checks pass."
+            ),
+        }
     };
     if landing["cannot_message"] == true {
         let repo = terminal_safe(landing["repo"].as_str().unwrap_or(""));
@@ -564,6 +614,8 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
             target,
             repo,
             merge,
+            upgrade_merge,
+            merge_method,
         } => {
             let (session, record) = identity_from_env()?;
             let failed = |reason: String| format!("{reason} {FALLBACK}");
@@ -576,6 +628,12 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
                 "url": url,
                 "merge": merge,
             });
+            if upgrade_merge {
+                body["upgrade_merge"] = true.into();
+            }
+            if !merge_method.is_squash() {
+                body["merge_method"] = merge_method.as_str().into();
+            }
             if let Some(session) = session {
                 body["session_id"] = session.into();
             }
@@ -609,6 +667,8 @@ mod tests {
             target,
             repo: repo.map(str::to_owned),
             merge,
+            upgrade_merge: false,
+            merge_method: MergeMethod::Squash,
         }
     }
 
@@ -668,13 +728,48 @@ mod tests {
             assert_eq!(plan(help).unwrap(), Plan::Help);
         }
 
+        assert_eq!(
+            plan("--merge").unwrap(),
+            Plan::Land {
+                target: None,
+                repo: None,
+                merge: true,
+                upgrade_merge: true,
+                merge_method: MergeMethod::Squash,
+            }
+        );
+        assert_eq!(
+            plan("--merge --method rebase 84").unwrap(),
+            Plan::Land {
+                target: Some(Target::Number(84)),
+                repo: None,
+                merge: true,
+                upgrade_merge: true,
+                merge_method: MergeMethod::Rebase,
+            }
+        );
+        assert_eq!(
+            plan("--method merge 84").unwrap(),
+            Plan::Land {
+                target: Some(Target::Number(84)),
+                repo: None,
+                merge: true,
+                upgrade_merge: false,
+                merge_method: MergeMethod::Merge,
+            }
+        );
+
         for bad in [
             "84 85",
             "0",
             "-1",
             "84x",
             "99999999999",
-            "--merge",
+            "--bogus",
+            "--merge --no-merge",
+            "--no-merge --method rebase",
+            "--method",
+            "--method fast-forward",
             "--repo",
             "--repo vapor",
             "--repo -x/y",
@@ -682,8 +777,14 @@ mod tests {
             "feature-branch",
             "--list 84",
             "--list --no-merge",
+            "--list --merge",
+            "--list --method merge",
             "--list --cancel",
             "--cancel --no-merge",
+            "--cancel --merge",
+            "--cancel --method rebase",
+            "--forges --merge",
+            "--forges --method squash",
             "https://github.com/a/b/pull/1 --repo c/d",
         ] {
             let err = plan(bad).unwrap_err();
@@ -954,6 +1055,17 @@ mod tests {
         );
         let watch = json!({"landing": {"url": "u", "merge": false}});
         assert!(registered(&watch).starts_with("vapord is watching u. It queues no merge.\n"));
+        let joined_watch = json!({"created": false, "landing": {"url": "u", "merge": false}});
+        assert!(
+            registered(&joined_watch)
+                .starts_with("vapord is watching u. It queues no merge (run `vapor land --merge` to enable merging).\n")
+        );
+        let rebase = json!({"created": true, "landing": {
+            "url": "u", "merge": true, "merge_method": "rebase",
+        }});
+        assert!(registered(&rebase).starts_with(
+            "vapord is watching u and queues a rebase merge when the required checks pass.\n"
+        ));
 
         let landing = json!({
             "id": "l-1", "repo": "a/b", "pr": 1, "phase": "failed", "checks_passed": 2,
@@ -963,6 +1075,11 @@ mod tests {
             line(&landing),
             "a/b#1  failed  2/3 checks  watch only  build failed x"
         );
+        let rebase_line = json!({
+            "id": "l-2", "repo": "a/b", "pr": 2, "phase": "checking", "checks_passed": 1,
+            "checks_total": 3, "merge": true, "merge_method": "rebase",
+        });
+        assert_eq!(line(&rebase_line), "a/b#2  checking  1/3 checks  rebase");
     }
 
     #[test]

@@ -2674,7 +2674,12 @@ fn apply_remote_core_task(
             if col == "pid" || col == "id" || col.starts_with('_') {
                 continue;
             }
-            if own && keeps_own_field(&col, remote_obj) {
+            // A synced wrapper identifier cannot prove that this host launched Rex.
+            // Keep ordinary records' field clocks and cross-host updates intact.
+            if own
+                && (keeps_own_field(&col, remote_obj)
+                    || (col == "session_id" && session_views::reserved_launch(conn, &ch.pk)?))
+            {
                 report.skipped_stale_fields += 1;
                 continue;
             }
