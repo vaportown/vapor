@@ -136,24 +136,6 @@ jobs:
       CARGO_INCREMENTAL: 0
       CARGO_PROFILE_DEV_DEBUG: 0
       CARGO_PROFILE_TEST_DEBUG: 0
-      CARGO_PROFILE_DEV_PACKAGE_VAPOR_VT_OPT_LEVEL: 0
-      CARGO_PROFILE_DEV_PACKAGE_VAPOR_CORE_OPT_LEVEL: 0
-      CARGO_PROFILE_DEV_PACKAGE_VAPOR_TUI_OPT_LEVEL: 0
-      CARGO_PROFILE_DEV_PACKAGE_VAPOR_STORE_OPT_LEVEL: 0
-      CARGO_PROFILE_DEV_PACKAGE_VAPOR_SIM_OPT_LEVEL: 0
-      CARGO_PROFILE_DEV_PACKAGE_VAPOR_KERNEL_OPT_LEVEL: 0
-      CARGO_PROFILE_DEV_PACKAGE_VAPOR_DEVICE_OPT_LEVEL: 0
-      CARGO_PROFILE_DEV_PACKAGE_VAPOR_PROVIDERS_OPT_LEVEL: 0
-      CARGO_PROFILE_DEV_PACKAGE_VAPOR_SEARCH_OPT_LEVEL: 0
-      CARGO_PROFILE_TEST_PACKAGE_VAPOR_VT_OPT_LEVEL: 0
-      CARGO_PROFILE_TEST_PACKAGE_VAPOR_CORE_OPT_LEVEL: 0
-      CARGO_PROFILE_TEST_PACKAGE_VAPOR_TUI_OPT_LEVEL: 0
-      CARGO_PROFILE_TEST_PACKAGE_VAPOR_STORE_OPT_LEVEL: 0
-      CARGO_PROFILE_TEST_PACKAGE_VAPOR_SIM_OPT_LEVEL: 0
-      CARGO_PROFILE_TEST_PACKAGE_VAPOR_KERNEL_OPT_LEVEL: 0
-      CARGO_PROFILE_TEST_PACKAGE_VAPOR_DEVICE_OPT_LEVEL: 0
-      CARGO_PROFILE_TEST_PACKAGE_VAPOR_PROVIDERS_OPT_LEVEL: 0
-      CARGO_PROFILE_TEST_PACKAGE_VAPOR_SEARCH_OPT_LEVEL: 0
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
@@ -174,6 +156,19 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: windows-host
+
+      - name: Skip -O2 workspace crate codegen for fast Windows smoke builds
+        if: steps.lookup.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:USERPROFILE ".cargo"
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          $crates = @('vapor-vt', 'vapor-core', 'vapor-tui', 'vapor-store', 'vapor-sim', 'vapor-kernel', 'vapor-device', 'vapor-providers', 'vapor-search')
+          $lines = @("") + (foreach ($c in $crates) {
+            "[profile.dev.package.$c]"
+            "opt-level = 0"
+          })
+          Add-Content -Path (Join-Path $dir "config.toml") -Value ($lines -join "`n")
 
       - name: Compile Windows qualification dependency graph
         if: steps.lookup.outputs.cache-hit != 'true'

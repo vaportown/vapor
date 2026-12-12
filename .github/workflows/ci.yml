@@ -267,8 +267,8 @@ jobs:
       - run: |
           cargo test --locked --release -p vapor-store --lib mission_shadow::tests:: -- --nocapture --test-threads=1
 
-  # Two legs, each within the limit; Required reads the job's result, which
-  # fails if either leg fails, times out, or is cancelled.
+  # Three legs, each within the limit; Required reads the job's result, which
+  # fails if any leg fails, times out, or is cancelled.
   formal-tla:
     name: Formal (TLA+ model check & trace validation)
     needs: changes
@@ -278,7 +278,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [sync, mission]
+        part: [sync, sync-guards, mission]
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
