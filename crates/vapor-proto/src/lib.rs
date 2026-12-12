@@ -916,7 +916,9 @@ pub struct RenameTaskRequest {
 }
 
 /// Request payload for `POST /v1/dispatch`.
+/// Ignoring a field from a newer route can turn a receipt lookup into a launch.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DispatchRequest {
     pub prompt: String,
     #[serde(default)]

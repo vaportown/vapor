@@ -1324,11 +1324,20 @@ mod tests {
         body: &serde_json::Value,
         token: &str,
     ) -> (u16, serde_json::Value) {
+        send_dispatch(app, "/v2/dispatch", body, token).await
+    }
+
+    async fn send_dispatch(
+        app: Router,
+        path: &str,
+        body: &serde_json::Value,
+        token: &str,
+    ) -> (u16, serde_json::Value) {
         use axum::body::{Body, to_bytes};
         use tower::ServiceExt;
         let response = app
             .oneshot(
-                axum::http::Request::post("/v2/dispatch")
+                axum::http::Request::post(path)
                     .header("content-type", "application/json")
                     .header(AUTHORIZATION, format!("Bearer {token}"))
                     .body(Body::from(body.to_string()))
@@ -1404,6 +1413,26 @@ mod tests {
                 send_routed(app.clone(), &untargeted, "fixture").await.0,
                 422
             );
+            // A receipt check aimed at the old route must not become a new
+            // unkeyed launch. Reject even a partial or null envelope before Rex.
+            for legacy in [
+                check.clone(),
+                body.clone(),
+                json!({"prompt":"Review the guide", "receipt":check["receipt"]}),
+                json!({"prompt":"Review the guide", "receipt":null}),
+                json!({"prompt":"Review the guide", "route":body["route"]}),
+                json!({"prompt":"Review the guide", "capture":{"kind":"text","data":"YWJj"}}),
+            ] {
+                let (status, _) =
+                    send_dispatch(app.clone(), "/v1/dispatch", &legacy, "fixture").await;
+                assert!(
+                    listings.try_recv().is_err(),
+                    "listed Rex for a routed request ({status})"
+                );
+                assert!(openings.try_recv().is_err());
+                assert!(state.list_tasks().is_empty());
+                assert_eq!(status, 422);
+            }
             let relay = relay_router(state.clone());
             for message in [&body, &check] {
                 assert_eq!(send_routed(relay.clone(), message, "fixture").await.0, 422);
