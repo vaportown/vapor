@@ -2352,7 +2352,7 @@ impl DaemonState {
             project: req.project,
             host_id: req.host_id,
             cwd: req.cwd,
-            provider: None,
+            provider: req.provider,
         };
         let response = self
             .dispatch_checked(dispatch, None, None, None, Some(route))

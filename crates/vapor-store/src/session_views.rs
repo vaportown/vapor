@@ -209,9 +209,19 @@ impl DispatchKey {
             request.route,
         ))
         .map_err(|_| "could not identify dispatch inputs")?;
+        // Keep unpinned receipts byte-compatible across upgrades. The original
+        // request determines the first provider even after the task rotates.
+        // spec[ref writing.send.once-per-request]
+        let mut hash = Sha256::new();
+        if let Some(provider) = request.provider {
+            hash.update(b"local-dispatch-provider-v1\0");
+            hash.update(provider.as_str().as_bytes());
+            hash.update([0]);
+        }
+        hash.update(canonical);
         Ok(Some(Self {
             id: receipt.id.clone(),
-            fingerprint: hex_encode(&Sha256::digest(canonical)),
+            fingerprint: hex_encode(&hash.finalize()),
         }))
     }
 

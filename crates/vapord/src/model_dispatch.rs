@@ -69,6 +69,7 @@ async fn dispatch(
                 host_id: Some(host_id),
                 route,
                 receipt: None,
+                provider: None,
             },
             Some(capture),
         ),
