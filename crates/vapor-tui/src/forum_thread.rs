@@ -56,7 +56,12 @@ pub(crate) struct ThreadView {
 }
 
 impl ThreadView {
-    pub(crate) fn new(title: &str, posts: &[ThreadPostNode]) -> Self {
+    pub(crate) fn new(
+        title: &str,
+        posts: &[ThreadPostNode],
+        partial_first: bool,
+        partial_last: bool,
+    ) -> Self {
         let mut parts = vec![Part {
             role: Role::Title,
             source: crate::forum_panel::clean(title, false),
@@ -66,8 +71,11 @@ impl ThreadView {
         let mut remaining_panels = 32;
         let mut link_bytes = 256 * 1024;
         let mut workflow_links = Vec::new();
-        for post in posts {
-            if workflow_links.len() < 8 && post.body.len() <= link_bytes {
+        for (index, post) in posts.iter().enumerate() {
+            // A fragment can look like a complete card or Workflow link by accident.
+            let partial =
+                (partial_first && index == 0) || (partial_last && index + 1 == posts.len());
+            if !partial && workflow_links.len() < 8 && post.body.len() <= link_bytes {
                 link_bytes -= post.body.len();
                 for link in vapor_app_core::workflow_preview::links(&post.body) {
                     if !workflow_links.contains(&link) {
@@ -84,7 +92,8 @@ impl ThreadView {
                 panel: None,
             });
             let mut panel = None;
-            if remaining_panels > 0
+            if !partial
+                && remaining_panels > 0
                 && post.body.len() <= crate::forum_panel::MAX_POST_BYTES
                 && post.body.starts_with("```vapor-view-v1")
             {
@@ -214,7 +223,7 @@ mod tests {
 
     #[test]
     fn scrolling_and_height_changes_reuse_the_same_wrap_index() {
-        let thread = ThreadView::new("A long title for a narrow window", &[]);
+        let thread = ThreadView::new("A long title for a narrow window", &[], false, false);
         let top = thread.visible(6, 2);
         let address = || {
             thread.layout.borrow().as_ref().unwrap().parts[0]

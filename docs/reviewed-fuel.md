@@ -20,3 +20,5 @@ A person can select a current chart point, add a comment, review the exact inter
 Preparing a save keeps the draft in memory for up to ten minutes. Restarting the host or changing the point can require another preview. Confirmation saves the comment, the source and view revisions, the selected component, and the optional originating session or Mission. Field resolves the value again when you search or reopen it. Withdrawing the underlying source or changing its price can make the saved point unavailable. Forget removes the annotation and seals its request ID against a delayed retry.
 
 Check the save receipt if the host restarts or you lose the reply. Two confirmations of the same preview recover one saved annotation. Searching within the originating session uses the same host, project, and access checks as searching the whole project.
+
+Follow the [host recovery procedure](reviewed-session-views.md#restoring-the-host) when restoring a backup. Restoring both the database and its matching witness from an earlier backup can bring back a forgotten annotation and its chart access.
