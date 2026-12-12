@@ -183,6 +183,8 @@ enum Command {
         ids: Vec<String>,
         all: bool,
     },
+    DescribeFact,
+    LocalFacts,
     HostHealth,
     HostHealthRecord(crate::host_health::Recording),
     Doctor {
@@ -328,6 +330,14 @@ where
                 Ok(Command::Search { query, project })
             }
         }
+        "describe" => match (iter.next().as_deref(), iter.next().as_deref(), iter.next()) {
+            (Some("fact"), None | Some("--json"), None) => Ok(Command::DescribeFact),
+            _ => Err("usage: vapor describe fact [--json]".into()),
+        },
+        "facts" => match (iter.next().as_deref(), iter.next()) {
+            (None | Some("--json"), None) => Ok(Command::LocalFacts),
+            _ => Err("usage: vapor facts [--json]".into()),
+        },
         "host" => match (iter.next().as_deref(), iter.next().as_deref()) {
             (Some("health"), None | Some("--json")) if iter.next().is_none() => {
                 Ok(Command::HostHealth)
@@ -1323,6 +1333,8 @@ USAGE:
   vapor rex status
   vapor search <query> [--project <name>]
   vapor index-media <PNG, JPEG or mono 16 kHz WAV file> [--project <name>]
+  vapor describe fact [--json]              List local fact kinds and their evidence
+  vapor facts [--json]                      Find setup commands on this machine
   vapor host health [--json]                Sample this machine
   vapor host health record --count N [--every-ms M]
   vapor doctor [--json]
@@ -1372,6 +1384,8 @@ pub async fn run_from_env() -> ExitCode {
             Command::Update(_)
                 | Command::Version
                 | Command::Help
+                | Command::DescribeFact
+                | Command::LocalFacts
                 | Command::SessionsView(_)
                 | Command::FuelView(_)
                 | Command::Workflow(_)
@@ -2351,6 +2365,15 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                     t.headline
                 );
             }
+            Ok(0)
+        }
+        Command::DescribeFact | Command::LocalFacts => {
+            let value = if cmd == Command::DescribeFact {
+                crate::host_facts::catalog()
+            } else {
+                crate::host_facts::observe()
+            };
+            println!("{value}");
             Ok(0)
         }
         Command::HostHealth => crate::host_health::run(),
@@ -3797,6 +3820,23 @@ mod tests {
             parse_args(vec_s(&["land", "84", "--no-merge"])).unwrap(),
             Command::Land(vec_s(&["84", "--no-merge"]))
         );
+    }
+
+    #[test]
+    fn setup_facts_accept_only_catalog_and_local_read() {
+        for args in [vec!["facts"], vec!["facts", "--json"]] {
+            assert_eq!(parse_args(vec_s(&args)).unwrap(), Command::LocalFacts);
+        }
+        for args in [vec!["describe", "fact"], vec!["describe", "fact", "--json"]] {
+            assert_eq!(parse_args(vec_s(&args)).unwrap(), Command::DescribeFact);
+        }
+        for args in [
+            vec!["facts", "extra"],
+            vec!["describe"],
+            vec!["describe", "fact", "--json", "extra"],
+        ] {
+            assert!(parse_args(vec_s(&args)).is_err());
+        }
     }
 
     #[test]

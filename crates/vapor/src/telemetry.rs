@@ -38,7 +38,7 @@ const TRAIL_WAIT_REPORT: &str = "trail session-waits";
 fn passive(command: &str) -> bool {
     matches!(
         command,
-        "telemetry" | "workflow" | "host health" | TRAIL_WAIT_REPORT
+        "telemetry" | "workflow" | "facts" | "describe" | "host health" | TRAIL_WAIT_REPORT
     )
 }
 
@@ -180,6 +180,8 @@ pub(crate) fn command_name(args: &[String]) -> &'static str {
         "-V" | "--version" | "version" => "version",
         "tui" => "tui",
         "workflow" => "workflow",
+        "describe" => "describe",
+        "facts" => "facts",
         "host" if second == Some("health") => "host health",
         "trail" if crate::trail::is_wait_report(&args[1..]) => TRAIL_WAIT_REPORT,
         "trail" => "trail",

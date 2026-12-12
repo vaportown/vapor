@@ -20,6 +20,7 @@ mod field_cli;
 mod file_cli;
 mod fuel_view;
 mod history_cli;
+mod host_facts;
 mod host_health;
 pub mod host_tty;
 pub mod land_cli;
