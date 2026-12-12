@@ -1549,6 +1549,7 @@ fn field_memory_is_attributed_limited_and_rechecked_for_each_active_pass() {
     assert!(db.revoke_field_memory(HOST, "vapor", &second).unwrap());
     assert!(lookup(Some(&second), &q, 115).is_none());
     let mut search = vapor_proto::field_evidence::EvidenceSearch {
+        lookup_id: None,
         order: Default::default(),
         project: q.project.clone(),
         pins: vec![q.reference.clone()],

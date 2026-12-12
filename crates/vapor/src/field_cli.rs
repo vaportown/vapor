@@ -5,6 +5,7 @@ use crate::client::{DEFAULT_DAEMON_URL, VaporClient};
 use serde::Deserialize;
 use std::io::Read;
 mod evidence;
+mod feedback;
 use vapor_proto::field_evidence::{EvidenceSearch, matches_read};
 use vapor_proto::field_memory::{
     MemoryEntry, MemoryRead, MemoryWrite, MemoryWriteResult, exact_reference,
@@ -108,7 +109,7 @@ impl MemoryRequest {
 mod selection;
 
 pub(crate) async fn run(args: &[String]) -> Result<i32, String> {
-    let usage = "usage: vapor field {quotes (prepare|save|search|forget) | memory (grant|revoke|write|read) | selection (prepare|confirm|status|cancel)} --stdin\n       vapor field memory search --stdin [--markdown]";
+    let usage = "usage: vapor field {quotes (prepare|save|search|forget) | memory (grant|revoke|write|read) | selection (prepare|confirm|status|cancel)} --stdin\n       vapor field memory search --stdin [--markdown]\n       vapor field feedback (enroll|coverage|export|offer|grade) --stdin";
     let markdown = matches!(args,[kind,op,flag,format] if kind=="memory" && op=="search" && flag=="--stdin" && format=="--markdown");
     let args = if markdown { &args[..3] } else { args };
     let [kind, op, input] = args else {
@@ -116,6 +117,9 @@ pub(crate) async fn run(args: &[String]) -> Result<i32, String> {
     };
     if input != "--stdin" {
         return Err(usage.into());
+    }
+    if kind == "feedback" {
+        return feedback::run(op).await;
     }
     if kind == "selection" {
         return selection::run(op).await;
