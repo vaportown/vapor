@@ -840,6 +840,17 @@ impl Forge for GhForge {
         })
     }
 
+    fn queue_merge_for_url<'a>(
+        &'a self,
+        _url: &'a str,
+        repo: &'a str,
+        pr: u64,
+        sha: &'a str,
+        method: MergeMethod,
+    ) -> MergeFuture<'a> {
+        Box::pin(async move { Self::queue_merge_on_host(None, repo, pr, sha, method).await })
+    }
+
     fn recall_merge<'a>(&'a self, repo: &'a str, pr: u64) -> ForgeFuture<'a, ()> {
         Box::pin(async move { Self::recall_merge_on_host(None, repo, pr).await })
     }
