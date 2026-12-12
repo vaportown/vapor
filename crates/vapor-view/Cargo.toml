@@ -3,6 +3,8 @@ name = "vapor-view"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+homepage.workspace = true
+repository.workspace = true
 
 # The transport of a remote browser view, without I/O: the signalling wire types,
 # flow control, the WebRTC peer, the TURN client, and the transport ladder. Callers

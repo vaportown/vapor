@@ -3,6 +3,8 @@ name = "vapor-test-support"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+homepage.workspace = true
+repository.workspace = true
 publish = false
 
 # Tests only: helpers the workspace's test code shares. Only dev-dependencies name this
