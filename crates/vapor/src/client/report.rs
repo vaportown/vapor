@@ -169,6 +169,9 @@ pub(crate) struct Reports {
     auth: Option<String>,
     prefix: String,
     next: AtomicU64,
+    // Other wrapper requests can span a successful report that renewed its role.
+    wrapper_generation: AtomicU64,
+    wrapper_changed: tokio::sync::Notify,
     /// The waits before retrying a report that failed at once.
     retries: Vec<Duration>,
     /// The session token issued with the wrapper token, and its session, for the
@@ -238,6 +241,8 @@ impl Reports {
             auth,
             prefix: format!("w{:x}-{nanos:x}", std::process::id()),
             next: AtomicU64::new(1),
+            wrapper_generation: AtomicU64::new(0),
+            wrapper_changed: tokio::sync::Notify::new(),
             retries,
             session_token: std::sync::Mutex::new(None),
             connect_timeout: CONNECT_TIMEOUT,
@@ -277,6 +282,26 @@ impl Reports {
             return None;
         }
         state.wrapper_for(session)
+    }
+
+    pub(super) fn wrapper_generation(&self) -> u64 {
+        self.wrapper_generation.load(Ordering::Acquire)
+    }
+
+    fn advance_wrapper_generation(&self) {
+        self.wrapper_generation.fetch_add(1, Ordering::Release);
+        self.wrapper_changed.notify_waiters();
+    }
+
+    pub(super) async fn wait_for_wrapper(&self, observed: u64, delay: Duration) {
+        // Subscribe before checking the generation so a report that enrolled
+        // this wrapper while the approval request was in flight also wakes it.
+        let changed = self.wrapper_changed.notified();
+        tokio::pin!(changed);
+        changed.as_mut().enable();
+        if self.wrapper_generation() == observed {
+            let _ = tokio::time::timeout(delay, changed).await;
+        }
     }
 
     pub(super) async fn session_approval_token(&self, session: &str) -> Option<String> {
@@ -464,6 +489,7 @@ impl Reports {
                         && let Some(wrapper) = issued["wrapper_token"].as_str()
                     {
                         state.wrapper = Some((wrapper.to_owned(), session.to_owned()));
+                        self.advance_wrapper_generation();
                         if let Some(token) = issued["session_token"].as_str() {
                             *self.session_token.lock().unwrap_or_else(|e| e.into_inner()) =
                                 Some((token.to_owned(), session.to_owned()));
@@ -482,6 +508,7 @@ impl Reports {
                 Ok(answer) if answer.status == 401 && !refused => {
                     refused = true;
                     state.wrapper = None;
+                    self.advance_wrapper_generation();
                     // A daemon that restarted may be a newer one.
                     state.types_at = None;
                 }
@@ -540,6 +567,39 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
     use vapor_proto::{AccountId, ProviderKind, SessionId};
+
+    #[tokio::test(start_paused = true)]
+    async fn wrapper_enrollment_wakes_a_pending_approval_retry_without_waiting_for_the_timer() {
+        let reports = Reports::new(None, false, None, vec![]);
+        let generation = reports.wrapper_generation();
+        let delay = Duration::from_secs(1);
+        let started = tokio::time::Instant::now();
+        let wait = reports.wait_for_wrapper(generation, delay);
+        tokio::pin!(wait);
+        tokio::select! {
+            biased;
+            _ = &mut wait => panic!("retry ran before enrollment"),
+            _ = std::future::ready(()) => {}
+        }
+        reports.advance_wrapper_generation();
+        wait.await;
+        assert_eq!(started.elapsed(), Duration::ZERO);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn approval_retry_detects_an_enrollment_before_polling_and_retains_the_backoff() {
+        let reports = Reports::new(None, false, None, vec![]);
+        let old = reports.wrapper_generation();
+        let delay = Duration::from_secs(1);
+        let started = tokio::time::Instant::now();
+        reports.advance_wrapper_generation();
+        reports.wait_for_wrapper(old, delay).await;
+        assert_eq!(started.elapsed(), Duration::ZERO);
+        reports
+            .wait_for_wrapper(reports.wrapper_generation(), delay)
+            .await;
+        assert!(started.elapsed() >= delay);
+    }
 
     /// One request the mock daemon received: its first line, bearer token, and body.
     #[derive(Debug, Clone)]
@@ -808,6 +868,7 @@ mod tests {
         .await;
         let reports = Reports::new(Some(file.clone()), false, None, vec![Duration::ZERO]);
         assert_eq!(reports.send(&ep, &started("s1")).await, Sent::Done);
+        let first_role = reports.wrapper_generation();
         // The daemon restarts: it forgets w-1 and writes a new local token.
         std::fs::write(&file, "local-2").unwrap();
         let titled = PoolEvent::SessionTitle {
@@ -815,6 +876,7 @@ mod tests {
             title: "t".into(),
         };
         assert_eq!(reports.send(&ep, &titled).await, Sent::Done);
+        assert_ne!(reports.wrapper_generation(), first_role);
         let seen_now = seen.lock().unwrap().clone();
         let tail: Vec<_> = seen_now[2..]
             .iter()

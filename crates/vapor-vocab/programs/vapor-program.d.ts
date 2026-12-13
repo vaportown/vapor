@@ -63,6 +63,7 @@ interface VaporEntryBodies {
 
 type VaporEntryKind =
   | "approval.decided"
+  | "approval.launch.observed"
   | "approval.requested"
   | "browser.handoff.finished"
   | "browser.handoff.requested"

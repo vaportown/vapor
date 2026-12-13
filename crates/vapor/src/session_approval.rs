@@ -14,23 +14,29 @@ pub(crate) struct Policy {
 }
 
 #[derive(Clone)]
-pub struct SessionApproval(Arc<RwLock<Policy>>);
+pub struct SessionApproval {
+    policy: Arc<RwLock<Policy>>,
+    pub(crate) audit: Option<crate::launch_choice::Audit>,
+}
 
 impl SessionApproval {
     /// The previous behavior of a standalone wrapper without a local control channel.
     #[must_use]
     pub fn new(enabled: bool) -> Self {
-        Self(Arc::new(RwLock::new(Policy {
-            enabled,
-            revision: 0,
-        })))
+        Self {
+            policy: Arc::new(RwLock::new(Policy {
+                enabled,
+                revision: 0,
+            })),
+            audit: None,
+        }
     }
 
     /// Set by the single ordered host reader. Older results are discarded by that reader.
     /// Setting the same state twice cannot reopen a retired decision.
     pub fn set_enabled(&self, enabled: bool) {
         let mut policy = self
-            .0
+            .policy
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if policy.enabled != enabled {
@@ -41,7 +47,7 @@ impl SessionApproval {
 
     pub(crate) fn current(&self) -> Policy {
         *self
-            .0
+            .policy
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
@@ -50,7 +56,7 @@ impl SessionApproval {
     /// previously selected key cannot be written when the subscriber changes mid-frame.
     pub(crate) fn if_current<T>(&self, observed: Policy, action: impl FnOnce() -> T) -> Option<T> {
         let current = self
-            .0
+            .policy
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         (current.enabled && *current == observed).then(action)
