@@ -13,6 +13,7 @@ mod forum_panel;
 mod forum_thread;
 pub mod graphics;
 mod keep_awake;
+mod local_apps;
 mod pointer;
 mod session_detail;
 pub mod sessions_view;
@@ -42,6 +43,8 @@ pub use graphics::GraphicsMode;
 /// Configuration for launching the interactive Vapor TUI.
 #[derive(Debug, Clone)]
 pub struct TuiConfig {
+    /// Only a person using a local terminal can open the device's Apps library.
+    pub local_apps: Option<std::path::PathBuf>,
     pub tick_rate: Duration,
     pub rex_summary: String,
     pub daemon_label: String,
@@ -53,6 +56,7 @@ pub struct TuiConfig {
 impl Default for TuiConfig {
     fn default() -> Self {
         Self {
+            local_apps: None,
             initial_snapshot: PoolSnapshot::default(),
             override_graphics: None,
             rex_summary: "rex: local".to_string(),
@@ -248,6 +252,7 @@ where
         config.rex_summary,
         config.daemon_label,
     );
+    state.apps_directory = config.local_apps;
     let keep_awake = keep_awake::Controller::start();
     state.keep_awake = vapor_os::keep_awake::TERMINAL_CONTROL.then_some(if keep_awake.is_some() {
         keep_awake::Status::Applying
@@ -282,6 +287,7 @@ where
             controller.refresh(&mut state);
         }
         apply_updates(&mut state);
+        state.poll_apps();
         state.summary_phase = animate.map(|start| (start.elapsed().as_millis() / 250) as usize);
         state.voice_stall(busy.elapsed());
         if std::mem::take(&mut state.external_editor_requested)
@@ -310,6 +316,13 @@ where
             at.saturating_duration_since(Instant::now())
                 .min(config.tick_rate)
         });
+        // A worker reply cannot wake crossterm. Paint it promptly before
+        // accepting shortcuts for the new screen.
+        let wait = if state.apps.as_ref().is_some_and(|page| page.waiting()) {
+            wait.min(Duration::from_millis(50))
+        } else {
+            wait
+        };
         let mut ready = event::poll(wait)?;
         while ready && !state.should_quit {
             let event = event::read()?;
@@ -332,6 +345,7 @@ where
 
         // The refresh blocks on the daemon, so it waits while a recording is open.
         if !state.should_quit
+            && state.apps.is_none()
             && !state.voice.recording()
             && last_refresh.elapsed() >= config.refresh_interval
         {
@@ -375,6 +389,12 @@ fn handle_event(
     }
     let composer = state.editor == vapor_app_core::InputMode::Composer;
     match event {
+        Event::Paste(text) if state.apps.is_some() => {
+            if let Some(apps) = &mut state.apps {
+                apps.paste(&text);
+            }
+            vec![]
+        }
         Event::Mouse(mouse) if !state.voice.recording() => {
             state.handle_mouse(mouse).into_iter().collect()
         }

@@ -23,6 +23,7 @@ pub mod forum_quotes;
 pub mod harness_health;
 pub mod hlc;
 pub mod landings;
+pub mod local_apps;
 pub mod local_health;
 pub mod mission_effects;
 pub mod mission_shadow;

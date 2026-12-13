@@ -2,6 +2,9 @@
 <!-- Copyright 2026 XTE Industries LLC
      SPDX-License-Identifier: FSL-1.1-MIT -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
-    <application android:allowBackup="false" android:label="Vapor SDK fixture" />
+    <application android:allowBackup="false" android:label="Vapor SDK fixture">
+        <activity android:name="town.vapor.apps.NativeAppsActivity"
+            android:exported="false" android:theme="@android:style/Theme.Material.Light.NoActionBar" />
+    </application>
     <instrumentation android:name=".SurfaceRuntime" android:targetPackage="town.vapor.qa.surface" />
 </manifest>

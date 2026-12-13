@@ -4,12 +4,15 @@
 //! Files and folders only the person running Vapor can read.
 //!
 //! On Unix a private folder is created with mode 0700 and a private file with mode 0600.
-//! Windows has no owner-only creation here yet, so every call there fails with an
-//! [`io::ErrorKind::Unsupported`] error instead of creating a file others could read.
+//! On Windows the app library inherits the user's local app data permissions.
+//! General owner-only creation returns [`io::ErrorKind::Unsupported`] there.
 
 use std::fs::{File, Metadata};
 use std::io;
 use std::path::Path;
+
+mod app_database;
+pub use app_database::{app_test_parent, prepare_app_database};
 
 #[cfg(unix)]
 mod copy_tree;

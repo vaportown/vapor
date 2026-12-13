@@ -1,6 +1,20 @@
 {
   "version": 1,
   "journeys": {
+    "native-apps": {
+      "title": "Share an app design with a friend",
+      "start": "Two local terminals use separate temporary app libraries.",
+      "steps": [
+        {"action":"Press 6 in a 30-column terminal.","expect":"Apps offers New app, Open app, and a way back.","image":"apps-empty.svg"},
+        {"action":"Name an app, then add an item.","expect":"The app shows the item and offers Edit app and Share.","image":"apps-item.svg"},
+        {"action":"Edit the app and choose Cards.","expect":"The design editor offers to save the new layout.","image":"apps-design.svg"},
+        {"action":"Save the design and press s.","expect":"The preview shows the layout and reuse terms. The item stays private.","image":"apps-share.svg"},
+        {"action":"Save a new file and open it on the second device.","expect":"The recipient reviews the app before adding it.","image":"apps-review.svg"},
+        {"action":"Add the app on the second device.","expect":"The app opens empty with the same name and an option to add an item.","image":"apps-received.svg"}
+      ],
+      "run":["cargo","test","-p","vapor-tui","--test","session_journey","--test","tui_render"],
+      "sources":["crates/vapor-tui/src/local_apps.rs","crates/vapor-tui/src/local_apps/view.rs","crates/vapor-tui/src/local_apps/form.rs","crates/vapor-tui/src/local_apps/files.rs","crates/vapor-tui/src/local_apps/worker.rs","crates/vapor-tui/tests/session_journey.rs"]
+    },
     "mission-lifecycle": {
       "title": "Start a Mission and return after a Forum answer",
       "start": "A private temporary daemon owns a synthetic project, fixture provider, and real fuel ledger.",

@@ -58,7 +58,7 @@ fn workspace_web_surface(node: &vapor_proto::ViewNode) -> bool {
 
 /// Coordinates refer to exactly the visible label painted by the footer.
 pub(crate) fn page_hyperlink(state: &TuiState, area: Rect) -> Option<(u16, u16, &str)> {
-    if state.workflows.is_some() {
+    if state.workflows.is_some() || state.apps.is_some() {
         return None;
     }
     if state.workspace != WorkspaceTab::Plugins
@@ -82,12 +82,13 @@ pub(crate) fn page_link_label() -> &'static str {
     PAGE_LINK_LABEL
 }
 
-fn tab_width() -> usize {
+fn tab_width(state: &TuiState) -> usize {
     WorkspaceTab::ALL
         .iter()
         .map(|tab| tab.label().len() + 3)
         .sum::<usize>()
         + "q Quit".len()
+        + usize::from(state.apps_directory.is_some()) * "6 Apps ".len()
 }
 
 fn tab_rows(state: &TuiState, area: Rect) -> u16 {
@@ -95,7 +96,7 @@ fn tab_rows(state: &TuiState, area: Rect) -> u16 {
     1 + u16::from(
         state.editor == InputMode::Normal
             && area.height >= 13
-            && (27..tab_width()).contains(&usize::from(area.width)),
+            && (27..tab_width(state)).contains(&usize::from(area.width)),
     )
 }
 
@@ -115,6 +116,10 @@ pub(crate) fn workspace_areas(state: &TuiState, area: Rect) -> [Rect; 3] {
 pub fn draw_frame(frame: &mut Frame, state: &TuiState) {
     state.canvas.borrow_mut().clear_placement();
     state.frame.borrow_mut().clear();
+    if let Some(page) = &state.apps {
+        page.draw(frame, state);
+        return;
+    }
     if let Some(open) = &state.workflows {
         open.draw(frame);
         return;
@@ -146,7 +151,7 @@ pub fn draw_frame(frame: &mut Frame, state: &TuiState) {
 /// Emits a positioned Kitty Graphics Protocol overlay (an anti-aliased `tiny-skia` pooled
 /// capacity gauge in the header) when `state.graphics_mode == GraphicsMode::KittyGraphics`.
 pub fn render_kitty_overlay(state: &TuiState, area: Rect) -> Option<String> {
-    if state.workflows.is_some() {
+    if state.workflows.is_some() || state.apps.is_some() {
         return None;
     }
     if state.graphics_mode != GraphicsMode::KittyGraphics || area.width < 48 || area.height < 6 {
@@ -663,13 +668,28 @@ fn shortcuts(width: u16, actions: &[&'static str]) -> Line<'static> {
 }
 
 pub(crate) fn shortcut_rows(area: Rect, actions: &[&'static str]) -> Vec<Line<'static>> {
+    shortcut_rows_with_targets(
+        area.width,
+        (area.height / 6).clamp(1, 3),
+        actions,
+        |_, _| {},
+    )
+}
+
+/// Report only displayed shortcuts. Positions are relative to the first row.
+pub(crate) fn shortcut_rows_with_targets(
+    width: u16,
+    max_rows: u16,
+    actions: &[&'static str],
+    mut register: impl FnMut(usize, Rect),
+) -> Vec<Line<'static>> {
     use unicode_width::UnicodeWidthStr;
-    let max_rows = usize::from((area.height / 6).clamp(1, 3));
-    let width = usize::from(area.width);
+    let max_rows = usize::from(max_rows);
+    let width = usize::from(width);
     let mut rows = Vec::new();
     let mut spans = Vec::new();
     let mut remaining = width;
-    for &action in actions {
+    for (index, &action) in actions.iter().enumerate() {
         if action.width() > width {
             continue;
         }
@@ -685,6 +705,15 @@ pub(crate) fn shortcut_rows(area: Rect, actions: &[&'static str]) -> Vec<Line<'s
             remaining -= 3;
             spans.push(Span::styled(" · ", Style::new().fg(TEXT_MUTED)));
         }
+        register(
+            index,
+            Rect::new(
+                (width - remaining - action.width()) as u16,
+                rows.len() as u16,
+                action.width() as u16,
+                1,
+            ),
+        );
         let (key, effect) = action.split_at(action.find(' ').unwrap_or(action.len()));
         spans.push(Span::styled(
             key,
@@ -835,12 +864,13 @@ fn workspace_actions(state: &TuiState, can_reset: bool, width: u16) -> Vec<&'sta
 fn draw_tabs(frame: &mut Frame, area: Rect, state: &TuiState) {
     use crate::pointer::WidgetId;
     let width = usize::from(area.width);
-    let gap = if width >= tab_width() + 10 {
+    let apps = state.apps_directory.is_some();
+    let gap = if width >= tab_width(state) + if apps { 12 } else { 10 } {
         "   "
     } else {
         " "
     };
-    let compact = width < tab_width() && area.height == 1;
+    let compact = width < tab_width(state) && area.height == 1;
     let mut offset = 0;
     let mut spans = Vec::new();
     let mut row = area.y;
@@ -855,7 +885,9 @@ fn draw_tabs(frame: &mut Frame, area: Rect, state: &TuiState) {
         }
         let key = tab.number_shortcut();
         let selected = tab == state.workspace;
-        let label = if !compact || selected {
+        let narrow_row =
+            apps && row != area.y && width < "4 Plugins 5 Missions 6 Apps q Quit".len();
+        let label = if !(compact || narrow_row) || selected {
             format!("{key} {}", tab.label())
         } else {
             key.to_string()
@@ -877,6 +909,17 @@ fn draw_tabs(frame: &mut Frame, area: Rect, state: &TuiState) {
         offset = offset.saturating_add((label.len() + gap.len()) as u16);
         spans.push(Span::styled(label, style));
         spans.push(Span::raw(gap));
+    }
+    if apps {
+        let label = "6 Apps";
+        let target = WidgetId::Tab('6');
+        let hit = Rect::new(area.x.saturating_add(offset), row, label.len() as u16, 1);
+        state.record(hit.intersection(area), target.clone());
+        let mut style = Style::new().fg(TEXT_PRIMARY);
+        if state.hovered(&target) {
+            style = style.add_modifier(Modifier::UNDERLINED);
+        }
+        spans.extend([Span::styled(label, style), Span::raw(gap)]);
     }
     spans.push(Span::styled("q Quit", Style::new().fg(TEXT_MUTED)));
     frame.render_widget(
