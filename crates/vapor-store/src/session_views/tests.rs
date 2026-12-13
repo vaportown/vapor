@@ -559,6 +559,56 @@ fn a_replica_cannot_supply_or_replace_a_local_launch_attachment() {
 }
 
 #[test]
+fn a_provider_receipt_identifies_the_requested_provider_after_rotation() {
+    // spec[ref writing.send.once-per-request]
+    let db = VaporStore::open_in_memory(HOST).unwrap();
+    let key = |provider: Option<&str>, action: &str| {
+        let mut body = serde_json::json!({
+            "prompt":"review", "host_id":HOST,
+            "route":{"choice":"auto","ultra":false},
+            "receipt":{"id":"0123456789abcdef0123456789abcdef","action":action}
+        });
+        if let Some(provider) = provider {
+            body["provider"] = serde_json::json!(provider);
+        }
+        let request = serde_json::from_value(body).unwrap();
+        DispatchKey::for_request(&request).unwrap().unwrap()
+    };
+    let mut local = task("task-123-1", 2);
+    local.prompt = "review".into();
+    local.provider = vapor_proto::ProviderKind::Codex;
+    local.rex_block = None;
+    // A host upgrade must recognize a request recorded before provider receipts.
+    assert_eq!(
+        key(None, "check").fingerprint,
+        "af39b9819832df22db3811f1bcbe88e2fe06404a992d26a320727c48df6a45a4"
+    );
+    let original = key(Some("codex"), "start");
+    db.create_local_dispatch(HOST, &local, Some(&original))
+        .unwrap();
+    local.rex_block = Some("block-1".into());
+    local.updated_at_secs += 1;
+    db.upsert_task_fenced(&local, 2, 6_000).unwrap();
+    assert!(matches!(db.local_dispatch(HOST, &original).unwrap(),
+        DispatchLookup::Confirmed(task) if task.provider == local.provider));
+    local.provider = vapor_proto::ProviderKind::Claude;
+    local.updated_at_secs += 1;
+    db.upsert_task_fenced(&local, 3, 7_000).unwrap();
+    for action in ["check", "start"] {
+        assert!(
+            matches!(db.local_dispatch(HOST, &key(Some("codex"), action)).unwrap(),
+            DispatchLookup::Confirmed(task) if task.provider == local.provider)
+        );
+        for provider in [None, Some("claude"), Some("antigravity")] {
+            assert!(matches!(
+                db.local_dispatch(HOST, &key(provider, action)).unwrap(),
+                DispatchLookup::Different
+            ));
+        }
+    }
+}
+
+#[test]
 fn a_dispatch_receipt_and_its_task_commit_together_and_outlive_removal() {
     use vapor_proto::dispatch::RoutedDispatchRequest;
     let request = |prompt: &str| {

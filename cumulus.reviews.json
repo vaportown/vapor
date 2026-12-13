@@ -11,6 +11,12 @@
     "evidence": "At eb003b0, the grant validator rejects more than 32 writes. The conditional update in field_memory/write.rs requires used below max_writes, so a zero grant cannot add a revision. The local Field capability and grant test passed.",
     "fingerprint": "f21ef8bfd9c568b8d14c80558d3fdf7cc787e1d5ec205490f4e44b267ae0ec4d"
   },
+  "forum.navigation": {
+    "assessment": "supported",
+    "date": "2026-12-13",
+    "evidence": "The headless Forum navigation and card tests passed. In the terminal, 3, Enter, the bracket keys, and Esc dispatch LoadForum. Vapor for Mac v0.14.27 (cec2233) calls answerForumQuestion from MainWindowView and IOSForumPage. No reply was sent.",
+    "fingerprint": "492c1a66e404d570f4253debc7bbc8aa363050f67f2f722c44522de3778927dd"
+  },
   "install.directory": {
     "assessment": "supported",
     "date": "2026-12-13",
@@ -56,14 +62,20 @@
   "rotation.handoff": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "Both extractors cap recent public turns at 20. The Codex to Claude Code regression read two public turns from the JSON with no staged transcript. An unmanaged source can leave its path in the watermark. The handoff can include the terminal tail. This matches the README, image caption, and provider comment.",
-    "fingerprint": "9dd73b5b582d126e02766e58bd36e3dbd405976742400fd8d605b889aafe88ee"
+    "evidence": "At 22578c7 both providers filter for user and assistant turns. Claude Code drops the oldest turns above 20. Codex evicts the oldest before appending. Five handoff and rollout tests passed, including a two-turn Codex to Claude Code JSON handoff without a staged transcript. The watermark can contain the original path, and the bundle includes the terminal tail.",
+    "fingerprint": "94fcac969b66cd1dfd59f6f864fc97b3210090f8f697ca611f4bd05ab5100529"
   },
   "rotation.order": {
     "assessment": "supported",
     "date": "2026-12-13",
     "evidence": "At eb003b0, ReplacementAdmitted requests CheckOriginalBeforeStop. Progress, renewed quota, or leaving the limit screen cancels the switch. The PTY test real_pty_original_progress_during_admission_cancels_the_rotation and the rotation tests passed.",
     "fingerprint": "c0eb6ec3f8474daf1e7d12bfed86a32f9842a26bc2f7bd9b275b2a0ccea6a9b0"
+  },
+  "telemetry.consent": {
+    "assessment": "supported",
+    "date": "2026-12-13",
+    "evidence": "At 22578c7 consent::path uses XDG_CONFIG_HOME only for an absolute path on Linux. The macOS path test used synthetic homes. Override, queue, and LaunchAgent tests passed. The README, first-run notice, and disable confirmation limit the daemon setting to the same consent file.",
+    "fingerprint": "ce0c34bccb3083cb7ed1664b23537171315c8aebdda75695461d0ea2bf56bb37"
   },
   "terminal.replay": {
     "assessment": "supported",
