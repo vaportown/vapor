@@ -13,6 +13,58 @@
 
 use std::net::SocketAddr;
 
+/// Identity of this particular lifetime of a PID, stable across daemon restart.
+/// Its spelling is host-private. A caller comparing processes also binds the PID.
+pub fn process_birth(pid: u32) -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        // Field 22 (starttime) is index 19 after the closing parenthesis of comm.
+        let ticks: u64 = stat[stat.rfind(')')? + 1..]
+            .split_whitespace()
+            .nth(19)?
+            .parse()
+            .ok()?;
+        let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+        let boot = boot.trim();
+        if boot.len() != 36 || !boot.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') {
+            return None;
+        }
+        Some(format!("{boot}/{ticks}"))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let pid = libc::c_int::try_from(pid).ok().filter(|pid| *pid > 0)?;
+        let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
+        let size = std::mem::size_of_val(&info) as libc::c_int;
+        // SAFETY: libproc writes at most size bytes. The full BSD record is
+        // initialized only on an exact-length result from this call.
+        let copied = unsafe {
+            libc::proc_pidinfo(
+                pid,
+                libc::PROC_PIDTBSDINFO,
+                0,
+                info.as_mut_ptr().cast(),
+                size,
+            )
+        };
+        if copied != size {
+            return None;
+        }
+        // SAFETY: the complete record was written above.
+        let info = unsafe { info.assume_init() };
+        Some(format!(
+            "{}/{}",
+            info.pbi_start_tvsec, info.pbi_start_tvusec
+        ))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
 /// The parent of process `pid`, or `None` when it cannot be read.
 pub fn parent_pid(pid: u32) -> Option<u32> {
     #[cfg(target_os = "linux")]

@@ -248,7 +248,11 @@ impl TaskStore {
 
     /// Looks up a task by ID.
     pub fn get(&self, id: &str) -> Option<TaskRecord> {
-        self.tasks.get(id).cloned()
+        self.by_id(id).cloned()
+    }
+
+    pub(crate) fn by_id(&self, id: &str) -> Option<&TaskRecord> {
+        self.tasks.get(id)
     }
 
     /// The record ID is also the Rex request key. Skip every occupied ID,

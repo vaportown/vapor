@@ -63,6 +63,7 @@ USAGE:
   vapor sessions
   vapor fuel view --help                         Review and read a host Fuel chart
   vapor workflow list                     List bundled workflows and their pinned links
+  vapor sessions approve --help                  Read or change Vapor Approve for one session
   vapor sessions view --help                     Review sources or open a saved Sessions view
   vapor sessions resume [<session-id>... | <conversation-id>... | --all]
       Resume Claude sessions lost to a crash or reboot, in their own Rex panes, where they
