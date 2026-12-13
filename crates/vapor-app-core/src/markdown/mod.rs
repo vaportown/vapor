@@ -426,7 +426,7 @@ fn parse(source: &str) -> Option<Vec<MarkdownBlock>> {
             }
             Event::SoftBreak | Event::HardBreak => {
                 reader.text(
-                    if event == Event::SoftBreak && !reader.shell_line {
+                    if matches!(event, Event::SoftBreak) && !reader.shell_line {
                         " "
                     } else {
                         "\n"
@@ -442,11 +442,11 @@ fn parse(source: &str) -> Option<Vec<MarkdownBlock>> {
                 reader.finish()?;
             }
             Event::TaskListMarker(done) => {
-                let marker = if done { "☑" } else { "☐" }.to_string();
+                let marker = if done { "☑" } else { "☐" };
                 if let Some((_, pending)) = reader.item.as_mut() {
-                    set_checkbox(pending, &marker);
+                    set_checkbox(pending, marker);
                 } else {
-                    set_checkbox(&mut reader.current.as_mut()?.marker, &marker);
+                    set_checkbox(&mut reader.current.as_mut()?.marker, marker);
                 }
             }
             _ => return None,
