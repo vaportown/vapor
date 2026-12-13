@@ -265,8 +265,8 @@ This table describes the main branch. Run `vapor --help` to see the commands in 
 | `vapor claude` · `vapor codex` · `vapor agy` | Start the named client on an eligible harness. Extra arguments go to the client, as in `vapor claude --resume`. Use [launch options](#start-a-session) to control approvals. |
 | `vapor` · `vapor tui` | Open the full-screen terminal workspace of harnesses, 5-hour and weekly usage, active sessions, and Forum (shared project threads, questions, and kept decisions). |
 | `vapor mission list` · `vapor mission show <id>` · `vapor mission passes <id>` | Read a Mission’s brief, balance, and past work. |
-| `vapor event ls` · `show <seq>` · `tail` · `types` | Read what happened on this host, in the order `vapord` recorded it: sessions starting and ending, harness changes, and leases. Events hold ids, states, and times, never prompt text. See [the event log](docs/events.md). |
-| `vapor trigger add` · `ls` · `show` · `fire` · `test` · `firings` | Run actions when events are recorded, such as a session ending: a `user.` event other triggers can match, or a notification on the firing. See [triggers](docs/triggers.md). |
+| `vapor event ls` · `show <seq>` · `tail` · `types` | Find when a session started, changed harnesses, or ended. [The event log](docs/events.md) records the order on this host with IDs, states, and times. It omits prompt text. |
+| `vapor trigger add` · `ls` · `show` · `fire` · `test` · `firings` | [Test a trigger](docs/triggers.md) against a recorded event before enabling it. A trigger can emit a `user.` event, record a title, run a command, or start a session. |
 | `vapor guide` | Print the reference for an agent working in a Vapor session. Every session Vapor starts gets a short primer that points its agent here. Switch the primer off with `--no-primer` or `VAPOR_PRIMER=0`. See [agents](docs/agents.md). |
 | `vapor land [target] --no-merge` · `--list` · `--cancel` · `--forges` | Watch one change from a Vapor session. With permission, use `vapor land --merge <url>` with the reviewed change's full URL. [Landing](docs/landing.md) |
 | `vapor prs track` · `list` · `sweep` · `revivals` · `ack` · `forges` | Follow a change across restarts, inspect review activity, and save a follow-up for after the merge. [Review tracking](docs/session-messaging-and-pr-shepherd.md) |
@@ -525,9 +525,11 @@ The CLI writes to a local queue capped at 256 KiB. Its default path is `~/.local
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/diagrams/architecture-dark.svg" />
     <source media="(prefers-color-scheme: light)" srcset="docs/diagrams/architecture-light.svg" />
-    <img alt="Vapor architecture showing the vapor PTY wrapper, vapord coordinator, local CLI sign-in folders, and plugins." src="docs/diagrams/architecture-dark.svg" width="100%" />
+    <img alt="Vapor architecture. A terminal session requests a lease from vapord, which selects a harness and consults plugins." src="docs/diagrams/architecture-dark.svg" width="100%" />
   </picture>
 </p>
+
+[Read the diagram as text or regenerate the SVGs](docs/diagrams/README.md).
 
 - **Terminal.** `vapor` runs the coding client in a pseudo-terminal through `portable-pty`. `vapor-vt` parses the byte stream. The wrapper answers `OSC 7501` capability queries so the client can report when it needs permission, an answer, or a sign-in.
 - **Routing.** `vapord` reads usage through `claude -p /usage`, `codex app-server`, and `agy usage --json`. It issues a `LeaseToken` to coordinate concurrent sessions.
@@ -546,31 +548,20 @@ The CLI writes to a local queue capped at 256 KiB. Its default path is `~/.local
 
 [Vapor Spec](https://github.com/vaportown/vapor-spec) defines the behavior shared across repositories. [Compare ways to connect a spec to code and tests](https://vapor.town/blog/spec-driven-development-tools), or pick a guide from [`docs/`](docs/).
 
-| Document | Scope |
+| If you want to… | Start here |
 | --- | --- |
-| [`docs/forge-coverage.md`](docs/forge-coverage.md) | Compare review discovery, credentials, checks, merge methods, and cancellation on 10 forge families. |
-| [`docs/session-messaging-and-pr-shepherd.md`](docs/session-messaging-and-pr-shepherd.md) | Send a question, track an upstream fix, and retrieve the follow-up after a session ends. |
-| [`docs/landing.md`](docs/landing.md) | Short-lived CI watch and squash auto-merge (`vapor land`) |
-| [`docs/missions.md`](docs/missions.md) | Standing briefs, fuel allowances, checkpoints, and Forum replies |
-| [`docs/mission-actor.md`](docs/mission-actor.md) | Host-local mission actor bookkeeping, shadow mode, and migration plans |
-| [`docs/mission-delivery.md`](docs/mission-delivery.md) | Mission host authority, pass lifecycle, and delivery evidence |
-| [`docs/browser-missions.md`](docs/browser-missions.md) | Reading verified browser tables from a Mission with Vapor Browser |
-| [`docs/programs.md`](docs/programs.md) | Confinement design for deterministic Mission programs (`vapor-program`) |
-| [`docs/exclusive-slot-and-fuel-governor.md`](docs/exclusive-slot-and-fuel-governor.md) | Host-exclusive harnesses (such as Antigravity), fuel horizons, and model step-downs |
-| [`docs/harness-sign-in.md`](docs/harness-sign-in.md) | Automatic Claude Code sign-in expiry checks and renewal in Vapor Browser |
-| [`docs/programmable-routing.md`](docs/programmable-routing.md) | `routing.toml` matchers, work buckets, and plugin routing hooks |
-| [`docs/settings-scopes.md`](docs/settings-scopes.md) | Versioned host settings in `vapor.db` and the `routing.scoped` switch |
-| [`docs/events.md`](docs/events.md) | Host event log (`vapor event`) and schema guarantees |
-| [`docs/triggers.md`](docs/triggers.md) | Event-driven automation rules (`vapor trigger`) |
-| [`docs/notifications.md`](docs/notifications.md) | Shared needs-you counts, reports, and daemon notification records |
-| [`docs/agents.md`](docs/agents.md) | Built-in session primer (`vapor guide`) and agent CLI etiquette |
-| [`docs/prompt-history.md`](docs/prompt-history.md) | Local full-text and hybrid semantic search over session prompts |
-| [`docs/reviewed-sessions.md`](docs/reviewed-sessions.md) | Opening a personal reviewed Sessions table in the terminal |
-| [`docs/reviewed-session-views.md`](docs/reviewed-session-views.md) | Live and saved row access controls for reviewed Sessions views |
-| [`docs/turn-digest-evaluation.md`](docs/turn-digest-evaluation.md) | Synthetic acceptance harness for turn and chapter summary helpers |
-| [`docs/voice.md`](docs/voice.md) | On-device dictation inside the `vapor tui` prompt via Vapor for Mac |
-| [`docs/extensions.md`](docs/extensions.md) | Local executable plugins and signed QuickJS `.vpkg` bundles |
-| [`docs/unified-architecture.md`](docs/unified-architecture.md) | How session selection, plugin badges, and sync work across clients |
+| Prepare for a long session | [Check a Claude Code sign-in](docs/harness-sign-in.md) and [compare the available harnesses and fuel](docs/exclusive-slot-and-fuel-governor.md). |
+| Choose a client and a Rex tab | [Write a dispatch rule](docs/programmable-routing.md) and [trace a decision to its settings](docs/settings-scopes.md). |
+| Work in the terminal | [Read what the agent receives](docs/agents.md) or [dictate a prompt](docs/voice.md). |
+| Investigate a pause | [Find out whether the session continued](docs/health.md) and [inspect the host’s CPU, memory, and storage](docs/host-health.md). |
+| Review a change on another forge | [Compare ten forge families](docs/forge-coverage.md), [follow an upstream fix](docs/session-messaging-and-pr-shepherd.md), or [watch checks and queue a merge](docs/landing.md). |
+| Keep a project guide up to date | [Try a release without spending fuel](docs/public-workflows.md), [give the project a Mission](docs/missions.md), and [check how a pass reached its host](docs/mission-delivery.md). |
+| Recover a command after a restart | [Replay a Mission receipt](docs/mission-actor.md) or [read two pages of invoices in Vapor Browser](docs/browser-missions.md). |
+| Find a decision in session history | [Search prompts and chapters](docs/prompt-history.md) and [evaluate a summary against its source](docs/turn-digest-evaluation.md). |
+| Support a claim with evidence | [Record an observation in Field](docs/field-memory.md), [choose a passage to share](docs/selection-disclosures.md), or [grade a sample of searches](docs/field-retrieval-grades.md). |
+| Show progress on another screen | [Follow one session](docs/reviewed-sessions.md), [control which rows a viewer can read](docs/reviewed-session-views.md), or [chart fuel by pass](docs/reviewed-fuel.md). |
+| Act on a reply | [Ask a question](docs/notifications.md), [see when the answer arrived](docs/events.md), and [test a trigger](docs/triggers.md). |
+| Extend Vapor | [Write a plugin](docs/extensions.md), [test a Mission program in the library](docs/programs.md), or [follow a change from the host to each client](docs/unified-architecture.md). |
 
 ## FAQ
 

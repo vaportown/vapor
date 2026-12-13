@@ -30,7 +30,7 @@ The public walkthrough lets you try a Mission that runs over its allowance. The 
 
 ## Reproduce the runtime evidence
 
-Build both binaries and stage the pinned public Trail release beside them. The journey runs a real daemon, CLI, and PTY wrapper in a temporary home. Rex, harnesses, native transcripts, and usage meters are fixtures.
+Build both binaries and stage the pinned public Trail release beside them. The journey runs the daemon, CLI, and PTY wrapper in a temporary home. Rex, harnesses, native transcripts, and usage meters are fixtures.
 
 ```sh
 cargo build -p vapor -p vapord --bins
@@ -63,7 +63,7 @@ The Mac client and an iPhone simulator also read all three shares of a 60-fuel d
 
 With the Mission paused after its first pass, the iPhone simulator answered its Forum question through the relay and kept the decision. The owner resumed the Mission and retried Resume. Both requests returned the same receipt. The next pass received the answer `Favor paper white`. Sending a named event twice launched one further pass. Trail priced all three passes using fixture provider records.
 
-On a 0.7.4 host, both 0.7.3 and 0.7.4 clients showed **waiting for fuel** after an answer arrived with the Mission still in debt. The test covered a daily refill and a zero-refill Mission. Reusing a consumed question at a later checkpoint left the Mission idle. [Vapor 0.7.4](https://github.com/vaportown/vapor/releases/tag/v0.7.4) · [List, detail, and terminal regressions](https://github.com/vaportown/vapor/pull/84)
+On a 0.7.4 host, both 0.7.3 and 0.7.4 clients showed **waiting for fuel** when an answer arrived before the Mission had repaid its fuel debt. The test covered a daily refill and a zero-refill Mission. Reusing a consumed question at a later checkpoint left the Mission idle. [Vapor 0.7.4](https://github.com/vaportown/vapor/releases/tag/v0.7.4) · [List, detail, and terminal regressions](https://github.com/vaportown/vapor/pull/84)
 
 A separate local test sent five one-off dispatches through the released 0.7.3 CLI and daemon with a fixture provider. Changing the taste order from Fable to Opus selected Opus at maximum effort on the next dispatch. A session with `--provider claude` kept the explicit provider.
 
@@ -71,7 +71,9 @@ A separate local test sent five one-off dispatches through the released 0.7.3 CL
 
 The SQLite regression inserts 10,000 Mission records and gives one a deadline. It verifies that the query finds nothing one second before the deadline, finds the due row at the deadline, and uses the `mission_due` index. Another regression places a live session behind nine overdue estimated receipts. The live session appears first in the recovery batch. The supervisor runs at most two probes concurrently and backs off each unresolved receipt on its own schedule. [Store regressions](../crates/vapor-store/src/missions/tests.rs)
 
-On a 10,000-row SQLite WAL database, 10,000 warm lookups using the production query took 1.50 microseconds at p99 with nothing due and 1.75 microseconds with one due row. Both query plans used the deadline index. These measurements cover the database lookup on one Apple silicon host. With 10,000 quiet Missions, the integrated daemon used 10 ms of CPU over a five-second idle sample and served a 64-Mission page in 0.92 ms at p95 across 25 requests. Its resident memory at the end of the sample was 7,248 KiB.
+On a 10,000-row SQLite WAL database, 10,000 warm lookups using the production query took 1.50 microseconds at p99 with nothing due and 1.75 microseconds with one due row. Both query plans used the deadline index. These measurements cover the database lookup on one Apple silicon host.
+
+With 10,000 quiet Missions, the integrated daemon used 10 ms of CPU over a five-second idle sample and served a 64-Mission page in 0.92 ms at p95 across 25 requests. Its resident memory at the end of the sample was 7,248 KiB.
 
 A Release-mode Mac window with 100 rows scrolled 2,032 points over 241 frame intervals on a 120 Hz display. The median interval was 8.333 ms and p95 was 8.358 ms. No interval exceeded 12.5 ms in that run.
 
@@ -123,7 +125,15 @@ The performance tests spend most of their time in SQLite. Treat the figures belo
 
 ### Size budgets and upgrades
 
-CI measures the released files on disk. On Linux x86-64 the full runtime has a 7 MiB limit. All native executables together have a 13 MiB limit, below the 13,863,704 bytes shipped for Linux x86-64 in 0.6.6. CI also builds each role independently with the same toolchain and settings. The macOS, Linux ARM64, and static x86-64 archives have separate caps, including the SQLite library bundled with the musl builds. Each role pays its standalone size less half of the bytes saved by linking them together. The CLI share must fit 3.5 MiB and the daemon share must fit 4 MiB. Separate checks measure startup time and peak resident memory from each public name. [Footprint measurement](../scripts/runtime-sizes.py) · [Startup and health checks](../scripts/test-runtime-footprint.py)
+CI measures the files after extraction. The two command names share the runtime image, so the [archive check](../scripts/runtime-sizes.py) counts the image once, adds the plugin host, and checks the bundled Trail executable separately. To see the limits in MiB for this checkout, run the command below from the repository root.
+
+```sh
+jq -r '.releaseTargets | to_entries[] | [.key, .value.imageMiB, .value.executablesMiB] | @tsv' budgets.json
+```
+
+The second column limits the runtime alone. The third limits the runtime plus the plugin host. The musl images include SQLite. Read `trailExecutableMiB` in [the same file](../budgets.json) for Trail's separate limit.
+
+The Linux job also builds each role on its own with the same toolchain. To apportion space, it subtracts half the shared link savings from each standalone size. See `vapor_bin_mb` and `vapord_bin_mb` for those budgets. [Startup and health checks](../scripts/test-runtime-footprint.py) measure launch time and peak resident memory under each public name.
 
 The installer stages the verified release on the destination filesystem, takes a kernel lock on the destination directory, and replaces each public path by rename. Both names point to the same inode on disk. A running process keeps its original inode and lease. A failed rename or handled interruption restores the previously published paths under the lock. After a power loss, rerunning the installer reinstates the complete release.
 

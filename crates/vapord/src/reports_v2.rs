@@ -361,6 +361,64 @@ mod tests {
     use vapor_core::RoutingPolicy;
     use vapor_proto::{AccountId, AdoptSessionRequest, ProviderKind, SessionId};
 
+    const EVENT_GUIDE: &str = include_str!("../../../docs/events.md");
+
+    // spec[verify event.envelope.identity]
+    #[test]
+    fn documented_report_produces_the_documented_log_entry() {
+        let guide = EVENT_GUIDE.replace("\r\n", "\n");
+        let examples: Vec<Value> = guide
+            .split("```json\n")
+            .skip(1)
+            .map(|block| {
+                let (body, _) = block.split_once("```").expect("close the JSON fence");
+                serde_json::from_str(body).expect("valid JSON in docs/events.md")
+            })
+            .collect();
+        let example = |field: &str| {
+            examples
+                .iter()
+                .find(|v| v["type"] == "session.started" && v.get(field).is_some())
+                .expect("show both the session start report and its event in docs/events.md")
+        };
+        let body = serde_json::to_vec(example("event")).unwrap();
+        let report = parse(&body).unwrap_or_else(|e| panic!("report in docs/events.md: {}", e.1));
+        let event: vapor_events::Event = serde_json::from_value(example("seq").clone()).unwrap();
+
+        // The log uses the session list's ID. The wrapper has its own session ID.
+        let record = event.refs.session.as_deref().expect("session list ID");
+        let drafts = vapor_events::map::from_pool_event(&report.event, Some(record));
+        assert_eq!(drafts.len(), 1);
+        let draft = &drafts[0];
+        assert_eq!(event.source, vapor_events::DAEMON_SOURCE);
+        assert_eq!(
+            event.id,
+            format!(
+                "{}{}/{}",
+                crate::events_v2::REPORT_ID_PREFIX,
+                report.session,
+                report.id
+            )
+        );
+        assert_eq!(event.event_type.as_str(), draft.event_type);
+        assert_eq!(event.subject, draft.subject);
+        assert_eq!(event.refs, draft.refs);
+        assert_eq!(Some(event.time), draft.time);
+        assert_eq!(event.data, draft.data);
+    }
+
+    #[test]
+    fn event_guide_covers_the_types_the_host_emits() {
+        let meta = vapor_events::Meta::for_host("test", Default::default());
+        let missing: Vec<_> = meta
+            .event_types
+            .iter()
+            .filter(|ty| ty.emitted && !EVENT_GUIDE.contains(&format!("`{}`", ty.name)))
+            .map(|ty| ty.name.as_str())
+            .collect();
+        assert!(missing.is_empty(), "add to docs/events.md: {missing:?}");
+    }
+
     fn body(id: &str, event_type: &str, event: &PoolEvent) -> Vec<u8> {
         json!({"id": id, "type": event_type, "event": event})
             .to_string()

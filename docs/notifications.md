@@ -1,55 +1,115 @@
-# Notifications
+# Answer a question from another terminal
 
-A notification is one record on this host's daemon: something that needs you, a report, or a problem. Every surface reads the same records and the same needs-you count.
+A session asks which release to check. You acknowledge the question on your laptop, but your phone keeps counting it. Vapor counts unanswered requests across the host. Acknowledging one tells Vapor you saw it. Answering it gives the session a decision.
+
+```sh
+vapor notification status
+vapor notification ls
+```
+
+Check the origin before you reply. A declared question has a place to send the answer. For a prompt that Vapor detected in a terminal, open that session and answer there.
+
+## Try a question you can answer yourself
+
+On a test host, open a terminal outside a Vapor session. Use that terminal for the whole exercise. A session can ask a question, but only the person can acknowledge, snooze, or answer it.
+
+Note the starting count. This command opens a notification that can reach the host's connected clients.
+
+```sh
+vapor ask 'Which release should I check?' --choice Stable --choice Preview --no-wait
+```
+
+`--no-wait` returns a record immediately. Copy its `id` into `question` below. This example uses a made-up ID.
+
+```sh
+question=ntf_0123456789abcdef
+vapor notification show "$question"
+vapor notification ack "$question"
+vapor notification status
+vapor notification snooze "$question" --for 10m
+vapor notification status
+vapor notification answer "$question" --choose Stable
+vapor notification status
+```
+
+On an otherwise empty host the three status calls return these counts.
+
+| After | `needs_you` | What happened |
+| --- | ---: | --- |
+| Acknowledge | 1 | The host marked the question seen. The asker is waiting. |
+| Snooze | 1 | The host hides the question and pauses reminders for ten minutes. You can answer by ID during that time. |
+| Answer | 0 | The host saved `Stable` and resolved the question. |
+
+If someone replies on the phone first, your command fails. Use `vapor notification show "$question"` to see which answer the host accepted. The [event log](events.md) lets you trace the acknowledgement and answer without copying the question into a second log. You can also [test a trigger against those two events](triggers.md#test-a-trigger-before-enabling-it).
 
 ## Records
 
-Each record has a key, a kind, where it came from, how urgent it is, a title, and a lifecycle.
+Each record has a key, a kind, a source, an urgency, a title, and a lifecycle.
 
-- **Kind.** `needs_you` waits on you; `report` tells you something; `problem` names something that went wrong.
-- **Need.** A `needs_you` record says what it needs: `permission`, `question`, `auth`, `limit`, `error`, `handoff`, `review`, `pending`, or `followup`.
-- **Origin.** `declared` when an agent or a person asked through `vapor ask`, `vapor report`, or the route; `detected` when Vapor saw it in what the session reported.
-- **Urgency.** `passive`, `active`, or `time_sensitive`. A report and a follow-up are passive: they are listed and never counted or delivered.
-- **Key.** While a record is unresolved, no other unresolved record has its key, so a need reported again updates the record it opened. A key a session gives sits under that session, so two sessions with the same key have two records. Once a record resolves, its key opens a new record.
-- **Lifecycle.** `open`, then `acknowledged` if you acknowledge it, then `resolved` with a reason: `answered`, `cleared`, `expired`, `withdrawn`, or `superseded`. Acknowledging marks the record seen: it stays open, still counts, and is still reminded until it resolves. A snooze hides the record and silences it until its time, then it returns and is delivered again. A resolved record's lifecycle does not change.
+| Field | How the host uses it |
+| --- | --- |
+| Kind | `needs_you` requests a decision. `report` conveys information. `problem` records a failure. |
+| Need | A `needs_you` record can ask for `permission`, `question`, `auth`, `limit`, `error`, `handoff`, `review`, `pending`, or `followup`. |
+| Origin | `declared` comes from `vapor ask`, `vapor report`, or the API. `detected` comes from a session report. |
+| Urgency | `passive`, `active`, or `time_sensitive`. Reports and follow-ups are passive. They appear in the list without delivery or a count. |
+| Key | Repeating an unresolved key updates the same record. Each session has its own keys. After resolution, the same key opens a new record. |
+| Lifecycle | A record starts `open`. It can become `acknowledged` and ends `resolved`. A resolution has one reason, `answered`, `cleared`, `expired`, `withdrawn`, or `superseded`. |
 
-When a session reports that it waits on a permission, a question, a sign-in, a usage limit, or an error, the daemon opens a `detected` record in the same call that applies the report, before the change is broadcast. When the session reports the need is gone, because you answered in the terminal, the record resolves as `cleared`. When the session ends, its records are withdrawn. A detected record offers only "open the session": Vapor does not answer a prompt it saw on a terminal.
+Reminders continue after acknowledgement unless you snooze or resolve the record. When a snooze expires, an unresolved question returns for delivery. The host counts every unresolved, non-passive `needs_you` record, including snoozed questions.
 
-For a wrapper approval, the wrapper reports a sequence number under its own session ID. The daemon keeps its first reported answer. If the session closes first, a later answer can correct the withdrawal. After a daemon restart, a retained authenticated answer in the local event journal prevents a replay from reopening that approval.
+### Where to answer
 
-Rex's blocked status identifies a pane and its current activity. Following a question into another pane requires an explicit request identity shared by the two panes.
+A **detected** record means a session reported a permission prompt, question, sign-in, limit, or error. The daemon opens the record before broadcasting the change. Open the session to respond. When the wrapper reports that the need has gone away, the host resolves the record as `cleared`. A pane's blocked status alone cannot tell Vapor that a prompt in another pane is the same question. That requires a shared request ID.
 
-The daemon declares one record of its own: when it cannot renew a Claude Code sign-in that expires within 3 days, it opens an `auth` record keyed `claude-login-expiry:<harness-id>`, whose Renew sign-in action starts a renewal. See [Claude Code sign-in renewal](harness-sign-in.md).
+Ending a session normally withdraws its open requests. A [Mission waiting on a private answer](missions.md#choose-where-to-ask-a-question) can keep the exact question its checkpoint names after the pass exits.
 
-The needs-you count is the number of unresolved `needs_you` records that are not passive, snoozed ones included, from one query.
+For a wrapper approval, look for the sequence number under the wrapper's session ID. The host keeps the first reported answer. If the session closed before the answer arrived, a late answer can correct the withdrawal. After restart, a retained authenticated answer in the event log prevents a repeated report from reopening the approval.
+
+A **declared** record can offer actions. For example, if the daemon cannot renew a Claude Code login due to expire within three days, it opens an `auth` record keyed `claude-login-expiry:<harness-id>`. Choose **Renew sign-in** to [renew that login](harness-sign-in.md).
 
 ## Answers
 
-An answer applies once. The first answer resolves the record; a second, from any surface, is refused with `409` and the answer that applied. An answer may name the version it saw (`seen_updated`); if the record changed after that version, the answer is refused with `409` and the current record. A `request_id` belongs to the writer that first sent it: that writer's repeat returns the first response, and another writer's use of it is refused with `400` and nothing about the first request.
+The host keeps an answer on the notification. To wait for it, the asker reads `GET /v2/notifications/<id>/answer?wait=<seconds>` with a whole number from 0 to 60. This mailbox is the only answer path the host accepts when opening a record.
 
-This version delivers answers by mailbox: the answer waits on the record, and the asker reads it with `GET /v2/notifications/<id>/answer?wait=<seconds>`. A record that asks for another answer path is refused when it is opened.
+Suppose you pick Stable on your laptop as someone picks Preview on a phone. The first answer the host commits wins. To see the result, read the record again.
+
+| What the host received | Result |
+| --- | --- |
+| An answer to an open question, before its deadline | The host saves the answer and resolves the record. Only this first answer can start a follow-up action |
+| A second answer under a new request ID | HTTP 409 with the accepted answer |
+| An answer with a stale `seen_updated` timestamp | HTTP 409 with the current record |
+| An answer at or after the deadline on an open question | The host records the expiry, even if its timer hasn't run |
+| The same writer retries an identical request with the same `request_id` | The host can return the saved response without applying the action again |
+| Another writer, record, action, or answer uses that request ID | HTTP 400. The host withholds the first request's details |
+
+### Retrying a reply from the Mac
+
+A local client that sees `local-notification-answer-v1` in `/v2/meta` should keep the host ID, record ID, and exact `updated` timestamp it displayed.
+
+1. Send the chosen action and value or text to `POST /v2/notifications/<id>/answer` with `host_id`, `seen_updated`, and a new `request_id`. The host verifies the local person, displayed version, and action offered on that form.
+2. If the reply is lost, read the record again. Retry the same submission with the same ID only while that version is open.
+3. If the question changed, show it again. A new answer needs a new request ID.
 
 ## Routes
 
-All routes are under `/v2` and behind the same page guard as the rest of `/v2`: a request with an `Origin` header, a `Sec-Fetch-Site` other than `none`, or a `Host` that is not the listener's own address is refused, and a write must be `application/json` with a token.
+The paths below share the `/v2` prefix and the [web request checks](events.md#requests-from-web-pages). Send writes as JSON from the host over loopback or the daemon's Unix socket. Other listeners refuse writes. Cloud Relay does not forward these routes. A [paired iPhone](#review-one-mailbox-form-for-a-paired-iphone) uses a separate grant.
 
 | Route | Person's token | Session token | Wrapper token |
 | --- | --- | --- | --- |
-| `GET /notifications`, `/notifications?count_only=1`, `/notifications/<id>`, `/notifications/<id>/answer?wait=` | yes | yes | yes |
-| `POST /notifications` (open) | yes | yes, for its own session | no |
-| `POST /notifications/<id>/answer`, `acknowledge`, `snooze` | yes | no | no |
-| `POST /notifications/<id>/resolve` | yes | `withdrawn` only, for what its own session asked | no |
+| `GET /notifications`, `/notifications?count_only=1`, `/notifications/<id>`, `/notifications/<id>/answer?wait=` | Yes | Yes | Yes |
+| `POST /notifications` (open) | Yes | Own session only | No |
+| `POST /notifications/<id>/answer`, `acknowledge`, `snooze` | Yes | No | No |
+| `POST /notifications/<id>/resolve` | Yes | May withdraw its own session's request | No |
 
-Notification writes are accepted only through a loopback listener or the daemon's socket. Through Cloud Relay none of these routes is forwarded, and a listener on another interface refuses every notification write. Reads are not limited to a session's own records: every token that reads `/v2` reads them all.
+Any caller who can read this API can see records across sessions. Write scope depends on the credential the caller supplies.
 
-A local app that sees `local-notification-answer-v1` in `/v2/meta` sends the host ID, notification ID and exact `updated` timestamp it displayed. It posts the chosen action and value or text to `/v2/notifications/{id}/answer` with `host_id`, `seen_updated` and a new `request_id`. If the reply is lost, the app reads the record again. It may resend the identical submission with the same request ID only while that version is still open. A changed answer needs a fresh request. The host verifies the named host and local person, then checks the mailbox version and the action offered to the Mac form during the write. An answer at or after the deadline receives the recorded expiration. Only the first committed answer can trigger a follow-up effect.
-
-
-A session's token writes as that session: its record names its own session whatever the body says, and the token cannot answer, acknowledge, or snooze. Vapor's wrapper gives a client it starts the session's token as `VAPOR_SESSION_TOKEN` when it holds one, and `vapor ask` and `vapor report` then send that token and nothing else. The wrapper receives the token in the daemon's answer to the session's first report, which it sends after the first client starts. So today only a client started after that, in practice after a harness rotation, gets it. The first client of a session, a resumed session, a session a trigger started, and every session of an older wrapper run without one. Without one, these commands send the local token and name the session. Only `open` records such a write as the session's: `declared`, with the session as its source, never as the person's. A resolve, acknowledgement or snooze sent with the local token is recorded as the person’s. An answer also requires the local-person checks described above. This is one layer, not confinement: a program running as the same user can still read the local token.
+- With `VAPOR_SESSION_TOKEN`, `vapor ask` and `vapor report` use the session's identity. The host supplies the session ID even if the body names another one.
+- The wrapper receives the [session token](events.md#tokens) after the first client starts. A later client can receive it after a switch. The initial client, a resumed or trigger-started session, or a client under an older wrapper can lack one.
+- Without a session token, these commands use the local token and name the session. Opening a declared request this way attributes it to that session. Acknowledgements, snoozes, and resolutions made with the local token are the person's. An answer must also pass the local-person checks. Programs running as the same OS user can read the local credential.
 
 ## Delivery
 
-Delivery rules are triggers. The daemon writes these built-in triggers with owner `core` when they are missing, at every start; `vapor trigger ls` lists them, and `vapor trigger disable` switches one off and `enable` back on. No route renames, edits, or removes one:
+Run `vapor trigger ls` to see the delivery rules. On startup the daemon creates missing built-ins with owner `core`. You can turn one off with `vapor trigger disable` and restore it with `vapor trigger enable`. The API refuses edits, renames, and removal.
 
 | Trigger | Fires on | Delivers to |
 | --- | --- | --- |
@@ -57,24 +117,41 @@ Delivery rules are triggers. The daemon writes these built-in triggers with owne
 | `core.needs-you-remind` | a reminder of a declared `needs_you` record | `present` |
 | `core.problem` | a declared `problem` opened | `mac` |
 
-Each fires only on a `declared` record. A delivery is one row per record, surface, and round; a round is the opening, then each reminder, each ended snooze, and each rise in urgency. A delivery to a record that is resolved, passive, or snoozed is written as suppressed with the reason. Reminders of a declared `needs_you` record that is not passive come 5 minutes after opening, then doubling to at most an hour, until it resolves; acknowledging does not stop them. Nothing shows these rows yet: the surfaces that read them come later.
+These triggers act on declared records. Each delivery row identifies a record, surface, device, and round. The opening starts a round, as does each reminder, end of a snooze, or rise in urgency. A delivery attempted during a snooze or against a passive or resolved record is marked suppressed with a reason.
+
+For an active or time-sensitive `needs_you` request, expect the first reminder five minutes after opening. The interval doubles to a maximum of one hour. Acknowledgement leaves reminders on. A delivery row tells you the host recorded the attempt. Look for `notification.acknowledged` to see whether someone marked the record seen.
 
 ## Commands
 
-```
+```text
 vapor notification ls [--all] [--session <session>] [--limit <n>]
 vapor notification show <id>
 vapor notification status
+vapor notification form (list | show ID | answer ID) --stdin
+vapor notification paired <prepare | approve | grants | revoke> --stdin
 vapor notification ack <id>
 vapor notification snooze <id> --for <seconds | 10m | 2h | 1d>
 vapor notification answer <id> (--choose <option>... | --reply <text> | --action <id>) [--seen <updated>]
-vapor notification resolve <id> [--reason withdrawn]
-vapor ask <question...> [--choice <option>]... [--many] [--wait <seconds> | --no-wait] [--key <key>]
+vapor notification resolve <id> [--reason withdrawn | expired | superseded | cleared]
+vapor ask <question...> [--choice <option>]... [--many] [--body <text>]
+          [--wait <seconds> | --no-wait] [--key <key>] [--expires-at <UTC timestamp>]
 vapor ask --forum <question...>
 vapor report <title...> [--body <text>] [--problem]
 ```
 
-`vapor ask` waits for the answer, prints it, and exits 0 when the person answered, 3 when the question expired, 4 when it was withdrawn or replaced, 5 when the person dismissed it, and 2 when the wait ran out first. Each `vapor ask` is its own request; `--key` finds the open question with that key instead of opening a second one. `--forum` asks the Mission's Forum. `vapor mission ask-question --text` asks the Forum in a Mission pass and runs `vapor ask` elsewhere.
+An ask waits by default. Omit choices to accept text, supply at least two choices for a menu, and add `--many` to allow several answers. Repeating `--key` in the same session finds the open question. Once it resolves, that key opens a new question.
+
+Use `--wait` to bound the command's wait. To set a deadline on the question itself, use `--expires-at` with a UTC timestamp such as `2030-03-15T12:00:00.000Z`. A script that waits should read the JSON response and check the exit code.
+
+| Exit | Meaning |
+| ---: | --- |
+| 0 | The person answered |
+| 2 | The wait ended before the question resolved |
+| 3 | The question expired |
+| 4 | The asker withdrew or replaced it |
+| 5 | The person dismissed it |
+
+Use `vapor ask --forum` to ask the Mission's Forum. `vapor mission ask-question --text` uses Forum during a Mission pass and `vapor ask` elsewhere.
 
 ## Retention
 
