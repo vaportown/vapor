@@ -1462,10 +1462,14 @@ impl VaporStore {
                 None => format!("thr-{}", hlc_thread.as_str()),
             };
 
+            // spec[impl forum.compat.v1-routes]
+            // Older clients send only the thread ID. Bind a supplied project
+            // to that ID inside the same write transaction as the reply.
             let existing_thread = guard.conn.query(
-            "SELECT id, project, title, status, created_by, created_at_secs FROM plugin_forum__threads WHERE id = ?1",
-            &[SqlVal::from(tid.as_str())],
-        )?;
+                "SELECT id, project, title, status, created_by, created_at_secs
+                 FROM plugin_forum__threads WHERE id = ?1 AND (?2 = '' OR project = ?2)",
+                &[SqlVal::from(tid.as_str()), SqlVal::from(project)],
+            )?;
 
             let thread = if let Some(row) = existing_thread.first() {
                 let t = ForumThread {
@@ -3930,6 +3934,32 @@ mod tests {
             .unwrap();
         assert_eq!(next.tasks[0]["id"], "session-002");
         assert!(next.next_cursor.is_none());
+    }
+
+    // spec[verify forum.compat.v1-routes]
+    #[test]
+    fn a_forum_reply_must_match_the_supplied_project_before_writing() {
+        let db = VaporStore::open_in_memory("forum-destinations").unwrap();
+        let (thread, _) = db
+            .forum_post("café", None, "Title", "A", "First", 1)
+            .unwrap();
+        let before = db.outbox_len().unwrap();
+        for wrong in ["elsewhere", "cafe\u{301}", " café", "*", " "] {
+            let result = db.forum_post(wrong, Some(&thread.id), "", "B", "Reply", 2);
+            assert_eq!(result.unwrap_err(), "thread not found");
+            let saved = db.forum_snapshot("café").unwrap();
+            assert_eq!(saved.posts.len(), 1);
+            assert_eq!(saved.threads[0].updated_at_secs, 1);
+            assert_eq!(db.outbox_len().unwrap(), before);
+        }
+        for project in ["café", ""] {
+            let (_, reply) = db
+                .forum_post(project, Some(&thread.id), "", "B", "Reply", 3)
+                .unwrap();
+            assert_eq!(reply.project, "café");
+            assert_eq!(reply.thread_id, thread.id);
+        }
+        assert_eq!(db.forum_snapshot("café").unwrap().posts.len(), 3);
     }
 
     #[test]

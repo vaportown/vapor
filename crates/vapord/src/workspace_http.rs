@@ -1137,6 +1137,31 @@ mod tests {
         )
     }
 
+    // spec[verify forum.compat.v1-routes]
+    #[tokio::test]
+    async fn a_forum_reply_cannot_cross_projects_or_reveal_the_destination() {
+        let state = DaemonState::new(RoutingPolicy::default(), None, None);
+        state.set_local_token("local-test".into());
+        let app = crate::http::router(state.clone());
+        let db = state.vapor_store().unwrap();
+        let (thread, _) = db
+            .forum_post("design", None, "Design", "A", "First", 1)
+            .unwrap();
+        let reply = |id: &str| Some(json!({"thread_id":id,"author_label":"B","body_md":"Reply"}));
+        let wrong = "/v1/forum/posts?project=planning";
+        let denied = call(&app, wrong, reply(&thread.id)).await;
+        assert_eq!(denied.0, StatusCode::NOT_FOUND);
+        assert_eq!(denied, call(&app, wrong, reply("missing")).await);
+        assert_eq!(db.forum_snapshot("design").unwrap().posts.len(), 1);
+        for uri in ["/v1/forum/posts?project=design", "/v1/forum/posts"] {
+            let (status, body) = call(&app, uri, reply(&thread.id)).await;
+            assert_eq!(status, StatusCode::OK);
+            let post: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(post["project"], "design");
+            assert_eq!(post["thread_id"], thread.id);
+        }
+    }
+
     #[tokio::test]
     async fn forum_post_lookup_is_exact_attributed_and_authenticated() {
         let state = DaemonState::new(RoutingPolicy::default(), None, None);
