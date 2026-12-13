@@ -958,7 +958,7 @@ where
     // A missing value must not turn a lookup into a start by consuming its flag.
     let dispatch_value = |iter: &mut I, flag: &str| {
         let value = next_flag_value(iter, flag)?;
-        if matches!(value.as_str(), "--check-receipt" | "--request-id") {
+        if value.starts_with("--") || matches!(value.as_str(), "-h" | "-p") {
             return Err(format!("flag {flag} requires a value"));
         }
         Ok(value)
@@ -972,8 +972,8 @@ where
             match arg.as_str() {
                 "-h" | "--help" if prompt_parts.is_empty() => return Ok(Command::Help),
                 "--" => {
-                    parsing_flags = false;
-                    continue;
+                    prompt_parts.extend(iter);
+                    break;
                 }
                 "--project" | "-p" => {
                     project = Some(dispatch_value(&mut iter, "--project")?);
@@ -1015,7 +1015,7 @@ where
                     prompt_stdin = true;
                     continue;
                 }
-                "--provider" => {
+                "--provider" if provider.is_none() => {
                     let raw = dispatch_value(&mut iter, "--provider")?;
                     provider = Some(parse_provider(&raw)?);
                     continue;
@@ -1032,6 +1032,11 @@ where
                 }
             }
         }
+        if matches!(arg.as_str(), "--request-id" | "--check-receipt") {
+            return Err(
+                "Put receipt flags before the prompt. Use -- before literal prompt text.".into(),
+            );
+        }
         prompt_parts.push(arg);
     }
 
@@ -1044,8 +1049,8 @@ where
         return Err("Use --host and --prompt-stdin with --request-id.".into());
     }
     if choice.is_some() || ultra || prompt_stdin || json {
-        if provider.is_some() {
-            return Err("Choose either a provider or a model route.".into());
+        if provider.is_some() && (request_id.is_none() || choice.is_some() || ultra) {
+            return Err("Use --provider with --request-id and omit --choice and --ultra.".into());
         }
         if prompt_stdin != prompt_parts.is_empty() {
             return Err(
@@ -1057,6 +1062,7 @@ where
                 project,
                 cwd,
                 host_id,
+                provider,
                 prompt: prompt_parts.join(" "),
                 receipt: request_id.map(|id| vapor_proto::dispatch::DispatchReceipt {
                     id,
@@ -1289,6 +1295,7 @@ USAGE:
       once when the judge does; review asks you, with what the judge would do; off
       asks you without a judge. Set it in ~/.config/vapor/approvals.json or VAPOR_APPROVALS.
   vapor dispatch --choice <auto|frontier|standard|light|family> [--ultra] [--prompt-stdin] [--json] [--host <host-id>] [--request-id <id> [--check-receipt]] [--project <p>] [--cwd <dir>] [-- <prompt...>]
+  vapor dispatch --provider <claude|codex|agy> --host <host-id> --request-id <id> [--check-receipt] --prompt-stdin [--json] [--project <p>] [--cwd <dir>]
   vapor dispatch [--host <host-id>] [--project <p>] [--cwd <dir>] [--provider <claude|codex|agy>] <prompt...>
   vapor guide                             Print the reference for agents in a Vapor session
   vapor field quotes (prepare|save|search|forget) --stdin   Manage personal selections on this host
@@ -4171,6 +4178,105 @@ mod tests {
             assert_eq!(receipt.action, action);
             args.push("--check-receipt");
         }
+    }
+
+    #[test]
+    fn a_malformed_receipt_check_never_becomes_a_plain_start() {
+        // spec[ref writing.send.once-per-request]
+        let lookup = [
+            "--host",
+            "studio",
+            "--prompt-stdin",
+            "--request-id",
+            "0123456789abcdef0123456789abcdef",
+            "--check-receipt",
+        ];
+        for flag in ["--project", "-p", "--cwd", "--host"] {
+            for next in [
+                "--provider",
+                "--choice",
+                "--host",
+                "--project",
+                "--cwd",
+                "--json",
+                "-p",
+                "--",
+            ] {
+                let mut args = vec!["dispatch", flag, next, "codex"];
+                args.extend(lookup);
+                assert!(parse_args(vec_s(&args)).is_err(), "{args:?}");
+            }
+        }
+        for reserved in ["--request-id", "--check-receipt"] {
+            assert!(parse_args(vec_s(&["dispatch", "hello", reserved])).is_err());
+            let Command::Dispatch { prompt, .. } =
+                parse_args(vec_s(&["dispatch", "--", "hello", reserved])).unwrap()
+            else {
+                panic!("expected literal prompt")
+            };
+            assert_eq!(prompt, format!("hello {reserved}"));
+        }
+    }
+
+    #[test]
+    fn a_provider_receipt_keeps_the_same_pin_on_start_and_check() {
+        // spec[ref writing.send.once-per-request]
+        let base = [
+            "dispatch",
+            "--host",
+            "studio",
+            "--prompt-stdin",
+            "--json",
+            "--request-id",
+            "0123456789abcdef0123456789abcdef",
+            "--provider",
+        ];
+        for (provider, wire) in [
+            ("codex", "codex"),
+            ("claude", "claude"),
+            ("agy", "antigravity"),
+        ] {
+            let mut args = base.to_vec();
+            args.push(provider);
+            for extra in [
+                &["--choice", "auto"][..],
+                &["--choice", "astra"],
+                &["--ultra"],
+                &["--provider", "agy"],
+            ] {
+                let mut bad = args.clone();
+                bad.extend(extra);
+                assert!(parse_args(vec_s(&bad)).is_err(), "{bad:?}");
+            }
+            for action in ["start", "check"] {
+                let Command::RoutedDispatch {
+                    request,
+                    prompt_stdin: true,
+                    json: true,
+                } = parse_args(vec_s(&args)).unwrap()
+                else {
+                    panic!("expected a routed dispatch")
+                };
+                let body = serde_json::to_value(request).unwrap();
+                assert_eq!(body["provider"], wire);
+                assert_eq!(body["receipt"]["action"], action);
+                assert_eq!(body["receipt"]["id"], base[6]);
+                assert_eq!(
+                    body["route"],
+                    serde_json::json!({"choice":"auto","ultra":false})
+                );
+                args.push("--check-receipt");
+            }
+        }
+        assert!(
+            parse_args(vec_s(&[
+                "dispatch",
+                "--prompt-stdin",
+                "--provider",
+                "codex"
+            ]))
+            .is_err()
+        );
     }
 
     #[test]

@@ -967,6 +967,7 @@ async fn meta(
         for name in [
             vapor_proto::selection_effects::FEATURE,
             vapor_proto::dispatch::DISPATCH_RECEIPTS_FEATURE,
+            vapor_proto::dispatch::PROVIDER_RECEIPTS_FEATURE,
             vapor_proto::session_views::READ_FEATURE,
             vapor_proto::session_views::SUBSCRIPTIONS_FEATURE,
             vapor_proto::forum_claim::FEATURE,

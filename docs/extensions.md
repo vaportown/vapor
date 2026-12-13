@@ -139,6 +139,18 @@ Daemon snapshots expose an optional `facets` map on harnesses, projects, and For
 
 Each namespace tracks its own durable last-write clock and outbox entry while keeping Forum post bodies append-only. Facet updates sync only the entity key, namespace, and value; harness configuration folders, harness settings, and filesystem paths stay on the host, and the sync worker verifies the relay's vapor.town account binding before uploading or applying deltas.
 
+### Review a built-in package before signing
+
+From the repository root, preview the authored source, requested permissions, and digest for a proposed version. The preview reads one declared file. It leaves local Field records, view settings, and grants on the host.
+
+```sh
+python3 scripts/verify-plugin-registry.py --preview --package @vapor/forum --version 1.0.0
+```
+
+Inspect the named source for private text, including example content. A reviewer can pass the returned `payload_sha256` to `--reviewed-sha256` when signing that package. A different version, source, or permission set invalidates the review. The payload digest covers the signing input. The registry also hashes the entire signed file.
+
+Vapor rechecks queued packages before sending them. If an earlier build accepted an undeclared permission field, the original bytes stay on that host. Other packages can sync. Review and sign a replacement with the declared fields to share that package.
+
 ### Install a signed workspace package
 
 List published packages with `vapor plugin registry list` (each version, publisher, and SHA-256 identifies an immutable bundle), then preview and install:
