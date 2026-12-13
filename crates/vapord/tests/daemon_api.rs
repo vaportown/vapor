@@ -3202,23 +3202,38 @@ async fn route_dispatch_hook_plugin_overrides_routing_and_is_reported_by_routing
     #[cfg(target_os = "macos")]
     let _slot = NATIVE_FIXTURES.acquire().await.unwrap();
 
-    let dir = unique_temp_dir("routing-plugin-ok");
+    use ProviderKind::{Antigravity, Claude, Codex};
+
+    let fixture = tempfile::tempdir().unwrap();
+    let dir = fixture.path();
     let home = dir.join("home");
-    let vapor_repo = home.join("src").join("vapor");
+    let project = home.join("src/my-app");
     let alt_repo = home.join("src").join("ops");
-    std::fs::create_dir_all(vapor_repo.join(".git")).unwrap();
+    std::fs::create_dir_all(project.join(".git")).unwrap();
     std::fs::create_dir_all(&alt_repo).unwrap();
+
+    let example = |fence: &str| {
+        include_str!("../../../docs/programmable-routing.md")
+            .split_once(fence)
+            .and_then(|(_, rest)| rest.split_once("```"))
+            .expect("routing guide example")
+            .0
+    };
+    let config = home.join(".config/vapor");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(config.join("routing.toml"), example("```toml")).unwrap();
 
     let plugins_dir = dir.join("plugins");
     let plugin_dir = plugins_dir.join("smart-router");
     std::fs::create_dir_all(&plugin_dir).unwrap();
+    let mut reply: serde_json::Value = serde_json::from_str(example("```json")).unwrap();
+    reply["session_label"] = "ops".into();
+    reply["cwd"] = serde_json::json!(alt_repo);
+    std::fs::write(plugin_dir.join("reply.json"), reply.to_string()).unwrap();
     let script_path = plugin_dir.join("route.sh");
     vapor_test_support::write_executable(
         &script_path,
-        format!(
-            "#!/bin/sh\ncat >/dev/null\necho '{{\"session_label\":\"ops\",\"window_label\":\"canary\",\"pane_label\":\"plugin-pane\",\"provider\":\"codex\",\"cwd\":\"{}\"}}'\n",
-            alt_repo.display()
-        ),
+        "#!/bin/sh\ncat > request.json && exec cat reply.json\n",
         0o755,
     );
 
@@ -3243,7 +3258,8 @@ timeout_secs = 5
         .with_home_dir(home.clone())
         .with_plugins(registry)
         .with_rex_client(mock_rex.clone());
-    let (addr, handle) = spawn_test_server(state.clone()).await;
+    let mut events = state.subscribe();
+    let (addr, handle) = spawn_test_server(state).await;
 
     // Verify GET /v1/routing reports active route_dispatch plugin.
     let (status, body) = http_request(addr, "GET", "/v1/routing", None).await;
@@ -3254,46 +3270,54 @@ timeout_secs = 5
         Some("smart-router")
     );
 
-    // POST /v1/dispatch applies placement overrides and honors the explicit provider.
-    let req = DispatchRequest {
-        host_id: None,
-        prompt: "@vapor fix ci lint errors".to_string(),
-        project: None,
-        cwd: None,
-        provider: Some(ProviderKind::Claude),
+    let dispatch = async |provider| {
+        let req = DispatchRequest {
+            host_id: None,
+            prompt: "Review the migration".into(),
+            project: Some("my-app".into()),
+            cwd: None,
+            provider,
+        };
+        let request = serde_json::to_string(&req).unwrap();
+        let (status, body) = http_request(addr, "POST", "/v1/dispatch", Some(&request)).await;
+        assert_eq!(status, 200, "{body}");
+        let resp: DispatchResponse = serde_json::from_str(&body).expect("parse dispatch");
+        let input: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(plugin_dir.join("request.json")).unwrap())
+                .unwrap();
+        (input, resp.task)
     };
-    let (status, body) = http_request(
-        addr,
-        "POST",
-        "/v1/dispatch",
-        Some(&serde_json::to_string(&req).unwrap()),
-    )
-    .await;
-    assert_eq!(status, 200);
-    let resp: DispatchResponse = serde_json::from_str(&body).expect("parse dispatch");
-    assert_eq!(resp.task.title, "plugin-pane");
-    assert_eq!(resp.task.provider, ProviderKind::Claude);
-    assert_eq!(resp.task.cwd, alt_repo.to_string_lossy());
-    assert_eq!(resp.task.headline, "Launching in ops/canary");
+    let pinned = dispatch(Some(Claude)).await;
+    let unpinned = dispatch(None).await;
+
+    handle.abort();
+    // Dispatch starts a name helper after publishing the session. The channel
+    // closes when the server and its background work drop their daemon handles.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while events.recv().await.is_ok() {}
+    })
+    .await
+    .expect("routing fixture did not shut down");
+
+    // spec[ref routing.plugin.bounded] An explicit provider wins over both
+    // the rule and the hook. Their placement choices apply in either case.
+    for ((input, task), hook_input, launched, window) in [
+        (pinned, Claude, Claude, "release"),
+        (unpinned, Codex, Antigravity, "release-2"),
+    ] {
+        assert_eq!(input["default_plan"]["window_label"], "database");
+        assert_eq!(input["provider"], hook_input.as_str());
+        assert_eq!(task.provider, launched);
+        assert!(!task.facets.contains_key("vapor.routing"));
+        assert_eq!(task.title, "ship");
+        assert_eq!(task.cwd, alt_repo.to_string_lossy());
+        assert_eq!(task.headline, format!("Launching in ops/{window}"));
+    }
 
     let sessions = mock_rex.list_sessions().unwrap();
     assert_eq!(sessions.len(), 1);
     assert_eq!(sessions[0].label, "ops");
-    assert_eq!(sessions[0].windows[0].label.as_deref(), Some("canary"));
-
-    let task = state
-        .dispatch_task(DispatchRequest {
-            provider: None,
-            ..req
-        })
-        .await
-        .unwrap()
-        .task;
-    assert_eq!(task.provider, ProviderKind::Codex);
-    assert!(!task.facets.contains_key("vapor.routing"));
-
-    handle.abort();
-    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(sessions[0].windows[0].label.as_deref(), Some("release"));
 }
 
 #[cfg(unix)]

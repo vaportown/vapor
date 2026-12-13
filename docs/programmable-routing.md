@@ -8,7 +8,24 @@ vapor dispatch --project studio "Draft the release notes for the new presets"
 
 This prompt uses the taste preferences. Run `vapor routing setup` to change the family order or `vapor routing preview taste` from the project to see eligible models. Mission passes use the same preferences with the work class in the brief or checkpoint. [Model preferences and defaults](missions.md#choose-the-model)
 
-Passing `--provider`, setting `default_provider`, or selecting a provider through a rule or plugin pins the provider for that dispatch. A rule that only chooses a Rex window leaves model selection to your preferences. Standalone `vapor claude`, `vapor codex`, and `vapor agy` start with the named provider and use the ordinary harness and tier policy.
+<!-- claim[dispatch.provider] -->
+For `vapor dispatch`, `--provider` selects the first client even when a matching rule and a plugin name other providers. Both can change where Rex opens the session.
+
+<!-- claim[dispatch.provider] -->
+Without `--provider`, the first matching rule can replace `default_provider` with `set_provider`. A `route_dispatch` hook can replace either choice. If none of these names a provider, Vapor uses your model preferences.
+
+## How Vapor chooses a harness
+
+Run `vapor pool status` to see which harnesses are ready and how many sessions each one has. When you run `vapor claude`, `vapor codex`, or `vapor agy` directly, Vapor starts with the named provider.
+
+<!-- watch[pool.ranking] -->
+Suppose two healthy Claude harnesses qualify for the same model. One has used 35% of its current 5-hour quota and the other has seen no use. By default, `vapord` prefers the first so it can save the second for later. At 90% usage in the 5-hour window, that preference reverses.
+
+<!-- claim[pool.ranking] -->
+When comparing harnesses, `vapord` weighs health, quota remaining, time until reset, and active sessions. It uses the weekly window for the quota comparison when available and the 5-hour window otherwise. A missing usage reading alone doesn’t exclude a harness.
+
+<!-- watch[pool.ranking] -->
+Set `VAPOR_DRAIN_STRATEGY=spread` when starting `vapord` to remove the preference for harnesses already in use. A [selection hook](#capability-hooks) can suggest a harness within the same provider and tier. It must pass the same eligibility checks.
 
 ## Dispatch rules
 
@@ -29,18 +46,27 @@ set_provider = "codex"
 max_panes_per_window = 1
 ```
 
-`max_panes_per_window` sets how many panes a Rex window (tab) holds before Vapor opens the next tab; the default is 4. Panes split into a balanced 2×2 grid: second to the right of first, third below first, and fourth below second. Windows in one bucket are named `main`, `main-2`, `main-3`, and so on, and Vapor fills the earliest window with an open slot first. When every window in the bucket is full, an exited dispatched session's pane (once Rex confirms its process ended) is reused before opening another window.
+<!-- claim[dispatch.placement] -->
+`max_panes_per_window` defaults to four panes in a 2×2 grid. Vapor fills the first matching Rex window with room. If every matching window is full, Vapor can reuse a finished session’s pane after Rex confirms that the process exited. Otherwise, Vapor opens another window in the same bucket. In the `database` example, the rule allows one pane per window, so two concurrent sessions use `database` and `database-2`.
 
-Custom buckets run before the built-in `ci`, `ui`, `auth`, and `main` buckets. They match whole alphanumeric words (or substrings for multiword/punctuation keywords), in alphabetical bucket-name order. Rules run in file order; the first matching rule applies. All specified matchers must match:
+<!-- claim[dispatch.placement] -->
+Custom buckets run before the built-in `ci`, `ui`, `auth`, and `main` buckets. Vapor tries bucket names in alphabetical order. A keyword made of ASCII letters and digits matches a whole word. Other keywords match substrings. Rules run in file order; the first matching rule applies. All specified matchers must match:
 
 | Matcher | Meaning |
 | --- | --- |
 | `project` | Case-insensitive exact resolved project name |
 | `cwd_prefix` | Working directory prefix, on a `/` path-component boundary |
 | `prompt_contains` | Any listed case-insensitive substring; omitted/empty matches all prompts |
-| `provider` | Effective provider: explicit request, configured default, or `claude` |
+| `provider` | Matches `--provider` if supplied, otherwise `default_provider`, or `claude` if neither is set |
 
-A rule can set `set_project`, `set_cwd`, `set_session`, `set_window`, `set_pane`, `set_provider`, and `max_panes_per_window`. A rule's provider override can replace an explicit request provider. Changing `set_project` changes the label; set `set_cwd` as well to change the working directory. Working directories must exist on the daemon's execution machine; unavailable directory overrides are ignored. Labels are sanitized, and pane labels are capped at 28 characters. Placement always uses the live Rex topology and effective pane cap, under the dispatch lock.
+A rule can set `set_project`, `set_cwd`, `set_session`, `set_window`, `set_pane`, `set_provider`, and `max_panes_per_window`. Changing `set_project` changes the label. Set `set_cwd` as well to change the working directory. The daemon ignores a directory override if the directory is missing on its host. Labels are sanitized, and pane labels are capped at 28 characters. Placement always uses the live Rex topology and effective pane cap, under the dispatch lock.
+
+<!-- claim[dispatch.provider] -->
+With this policy and no routing plugin, the following command requests Claude Code in the `database` window. Omit `--provider claude` and the rule selects Codex for that window.
+
+```sh
+vapor dispatch --project my-app --provider claude "Review the migration"
+```
 
 The TOML subset supports string/integer keys, single- or double-quoted strings, string arrays, comments, `[buckets]`, and `[[rules]]`. Double-quoted strings support `\"`, `\\`, `\n`, `\r`, and `\t`. Unsupported or duplicate keys are errors. JSON uses the same fields. Policies are limited to 64 KiB. TOML takes precedence when both files exist; a missing or invalid policy falls back to deterministic defaults and an invalid policy emits a warning.
 
@@ -61,11 +87,14 @@ max_concurrency = 1
 
 Plugins load at daemon startup and again whenever the plugins folder changes; [extensions](extensions.md) describes the folder, the environment a plugin runs in, and the other capabilities. Each invocation receives one JSON object on stdin and returns one JSON object on stdout. A final JSON line after diagnostic lines is also accepted. Hooks are owner-controlled executables: a dispatch hook receives the prompt, harness metadata, and local paths. Do not print credentials or secrets. Output streams are limited to 1 MiB each.
 
-For `route_dispatch`, the request contains `action: "route_dispatch"`, `prompt`, `explicit_project`, `explicit_cwd`, `provider`, `known_projects`, `rex_sessions`, `accounts` (the harnesses), and `default_plan`. `default_plan` is the result after declarative rules. Return any subset of:
+For `route_dispatch`, the request contains `action: "route_dispatch"`, `prompt`, `explicit_project`, `explicit_cwd`, `provider`, `known_projects`, `rex_sessions`, the host’s harnesses, and `default_plan`. See [the request fields](../crates/vapord/src/state.rs) in `RouteDispatchPluginRequest`. The plan describes placement after the rules run. A hook can override one or more fields, as in this reply.
 
 ```json
-{"window_label":"release","pane_label":"ship","provider":"codex"}
+{"window_label":"release","pane_label":"ship","provider":"antigravity"}
 ```
+
+<!-- claim[dispatch.provider] -->
+For the migration example, this reply moves the session to the `release` window. With `--provider claude`, the hook receives `"provider":"claude"` and Vapor starts with Claude Code. Without the flag, the hook receives `"provider":"codex"` from the rule and selects Antigravity.
 
 Other fields are `project`, `cwd`, `session_label`, and `max_panes_per_window`; `session`, `window`, and `pane` are aliases for their label fields. Arbitrary session/window/block IDs and placement objects are not accepted. The daemon sanitizes overrides and recalculates placement from its live snapshot. The deadline is the smaller of the manifest timeout and **1500 ms**, including time waiting for the plugin's concurrency slot.
 

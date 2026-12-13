@@ -107,6 +107,10 @@ class IntegrationScopes(unittest.TestCase):
         self.add("crates/vapor-store/Cargo.toml", "[package]")
         self.assertTrue({"apple_sdk", "release"} <= self.scopes(*self.integrate()))
 
+    def test_embedded_history_importer_qualifies_the_release_archives(self):
+        self.add("scripts/backfill-prompt-history.py", "importer change")
+        self.assertEqual(self.scopes(*self.integrate()), {"code", "release"})
+
     def test_restart_guard_fixture_alone_qualifies_the_release_archives(self):
         self.add("scripts/test-daemon-restart-guard.py", "fixture change")
         self.assertEqual(self.scopes(*self.integrate()), {"code", "release"})
