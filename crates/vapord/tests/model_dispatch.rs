@@ -28,6 +28,10 @@ async fn selected_model_uses_the_paired_hosts_catalog_before_opening_rex() {
             home.join("agy"),
             r#"#!/bin/sh
 [ "$1" = models ] || exit 1
+if [ -f "$HOME/unreadable" ]; then
+    echo 'private probe output' >&2
+    exit 1
+fi
 if [ -f "$HOME/withdrawn" ]; then
     printf 'gemini-10-carbon-max\tCarbon\n'
 else
@@ -77,7 +81,11 @@ esac
     let profile = home.join(".gemini/antigravity-cli");
     std::fs::create_dir_all(&profile).unwrap();
     let host = vapor_proto::HostId("paired-studio".into());
-    let state = DaemonState::new(Default::default(), Some(home.join("state.json")), None)
+    let policy = vapor_core::RoutingPolicy {
+        frontier_sessions_per_account: 0,
+        ..Default::default()
+    };
+    let state = DaemonState::new(policy, Some(home.join("state.json")), None)
         .with_home_dir(home.clone())
         .with_host_id(host.clone())
         .with_plugins(vapord::plugins::PluginRegistry::load_from_dir(
@@ -179,10 +187,30 @@ esac
     );
     // spec[ref routing.explain.output] A release can disappear and return without a CLI update.
     std::fs::write(home.join("withdrawn"), "").unwrap();
-    let (status, reason) = send(&mut wire, &host.0, "hydrogen", prompt).await;
-    assert_eq!(status, 422, "{reason}");
+    // A missing family, a confirmed offer at its limit, and a failed probe
+    // each need different advice. None may open a pane or switch providers.
+    for (choice, unreadable, detail, action) in [
+        ("hydrogen", false, "no matching model", "Choose"),
+        ("carbon", false, "Frontier", "Standard"),
+        ("frontier", false, "Frontier", "Standard"),
+        ("carbon", true, "verify", "Harnesses"),
+    ] {
+        if unreadable {
+            std::fs::write(home.join("unreadable"), "").unwrap();
+        }
+        let (status, reason) = send(&mut wire, &host.0, choice, prompt).await;
+        assert_eq!(status, 422, "{reason}");
+        let message = reason["error"].as_str().unwrap();
+        assert!(
+            message.contains(detail) && message.contains(action),
+            "{message}"
+        );
+        assert!(!message.contains("private") && !message.contains("routing rules"));
+        assert!(message.len() <= 256 && !message.chars().any(char::is_control));
+    }
     assert!(!home.join("pane-argv").exists());
     assert!(state.list_tasks().is_empty());
+    std::fs::remove_file(home.join("unreadable")).unwrap();
     std::fs::remove_file(home.join("withdrawn")).unwrap();
     let (status, receipt) = send(&mut wire, &host.0, "hydrogen", prompt).await;
     assert_eq!(status, 200, "{receipt}");
