@@ -320,7 +320,11 @@ impl NativeSource {
         .ok()?;
 
         let mut matches = std::collections::BTreeSet::new();
-        for path in vapor_os::process::writable_files(self.pid)? {
+        #[cfg(test)]
+        use tests::writable_files;
+        #[cfg(not(test))]
+        use vapor_os::process::writable_files;
+        for path in writable_files(self.pid)? {
             if path.extension().and_then(|ext| ext.to_str()) != Some("jsonl")
                 || !std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_file())
             {
@@ -905,6 +909,34 @@ mod tests {
         child
     }
 
+    // Keep the rollout and metadata checks. Replace only the OS answer for
+    // this PID on the test thread, restoring it even when an assertion fails.
+    type WriterReply = (u32, Option<std::path::PathBuf>);
+    thread_local! {
+        static WRITER: std::cell::RefCell<Option<WriterReply>> = const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn writable_files(pid: u32) -> Option<Vec<std::path::PathBuf>> {
+        if let Some((owner, path)) = WRITER.with_borrow(Clone::clone)
+            && pid == owner
+        {
+            return path.map(|p| vec![p]);
+        }
+        vapor_os::process::writable_files(pid)
+    }
+
+    struct RestoreWriter(Option<WriterReply>);
+
+    impl Drop for RestoreWriter {
+        fn drop(&mut self) {
+            WRITER.set(self.0.take());
+        }
+    }
+
+    fn writer_for(pid: u32, path: Option<std::path::PathBuf>) -> RestoreWriter {
+        RestoreWriter(WRITER.replace(Some((pid, path))))
+    }
+
     // spec[verify health.measurement.content]
     #[test]
     fn a_health_only_reader_cannot_link_tasks_and_stops_at_opt_out() {
@@ -950,7 +982,7 @@ mod tests {
         use std::io::Write;
         let path = profile.join(format!("sessions/rollout-example-{id}.jsonl"));
         let mut writer = std::fs::File::create(&path).unwrap();
-        let mut client = open_rollout(&path);
+        let writer_scope = writer_for(0, Some(path.clone()));
         writeln!(writer, "{}", serde_json::json!({"type":"session_meta","payload":{"id":id,"model_provider":"openai","cwd":"/"}})).unwrap();
         let source = NativeSource {
             harness: "test".into(),
@@ -959,7 +991,7 @@ mod tests {
             bin: "mock".into(),
             cwd: "/".into(),
             explicit_id: None,
-            pid: client.id(),
+            pid: 0,
             profile_key: vapor_providers::trail::profile_key(&profile).unwrap(),
             profile,
         };
@@ -1010,6 +1042,13 @@ mod tests {
         // An idle update cannot consume a pending conversation notification,
         // advance paid metering, or require a Trail install.
         tracker.native_conversation = Some("pending".into());
+        {
+            let _late = writer_for(source.pid, None);
+            tracker.sample_completed_turn(&transport, LeaseToken(1), &session, &source);
+            assert_eq!(count(), 0);
+            assert_eq!(tracker.native_conversation.as_deref(), Some("pending"));
+            assert!(tracker.previous.is_none());
+        }
         tracker.sample_completed_turn(&transport, LeaseToken(1), &session, &source);
         assert_eq!(count(), 1);
         assert_eq!(
@@ -1022,8 +1061,9 @@ mod tests {
         health.configure(false).unwrap();
         tracker.sample_completed_turn(&transport, LeaseToken(1), &session, &source);
         tracker.sample(&transport, LeaseToken(1), &session, &source);
-        assert!(client.wait().unwrap().success());
-        assert_eq!(transport.1.load(Ordering::Relaxed), 3);
+        drop(writer_scope);
+        assert_eq!(writable_files(source.pid), Some(Vec::new()));
+        assert_eq!(transport.1.load(Ordering::Relaxed), 4);
     }
 
     #[test]
