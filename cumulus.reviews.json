@@ -50,7 +50,7 @@
   "land.forges": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "crates/vapord/src/forge_client.rs and docs/forge-coverage.md, added test-only HTTP VCR replay hook and offline cassettes for all 10 forge families without changing production forge capabilities or merge/recall behavior; cargo test -p vapord --lib forge_client passed (9/9 in 0.01s)",
+    "evidence": "crates/vapord/src/forge_client.rs, crates/vapor-test-support/src/vcr.rs, and docs/forge-coverage.md: wired test-only VcrMode::from_env() and CassetteRecorder recording mode plus loopback record/scrub test without changing production forge capabilities or merge/recall behavior; cargo test -p vapor-test-support (10/10) and cargo test -p vapord --lib forge_client (10/10) passed",
     "fingerprint": "1cb0dd9054f2e82a7c3053700a356352c4afcb6db26ead30b297d90ee70f1ae6"
   },
   "messaging.fallback": {

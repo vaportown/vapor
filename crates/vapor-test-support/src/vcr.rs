@@ -466,6 +466,10 @@ impl ScrubConfig {
                     }
                 }
             }
+            serde_json::Value::String(s) if value_looks_like_secret(s) && s != REDACTED => {
+                *s = REDACTED.to_owned();
+                changed = true;
+            }
             _ => {}
         }
         changed
@@ -555,11 +559,16 @@ impl CassettePlayer {
             }
         }
 
+        let scrubbed_path_and_query = match &want_query {
+            Some(q) if !q.is_empty() => format!("{want_path}?{q}"),
+            _ => want_path.to_owned(),
+        };
+
         Err(VcrError::UnmatchedRequest {
             cassette: self.cassette.name.clone(),
             method: want_method,
             host: want_host,
-            path_and_query: path_and_query.to_owned(),
+            path_and_query: scrubbed_path_and_query,
         })
     }
 
@@ -793,5 +802,57 @@ mod tests {
                 expected: CASSETTE_VERSION
             }
         ));
+    }
+
+    #[test]
+    fn scrub_json_redacts_secret_values_under_non_sensitive_keys() {
+        let mut recorder = CassetteRecorder::new("json-secret-values");
+        let req = RecordedRequest::from_parts(
+            "POST",
+            "api.github.com",
+            "/graphql",
+            &[("Content-Type", "application/json".to_owned())],
+            Some(
+                br#"{"note":"ghp_topsecret123","items":["Bearer live-token","safe-value"],"nested":{"header":"glpat-abc123"}}"#,
+            ),
+        );
+        let resp = RecordedResponse {
+            status: 200,
+            headers: BTreeMap::from([("Content-Type".to_owned(), "application/json".to_owned())]),
+            body: r#"{"message":"sk-ant-secret999","ok":true}"#.to_owned(),
+        };
+        recorder.record(req, resp);
+
+        let cassette = recorder.into_cassette();
+        let json = cassette.to_json_pretty().unwrap();
+        assert!(!json.contains("ghp_topsecret123"), "leaked ghp_: {json}");
+        assert!(!json.contains("live-token"), "leaked bearer: {json}");
+        assert!(!json.contains("glpat-abc123"), "leaked glpat-: {json}");
+        assert!(!json.contains("sk-ant-secret999"), "leaked sk-ant-: {json}");
+        assert!(
+            json.contains("safe-value"),
+            "over-scrubbed safe value: {json}"
+        );
+    }
+
+    #[test]
+    fn unmatched_request_error_scrubs_sensitive_query_params() {
+        let mut player = CassettePlayer::new(Cassette::new("empty"));
+        let err = player
+            .replay(
+                "GET",
+                "gitlab.com",
+                "/api/v4/projects?private_token=glpat-secret999&page=2",
+            )
+            .unwrap_err();
+        let rendered = err.to_string();
+        assert!(
+            !rendered.contains("glpat-secret999"),
+            "leaked query secret in error: {rendered}"
+        );
+        assert!(
+            rendered.contains("/api/v4/projects?private_token=<REDACTED>&page=2"),
+            "unexpected error display: {rendered}"
+        );
     }
 }
