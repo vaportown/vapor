@@ -3,25 +3,32 @@
 # SPDX-License-Identifier: FSL-1.1-MIT
 
 set -euo pipefail
-: "${RUNNER_TEMP:?}" "${ANDROID_HOME:?}" "${VAPOR_LIBRARY:?}" "${VAPOR_BINDINGS:?}"
-work=$(mktemp -d "$RUNNER_TEMP/vapor-instrumentation.XXXXXXXX")
-mkdir -p "$work/lib/x86_64"
-cp "$VAPOR_LIBRARY" "$work/lib/x86_64/libvapor_app_core.so"
-cp -R crates/vapor-app-core/tests/android-surface "$work/project"
-cp -R crates/vapor-app-core/android/town/vapor/apps "$work/project/src/main/java/town/vapor/"
-"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-36' 'build-tools;35.0.0'
-curl --fail --silent --show-error --location --retry 3 https://services.gradle.org/distributions/gradle-8.14.3-bin.zip -o "$work/gradle.zip"
-printf '%s  %s\n' bd71102213493060956ec229d946beee57158dbd89d0e62b91bca0fa2c5f3531 "$work/gradle.zip" | sha256sum --check
-unzip -q "$work/gradle.zip" -d "$work"
-"$work/gradle-8.14.3/bin/gradle" --no-daemon --console=plain -p "$work/project" \
-  -Pbindings="$VAPOR_BINDINGS" -PnativeLibs="$work/lib" assembleDebug
-apk="$work/project/build/outputs/apk/debug/android-surface-fixture-debug.apk"
-test -s "$apk"
-unzip -tq "$apk" lib/x86_64/libvapor_app_core.so lib/x86_64/libjnidispatch.so
-permissions=$("$ANDROID_HOME/build-tools/35.0.0/aapt" dump permissions "$apk")
-[[ "$permissions" == 'package: town.vapor.qa.surface' ]]
+: "${RUNNER_TEMP:?}" "${ANDROID_HOME:?}"
 source scripts/platforms/start-android-emulator.sh
-"$adb" -s "$serial" install "$apk"
+
+# spec[verify app.native.local]
+apks=target/android/x86_64
+"$adb" -s "$serial" install "$apks/vapor-apps-preview-debug.apk"
+timeout 30 "$adb" -s "$serial" shell am start -W -a android.intent.action.MAIN \
+  -c android.intent.category.LAUNCHER -p town.vapor.apps.preview
+python3 -I - "$adb" "$serial" <<'PY'
+import subprocess, sys, xml.etree.ElementTree as ET
+device = [sys.argv[1], "-s", sys.argv[2]]
+# The first frame can precede the library opening on the worker.
+for attempt in range(3):
+    path = "/data/local/tmp/apps.xml"
+    subprocess.run([*device, "shell", "uiautomator", "dump", path], check=True, timeout=30)
+    tree = ET.fromstring(subprocess.check_output([*device, "exec-out", "cat", path], timeout=10))
+    buttons = {node.get("text") for node in tree.iter("node")
+               if node.get("package") == "town.vapor.apps.preview" and node.get("clickable") == "true"}
+    if {"New app", "Open app"} <= buttons:
+        print("The launcher opened Apps with New app and Open app.")
+        break
+else:
+    raise SystemExit("The preview did not open the app library.")
+PY
+
+"$adb" -s "$serial" install "$apks/vapor-apps-fixture-debug.apk"
 output=$(timeout 90 "$adb" -s "$serial" shell am instrument -w -r town.vapor.qa.surface/.SurfaceRuntime | tr -d '\r')
 printf '%s\n' "$output"
 grep -Fxq 'INSTRUMENTATION_RESULT: vapor_checks=session,typed-error,unpaired-forum,sqlite-reopen,apps' <<< "$output"
