@@ -57,6 +57,20 @@
       "after": "cumulus affected --since origin/main --changes-only --selectors",
       "expect": ["review.passages"]
     },
+    "review.test": {
+      "kind": "document",
+      "path": "AGENTS.md",
+      "before": "\ncumulus test\n",
+      "after": "\ncumulus train\n",
+      "expect": ["review.passages"]
+    },
+    "review.uncovered": {
+      "kind": "document",
+      "path": "AGENTS.md",
+      "before": "cumulus candidates --uncovered",
+      "after": "cumulus candidates --summary",
+      "expect": ["review.passages"]
+    },
     "review.gate": {
       "kind": "document",
       "path": "AGENTS.md",
@@ -1008,6 +1022,146 @@
       "after": "defaults to `notify`, which lets it install",
       "expect": ["update.interval"]
     },
+    "update.off-row": {
+      "kind": "document",
+      "path": "README.md",
+      "before": "| Stop background checks | `mode = \"off\"` |",
+      "after": "| Stop background checks | `mode = \"auto\"` |",
+      "expect": ["update.interval"]
+    },
+    "update.disable-background": {
+      "path": "crates/vapor-update/src/settings.rs",
+      "before": "background_disabled: set(\"VAPOR_DISABLE_AUTOUPDATE\") || var(\"CI\").is_some(),",
+      "after": "background_disabled: false,",
+      "expect": ["update.interval"],
+      "expectBroken": ["update.interval"]
+    },
+    "update.recognize-install": {
+      "path": "crates/vapord/src/update.rs",
+      "before": "let installed = remember_start(ctx.as_ref());",
+      "after": "let installed = false;",
+      "expect": ["update.restart"],
+      "expectBroken": ["update.restart"]
+    },
+    "update.auto-row": {
+      "kind": "document",
+      "path": "README.md",
+      "before": "install releases | `mode = \"auto\"`",
+      "after": "install releases | `mode = \"off\"`",
+      "expect": ["update.interval"]
+    },
+    "update.notify-row": {
+      "kind": "document",
+      "path": "README.md",
+      "before": "to install | `mode = \"notify\"`",
+      "after": "to install | `mode = \"auto\"`",
+      "expect": ["update.interval"]
+    },
+    "update.disable-row": {
+      "kind": "document",
+      "path": "README.md",
+      "before": "a set `CI` variable stops background checks",
+      "after": "a set `CI` variable starts background checks",
+      "expect": ["update.interval"]
+    },
+    "update.mode-name": {
+      "path": "crates/vapor-update/src/settings.rs",
+      "before": "\"off\" => Some(Self::Off),",
+      "after": "\"stop\" => Some(Self::Off),",
+      "expect": ["update.interval"],
+      "expectBroken": []
+    },
+    "update.mode-section": {
+      "path": "crates/vapor-update/src/settings.rs",
+      "before": "inside = line == \"[update]\";",
+      "after": "inside = line == \"[updates]\";",
+      "expect": ["update.interval"],
+      "expectBroken": []
+    },
+    "update.disable-all": {
+      "path": "crates/vapor-update/src/settings.rs",
+      "before": "updates_disabled: set(\"VAPOR_DISABLE_UPDATES\"),",
+      "after": "updates_disabled: false,",
+      "expect": ["update.interval"],
+      "expectBroken": []
+    },
+    "update.manager": {
+      "path": "crates/vapor-update/src/install.rs",
+      "before": "matches!(self, Self::Brew | Self::Npm | Self::Pip)",
+      "after": "matches!(self, Self::Brew | Self::Pip)",
+      "expect": ["update.interval"],
+      "expectBroken": ["update.interval"]
+    },
+    "update.restart-folder": {
+      "path": "crates/vapord/src/update.rs",
+      "before": "program.starts_with(&versions) || command.parent()",
+      "after": "program.starts_with(&versions) && command.parent()",
+      "expect": ["update.restart"],
+      "expectBroken": []
+    },
+    "update.settings-control": {
+      "path": "crates/vapor-update/src/settings.rs",
+      "before": "base_url: var(\"VAPOR_UPDATE_URL\")",
+      "after": "base_url: var(\"VAPOR_TEST_URL\")",
+      "expect": [],
+      "expectBroken": []
+    },
+    "update.restart-control": {
+      "path": "crates/vapord/src/update.rs",
+      "before": "fn forget_start() {",
+      "after": "fn forget_previous_start() {",
+      "expect": [],
+      "expectBroken": []
+    },
+    "update.command-opt-out": {
+      "path": "crates/vapor/src/update_cli.rs",
+      "before": "if ctx.settings.updates_disabled {\n        return Err",
+      "after": "if false {\n        return Err",
+      "expect": ["update.interval"],
+      "expectBroken": []
+    },
+    "update.manager-copy": {
+      "kind": "document",
+      "path": "README.md",
+      "before": "installations default to notifications.",
+      "after": "installations default to automatic updates.",
+      "expect": ["update.interval"]
+    },
+    "update.channel-copy": {
+      "kind": "document",
+      "path": "README.md",
+      "before": "set `channel = \"beta\"`",
+      "after": "set `channel = \"preview\"`",
+      "expect": ["update.interval"]
+    },
+    "update.notice-period": {
+      "path": "crates/vapor/src/update_cli.rs",
+      "before": "vapor_update::now_secs() / 86_400",
+      "after": "vapor_update::now_secs() / 3_600",
+      "expect": ["update.interval"],
+      "expectBroken": []
+    },
+    "update.disable-value": {
+      "path": "crates/vapor-update/src/settings.rs",
+      "before": "!v.is_empty() && v != \"0\"",
+      "after": "!v.is_empty() && v == \"0\"",
+      "expect": ["update.interval"],
+      "expectBroken": []
+    },
+    "update.restart-presence": {
+      "path": "crates/vapord/src/update.rs",
+      "before": "if !installed {\n                continue;",
+      "after": "if installed {\n                continue;",
+      "expect": ["update.restart"],
+      "expectBroken": ["update.restart"]
+    },
+    "update.probe-delay-control": {
+      "path": "crates/vapord/src/approvals.rs",
+      "before": "const PROBE_RETRY: Duration = Duration::from_secs(60);",
+      "after": "const PROBE_RETRY: Duration = Duration::from_secs(61);",
+      "expect": [],
+      "expectBroken": []
+    },
     "update.idle-threshold": {
       "path": "crates/vapord/src/update.rs",
       "before": "const IDLE_BEFORE_RESTART: Duration = Duration::from_secs(60);",
@@ -1886,6 +2040,34 @@
       "path": "crates/vapor/src/approvals.rs",
       "before": "client_reason: request.reason.as_deref().map(redact_secrets),",
       "after": "client_reason: None,",
+      "expect": ["trail.approvals"],
+      "expectBroken": []
+    },
+    "trail.approval-probe": {
+      "path": "crates/vapord/src/approvals.rs",
+      "before": ".args([\"record-approvals\", \"--help\"])",
+      "after": ".args([\"records-approvals\", \"--help\"])",
+      "expect": ["trail.approvals"],
+      "expectBroken": []
+    },
+    "trail.approval-supported": {
+      "path": "crates/vapord/src/approvals.rs",
+      "before": "Ok(Ok(status)) if status.success() => Probe::Has,",
+      "after": "Ok(Ok(status)) if status.success() => Probe::Lacks,",
+      "expect": ["trail.approvals"],
+      "expectBroken": []
+    },
+    "trail.approval-missing": {
+      "path": "crates/vapord/src/approvals.rs",
+      "before": "let probe = has_record_approvals(path).await;",
+      "after": "let probe = Probe::Lacks;",
+      "expect": ["trail.approvals"],
+      "expectBroken": []
+    },
+    "trail.approval-retry": {
+      "path": "crates/vapord/src/approvals.rs",
+      "before": "(Probe::Has, _) => Some(true),",
+      "after": "(Probe::Has, _) => Some(false),",
       "expect": ["trail.approvals"],
       "expectBroken": []
     },

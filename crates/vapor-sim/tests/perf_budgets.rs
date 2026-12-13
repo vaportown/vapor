@@ -112,6 +112,10 @@ fn measure_hot_path_budgets() {
     } else {
         // The best of three runs, as for the parse above: one busy moment on a
         // hosted runner should not decide the figure.
+        let approval_p95 = (0..3)
+            .map(|_| approval_menu_ms())
+            .fold(f64::INFINITY, f64::min);
+        println!("PERF_METRIC approval_menu_ms_p95={approval_p95:.2}");
         let rounds: Vec<(f64, f64)> = (0..3).map(|_| event_record_us(100, 2000)).collect();
         let record_p95 = rounds.iter().map(|r| r.0).fold(f64::INFINITY, f64::min);
         let record_p99 = rounds.iter().map(|r| r.1).fold(f64::INFINITY, f64::min);
@@ -136,6 +140,56 @@ fn measure_hot_path_budgets() {
         let added = search_log_write_us(5, 400);
         println!("PERF_METRIC search_log_write_added_us_p50={added:.2}");
     }
+}
+
+// spec[verify approval-request.detected]
+// spec[verify approval-request.floor]
+// Six uncertain line breaks produce 64 joined readings. Keep the line-by-line
+// reading too. This measures menu parsing and the fixed rules, before a judge.
+fn approval_menu_ms() -> f64 {
+    use vapor_core::approval::{FloorFacts, hard_floor_with};
+    use vapor_proto::ApprovalActionKind;
+    use vapor_vt::{ProviderKind, read_approval_request_lines};
+
+    let mut rows = vec![
+        "  Would you like to run the following command?".to_owned(),
+        String::new(),
+        "  Reason: Read the test fixture.".to_owned(),
+        String::new(),
+        format!("  $ cat {}", "a".repeat(86)),
+    ];
+    for ch in ['b', 'c', 'd', 'e', 'f'] {
+        rows.push(format!("    {}", ch.to_string().repeat(90)));
+    }
+    rows.extend([
+        "    tests/fixture.txt".to_owned(),
+        String::new(),
+        "› 1. Yes, proceed (y)".to_owned(),
+        "  2. No, and tell Codex what to do differently (esc)".to_owned(),
+        String::new(),
+        "  Press enter to confirm or esc to cancel".to_owned(),
+    ]);
+    let facts = FloorFacts {
+        cwd: "/workspace",
+        ..FloorFacts::default()
+    };
+    let measure = || {
+        let start = Instant::now();
+        let menu = read_approval_request_lines(ProviderKind::Codex, black_box(&rows), 96)
+            .expect("complete command menu");
+        assert_eq!(menu.kind, vapor_vt::ApprovalKind::Command);
+        assert_eq!(menu.unclear, None);
+        assert_eq!(menu.readings.len(), 64);
+        for text in std::iter::once(&menu.summary).chain(&menu.readings) {
+            let reason = hard_floor_with(ApprovalActionKind::Command, text, &facts);
+            assert_eq!(black_box(reason), None);
+        }
+        start.elapsed().as_secs_f64() * 1_000.0
+    };
+    measure();
+    let mut samples: [f64; 40] = std::array::from_fn(|_| measure());
+    samples.sort_by(f64::total_cmp);
+    samples[(samples.len() * 95).div_ceil(100) - 1]
 }
 
 /// Writes `docs` synthetic turn documents, each with 12 facts, its FTS rows, and its

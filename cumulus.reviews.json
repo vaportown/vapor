@@ -194,8 +194,8 @@
   "review.passages": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "On c38f5c6, Cumulus 0.7.1 from CI and 0.9.1 both reported the narrower rollback warning only in the inclusive report. Source findings stayed empty, the edit cases passed, and both required checks failed. A heading change passed. Each check caught an unrelated expired or missing price review. Changing PREVIOUS_KEPT appeared in both reports.",
-    "fingerprint": "ba47c793b09a74b16aafcc2b1ef4680e6a9eb28f18f858df11eccdb2115cf903"
+    "evidence": "On c38f5c6, Cumulus 0.7.1 from CI and 0.9.1 both reported the narrower rollback warning only in the inclusive report. Source findings stayed empty, the edit cases passed, and both required checks failed. A heading change passed. Each check caught an unrelated expired or missing price review. Changing PREVIOUS_KEPT appeared in both reports. Editing any of the four commands in AGENTS.md reopened the block.",
+    "fingerprint": "ab56bedc3c7494fa2c354d7e62bb7f492867ae9874f692af1ce35d3729c8bc79"
   },
   "rotation.handoff": {
     "assessment": "supported",
@@ -272,8 +272,8 @@
   "trail.approvals": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "At c38f5c6 the daemon queues record-approvals with --include-text when the writer is available. A failed write can leave a gap. With the signed Vapor 0.7.27 bundle, 240 synthetic histories in Trail 0.6.7 gave 4,800 expected stored or omitted fields. The session-waits report separated a missing escalation from an open one. Open waits had unknown duration and an immediate answer took zero seconds.",
-    "fingerprint": "9ec64cd5072b750b01afb432545d0ce8d66eb6494dd8442b59403d2896c74113"
+    "evidence": "At c38f5c6 the daemon queues record-approvals with --include-text when the writer is available. A failed write can leave a gap. With the signed Vapor 0.7.27 bundle, 240 synthetic histories in Trail 0.6.7 gave 4,800 expected stored or omitted fields. The session-waits report separated a missing escalation from an open one. Open waits had unknown duration and an immediate answer took zero seconds. The bundled record-approvals --help listed --include-text. The daemon tests covered an unsupported command and a timed-out probe.",
+    "fingerprint": "e57f6ee185b854e40754e0741868c5b18b86857cf39032d5a4e7e4003cece735"
   },
   "trail.bundle": {
     "assessment": "supported",
@@ -290,8 +290,8 @@
   "update.interval": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "At c38f5c6 the loop adds up to 12 hours of jitter to a 12-hour delay after the first check. jitter_stays_in_range, three settings tests, and the background install test passed. Script installations default to auto. The install branch requires a script installation with version folders. The edit cases distinguish the first delay from the recurring interval.",
-    "fingerprint": "44618a6efc1afb247a51570a715b450765de2794f9b160464c3c1b7b14711f35"
+    "evidence": "At b56c18f the recurring delay adds up to 12 hours of jitter to 12 hours. The Rust settings and install code matched 6,048 combinations across six install methods. Only a script installation with version folders can install in the background. The daily notice compares the last notice day with the UTC day. On Vapor 0.7.27 with VAPOR_MANAGED_BY=cargo, VAPOR_DISABLE_AUTOUPDATE=1 allowed the update command to print the Cargo instructions. VAPOR_DISABLE_UPDATES=1 blocked it.",
+    "fingerprint": "226bb52eb371bd626bb2043a18faae644101ebf1d328e5650043e61caca679d8"
   },
   "update.manual": {
     "assessment": "supported",
@@ -302,8 +302,8 @@
   "update.restart": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "At c38f5c6 the pending version test passed. A Rust replay of the timer and counts with a simulated clock matched 531,504 histories and boundary cases. It caught changes that ignored jobs, leases, or a missing release, shortened the delay, or excluded exactly 60 seconds. The daemon status command prints the version from its health response.",
-    "fingerprint": "1d3cb07a4935492a9c38f35a60783a256ecc79859e877da2a1d7b8f4c712edf0"
+    "evidence": "At c38f5c6 the pending version test passed. A Rust replay of the timer and counts with a simulated clock matched 531,504 histories and boundary cases. It caught changes that ignored jobs, leases, or a missing release, shortened the delay, or excluded exactly 60 seconds. The daemon status command prints the version from its health response. The daemon recognizes the release directory or the configured bin directory. Bypassing the startup check reopened the review.",
+    "fingerprint": "b1aff3a28f81c138a54274c6a6cc318223aea0e30c0053f1833866f35daac13d"
   },
   "update.rollback": {
     "assessment": "supported",

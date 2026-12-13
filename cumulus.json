@@ -73,11 +73,7 @@
         {"path": ".github/workflows/ci.yml", "range": {"start": "- name: Install the verified Cumulus release", "end": "run: bash scripts/test-cumulus-field.sh"}},
         {"path": "README.md", "contains": "can’t read the withdrawal list"}
       ],
-      "targets": [
-        {"path": "AGENTS.md", "quote": "cumulus affected", "context": "line"},
-        {"path": "AGENTS.md", "quote": "cumulus check", "context": "line"}
-      ],
-      "review": "Use the CI release in a disposable checkout. Try the README edit in AGENTS.md and a nearby heading change separately. Compare both affected reports, the edit cases, and the required check. Expire or remove the pro.monthly review and compare the gate with and without a base revision."
+      "review": "Use the CI release in a disposable checkout. Try the README edit in AGENTS.md and a nearby heading change separately. Compare both affected reports, the edit cases, and the required check. Expire or remove the pro.monthly review and compare the gate with and without a base revision. Change each command in the example and confirm that the block needs review."
     },
     "history.import": {
       "dependsOn": ["trail.bundle"],
@@ -486,21 +482,33 @@
     },
     "update.interval": {
       "maxAgeDays": 365,
-      "statement": "With background checks enabled, the daemon checks every 12 to 24 hours after the initial check. Script installations with version folders default to automatic installation.",
+      "statement": "With background checks enabled, the daemon checks every 12 to 24 hours after the initial check. Script installations with version folders default to automatic installation. Setting mode to off or setting CI stops background checks. VAPOR_DISABLE_AUTOUPDATE=1 stops background checks. VAPOR_DISABLE_UPDATES=1 also blocks manual updates.",
       "sources": [
         {"path": "crates/vapord/src/update.rs", "line": "next_check = Instant::now() + Duration::from_secs(12 * 3600) + jitter(12 * 3600);"},
         {"path": "crates/vapord/src/update.rs", "line": "Duration::from_secs(mixed % range_secs.max(1))"},
         {"path": "crates/vapord/src/update.rs", "line": "&& Instant::now() >= next_check"},
         {"path": "crates/vapord/src/update.rs", "line": "if let Some(ctx) = ctx.as_ref().filter(|c| c.settings.background_checks())"},
-        {"path": "crates/vapor-update/src/settings.rs", "range": {"start": "let default_mode = if method.is_package_manager() {", "end": ".unwrap_or(default_mode),"}},
+        {"path": "crates/vapor-update/src/install.rs", "range": {"start": "pub fn is_package_manager(self) -> bool {", "end": "matches!(self, Self::Brew | Self::Npm | Self::Pip)"}},
+        {"path": "crates/vapor-update/src/install.rs", "range": {"start": "fn from_name(raw: &str) -> Self {", "end": "_ => Self::Unknown,"}},
+        {"path": "crates/vapor-update/src/install.rs", "range": {"start": "pub fn detect(e: &Evidence<'_>) -> InstallMethod {", "end": "if in_versions || e.exe.parent() == Some(e.install_dir) {"}},
+        {"path": "crates/vapor-update/src/lib.rs", "range": {"start": "let config = std::fs::read_to_string(folders.config.join(\"config.toml\")).ok();", "end": "let settings = Settings::resolve(env, config.as_deref(), method);"}},
+        {"path": "crates/vapor-update/src/settings.rs", "range": {"start": "impl Mode {", "end": "pub fn as_str(self) -> &'static str {"}},
+        {"path": "crates/vapor-update/src/settings.rs", "range": {"start": "let set = |name: &str| {", "end": "background_disabled: set(\"VAPOR_DISABLE_AUTOUPDATE\") || var(\"CI\").is_some(),"}},
+        {"path": "crates/vapor-update/src/settings.rs", "range": {"start": "fn update_table(text: &str) -> std::collections::BTreeMap<String, String> {", "end": "out"}},
+        {"path": "crates/vapor/src/update_cli.rs", "range": {"start": "let ctx = Context::discover(VERSION)?;", "end": "let channel = opts.channel.unwrap_or(ctx.settings.channel);"}},
+        {"path": "crates/vapor/src/update_cli.rs", "range": {"start": "pub fn daily_notice() {", "end": "state.last_notice_day = today;"}},
         {"path": "crates/vapor-update/src/settings.rs", "line": "!self.updates_disabled && !self.background_disabled && self.mode != Mode::Off"},
         {"path": "crates/vapor-update/src/lib.rs", "range": {"start": "if !ctx.settings.background_checks() {", "end": "let auto = ctx.settings.mode == settings::Mode::Auto && ctx.method == InstallMethod::Script;"}},
         {"path": "crates/vapor-update/src/lib.rs", "range": {"start": "let attempt = (auto && !ctx.plain).then(|| {", "end": ".and_then(|m| updater.install(&m, &checked.blocked))"}}
       ],
       "targets": [
-        {"path": "README.md", "quote": "The daemon checks for updates", "context": "line"}
+        {"path": "README.md", "quote": "The daemon checks for updates", "context": "line"},
+        {"path": "README.md", "quote": "choose one mode under `[update]`", "context": "line"},
+        {"path": "README.md", "quote": "The default channel is `channel = \"stable\"`", "context": "line"},
+        {"path": "README.md", "quote": "Homebrew, npm, pip, and Cargo installations", "context": "line"},
+        {"path": "README.md", "quote": "`VAPOR_DISABLE_AUTOUPDATE=1`", "context": "line"}
       ],
-      "review": "Compare the recurring interval with jitter_stays_in_range. Check script and package manager defaults, opt-outs, and which installations can install a release in the background. The initial delay is separate.",
+      "review": "Compare the recurring interval with jitter_stays_in_range. Check each mode and channel in [update], script and package manager defaults, and the daily notice. Test both opt-outs and CI. Check which installations can update in the background. The initial delay is separate.",
       "terms": ["checks for updates", "12 to 24 hours"]
     },
     "update.restart": {
@@ -509,6 +517,9 @@
       "sources": [
         {"path": "crates/vapord/src/update.rs", "range": {"start": "const TICK: Duration = Duration::from_secs(15);", "end": "const IDLE_BEFORE_RESTART: Duration = Duration::from_secs(60);"}},
         {"path": "crates/vapord/src/update.rs", "range": {"start": "pub async fn live_sessions(state: &DaemonState) -> u32 {", "end": "u32::try_from(jobs).unwrap_or(u32::MAX)"}},
+        {"path": "crates/vapord/src/update.rs", "range": {"start": "fn remember_start(ctx: Option<&vapor_update::Context>) -> bool {", "end": "async fn detect_pending(versions_dir: &Path) -> Option<String> {"}},
+        {"path": "crates/vapord/src/update.rs", "line": "let installed = remember_start(ctx.as_ref());"},
+        {"path": "crates/vapord/src/update.rs", "contains": "if !installed {\n                continue;\n            }"},
         {"path": "crates/vapord/src/update.rs", "range": {"start": "async fn detect_pending(versions_dir: &Path) -> Option<String> {", "end": "(version.to_string() != VERSION).then(|| version.to_string())"}},
         {"path": "crates/vapord/src/update.rs", "range": {"start": "let found = detect_pending(&ctx.layout.versions_dir()).await;", "end": "restart.notify_one();"}},
         {"path": "crates/vapord/src/trigger_runs.rs", "line": "self.live().firings.len()"},
@@ -516,7 +527,7 @@
         {"path": "crates/vapor/src/daemon.rs", "line": "Some(h) => println!(\"HTTP /v1/health:  {} (vapord {})\", h.status, h.version),"},
         {"path": "crates/vapord/src/command.rs", "range": {"start": "let updates = crate::update::spawn(state.clone(), restart.clone(), shutdown_rx.clone());", "end": "() = restart.notified() => true,"}}
       ],
-      "review": "Trace the pending version and the timer in the update loop. Compare checks at 59 and 60 seconds. Interrupt the wait with each kind of work, a lease alone, and a missing pending version. Check that each starts the wait over."
+      "review": "Trace how the daemon identifies its installation. Check the pending version and the timer in the update loop. Compare checks at 59 and 60 seconds. Interrupt the wait with each kind of work, a lease alone, and a missing pending version. Check that each starts the wait over."
     },
     "update.manual": {
       "maxAgeDays": 180,
@@ -892,13 +903,14 @@
         {"path": "crates/vapord/src/state.rs", "line": "approvals.send_to_trail(record);"},
         {"path": "crates/vapord/src/approvals.rs", "line": "Self::with_trail(|record| Box::pin(append_to_trail(record)))"},
         {"path": "crates/vapord/src/approvals.rs", "range": {"start": "pub(crate) fn send_to_trail(&self, record: ApprovalRecord) {", "end": "*queue = Some(tx);"}},
+        {"path": "crates/vapord/src/approvals.rs", "range": {"start": "fn settled(probe: Option<(Probe, Instant)>, now: Instant) -> Option<bool> {", "end": "Ok(Err(_)) | Err(_) => Probe::Unknown,"}},
         {"path": "crates/vapord/src/approvals.rs", "range": {"start": "pub(crate) async fn append_to_trail(record: ApprovalRecord) {", "end": "_ => eprintln!(\"vapord: Trail could not record an approval\"),"}}
       ],
       "terms": ["record-approvals", "session-waits --session", "approval history"],
       "targets": [
         {"path": "README.md", "quote": "`vapor trail session-waits --session ID`", "context": "line"}
       ],
-      "review": "Trace the daemon writer, including skipped and failed writes. In a disposable Trail database, compare synthetic approvals with and without --include-text using distinct IDs. Inspect summary, client_reason, cwd, and rationale. Compare session-waits for a missing escalation, an open escalation, and an immediate answer."
+      "review": "Trace the daemon writer, including the capability probe and skipped or failed writes. In a disposable Trail database, compare synthetic approvals with and without --include-text using distinct IDs. Inspect summary, client_reason, cwd, and rationale. Compare session-waits for a missing escalation, an open escalation, and an immediate answer."
     },
     "trail.record": {
       "maxAgeDays": 120,

@@ -127,6 +127,7 @@ When a release is pending, the daemon waits for a minute of idle checks before r
 
 In `~/.config/vapor/config.toml`, choose one mode under `[update]`. Add that section once if the file lacks it.
 
+<!-- watch[update.interval] -->
 | To | Use |
 | --- | --- |
 | Let Vapor download, verify, and install releases | `mode = "auto"` |

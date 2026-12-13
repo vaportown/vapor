@@ -164,6 +164,10 @@ fn codex_subagent_command() {
     );
     assert_eq!(request.kind, ApprovalKind::Command);
     assert_eq!(request.summary, "echo sub-ok > sub-qual.txt");
+    let context = request.codex_context.as_ref().unwrap();
+    assert_eq!(context.thread.as_deref(), Some("/root/command"));
+    assert_eq!(context.environment.as_deref(), Some("local"));
+    assert!(context.open_thread);
     assert_eq!(request.unclear, None);
     assert_eq!((request.selected, request.choice_count), (0, 3));
 }

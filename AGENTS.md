@@ -153,6 +153,7 @@ Claude Code, Codex, and Antigravity follow the same delivery workflow for change
 
 Use [Cumulus](https://github.com/vaportown/cumulus) 0.7 or later to find passages that need review in the README, manuals, and agent guide. Install the native CLI with `brew install vaportown/tap/cumulus`. Run these commands from this directory, replacing `origin/main` with the pull request base if it differs.
 
+<!-- watch[review.passages] -->
 ```sh
 cumulus affected --since origin/main --selectors
 cumulus test
