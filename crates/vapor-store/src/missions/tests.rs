@@ -1371,6 +1371,7 @@ fn mission_passes_list_two_passes_started_in_one_second_newest_first() {
     );
 }
 
+// spec[verify field.agents.visibility+2]
 #[test]
 fn forum_claim_receipts_follow_the_eligible_pass_and_leave_its_funding_untouched() {
     use vapor_proto::forum_claim::{ClaimCommand, ClaimLookup, ClaimOperation};
@@ -1629,7 +1630,42 @@ fn field_memory_is_attributed_limited_and_rechecked_for_each_active_pass() {
     assert!(lookup(Some(&first), &claim_q, 112).is_none());
     assert!(db.revoke_field_memory(HOST, "vapor", &second).unwrap());
     assert!(lookup(Some(&second), &q, 115).is_none());
+    let mut search = vapor_proto::field_evidence::EvidenceSearch {
+        project: q.project.clone(),
+        pins: vec![q.reference.clone()],
+        text: None,
+        links_to: None,
+        purpose: q.purpose.clone(),
+        known_through: None,
+        effective_at: None,
+        offset: 0,
+    };
+    let search_at = |run: Option<&str>, query: &_, initial, delivery| {
+        let clock = std::cell::Cell::new(initial);
+        db.search_field_memory(HOST, run, query, || clock.replace(delivery), &allow)
+            .unwrap()
+    };
+    assert_eq!(
+        search_at(Some(&first), &search, 189, 189)
+            .unwrap()
+            .rows
+            .len(),
+        1
+    );
+    // The first pass can see its own observation. Its grant names the other
+    // pass's claim for disclosure but gives it no permission to read that claim.
+    search.pins.push("claim/first-step#r1".into());
+    let page = |q: &_| serde_json::to_vec(&search_at(Some(&first), q, 189, 189).unwrap()).unwrap();
+    let hidden = page(&search);
+    search.pins[1] = "claim/absent#r1".into();
+    assert_eq!(hidden, page(&search));
+    search.pins.pop();
+    assert!(search_at(Some(&first), &search, 189, 190).is_none());
     assert!(lookup(Some(&first), &q, 200).is_none());
+    assert!(search_at(None, &search, 299, 300).is_none());
+    // A nonmatching pin reaching its own retention deadline cannot change a page.
+    search.text = Some("a different result".into());
+    assert!(search_at(None, &search, 299, 300).unwrap().rows.is_empty());
     assert!(lookup(None, &claim_q, 299).is_some());
     assert!(lookup(None, &claim_q, 300).is_none());
     assert!(lookup(None, &q, 300).is_none());

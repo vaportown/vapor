@@ -128,6 +128,8 @@ The Field connects the person's Missions, sessions, and Forum threads across pai
 
 Use `vapor field memory read --stdin` to retrieve an admitted observation or claim. Use `vapor field memory write --stdin` to record an observation or a claim with its supporting or challenging revisions. A Mission pass uses its current project grant. The local person manages that grant with `vapor field memory grant --stdin` and `vapor field memory revoke --stdin`.
 
+Use `vapor field memory search --stdin` with a JSON object containing `project` and up to 16 exact revisions in `pins`. Include your granted `purpose` inside a Mission. Filter by literal `text` or by an observation in `links_to`. Repeat the request with `offset` set to `next_offset` until it is null, even after an empty page. Add `--markdown` after `--stdin` to print literal excerpts.
+
 The local person can review a Fuel point with `vapor field fuel-marks prepare --stdin`, then confirm it with `vapor field fuel-marks save --stdin`. The same command accepts `status`, `search`, and `forget` for saved points. Saving a point in Field grants no permission to send it to a model.
 
 For a separate disclosure, the person can run `vapor field selection prepare --stdin` with the reviewed Fuel mark and the receiving session. Review the exact line and destination before `vapor field selection confirm --stdin`. Use `status` to check an uncertain result or `cancel` to withdraw a pending request. Never retry an uncertain disclosure.

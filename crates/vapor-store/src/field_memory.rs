@@ -10,6 +10,7 @@ use std::cell::Cell;
 use std::collections::BTreeSet;
 use vapor_proto::field_memory::*;
 
+mod search;
 #[cfg(test)]
 mod tests;
 mod write;
@@ -103,6 +104,32 @@ impl<'a> Reader<'a> {
             now,
             check,
         }))
+    }
+
+    fn for_disclosure(
+        db: &'a SqliteConn,
+        host: &'a str,
+        query: &'a MemoryRead,
+        run: Option<&'a str>,
+        now: u64,
+        check: &'a TextCheck<'a>,
+    ) -> Result<Option<Self>, String> {
+        let Some(mut reader) = Self::open(db, host, &query.project, run, now, check)? else {
+            return Ok(None);
+        };
+        if let Some(g) = &reader.grant {
+            let Some(d) = &g.disclosure else {
+                return Ok(None);
+            };
+            if query.purpose.as_deref() != Some(&d.purpose) || now >= d.expires_at {
+                return Ok(None);
+            }
+            reader.disclose = true;
+            reader
+                .valid_until
+                .set(reader.valid_until.get().min(d.expires_at));
+        }
+        Ok(Some(reader))
     }
 
     fn read(
@@ -480,21 +507,9 @@ impl VaporStore {
         self.field_transaction(host, None, |db| {
             let now = clock();
             expire(db, now)?;
-            let Some(mut reader) = Reader::open(db, host, &query.project, run, now, check)? else {
+            let Some(reader) = Reader::for_disclosure(db, host, query, run, now, check)? else {
                 return Ok(None);
             };
-            if let Some(g) = &reader.grant {
-                let Some(d) = &g.disclosure else {
-                    return Ok(None);
-                };
-                if query.purpose.as_deref() != Some(&d.purpose) || now >= d.expires_at {
-                    return Ok(None);
-                }
-                reader.disclose = true;
-                reader
-                    .valid_until
-                    .set(reader.valid_until.get().min(d.expires_at));
-            }
             let result = reader.read(query, &mut 0, 0)?;
             Ok(if clock() < reader.valid_until.get() {
                 result
