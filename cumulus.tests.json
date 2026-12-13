@@ -4055,6 +4055,55 @@
       "after": "how to compare retrievals",
       "expect": [],
       "kind": "document"
+    },
+    "field.score-spelling": {
+      "path": "crates/vapor-proto/src/field_evidence.rs",
+      "before": "#[serde(rename_all = \"snake_case\")]",
+      "after": "#[serde(rename_all = \"UPPERCASE\")]",
+      "expect": ["field.search"],
+      "expectBroken": ["field.search"]
+    },
+    "field.score-skip": {
+      "path": "crates/vapor-proto/src/field_evidence.rs",
+      "before": "*self == Self::Pins",
+      "after": "*self == Self::Relevance",
+      "expect": ["field.search"],
+      "expectBroken": ["field.search"]
+    },
+    "field.score-project": {
+      "path": "crates/vapor-proto/src/field_evidence.rs",
+      "before": "kind && row.project == query.project",
+      "after": "kind && row.project != query.project",
+      "expect": ["field.search"],
+      "expectBroken": []
+    },
+    "field.score-sequence": {
+      "path": "crates/vapor-proto/src/field_evidence.rs",
+      "before": "row.receipt.sequence <= s",
+      "after": "row.receipt.sequence < s",
+      "expect": ["field.search"],
+      "expectBroken": []
+    },
+    "field.score-time": {
+      "path": "crates/vapor-proto/src/field_evidence.rs",
+      "before": "row.effective_at.is_some_and(|e| e <= t)",
+      "after": "row.effective_at.is_some_and(|e| e >= t)",
+      "expect": ["field.search"],
+      "expectBroken": []
+    },
+    "field.score-witness": {
+      "path": "crates/vapor-store/src/field_memory.rs",
+      "before": "if current != entry.witnesses {\n            return Ok(None);",
+      "after": "if current != entry.witnesses {\n            return Ok(Some(entry));",
+      "expect": ["field.search"],
+      "expectBroken": []
+    },
+    "field.score-text-check": {
+      "path": "crates/vapor-store/src/field_memory.rs",
+      "before": "Ok(scrub_text_secrets(text).1 == 0 && check(text)?)",
+      "after": "Ok(scrub_text_secrets(text).1 == 0)",
+      "expect": ["field.search"],
+      "expectBroken": ["field.search"]
     }
   }
 }
