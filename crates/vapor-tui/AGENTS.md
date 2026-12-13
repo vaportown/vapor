@@ -1,0 +1,89 @@
+# Terminal UI (`vapor-tui`) guidelines
+
+`vapor-tui` implements Vapor's interactive Ratatui terminal interface, `tiny-skia` Kitty Graphics overlays, terminal composer, voice dictation state machine, and headless journey tests. It shares state reducers, keybinding intents, and surface tokens with `vapor-app-core` and `vapor-proto` so terminal and native Apple views stay aligned.
+
+## Module map
+
+| Module | Responsibility | Primary types and entrypoints |
+| :--- | :--- | :--- |
+| `src/lib.rs` | Terminal lifecycle, DEC 2026 synchronized frame loop, signal handling, and event dispatch | `TuiConfig`, `TerminalGuard`, `ExitSignals`, `run_tui`, `run_tui_with_updates` |
+| `src/app.rs` | Core state model, tab and pane navigation, key intent dispatch, and daemon action emission | `TuiState`, `ActivePane`, `TuiAction`, `VisibleSessions`, `SummaryRead` |
+| `src/ui.rs` | Root 3-band layout, header, pool split view, footer shortcuts, OSC 8 page links, and Kitty gauge placement | `draw_frame`, `workspace_areas`, `render_kitty_overlay`, `shortcut_rows`, `page_hyperlink` |
+| `src/workspace.rs` | Sessions, Forum, Missions, and Plugins tab renderers, context menu items, and composer draft transforms | `draw`, `DRAFT_ACTIONS`, `draft_action_label`, `menu_items`, `ForumIndexScroll`, `visible_icons` |
+| `src/pointer.rs` | Frame-scoped mouse hit testing and hover/click/scroll dispatch | `WidgetId`, `FrameCtx`, `TuiState::handle_mouse` |
+| `src/graphics.rs` | `tiny-skia` 2D vector gauges and sparklines, Kitty Graphics PNG chunking, DEC 2026 sync, and OSC 8 links | `GraphicsMode`, `detect_graphics_mode`, `render_capacity_gauge_pixmap`, `encode_kitty_png`, `encode_osc8_link` |
+| `src/canvas.rs` | Bounded raster cache and half-block fallback for `ViewNode::Canvas2D` plugin surfaces | `CanvasCache`, `find`, `draw` |
+| `src/compose.rs` | Byte-offset Markdown draft editor with undo history and cursor wrapping | `ComposerEdit`, `EditorView`, `LineTone` |
+| `src/external_editor.rs` | Temporary-file handoff to `$VISUAL` / `$EDITOR` from the composer (`Ctrl-G`) | `edit` |
+| `src/voice.rs` | Pure composer voice state machine (`/voice [hold|tap|off]`, `F2`, Space hold detection) | `Voice`, `VoiceStep`, `VoiceOut`, `parse_command` |
+| `src/dictation.rs` | Process driver and reaper for the macOS speech recognition helper | `VoiceDriver`, `Dictation`, `SpeechEvent`, `RecorderReaper` |
+| `src/document.rs` | Styled Markdown layout for terminal cells and Mission brief pagination | `Document`, `MissionRows`, `MissionReading`, `MissionPage` |
+| `src/wrapped.rs` | Width-aware wrapped document coordinates independent of 16-bit terminal geometry | `Wrapped` |
+| `src/session_detail.rs` | Session transcript reader keeping the latest turn in view with scroll clamping | `Sections`, `Reader`, `draw` |
+| `src/sessions_view.rs` | Standalone read-only Sessions reader mode | `SessionsPanel`, `SessionsNavigation`, `run` |
+| `src/forum_panel.rs` | Read-only Forum profile of `ViewNode` and text sanitization | `clean` |
+| `src/forum_thread.rs` | Width-indexed Forum thread view so idle repaints visit only visible rows | `ThreadView`, `Role` |
+| `src/workflow_view.rs` | Offline linked workflow explorer overlay (`W` from Forum or Mission detail) | `WorkflowPanel`, `LinkedWorkflows`, `run` |
+| `src/surface_feed.rs` | Incremental transport frame reducer for the input loop | `SurfaceProjection`, `SurfaceUpdate` |
+| `src/keep_awake.rs` | Process-local idle inhibition status and `F12` toggle controller | `Controller`, `Status` |
+
+## Layout invariants
+
+1. **Three-band root layout (`ui::workspace_areas`).** Every frame splits the terminal into a 3-row header, a body of at least 6 rows (`Constraint::Min(6)`), and a dynamic footer (`1 + tab_rows + keep_awake_row`).
+2. **Narrow-terminal legibility.** At widths between 27 columns and `tab_width()` (with height at least 13), `tab_rows` wraps the tab bar into two labeled rows so the primary action and recovery shortcuts stay visible. Never hide `Esc` or `q Quit` on narrow windows.
+3. **Single source of truth for palette tokens.** Colors come from `vapor_proto::surface` via `ui::color(token)`. Edit `specs/ui/theme.toml` or `specs/ui/workspace.spec.yaml` and run `python3 scripts/generate-surface.py` rather than hardcoding RGB values in widgets.
+4. **Register pointer targets where labels draw.** `draw_frame` calls `state.frame.borrow_mut().clear()` at the start of every paint. Every clickable widget must call `state.record(rect, WidgetId::...)` using the rendered `Rect` so `pointer.rs` hit tests match on-screen cells after resize.
+5. **OSC 8 hyperlink cleanup.** `render_synchronized_frame` tracks the previous hyperlink cell range (`previous_link`) and repaints those cells when the link moves or disappears, because terminal emulators retain OSC 8 cell attributes across Ratatui diffs.
+6. **Bounded vector surfaces (`canvas.rs`).** `ViewNode::Canvas2D` refuses dimensions outside `1..=1024` or more than 2,048 commands, caps cell placement at 48 columns by 12 rows, caches one `Arc<Pixmap>` per `(node, columns, rows)`, and always draws Unicode half-block (`▀`) cells as both the snapshot representation and the non-Kitty fallback.
+
+## Keybinding and input conventions
+
+- **Shared intent resolution.** General navigation, tab switches, search, composer entry, and dismissal route through `vapor_app_core::resolve_key_intent(&KeyStroke { ... })` in `TuiState::handle_modified_key`.
+- **Consistent escape and quit semantics.** `Esc` returns from detail views, overlays, search, context menus, and the composer. `q` quits from normal workspace mode. `Ctrl-C` sets `should_quit` outside active voice recording (and pauses recording while keeping dictated words).
+- **Voice-first event order in the composer.** `lib.rs::handle_event` passes composer key and paste events to `voice_key` / `voice_paste` before `handle_modified_key`. Only voice reads `KeyEventKind::Repeat` and `KeyEventKind::Release`; all other handlers ignore non-press events.
+- **No gesture sends a prompt silently.** Dictation inserts text into `state.draft` as a single undoable edit; only `Enter` dispatches a prompt (after finishing any active dictation).
+- **Shortcut label parity.** Keep footer labels in the same order as the active actions, render them through `ui::shortcut_rows`, and derive Mission controls from `TuiState::mission_controls()` so the footer and reducer never diverge.
+- **Draft-only lens transforms.** `F3` (`composer.trim`), `F4` (`composer.quote`), and `F5` (`composer.bullets`) run locally in Rust (`workspace::DRAFT_ACTIONS`); plugin JavaScript never receives the draft text.
+- **Modified mouse events belong to the terminal.** `TuiState::handle_mouse` ignores any `MouseEvent` with non-empty modifiers so native terminal selection and hyperlinks keep working.
+
+## Rendering hot-path rules
+
+- **No blocking I/O on the terminal thread.** `run_tui_with_updates` polls input at `tick_rate` (default 250 ms) and refreshes snapshots at `refresh_interval` (default 2 s), skipping daemon refreshes while `state.voice.recording()` is true. All network and daemon work happens through `TuiAction` callbacks or background update channels.
+- **Synchronized frames.** `render_synchronized_frame` wraps every draw, OSC 8 write, and Kitty overlay update in DEC Mode 2026 (`graphics::SYNC_BEGIN` / `graphics::SYNC_END`).
+- **Diff Kitty overlays before emitting.** `render_synchronized_frame` compares the newly computed Kitty command string against the previous frame and only writes `encode_kitty_delete_all()` plus new APC chunks (4,096 base64 bytes per chunk) when the overlay changed.
+- **Cache wrapped line indices.** `forum_thread::ThreadView`, `document::Document`, and `canvas::CanvasCache` cache width-dependent layout so idle ticks and scroll events visit only visible rows instead of re-wrapping full transcripts.
+- **Terminal restoration on exit and external editor handoff.** `TerminalGuard` restores raw mode, alternate screen, mouse capture, bracketed paste, keyboard enhancement flags, and Kitty graphics on drop. `Ctrl-G` drops `TerminalGuard`, runs `external_editor::edit`, re-enters `TerminalGuard`, clears cached overlays, and forces `terminal.clear()`.
+
+## Verification and `vlint` walks
+
+Run targeted Rust tests during iteration:
+
+```bash
+cargo test -p vapor-tui
+cargo test -p vapor-tui --test tui_render
+cargo test -p vapor-tui --test session_journey
+cargo test -p vapor-tui --test proptest_tui
+```
+
+`vapor-tui` uses headless `ratatui::TestBackend` snapshots, `proptest` fuzzing (`tests/proptest_tui.rs` covers resize, key sequences, Kitty APC chunking, and OSC 8 safety), and `vapor-sim` chaos snapshots. Do not add TLA+, Lean 4, or Kani proofs for this crate.
+
+Replay terminal journeys with the pinned `vlint` package (SVGs are written to `.vlint/walks/` only when `VLINT_WALK_DIR` or `RA_WALK_DIR` is set):
+
+```bash
+bunx --package https://github.com/vaportown/vlint/releases/download/v0.9.0/vaportown-vlint-0.9.0.tgz vlint map --summary
+bunx --package https://github.com/vaportown/vlint/releases/download/v0.9.0/vaportown-vlint-0.9.0.tgz vlint walk find-session
+```
+
+Or run the full terminal journey group through `just`:
+
+```bash
+just vlint-walks
+just vlint-walks find-session inspect-pool read-forum
+```
+
+Mapped terminal journeys in `vlint.journeys.json`:
+
+- Navigation and setup: `find-session`, `start-session`, `inspect-pool`, `read-compact-projects`, `terminal-pointer`
+- Composer and voice: `edit-long-prompt`, `edit-draft-with-lens`, `dictate-prompt`, `terminal-voice`
+- Forum, Markdown, and workflows: `read-forum`, `read-markdown`, `inspect-workflow`, `review-sessions`
+- Extensions and Missions: `session-lens`, `view-plugin-canvas`, `workspace-pages`, `steer-mission`
