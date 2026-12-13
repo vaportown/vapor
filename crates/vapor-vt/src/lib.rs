@@ -20,7 +20,8 @@ pub use account_copy::{
     read_account_copy_question_lines,
 };
 pub use approval::{
-    ApprovalKind, ApprovalRequest, read_approval_request, read_approval_request_lines,
+    ApprovalKind, ApprovalRequest, CodexApprovalContext, read_approval_request,
+    read_approval_request_lines,
 };
 pub use classify::{
     AntigravityState, ClaudeCodeState, CodexState, LimitMenu, LimitedModel, PromptEcho,
