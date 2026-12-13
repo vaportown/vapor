@@ -4,6 +4,7 @@
 //! TUI state model, pane navigation, and keybinding actions.
 
 use crossterm::event::{KeyCode, KeyModifiers};
+use std::collections::BTreeMap;
 use vapor_app_core::{
     InputMode, KeyIntent, KeyStroke, SessionBrowser, SessionPresentation, WorkspaceTab,
     resolve_key_intent,
@@ -12,7 +13,7 @@ use vapor_core::rank_accounts;
 use vapor_proto::chapters::{
     MAX_SESSION_SUMMARIES, SessionSelection, SessionSummaries, SessionSummary, SessionSummaryQuery,
 };
-use vapor_proto::{AccountRecord, PoolSnapshot, ProviderKind};
+use vapor_proto::{AccountRecord, HostId, PoolSnapshot, ProviderKind};
 use vapor_proto::{ForumPageCursor, PluginInfo, TaskRecord, ViewNode, ViewportClass};
 
 use crate::graphics::GraphicsMode;
@@ -45,7 +46,7 @@ pub enum TuiAction {
         action: vapor_proto::missions::MissionAction,
     },
     LoadIcons(Vec<String>),
-    LoadVisuals(Vec<String>),
+    LoadVisuals(VisibleSessions),
     LoadPlugins,
     OpenWorkspacePage(vapor_proto::WorkspacePage),
     Dispatch(String),
@@ -66,6 +67,7 @@ pub struct TuiState {
     pub(crate) external_editor_requested: bool,
     pub(crate) composer_width: std::cell::Cell<u16>,
     pub detail_open: bool,
+    pub(crate) detail_reader: crate::session_detail::Reader,
     forum: Option<ViewNode>,
     pub(crate) forum_view: Option<crate::forum_thread::ThreadView>,
     pub(crate) workflows: Option<crate::workflow_view::LinkedWorkflows>,
@@ -88,16 +90,17 @@ pub struct TuiState {
     pub(crate) frame: std::cell::RefCell<crate::pointer::FrameCtx>,
     pub(crate) hover: Option<crate::pointer::WidgetId>,
     pub page_selection: usize,
-    pub page_scroll: std::cell::Cell<u16>,
+    pub page_scroll: std::cell::Cell<usize>,
     pub(crate) tasks: Vec<TaskRecord>,
     // Person-only text stays out of shared task records, slots, and plugin inputs.
     summaries: Option<SessionSummaries>,
-    summary_sources: Vec<SummarySource>,
+    summary_sources: Vec<SessionSource>,
     summary_generation: u64,
     pub(crate) summary_phase: Option<usize>,
     browser: SessionBrowser,
     pub sessions: SessionPresentation,
-    pub slots: std::collections::BTreeMap<String, std::collections::BTreeMap<String, ViewNode>>,
+    slots: BTreeMap<String, (SessionSource, SlotValues)>,
+    draft_slots: SlotValues,
     pub(crate) menu_selection: usize,
     pub(crate) icons: std::collections::HashMap<String, String>,
     pub active_pane: ActivePane,
@@ -113,9 +116,30 @@ pub struct TuiState {
     pub voice: crate::voice::Voice,
 }
 
+type SlotValues = BTreeMap<String, ViewNode>;
+
+/// Keep the issuing host until the caller chooses a destination. Slot
+/// batches and local history each accept IDs from one host.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct VisibleSessions(Vec<(Option<HostId>, String)>);
+
+impl VisibleSessions {
+    pub fn first_host(&self) -> Option<&str> {
+        self.0.first()?.0.as_ref().map(|host| host.0.as_str())
+    }
+
+    pub fn ids_for(&self, host: Option<&str>) -> Vec<String> {
+        self.0
+            .iter()
+            .filter(|(owner, _)| owner.as_ref().map(|h| h.0.as_str()) == host)
+            .map(|(_, id)| id.clone())
+            .collect()
+    }
+}
+
 /// The native conversation and account stay local even when the wrapper is reused.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct SummarySource {
+struct SessionSource {
     task_id: String,
     host: Option<vapor_proto::HostId>,
     wrapper: Option<vapor_proto::SessionId>,
@@ -125,7 +149,7 @@ struct SummarySource {
     created: u64,
 }
 
-impl SummarySource {
+impl SessionSource {
     fn capture(task: &TaskRecord) -> Self {
         Self {
             task_id: task.id.clone(),
@@ -158,6 +182,12 @@ pub struct SummaryRead {
     observed: Vec<(vapor_proto::TaskState, u64)>,
 }
 
+impl SummaryRead {
+    pub fn is_current(&self, state: &TuiState) -> bool {
+        state.editor != InputMode::Composer && self.generation == state.summary_generation
+    }
+}
+
 fn belongs_to(host: &str, row: &SessionSummary, task: &TaskRecord) -> bool {
     task.id == row.task_id
         && task.host_id.as_ref().is_some_and(|id| id.0 == host)
@@ -183,6 +213,7 @@ impl TuiState {
             external_editor_requested: false,
             composer_width: std::cell::Cell::new(70),
             detail_open: false,
+            detail_reader: Default::default(),
             forum: None,
             forum_view: None,
             workflows: None,
@@ -215,6 +246,7 @@ impl TuiState {
             sessions: SessionBrowser::new().present(&[], ViewportClass::Regular),
             icons: Default::default(),
             slots: Default::default(),
+            draft_slots: Default::default(),
             menu_selection: 0,
             active_pane: ActivePane::Pool,
             selected_account: 0,
@@ -229,10 +261,47 @@ impl TuiState {
         }
     }
 
-    /// Replaces the current [`PoolSnapshot`] and clamps selections within bounds.
     pub fn update_snapshot(&mut self, snapshot: PoolSnapshot) {
-        self.snapshot = snapshot;
+        self.change_pool(|pool| *pool = snapshot);
+    }
+
+    /// Apply a snapshot or a live event without retargeting a reset when the ranking changes.
+    pub(crate) fn change_pool<T>(&mut self, change: impl FnOnce(&mut PoolSnapshot) -> T) -> T {
+        let (harness, session) = if self.workspace == WorkspaceTab::Pool {
+            let harness = self.selected_account_record().map(|row| {
+                (
+                    row.id.clone(),
+                    row.host_id.as_ref().or(row.pinned_host.as_ref()).cloned(),
+                )
+            });
+            let session = self
+                .snapshot
+                .leases
+                .get(self.selected_session)
+                .map(|row| (row.session_id.clone(), row.host_id.clone()));
+            (harness, session)
+        } else {
+            (None, None)
+        };
+        let result = change(&mut self.snapshot);
+        if let Some((id, host)) = harness
+            && let Some(index) = self.ranked_accounts().iter().position(|row| {
+                row.id == id && row.host_id.as_ref().or(row.pinned_host.as_ref()) == host.as_ref()
+            })
+        {
+            self.selected_account = index;
+        }
+        if let Some((id, host)) = session
+            && let Some(index) = self
+                .snapshot
+                .leases
+                .iter()
+                .position(|row| row.session_id == id && row.host_id == host)
+        {
+            self.selected_session = index;
+        }
         self.clamp_selections();
+        result
     }
 
     /// Returns accounts sorted by `vapor_core::rank_accounts` at the snapshot timestamp.
@@ -270,49 +339,185 @@ impl TuiState {
 
     pub fn update_tasks(&mut self, tasks: Vec<TaskRecord>) {
         self.tasks = tasks;
+        self.tasks_changed();
+    }
+
+    pub(crate) fn tasks_changed(&mut self) {
+        let menu = self.current_menu();
+        self.slots
+            .retain(|_, (source, _)| self.tasks.iter().any(|task| source.matches(task)));
+        self.close_replaced_menu(menu);
         self.present();
     }
 
-    pub(crate) fn present(&mut self) {
+    fn present(&mut self) {
         self.drop_stale_summaries();
+        // Navigation updates the browser before presentation. A refresh can
+        // silently pick a fallback row when the requested match disappears.
+        let requested = self
+            .tasks
+            .iter()
+            .find(|task| self.browser.is_selected(task));
         let batch = self.summaries.as_ref();
-        self.sessions =
-            self.browser
-                .present_with_titles(&self.tasks, self.sessions.viewport, |task| {
-                    let active = batch?;
-                    active
-                        .sessions
-                        .iter()
-                        .find(|row| belongs_to(&active.host_id, row, task))?
-                        .chapter
-                        .title
-                        .as_deref()
-                });
+        let next = self
+            .browser
+            .present_with_titles(&self.tasks, self.sessions.viewport, |task| {
+                let active = batch?;
+                active
+                    .sessions
+                    .iter()
+                    .find(|row| belongs_to(&active.host_id, row, task))?
+                    .chapter
+                    .title
+                    .as_deref()
+            });
+        let changed = self
+            .selected_task()
+            .is_none_or(|old| !self.browser.is_selected(old));
+        if changed {
+            self.detail_reader.clear();
+            if self.editor == InputMode::ContextMenu {
+                self.editor = InputMode::Normal;
+                self.menu_selection = 0;
+            }
+        }
+        self.detail_open &= requested.is_some_and(|task| self.browser.is_selected(task));
+        self.sessions = next;
+        if changed {
+            self.restrict_detail();
+        }
+    }
+
+    pub(crate) fn open_session_detail(&mut self) {
+        self.detail_open = true;
+        self.restrict_detail();
+    }
+
+    // A compact detail replaces the list. A preview for a different
+    // session may be in flight, even on the same host or with the same ID.
+    fn restrict_detail(&mut self) {
+        if !self.detail_open || self.sessions.viewport != ViewportClass::Compact {
+            return;
+        }
+        let Some(owner) = self.summary_sources.first() else {
+            return;
+        };
+        let Some(task) = self
+            .selected_task()
+            .filter(|task| task.host_id == owner.host)
+        else {
+            self.clear_session_summaries();
+            return;
+        };
+        if self
+            .summary_sources
+            .iter()
+            .any(|source| source.task_id != task.id)
+        {
+            let selected = task.id.clone();
+            self.summary_generation = self.summary_generation.wrapping_add(1);
+            if let Some(batch) = self.summaries.as_mut() {
+                for row in &mut batch.sessions {
+                    if row.task_id != selected {
+                        row.pending_turn = None;
+                    }
+                }
+            }
+        }
     }
 
     /// Only a visible Sessions surface may retain the local chapter projection.
     pub fn showing_sessions(&self) -> bool {
-        self.workspace == WorkspaceTab::Sessions
+        self.workspace == WorkspaceTab::Sessions && self.editor != InputMode::Composer
     }
 
     /// Fetch visuals for the rows on screen, including compact detail.
-    pub fn session_refresh_ids(&self, area: ratatui::layout::Rect) -> Vec<String> {
-        let mut ids = crate::workspace::visible_rows(self, area)
-            .into_iter()
-            .take(128)
-            .map(|(_, _, row)| row.task.id.clone())
-            .collect::<Vec<_>>();
-        if let Some(selected) = self.selected_task()
-            && !ids.contains(&selected.id)
-        {
-            ids.truncate(127);
-            ids.push(selected.id.clone());
+    pub fn visible_sessions(&self, area: ratatui::layout::Rect) -> VisibleSessions {
+        if !self.showing_sessions() {
+            return VisibleSessions::default();
         }
-        ids
+        let rows = crate::workspace::visible_rows(self, area);
+        let ids = self
+            .selected_task()
+            .into_iter()
+            .chain(
+                rows.into_iter()
+                    .filter(|(_, _, row)| !row.selected)
+                    .map(|(_, _, row)| &row.task),
+            )
+            // A legacy unqualified ID cannot disambiguate another host's row.
+            .filter(|task| {
+                task.host_id.is_some()
+                    || !self
+                        .tasks
+                        .iter()
+                        .any(|row| row.id == task.id && row.host_id.is_some())
+            })
+            .take(128)
+            .map(|task| (task.host_id.clone(), task.id.clone()))
+            .collect();
+        VisibleSessions(ids)
+    }
+
+    /// A slot response has no host field. Bind it to its request here, on
+    /// the same UI turn, and ignore unsolicited rows. The reserved empty
+    /// ID belongs to the draft and survives task replacements.
+    pub fn set_session_slots(
+        &mut self,
+        host: Option<&str>,
+        ids: &[String],
+        mut batch: BTreeMap<String, SlotValues>,
+    ) {
+        let menu = self.current_menu();
+        self.draft_slots = batch.remove("").unwrap_or_default();
+        self.slots.clear();
+        for id in ids {
+            if let Some(values) = batch.remove(id)
+                && let Some(task) = self.tasks.iter().find(|task| {
+                    task.id == *id && task.host_id.as_ref().map(|owner| owner.0.as_str()) == host
+                })
+            {
+                self.slots
+                    .insert(id.clone(), (SessionSource::capture(task), values));
+            }
+        }
+        self.close_replaced_menu(menu);
+    }
+
+    fn current_menu(&self) -> Option<Vec<(String, String)>> {
+        (self.editor == InputMode::ContextMenu).then(|| crate::workspace::menu_items(self))
+    }
+
+    fn close_replaced_menu(&mut self, before: Option<Vec<(String, String)>>) {
+        if before.is_some_and(|previous| previous != crate::workspace::menu_items(self)) {
+            self.editor = InputMode::Normal;
+            self.menu_selection = 0;
+        }
+    }
+
+    pub(crate) fn slot(&self, task: Option<&TaskRecord>, name: &str) -> Option<&ViewNode> {
+        let Some(task) = task else {
+            return self.draft_slots.get(name);
+        };
+        let (source, values) = self.slots.get(&task.id)?;
+        if !source.matches(task) {
+            return None;
+        }
+        values.get(name)
     }
 
     /// Prioritize the detail pane if the terminal can fit more than one batch.
     pub fn summary_query(&mut self, host_id: &str, visible: &[String]) -> Option<SummaryRead> {
+        if self.editor == InputMode::Composer
+            || (self.detail_open
+                && self.sessions.viewport == ViewportClass::Compact
+                && self
+                    .selected_task()
+                    .and_then(|task| task.host_id.as_ref())
+                    .is_none_or(|owner| owner.0 != host_id))
+        {
+            return None;
+        }
         let mut tasks: Vec<SessionSelection> = Vec::new();
         let mut sources = Vec::new();
         let mut observed = Vec::new();
@@ -324,13 +529,7 @@ impl TuiState {
             .iter()
             .filter(|_| self.editor == InputMode::Search)
             .map(|source| &source.task_id);
-        for id in self
-            .sessions
-            .selected_task_id
-            .iter()
-            .chain(visible)
-            .chain(prior)
-        {
+        for id in visible.iter().chain(prior) {
             if tasks.iter().any(|row| row.task_id == *id) {
                 continue;
             }
@@ -343,7 +542,7 @@ impl TuiState {
                     task_id: id.clone(),
                     session_id: task.session_id.as_ref().map(|id| id.0.clone()),
                 });
-                sources.push(SummarySource::capture(task));
+                sources.push(SessionSource::capture(task));
                 observed.push((task.state, task.updated_at_secs));
                 if tasks.len() == MAX_SESSION_SUMMARIES {
                     break;
@@ -374,7 +573,7 @@ impl TuiState {
         read: &SummaryRead,
         next: Option<SessionSummaries>,
     ) -> bool {
-        if read.generation != self.summary_generation {
+        if !read.is_current(self) {
             return false;
         }
         let Some(next) = next.filter(|rows| read.query.accepts(rows)) else {
@@ -458,6 +657,7 @@ impl TuiState {
         if self.sessions.viewport != viewport {
             self.sessions.viewport = viewport;
             self.present();
+            self.restrict_detail();
         }
     }
 
@@ -486,7 +686,7 @@ impl TuiState {
     }
 
     pub fn missing_icons(&self, area: ratatui::layout::Rect) -> Vec<String> {
-        if self.graphics_mode != GraphicsMode::KittyGraphics {
+        if !self.showing_sessions() || self.graphics_mode != GraphicsMode::KittyGraphics {
             return vec![];
         }
         crate::workspace::visible_icons(self, area)
@@ -520,25 +720,40 @@ impl TuiState {
         }
     }
 
-    pub(crate) fn select_session(&mut self, id: &str) {
-        self.browser.select_task_id(Some(id.to_owned()));
+    pub(crate) fn select_session(&mut self, host: &Option<vapor_proto::HostId>, id: &str) -> bool {
+        // A pointer event may arrive after its frame has been superseded.
+        let Some(row) = self
+            .sessions
+            .sections
+            .iter()
+            .flat_map(|s| &s.rows)
+            .find(|row| row.task.id == id && &row.task.host_id == host)
+        else {
+            return false;
+        };
+        self.browser.select_record(&row.task);
         self.present();
+        self.selected_task()
+            .is_some_and(|task| task.id == id && &task.host_id == host)
     }
 
     pub fn selected_task(&self) -> Option<&TaskRecord> {
-        self.tasks
+        self.sessions
+            .sections
             .iter()
-            .find(|task| Some(&task.id) == self.sessions.selected_task_id.as_ref())
+            .flat_map(|s| &s.rows)
+            .find(|row| row.selected)
+            .map(|row| &row.task)
     }
 
     pub fn accept_task(&mut self, task: TaskRecord) {
-        self.browser.select_task_id(Some(task.id.clone()));
+        self.browser.select_record(&task);
         self.tasks
             .retain(|row| row.id != task.id || row.host_id != task.host_id);
         self.tasks.push(task);
         self.editor = InputMode::Normal;
         self.draft.clear();
-        self.present();
+        self.tasks_changed();
     }
 
     /// Parse the bounded card profile once when a page arrives, outside the draw loop.
@@ -552,15 +767,35 @@ impl TuiState {
             }
         }
         let same = position(self.forum.as_ref()) == position(page.as_ref());
+        if let Some(ViewNode::SectionList { sections }) = &page {
+            let selected = match self.forum.as_ref() {
+                Some(ViewNode::ThreadView { thread_id, .. }) => Some(thread_id),
+                _ => self
+                    .forum_threads()
+                    .get(self.forum_selection)
+                    .map(|item| &item.id),
+            };
+            let threads = sections
+                .iter()
+                .find(|s| s.id == "threads")
+                .map_or(&[][..], |s| s.items.as_slice());
+            self.forum_selection = selected
+                .and_then(|id| threads.iter().position(|item| &item.id == id))
+                .unwrap_or_else(|| self.forum_selection.min(threads.len().saturating_sub(1)));
+            self.forum_thread = None;
+            self.forum_cursors.clear();
+        }
         let previous = self.forum_view.take();
         self.forum_view = match &page {
             Some(ViewNode::ThreadView {
+                thread_id,
                 title,
                 posts,
                 start,
                 next,
                 ..
             }) => {
+                self.forum_thread = Some(thread_id.clone());
                 let mut view = crate::forum_thread::ThreadView::new(
                     title,
                     posts,
@@ -588,20 +823,36 @@ impl TuiState {
         self.forum = page;
     }
 
+    /// The footer and reducer use the same set of actions for each host revision.
+    pub(crate) fn mission_controls(
+        &self,
+    ) -> &'static [(char, &'static str, vapor_proto::missions::MissionAction)] {
+        use vapor_proto::missions::{MissionAction, MissionStatus};
+        match self.missions.get(self.mission_selection).map(|m| &m.status) {
+            Some(MissionStatus::Active) => &[
+                ('p', "p pause", MissionAction::Pause),
+                ('w', "w wake", MissionAction::Wake),
+            ],
+            Some(MissionStatus::Paused) => &[('p', "p resume", MissionAction::Resume)],
+            _ => &[],
+        }
+    }
+
+    pub(crate) fn mission_links(&self) -> Vec<String> {
+        self.missions
+            .get(self.mission_selection)
+            .filter(|m| self.mission_detail && m.brief.instructions.contains("://"))
+            .map(|m| vapor_app_core::workflow_preview::links(&m.brief.instructions))
+            .unwrap_or_default()
+    }
+
     /// A refreshed Mission may withdraw or replace the brief that opened this overlay.
     pub fn recheck_mission_workflows(&mut self) {
         if self.workspace == WorkspaceTab::Missions
-            && self.workflows.as_ref().is_some_and(|opened| {
-                !self.mission_detail
-                    || !self
-                        .missions
-                        .get(self.mission_selection)
-                        .is_some_and(|mission| {
-                            opened.still_listed(&vapor_app_core::workflow_preview::links(
-                                &mission.brief.instructions,
-                            ))
-                        })
-            })
+            && self
+                .workflows
+                .as_ref()
+                .is_some_and(|opened| !opened.still_listed(&self.mission_links()))
         {
             self.workflows = None;
         }
@@ -671,6 +922,13 @@ impl TuiState {
             }
             return None;
         }
+        if self.workspace == WorkspaceTab::Sessions
+            && self.editor == InputMode::Normal
+            && modifiers.is_empty()
+            && self.detail_reader.key(key)
+        {
+            return None;
+        }
         if self.editor == InputMode::Normal
             && key == KeyCode::F(12)
             && modifiers.is_empty()
@@ -685,10 +943,7 @@ impl TuiState {
         {
             let links = match self.workspace {
                 WorkspaceTab::Forum => self.forum_view.as_ref().map(|v| v.workflow_links.clone()),
-                WorkspaceTab::Missions if self.mission_detail => self
-                    .missions
-                    .get(self.mission_selection)
-                    .map(|m| vapor_app_core::workflow_preview::links(&m.brief.instructions)),
+                WorkspaceTab::Missions if self.mission_detail => Some(self.mission_links()),
                 _ => None,
             };
             if let Some(links) = links
@@ -740,7 +995,6 @@ impl TuiState {
             && self.editor == InputMode::Normal
             && modifiers.is_empty()
         {
-            use vapor_proto::missions::{MissionAction, MissionStatus};
             match key {
                 KeyCode::Char('n') => return Some(TuiAction::SetupMission),
                 KeyCode::Char(']') if !self.mission_detail && self.mission_has_next => {
@@ -750,19 +1004,17 @@ impl TuiState {
                     return Some(TuiAction::PreviousMissions);
                 }
                 KeyCode::Char('r') => return Some(TuiAction::LoadMissions),
-                KeyCode::Char('p' | 'w') => {
+                KeyCode::Char(c @ ('p' | 'w')) => {
                     let mission = self.missions.get(self.mission_selection)?;
-                    let action = match (key, mission.status) {
-                        (KeyCode::Char('p'), MissionStatus::Active) => MissionAction::Pause,
-                        (KeyCode::Char('p'), MissionStatus::Paused) => MissionAction::Resume,
-                        (KeyCode::Char('w'), MissionStatus::Active) => MissionAction::Wake,
-                        _ => return None,
-                    };
+                    let (_, _, action) = self
+                        .mission_controls()
+                        .iter()
+                        .find(|(key, _, _)| *key == c)?;
                     return Some(TuiAction::MissionControl {
                         id: mission.id.clone(),
                         host: mission.host.clone(),
                         revision: mission.revision,
-                        action,
+                        action: action.clone(),
                     });
                 }
                 _ => {}
@@ -835,10 +1087,11 @@ impl TuiState {
                         {
                             Some("session.open") => {
                                 self.editor = InputMode::Normal;
-                                self.detail_open = true;
+                                self.open_session_detail();
                             }
                             Some("composer.open") => {
                                 self.editor = InputMode::Composer;
+                                self.clear_session_summaries();
                                 self.draft = self.voice_reopen();
                                 self.composer.reset(&self.draft);
                             }
@@ -886,6 +1139,8 @@ impl TuiState {
         }
         match intent {
             KeyIntent::SwitchTab(tab) => {
+                self.detail_reader.clear();
+                self.status_message = None;
                 self.workspace = tab;
                 self.workspace_page = None;
                 self.page_scroll.set(0);
@@ -897,8 +1152,11 @@ impl TuiState {
                 };
             }
             KeyIntent::OpenComposer | KeyIntent::OpenSearch => {
+                self.status_message = None;
                 self.workspace = WorkspaceTab::Sessions;
                 self.editor = if intent == KeyIntent::OpenSearch {
+                    self.detail_reader.clear();
+                    self.detail_open = false;
                     InputMode::Search
                 } else {
                     InputMode::Composer
@@ -906,6 +1164,7 @@ impl TuiState {
                 self.draft = if self.editor == InputMode::Search {
                     self.browser.query().to_string()
                 } else {
+                    self.clear_session_summaries();
                     self.voice_reopen()
                 };
                 self.composer.reset(&self.draft);
@@ -927,7 +1186,7 @@ impl TuiState {
                     } else if self.workspace == WorkspaceTab::Missions {
                         if self.mission_detail {
                             self.page_scroll
-                                .set(self.page_scroll.get().saturating_add_signed(delta as i16));
+                                .set(self.page_scroll.get().saturating_add_signed(delta));
                         } else {
                             self.mission_selection = self
                                 .mission_selection
@@ -937,7 +1196,7 @@ impl TuiState {
                     } else if self.workspace == WorkspaceTab::Plugins {
                         if self.workspace_page.is_some() {
                             self.page_scroll
-                                .set(self.page_scroll.get().saturating_add_signed(delta as i16));
+                                .set(self.page_scroll.get().saturating_add_signed(delta));
                         } else {
                             self.page_selection = self
                                 .page_selection
@@ -1010,13 +1269,23 @@ impl TuiState {
                 KeyIntent::Confirm | KeyIntent::CyclePane
                     if self.workspace == WorkspaceTab::Sessions =>
                 {
-                    self.detail_open = !self.detail_open
+                    self.detail_open = self.sessions.viewport == ViewportClass::Compact
+                        && !self.detail_open
+                        && self.sessions.selected_task_id.is_some();
+                    self.restrict_detail();
                 }
-                KeyIntent::Dismiss if self.detail_open => self.detail_open = false,
+                KeyIntent::Dismiss
+                    if self.workspace == WorkspaceTab::Sessions
+                        && self.sessions.viewport == ViewportClass::Compact
+                        && self.detail_open =>
+                {
+                    self.detail_open = false
+                }
                 KeyIntent::Dismiss
                     if self.workspace == WorkspaceTab::Sessions
                         && !self.browser.query().is_empty() =>
                 {
+                    self.detail_open = false;
                     self.browser.set_query("");
                     self.present();
                 }
@@ -1028,21 +1297,24 @@ impl TuiState {
                     self.editor = InputMode::ContextMenu
                 }
                 KeyIntent::ToggleGraphics => self.toggle_graphics(),
-                KeyIntent::Dismiss | KeyIntent::Quit => self.should_quit = true,
+                KeyIntent::Quit => self.should_quit = true,
                 _ => {}
             }
             return None;
         }
         match key {
             KeyCode::Char('j') | KeyCode::Down => {
+                self.status_message = None;
                 self.move_selection_down();
                 None
             }
             KeyCode::Char('k') | KeyCode::Up => {
+                self.status_message = None;
                 self.move_selection_up();
                 None
             }
             KeyCode::Tab => {
+                self.status_message = None;
                 self.active_pane = match self.active_pane {
                     ActivePane::Pool => ActivePane::Sessions,
                     ActivePane::Sessions => ActivePane::Pool,
@@ -1053,12 +1325,13 @@ impl TuiState {
                 self.status_message = Some("Probing pool usage...".to_string());
                 Some(TuiAction::ProbeNow)
             }
-            KeyCode::Char('r') => self.try_open_reset_url(),
+            // spec[impl ui.action.gesture]
+            KeyCode::Char('r') if self.active_pane == ActivePane::Pool => self.try_open_reset_url(),
             KeyCode::Char('g') => {
                 self.toggle_graphics();
                 None
             }
-            KeyCode::Char('q') | KeyCode::Esc => {
+            KeyCode::Char('q') => {
                 self.should_quit = true;
                 None
             }

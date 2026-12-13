@@ -28,11 +28,11 @@ impl Status {
         match self {
             Self::Applying => "Keep awake · applying",
             Self::NoSettingsFolder => "Keep awake · no settings folder",
-            Self::WorkerUnavailable => "Keep awake · unavailable until restart",
+            Self::WorkerUnavailable => "Keep awake · restart Vapor",
             Self::On => "Keep awake · On  [F12]",
             Self::Off => "Keep awake · Off  [F12]",
-            Self::Unavailable => "Keep awake · unavailable  [F12 turn off]",
-            Self::SettingsError { .. } => "Keep awake · check settings  [F12 retry]",
+            Self::Unavailable => "Keep awake failed · F12 off",
+            Self::SettingsError { .. } => "Keep awake error · F12 retry",
         }
     }
 
@@ -247,12 +247,16 @@ mod tests {
             .draw(|frame| crate::ui::draw_frame(frame, &state))
             .unwrap();
         let region = terminal.backend().buffer();
-        let line: String = (0..44).map(|x| region[(x, 12)].symbol()).collect();
-        assert!(line.contains("Keep awake · On"));
+        let row = (0..15)
+            .find(|&y| {
+                let line: String = (0..44).map(|x| region[(x, y)].symbol()).collect();
+                line.contains("Keep awake · On")
+            })
+            .expect("visible keep-awake control");
         let click = MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
             column: 5,
-            row: 12,
+            row,
             modifiers: KeyModifiers::NONE,
         };
         state.handle_mouse(click);
@@ -262,5 +266,40 @@ mod tests {
         state.editor = vapor_app_core::InputMode::Composer;
         state.handle_key(KeyCode::F(12));
         assert!(state.keep_awake_request.is_none());
+    }
+
+    #[test]
+    fn compact_footer_keeps_retry_and_disable_commands_readable() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut state = crate::TuiState::new(
+            Default::default(),
+            crate::GraphicsMode::UnicodeTruecolor,
+            "",
+            "",
+        );
+        let mut terminal = Terminal::new(TestBackend::new(30, 18)).unwrap();
+        for (status, hint) in [
+            (Status::Unavailable, "F12 off"),
+            (
+                Status::SettingsError {
+                    retry_enabled: true,
+                },
+                "F12 retry",
+            ),
+            (Status::WorkerUnavailable, "restart"),
+        ] {
+            state.keep_awake = Some(status);
+            terminal
+                .draw(|frame| crate::ui::draw_frame(frame, &state))
+                .unwrap();
+            let rendered = terminal
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect::<String>();
+            assert!(rendered.contains(hint), "{status:?} lost {hint}");
+        }
     }
 }

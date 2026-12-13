@@ -50,8 +50,8 @@
   "mission.replay": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "The pinned vlint 0.8.0 walk ran the documented mission-lifecycle command at eb003b0 against the debug binaries and staged Trail. The isolated run verified restart, pause, a Forum answer, and recovery from an overrun.",
-    "fingerprint": "21a3822685cfe8f473b790cb6bf9977f4785c5bace39a1efc6a9d239b92ff6eb"
+    "evidence": "The pinned vlint 0.9.0 walk ran scripts/test-mission-lifecycle.py target/debug with an isolated daemon, synthetic provider, and staged Trail. It verified restart, pause, a Forum answer, measured settlement, and recovery after an overrun.",
+    "fingerprint": "7a869e9c01f8929cc7828dfd6d47bc2cccb6e36cf5399ac29c123711d7c2f6f8"
   },
   "pro.monthly": {
     "assessment": "supported",
@@ -80,8 +80,8 @@
   "terminal.replay": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "vlint 0.8.0 replayed find-session with the documented test and produced the regular, compact, empty-search, and recovery SVGs. The full headless journey suite passed 18 tests and wrote 63 matching SVGs under the current and legacy output variables.",
-    "fingerprint": "c16f4ace6540176cacac6c9269abb6f1616a7410c2402159b0d9221fa1212fb2"
+    "evidence": "The pinned vlint 0.9.0 walk ran both terminal targets once for 16 journeys. The 110-column session list and 54-column detail, empty search, and recovery matched their assertions. All 109 SVGs matched the legacy RA_WALK_DIR output byte for byte.",
+    "fingerprint": "55ce8594daa52a5d6eb4a3212187453a3a4ab508dde93021b47a2c2286f34d48"
   },
   "update.interval": {
     "assessment": "supported",

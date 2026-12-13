@@ -14,8 +14,11 @@ pub(crate) enum WidgetId {
     MenuItem(usize),
     Tab(char),
     Pages,
-    Session(String),
+    Session(Option<vapor_proto::HostId>, String),
+    DetailBody,
+    DetailPage(KeyCode),
     Page(String, String),
+    NewPrompt,
     Back,
     KeepAwake,
     PageBody,
@@ -94,9 +97,19 @@ impl TuiState {
         }
         let target = target?;
         match (&target, event.kind) {
+            (WidgetId::DetailPage(key), _) if left => self.handle_key(*key),
+            (WidgetId::DetailBody, MouseEventKind::ScrollUp | MouseEventKind::ScrollDown) => {
+                self.detail_reader
+                    .wheel(if event.kind == MouseEventKind::ScrollDown {
+                        1
+                    } else {
+                        -1
+                    });
+                None
+            }
             (
                 WidgetId::Sessions
-                | WidgetId::Session(_)
+                | WidgetId::Session(..)
                 | WidgetId::Pages
                 | WidgetId::Page(..)
                 | WidgetId::PageBody,
@@ -104,19 +117,21 @@ impl TuiState {
             ) => self.handle_key(KeyCode::Up),
             (
                 WidgetId::Sessions
-                | WidgetId::Session(_)
+                | WidgetId::Session(..)
                 | WidgetId::Pages
                 | WidgetId::Page(..)
                 | WidgetId::PageBody,
                 MouseEventKind::ScrollDown,
             ) => self.handle_key(KeyCode::Down),
             (
-                WidgetId::Session(id),
+                WidgetId::Session(host, id),
                 MouseEventKind::Down(MouseButton::Left | MouseButton::Right),
             ) => {
-                self.select_session(id);
+                if !self.select_session(host, id) {
+                    return None;
+                }
                 if left {
-                    self.detail_open = true;
+                    self.open_session_detail();
                     None
                 } else {
                     self.handle_key(KeyCode::Char('.'))
@@ -130,7 +145,11 @@ impl TuiState {
                 self.handle_key(KeyCode::Enter)
             }
             (WidgetId::KeepAwake, _) if left => self.handle_key(KeyCode::F(12)),
-            (WidgetId::Back, _) if left => self.handle_key(KeyCode::Esc),
+            (WidgetId::NewPrompt, _) if left => self.handle_key(KeyCode::Char('n')),
+            (WidgetId::Back, _) if left => {
+                self.detail_reader.clear();
+                self.handle_key(KeyCode::Esc)
+            }
             (WidgetId::Tab(key), _) if left => self.handle_key(KeyCode::Char(*key)),
             _ => None,
         }

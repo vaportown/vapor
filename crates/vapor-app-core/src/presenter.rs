@@ -140,6 +140,7 @@ pub struct SessionPresentation {
 pub struct SessionBrowser {
     query: String,
     selected_task_id: Option<String>,
+    selected_host: Option<vapor_proto::HostId>,
 }
 
 impl SessionBrowser {
@@ -164,11 +165,25 @@ impl SessionBrowser {
 
     pub fn select_task_id(&mut self, id: Option<String>) {
         self.selected_task_id = id;
+        self.selected_host = None;
+    }
+
+    /// Session identifiers are unique only within the host that issued them.
+    pub fn select_record(&mut self, task: &TaskRecord) {
+        if !self.is_selected(task) {
+            self.selected_task_id = Some(task.id.clone());
+            self.selected_host.clone_from(&task.host_id);
+        }
+    }
+
+    #[must_use]
+    pub fn is_selected(&self, task: &TaskRecord) -> bool {
+        self.selected_task_id.as_ref() == Some(&task.id) && self.selected_host == task.host_id
     }
 
     /// Moves selection by `delta` (`+1` next, `-1` previous) in visual bucket display order.
     pub fn move_selection(&mut self, tasks: &[TaskRecord], delta: isize) -> Option<String> {
-        let view = self.clone().present(tasks, ViewportClass::Regular);
+        let view = self.present(tasks, ViewportClass::Regular);
         self.move_in_view(&view, delta)
     }
 
@@ -177,21 +192,19 @@ impl SessionBrowser {
         let ordered = view
             .sections
             .iter()
-            .flat_map(|s| s.rows.iter().map(|r| r.task.id.as_str()))
+            .flat_map(|s| s.rows.iter().map(|r| &r.task))
             .collect::<Vec<_>>();
         if ordered.is_empty() {
-            self.selected_task_id = None;
+            self.select_task_id(None);
             return None;
         }
-        let cur_idx = self
-            .selected_task_id
-            .as_ref()
-            .and_then(|id| ordered.iter().position(|x| *x == id))
+        let index = ordered
+            .iter()
+            .position(|t| self.is_selected(t))
             .unwrap_or(0);
-        let next_idx = (cur_idx as isize + delta).clamp(0, ordered.len() as isize - 1) as usize;
-        let chosen = ordered[next_idx].to_owned();
-        self.selected_task_id = Some(chosen.clone());
-        Some(chosen)
+        let next = index.saturating_add_signed(delta).min(ordered.len() - 1);
+        self.select_record(ordered[next]);
+        self.selected_task_id.clone()
     }
 
     /// Presents `tasks` grouped into `Needs you` / `Working` / `Ready` / `Recent`, keeping
@@ -250,19 +263,23 @@ impl SessionBrowser {
                 .then_with(|| a.id.cmp(&b.id))
         });
 
-        let flat_ids: Vec<&str> = buckets
-            .iter()
-            .flat_map(|b| b.iter().map(|t| t.id.as_str()))
-            .collect();
-
-        if flat_ids.is_empty() {
-            self.selected_task_id = None;
-        } else if !self
-            .selected_task_id
-            .as_deref()
-            .is_some_and(|sel| flat_ids.contains(&sel))
-        {
-            self.selected_task_id = Some(flat_ids[0].to_string());
+        let matching = buckets.iter().flatten().copied();
+        let total_matching = buckets.iter().map(Vec::len).sum();
+        let chosen = matching
+            .clone()
+            .find(|task| self.is_selected(task))
+            // The public SDK also accepts an unqualified ID. Resolve it to
+            // one displayed row, then keep the complete key through refresh.
+            .or_else(|| {
+                matching
+                    .clone()
+                    .find(|task| self.selected_task_id.as_ref() == Some(&task.id))
+            })
+            .or_else(|| matching.into_iter().next());
+        if let Some(task) = chosen {
+            self.select_record(task);
+        } else {
+            self.select_task_id(None);
         }
 
         let max_label = match viewport {
@@ -289,7 +306,7 @@ impl SessionBrowser {
                 .map(|task| {
                     let (icon_sha256, fallback_glyph, accent_hex) = extract_session_art(task);
                     PresentedSessionRow {
-                        selected: self.selected_task_id.as_deref() == Some(task.id.as_str()),
+                        selected: chosen.is_some_and(|selected| std::ptr::eq(selected, task)),
                         project_label: labels[task.project.as_str()].clone(),
                         task: task.clone(),
                         bucket: kind,
@@ -309,7 +326,7 @@ impl SessionBrowser {
         SessionPresentation {
             viewport,
             query: self.query.clone(),
-            total_matching: flat_ids.len(),
+            total_matching,
             selected_task_id: self.selected_task_id.clone(),
             sections,
         }
