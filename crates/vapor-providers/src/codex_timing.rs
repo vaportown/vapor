@@ -39,6 +39,7 @@ struct OpenTurn {
     started: u64,
     first: bool,
     model: Option<String>,
+    ambiguous_model: bool,
     messages: Option<Messages>,
 }
 
@@ -171,9 +172,9 @@ impl CodexTiming {
         }
         input.rewind()?;
         let mut header = Vec::new();
-        BufReader::new(&mut *input)
-            .take(512 * 1024)
-            .read_until(b'\n', &mut header)?;
+        // Rewinding can race the first write. Bound the header to the same
+        // snapshot as the records so start can never move beyond end.
+        BufReader::new(input.take(end.min(512 * 1024))).read_until(b'\n', &mut header)?;
         let meta = serde_json::from_slice::<serde_json::Value>(&header)
             .ok()
             .filter(|v| {
@@ -205,9 +206,7 @@ impl CodexTiming {
             start = end - MAX_BYTES;
             // Include the previous byte to recognize a record boundary.
             input.seek(SeekFrom::Start(start - 1))?;
-            let skipped = BufReader::new(&mut *input)
-                .take(MAX_BYTES + 1)
-                .skip_until(b'\n')?;
+            let skipped = BufReader::new(input.take(MAX_BYTES + 1)).skip_until(b'\n')?;
             start = (start - 1 + skipped as u64).min(end);
             if start == end {
                 // No full line. Keep looking for a newline before trusting
@@ -256,6 +255,7 @@ impl CodexTiming {
                     started,
                     first,
                     model: None,
+                    ambiguous_model: false,
                     messages: Some(Messages::default()),
                 });
             }
@@ -275,8 +275,21 @@ impl CodexTiming {
                 self.seen_turn = true;
                 if let Some(active) = self.turn.as_mut()
                     && p.turn_id == Some(&active.id)
+                    && !active.ambiguous_model
                 {
-                    active.model = p.model.filter(|s| identifier(s)).map(str::to_owned);
+                    // A later context cannot relabel the output that came
+                    // before it. Keep only the independent turn clock if
+                    // the model changes, even if it changes back.
+                    let reported = p.model.filter(|s| identifier(s));
+                    if reported.is_none()
+                        || active.model.is_some() && active.model.as_deref() != reported
+                    {
+                        active.ambiguous_model = true;
+                        active.model = None;
+                        active.messages = None;
+                    } else if active.model.is_none() {
+                        active.model = reported.map(str::to_owned);
+                    }
                 }
             }
             ("event_msg", Some("turn_aborted" | "task_aborted" | "error"))
@@ -359,6 +372,36 @@ mod tests {
     fn read(c: &mut CodexTiming, text: &str) -> Vec<TurnTiming> {
         c.sample(&mut Cursor::new(text.as_bytes()), "one", "/work", 10, 20)
             .unwrap()
+    }
+
+    // spec[verify health.sample.evidence]
+    #[test]
+    fn a_rollout_that_grows_during_rewind_waits_for_the_next_sample() {
+        use std::io::SeekFrom;
+        struct Growing(Cursor<Vec<u8>>);
+        impl Seek for Growing {
+            fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+                if pos == SeekFrom::Start(0) && self.0.get_ref().len() == 1 {
+                    self.0.get_mut().extend_from_slice(&HEADER.as_bytes()[1..]);
+                    self.0.get_mut().extend_from_slice(BEGIN.as_bytes());
+                    self.0.get_mut().extend_from_slice(END.as_bytes());
+                }
+                self.0.seek(pos)
+            }
+        }
+        impl Read for Growing {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.0.read(buf)
+            }
+        }
+        let mut input = Growing(Cursor::new(vec![HEADER.as_bytes()[0]]));
+        let mut reader = CodexTiming::default();
+        let mut sample = || reader.sample(&mut input, "one", "/work", 10, 20).unwrap();
+        assert!(sample().is_empty());
+        let complete = sample();
+        assert_eq!(complete.len(), 1);
+        assert!(complete[0].first_output_window.is_some());
+        assert!(sample().is_empty());
     }
 
     // spec[verify health.sample.evidence]
@@ -475,6 +518,29 @@ mod tests {
                 "started_at_ms":start,"completed_at_ms":end,"content_token_count":tokens}
         });
         format!("{value}\n")
+    }
+
+    // spec[verify health.inference.throughput]
+    #[test]
+    fn a_conflicting_model_invalidates_the_rate_without_erasing_turn_latency() {
+        let first = message("m1", 10400, 10700, 12);
+        let last = message("m2", 12000, 12500, 28);
+        let context = BEGIN.split_once('\n').unwrap().1;
+        let changed = context.replace("gpt-6.3-astra", "replacement");
+        for (extra, stable) in [
+            (context.to_owned(), true),
+            (changed.clone(), false),
+            (format!("{changed}{context}"), false),
+        ] {
+            let rows = read(
+                &mut CodexTiming::default(),
+                &format!("{HEADER}{BEGIN}{first}{extra}{last}{END}"),
+            );
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].first_token_ms, Some(213));
+            assert_eq!(rows[0].model.as_deref(), stable.then_some("gpt-6.3-astra"));
+            assert_eq!(rows[0].output.map(|m| m.tokens), stable.then_some(40));
+        }
     }
 
     fn output_for(events: &str) -> Option<MessageOutput> {

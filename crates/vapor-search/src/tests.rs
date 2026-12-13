@@ -827,12 +827,23 @@ fn a_search_never_seeds_and_catches_up_only_within_its_budget() {
         db.index_document(&format!("e{i}"), "post", "p", "Title", "relay words", false)
             .unwrap();
     }
-    let (seen, current) = handle.read(&db, READ_BUDGET, count).unwrap();
+    // Hold elapsed time fixed to exercise the step cap independently of OS
+    // scheduling. The next calls expire before and between batches.
+    let (seen, current) = handle.read_with_time(&db, || READ_BUDGET, count).unwrap();
     assert!(!current);
     assert_eq!(seen, 20 + (READ_STEPS * 2) as u64);
     // With no time left it applies nothing.
     let (unchanged, current) = handle.read(&db, Duration::ZERO, count).unwrap();
     assert_eq!((unchanged, current), (seen, false));
+    // Once the first batch has finished the same stop predicate can end a
+    // read before the step cap. Neither scheduling nor disk latency sets it.
+    handle.with_index(|index| {
+        let result = index
+            .sync(&db, Some(READ_BUDGET), READ_STEPS, None, false, &|| true)
+            .unwrap();
+        assert!(!result.current);
+        assert_eq!(count(index).unwrap(), seen + 2);
+    });
     // Writes after a search began are left for the next one.
     handle
         .refresh(&db, Duration::from_secs(5), &|| false)

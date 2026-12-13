@@ -98,6 +98,10 @@ impl Health {
         self.with(|state| state.observe(event, Instant::now()));
     }
 
+    pub(super) fn refresh_activity(&self, tracker: &crate::autopilot::StatusTracker) {
+        self.with(|session| session.refresh_activity(tracker, Instant::now()));
+    }
+
     pub(super) fn before_status(&self, input: u64) {
         // The next status may already belong to text typed after the handoff.
         self.with(|session| {
@@ -271,6 +275,19 @@ impl Session {
     fn activity(&mut self, next: Option<Activity>, now: Instant) {
         if let Some(sample) = self.work.transition(next, now) {
             self.send(sample, None, self.harness.as_deref(), self.model.as_deref());
+        }
+    }
+
+    // spec[impl health.session.work]
+    fn refresh_activity(&mut self, tracker: &crate::autopilot::StatusTracker, now: Instant) {
+        // A blank screen interrupts the interval. A redraw or a closed review
+        // can resume the same activity without a status event. Neither proves
+        // that a handoff succeeded.
+        if self.review.is_none() {
+            let activity = tracker
+                .working_detail()
+                .map(|a| Activity::observed(Some(a.label())));
+            self.activity(activity, now);
         }
     }
 
@@ -644,6 +661,123 @@ mod tests {
             work.transition(None, at(510)),
             Some(Sample::Work { unknown_ms: 10, .. })
         ));
+    }
+
+    fn observed_session(store: &vapor_store::local_health::Development) -> Session {
+        Session {
+            observer: store.observe("s".into()).unwrap(),
+            launch: None,
+            id: "s".into(),
+            mode: ReviewMode::Auto,
+            model: None,
+            harness: None,
+            work: Work::default(),
+            review: None,
+            sequence: 0,
+            pending: None,
+        }
+    }
+
+    // spec[verify health.session.work]
+    #[test]
+    fn a_reset_gap_is_not_work_even_if_the_next_frame_repeats_the_last_one() {
+        use crate::autopilot::{Pace, Status, StatusTracker};
+        use vapor_proto::{ProviderKind, SessionId};
+        use vapor_store::local_health::Development;
+
+        let start = Instant::now();
+        let at = |secs| start + Duration::from_secs(secs);
+        let directory = tempfile::tempdir().unwrap();
+        let store = Development::in_state(directory.path());
+        store.configure(true).unwrap();
+        let mut tracker = StatusTracker::new(SessionId("s".into()), start, Pace::default());
+        let mut session = observed_session(&store);
+        let command = Status::working().with_working_frame(
+            ProviderKind::Codex,
+            &["• Running cargo test".chars().collect()],
+        );
+        tracker.set_base(command.clone());
+        session.observe(&tracker.poll(start, 0, false).unwrap(), start);
+        tracker.forget_base();
+        assert!(tracker.poll(at(1), 1, false).is_none());
+        session.refresh_activity(&tracker, at(1));
+        tracker.set_base(command);
+        assert!(tracker.poll(at(8), 8, false).is_none());
+        session.refresh_activity(&tracker, at(8));
+        tracker.set_base(Status::idle());
+        session.observe(&tracker.poll(at(10), 10, false).unwrap(), at(10));
+        drop(session);
+        let work = store.report(Scope::default()).unwrap().current.work;
+        assert_eq!((work.tool_ms, work.model_ms, work.unknown_ms), (3000, 0, 0));
+    }
+
+    // spec[verify health.session.work]
+    #[test]
+    fn review_pauses_work_until_the_tracker_confirms_its_effective_status() {
+        use crate::autopilot::{Pace, Status, StatusTracker};
+        use vapor_proto::{AccountId, ApprovalActionKind, ApprovalRecord, ProviderKind, SessionId};
+        use vapor_store::local_health::Development;
+        let start = Instant::now();
+        let at = |secs| start + Duration::from_secs(secs);
+        let command = || {
+            Status::working().with_working_frame(
+                ProviderKind::Codex,
+                &["• Running cargo test".chars().collect()],
+            )
+        };
+        let approval = |state| {
+            PoolEvent::ApprovalUpdated(ApprovalRecord {
+                approval_id: "a".into(),
+                session_id: SessionId("s".into()),
+                provider: ProviderKind::Codex,
+                account_id: AccountId("c".into()),
+                kind: ApprovalActionKind::Command,
+                summary: String::new(),
+                client_reason: None,
+                cwd: String::new(),
+                state,
+                judge: None,
+                rationale: None,
+                requested_at_secs: 1,
+                decided_at_secs: None,
+            })
+        };
+        for (status_during_review, resume, expected_tool_ms) in [
+            (None, command(), 9000),
+            (Some(command()), command(), 8000),
+            (None, Status::idle(), 1000),
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let store = Development::in_state(directory.path());
+            store.configure(true).unwrap();
+            let mut tracker = StatusTracker::new(SessionId("s".into()), start, Pace::default());
+            let mut session = observed_session(&store);
+            if status_during_review.is_none() {
+                tracker.set_base(command());
+                session.observe(&tracker.poll(start, 0, false).unwrap(), start);
+            }
+            session.observe(&approval(ApprovalState::Reviewing), at(1));
+            if let Some(status) = status_during_review {
+                tracker.set_base(status);
+                session.observe(&tracker.poll(at(1), 1, true).unwrap(), at(1));
+            }
+            session.observe(&approval(ApprovalState::Approved), at(2));
+            tracker.set_base(resume);
+            if let Some(change) = tracker.poll(at(2), 2, false) {
+                session.observe(&change, at(2));
+            } else {
+                session.refresh_activity(&tracker, at(2));
+            }
+            assert!(tracker.poll(at(3), 3, false).is_none());
+            tracker.set_base(Status::idle());
+            if let Some(change) = tracker.poll(at(10), 10, false) {
+                session.observe(&change, at(10));
+            }
+            drop(session);
+            let work = store.report(Scope::default()).unwrap().current.work;
+            assert_eq!(work.tool_ms, expected_tool_ms);
+            assert_eq!((work.model_ms, work.unknown_ms), (0, 0));
+        }
     }
 
     #[test]

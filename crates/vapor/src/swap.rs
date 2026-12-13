@@ -2490,6 +2490,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             active.started,
             self.config.pace,
         );
+        let mut refresh_work = false;
         let mut tracker = StatusTracker::new(
             self.config.session_id.clone(),
             Instant::now(),
@@ -3147,6 +3148,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             // is not read: a request does not leave the screen while it is redrawn.
             while let Ok((approval_id, result)) = judged_rx.try_recv() {
                 if let Some(record) = approver.judged(&approval_id, result, now_secs()) {
+                    refresh_work |= record.state.is_final();
                     self.report_approval(
                         record,
                         &approver,
@@ -3226,6 +3228,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     });
                 }
                 for record in step.records {
+                    refresh_work |= record.state.is_final();
                     self.report_approval(
                         record,
                         &approver,
@@ -3241,8 +3244,12 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             let had_blocked_handoff = active.blocked_handoff.is_some();
             if std::mem::take(&mut active.screen_reset) {
                 tracker.forget_base();
+                self.health.refresh_activity(&tracker);
+                refresh_work = true;
             }
-            if let Some(status) = active.supervision_status(&view) {
+            let supervision = active.supervision_status(&view);
+            let fresh_status = supervision.is_some();
+            if let Some(status) = supervision {
                 if had_blocked_handoff {
                     if let Some(blocked) = &active.blocked_handoff {
                         // The forwarded bytes can contain a native Idle status even while the
@@ -3480,8 +3487,24 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             }
 
             if let Some(event) = tracker.poll(now, now_secs(), answering) {
+                refresh_work = false;
+                if self.health.enabled()
+                    && active.provider == ProviderKind::Codex
+                    && matches!(
+                        &event,
+                        PoolEvent::SessionStatus {
+                            activity: vapor_proto::SessionActivity::Idle,
+                            ..
+                        }
+                    )
+                {
+                    heartbeat.turn_completed();
+                }
                 self.health.before_status(router.input_generation());
                 self.emit_event(event);
+            } else if refresh_work && fresh_status {
+                refresh_work = false;
+                self.health.refresh_activity(&tracker);
             }
             if let Some(title) = titles
                 .take_due(now)
@@ -5209,6 +5232,7 @@ struct LeaseHeartbeat {
 struct HeartbeatState {
     source: Option<crate::trail::NativeSource>,
     conversation: Option<(LeaseToken, u32, String)>,
+    turn_completed: bool,
     token: Option<LeaseToken>,
     stop: bool,
 }
@@ -5259,6 +5283,7 @@ impl LeaseHeartbeat {
                 token: Some(token),
                 source,
                 conversation: None,
+                turn_completed: false,
                 stop: false,
             }),
             Condvar::new(),
@@ -5277,6 +5302,7 @@ impl LeaseHeartbeat {
                     if state.stop {
                         return;
                     }
+                    state.turn_completed = false;
                     let token = state.token;
                     let source = state.source.clone();
                     drop(state);
@@ -5313,14 +5339,37 @@ impl LeaseHeartbeat {
                     if relocked.token == token {
                         relocked.conversation = conversation;
                     }
-                    let Ok((next, _)) =
-                        wake.wait_timeout_while(relocked, Duration::from_secs(15), |s| {
-                            !s.stop && s.token == token
-                        })
-                    else {
-                        return;
-                    };
-                    state = next;
+                    // Short turns request one extra timing read between the
+                    // same periodic endpoints. Neither this wake nor its I/O
+                    // restarts the 15 s interval or the renewal clock.
+                    let deadline = Instant::now() + Duration::from_secs(15);
+                    loop {
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        let Ok((mut next, _)) = wake.wait_timeout_while(relocked, remaining, |s| {
+                            !s.stop && s.token == token && !s.turn_completed
+                        }) else {
+                            return;
+                        };
+                        if next.stop || next.token != token || Instant::now() >= deadline {
+                            state = next;
+                            break;
+                        }
+                        next.turn_completed = false;
+                        let source = next.source.clone();
+                        drop(next);
+                        if let (Some(tracker), Some(token), Some(source)) =
+                            (tracker.as_mut(), token, source)
+                        {
+                            tracker.sample_completed_turn(
+                                trail_client.as_ref(),
+                                token,
+                                &session,
+                                &source,
+                            );
+                        }
+                        let Ok(current) = lock.lock() else { return };
+                        relocked = current;
+                    }
                 }
             });
         }
@@ -5356,12 +5405,26 @@ impl LeaseHeartbeat {
         self.shared.0.lock().ok()?.conversation_for(active, pid)
     }
 
+    /// Coalesce idle notifications, leaving all provider I/O on the sampler.
+    fn turn_completed(&self) {
+        if let Ok(mut state) = self.shared.0.lock()
+            && !state.stop
+            && !state.turn_completed
+            && state.token.is_some()
+            && state.source.is_some()
+        {
+            state.turn_completed = true;
+            self.shared.1.notify_all();
+        }
+    }
+
     /// Renew `token` from now on (the lease changes on every account switch).
     fn follow(&self, token: Option<LeaseToken>, source: Option<crate::trail::NativeSource>) {
         if let Ok(mut state) = self.shared.0.lock() {
             state.token = token;
             state.source = source;
             state.conversation = None;
+            state.turn_completed = false;
             self.shared.1.notify_all();
         }
     }
@@ -5904,6 +5967,7 @@ mod tests {
             source: None,
             token: Some(LeaseToken(1)),
             conversation: Some((LeaseToken(1), 23, "verified".into())),
+            turn_completed: false,
             stop: false,
         };
         assert_eq!(
@@ -6440,7 +6504,14 @@ mod tests {
         let seen = Arc::clone(&states);
         let mut config = RunnerConfig::new(ProviderKind::Claude, dir.to_string_lossy().as_ref());
         config.cols = 200;
-        config.pace = Pace::default().faster(10);
+        // Shorten the pauses before input. The client confirms or exits on
+        // a pipe or PTY signal. Scheduling a subprocess to handle that signal
+        // must not itself turn a withdrawal into a review timeout.
+        let pace = Pace::default();
+        config.pace = Pace {
+            answer_grace: pace.answer_grace,
+            ..pace.faster(10)
+        };
         config.approvals.mode = crate::approvals::ApprovalMode::Auto;
         let result = PtySessionRunner::new(config, store)
             .with_spawn_customizer(move |_, mut spec| {

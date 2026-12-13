@@ -444,6 +444,31 @@ impl Tracker {
         self.native_conversation.take()
     }
 
+    /// A turn can finish between the periodic Trail observations. Reuse
+    /// their source and lease checks without moving a billing boundary or
+    /// changing the conversation the terminal can open.
+    // spec[impl health.sample.evidence]
+    pub fn sample_completed_turn<T: vapor_core::PoolTransport>(
+        &mut self,
+        transport: &T,
+        token: vapor_proto::LeaseToken,
+        session: &vapor_proto::SessionId,
+        source: &NativeSource,
+    ) {
+        let Some(timing) = self.timing.take() else {
+            return;
+        };
+        let mut probe = Self {
+            previous: None,
+            native_conversation: None,
+            first_payer: self.first_payer.clone(),
+            executable: None,
+            timing: Some(timing),
+        };
+        probe.sample(transport, token, session, source);
+        self.timing = probe.timing;
+    }
+
     /// Observe both ends. Nothing before the first sample, after a swap, or on a
     /// shared server whose transcript writer we cannot identify is assigned.
     pub fn sample<T: vapor_core::PoolTransport>(
@@ -928,10 +953,51 @@ mod tests {
             AtomicUsize::new(0),
         );
         tracker.sample(&transport, LeaseToken(1), &session, &source);
-        let linked = tracker.take_native_conversation();
+        assert_eq!(tracker.take_native_conversation(), None);
+        // A short turn can finish well before the next billing tick.
+        writeln!(
+            writer,
+            "{}",
+            serde_json::json!({"type":"event_msg","payload":{
+                "type":"task_started","turn_id":"quick","started_at":12
+            }})
+        )
+        .unwrap();
+        writeln!(
+            writer,
+            "{}",
+            serde_json::json!({"type":"event_msg","payload":{
+                "type":"task_complete","turn_id":"quick","started_at":12,
+                "completed_at":13,"duration_ms":1000,"time_to_first_token_ms":110
+            }})
+        )
+        .unwrap();
+        let count = || {
+            health
+                .report(Default::default())
+                .unwrap()
+                .current
+                .output
+                .first_token_ms
+                .count
+        };
+        assert_eq!(count(), 0);
+        // An idle update cannot consume a pending conversation notification,
+        // advance paid metering, or require a Trail install.
+        tracker.native_conversation = Some("pending".into());
+        tracker.sample_completed_turn(&transport, LeaseToken(1), &session, &source);
+        assert_eq!(count(), 1);
+        assert_eq!(
+            tracker.take_native_conversation().as_deref(),
+            Some("pending")
+        );
+        assert!(tracker.previous.is_none());
+        tracker.sample_completed_turn(&transport, LeaseToken(1), &session, &source);
+        assert_eq!(count(), 1);
         health.configure(false).unwrap();
+        tracker.sample_completed_turn(&transport, LeaseToken(1), &session, &source);
         tracker.sample(&transport, LeaseToken(1), &session, &source);
-        assert_eq!((linked, transport.1.load(Ordering::Relaxed)), (None, 1));
+        assert_eq!(transport.1.load(Ordering::Relaxed), 3);
     }
 
     #[test]

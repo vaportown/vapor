@@ -1504,10 +1504,11 @@ impl VaporClient {
             .endpoint
             .as_ref()
             .ok_or_else(|| "vapord daemon not configured".to_string())?;
-        let submission = ep
-            .is_local()
-            .then(crate::health::Submission::begin)
-            .flatten();
+        let submission = if ep.is_local() {
+            crate::health::Submission::begin().await
+        } else {
+            None
+        };
         let body = serde_json::to_vec(req)
             .map_err(|e| format!("failed to serialize dispatch request: {e}"))?;
         let resp = self
@@ -1528,7 +1529,7 @@ impl VaporClient {
         let receipt: DispatchResponse = serde_json::from_slice(&resp.body)
             .map_err(|e| format!("invalid dispatch JSON from vapord: {e}"))?;
         if let Some(submission) = submission {
-            submission.confirmed(&receipt.task.id);
+            submission.confirmed(&receipt.task.id).await;
         }
         Ok(receipt)
     }
@@ -3005,7 +3006,7 @@ pub(crate) async fn dispatch_with_route(
     {
         None
     } else {
-        crate::health::Submission::begin()
+        crate::health::Submission::begin().await
     };
     let (endpoint, token) = match local_dispatch_endpoint(true) {
         Ok(local) => local,
@@ -3063,7 +3064,7 @@ pub(crate) async fn dispatch_with_route(
     }
     let receipt = decode_dispatch_receipt(request, &response.body)?;
     if let Some(submission) = submission {
-        submission.confirmed(&receipt.task.id);
+        submission.confirmed(&receipt.task.id).await;
     }
     if as_json {
         println!(

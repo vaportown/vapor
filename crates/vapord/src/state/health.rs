@@ -30,6 +30,10 @@ impl DaemonState {
     pub(crate) fn development_permit(&self) -> Option<Permit> {
         self.inner.runtime.health.local.get()?.permit()
     }
+
+    pub(crate) async fn begin_observation(&self) -> Option<Permit> {
+        self.inner.runtime.health.permit().await
+    }
 }
 
 #[derive(Clone)]
@@ -100,7 +104,12 @@ pub(super) struct Dispatch<'a> {
 }
 
 impl Health {
-    pub(super) fn dispatch(&self, mission: Option<&str>, start: bool) -> Dispatch<'_> {
+    async fn permit(&self) -> Option<Permit> {
+        let local = self.local.get()?.clone();
+        crate::blocking::run(move || local.permit()).await.ok()?
+    }
+
+    pub(super) async fn dispatch(&self, mission: Option<&str>, start: bool) -> Dispatch<'_> {
         let arrival = Instant::now();
         // The local client reports wall seconds. Keep measuring every
         // stage on the monotonic clock even if wall time is unavailable.
@@ -108,11 +117,7 @@ impl Health {
             .duration_since(std::time::UNIX_EPOCH)
             .ok()
             .and_then(|time| u64::try_from(time.as_millis()).ok());
-        let permit = if start {
-            self.local.get().and_then(Development::permit)
-        } else {
-            None
-        };
+        let permit = if start { self.permit().await } else { None };
         Dispatch {
             health: self,
             flight: permit.map(|permit| Flight {
@@ -200,30 +205,63 @@ impl Dispatch<'_> {
         }
     }
 
-    pub(super) fn lost_confirmation(&mut self) {
+    /// Legacy Rex can time out after opening a pane or return a successful
+    /// response without its ID. Neither answer supplies a pane timestamp.
+    // spec[impl health.delivery.outcomes]
+    pub(super) fn rex_reply(
+        &mut self,
+        reply: &Result<crate::RexSpawnResult, String>,
+        plan: &vapor_core::RoutePlan,
+        needs_claim: bool,
+    ) {
+        if self.flight.is_none() {
+            return;
+        }
+        match reply {
+            Ok(pane) if pane.confirms(plan) => self.pane(),
+            Ok(_) => self.lost_confirmation(),
+            Err(error) if needs_claim || crate::rex_client::rex_no_answer_error(error) => {
+                self.lost_confirmation();
+            }
+            Err(_) => {}
+        }
+    }
+
+    fn lost_confirmation(&mut self) {
         self.lost = true;
     }
 
-    pub(super) fn pane(&mut self) {
+    fn pane(&mut self) {
         if let Some(flight) = &mut self.flight {
             flight.pane = Some(Instant::now());
         }
     }
 
-    pub(super) fn returned(mut self, error: Option<&DispatchError>) {
+    pub(super) async fn returned(mut self, error: Option<&DispatchError>) {
         let outcome = match error {
             Some(DispatchError::BadRequest(_)) => DispatchOutcome::Rejected,
-            Some(DispatchError::Failed(_)) if self.lost => DispatchOutcome::Unconfirmed,
+            // A failure to persist the pane or permit registration can race
+            // wrapper startup. Keep following until the wrapper reports.
+            Some(DispatchError::Failed(_))
+                if self.lost || self.flight.as_ref().is_some_and(|f| f.pane.is_some()) =>
+            {
+                DispatchOutcome::Unconfirmed
+            }
             Some(DispatchError::Failed(_)) => DispatchOutcome::Failed,
             None => DispatchOutcome::Unconfirmed,
         };
-        self.finish(outcome);
+        if let Some(save) = self.finish(outcome) {
+            // The local client can annotate this operation as soon as it
+            // receives the response. Keep that ordering off the async thread.
+            let _ = crate::blocking::run(save).await;
+        }
     }
 
-    fn finish(&mut self, outcome: DispatchOutcome) {
-        let Some(mut flight) = self.flight.take() else {
-            return;
-        };
+    fn finish(
+        &mut self,
+        outcome: DispatchOutcome,
+    ) -> Option<impl FnOnce() + Send + 'static + use<>> {
+        let mut flight = self.flight.take()?;
         if let Some(task) = &self.task
             && let Ok(mut pending) = self.health.pending.lock()
             && let Some(entry) = pending.get_mut(task)
@@ -236,13 +274,17 @@ impl Dispatch<'_> {
                 pending.remove(task);
             }
         }
-        flight.save(self.task.as_deref(), outcome, Instant::now());
+        let task = self.task.take();
+        let now = Instant::now();
+        Some(move || flight.save(task.as_deref(), outcome, now))
     }
 }
 
 impl Drop for Dispatch<'_> {
     fn drop(&mut self) {
-        self.finish(DispatchOutcome::Unconfirmed);
+        if let Some(save) = self.finish(DispatchOutcome::Unconfirmed) {
+            crate::blocking::on_drop(save);
+        }
     }
 }
 
@@ -264,7 +306,7 @@ mod tests {
             let health = Health::default();
             let local = Development::in_state(&root);
             local.configure(true).unwrap();
-            health.local.set(local).unwrap();
+            assert!(health.local.set(local).is_ok());
             Self(root, health)
         }
         fn current(&self) -> vapor_store::local_health::Window {
@@ -284,12 +326,12 @@ mod tests {
         }
     }
 
-    #[test]
-    fn wrapper_can_win_the_race_with_rex_and_a_lookup_never_double_counts() {
+    #[tokio::test]
+    async fn wrapper_can_win_the_race_with_rex_and_a_lookup_never_double_counts() {
         let fixture = Fixture::new();
         let health = &fixture.1;
         for (task, early) in [("early", true), ("late", false)] {
-            let mut dispatch = health.dispatch(None, true);
+            let mut dispatch = health.dispatch(None, true).await;
             dispatch.spawning(task);
             let attach = || {
                 health.complete(
@@ -305,16 +347,16 @@ mod tests {
                 attach();
             }
             dispatch.pane();
-            dispatch.returned(None);
+            dispatch.returned(None).await;
             if !early {
                 attach();
             }
             attach();
         }
-        let mut replay = health.dispatch(None, true);
+        let mut replay = health.dispatch(None, true).await;
         replay.replay();
-        replay.returned(None);
-        health.dispatch(None, false).returned(None);
+        replay.returned(None).await;
+        health.dispatch(None, false).await.returned(None).await;
         let current = fixture.current();
         assert_eq!(current.observations, 2);
         assert_eq!(current.dispatches.attached, 2);
@@ -323,22 +365,55 @@ mod tests {
         assert_eq!(current.dispatches.pane_ms.count, 2);
     }
 
-    #[test]
-    fn refusal_lost_receipt_and_confirmed_launch_failure_have_different_denominators() {
+    // spec[verify health.sample.evidence]
+    #[tokio::test]
+    async fn after_rex_opens_a_pane_a_bookkeeping_error_does_not_prove_launch_failure() {
+        let fixture = Fixture::new();
+        let health = &fixture.1;
+        for task in ["started", "failed"] {
+            let mut dispatch = health.dispatch(None, true).await;
+            dispatch.spawning(task);
+            dispatch.pane();
+            dispatch
+                .returned(Some(&DispatchError::Failed("saving pane".into())))
+                .await;
+        }
+        assert_eq!(fixture.current().dispatches.unconfirmed, 2);
+        health.complete(
+            "started",
+            Some(Attachment {
+                at: Instant::now(),
+                session: "local".into(),
+                harness: None,
+            }),
+        );
+        health.failed("failed");
+        let current = fixture.current();
+        assert_eq!(current.observations, 2);
+        let d = current.dispatches;
+        assert_eq!((d.attached, d.failed, d.unconfirmed), (1, 1, 0));
+        assert_eq!(d.pane_ms.count, 2);
+    }
+
+    #[tokio::test]
+    async fn refusal_lost_receipt_and_confirmed_launch_failure_have_different_denominators() {
         let fixture = Fixture::new();
         let health = &fixture.1;
         health
             .dispatch(None, true)
-            .returned(Some(&DispatchError::BadRequest("invalid".into())));
+            .await
+            .returned(Some(&DispatchError::BadRequest("invalid".into())))
+            .await;
         for task in ["unknown", "failed"] {
-            let mut dispatch = health.dispatch(None, true);
+            let mut dispatch = health.dispatch(None, true).await;
             dispatch.spawning(task);
-            dispatch.returned(None);
+            dispatch.returned(None).await;
         }
-        let mut lost = health.dispatch(None, true);
+        let mut lost = health.dispatch(None, true).await;
         lost.spawning("lost");
         lost.lost_confirmation();
-        lost.returned(Some(&DispatchError::Failed("no receipt".into())));
+        lost.returned(Some(&DispatchError::Failed("no receipt".into())))
+            .await;
         assert_eq!(fixture.current().dispatches.unconfirmed, 3);
         health.complete(
             "lost",

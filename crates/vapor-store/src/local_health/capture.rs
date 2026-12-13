@@ -8,6 +8,7 @@ use super::{
 use crate::sqlite_ffi::{SqlVal, SqliteConn};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use vapor_os::private_file;
 
@@ -77,9 +78,17 @@ pub(super) fn now() -> u64 {
         .as_secs()
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Development {
     pub(super) directory: PathBuf,
+    // Reuse one reader for simultaneous starts in a host. Closing SQLite's
+    // last connection can interrupt an overlapping open during WAL cleanup.
+    // This lock never guards an observation write or a report.
+    reader: Arc<Mutex<Option<SqliteConn>>>,
+    // Independent jobs in this process finish together. Serialize their
+    // completions here so they cannot contend on SQLite's zero-timeout
+    // write lock. Session PTY delivery uses its own nonblocking queue.
+    writes: Arc<Mutex<()>>,
 }
 
 impl Development {
@@ -90,6 +99,8 @@ impl Development {
     pub fn in_state(state: &Path) -> Self {
         Self {
             directory: state.join("health"),
+            reader: Arc::default(),
+            writes: Arc::default(),
         }
     }
 
@@ -171,8 +182,28 @@ impl Development {
     /// A permit belongs to one opt-in interval. Delayed completions from
     /// before an opt-out cannot enter the next interval.
     pub fn permit(&self) -> Option<Permit> {
+        let mut reader = self.reader.lock().ok()?;
+        if let Some(db) = reader.as_ref() {
+            // Check consent on every operation, including opt-out and
+            // re-enrollment from a different client on this installation.
+            if self.check_private().is_ok()
+                && let Ok(rows) = db.query_cached(
+                    "SELECT generation FROM development WHERE id=1 AND enabled=1",
+                    &[],
+                )
+                && let Some(row) = rows.first()
+            {
+                return Some(Permit {
+                    health: self.clone(),
+                    generation: row.get_blob(0),
+                });
+            }
+            *reader = None;
+        }
         let writer = self.writer().ok()??;
-        Some(writer.permit(self))
+        let permit = writer.permit(self);
+        *reader = Some(writer.db);
+        Some(permit)
     }
 
     pub fn report(&self, scope: Scope<'_>) -> Result<Report, String> {
@@ -467,6 +498,11 @@ impl Permit {
         self.writer().is_some()
     }
 
+    fn completion(&self) -> Option<(std::sync::MutexGuard<'_, ()>, Writer)> {
+        let serial = self.health.writes.lock().ok()?;
+        Some((serial, self.writer()?))
+    }
+
     fn writer(&self) -> Option<Writer> {
         self.health
             .writer()
@@ -475,7 +511,7 @@ impl Permit {
     }
 
     pub fn record(&self, scope: Scope<'_>, sample: Sample, operation: Option<&str>) {
-        if let Some(writer) = self.writer() {
+        if let Some((_serial, writer)) = self.completion() {
             let _ = writer.append(scope, &sample, operation, &build(), now());
         }
     }
@@ -484,7 +520,7 @@ impl Permit {
     /// the local host saved the dispatch. Annotate that same observation.
     /// A lookup, a different build, or an inactive permit cannot create one.
     pub fn record_submission(&self, task: &str, submitted: u64) {
-        if let Some(writer) = self.writer() {
+        if let Some((_serial, writer)) = self.completion() {
             let _ = writer.db.execute(
                 "UPDATE samples SET submitted=?1 WHERE build=?2 AND operation=?3 AND submitted IS NULL
                  AND EXISTS (SELECT 1 FROM development WHERE enabled=1 AND generation=?4)",
@@ -506,7 +542,7 @@ impl Permit {
             api_ms: None,
             output_tokens: None,
         };
-        if let Some(writer) = self.writer() {
+        if let Some((_serial, writer)) = self.completion() {
             let _ = writer.append_linked(
                 scope,
                 &sample,
@@ -521,7 +557,7 @@ impl Permit {
     /// A claimed run ID belongs to one Mission. An ID prefix or a cached
     /// task alone cannot establish that relationship.
     pub fn admitted_run(&self, session: &str, mission: &str) {
-        if let Some(writer) = self.writer() {
+        if let Some((_serial, writer)) = self.completion() {
             let _ = writer.join(session, mission, now());
         }
     }

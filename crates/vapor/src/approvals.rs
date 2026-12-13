@@ -553,13 +553,19 @@ impl Approver {
         self.mode
     }
 
-    fn leave_to_person(&mut self, reason: &str, now_secs: u64) -> Option<ApprovalRecord> {
+    fn leave_to_person(
+        &mut self,
+        cause: ReviewCause,
+        reason: &str,
+        now_secs: u64,
+    ) -> Option<ApprovalRecord> {
         let pending = self.current.as_mut()?;
         if !matches!(pending.phase, Phase::Judging | Phase::Approving) {
             return None;
         }
         pending.phase = Phase::Escalated;
         pending.confirmation = Confirmation::NotOffered;
+        pending.cause = Some(cause);
         pending.record = settled(
             pending.record.clone(),
             ApprovalState::Escalated,
@@ -686,6 +692,7 @@ impl Approver {
         if input.current != first {
             pending.person_took_over(now);
         } else if let Some(record) = self.leave_to_person(
+            ReviewCause::PersonTookOver,
             "You used the previous menu. Choose an answer in the terminal.",
             now_secs,
         ) {
@@ -857,6 +864,7 @@ impl Approver {
                 pending.reading_since = now;
             } else if matches!(pending.phase, Phase::Judging | Phase::Approving) {
                 if let Some(record) = self.leave_to_person(
+                    ReviewCause::Unreadable,
                     "The request or approving choice changed. Choose an answer in the terminal.",
                     now_secs,
                 ) {
@@ -1000,7 +1008,11 @@ impl Approver {
         // spec[impl approval-request.judge.unavailable]
         // A queued verdict can arrive before the next screen observation.
         if now.saturating_duration_since(pending.first_seen) >= self.judge_deadline {
-            return self.leave_to_person("The judge missed its deadline.", now_secs);
+            return self.leave_to_person(
+                ReviewCause::JudgeTimeout,
+                "The judge missed its deadline.",
+                now_secs,
+            );
         }
         let mut record = pending.record.clone();
         match result {
@@ -1653,6 +1665,10 @@ mod tests {
                 }
                 let changed = rig.at(420, Some(&wrapped), None);
                 assert!(changed.judge.is_none() && changed.keys.is_none());
+                assert_eq!(
+                    rig.approver.review_cause(&id),
+                    Some(ReviewCause::Unreadable)
+                );
                 if during_review {
                     let approval = Verdict::Approve {
                         rationale: "Tests.".into(),
@@ -1772,6 +1788,10 @@ mod tests {
         let late = rig.approver.judged(&id, Ok((verdict, judge())), 1_010);
         assert!(rig.at(10_000, Some(&r), None).keys.is_none());
         assert_eq!(late.unwrap().state, ApprovalState::Escalated);
+        assert_eq!(
+            rig.approver.review_cause(&id),
+            Some(ReviewCause::JudgeTimeout)
+        );
         assert!(rig.approver.waiting_on_person().is_some());
     }
 
@@ -2157,7 +2177,13 @@ mod tests {
                     );
                     if ms == 100 {
                         assert_eq!(step.records[0].state, ApprovalState::Answered);
-                        assert_eq!(step.records.last().unwrap().state, ApprovalState::Escalated);
+                        let record = step.records.last().unwrap();
+                        assert_eq!(record.state, ApprovalState::Escalated);
+                        let cause = match mode {
+                            ApprovalMode::Off => ReviewCause::Disabled,
+                            _ => ReviewCause::PersonTookOver,
+                        };
+                        assert_eq!(rig.approver.review_cause(&record.approval_id), Some(cause));
                         assert!(rig.approver.waiting_on_person().is_some());
                     }
                     if ms >= 100 {

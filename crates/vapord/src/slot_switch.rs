@@ -69,33 +69,49 @@ struct AccountChange<'a> {
     start: std::time::Instant,
     authentication: Option<std::time::Instant>,
     verification: Option<std::time::Instant>,
+    authenticated_at: Option<std::time::Instant>,
+    observed_at: Option<std::time::Instant>,
 }
 
-impl Drop for AccountChange<'_> {
-    fn drop(&mut self) {
-        use vapor_store::local_health::{Sample, Scope};
-        let Some(permit) = &self.permit else { return };
-        let end = std::time::Instant::now();
+impl AccountChange<'_> {
+    fn sample(&self, end: std::time::Instant) -> vapor_store::local_health::Sample {
+        use vapor_store::local_health::Sample;
         let ms = |a: std::time::Instant, b: std::time::Instant| {
             u64::try_from(b.saturating_duration_since(a).as_millis()).unwrap_or(u64::MAX)
         };
-        let sample = Sample::AccountChange {
+        Sample::AccountChange {
             outcome: self.outcome,
             elapsed_ms: ms(self.start, end),
             check_ms: Some(ms(self.start, self.authentication.unwrap_or(end))),
             authentication_ms: self
                 .authentication
-                .map(|a| ms(a, self.verification.unwrap_or(end))),
-            verification_ms: self.verification.map(|a| ms(a, end)),
+                .map(|a| ms(a, self.authenticated_at.unwrap_or(end))),
+            verification_ms: self
+                .verification
+                .map(|a| ms(a, self.observed_at.unwrap_or(end))),
+        }
+    }
+}
+
+impl Drop for AccountChange<'_> {
+    fn drop(&mut self) {
+        use vapor_store::local_health::Scope;
+        let Some(permit) = self.permit.take() else {
+            return;
         };
-        permit.record(
-            Scope {
-                harness: Some(self.target),
-                ..Scope::default()
-            },
-            sample,
-            None,
-        );
+        let end = std::time::Instant::now();
+        let sample = self.sample(end);
+        let target = self.target.to_owned();
+        crate::blocking::on_drop(move || {
+            permit.record(
+                Scope {
+                    harness: Some(&target),
+                    ..Scope::default()
+                },
+                sample,
+                None,
+            )
+        });
     }
 }
 
@@ -452,11 +468,13 @@ impl DaemonState {
         use vapor_store::local_health::AccountOutcome;
         let mut change = AccountChange {
             target: &target_id.0,
-            permit: self.development_permit(),
+            permit: self.begin_observation().await,
             outcome: AccountOutcome::Refused,
             start: std::time::Instant::now(),
             authentication: None,
             verification: None,
+            authenticated_at: None,
+            observed_at: None,
         };
         let now = Self::now_secs();
         let snapshot = self.snapshot().await;
@@ -654,6 +672,7 @@ impl DaemonState {
         .await
         .map_err(|err| format!("slot switch worker failed: {err}"));
 
+        change.authenticated_at = Some(std::time::Instant::now());
         let failure_and_signed_out = match switch_outcome {
             Ok(Ok(())) => None,
             Ok(Err((failure, signed_out))) => Some((failure, signed_out)),
@@ -747,6 +766,7 @@ impl DaemonState {
         // Verify the active slot identity matches the target email.
         change.verification = Some(std::time::Instant::now());
         let observed = (observe_email)().await;
+        change.observed_at = Some(std::time::Instant::now());
         if observed.as_deref() != Some(expected_email.as_str()) {
             change.outcome = if observed.is_some() {
                 AccountOutcome::WrongAccount
@@ -885,6 +905,48 @@ mod tests {
     use vapor_proto::{
         AcquireLeaseRequest, BasisPoints, HostId, ModelTier, QuotaWindow, SessionId, UsageSnapshot,
     };
+
+    // spec[verify health.sample.evidence]
+    #[test]
+    fn switching_stages_stop_at_the_driver_and_probe_replies() {
+        use vapor_store::local_health::{AccountOutcome, Sample};
+        let start = std::time::Instant::now();
+        let at = |n| start + std::time::Duration::from_millis(n);
+        let mut attempt = AccountChange {
+            target: "fixture",
+            permit: None,
+            start,
+            outcome: AccountOutcome::Failed,
+            authentication: Some(at(10)),
+            authenticated_at: Some(at(43)),
+            verification: None,
+            observed_at: None,
+        };
+        // Restoring the ledger and notifying the owner are part of the total.
+        assert_eq!(
+            attempt.sample(at(150)),
+            Sample::AccountChange {
+                outcome: AccountOutcome::Failed,
+                elapsed_ms: 150,
+                check_ms: Some(10),
+                authentication_ms: Some(33),
+                verification_ms: None,
+            }
+        );
+        attempt.outcome = AccountOutcome::Verified;
+        attempt.verification = Some(at(45));
+        attempt.observed_at = Some(at(54));
+        assert_eq!(
+            attempt.sample(at(110)),
+            Sample::AccountChange {
+                outcome: AccountOutcome::Verified,
+                elapsed_ms: 110,
+                check_ms: Some(10),
+                authentication_ms: Some(33),
+                verification_ms: Some(9),
+            }
+        );
+    }
 
     struct FakeDriver {
         sign_outs: AtomicUsize,

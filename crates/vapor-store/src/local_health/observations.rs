@@ -127,7 +127,9 @@ pub struct Interval {
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+// Keep the tag outside the payload. Decoding up to a full observation
+// window can go directly into each variant without a generic value tree.
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Sample {
     AccountChange {
         outcome: AccountOutcome,

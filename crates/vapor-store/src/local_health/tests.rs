@@ -26,6 +26,47 @@ impl Drop for Fixture {
     }
 }
 
+// spec[verify health.measurement.content]
+#[test]
+fn sample_tag_precedes_the_numbers_and_unknown_content_is_rejected() {
+    let sample = Sample::Generation {
+        output_tokens: 17,
+        generation_ms: 920,
+    };
+    let encoded = serde_json::to_string(&sample).unwrap();
+    assert_eq!(
+        encoded,
+        r#"{"generation":{"output_tokens":17,"generation_ms":920}}"#
+    );
+    assert_eq!(serde_json::from_str::<Sample>(&encoded).unwrap(), sample);
+    for invalid in [
+        r#"{"generation":{"output_tokens":17,"generation_ms":920,"reply":"private"}}"#,
+        r#"{"generation":{"output_tokens":17,"generation_ms":920},"unknown":{"value":0}}"#,
+        r#"{"unknown":{}}"#,
+    ] {
+        assert!(serde_json::from_str::<Sample>(invalid).is_err());
+    }
+}
+
+// spec[verify health.sample.evidence]
+#[test]
+fn simultaneous_completions_from_one_host_keep_each_result() {
+    let fixture = Fixture::new();
+    let host = fixture.health();
+    host.configure(true).unwrap();
+    let permit = host.permit().unwrap();
+    let start = std::sync::Barrier::new(8);
+    std::thread::scope(|threads| {
+        for _ in 0..8 {
+            threads.spawn(|| {
+                start.wait();
+                permit.record(context(), switch(SwitchOutcome::Continued, 21), None);
+            });
+        }
+    });
+    assert_eq!(host.report(context()).unwrap().current.observations, 8);
+}
+
 fn context() -> Scope<'static> {
     Scope {
         session: Some("personal-session"),
@@ -269,6 +310,36 @@ fn percentiles_and_rates_use_only_matching_evidence_and_merge_counts() {
     assert_eq!(report.fuel.coverage.percent, Some(80.0));
     assert_eq!(report.dispatches.first_model_output_lower_ms.p95, None);
     assert_eq!(report.approvals.autonomy.percent, None);
+}
+
+// spec[verify health.sample.evidence]
+#[test]
+fn concurrent_starts_share_one_opt_in_without_losing_a_permit_on_last_close() {
+    let fixture = Fixture::new();
+    let health = fixture.health();
+    health.configure(true).unwrap();
+    let start = std::sync::Barrier::new(4);
+    let permits = std::thread::scope(|scope| {
+        let jobs: Vec<_> = (0..4)
+            .map(|_| {
+                scope.spawn(|| {
+                    start.wait();
+                    (0..4).filter_map(|_| health.permit()).collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        jobs.into_iter()
+            .flat_map(|job| job.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(permits.len(), 16);
+    // A different process changes the generation while the reader stays alive.
+    let installer = fixture.health();
+    installer.configure(false).unwrap();
+    assert!(health.permit().is_none());
+    installer.configure(true).unwrap();
+    assert!(health.permit().unwrap().active());
+    assert!(permits.iter().all(|p| !p.active()));
 }
 
 #[test]
@@ -826,6 +897,32 @@ fn attached(arrival: u64) -> Sample {
         wrapper_ms: Some(280),
         first_model_output_ms: None,
     }
+}
+
+// spec[verify health.sample.evidence]
+#[test]
+fn a_late_unconfirmed_response_cannot_erase_a_wrapper_attachment() {
+    let fixture = Fixture::new();
+    let host = fixture.health();
+    host.configure(true).unwrap();
+    let permit = host.permit().unwrap();
+    let mut early = attached(1000);
+    permit.record(context(), early, Some("task"));
+    if let Sample::Dispatch {
+        ref mut outcome,
+        ref mut wrapper_ms,
+        ..
+    } = early
+    {
+        *outcome = DispatchOutcome::Unconfirmed;
+        *wrapper_ms = None;
+    }
+    permit.record(Scope::default(), early, Some("task"));
+    let result = host.report(context()).unwrap().current;
+    assert_eq!(result.observations, 1);
+    assert_eq!(result.dispatches.attached, 1);
+    assert_eq!(result.dispatches.unconfirmed, 0);
+    assert_eq!(result.dispatches.wrapper_ms.count, 1);
 }
 
 #[test]

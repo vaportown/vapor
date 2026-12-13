@@ -32,10 +32,12 @@ fn wall_ms() -> Option<u64> {
 }
 
 impl Submission {
-    pub(crate) fn begin() -> Option<Self> {
+    pub(crate) async fn begin() -> Option<Self> {
         let start = std::time::Instant::now();
         let submitted_ms = wall_ms()?;
-        let permit = Development::local()?.permit()?;
+        let permit = tokio::task::spawn_blocking(|| Development::local()?.permit())
+            .await
+            .ok()??;
         Some(Self {
             permit,
             start,
@@ -43,13 +45,17 @@ impl Submission {
         })
     }
 
-    pub(crate) fn confirmed(self, task: &str) {
+    pub(crate) async fn confirmed(self, task: &str) {
         // Reject crossed clocks instead of attributing their skew to the
         // network. The resulting observation never changes the launch.
         if let Some(wall) = wall_ms().and_then(|now| now.checked_sub(self.submitted_ms))
             && u128::from(wall).abs_diff(self.start.elapsed().as_millis()) <= 25
         {
-            self.permit.record_submission(task, self.submitted_ms);
+            let id = task.to_owned();
+            let _ = tokio::task::spawn_blocking(move || {
+                self.permit.record_submission(&id, self.submitted_ms);
+            })
+            .await;
         }
     }
 }
@@ -121,6 +127,8 @@ impl Request {
         let health = Development::local().ok_or("Cannot find the local Vapor state folder")?;
         match self {
             Self::Development(enabled) => {
+                // spec[impl health.development.local]
+                crate::client::require_person_context("Changing Health capture")?;
                 health.configure(enabled)?;
                 if enabled {
                     println!(
@@ -235,7 +243,7 @@ impl Snapshot {
         if !self.development.enabled {
             let _ = writeln!(
                 text,
-                "Local development measurements are off. Run `vapor health development on` to record timings and outcomes on this machine."
+                "Local development measurements are off. Run `vapor health development on` outside a Vapor session to record timings and outcomes."
             );
             return text;
         }
