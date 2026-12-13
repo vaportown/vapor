@@ -21,6 +21,7 @@ mod field_cli;
 mod field_fuel_cli;
 mod file_cli;
 mod fuel_view;
+mod health;
 mod history_cli;
 mod host_facts;
 mod host_health;

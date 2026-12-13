@@ -514,6 +514,43 @@ mod unix_e2e {
         }
     }
 
+    // spec[verify health.development.local]
+    fn real_pty_health_capture_changes_require_the_persons_client() {
+        let home = unique_temp_dir("health-owner");
+        let health =
+            vapor_store::local_health::Development::in_state(&home.join(".local/state/vapor"));
+        let run = |action: &str, marker: Option<&str>| {
+            let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_vapor"));
+            cmd.current_dir(&*home)
+                .env_clear()
+                .env("HOME", &*home)
+                .env("PATH", "/usr/bin:/bin")
+                .args(["health", "development", action]);
+            if let Some(key) = marker {
+                cmd.env(key, "fixture");
+            }
+            cmd.output().unwrap()
+        };
+        for (action, enabled) in [("on", true), ("off", false)] {
+            for marker in [
+                "VAPOR_SESSION_TOKEN",
+                "VAPOR_SESSION_ID",
+                "VAPOR_TASK_ID",
+                "VAPOR_ACCOUNT_ID",
+            ] {
+                let output = run(action, Some(marker));
+                assert!(
+                    !output.status.success(),
+                    "{marker} changed capture to {action}"
+                );
+                assert!(String::from_utf8_lossy(&output.stderr).contains("person's local client"));
+                assert_ne!(health.report(Default::default()).unwrap().enabled, enabled);
+            }
+            assert!(run(action, None).status.success());
+            assert_eq!(health.report(Default::default()).unwrap().enabled, enabled);
+        }
+    }
+
     // spec[ref session.rotation.at-limit]
     // A named command starts on that provider. Rotation belongs to a running session.
     fn real_pty_named_command_never_starts_another_provider() {
@@ -4497,6 +4534,7 @@ mod unix_e2e {
     /// order, so the list runs from slowest to fastest: a long test started last would
     /// keep the binary running after the others finish.
     pub(crate) const TRIALS: &[crate::harness::Trial] = trials![
+        real_pty_health_capture_changes_require_the_persons_client,
         real_pty_named_command_never_starts_another_provider,
         real_pty_refuses_a_fork_named_by_something_else_than_a_session_id,
         real_pty_rotates_in_place_on_usage_limit_and_delivers_handoff,

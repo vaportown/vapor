@@ -98,6 +98,8 @@ pub struct CacheCreation {
 pub struct Attempt {
     /// Usage may be present for a call that returned an invalid answer.
     pub usage: Option<Usage>,
+    /// A single matching API request, including server wait and input processing.
+    pub api_ms: Option<u64>,
     pub digest: Option<Digest>,
 }
 
@@ -139,7 +141,15 @@ fn parse(stdout: &[u8], model: &str, input: &Input<'_>) -> Attempt {
     } else {
         None
     };
-    Attempt { usage, digest }
+    let api_ms = usage
+        .as_ref()
+        .and_then(|_| envelope["duration_api_ms"].as_u64())
+        .filter(|time| *time > 0 && *time <= 86_400_000);
+    Attempt {
+        usage,
+        digest,
+        api_ms,
+    }
 }
 
 fn argv(model: &str, reserved_microfuel: u64) -> Vec<String> {
@@ -280,6 +290,12 @@ mod tests {
             "usage":{"input_tokens":120,"output_tokens":27,"cache_read_input_tokens":0,"cache_creation_input_tokens":0},"result":answer.to_string()});
         let read = |v: &Value| parse(&serde_json::to_vec(v).unwrap(), model, &source);
         assert_eq!(read(&envelope).digest.unwrap().outcome, Outcome::Asked);
+        assert!(read(&envelope).api_ms.is_none());
+        envelope["duration_api_ms"] = json!(500);
+        assert_eq!(read(&envelope).api_ms, Some(500));
+        envelope["num_turns"] = json!(2);
+        assert!(read(&envelope).api_ms.is_none());
+        envelope["num_turns"] = json!(1);
         let mut incorrect = answer.clone();
         incorrect["asks"] = json!(["What is the password?"]);
         envelope["result"] = json!(incorrect.to_string());

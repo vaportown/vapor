@@ -4,6 +4,7 @@
 //! Shared daemon state, atomic JSON persistence, lease reaper, and reset-hook dispatch.
 
 pub(crate) mod archive;
+mod health;
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -424,6 +425,7 @@ fn lifecycle_transitions(
 }
 
 struct RuntimeNotes {
+    health: health::Health,
     file_upload_slots: Arc<tokio::sync::Semaphore>,
     chapter_reads: crate::prompt_history::chapter_reads::ChapterReads,
     account_import_lock: Mutex<()>,
@@ -451,6 +453,8 @@ struct RuntimeNotes {
     seen: StdMutex<HashMap<String, SeenTask>>,
     /// The least time between two automatic renames of one task, in milliseconds.
     auto_rename_interval_ms: AtomicU64,
+    #[cfg(test)]
+    skip_auto_name: std::sync::atomic::AtomicBool,
     /// Serializes Rex pane relabelling so rapid renames always apply in order.
     relabel_lock: Mutex<()>,
     auto_claim_reset: std::sync::atomic::AtomicBool,
@@ -501,6 +505,7 @@ struct RecentRexSessions {
 impl Default for RuntimeNotes {
     fn default() -> Self {
         Self {
+            health: health::Health::default(),
             native_login: RwLock::default(),
             claude_logins: crate::claude_login::LoginNotes::default(),
             slot_switches: crate::slot_switch::SlotSwitchNotes::default(),
@@ -521,6 +526,8 @@ impl Default for RuntimeNotes {
             naming: StdMutex::default(),
             seen: StdMutex::default(),
             auto_rename_interval_ms: AtomicU64::new(AUTO_RENAME_INTERVAL.as_millis() as u64),
+            #[cfg(test)]
+            skip_auto_name: false.into(),
             relabel_lock: Mutex::new(()),
             auto_claim_reset: crate::auto_claim::enabled(
                 std::env::var("VAPOR_AUTO_CLAIM_RESET").ok().as_deref(),
@@ -1582,6 +1589,10 @@ impl DaemonState {
 
     /// Names `task_id` automatically after `delay`, off the caller's path.
     fn schedule_auto_name(&self, task_id: String, reason: &'static str, delay: Duration) {
+        #[cfg(test)]
+        if self.inner.runtime.skip_auto_name.load(Ordering::Relaxed) {
+            return;
+        }
         if tokio::runtime::Handle::try_current().is_err() {
             return;
         }
@@ -2355,6 +2366,39 @@ impl DaemonState {
         forum: Option<&vapor_proto::ForumDispatchRequest>,
         route: Option<RoutedLaunch>,
     ) -> Result<DispatchResponse, DispatchError> {
+        let start = !matches!(
+            route
+                .as_ref()
+                .and_then(|r| r.receipt.as_ref())
+                .map(|(_, action)| action),
+            Some(vapor_proto::dispatch::ReceiptAction::Check)
+        );
+        let mut observe = self
+            .inner
+            .runtime
+            .health
+            .dispatch(mission.map(|(run, _, _)| run.mission_id.as_str()), start)
+            .await;
+        let result = self
+            .dispatch_observed(req, mission, keyed, forum, route, &mut observe)
+            .await;
+        observe.returned(result.as_ref().err()).await;
+        result
+    }
+
+    async fn dispatch_observed(
+        &self,
+        req: DispatchRequest,
+        mission: Option<(
+            &vapor_proto::missions::MissionRun,
+            vapor_proto::missions::WorkClass,
+            Option<&crate::scoped_settings::Snapshot>,
+        )>,
+        keyed: Option<&Keyed>,
+        forum: Option<&vapor_proto::ForumDispatchRequest>,
+        route: Option<RoutedLaunch>,
+        observe: &mut health::Dispatch<'_>,
+    ) -> Result<DispatchResponse, DispatchError> {
         if req
             .host_id
             .as_ref()
@@ -2391,9 +2435,17 @@ impl DaemonState {
                     return Err(DispatchError::BadRequest(DISPATCH_KEY_CONFLICT.into()));
                 }
                 DispatchLookup::Confirmed(task) if task.prompt == req.prompt => {
+                    observe.replay();
                     return Ok(DispatchResponse { task: *task });
                 }
-                _ => return Err(DispatchError::Failed("No confirmed launch receipt.".into())),
+                DispatchLookup::Unconfirmed
+                | DispatchLookup::Confirmed(_)
+                | DispatchLookup::Missing => {
+                    // A retry of a reservation is not a second launch.
+                    // A missing receipt can reach here only on a lookup.
+                    observe.replay();
+                    return Err(DispatchError::Failed("No confirmed launch receipt.".into()));
+                }
             }
         }
         let validated_cwd = match req.cwd.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -2799,6 +2851,7 @@ impl DaemonState {
                 .map_err(|_| DispatchError::Failed("task store lock poisoned".into()))?
                 .refresh_synced(&task_id, Some(initial_record.clone()));
         }
+        observe.spawning(&task_id);
         let plan_for_spawn = plan.clone();
         let task_id_for_spawn = task_id.clone();
         let native_resume = initial_record.resumes_native_conversation();
@@ -2827,6 +2880,7 @@ impl DaemonState {
                 Ok(spawned)
             }
         });
+        observe.rex_reply(&spawn_result, &plan, needs_claim);
         match spawn_result {
             Ok(spawned) => {
                 if let Some((run, _, _)) = mission
@@ -3052,6 +3106,7 @@ impl DaemonState {
             db.upsert_task(&task).map_err(io::Error::other)?;
             tasks.refresh_synced(&id, Some(task.clone()));
             drop(tasks);
+            state.inner.runtime.health.failed(&id);
             state.publish_if_present(task);
             Ok(())
         })
@@ -3084,9 +3139,10 @@ impl DaemonState {
                 .tasks
                 .write()
                 .map_err(|_| io::Error::other("task store lock poisoned"))?;
-            if (req.host_id.as_ref() != Some(state.host_id())
-                || req.pid == 0
-                || !vapor_proto::dispatch::usable_launch_id(&req.session_id.0))
+            let local_wrapper = req.host_id.as_ref() == Some(state.host_id())
+                && req.pid != 0
+                && vapor_proto::dispatch::usable_launch_id(&req.session_id.0);
+            if !local_wrapper
                 && db
                     .requires_local_attachment(&id)
                     .map_err(io::Error::other)?
@@ -3096,7 +3152,14 @@ impl DaemonState {
             if req.host_id.as_ref().is_none_or(|h| h == state.host_id()) {
                 store.allow_pane_registration(req.rex_block.as_deref(), Some(&id))?;
             }
-            Ok(store.attach(&id, &req, Some(state.host_id()), active_tier, now))
+            let attached = store.attach(&id, &req, Some(state.host_id()), active_tier, now);
+            drop(store);
+            // Older launches allow remote registration. It does not prove a
+            // local wrapper started on this host.
+            if local_wrapper && let Some(task) = &attached {
+                state.inner.runtime.health.attached(task);
+            }
+            Ok(attached)
         })
         .await
         .map_err(io::Error::other)??;
@@ -5485,6 +5548,15 @@ impl DaemonState {
                 .is_some_and(|age| started_after_task(age, task.updated_at_secs, now))
         })
         .await
+    }
+
+    /// Keep short-lived launch fixtures from starting a detached naming helper.
+    #[cfg(test)]
+    pub(crate) fn skip_auto_name_for_test(&self) {
+        self.inner
+            .runtime
+            .skip_auto_name
+            .store(true, Ordering::Relaxed);
     }
 
     /// Shortens the pause between automatic renames, so tests need not wait for it.

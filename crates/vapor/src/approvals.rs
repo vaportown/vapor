@@ -33,6 +33,7 @@ use vapor_proto::{
     SessionId,
 };
 use vapor_providers::judge::{JudgeChoice, JudgeConfig};
+use vapor_store::local_health::ReviewCause;
 use vapor_vt::{ApprovalKind, ApprovalRequest, FolderStep};
 
 use crate::autopilot::{Pace, TermModes};
@@ -366,6 +367,7 @@ impl Confirmation {
 struct Pending {
     request: ApprovalRequest,
     record: ApprovalRecord,
+    cause: Option<ReviewCause>,
     phase: Phase,
     /// When the request was first read.
     first_seen: Instant,
@@ -551,13 +553,19 @@ impl Approver {
         self.mode
     }
 
-    fn leave_to_person(&mut self, reason: &str, now_secs: u64) -> Option<ApprovalRecord> {
+    fn leave_to_person(
+        &mut self,
+        cause: ReviewCause,
+        reason: &str,
+        now_secs: u64,
+    ) -> Option<ApprovalRecord> {
         let pending = self.current.as_mut()?;
         if !matches!(pending.phase, Phase::Judging | Phase::Approving) {
             return None;
         }
         pending.phase = Phase::Escalated;
         pending.confirmation = Confirmation::NotOffered;
+        pending.cause = Some(cause);
         pending.record = settled(
             pending.record.clone(),
             ApprovalState::Escalated,
@@ -684,6 +692,7 @@ impl Approver {
         if input.current != first {
             pending.person_took_over(now);
         } else if let Some(record) = self.leave_to_person(
+            ReviewCause::PersonTookOver,
             "You used the previous menu. Choose an answer in the terminal.",
             now_secs,
         ) {
@@ -717,6 +726,15 @@ impl Approver {
     #[must_use]
     pub fn current_record(&self) -> Option<&ApprovalRecord> {
         self.current.as_ref().map(|p| &p.record)
+    }
+
+    // A fixed observation can travel to local Health without copying the
+    // request, rationale, or judge. Never attribute it to the next request.
+    pub(crate) fn review_cause(&self, id: &str) -> Option<ReviewCause> {
+        self.current
+            .as_ref()
+            .filter(|p| p.record.approval_id == id)
+            .and_then(|p| p.cause)
     }
 
     /// One observation. `reading` is the request on screen now, `at_prompt` whether the
@@ -846,6 +864,7 @@ impl Approver {
                 pending.reading_since = now;
             } else if matches!(pending.phase, Phase::Judging | Phase::Approving) {
                 if let Some(record) = self.leave_to_person(
+                    ReviewCause::Unreadable,
                     "The request or approving choice changed. Choose an answer in the terminal.",
                     now_secs,
                 ) {
@@ -864,6 +883,11 @@ impl Approver {
             _ => false,
         };
         if stalled {
+            pending.cause = Some(match pending.phase {
+                Phase::Judging => ReviewCause::JudgeTimeout,
+                Phase::PersonTook(_) => ReviewCause::PersonTookOver,
+                _ => ReviewCause::DeliveryFailed,
+            });
             pending.phase = if matches!(pending.phase, Phase::PersonTook(_)) {
                 Phase::EscalatedAfterInput
             } else {
@@ -889,6 +913,7 @@ impl Approver {
                 // The Enter was handed out but never written: the screen withheld it or the
                 // write failed. The request needs the person, as an Enter the client
                 // ignored would.
+                pending.cause = Some(ReviewCause::DeliveryFailed);
                 pending.phase = Phase::Escalated;
                 pending.record = settled(
                     pending.record.clone(),
@@ -924,6 +949,7 @@ impl Approver {
                         Confirmation::Offered(pending.confirmation.first_offer().unwrap_or(now));
                 } else {
                     if pending.moves >= MAX_MOVES {
+                        pending.cause = Some(ReviewCause::DeliveryFailed);
                         pending.phase = Phase::Escalated;
                         pending.record = settled(
                             pending.record.clone(),
@@ -942,6 +968,7 @@ impl Approver {
             }
             Phase::Pressed(at) if now.duration_since(at) >= pace.answer_grace => {
                 // Enter changed nothing: the client did not take the answer.
+                pending.cause = Some(ReviewCause::ClientIgnored);
                 pending.phase = Phase::Escalated;
                 pending.record = settled(
                     pending.record.clone(),
@@ -981,7 +1008,11 @@ impl Approver {
         // spec[impl approval-request.judge.unavailable]
         // A queued verdict can arrive before the next screen observation.
         if now.saturating_duration_since(pending.first_seen) >= self.judge_deadline {
-            return self.leave_to_person("The judge missed its deadline.", now_secs);
+            return self.leave_to_person(
+                ReviewCause::JudgeTimeout,
+                "The judge missed its deadline.",
+                now_secs,
+            );
         }
         let mut record = pending.record.clone();
         match result {
@@ -996,12 +1027,17 @@ impl Approver {
                         return None;
                     }
                     (Verdict::Approve { rationale }, _) => {
+                        pending.cause = Some(ReviewCause::ReviewOnly);
                         record.rationale = Some(format!("Would approve: {rationale}"));
                     }
-                    (Verdict::Escalate { rationale }, _) => record.rationale = Some(rationale),
+                    (Verdict::Escalate { rationale }, _) => {
+                        pending.cause = Some(ReviewCause::JudgeAsked);
+                        record.rationale = Some(rationale);
+                    }
                 }
             }
             Err(error) => {
+                pending.cause = Some(ReviewCause::JudgeUnavailable);
                 let error: String = error.chars().take(300).collect();
                 record.rationale = Some(format!("No judge could decide: {error}"));
             }
@@ -1074,20 +1110,20 @@ impl Approver {
                 .cleared
                 .take()
                 .is_some_and(|cleared| !shows_new_action(&cleared, request));
-        let (phase, judge) = match (self.mode, floor) {
+        let (phase, judge, cause) = match (self.mode, floor) {
             _ if facts.private_mailbox => {
                 record.rationale =
                     Some("This pass received a private answer. You decide in the terminal.".into());
-                (Phase::Escalated, None)
+                (Phase::Escalated, None, Some(ReviewCause::FixedRule))
             }
             (ApprovalMode::Off, _) => {
                 record.rationale = Some("Auto-approval is off.".into());
-                (Phase::Escalated, None)
+                (Phase::Escalated, None, Some(ReviewCause::Disabled))
             }
             _ if held => {
                 record.rationale =
                     Some("The same request returned. Choose an answer in the terminal.".into());
-                (Phase::Escalated, None)
+                (Phase::Escalated, None, Some(ReviewCause::RepeatedRequest))
             }
             (_, _)
                 if request.unclear.is_some()
@@ -1097,11 +1133,11 @@ impl Approver {
                     .unclear
                     .unwrap_or("The request is longer than a judge reads.");
                 record.rationale = Some(format!("Vapor could not read the request: {why}"));
-                (Phase::Escalated, None)
+                (Phase::Escalated, None, Some(ReviewCause::Unreadable))
             }
             (_, Some(reason)) => {
                 record.rationale = Some(format!("Vapor's fixed rules: {reason}"));
-                (Phase::Escalated, None)
+                (Phase::Escalated, None, Some(ReviewCause::FixedRule))
             }
             (ApprovalMode::Auto, None)
                 if self.fast_allow
@@ -1117,7 +1153,7 @@ impl Approver {
                     fast_allow_for_oversight(kind, &request.summary, &floor_facts, self.oversight)
                         .unwrap_or("Safe workspace action.");
                 record.rationale = Some(format!("Vapor fast-allow: {reason}"));
-                (Phase::Approving, None)
+                (Phase::Approving, None, None)
             }
             _ => {
                 let tail = redact_secrets(&screen_tail());
@@ -1131,7 +1167,11 @@ impl Approver {
                     task: task.as_deref(),
                     screen_tail: &tail,
                 });
-                (Phase::Judging, Some((record.approval_id.clone(), prompt)))
+                (
+                    Phase::Judging,
+                    Some((record.approval_id.clone(), prompt)),
+                    None,
+                )
             }
         };
         if phase == Phase::Escalated {
@@ -1142,6 +1182,7 @@ impl Approver {
             Pending {
                 request: request.clone(),
                 record,
+                cause,
                 phase,
                 first_seen: now,
                 menu_generation: None,
@@ -1169,6 +1210,7 @@ impl Pending {
         };
         self.confirmation = Confirmation::NotOffered;
         self.record.rationale = Some(why.into());
+        self.cause = Some(ReviewCause::PersonTookOver);
         self.phase = Phase::PersonTook(now);
     }
 }
@@ -1497,6 +1539,10 @@ mod tests {
         let step = rig.at(5_000, Some(&r), None);
         assert_eq!(step.records[0].state, ApprovalState::Escalated);
         assert!(!rig.approver.engaged());
+        assert_eq!(
+            rig.approver.review_cause(&id),
+            Some(ReviewCause::JudgeTimeout)
+        );
         // A verdict that comes after changes nothing.
         let late = Ok((
             Verdict::Approve {
@@ -1619,6 +1665,10 @@ mod tests {
                 }
                 let changed = rig.at(420, Some(&wrapped), None);
                 assert!(changed.judge.is_none() && changed.keys.is_none());
+                assert_eq!(
+                    rig.approver.review_cause(&id),
+                    Some(ReviewCause::Unreadable)
+                );
                 if during_review {
                     let approval = Verdict::Approve {
                         rationale: "Tests.".into(),
@@ -1738,6 +1788,10 @@ mod tests {
         let late = rig.approver.judged(&id, Ok((verdict, judge())), 1_010);
         assert!(rig.at(10_000, Some(&r), None).keys.is_none());
         assert_eq!(late.unwrap().state, ApprovalState::Escalated);
+        assert_eq!(
+            rig.approver.review_cause(&id),
+            Some(ReviewCause::JudgeTimeout)
+        );
         assert!(rig.approver.waiting_on_person().is_some());
     }
 
@@ -2123,7 +2177,13 @@ mod tests {
                     );
                     if ms == 100 {
                         assert_eq!(step.records[0].state, ApprovalState::Answered);
-                        assert_eq!(step.records.last().unwrap().state, ApprovalState::Escalated);
+                        let record = step.records.last().unwrap();
+                        assert_eq!(record.state, ApprovalState::Escalated);
+                        let cause = match mode {
+                            ApprovalMode::Off => ReviewCause::Disabled,
+                            _ => ReviewCause::PersonTookOver,
+                        };
+                        assert_eq!(rig.approver.review_cause(&record.approval_id), Some(cause));
                         assert!(rig.approver.waiting_on_person().is_some());
                     }
                     if ms >= 100 {
@@ -2293,6 +2353,44 @@ mod tests {
         let step = rig.at(0, Some(&r), None);
         assert!(step.judge.is_none());
         assert_eq!(step.records[1].state, ApprovalState::Escalated);
+    }
+
+    #[test]
+    fn local_review_reasons_follow_one_request_without_reading_the_explanation() {
+        let mut rig = Rig::new(ApprovalMode::Auto);
+        let r = request("cargo test", 0);
+        let first = rig.at(0, Some(&r), None).judge.unwrap().0;
+        let text = "The client did not take Vapor's answer.".to_owned();
+        rig.approver
+            .judged(&first, Err(text.clone()), 1_001)
+            .unwrap();
+        assert_eq!(
+            rig.approver.review_cause(&first),
+            Some(ReviewCause::JudgeUnavailable)
+        );
+        rig.at(1000, None, None);
+        let returned = rig.at(1500, Some(&r), None);
+        assert!(returned.judge.is_none());
+        let repeated = &returned.records.last().unwrap().approval_id;
+        assert_eq!(
+            rig.approver.review_cause(repeated),
+            Some(ReviewCause::RepeatedRequest)
+        );
+        let other = request("cargo build", 0);
+        let second = rig.at(2000, Some(&other), None).judge.unwrap().0;
+        assert_eq!(rig.approver.review_cause(repeated), None);
+        rig.approver
+            .judged(
+                &second,
+                Ok((Verdict::Escalate { rationale: text }, judge())),
+                1_003,
+            )
+            .unwrap();
+        assert_eq!(rig.approver.review_cause(&first), None);
+        assert_eq!(
+            rig.approver.review_cause(&second),
+            Some(ReviewCause::JudgeAsked)
+        );
     }
 
     #[test]
@@ -2531,6 +2629,10 @@ mod tests {
         assert!(rig.at(400, Some(&r), None).keys.is_some());
         let stuck = rig.at(400 + 3_500, Some(&r), None);
         assert_eq!(stuck.records[0].state, ApprovalState::Escalated);
+        assert_eq!(
+            rig.approver.review_cause(&id),
+            Some(ReviewCause::ClientIgnored)
+        );
         assert!(rig.approver.waiting_on_person().is_some());
     }
 

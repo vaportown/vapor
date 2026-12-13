@@ -805,6 +805,14 @@ impl StatusTracker {
             .is_some_and(|status| status.activity == SessionActivity::Working)
     }
 
+    /// The client can return to the same activity after an automatic
+    /// approval. No public status change is required in that case.
+    pub(crate) fn working_detail(&self) -> Option<LiveActivity> {
+        let status = self.hold.as_ref().or(self.base.as_ref())?;
+        (status.activity == SessionActivity::Working)
+            .then_some(status.detail.unwrap_or(LiveActivity::Working))
+    }
+
     /// The event to send now, if the status changed. `answering` is true while the
     /// wrapper is itself answering what is on screen.
     pub fn poll(&mut self, now: Instant, now_secs: u64, answering: bool) -> Option<PoolEvent> {

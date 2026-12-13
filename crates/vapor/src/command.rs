@@ -180,6 +180,7 @@ enum Command {
     },
     DescribeFact,
     LocalFacts,
+    Health(crate::health::Request),
     HostHealth,
     HostHealthRecord(crate::host_health::Recording),
     Doctor {
@@ -332,6 +333,7 @@ where
             (None | Some("--json"), None) => Ok(Command::LocalFacts),
             _ => Err("usage: vapor facts [--json]".into()),
         },
+        "health" => crate::health::Request::parse(iter).map(Command::Health),
         "host" => match (iter.next().as_deref(), iter.next().as_deref()) {
             (Some("health"), None | Some("--json")) if iter.next().is_none() => {
                 Ok(Command::HostHealth)
@@ -1344,6 +1346,8 @@ USAGE:
   vapor index-media <PNG, JPEG or mono 16 kHz WAV file> [--project <name>]
   vapor describe fact [--json]              List local fact kinds and their evidence
   vapor facts [--json]                      Find setup commands on this machine
+  vapor health [--json]                     Inspect local performance and interruptions
+  vapor health development on|off           Record local measurements or clear them
   vapor host health [--json]                Sample this machine
   vapor host health record --count N [--every-ms M]
   vapor doctor [--json]
@@ -1398,6 +1402,7 @@ pub async fn run_from_env() -> ExitCode {
                 | Command::SessionsView(_)
                 | Command::FuelView(_)
                 | Command::Workflow(_)
+                | Command::Health(_)
                 | Command::HostHealth
                 | Command::HostHealthRecord(_)
         )
@@ -2378,6 +2383,7 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
             println!("{value}");
             Ok(0)
         }
+        Command::Health(request) => request.run(),
         Command::HostHealth => crate::host_health::run(),
         Command::HostHealthRecord(recording) => recording.run(),
         Command::Doctor { json } => {
@@ -2747,6 +2753,7 @@ async fn run_provider(
 
     let outcome = tokio::task::spawn_blocking(move || {
         let mut runner = PtySessionRunner::new(config, client)
+            .with_development_health(attach_task_id.as_deref())
             .with_event_callback(move |event| {
                 let mut limit_receipt = None;
                 let settled = if matches!(
@@ -3867,6 +3874,40 @@ mod tests {
             vec!["host", "health", "--json", "extra"],
         ] {
             assert!(parse_args(vec_s(&args)).is_err());
+        }
+    }
+
+    #[test]
+    fn health_commands_are_local_and_never_accept_an_ambiguous_filter() {
+        for args in [
+            vec!["health"],
+            vec!["health", "--json", "--session", "s"],
+            vec![
+                "health",
+                "--mission",
+                "m",
+                "--harness",
+                "h",
+                "--model",
+                "x",
+                "--client",
+                "cli",
+            ],
+            vec!["health", "development", "on"],
+            vec!["health", "development", "off"],
+        ] {
+            assert!(parse_args(vec_s(&args)).is_ok(), "{args:?}");
+        }
+        for args in [
+            vec!["health", "--session"],
+            vec!["health", "--mission", "--json"],
+            vec!["health", "--session", "s", "--session", "s2"],
+            vec!["health", "--json", "--json"],
+            vec!["health", "development"],
+            vec!["health", "development", "on", "other"],
+            vec!["health", "--json", "development", "on"],
+        ] {
+            assert!(parse_args(vec_s(&args)).is_err(), "{args:?}");
         }
     }
 
