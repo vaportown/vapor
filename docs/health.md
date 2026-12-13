@@ -27,13 +27,13 @@ The [calculation](../crates/vapor-store/src/local_health/report.rs) divides `fai
 
 ## Capture an example
 
-Capture starts off. To investigate a problem you can reproduce, use a terminal outside a Vapor session on that machine.
+Capture starts off. On Mac, open Settings > General > Health in Vapor and select **Turn on measurements**. You can also run this command in a terminal outside a Vapor session on the machine that runs the session.
 
 ```sh
 vapor health development on
 ```
 
-Start a new session, reproduce the issue, and read `vapor health --json` again. Enabling capture can’t recover observations from an earlier run. [Turning it off clears the history](#control-local-capture).
+Vapor measures approvals in sessions you start after you turn on measurements. You can leave earlier sessions open. Start a new session, reproduce the issue, and read `vapor health --json` again. [Turning it off clears the history](#control-local-capture).
 
 Start with the report for the whole installation. Then choose a narrower view. Replace each placeholder with the value from your run.
 
@@ -51,7 +51,7 @@ Each stage answers a different question. A wrapper can attach before the first t
 
 | Question | What to inspect in `development.current` |
 | --- | --- |
-| Why did I have to intervene? | `approvals.autonomy` counts automatic approvals out of automatic approvals plus requests that reached a person in Auto. Check `causes` for the reason. Review time and time waiting for a person have separate distributions. A declined request can be a correct decision. `technical_failure` counts faults in attempted reviews. |
+| Why did I have to intervene? | `approvals.autonomy` counts automatic approvals out of automatic approvals plus requests that reached a person in Auto. Check `causes` for the reason. `intervention` uses the same denominator. `technical_failure` counts faults in attempted reviews. A handoff can be the correct decision. |
 | Where did the turn spend time? | `work` groups observed working intervals into tool activity, thinking, and unknown work. Both shares use all three groups. Idle time and approval waits sit outside those intervals. The markers describe what a client displayed. They cannot measure accelerator utilization or prove that an external tool blocked the model. |
 | Did the session continue after a switch? | `switches` tracks attempts, selection, preparation, and admission. Its failure rate uses failed and continued switches. Inspect exhaustion, withdrawal, and unconfirmed outcomes separately. For automatic and manual sign-in changes, compare authentication and verification times. The total includes saving or restoring the sign-in and sending any notice. Check whether Vapor found the requested sign-in after the change. |
 | How long did delivery take? | `dispatches` separates admission, pane startup, wrapper startup, and observed model output. A wrapper can attach before a model responds. Local CLI submissions can also supply a client timestamp. Use both bounds where the native clock has limited precision. A rejected prompt and an unconfirmed launch stay separate from a confirmed failure. |
@@ -60,13 +60,40 @@ Each stage answers a different question. A wrapper can attach before the first t
 
 Vapor reads timing data from a Codex conversation while the client holds its file open. It samples on the background timer and when the client returns to idle. A client that exits before the sample, two writers in the same profile, or a missing timing field can leave a turn out of a distribution. If storage is busy, the session continues and the sample can be lost.
 
+## Find a slow approval
+
+Use `vapor health --session ID --json` to inspect `development.current.approvals`. Start with `reviewing` and `waiting`. They count requests last seen in review and requests last seen waiting for you. The oldest observation in each state gives `oldest_review_age_secs` and `oldest_wait_age_secs`. A busy store or a full queue can drop an update and leave an old observation after a session ends. Vapor cannot count a prompt it never recognized. Approval rows omit the client version, so leave out `--client` when reviewing them.
+
+`review_ms` starts when Vapor recognizes a request. It ends when Vapor hands the choice to you or sees the client accept its answer. An immediate handoff can take less than 1 ms. `untimed` counts requests without both observations. Each stage reports its own sample count, median (`p50`), and 95th percentile (`p95`). Some intervals overlap.
+
+| Field | Interval |
+| --- | --- |
+| `auto_review_ms` | Review time for requests Vapor approved in Auto |
+| `queue_ms` | From recognition to the start of harness lookup |
+| `lookup_ms` | Time spent looking up harnesses |
+| `judge_ms` | From the end of lookup until the judge returns, including fallback attempts |
+| `verdict_delivery_ms` | From the judge returning until the wrapper receives the result |
+| `verdict_to_write_ms` | From receipt of the result until Vapor finishes writing Enter |
+| `request_to_write_ms` | From recognition until Vapor finishes writing Enter, including answers that require no judge |
+| `acceptance_ms` | From Enter until the client moves on or the answer grace period confirms the menu has closed |
+| `person_ms` | From handoff until the wrapper observes your answer |
+| `withdrawn_ms` | From recognition until withdrawal, including any wait after handoff |
+
+`causes` groups the requests that reached you. `answer_expired` counts deadlines reached before Vapor could write Enter. A withdrawal contributes no successful review. A technical failure stays in the count if the request is withdrawn or you answer it. Private Mission mailboxes skip wrapper capture.
+
 ## Compare builds
 
 Vapor groups measurements by the version and build revision of the process that observed the outcome. A daemon finishing an older session can write to its own window after an update. A build compiled without a revision uses `local` for that version.
 
 `previous` selects the preceding retained build with matching observations in the order Vapor first observed each build. The two windows contain the full results for the selected filters. `comparisons` takes equal counts of the latest observations in each shared harness, model, and client group. Dispatch failure uses the full mix because a failed launch can lack those identifiers. That comparison is omitted when a filter would remove these failures.
 
-With fewer than 20 matched observations per build, Vapor reports too few samples. With more data, it compares approximate intervals for the median latency or failure rate. Inspect the sample counts and the individual stages before acting on a regression. Repeated calls on the same machine can share a bottleneck. A signal never changes a route, approval setting, or installed build.
+Run `vapor health` to compare Auto across builds. In `vapor health --json`, look for these metrics in `development.comparisons`.
+
+- `auto_review_intervention` compares the share of Auto decisions that reached you. A request that reached you counts once, even if you answered it or the client withdrew it later. A withdrawal before a decision stays out of the denominator.
+- `auto_review_latency` compares the median time for requests Vapor approved without a handoff. Fewer completed reviews can make that median fall. Check `withdrawn` and `untimed` alongside the handoff rate.
+- `auto_review_failure` compares the technical failure rate in Auto. A judge asking you to decide can raise the handoff rate without raising the error rate.
+
+With fewer than 20 matched observations per build, Vapor reports too few samples. With more data, it compares approximate intervals for median latency, handoff rate, or failure rate. Inspect the sample counts and the individual stages before acting on a regression. Repeated calls on the same machine can share a bottleneck. A signal never changes a route, approval setting, or installed build.
 
 ## Control local capture
 

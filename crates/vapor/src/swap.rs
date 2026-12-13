@@ -3396,15 +3396,26 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             // Verdicts that came back, then the request on screen. A frame part-way drawn
             // is not read: a request does not leave the screen while it is redrawn.
             while let Ok((judged_policy, approval_id, result)) = judged_rx.try_recv() {
-                if judged_policy == policy
-                    && let Some(record) = approver.judged_for_session(
-                        &self.approval_control,
-                        policy,
+                if judged_policy != policy || !approver.awaiting_verdict(&approval_id) {
+                    continue;
+                }
+                let received = Instant::now();
+                let decision = approver.judged_for_session(
+                    &self.approval_control,
+                    policy,
+                    &approval_id,
+                    result,
+                    now_secs(),
+                );
+                // A policy change during delivery leaves the result unused.
+                if !approver.awaiting_verdict(&approval_id) {
+                    self.health.review_stage(
                         &approval_id,
-                        result,
-                        now_secs(),
-                    )
-                {
+                        health::ReviewStage::VerdictReceived,
+                        received,
+                    );
+                }
+                if let Some(record) = decision {
                     refresh_work |= record.state.is_final();
                     self.report_approval(
                         record,
@@ -3465,10 +3476,27 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         &mut step,
                     );
                 }
+                // spec[impl health.review.outcomes]
+                // A judge may finish before the first event is delivered.
+                if self.health.enabled() {
+                    for record in &step.records {
+                        if record.state == ApprovalState::Reviewing {
+                            self.health.review_started(
+                                &record.approval_id,
+                                approver.effective_mode(),
+                                now,
+                            );
+                        }
+                    }
+                }
                 if let Some(key) = step.keys {
                     self.approval_control.if_current(policy, || {
                         active.send_approval_key(key, || selection.current(), &mut approver);
                     });
+                    if let Some((id, written)) = approver.written_answer() {
+                        self.health
+                            .review_stage(id, health::ReviewStage::AnswerWritten, written);
+                    }
                 }
                 if let Some((approval_id, prompt)) =
                     approver.dispatch_review(step.judge, active.output_current())
@@ -3483,17 +3511,22 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     let done = judged_tx.clone();
                     let wake = active.wake_tx.clone();
                     let gate = self.approval_control.clone();
+                    let health = self.health.clone();
                     std::thread::spawn(move || {
+                        let mark = |stage| health.review_stage(&approval_id, stage, Instant::now());
                         let result = judge_with_accounts(
                             &gate,
                             policy,
                             pending,
                             || {
-                                if judge.is_some() {
+                                mark(health::ReviewStage::LookupStarted);
+                                let accounts = if judge.is_some() {
                                     Ok(Vec::new())
                                 } else {
                                     transport.list_accounts()
-                                }
+                                };
+                                mark(health::ReviewStage::LookupFinished);
+                                accounts
                             },
                             |accounts| match &judge {
                                 Some(judge) => judge(&prompt),
@@ -3508,6 +3541,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         let Some(result) = result else {
                             return;
                         };
+                        mark(health::ReviewStage::VerdictReady);
+                        drop(health);
                         let _ = done.send((policy, approval_id, result));
                         let _ = wake.send(PtyEvent::Wake);
                     });
@@ -6981,6 +7016,7 @@ mod tests {
     /// key whole, and `$DIR` a folder for the test's own files. Returns the approval states the session reported,
     /// in order, and how the run ended.
     fn run_approval_with<F>(
+        health: health::Health,
         label: &str,
         body: &str,
         judge: F,
@@ -7027,7 +7063,9 @@ mod tests {
             ..pace.faster(10)
         };
         config.approvals.mode = crate::approvals::ApprovalMode::Auto;
-        let result = PtySessionRunner::new(config, store)
+        let mut runner = PtySessionRunner::new(config, store);
+        runner.health = health;
+        let result = runner
             .with_spawn_customizer(move |_, mut spec| {
                 spec.program = program.clone();
                 spec.argv.clear();
@@ -7056,7 +7094,13 @@ mod tests {
     where
         F: Fn(&str) -> JudgeResult + Send + Sync + 'static,
     {
-        let (states, result) = run_approval_with(label, body, judge, BufWriter::default());
+        let (states, result) = run_approval_with(
+            health::Health::default(),
+            label,
+            body,
+            judge,
+            BufWriter::default(),
+        );
         assert_eq!(result.expect("session runs").exit_code, 0);
         states
     }
@@ -7092,13 +7136,38 @@ mod tests {
     #[test]
     fn a_request_answered_just_before_the_client_exits_is_reported_approved() {
         // The client takes Vapor's Enter, shows its prompt, and exits at once.
-        let states = run_approval_session(
+        // spec[verify health.review.outcomes]
+        let dir = tempfile::tempdir().unwrap();
+        let store = vapor_store::local_health::Development::in_state(dir.path());
+        store.configure(true).unwrap();
+        let (states, result) = run_approval_with(
+            health::Health::fixture(&store),
             "approved-at-exit",
             "#!/bin/sh\nstty -icanon -echo min 1 time 0\ncat '$QUESTION'\n\
              dd bs=1 count=1 >/dev/null 2>&1\ncat '$IDLE'\nexit 0\n",
             approves,
+            BufWriter::default(),
         );
+        assert_eq!(result.unwrap().exit_code, 0);
         assert_eq!(states, [ApprovalState::Reviewing, ApprovalState::Approved]);
+        let observed = store
+            .report(vapor_store::local_health::Scope::default())
+            .unwrap()
+            .current
+            .approvals;
+        assert_eq!(observed.approved, 1);
+        assert_eq!(observed.answer_expired, 0);
+        for (stage, count) in [
+            ("queue", observed.queue_ms.count),
+            ("lookup", observed.lookup_ms.count),
+            ("judge", observed.judge_ms.count),
+            ("delivery", observed.verdict_delivery_ms.count),
+            ("write", observed.verdict_to_write_ms.count),
+            ("request", observed.request_to_write_ms.count),
+            ("acceptance", observed.acceptance_ms.count),
+        ] {
+            assert_eq!(count, 1, "{stage}");
+        }
     }
 
     #[test]
@@ -7213,6 +7282,7 @@ mod tests {
         let failed = dir.join("host-failed");
         let failed_at = failed.clone();
         let (states, result) = run_approval_with(
+            health::Health::default(),
             "error-return",
             &format!(
                 "#!/bin/sh\nstty -icanon -echo\ncat '$QUESTION'\n{}printf more\nsleep 1\n",
@@ -7237,6 +7307,7 @@ mod tests {
         // The client takes Vapor's Enter and shows its prompt while it runs on; the
         // status line "Vapor approved" fails to reach the host terminal.
         let (states, result) = run_approval_with(
+            health::Health::default(),
             "status-line-fails",
             "#!/bin/sh\nstty -icanon -echo min 1 time 0\ncat '$QUESTION'\n\
              dd bs=1 count=1 >/dev/null 2>&1\ncat '$IDLE'\nsleep 1\n",
@@ -7924,6 +7995,42 @@ mod tests {
             assert_eq!(expired.records[0].state, ApprovalState::Escalated);
             assert!(expired.keys.is_none());
         }
+    }
+
+    #[test]
+    fn health_reports_an_expired_answer_without_a_write_latency() {
+        // spec[verify health.review.outcomes]
+        let dir = tempfile::tempdir().unwrap();
+        let store = vapor_store::local_health::Development::in_state(dir.path());
+        store.configure(true).unwrap();
+        let (mut pty, _reader, written, _) = idle_handoff_client();
+        let start = Instant::now() - Duration::from_secs(10);
+        let mut approver = approved_sample(&mut pty, start, Pace::default());
+        let config = RunnerConfig::new(ProviderKind::Claude, dir.path().to_string_lossy().as_ref());
+        let mut runner = PtySessionRunner::new(config, LocalPoolStore::in_memory());
+        runner.health = health::Health::fixture(&store);
+        let runner = runner.with_event_callback(|_| {});
+        let report = |record, current: &Approver| {
+            runner
+                .report_approval(record, current, &pty, &mut io::sink(), &mut None)
+                .unwrap();
+        };
+        report(approver.current_record().unwrap().clone(), &approver);
+        let step = sample_step(&mut approver, &pty, start + Duration::from_millis(400));
+        pty.send_approval_key(step.keys.unwrap(), || true, &mut approver);
+        assert!(written.text().is_empty());
+        let mut expired = sample_step(&mut approver, &pty, Instant::now());
+        report(expired.records.pop().unwrap(), &approver);
+        let done = approver.client_exited(1_002, LastScreen::Unread).unwrap();
+        report(done, &approver);
+        drop(runner);
+        let a = store
+            .report(vapor_store::local_health::Scope::default())
+            .unwrap()
+            .current
+            .approvals;
+        assert_eq!((a.withdrawn, a.failed, a.answer_expired), (1, 1, 1));
+        assert_eq!((a.request_to_write_ms.count, a.acceptance_ms.count), (0, 0));
     }
 
     #[test]

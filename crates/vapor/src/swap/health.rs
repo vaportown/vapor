@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use vapor_proto::{ApprovalState, LiveActivity, PoolEvent, SessionActivity};
 use vapor_store::local_health::{
-    Observer, ReviewCause, ReviewMode, ReviewOutcome, Sample, Scope, SwitchOutcome,
+    Observer, ReviewCause, ReviewMode, ReviewOutcome, ReviewTiming, Sample, Scope, SwitchOutcome,
 };
 
 fn ms(duration: Duration) -> u64 {
@@ -42,11 +42,11 @@ impl Health {
                 })
                 .map(str::to_owned),
             id,
-            mode: ReviewMode::Off,
             model: None,
             harness: None,
             work: Work::default(),
             review: None,
+            next_review: None,
             sequence: 0,
             pending: None,
         }))))
@@ -85,26 +85,56 @@ impl Health {
         record: &vapor_proto::ApprovalRecord,
         approver: &Approver,
     ) {
-        // Reviewing opens every request, including an immediate escalation.
-        // A later policy change applies to the next request.
+        // A worker may have recorded the opening before the event arrives.
+        // Repeated observations keep the mode and time of the first one.
+        let id = &record.approval_id;
         match record.state {
-            ApprovalState::Reviewing => self.with(|state| {
-                state.mode = match (approver.handles_requests(), approver.mode()) {
-                    (true, ApprovalMode::Auto) => ReviewMode::Auto,
-                    (true, ApprovalMode::Review) => ReviewMode::Review,
-                    _ => ReviewMode::Off,
-                };
-            }),
-            ApprovalState::Escalated => self.with(|state| {
-                if let Some((id, review)) = &mut state.review
-                    && id == &record.approval_id
-                    && let Some(cause) = approver.review_cause(id)
-                {
-                    review.cause = Some(cause);
+            ApprovalState::Reviewing => {
+                self.review_started(id, approver.effective_mode(), Instant::now());
+            }
+            ApprovalState::Escalated => {
+                if let Some(cause) = approver.review_cause(id) {
+                    self.intervention(id, cause, approver.answer_expired(id));
                 }
-            }),
+            }
             _ => {}
         }
+    }
+
+    /// One screen update can close the previous request and dispatch a new
+    /// judge before either record reaches the event callback.
+    pub(super) fn review_started(&self, id: &str, mode: ApprovalMode, now: Instant) {
+        self.with(|state| {
+            if state.review_for(id).is_none() {
+                state.next_review = Some((
+                    id.to_owned(),
+                    Review {
+                        started: Some(now),
+                        mode: Some(review_mode(mode)),
+                        ..Review::default()
+                    },
+                ));
+            }
+        });
+    }
+
+    pub(super) fn review_stage(&self, id: &str, stage: ReviewStage, now: Instant) {
+        self.with(|state| {
+            if let Some(review) = state.review_for(id)
+                && review.escalated.is_none()
+            {
+                review.mark(stage, now);
+            }
+        });
+    }
+
+    fn intervention(&self, request: &str, reason: ReviewCause, expired: bool) {
+        self.with(|state| {
+            if let Some(review) = state.review_for(request) {
+                review.cause = Some(reason);
+                review.answer_expired |= expired && review.written.is_none();
+            }
+        });
     }
 
     pub(super) fn event(&self, event: &PoolEvent) {
@@ -200,15 +230,75 @@ impl Work {
     }
 }
 
+fn review_mode(mode: ApprovalMode) -> ReviewMode {
+    match mode {
+        ApprovalMode::Auto => ReviewMode::Auto,
+        ApprovalMode::Review => ReviewMode::Review,
+        ApprovalMode::Off => ReviewMode::Off,
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum ReviewStage {
+    LookupStarted,
+    LookupFinished,
+    VerdictReady,
+    VerdictReceived,
+    AnswerWritten,
+}
+
 #[derive(Default)]
 struct Review {
+    mode: Option<ReviewMode>,
+    lookup_started: Option<Instant>,
+    lookup_finished: Option<Instant>,
+    verdict_ready: Option<Instant>,
+    verdict_received: Option<Instant>,
+    written: Option<Instant>,
+    answer_expired: bool,
     cause: Option<ReviewCause>,
     started: Option<Instant>,
     escalated: Option<Instant>,
 }
 
 impl Review {
-    fn sample(&mut self, state: ApprovalState, mode: ReviewMode, now: Instant) -> Sample {
+    fn mark(&mut self, stage: ReviewStage, now: Instant) {
+        let at = match stage {
+            ReviewStage::LookupStarted => &mut self.lookup_started,
+            ReviewStage::LookupFinished => &mut self.lookup_finished,
+            ReviewStage::VerdictReady => &mut self.verdict_ready,
+            ReviewStage::VerdictReceived => &mut self.verdict_received,
+            ReviewStage::AnswerWritten => &mut self.written,
+        };
+        at.get_or_insert(now);
+    }
+
+    fn timing(&self, state: ApprovalState, now: Instant) -> Option<ReviewTiming> {
+        fn between(from: Option<Instant>, to: Option<Instant>) -> Option<u64> {
+            to?.checked_duration_since(from?).map(ms)
+        }
+        let timing = ReviewTiming {
+            queue_ms: between(self.started, self.lookup_started),
+            lookup_ms: between(self.lookup_started, self.lookup_finished),
+            judge_ms: between(self.lookup_finished, self.verdict_ready),
+            verdict_delivery_ms: between(self.verdict_ready, self.verdict_received),
+            verdict_to_write_ms: between(self.verdict_received, self.written),
+            request_to_write_ms: between(self.started, self.written),
+            acceptance_ms: between(
+                self.written,
+                (state == ApprovalState::Approved).then_some(now),
+            ),
+            withdrawn_ms: between(
+                self.started,
+                (state == ApprovalState::Withdrawn).then_some(now),
+            ),
+            answer_expired: self.answer_expired,
+        };
+        (timing != ReviewTiming::default()).then_some(timing)
+    }
+
+    // spec[impl health.review.outcomes]
+    fn sample(&mut self, state: ApprovalState, now: Instant) -> Sample {
         let outcome = match state {
             ApprovalState::Reviewing => {
                 self.started.get_or_insert(now);
@@ -227,15 +317,17 @@ impl Review {
             let decision = self
                 .escalated
                 .or_else(|| (state == ApprovalState::Approved).then_some(now))?;
-            Some(ms(decision.saturating_duration_since(start)))
+            decision.checked_duration_since(start).map(ms)
         });
         let person_ms = self
             .escalated
             .filter(|_| state == ApprovalState::Answered)
-            .map(|time| ms(now.saturating_duration_since(time)));
+            .and_then(|time| now.checked_duration_since(time))
+            .map(ms);
         Sample::Approval {
             outcome,
-            mode,
+            mode: self.mode.unwrap_or(ReviewMode::Off),
+            timing: self.timing(state, now),
             reached_person,
             cause: self.cause.or_else(|| {
                 (state == ApprovalState::Answered && self.escalated.is_none())
@@ -251,11 +343,11 @@ struct Session {
     observer: Observer,
     launch: Option<String>,
     id: String,
-    mode: ReviewMode,
     model: Option<String>,
     harness: Option<String>,
     work: Work,
     review: Option<(String, Review)>,
+    next_review: Option<(String, Review)>,
     sequence: u64,
     pending: Option<Continuation>,
 }
@@ -273,6 +365,14 @@ struct Continuation {
 }
 
 impl Session {
+    fn review_for(&mut self, request: &str) -> Option<&mut Review> {
+        [&mut self.review, &mut self.next_review]
+            .into_iter()
+            .flatten()
+            .find(|(id, _)| id == request)
+            .map(|(_, review)| review)
+    }
+
     fn send(&self, sample: Sample, id: Option<&str>, harness: Option<&str>, model: Option<&str>) {
         self.observer.record(
             Scope {
@@ -342,16 +442,31 @@ impl Session {
                 self.activity(working.then(|| Activity::observed(detail.as_deref())), now);
             }
             PoolEvent::ApprovalUpdated(record) => {
+                if self
+                    .review
+                    .as_ref()
+                    .is_some_and(|(id, _)| id != &record.approval_id)
+                    && self
+                        .next_review
+                        .as_ref()
+                        .is_none_or(|(id, _)| id != &record.approval_id)
+                {
+                    return;
+                }
                 self.activity(None, now);
                 if self
                     .review
                     .as_ref()
                     .is_none_or(|(id, _)| id != &record.approval_id)
                 {
-                    self.review = Some((record.approval_id.clone(), Review::default()));
+                    self.review = Some(
+                        self.next_review
+                            .take_if(|(id, _)| id == &record.approval_id)
+                            .unwrap_or_else(|| (record.approval_id.clone(), Review::default())),
+                    );
                 }
                 if let Some((_, review)) = &mut self.review {
-                    let sample = review.sample(record.state, self.mode, now);
+                    let sample = review.sample(record.state, now);
                     self.send(
                         sample,
                         Some(&record.approval_id),
@@ -547,11 +662,11 @@ mod tests {
             observer: store.observe("synthetic".into()).unwrap(),
             launch: None,
             id: "synthetic".into(),
-            mode: ReviewMode::Auto,
             model: None,
             harness: None,
             work: Work::default(),
             review: None,
+            next_review: None,
             sequence: 0,
             pending: None,
         }))));
@@ -676,16 +791,22 @@ mod tests {
         ));
     }
 
+    impl Health {
+        pub(in crate::swap) fn fixture(store: &vapor_store::local_health::Development) -> Self {
+            Self(Some(Arc::new(Mutex::new(observed_session(store)))))
+        }
+    }
+
     fn observed_session(store: &vapor_store::local_health::Development) -> Session {
         Session {
             observer: store.observe("s".into()).unwrap(),
             launch: None,
             id: "s".into(),
-            mode: ReviewMode::Auto,
             model: None,
             harness: None,
             work: Work::default(),
             review: None,
+            next_review: None,
             sequence: 0,
             pending: None,
         }
@@ -838,22 +959,120 @@ mod tests {
         }
     }
 
+    // spec[verify health.review.outcomes]
+    #[test]
+    fn approval_stages_follow_the_request_across_handoffs_and_late_workers() {
+        use ApprovalState::*;
+        use ReviewStage::*;
+        let dir = tempfile::tempdir().unwrap();
+        let store = vapor_store::local_health::Development::in_state(dir.path());
+        store.configure(true).unwrap();
+        let health = Health(Some(Arc::new(Mutex::new(observed_session(&store)))));
+        let start = Instant::now();
+        let at = |millis| start + Duration::from_millis(millis);
+        let event = |id, state, time| {
+            health.with(|session| {
+                session.observe(&PoolEvent::ApprovalUpdated(approval(id, state)), at(time));
+            })
+        };
+        health.review_started("a", ApprovalMode::Auto, at(0));
+        event("a", Reviewing, 1);
+        health.review_started("b", ApprovalMode::Off, at(5));
+        event("a", Withdrawn, 6);
+        // The next policy is Auto when the delayed event arrives. It
+        // cannot claim the request opened with session approval off.
+        let enabled = Approver::new(
+            ApprovalMode::Auto,
+            vapor_proto::SessionId("s".into()),
+            crate::autopilot::Pace::default(),
+        );
+        health.approval_context(&approval("b", Reviewing), &enabled);
+        event("b", Reviewing, 7);
+        health.intervention("b", ReviewCause::Disabled, false);
+        event("b", Escalated, 9);
+        event("b", Answered, 11);
+
+        // A worker can start before Reviewing is emitted. The stage and
+        // the effective mode must stay with this request alone.
+        health.review_started("c", ApprovalMode::Auto, at(12));
+        health.review_stage("c", LookupStarted, at(15));
+        event("c", Reviewing, 16);
+        health.review_stage("a", VerdictReady, at(17));
+        event("a", Reviewing, 17);
+        event("a", Withdrawn, 18);
+        for (stage, millis) in [
+            (LookupFinished, 20),
+            (VerdictReady, 37),
+            (VerdictReceived, 39),
+            (AnswerWritten, 46),
+            (AnswerWritten, 47),
+        ] {
+            health.review_stage("c", stage, at(millis));
+        }
+        event("c", Approved, 57);
+        health.review_started("d", ApprovalMode::Auto, at(60));
+        event("d", Reviewing, 60);
+        health.intervention("d", ReviewCause::DeliveryFailed, true);
+        event("d", Escalated, 70);
+        health.review_stage("d", AnswerWritten, at(80));
+        event("d", Withdrawn, 84);
+        drop(health);
+
+        let a = store.report(Scope::default()).unwrap().current.approvals;
+        assert_eq!((a.auto, a.off, a.answered, a.approved), (3, 1, 1, 1));
+        assert_eq!(
+            (a.withdrawn, a.untimed, a.failed, a.answer_expired),
+            (2, 1, 1, 1)
+        );
+        assert_eq!(a.causes[&ReviewCause::Disabled], 1);
+        assert_eq!(a.intervention.percent, Some(50.0));
+        assert_eq!(a.person_ms.p50, Some(2));
+        assert_eq!(a.auto_review_ms.p50, Some(45));
+        assert_eq!((a.review_ms.p50, a.review_ms.p95), (Some(10), Some(45)));
+        assert_eq!(
+            (a.withdrawn_ms.p50, a.withdrawn_ms.p95),
+            (Some(6), Some(24))
+        );
+        for (duration, expected) in [
+            (a.queue_ms, 3),
+            (a.lookup_ms, 5),
+            (a.judge_ms, 17),
+            (a.verdict_delivery_ms, 2),
+            (a.verdict_to_write_ms, 7),
+            (a.request_to_write_ms, 34),
+            (a.acceptance_ms, 11),
+        ] {
+            assert_eq!((duration.count, duration.p95), (1, Some(expected)));
+        }
+    }
+
+    #[test]
+    fn missing_or_reversed_stages_do_not_turn_into_instant_answers() {
+        let start = Instant::now();
+        let mut r = Review::default();
+        r.mark(
+            ReviewStage::LookupFinished,
+            start + Duration::from_millis(3),
+        );
+        r.mark(ReviewStage::VerdictReady, start + Duration::from_millis(1));
+        assert_eq!(r.timing(ApprovalState::Withdrawn, start), None);
+        let disabled = Health::default();
+        disabled.review_started("a", ApprovalMode::Auto, start);
+        disabled.review_stage("a", ReviewStage::LookupStarted, start);
+        assert!(!disabled.enabled());
+    }
+
     #[test]
     fn a_persons_wait_is_separate_from_automatic_review_latency() {
         let start = Instant::now();
-        let mut review = Review::default();
-        review.sample(ApprovalState::Reviewing, ReviewMode::Auto, start);
+        let mut review = Review {
+            mode: Some(ReviewMode::Auto),
+            ..Review::default()
+        };
+        review.sample(ApprovalState::Reviewing, start);
         review.cause = Some(ReviewCause::JudgeUnavailable);
-        review.sample(
-            ApprovalState::Escalated,
-            ReviewMode::Auto,
-            start + Duration::from_millis(20),
-        );
-        let done = review.sample(
-            ApprovalState::Answered,
-            ReviewMode::Auto,
-            start + Duration::from_millis(820),
-        );
+        review.sample(ApprovalState::Escalated, start + Duration::from_millis(20));
+        let done = review.sample(ApprovalState::Answered, start + Duration::from_millis(820));
         assert!(matches!(
             done,
             Sample::Approval {

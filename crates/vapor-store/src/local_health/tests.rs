@@ -236,6 +236,7 @@ fn one_request_can_escalate_and_be_answered_without_becoming_a_denial() {
             reached_person: matches!(state, ReviewOutcome::Escalated | ReviewOutcome::Answered),
             review_ms: Some(10),
             person_ms: None,
+            timing: None,
         };
         writer
             .append(context(), &review, Some(key), "v", 100)
@@ -831,6 +832,7 @@ fn a_persons_decision_when_review_is_off_is_not_a_technical_success() {
                 reached_person: true,
                 review_ms: None,
                 person_ms: None,
+                timing: None,
             },
         )
     };
@@ -873,6 +875,7 @@ fn a_technical_interruption_survives_a_manual_answer_but_policy_is_not_a_failure
                 cause: Some(cause),
                 review_ms: Some(8),
                 person_ms: Some(900),
+                timing: None,
             },
         )
     });
@@ -1180,4 +1183,315 @@ fn submission_latency_uses_one_same_installation_receipt_and_survives_late_attac
     permit.record_submission("job", 124_980);
     let d = h.report(context()).unwrap().current.dispatches;
     assert_eq!(d.client_to_host_ms.count, 0);
+}
+
+// spec[verify health.review.outcomes]
+#[test]
+fn a_withdrawn_request_preserves_its_fault_but_never_adds_a_success() {
+    let samples = [
+        ReviewCause::JudgeAsked,
+        ReviewCause::ReviewOnly,
+        ReviewCause::DeliveryFailed,
+    ]
+    .into_iter()
+    .map(|cause| {
+        (
+            0,
+            Sample::Approval {
+                mode: ReviewMode::Auto,
+                outcome: ReviewOutcome::Withdrawn,
+                reached_person: true,
+                cause: Some(cause),
+                review_ms: Some(9),
+                person_ms: None,
+                timing: None,
+            },
+        )
+    });
+    let a = Window::from_rows("build", samples).approvals;
+    assert_eq!((a.failed, a.withdrawn), (1, 3));
+    assert_eq!(a.technical_failure.denominator, 1);
+    assert_eq!(a.technical_failure.percent, Some(100.0));
+    assert_eq!(a.causes[&ReviewCause::JudgeAsked], 1);
+}
+
+// spec[verify health.sample.evidence]
+#[test]
+fn pending_ages_start_at_the_latest_state_and_leave_the_window_on_completion() {
+    let fixture = Fixture::new();
+    let host = fixture.health();
+    host.configure(true).unwrap();
+    let writer = host.writer().unwrap().unwrap();
+    let emit = |key, outcome, time| {
+        let sample = Sample::Approval {
+            outcome,
+            mode: ReviewMode::Auto,
+            cause: None,
+            reached_person: outcome == ReviewOutcome::Escalated,
+            review_ms: None,
+            person_ms: None,
+            timing: None,
+        };
+        writer
+            .append(context(), &sample, Some(key), "build", time)
+            .unwrap();
+    };
+    emit("one", ReviewOutcome::Reviewing, 60);
+    emit("two", ReviewOutcome::Reviewing, 62);
+    emit("two", ReviewOutcome::Escalated, 90);
+    emit("three", ReviewOutcome::Reviewing, 100);
+    let report = || {
+        serde_json::to_value(
+            host.read(context(), "build", 100)
+                .unwrap()
+                .current
+                .approvals,
+        )
+        .unwrap()
+    };
+    let a = report();
+    assert_eq!(a["oldest_review_age_secs"], 40);
+    assert_eq!(a["oldest_wait_age_secs"], 10);
+    assert_eq!(a["review_ms"]["count"], 0);
+    emit("two", ReviewOutcome::Answered, 100);
+    emit("one", ReviewOutcome::Withdrawn, 100);
+    assert!(report()["oldest_wait_age_secs"].is_null());
+    assert_eq!(report()["oldest_review_age_secs"], 0);
+    emit("three", ReviewOutcome::Approved, 100);
+    assert!(report()["oldest_review_age_secs"].is_null());
+}
+
+// spec[verify health.development.revisions] spec[verify health.review.outcomes]
+#[test]
+fn matched_auto_interventions_include_handoffs_without_judging_them_as_faults() {
+    use ReviewMode::{Auto, Off, Review};
+    use ReviewOutcome::{Answered, Approved, Escalated, Reviewing, Withdrawn};
+    let request = |mode, outcome, reached_person| Sample::Approval {
+        mode,
+        outcome,
+        reached_person,
+        cause: reached_person.then_some(ReviewCause::JudgeAsked),
+        review_ms: None,
+        person_ms: None,
+        timing: None,
+    };
+    for (n, reverse, signal) in [
+        (19, false, "too_few"),
+        (20, false, "review"),
+        (20, true, "improved"),
+    ] {
+        let mut comparison = compare::Comparisons::default();
+        let group = [vec![1], vec![2], vec![3]];
+        for current in [false, true] {
+            for ignored in [
+                request(Review, Answered, true),
+                request(Off, Escalated, true),
+                request(Auto, Reviewing, false),
+                request(Auto, Withdrawn, false),
+            ] {
+                comparison.observe(current, group.clone(), ignored);
+            }
+            for i in 0..n {
+                let sample = if current != reverse {
+                    request(Auto, [Answered, Escalated, Withdrawn][i % 3], true)
+                } else {
+                    request(Auto, Approved, false)
+                };
+                comparison.observe(current, group.clone(), sample);
+            }
+        }
+        // A group represented in one build alone must not lower its rate.
+        comparison.observe(true, Default::default(), request(Auto, Approved, false));
+        let changes = comparison.finish(Scope::default());
+        let json = serde_json::to_value(&changes).unwrap();
+        let rate = json
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["metric"] == "auto_review_intervention")
+            .expect("Auto handoffs need a separate build comparison");
+        assert_eq!(rate["unit"], "intervention_percent");
+        assert_eq!(rate["groups"], 1);
+        assert_eq!(rate["per_build"], n);
+        assert_eq!(rate["signal"], signal);
+        assert_eq!(rate["previous"], if reverse { 100.0 } else { 0.0 });
+        assert_eq!(rate["current"], if reverse { 0.0 } else { 100.0 });
+        let failures = changes
+            .iter()
+            .find(|c| c.metric == Metric::AutoReviewFailure)
+            .unwrap();
+        assert_eq!((failures.previous, failures.current), (0.0, 0.0));
+        assert_eq!(changes.len(), 2);
+    }
+}
+
+// spec[verify health.review.outcomes]
+#[test]
+fn a_handoff_followed_by_approval_counts_once_and_cannot_lower_the_auto_median() {
+    let approvals = [false, true].into_iter().map(|reached_person| {
+        (
+            0,
+            Sample::Approval {
+                mode: ReviewMode::Auto,
+                outcome: ReviewOutcome::Approved,
+                cause: None,
+                reached_person,
+                review_ms: Some(if reached_person { 1 } else { 200 }),
+                person_ms: None,
+                timing: None,
+            },
+        )
+    });
+    let report = Window::from_rows("build", approvals).approvals;
+    assert_eq!(report.auto, 2);
+    assert_eq!(report.intervention.denominator, 2);
+    assert_eq!(report.intervention.percent, Some(50.0));
+    assert_eq!(report.autonomy.percent, Some(50.0));
+    assert_eq!(report.auto_review_ms.count, 1);
+    assert_eq!(report.auto_review_ms.p50, Some(200));
+}
+
+// spec[verify health.development.revisions]
+#[test]
+fn only_matched_automatic_completions_can_move_the_review_latency_signal() {
+    let fixture = Fixture::new();
+    let host = fixture.health();
+    host.configure(true).unwrap();
+    let writer = host.writer().unwrap().unwrap();
+    let approved = |ms| Sample::Approval {
+        mode: ReviewMode::Auto,
+        outcome: ReviewOutcome::Approved,
+        cause: None,
+        reached_person: false,
+        review_ms: Some(ms),
+        person_ms: None,
+        timing: None,
+    };
+    for (build, ms) in [("a", 10), ("b", 500)] {
+        for at in [100; 19].into_iter().chain([101]) {
+            writer
+                .append(context(), &approved(ms), None, build, at)
+                .unwrap();
+        }
+        let withdrawn = Sample::Approval {
+            mode: ReviewMode::Auto,
+            outcome: ReviewOutcome::Withdrawn,
+            cause: None,
+            reached_person: false,
+            review_ms: Some(ms),
+            person_ms: None,
+            timing: None,
+        };
+        writer
+            .append(context(), &withdrawn, None, build, 100)
+            .unwrap();
+    }
+    writer
+        .append(
+            Scope {
+                model: Some("other"),
+                ..context()
+            },
+            &approved(0),
+            None,
+            "b",
+            100,
+        )
+        .unwrap();
+    for (time, per_build, signal) in [(100, 19, "too_few"), (101, 20, "review")] {
+        let report = host.read(Scope::default(), "b", time).unwrap();
+        assert_eq!(report.current.approvals.auto_review_ms.count, per_build + 1);
+        let values = serde_json::to_value(report.comparisons).unwrap();
+        let change = values
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["metric"] == "auto_review_latency")
+            .unwrap();
+        assert_eq!(change["groups"], 1);
+        assert_eq!(change["per_build"], per_build);
+        assert_eq!(change["signal"], signal);
+    }
+}
+
+// spec[verify health.review.outcomes] spec[verify health.development.local]
+#[test]
+fn upgrading_health_keeps_partial_review_evidence_in_the_original_opt_in_window() {
+    let fixture = Fixture::new();
+    let host = fixture.health();
+    host.configure(true).unwrap();
+    let writer = host.writer().unwrap().unwrap();
+    let event = |outcome, timing| Sample::Approval {
+        mode: ReviewMode::Auto,
+        outcome,
+        reached_person: outcome == ReviewOutcome::Escalated,
+        cause: (outcome == ReviewOutcome::Escalated).then_some(ReviewCause::JudgeUnavailable),
+        review_ms: None,
+        person_ms: None,
+        timing,
+    };
+    let waiting = event(ReviewOutcome::Reviewing, None);
+    writer
+        .append(context(), &waiting, Some("old"), "v", 0)
+        .unwrap();
+    writer
+        .db
+        .exec_batch("ALTER TABLE samples DROP COLUMN review_timing;")
+        .unwrap();
+    drop(writer);
+
+    // An upgraded writer keeps older samples and can store a partial review.
+    let writer = host.writer().unwrap().unwrap();
+    let timing = ReviewTiming {
+        lookup_ms: Some(0),
+        judge_ms: Some(17),
+        ..ReviewTiming::default()
+    };
+    let failed = event(ReviewOutcome::Escalated, Some(timing));
+    assert!(
+        writer
+            .append(context(), &failed, Some("new"), "v", 20)
+            .unwrap()
+    );
+    assert!(
+        !writer
+            .append(context(), &waiting, Some("new"), "v", 24)
+            .unwrap()
+    );
+    let rows = writer
+        .db
+        .query("SELECT data FROM samples ORDER BY seq", &[])
+        .unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].json::<Sample>(0).unwrap(), waiting);
+    assert_eq!(
+        rows[1].json::<Sample>(0).unwrap(),
+        event(ReviewOutcome::Escalated, None)
+    );
+    let a = host.read(context(), "v", 25).unwrap().current.approvals;
+    assert_eq!(
+        (a.oldest_review_age_secs, a.oldest_wait_age_secs),
+        (Some(25), Some(5))
+    );
+    assert_eq!((a.untimed, a.failed, a.waiting), (2, 1, 1));
+    assert_eq!(a.causes[&ReviewCause::JudgeUnavailable], 1);
+    assert_eq!(a.lookup_ms.p50, Some(0));
+    assert_eq!(a.judge_ms.p95, Some(17));
+    assert_eq!(a.verdict_delivery_ms.count, 0);
+    assert_eq!(a.intervention.percent, Some(100.0));
+    assert!(
+        serde_json::from_str::<ReviewTiming>(r#"{"answer_expired":false,"command":"example"}"#)
+            .is_err()
+    );
+    host.configure(false).unwrap();
+    host.configure(true).unwrap();
+    assert!(
+        !writer
+            .append(context(), &failed, Some("stale"), "v", 26)
+            .unwrap()
+    );
+    assert_eq!(
+        host.read(context(), "v", 26).unwrap().current.observations,
+        0
+    );
 }

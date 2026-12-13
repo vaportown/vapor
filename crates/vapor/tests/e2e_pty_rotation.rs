@@ -543,10 +543,17 @@ mod unix_e2e {
                     !output.status.success(),
                     "{marker} changed capture to {action}"
                 );
-                assert!(String::from_utf8_lossy(&output.stderr).contains("person's local client"));
+                let error = String::from_utf8_lossy(&output.stderr);
+                assert!(error.contains("person's local client"));
+                assert!(error.contains("Settings > General > Health"));
+                assert!(error.contains("outside a Vapor session"));
                 assert_ne!(health.report(Default::default()).unwrap().enabled, enabled);
             }
-            assert!(run(action, None).status.success());
+            let changed = run(action, None);
+            assert!(changed.status.success());
+            if enabled {
+                assert!(String::from_utf8_lossy(&changed.stdout).contains("new sessions"));
+            }
             assert_eq!(health.report(Default::default()).unwrap().enabled, enabled);
         }
     }
