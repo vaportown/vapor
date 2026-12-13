@@ -20,6 +20,7 @@ pub mod ui;
 pub mod voice;
 pub mod workflow_view;
 mod workspace;
+mod wrapped;
 
 use std::io::{self, Stdout, Write};
 use std::time::{Duration, Instant};

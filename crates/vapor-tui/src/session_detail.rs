@@ -3,14 +3,13 @@
 
 //! A terminal detail keeps the latest turn in view and exposes the complete text on demand.
 
-use crate::{TuiState, pointer::WidgetId, ui::color};
+use crate::{TuiState, pointer::WidgetId, ui::color, wrapped::Wrapped};
 use crossterm::event::KeyCode;
 use ratatui::{
     Frame,
     layout::Rect,
     style::{Modifier, Style},
     text::{Line, Text},
-    widgets::{Paragraph, Wrap},
 };
 use std::cell::Cell;
 use vapor_app_core::InputMode;
@@ -26,10 +25,10 @@ pub(crate) struct Sections {
 #[derive(Clone, Copy, Debug, Default)]
 struct Position {
     pending: Option<bool>,
-    offset: u16,
-    last: u16,
-    first_step: u16,
-    step: u16,
+    offset: usize,
+    last: usize,
+    first_step: usize,
+    step: usize,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -64,29 +63,24 @@ impl Reader {
 
     pub(crate) fn wheel(&self, delta: i16) {
         let mut page = self.0.get();
-        page.offset = page.offset.saturating_add_signed(delta).min(page.last);
+        page.offset = page
+            .offset
+            .saturating_add_signed(isize::from(delta))
+            .min(page.last);
         self.0.set(page);
     }
 }
 
-fn wrapped(text: Text<'_>) -> Paragraph<'_> {
-    Paragraph::new(text).wrap(Wrap { trim: false })
-}
-
-fn height(content: &Paragraph<'_>, width: u16) -> u16 {
-    content.line_count(width).min(usize::from(u16::MAX)) as u16
-}
-
 struct Part {
-    paragraph: Paragraph<'static>,
-    rows: u16,
-    preview: u16,
+    paragraph: Wrapped<'static>,
+    rows: usize,
+    preview: usize,
 }
 
 impl Part {
     fn new(body: Text<'static>, width: u16) -> Self {
-        let paragraph = wrapped(body);
-        let rows = height(&paragraph, width);
+        let paragraph = Wrapped::new(body, width);
+        let rows = paragraph.rows;
         Self {
             paragraph,
             rows,
@@ -97,7 +91,7 @@ impl Part {
 
 // Preserve a line of each text in the initial view. Omit labels on the shortest
 // terminals and leave the complete text in the same order for scrolling.
-fn pair(lines: [(&'static str, Line<'static>); 2], width: u16, space: u16) -> [Part; 2] {
+fn pair(lines: [(&'static str, Line<'static>); 2], width: u16, space: usize) -> [Part; 2] {
     let [mut first, mut second] = lines.map(|(label, line)| {
         let mut text = Text::default();
         if space >= 6 {
@@ -120,8 +114,10 @@ fn parts(body: Text<'static>, sections: Option<Sections>, area: Rect) -> Vec<Par
     let Some(sections) = sections else {
         return vec![header];
     };
-    header.preview = header.rows.min(area.height.saturating_sub(4).max(1));
-    let mut space = area.height - header.preview;
+    header.preview = header
+        .rows
+        .min(usize::from(area.height.saturating_sub(4).max(1)));
+    let mut space = usize::from(area.height) - header.preview;
     let mut parts = vec![header];
     if let Some([chapter, latest]) = sections.confirmed {
         // A short detail opens on the original. The confirmed pair remains
@@ -168,8 +164,8 @@ pub(crate) fn draw(
     let parts = parts(body, sections, area);
     let total = parts
         .iter()
-        .fold(0_u16, |rows, part| rows.saturating_add(part.rows));
-    let last = total.saturating_sub(area.height);
+        .fold(0_usize, |rows, part| rows.saturating_add(part.rows));
+    let last = total.saturating_sub(usize::from(area.height));
     let old = state.detail_reader.0.get();
     let offset = if old.pending == pending {
         old.offset.min(last)
@@ -179,8 +175,8 @@ pub(crate) fn draw(
 
     // The opening view previews several regions of one document. Begin the
     // next page one row before the first gap, so paging cannot skip text.
-    let step = area.height.saturating_sub(1).max(1);
-    let mut contiguous = 0_u16;
+    let step = usize::from(area.height.saturating_sub(1).max(1));
+    let mut contiguous = 0_usize;
     for part in &parts {
         contiguous = contiguous.saturating_add(part.preview);
         if part.preview < part.rows {
@@ -206,12 +202,10 @@ pub(crate) fn draw(
         } else {
             part.rows - skip
         };
-        let visible = available.min(area.bottom() - y);
+        let visible = available.min(usize::from(area.bottom() - y)) as u16;
         if visible > 0 {
-            frame.render_widget(
-                part.paragraph.scroll((skip, 0)),
-                Rect::new(area.x, y, area.width, visible),
-            );
+            part.paragraph
+                .draw(frame, Rect::new(area.x, y, area.width, visible), skip);
             y += visible;
         }
         skip = 0;

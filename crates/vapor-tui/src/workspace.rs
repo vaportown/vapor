@@ -174,18 +174,12 @@ fn back_block<'a>(state: &TuiState, area: Rect, title: &'a str, label: &'a str) 
 }
 
 /// Clamp to the final visible row after a host refresh, a resize, or repeated scrolling.
-fn draw_scrolled(frame: &mut Frame, area: Rect, state: &TuiState, text: Paragraph<'_>) {
-    let paragraph = text.wrap(Wrap { trim: false });
-    let requested = state.page_scroll.get();
-    if requested != 0 {
-        let last = paragraph
-            .line_count(area.width)
-            .saturating_sub(usize::from(area.height));
-        state
-            .page_scroll
-            .set(requested.min(u16::try_from(last).unwrap_or(u16::MAX)));
-    }
-    frame.render_widget(paragraph.scroll((state.page_scroll.get(), 0)), area);
+fn draw_scrolled(frame: &mut Frame, area: Rect, state: &TuiState, text: Text<'_>) {
+    let page = crate::wrapped::Wrapped::new(text, area.width);
+    let last = page.rows.saturating_sub(usize::from(area.height));
+    let skip = state.page_scroll.get().min(last);
+    state.page_scroll.set(skip);
+    page.draw(frame, area, skip);
 }
 
 fn plugins(frame: &mut Frame, area: Rect, state: &TuiState) {
@@ -206,7 +200,7 @@ fn plugins(frame: &mut Frame, area: Rect, state: &TuiState) {
         .split(body);
         let rendered = crate::canvas::draw(frame, state, viewport[1], node);
         let rect = if rendered { viewport[0] } else { body };
-        draw_scrolled(frame, rect, state, Paragraph::new(text));
+        draw_scrolled(frame, rect, state, Text::from(text));
         return;
     }
     let lifecycle = if state.plugins.is_empty() {
@@ -728,7 +722,10 @@ impl<'a> SessionLine<'a> {
             if row.selected {
                 style = style.bg(color(surface::SELECTION));
             }
-            if state.hovered(&WidgetId::Session(row.task.id.clone())) {
+            if state.hovered(&WidgetId::Session(
+                row.task.host_id.clone(),
+                row.task.id.clone(),
+            )) {
                 style = style.add_modifier(Modifier::UNDERLINED);
             }
         }
@@ -926,7 +923,7 @@ fn sessions(frame: &mut Frame, area: Rect, state: &TuiState) {
             if let Some(row) = line.row() {
                 state.record(
                     Rect::new(inner.x, inner.y + i as u16, inner.width, 1),
-                    WidgetId::Session(row.task.id.clone()),
+                    WidgetId::Session(row.task.host_id.clone(), row.task.id.clone()),
                 );
             }
         }
@@ -1100,7 +1097,7 @@ fn missions(frame: &mut Frame, area: Rect, state: &TuiState) {
         let border = block("Mission");
         let inner = border.inner(area);
         frame.render_widget(border, area);
-        draw_scrolled(frame, inner, state, Paragraph::new(lines));
+        draw_scrolled(frame, inner, state, Text::from(lines));
         return;
     }
     if state.missions.is_empty() {

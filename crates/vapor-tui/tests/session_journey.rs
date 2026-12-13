@@ -1135,6 +1135,121 @@ fn compact_detail_survives_search_and_host_loss() {
     assert!(!lost.contains("Session detail") && !lost.contains("Review sidebar"));
 }
 
+fn compact_sessions(rows: Vec<TaskRecord>) -> TuiState {
+    let mut state = TuiState::new(
+        Default::default(),
+        GraphicsMode::UnicodeTruecolor,
+        "Rex",
+        "Local",
+    );
+    state.set_terminal_width(54);
+    state.handle_key(KeyCode::Char('1'));
+    state.update_tasks(rows);
+    state
+}
+
+// spec[verify ui.navigation.compact-detail]
+#[test]
+fn navigation_refresh_does_not_open_another_match_when_a_title_changes() {
+    let mut first = task("a", "Check tablet", "working");
+    let other = task("b", "Repair tablet", "working");
+    let mut state = compact_sessions(vec![first.clone(), other.clone()]);
+    for key in "/tablet".chars() {
+        state.handle_key(KeyCode::Char(key));
+    }
+    state.handle_key(KeyCode::Enter);
+    state.handle_key(KeyCode::Enter);
+    assert!(state.detail_open);
+    assert_eq!(state.selected_task().unwrap().id, "a");
+    first.title = "Check keyboard".into();
+    state.update_tasks(vec![first, other]);
+    assert_eq!(state.selected_task().unwrap().id, "b");
+    assert!(!state.detail_open);
+}
+
+#[test]
+fn navigation_refresh_closes_a_menu_before_another_session_takes_its_place() {
+    for rows in [vec![], vec![task("b", "Other", "working")]] {
+        let mut state = compact_sessions(vec![task("a", "Original", "working")]);
+        state.handle_key(KeyCode::Char('.'));
+        assert_eq!(state.editor, vapor_app_core::InputMode::ContextMenu);
+        state.update_tasks(rows);
+        assert_eq!(state.editor, vapor_app_core::InputMode::Normal);
+        assert!(!state.detail_open);
+    }
+}
+
+#[test]
+fn navigation_refresh_keeps_a_host_local_id_bound_to_the_chosen_row() {
+    let mut first = task("same", "First", "working");
+    let mut other = task("same", "Other", "working");
+    first.host_id = Some(vapor_proto::HostId("one".into()));
+    other.host_id = Some(vapor_proto::HostId("two".into()));
+    first.updated_at_secs += 1;
+    for live in [true, false] {
+        let mut state = compact_sessions(vec![other.clone(), first.clone()]);
+        state.handle_key(KeyCode::Enter);
+        assert!(state.detail_open);
+        assert_eq!(state.selected_task().unwrap().title, "First");
+        state.handle_key(KeyCode::Char('j'));
+        assert_eq!(state.selected_task().unwrap().title, "Other");
+        assert!(state.detail_open);
+        if live {
+            let mut feed = vapor_tui::surface_feed::SurfaceProjection::default();
+            let frame = serde_json::json!({"kind":"event","body":{"type":"task_removed","task_id":"same","host_id":"two"}});
+            feed.receive(&mut state, &serde_json::to_vec(&frame).unwrap())
+                .unwrap();
+        } else {
+            state.update_tasks(vec![first.clone()]);
+        }
+        assert!(!state.detail_open);
+        assert_eq!(state.selected_task().unwrap().title, "First");
+    }
+}
+
+// spec[verify session.title.automatic]
+#[test]
+fn navigation_refresh_does_not_load_private_views_behind_the_composer() {
+    let mut row = task("one", "Review", "working");
+    row.host_id = Some(vapor_proto::HostId("studio".into()));
+    row.session_id = Some(vapor_proto::SessionId("wrapper".into()));
+    let mut state = compact_sessions(vec![row]);
+    let area = ratatui::layout::Rect::new(0, 0, 54, 22);
+    let ids = state.session_refresh_ids(area);
+    assert!(state.summary_query("studio", &ids).is_some());
+    state.handle_key(KeyCode::Char('n'));
+    assert_eq!(state.editor, vapor_app_core::InputMode::Composer);
+    assert!(!state.showing_sessions());
+    assert!(state.session_refresh_ids(area).is_empty());
+    assert!(state.summary_query("studio", &ids).is_none());
+    state.handle_key(KeyCode::Esc);
+    assert!(state.summary_query("studio", &ids).is_some());
+}
+
+#[test]
+fn navigation_refresh_reaches_the_end_beyond_a_terminal_coordinate() {
+    let mut row = task("one", "Long prompt", "working");
+    row.prompt = format!(
+        "start{}{}tail-marker",
+        "\n".repeat(65_510),
+        "x\n".repeat(32)
+    );
+    let mut state = compact_sessions(vec![row]);
+    let mut screen = Terminal::new(TestBackend::new(54, 22)).unwrap();
+    state.handle_key(KeyCode::Enter);
+    screen.draw(|f| ui::draw_frame(f, &state)).unwrap();
+    state.handle_key(KeyCode::End);
+    screen.draw(|f| ui::draw_frame(f, &state)).unwrap();
+    let text: String = screen
+        .backend()
+        .buffer()
+        .content
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect();
+    assert!(text.contains("tail-marker"));
+}
+
 // spec[verify ui.navigation.compact-detail]
 #[test]
 fn a_live_removal_closes_only_the_missing_detail() {

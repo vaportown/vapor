@@ -89,7 +89,7 @@ pub struct TuiState {
     pub(crate) frame: std::cell::RefCell<crate::pointer::FrameCtx>,
     pub(crate) hover: Option<crate::pointer::WidgetId>,
     pub page_selection: usize,
-    pub page_scroll: std::cell::Cell<u16>,
+    pub page_scroll: std::cell::Cell<usize>,
     pub(crate) tasks: Vec<TaskRecord>,
     // Person-only text stays out of shared task records, slots, and plugin inputs.
     summaries: Option<SessionSummaries>,
@@ -313,9 +313,13 @@ impl TuiState {
     }
 
     pub(crate) fn present(&mut self) {
-        // A removed session returns to the list even when another row takes its place.
-        let keep_detail = self.detail_open && self.selected_task().is_some();
         self.drop_stale_summaries();
+        // Navigation updates the browser before presentation. A refresh can
+        // silently pick a fallback row when the requested match disappears.
+        let requested = self
+            .tasks
+            .iter()
+            .find(|task| self.browser.is_selected(task));
         let batch = self.summaries.as_ref();
         let next = self
             .browser
@@ -329,20 +333,30 @@ impl TuiState {
                     .title
                     .as_deref()
             });
-        if self.sessions.selected_task_id != next.selected_task_id {
+        if !self
+            .selected_task()
+            .is_some_and(|old| self.browser.is_selected(old))
+        {
             self.detail_reader.clear();
+            if self.editor == InputMode::ContextMenu {
+                self.editor = InputMode::Normal;
+                self.menu_selection = 0;
+            }
         }
+        self.detail_open &= requested.is_some_and(|task| self.browser.is_selected(task));
         self.sessions = next;
-        self.detail_open = keep_detail && self.sessions.selected_task_id.is_some();
     }
 
     /// Only a visible Sessions surface may retain the local chapter projection.
     pub fn showing_sessions(&self) -> bool {
-        self.workspace == WorkspaceTab::Sessions
+        self.workspace == WorkspaceTab::Sessions && self.editor != InputMode::Composer
     }
 
     /// Fetch visuals for the rows on screen, including compact detail.
     pub fn session_refresh_ids(&self, area: ratatui::layout::Rect) -> Vec<String> {
+        if !self.showing_sessions() {
+            return Vec::new();
+        }
         let mut ids = crate::workspace::visible_rows(self, area)
             .into_iter()
             .take(128)
@@ -359,6 +373,9 @@ impl TuiState {
 
     /// Prioritize the detail pane if the terminal can fit more than one batch.
     pub fn summary_query(&mut self, host_id: &str, visible: &[String]) -> Option<SummaryRead> {
+        if self.editor == InputMode::Composer {
+            return None;
+        }
         let mut tasks: Vec<SessionSelection> = Vec::new();
         let mut sources = Vec::new();
         let mut observed = Vec::new();
@@ -420,7 +437,7 @@ impl TuiState {
         read: &SummaryRead,
         next: Option<SessionSummaries>,
     ) -> bool {
-        if read.generation != self.summary_generation {
+        if self.editor == InputMode::Composer || read.generation != self.summary_generation {
             return false;
         }
         let Some(next) = next.filter(|rows| read.query.accepts(rows)) else {
@@ -532,7 +549,7 @@ impl TuiState {
     }
 
     pub fn missing_icons(&self, area: ratatui::layout::Rect) -> Vec<String> {
-        if self.graphics_mode != GraphicsMode::KittyGraphics {
+        if !self.showing_sessions() || self.graphics_mode != GraphicsMode::KittyGraphics {
             return vec![];
         }
         crate::workspace::visible_icons(self, area)
@@ -566,19 +583,34 @@ impl TuiState {
         }
     }
 
-    pub(crate) fn select_session(&mut self, id: &str) {
-        self.browser.select_task_id(Some(id.to_owned()));
+    pub(crate) fn select_session(&mut self, host: &Option<vapor_proto::HostId>, id: &str) -> bool {
+        // A pointer event may arrive after its frame has been superseded.
+        let Some(row) = self
+            .sessions
+            .sections
+            .iter()
+            .flat_map(|s| &s.rows)
+            .find(|row| row.task.id == id && &row.task.host_id == host)
+        else {
+            return false;
+        };
+        self.browser.select_record(&row.task);
         self.present();
+        self.selected_task()
+            .is_some_and(|task| task.id == id && &task.host_id == host)
     }
 
     pub fn selected_task(&self) -> Option<&TaskRecord> {
-        self.tasks
+        self.sessions
+            .sections
             .iter()
-            .find(|task| Some(&task.id) == self.sessions.selected_task_id.as_ref())
+            .flat_map(|s| &s.rows)
+            .find(|row| row.selected)
+            .map(|row| &row.task)
     }
 
     pub fn accept_task(&mut self, task: TaskRecord) {
-        self.browser.select_task_id(Some(task.id.clone()));
+        self.browser.select_record(&task);
         self.tasks
             .retain(|row| row.id != task.id || row.host_id != task.host_id);
         self.tasks.push(task);
@@ -922,6 +954,7 @@ impl TuiState {
                             }
                             Some("composer.open") => {
                                 self.editor = InputMode::Composer;
+                                self.clear_session_summaries();
                                 self.draft = self.voice_reopen();
                                 self.composer.reset(&self.draft);
                             }
@@ -994,6 +1027,7 @@ impl TuiState {
                 self.draft = if self.editor == InputMode::Search {
                     self.browser.query().to_string()
                 } else {
+                    self.clear_session_summaries();
                     self.voice_reopen()
                 };
                 self.composer.reset(&self.draft);
@@ -1015,7 +1049,7 @@ impl TuiState {
                     } else if self.workspace == WorkspaceTab::Missions {
                         if self.mission_detail {
                             self.page_scroll
-                                .set(self.page_scroll.get().saturating_add_signed(delta as i16));
+                                .set(self.page_scroll.get().saturating_add_signed(delta));
                         } else {
                             self.mission_selection = self
                                 .mission_selection
@@ -1025,7 +1059,7 @@ impl TuiState {
                     } else if self.workspace == WorkspaceTab::Plugins {
                         if self.workspace_page.is_some() {
                             self.page_scroll
-                                .set(self.page_scroll.get().saturating_add_signed(delta as i16));
+                                .set(self.page_scroll.get().saturating_add_signed(delta));
                         } else {
                             self.page_selection = self
                                 .page_selection

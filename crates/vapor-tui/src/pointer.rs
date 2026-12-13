@@ -14,7 +14,7 @@ pub(crate) enum WidgetId {
     MenuItem(usize),
     Tab(char),
     Pages,
-    Session(String),
+    Session(Option<vapor_proto::HostId>, String),
     DetailBody,
     DetailPage(KeyCode),
     Page(String, String),
@@ -109,7 +109,7 @@ impl TuiState {
             }
             (
                 WidgetId::Sessions
-                | WidgetId::Session(_)
+                | WidgetId::Session(..)
                 | WidgetId::Pages
                 | WidgetId::Page(..)
                 | WidgetId::PageBody,
@@ -117,17 +117,19 @@ impl TuiState {
             ) => self.handle_key(KeyCode::Up),
             (
                 WidgetId::Sessions
-                | WidgetId::Session(_)
+                | WidgetId::Session(..)
                 | WidgetId::Pages
                 | WidgetId::Page(..)
                 | WidgetId::PageBody,
                 MouseEventKind::ScrollDown,
             ) => self.handle_key(KeyCode::Down),
             (
-                WidgetId::Session(id),
+                WidgetId::Session(host, id),
                 MouseEventKind::Down(MouseButton::Left | MouseButton::Right),
             ) => {
-                self.select_session(id);
+                if !self.select_session(host, id) {
+                    return None;
+                }
                 if left {
                     self.detail_open = true;
                     None

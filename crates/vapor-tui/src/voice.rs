@@ -894,6 +894,7 @@ impl TuiState {
                     // The composer closed while the words were finishing: bring it back
                     // with them rather than lose them.
                     self.editor = InputMode::Composer;
+                    self.clear_session_summaries();
                 }
                 let send_at = self.voice.send_at.take();
                 let out = self.voice_drain(send_at);
@@ -957,6 +958,7 @@ impl TuiState {
         });
         if self.editor != InputMode::Composer && words > 0 {
             self.editor = InputMode::Composer;
+            self.clear_session_summaries();
         }
         out
     }
