@@ -2102,3 +2102,74 @@ fn forum_navigation_restarts_the_view_and_keeps_post_fragments_literal() {
     assert_eq!(state.handle_key(KeyCode::Esc), Some(TuiAction::LoadForum));
     assert_eq!(state.forum_thread, None);
 }
+
+// spec[verify markdown.rich.shared]
+// spec[verify markdown.table.narrow]
+#[test]
+fn read_complete_documents_and_recover_their_source() {
+    use vapor_proto::{ThreadPostNode, ViewNode, missions::Mission};
+    let mut state = TuiState::new(
+        PoolSnapshot::default(),
+        GraphicsMode::UnicodeTruecolor,
+        "Desk",
+        "Local",
+    );
+    let brief = "## Install\n\n1. Run `cargo test`.\n2. Review **every** result.";
+    state.handle_key(KeyCode::Char('5'));
+    state.missions.push(serde_json::from_value::<Mission>(serde_json::json!({
+        "id":"guides", "host":"studio", "revision":7,"status":"active",
+        "brief":{"title":"Care for the guides","instructions":brief,"project":"Guides",
+            "cwd":"/demo/guides","work_class":"taste","daily_microfuel":20000000,"capacity_microfuel":60000000,
+            "estimate_microfuel":10000000,"wake":{"kind":"manual"}},
+        "balance_microfuel":20000000,"goals":[],
+        "last_result":"Tested the **package**.","active_run_id":null,"pending_wake":false
+    })).unwrap());
+    state.handle_key(KeyCode::Enter);
+    let view = checkpoint(&state, 68, "mission-reading.svg");
+    assert!(view.contains("Tab show source"), "{view}");
+    assert!(view.contains("1. Run cargo test."), "{view}");
+    assert!(view.contains("Tested the package."), "{view}");
+    assert!(view.find("Status").unwrap() < view.find("Install").unwrap());
+    assert!(!view.contains("**") && !view.contains("##"));
+    state.missions[0].brief.instructions = String::from("Run **again**.");
+    let updated = checkpoint(&state, 68, "mission-revised.svg");
+    assert!(updated.contains("Run again.") && !updated.contains("cargo test"));
+    state.handle_key(KeyCode::Esc);
+    state.handle_key(KeyCode::Char('3'));
+    let body = "## Steps\n\n- **Check** `code`.\n\n| Project | Result |\n| --- | --- |\n| Café | Passed |\n\n[Details](https://guide.invalid)\n";
+    state.set_forum_page(Some(ViewNode::ThreadView {
+        start: None,
+        next: None,
+        thread_id: "report".into(),
+        title: "Report".into(),
+        status: "open".into(),
+        posts: vec![ThreadPostNode {
+            id: "proof".into(),
+            author: "Agent".into(),
+            body: body.into(),
+            created_at_secs: 1,
+            badge: None,
+        }],
+    }));
+    let post = checkpoint(&state, 42, "forum-reading.svg");
+    assert!(post.contains("Tab show source"), "{post}");
+    for expected in ["Check code.", "Café", "Passed", "guide.invalid"] {
+        assert!(post.contains(expected), "{expected}: {post}");
+    }
+    assert!(!post.contains("##") && !post.contains("**"));
+    state.handle_key(KeyCode::Tab);
+    let raw = checkpoint(&state, 70, "forum-markdown-source.svg");
+    assert!(raw.contains("Tab show text"), "{raw}");
+    assert!(
+        raw.contains("## Steps") && raw.contains("**Check** `code`"),
+        "{raw}"
+    );
+    state.handle_key(KeyCode::Tab);
+    let stacked = checkpoint(&state, 17, "forum-read-again.svg");
+    assert!(
+        stacked.contains("Project  Café") && stacked.contains("Result  Passed"),
+        "{stacked}"
+    );
+}
+
+mod documents;
