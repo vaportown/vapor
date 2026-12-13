@@ -251,8 +251,8 @@
     "release.arm-guide": {
       "kind": "document",
       "path": "docs/mission-delivery.md",
-      "before": "| Linux ARM64 (musl) | 14.75 | 21 |",
-      "after": "| Linux ARM64 (musl) | 14.5 | 21 |",
+      "before": "| Linux ARM64 (musl) | 14.75 | 21.25 |",
+      "after": "| Linux ARM64 (musl) | 14.5 | 21.25 |",
       "expect": ["release.archive"]
     },
     "release.arm-budget": {
@@ -624,6 +624,233 @@
       "before": "required command not found: $1",
       "after": "missing command: $1",
       "expect": []
+    },
+    "update.seed": {
+      "path": "crates/vapor-update/src/lib.rs",
+      "before": "state.rollout_seed = Some(manifest::hex(&bytes));",
+      "after": "state.rollout_seed = None;",
+      "expect": [
+        "update.rollout"
+      ]
+    },
+    "update.rollout": {
+      "path": "crates/vapor-update/src/check.rs",
+      "before": "if !critical && bucket >= answer.rollout_percent {",
+      "after": "if bucket >= answer.rollout_percent {",
+      "expect": [
+        "update.rollout"
+      ]
+    },
+    "update.unsupported": {
+      "path": "crates/vapor-update/src/check.rs",
+      "before": "let critical = latest.critical || unsupported;",
+      "after": "let critical = latest.critical;",
+      "expect": [
+        "update.rollout"
+      ]
+    },
+    "update.blocklist": {
+      "path": "crates/vapor-update/src/lib.rs",
+      "before": "from_endpoint: false,",
+      "after": "from_endpoint: true,",
+      "expect": [
+        "update.rollback"
+      ],
+      "expectBroken": [
+        "update.rollback"
+      ]
+    },
+    "update.script": {
+      "path": "crates/vapor-update/src/lib.rs",
+      "before": "let auto = ctx.settings.mode == settings::Mode::Auto && ctx.method == InstallMethod::Script;",
+      "after": "let auto = ctx.settings.mode == settings::Mode::Auto;",
+      "expect": [
+        "update.rollback"
+      ],
+      "expectBroken": [
+        "update.rollback"
+      ]
+    },
+    "update.mode": {
+      "path": "crates/vapor-update/src/lib.rs",
+      "before": "ctx.settings.mode == settings::Mode::Auto && ctx.method",
+      "after": "ctx.settings.mode != settings::Mode::Off && ctx.method",
+      "expect": [
+        "update.rollback"
+      ],
+      "expectBroken": [
+        "update.rollback"
+      ]
+    },
+    "update.layout": {
+      "path": "crates/vapor-update/src/lib.rs",
+      "before": "Decision::RollBack if auto && !ctx.plain => match updater.rollback(&checked.blocked) {",
+      "after": "Decision::RollBack if auto => match updater.rollback(&checked.blocked) {",
+      "expect": [
+        "update.rollback"
+      ],
+      "expectBroken": [
+        "update.rollback"
+      ]
+    },
+    "update.kept": {
+      "path": "crates/vapor-update/src/lib.rs",
+      "before": "let to = layout.rollback_target(&from, blocked).ok_or_else(|| {",
+      "after": "let to = layout.rollback_target(&from, &[]).ok_or_else(|| {",
+      "expect": [
+        "update.rollback"
+      ]
+    },
+    "update.eligible": {
+      "path": "crates/vapor-update/src/layout.rs",
+      "before": ".filter(|r| &r.version < than && !blocked.contains(&r.version))",
+      "after": ".filter(|r| &r.version < than)",
+      "expect": [
+        "update.rollback"
+      ]
+    },
+    "update.latest": {
+      "path": "crates/vapor-update/src/layout.rs",
+      "before": ".filter(|r| &r.version < than && !blocked.contains(&r.version))\n            .max()",
+      "after": ".filter(|r| &r.version < than && !blocked.contains(&r.version))\n            .min()",
+      "expect": [
+        "update.rollback"
+      ]
+    },
+    "update.explicit": {
+      "path": "crates/vapor/src/update_cli.rs",
+      "before": "if opts.rollback {",
+      "after": "if opts.rollback && opts.yes {",
+      "expect": [
+        "update.rollback"
+      ]
+    },
+    "update.warning": {
+      "path": "crates/vapor/src/update_cli.rs",
+      "before": "vapor.town did not answer, so its list of withdrawn releases was not read.",
+      "after": "No withdrawals.",
+      "expect": [
+        "update.rollback"
+      ]
+    },
+    "update.control": {
+      "path": "crates/vapor/src/update_cli.rs",
+      "before": "fn confirm(version: &Version, installed: &Version, yes: bool) -> Result<(), String> {",
+      "after": "fn confirm(version: &Version, installed: &Version, assume: bool) -> Result<(), String> {",
+      "expect": []
+    },
+    "release.arm-total": {
+      "path": "budgets.json",
+      "before": "\"executablesMiB\": 21.25",
+      "after": "\"executablesMiB\": 21.0",
+      "expect": [
+        "release.archive"
+      ],
+      "expectBroken": [
+        "release.archive"
+      ]
+    },
+    "update.stale-read": {
+      "path": "crates/vapor-update/src/lib.rs",
+      "before": "let result = updater.check(ctx.settings.channel);\n    // A first check can save a rollout seed. Read its state before recording the outcome.\n    let mut state = UpdateState::load(&ctx.state_dir);",
+      "after": "let mut state = UpdateState::load(&ctx.state_dir);\n    let result = updater.check(ctx.settings.channel);",
+      "expect": [
+        "update.rollout"
+      ]
+    },
+    "update.save": {
+      "path": "crates/vapor-update/src/lib.rs",
+      "before": "let _ = state.save(&ctx.state_dir);",
+      "after": "let _ = state;",
+      "expect": [
+        "update.rollout"
+      ],
+      "expectBroken": [
+        "update.rollout"
+      ]
+    },
+    "update.state": {
+      "path": "crates/vapor-update/src/state.rs",
+      "before": "pub rollout_seed: Option<String>,",
+      "after": "pub seed: Option<String>,",
+      "expect": [
+        "update.rollout"
+      ],
+      "expectBroken": [
+        "update.rollout"
+      ]
+    },
+    "update.keep": {
+      "path": "crates/vapor-update/src/layout.rs",
+      "before": "pub const PREVIOUS_KEPT: usize = 2;",
+      "after": "pub const PREVIOUS_KEPT: usize = 1;",
+      "expect": [
+        "update.rollback"
+      ],
+      "expectBroken": [
+        "update.rollback"
+      ]
+    },
+    "update.withdraw": {
+      "path": "crates/vapor-update/src/check.rs",
+      "before": "return Decision::RollBack;",
+      "after": "return Decision::Current;",
+      "expect": [
+        "update.rollback",
+        "update.rollout"
+      ],
+      "expectBroken": [
+        "update.rollback"
+      ]
+    },
+    "update.caveat": {
+      "path": "README.md",
+      "before": "it warns you and can select a withdrawn version.",
+      "after": "it never selects a withdrawn version.",
+      "expect": [
+        "update.rollback"
+      ],
+      "kind": "document"
+    },
+    "update.seed-copy": {
+      "path": "README.md",
+      "before": "repeated checks use the same rollout bucket",
+      "after": "repeated checks use different rollout buckets",
+      "expect": [
+        "update.rollout"
+      ],
+      "kind": "document"
+    },
+    "update.withdraw-copy": {
+      "path": "crates/vapor-update/src/lib.rs",
+      "before": "manual rollback warns the person and can select a withdrawn release.",
+      "after": "manual rollback warns the person and stops.",
+      "expect": [
+        "update.rollback"
+      ],
+      "kind": "document"
+    },
+    "update.retention": {
+      "path": "README.md",
+      "before": "and the two preceding releases.",
+      "after": "and the four preceding releases.",
+      "expect": [
+        "update.rollback"
+      ],
+      "kind": "document"
+    },
+    "update.notice-control": {
+      "path": "crates/vapor-update/src/state.rs",
+      "before": "pub last_notice_day: u64,",
+      "after": "pub last_notice_day: u32,",
+      "expect": []
+    },
+    "install.update-override": {
+      "path": "crates/vapor-update/src/lib.rs",
+      "kind": "document",
+      "before": "let bin_dir = env(\"VAPOR_INSTALL_DIR\")",
+      "after": "let bin_dir = env(\"VAPOR_OTHER_DIR\")",
+      "expect": ["install.directory"]
     },
     "update.recurring-delay": {
       "path": "crates/vapord/src/update.rs",
@@ -2436,7 +2663,7 @@
     },
     "release.runtime-table": {
       "path": "docs/mission-delivery.md",
-      "before": "| Linux ARM64 (musl) | 14.75 | 21 |",
+      "before": "| Linux ARM64 (musl) | 14.75 | 21.25 |",
       "after": "| Linux ARM64 (musl) | 14.75 | 14.75 |",
       "expect": ["release.archive"],
       "kind": "document"

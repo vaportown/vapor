@@ -68,8 +68,8 @@
   "install.directory": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "The 0.7.26 installer defaults to ~/.local/bin and honors VAPOR_INSTALL_DIR. A temporary installation exercised repeat installs and the staging failure path. The running daemon and lease survived.",
-    "fingerprint": "c0365548935093c0309a5fe5d7139bc9b3ed0553653f5ac08fe6731bd40c1405"
+    "evidence": "The script uses ~/.local/bin by default. The updater reads a nonempty VAPOR_INSTALL_DIR before the receipt and the default. The temporary installer fixture exercised linked and external directories, a second install, an open descriptor, and failed rename recovery in both layouts.",
+    "fingerprint": "a087ec250159d64c3746eb146cd681c95b3a348d53ba6b48ad6de0848069def7"
   },
   "install.glibc": {
     "assessment": "supported",
@@ -164,8 +164,8 @@
   "release.archive": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "A change in 1853490 raised the Linux ARM64 image limit from 14.5 to 14.75 MiB. Cumulus reopened the archive claim and kept the separate size shares current. For all four targets, synthetic archives at the image, combined, and Trail limits passed. All twelve one-byte overruns and both wrong inode layouts failed.",
-    "fingerprint": "ad2e20698162ca695fd50d4c612c437e0964c62a7362a453379671741b6af7ae"
+    "evidence": "The release check counts the CLI and daemon once and the separate plugin host once. Commit 7d3dd48 set the combined Linux ARM64 limit to 21.25 MiB. The image limit stayed at 14.75 MiB. All four synthetic archives passed at their exact image, combined, and Trail limits. All twelve one-byte overruns and both invalid link layouts failed.",
+    "fingerprint": "940346c6783799cb6558da00aa5c0c22a6e5a7f8b75d056ddb3859284eedde27"
   },
   "release.shares": {
     "assessment": "supported",
@@ -280,5 +280,17 @@
     "date": "2026-12-13",
     "evidence": "The update loop waits between 12 and 24 hours after the initial check. The jitter_stays_in_range test passed at 1795959. The source cases distinguish the recurring bounds from the initial delay. The guide specifies the interval after the initial check.",
     "fingerprint": "5f3a5556d86a46f41089b4546ee6f6f6b4c84a93819cb7a1a8ca1ac76d94c639"
+  },
+  "update.rollback": {
+    "assessment": "supported",
+    "date": "2026-12-13",
+    "evidence": "The offline matrix exercised 216 background cases, 36 manual selections, and 16 command branches with temporary release folders. Three automatic script installs switched and three attempts found no eligible release. Flat layouts and package managers did not switch automatically. The command chose 1.0.0 with 1.1.0 withdrawn, then warned and chose 1.1.0 when the service was unreachable. A separate fixture kept both previous releases and the copy in use.",
+    "fingerprint": "8be4afd86eaaa6927de663fe4ac5d3eb9aa245b3805126bff1482aafa4a9a255"
+  },
+  "update.rollout": {
+    "assessment": "supported",
+    "date": "2026-12-13",
+    "evidence": "A fresh background check lost its seed when the result overwrote the newer state. The regression failed before the repair. Two later checks retained the same 64 hex digits. The ordinary rollout test checked all 100 buckets at 101 rollout percentages. The decision matrix covered 323,200 results including withdrawals, unsupported installs, and critical updates. The fixture accepted no seed in the request URL.",
+    "fingerprint": "2cebcd08bab7663fc0730f81b2018b9ac2c64fe2788ddd4269a05a5cbc994322"
   }
 }

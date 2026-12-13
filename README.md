@@ -115,7 +115,10 @@ cargo install --git https://github.com/vaportown/vapor.git vapor vapord
 
 ### Update
 
-For an installation managed by Vapor, start with `vapor update --check`. It reports availability without installing anything. Run `vapor update` to confirm an installation or `vapor update --rollback` to select the most recent older release on disk.
+For an installation managed by Vapor, start with `vapor update --check`. It reports availability without installing anything. Run `vapor update` to confirm an installation.
+
+<!-- claim[update.rollback] -->
+Run `vapor update --rollback` to switch to the newest older release on disk that the update service hasn’t withdrawn. If Vapor can’t read the withdrawal list, it warns you and can select a withdrawn version. Automatic rollback requires a script installation with version folders and automatic updates turned on.
 
 The daemon checks for updates every 12 to 24 hours after the initial check. The default installer setting, `auto`, lets it install a newer release in the background. It waits for a minute without sessions, trigger runs, or landings before restarting. Use `vapor daemon status` to see which version is running.
 
@@ -133,9 +136,10 @@ The default channel is `channel = "stable"`. To try beta releases, set `channel 
 <summary>Release checks, rollback, and package managers</summary>
 
 - `vapor update` and its alias `vapor self-update` verify the signed manifest, archive size, and SHA-256 digest. They unpack into a new folder. The installer and updater share `~/.local/share/vapor/.update.lock`.
-- Vapor keeps the current release, any newer releases, releases used by running daemons, and the two preceding releases. Both rollback and `--version` skip releases marked withdrawn. Use `--channel beta` to follow prereleases.
+- Vapor keeps the current release, any newer releases, releases used by running daemons, and the two preceding releases. Use `--channel beta` to follow prereleases.
 - Homebrew, npm, pip, and Cargo installations default to notifications. `vapor update` prints the package manager's command. Set `VAPOR_MANAGED_BY` to identify the manager. Interactive commands mention available updates at most once per day.
 - The check contacts `vapor.town/api/update/check` and can fall back to the latest GitHub release. It sends the product, version, channel, operating system, architecture, and installation method.
+- For staged releases, Vapor stores a random seed in its local update state so repeated checks use the same rollout bucket. A critical release or a version below the supported minimum skips the wait.
 - `VAPOR_DISABLE_AUTOUPDATE=1` or a set `CI` variable stops background checks. `VAPOR_DISABLE_UPDATES=1` turns off all updates.
 - A manual `vapor daemon restart` can interrupt work. It requests `--force` if the service reports a running job or cannot confirm it is idle. Older daemons may report sessions and leases without a complete job count.
 

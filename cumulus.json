@@ -8,6 +8,7 @@
     "README.md",
     "STYLE.md",
     "crates/vapor/src/guide.md",
+    "crates/vapor-update/src/lib.rs",
     "crates/vapor/src/telemetry.rs",
     "crates/vapor-providers/src/codex.rs",
     "crates/vapor-telemetry/src/lib.rs",
@@ -346,6 +347,158 @@
       ],
       "mentions": ["VAPOR_INSTALL_DIR"],
       "review": "Read install.sh and verify the override in a temporary installation directory."
+    },
+    "update.rollout": {
+      "maxAgeDays": 180,
+      "statement": "A successful first background check retains its rollout seed in writable update state. Critical updates and installs below the supported minimum skip the staged wait.",
+      "sources": [
+        {
+          "path": "crates/vapor-update/src/lib.rs",
+          "range": {
+            "start": "pub fn rollout_bucket(&self) -> u8 {",
+            "end": "check::rollout_bucket(&seed)"
+          }
+        },
+        {
+          "path": "crates/vapor-update/src/check.rs",
+          "range": {
+            "start": "pub fn decide(installed: &Version, answer: &CheckResponse, bucket: u8) -> Decision {",
+            "end": "manifest_url: latest.manifest_url.clone(),"
+          }
+        },
+        {
+          "path": "crates/vapor-update/src/lib.rs",
+          "range": {
+            "start": "let result = updater.check(ctx.settings.channel);",
+            "end": "let mut out = Background {"
+          }
+        },
+        {
+          "path": "crates/vapor-update/src/lib.rs",
+          "line": "let _ = state.save(&ctx.state_dir);"
+        },
+        {
+          "path": "crates/vapor-update/src/state.rs",
+          "range": {
+            "start": "/// 32 random bytes, hex, that place this install in a rollout bucket. Never sent.",
+            "end": "pub rollout_seed: Option<String>,"
+          }
+        }
+      ],
+      "targets": [
+        {
+          "path": "README.md",
+          "quote": "For staged releases, Vapor stores",
+          "context": "line"
+        },
+        {
+          "path": "crates/vapor-update/src/lib.rs",
+          "quote": "This install's rollout bucket, from a random",
+          "context": "line"
+        }
+      ],
+      "review": "Start with an empty update state. Run two background checks on a zero-percent release and compare the stored seeds. Test the rollout boundary, a critical update, an unsupported release, and a withdrawn install. The query must omit the seed."
+    },
+    "update.rollback": {
+      "maxAgeDays": 180,
+      "statement": "Rollback picks the newest eligible older release on disk. The manual command warns when the withdrawal list is unavailable. Automatic rollback needs auto mode and a script install with version folders.",
+      "sources": [
+        {
+          "path": "crates/vapor-update/src/lib.rs",
+          "range": {
+            "start": "decision: check::decide(&installed, &answer, self.ctx.rollout_bucket()),",
+            "end": "from_endpoint: false,"
+          }
+        },
+        {
+          "path": "crates/vapor-update/src/lib.rs",
+          "range": {
+            "start": "pub fn background_check(ctx: &Context, fetch: &dyn Fetch, keys: &[&str]) -> Background {",
+            "end": "let auto = ctx.settings.mode == settings::Mode::Auto && ctx.method == InstallMethod::Script;"
+          }
+        },
+        {
+          "path": "crates/vapor-update/src/lib.rs",
+          "range": {
+            "start": "Decision::RollBack if auto && !ctx.plain => match updater.rollback(&checked.blocked) {",
+            "end": "state.last_result = Some(\"this release was withdrawn\".into());"
+          }
+        },
+        {
+          "path": "crates/vapor-update/src/lib.rs",
+          "range": {
+            "start": "pub fn rollback(&self, blocked: &[Version]) -> Result<(Version, Version), UpdateError> {",
+            "end": "Ok((from, to.version))"
+          }
+        },
+        {
+          "path": "crates/vapor-update/src/layout.rs",
+          "range": {
+            "start": "pub fn rollback_target(&self, than: &Version, blocked: &[Version]) -> Option<Release> {",
+            "end": "/// A folder name for `version` that no folder has: the version itself, or the"
+          }
+        },
+        {
+          "path": "crates/vapor/src/update_cli.rs",
+          "range": {
+            "start": "let self_updates = ctx.method == InstallMethod::Script;",
+            "end": "if let Some(version) = opts.version {"
+          }
+        },
+        {
+          "path": "crates/vapor/src/update_cli.rs",
+          "range": {
+            "start": "async fn blocked_releases(ctx: &Context, channel: vapor_update::settings::Channel) -> Vec<Version> {",
+            "end": "/// Records a check's outcome in usage telemetry and passes it on."
+          }
+        },
+        {
+          "path": "crates/vapor-update/src/layout.rs",
+          "line": "pub const PREVIOUS_KEPT: usize = 2;"
+        },
+        {
+          "path": "crates/vapor-update/src/layout.rs",
+          "range": {
+            "start": "pub fn prune(&self, keep: &[Version]) -> Vec<Release> {",
+            "end": "|| Self::in_use(&self.release_dir(release))"
+          }
+        },
+        {
+          "path": "crates/vapor-update/src/check.rs",
+          "range": {
+            "start": "let blocked = |v: &Version| {",
+            "end": "return Decision::RollBack;"
+          }
+        }
+      ],
+      "targets": [
+        {
+          "path": "README.md",
+          "quote": "Vapor keeps the current release",
+          "context": "line"
+        },
+        {
+          "path": "README.md",
+          "quote": "| `vapor update [--check] [--rollback]`",
+          "context": "line"
+        },
+        {
+          "path": "crates/vapor-update/src/lib.rs",
+          "quote": "//! releases the update service lists",
+          "context": "line"
+        },
+        {
+          "path": "crates/vapor-update/src/lib.rs",
+          "quote": "//! manual rollback warns",
+          "context": "line"
+        },
+        {
+          "path": "crates/vapor-update/src/lib.rs",
+          "quote": "//! Automatic rollback needs",
+          "context": "line"
+        }
+      ],
+      "review": "Withdraw the current version and one earlier copy. Test a second fallback and no eligible copy. Repeat with the service offline and inspect the warning before the switch. Compare auto, notify, package manager, and plain installs. Check which versions pruning preserves."
     },
     "update.interval": {
       "maxAgeDays": 365,
@@ -864,7 +1017,7 @@
         {"path": "budgets.json", "pointer": "/releaseTargets/x86_64-unknown-linux-musl/imageMiB", "equals": 18.0},
         {"path": "budgets.json", "pointer": "/releaseTargets/x86_64-unknown-linux-musl/executablesMiB", "equals": 25.5},
         {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-unknown-linux-musl/imageMiB", "equals": 14.75},
-        {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-unknown-linux-musl/executablesMiB", "equals": 21.0},
+        {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-unknown-linux-musl/executablesMiB", "equals": 21.25},
         {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-apple-darwin/imageMiB", "equals": 13.0},
         {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-apple-darwin/executablesMiB", "equals": 18.5},
         {"path": "budgets.json", "pointer": "/trailExecutableMiB", "equals": 6.0},

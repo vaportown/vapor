@@ -131,7 +131,7 @@ The [archive check](../scripts/runtime-sizes.py) measures extracted file sizes a
 | --- | ---: | ---: |
 | Linux x86-64 (GNU) | 16.75 | 23 |
 | Linux x86-64 (musl) | 18 | 25.5 |
-| Linux ARM64 (musl) | 14.75 | 21 |
+| Linux ARM64 (musl) | 14.75 | 21.25 |
 | Apple silicon Mac | 13 | 18.5 |
 
 <!-- claim[release.shares] -->

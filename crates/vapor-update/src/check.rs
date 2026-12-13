@@ -249,6 +249,34 @@ mod tests {
     }
 
     #[test]
+    fn every_ordinary_rollout_adds_exactly_one_bucket_per_percentage_point() {
+        let mut response = answer(SAMPLE);
+        let installed = v("0.7.8");
+        let mut offered = [false; 100];
+        for percent in 0..=100 {
+            response.rollout_percent = percent;
+            for (bucket, available) in offered.iter_mut().enumerate() {
+                let next = match decide(&installed, &response, bucket as u8) {
+                    Decision::Available {
+                        critical: false, ..
+                    } => true,
+                    Decision::Waiting { .. } => false,
+                    other => panic!("unexpected rollout outcome {other:?}"),
+                };
+                assert!(
+                    !*available || next,
+                    "bucket {bucket} lost its offer at {percent}%"
+                );
+                *available = next;
+            }
+            assert_eq!(
+                offered.iter().filter(|&&yes| yes).count(),
+                usize::from(percent)
+            );
+        }
+    }
+
+    #[test]
     fn the_rollout_bucket_is_stable_and_in_range() {
         let salt = [7u8; 32];
         assert_eq!(rollout_bucket(&salt), rollout_bucket(&salt));
