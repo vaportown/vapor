@@ -9,7 +9,7 @@ vapor land --no-merge
 vapor land --list
 ```
 
-On a **new** landing, omitting `--no-merge` asks Vapor to merge when checks pass. Use `--no-merge` if the change needs review. Joining a watch keeps its mode unless you ask to upgrade it with `--merge`. Check the forge for a merge someone else requested.
+On a **new** landing, omitting `--no-merge` asks Vapor to merge when checks pass. Use `--no-merge` if the change needs review. Joining without either flag keeps the current mode. `--no-merge` turns off merge requests for the shared watch. `--merge` turns them on. Check the forge for any merge request Vapor already sent.
 
 **If you use several forges**, check the repository path and number before you start a watch. This host [groups landings](../crates/vapor-store/src/landings.rs) by local host, repository path, and change number. GitHub `team/api#84` and GitLab `team/api!84` can share a watch. Passing a full URL tells Vapor where to read the change, but it cannot separate those two registrations. If they overlap, manage them directly on each forge.
 
@@ -183,7 +183,7 @@ The [local API](events.md#requests-from-web-pages) handles these routes on the s
 
 ### Register a watch
 
-Send `"merge": false` explicitly to watch. **Omitting `merge` requests a merge.** This sample uses a synthetic repository and session placeholder.
+Send `"merge": false` explicitly to watch. **Omitting `merge` requests a merge on a new landing.** On a running watch, `"merge": false` turns off future merge requests for all sessions. Omit both `merge` and `upgrade_merge` to keep its current mode. This sample uses a synthetic repository and session placeholder.
 
 ```json
 {

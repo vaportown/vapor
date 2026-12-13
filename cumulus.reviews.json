@@ -122,8 +122,8 @@
   "land.watch": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "At 3b2c027 the parser and request carry upgrade_merge only with --merge. The store, daemon, and core registration tests covered joining a watch and requesting a merge. Compared the primer, guide, README, forge commands, and shepherd guide. Edits to the seven additional instructions reopened the watch. Adjacent commands and unrelated primer changes stayed quiet.",
-    "fingerprint": "127b55fdc31e7d504a3d8a95e88e62b89d2f075359ecfdc5e97e16ce700b8496"
+    "evidence": "At 3b2c027 the parser, request, and daemon preserve the explicit upgrade flag. The store test registering_creates_joins_and_replaces_a_finished_landing started in merge mode, joined from a second session in watch mode, kept that mode without flags, upgraded with rebase, then kept that choice on another join. The core waits on a watch, and follows a merge the forge reports. Verified the guide, API, README, and primer against the flags and request defaults. Mutating the downgrade write or any of the three joining instructions reopened review.",
+    "fingerprint": "89b693b6716a6c5108efc7d9f3eff0f0939a541035b02a425676ee7df78b4045"
   },
   "messaging.fallback": {
     "assessment": "supported",

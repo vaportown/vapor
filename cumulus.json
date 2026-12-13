@@ -762,7 +762,7 @@
     },
     "land.watch": {
       "maxAgeDays": 365,
-      "statement": "The primer recommends vapor land --no-merge to watch checks without queuing a merge. Joining a watch leaves it in that mode unless the caller requests --merge.",
+      "statement": "The primer recommends vapor land --no-merge to watch checks without queuing a merge. When a session joins a running watch, omitting both flags preserves its mode. The --no-merge flag turns off future merge requests for the shared watch and --merge turns them on.",
       "sources": [
         {"path": "crates/vapor/src/land_cli.rs", "range": {"start": "\"--no-merge\" => no_merge = true,", "end": "\"--merge\" => explicit_merge = true,"}},
         {"path": "crates/vapor/src/land_cli.rs", "range": {"start": "if no_merge && explicit_merge {", "end": "return Err(format!(\"--method does not go with --no-merge. {USE}\"));"}},
@@ -779,7 +779,7 @@
         {"path": "docs/landing.md", "quote": "`POST /v1/landings`", "context": "line"},
         {"path": "crates/vapor/src/guide.md", "quote": "Without a target, Vapor asks", "context": "line"},
         {"path": "docs/landing.md", "quote": "vapor land [<number>", "context": "line"},
-        {"path": "docs/landing.md", "quote": "Joining a watch keeps its mode", "context": "line"},
+        {"path": "docs/landing.md", "quote": "Joining without either flag", "context": "line"},
         {"path": "docs/landing.md", "quote": "Ask for a merge after review", "context": "line"},
         {"path": "docs/landing.md", "quote": "Pick a merge method", "context": "line"},
         {"path": "docs/landing.md", "quote": "A repository can spell out", "context": "line"},
@@ -794,7 +794,7 @@
         {"path": "docs/session-messaging-and-pr-shepherd.md", "quote": "Use [`vapor land --no-merge`](landing.md)", "context": "line"}
       ],
       "terms": ["vapor land --no-merge", "watch-only landing"],
-      "review": "Compare the primer and guide with the CLI flags and request fields. Test an initial watch, a second session joining, and an explicit upgrade in a temporary store. Verify that passing checks cannot queue a merge on a watch-only landing."
+      "review": "Compare the primer and guide with the CLI flags and request fields. In a temporary store, start with merging enabled. Join from a second session with --no-merge. Join without flags in each mode and request an explicit upgrade with --merge. Verify that passing checks cannot queue a merge on a watch-only landing."
     },
     "release.archive": {
       "maxAgeDays": 365,

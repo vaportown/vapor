@@ -3139,9 +3139,44 @@
     "integration.join": {
       "kind": "document",
       "path": "docs/landing.md",
-      "before": "unless you ask to upgrade it",
-      "after": "even if you ask to upgrade it",
+      "before": "Joining without either flag keeps the current mode",
+      "after": "Joining without either flag requests a merge",
       "expect": ["land.watch"]
+    },
+    "integration.downgrade": {
+      "kind": "document",
+      "path": "docs/landing.md",
+      "before": "`--no-merge` turns off merge requests for the shared watch",
+      "after": "`--no-merge` leaves the shared watch unchanged",
+      "expect": ["land.watch"]
+    },
+    "integration.upgrade": {
+      "kind": "document",
+      "path": "docs/landing.md",
+      "before": "`--merge` turns them on",
+      "after": "`--merge` turns them off",
+      "expect": ["land.watch"]
+    },
+    "integration.shared-request": {
+      "kind": "document",
+      "path": "docs/landing.md",
+      "before": "Omitting `merge` requests a merge on a new landing",
+      "after": "Omitting `merge` always requests a merge",
+      "expect": ["land.watch"]
+    },
+    "integration.sent": {
+      "kind": "document",
+      "path": "docs/landing.md",
+      "before": "Check the forge for any merge request Vapor already sent",
+      "after": "No request can reach the forge",
+      "expect": ["land.watch"]
+    },
+    "watch.downgrade": {
+      "path": "crates/vapor-store/src/landings.rs",
+      "before": "SET merge = 0, updated = ?2, next_poll = ?2",
+      "after": "SET merge = 1, updated = ?2, next_poll = ?2",
+      "expect": ["land.watch", "land.forges"],
+      "expectBroken": []
     },
     "integration.new": {
       "kind": "document",
