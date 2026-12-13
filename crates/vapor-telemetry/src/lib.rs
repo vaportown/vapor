@@ -42,17 +42,18 @@ pub const URL_ENV: &str = "VAPOR_TELEMETRY_URL";
 /// Prints each event to stderr and sends nothing.
 pub const DEBUG_ENV: &str = "VAPOR_TELEMETRY_DEBUG";
 
-/// The first-run notice, shown once on the first interactive run.
+/// Usage and crash data the CLI discloses before recording begins.
 pub fn notice_text() -> String {
     format!(
         "Run `vapor telemetry disable` to turn off usage data for the CLI. \
 This also applies to `vapord` if it reads the same consent file.\n\
-Vapor collects usage data to fix bugs and decide what to build: the commands you run \
-and how they end, the app version, your OS, and crash reports with paths, emails, and \
-tokens removed. It never collects prompts, terminal output, file or project names. \
-Events carry a random install id, or your vapor.town user id when you are signed in.\n\
+Vapor records command names and outcomes, the app version, and your OS to help diagnose bugs. \
+Usage events omit your prompts, terminal output, file names, and project names.\n\
+Crash reports can include a relative source path or file name and line number in Vapor or a dependency. \
+Vapor filters absolute paths, email addresses, and credential patterns in crash messages.\n\
+Events can include a random install ID or your vapor.town user ID when signed in.\n\
 DO_NOT_TRACK=1 and VAPOR_TELEMETRY_DISABLED=1 affect only processes that inherit them.\n\
-Details: {PRIVACY_URL}"
+See {PRIVACY_URL}"
     )
 }
 
@@ -686,6 +687,40 @@ mod tests {
         assert!(text.contains("vapord") && text.contains("consent file"));
         assert!(text.contains("DO_NOT_TRACK=1") && text.contains("VAPOR_TELEMETRY_DISABLED=1"));
         assert!(!text.contains("every Vapor app"));
+    }
+
+    #[test]
+    fn the_notice_accounts_for_source_locations_in_crash_reports() {
+        for (location, retained) in [
+            (
+                "/tmp/build/crates/vapor/src/cli.rs",
+                "crates/vapor/src/cli.rs",
+            ),
+            ("/tmp/build/vendor/src/lib.rs", "lib.rs"),
+        ] {
+            let event = panic::exception("panic", Some((location, 37)), "", false);
+            let frame = &event["$exception_list"][0]["stacktrace"]["frames"][0];
+            assert_eq!(frame["filename"], retained);
+            assert_eq!(frame["lineno"], 37);
+            assert!(
+                !serde_json::to_string(&event)
+                    .unwrap()
+                    .contains("/tmp/build")
+            );
+        }
+
+        let notice = notice_text().to_lowercase();
+        let crash = notice
+            .lines()
+            .find(|line| line.contains("crash reports"))
+            .unwrap();
+        assert!(crash.contains("relative source path") && crash.contains("file name"));
+        assert!(crash.contains("line number"));
+        let usage = notice
+            .lines()
+            .find(|line| line.contains("usage events"))
+            .unwrap();
+        assert!(usage.contains("prompts") && usage.contains("terminal output"));
     }
 
     #[test]

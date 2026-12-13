@@ -200,8 +200,8 @@
   "review.passages": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "On c38f5c6, Cumulus 0.7.1 from CI and 0.9.1 both reported the narrower rollback warning only in the inclusive report. Source findings stayed empty, the edit cases passed, and both required checks failed. A heading change passed. Each check caught an unrelated expired or missing price review. Changing PREVIOUS_KEPT appeared in both reports. Editing any of the four commands in AGENTS.md reopened the block.",
-    "fingerprint": "ab56bedc3c7494fa2c354d7e62bb7f492867ae9874f692af1ce35d3729c8bc79"
+    "evidence": "On 68f2496 the CI release 0.7.1 and a 0.10 build both caught the narrower rollback warning. The source filter omitted it. A heading edit passed both checks. Both caught missing and expired pricing reviews. The tap formula installs cumulus. All 721 cases passed on 0.7.0, 0.7.1, and 0.10, including the install command, minimum version, and output path. Redirecting record to review.next.json preserved its input.",
+    "fingerprint": "7089259c7ca79b334a3c934ee9f42dd09f92eb5dcfb530e8ff4e59842241bbe7"
   },
   "rotation.handoff": {
     "assessment": "supported",
@@ -248,26 +248,26 @@
   "telemetry.consent": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "The 54 telemetry tests passed at 09db94e. Eight temporary path cases covered home, relative and absolute XDG_CONFIG_HOME, and launch settings. The notice, daemon refresh, and CLI use the same consent file for the same path. The policy tests reject sending with CI set, even to an empty string.",
-    "fingerprint": "1fc673b8146c074f45812ea52d4efa84e0211eb653876e8726f1d5c529c94bc0"
+    "evidence": "On 68f2496 with the revised notice, cargo test covered Linux config paths, inherited overrides, and the LaunchAgent settings. In temporary homes, the signed 0.7.27 CLI showed the pending notice on a tracked command only with terminals on stdin and stderr. Both that CLI and the local build marked explicit enable only with terminal stderr. Both rotated the ID on reset and left malformed consent intact until reset --force.",
+    "fingerprint": "4601839c3f7aa1ff3c169b9384ee6e9184a56e743005322e3f1c7497c182427d"
   },
   "telemetry.delivery": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "Read telemetry.rs, policy.rs, spool.rs, paths.rs, and release-build.yml at b32b461. Replayed flush_once with a fake transport. Before notice and after disable it sent nothing. With 205 events a 503 on the first 100 left no retry. Invalid and failed config reads allowed posting. A pause blocked at 86,399 seconds and expired at 86,400. The writer accepted exactly 256 KiB and rejected one byte over. Eight synthetic path cases passed.",
-    "fingerprint": "54c342546fe916d07d221243e3ceee5ca6c2c5691f01a27990f64dbf0ff4b6a0"
+    "evidence": "At 68f2496 the CLI appends to the spool. The daemon waits 60 seconds, then 900 between attempts. A fake transport saw no requests before notice or after disable. A 503 on the first 100 of 205 events left no retry. A failed config read allowed posting. The pause expired at 86,400 seconds and the spool accepted exactly 256 KiB, then rejected another write. Eight vapor-os path tests passed.",
+    "fingerprint": "a4b444e59e74840f46bf4814f41b0de6397b9404b2b7a75ce78b2b2ea4e559d1"
   },
   "telemetry.events": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "Read the event envelope, recorder, and command classifiers at b32b461. Verified 19 synthetic command forms across passive, agent, and ordinary cases. A generated panic kept a relative source path and line number, removed the absolute prefix, and withheld a composed message. Scrubbing capped a long message at 1,024 bytes. All 54 vapor-telemetry tests passed offline.",
-    "fingerprint": "c9276c3c008961deb916dfc00c8e964826387a5acd125f9e9eb0b41f87390f77"
+    "evidence": "On 68f2496 with the revised notice, cargo test passed 55 vapor-telemetry tests and three CLI telemetry tests. Two synthetic crashes kept a relative source path or file name and line 37, without the absolute prefix. The scrubber capped messages at 1,024 bytes. An offline replay classified 27 command forms, including passive commands and agent aliases that skip the normal completion event.",
+    "fingerprint": "1dff510dfb72f65481d70d0c4b81f511cf0f23a37c683dc13d96eee36d9dd0de"
   },
   "telemetry.identity": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "At b32b461, read Run::finish, signed_out, and device_rejected. A temporary recorder kept four events after sign-out, including the sign-out event under the original user ID, and rotated the installation ID. A stale rejection left the queue and ID intact. A matching rejection emptied the queue and assigned a new ID to the next event.",
-    "fingerprint": "95d2290a9ab86f6a539551b6e9614af89389c459b4742748045bf3ca669d2c55"
+    "evidence": "At 68f2496 the vapor-telemetry tests used temporary recorders. The queue kept the sign-out event with the prior user ID and the next event used a fresh installation ID. A stale device rejection kept the ID and queued sign-in. A matching rejection cleared the queue and rotated the ID. The revised notice names both forms of ID.",
+    "fingerprint": "d7bdcd8c5c126146ca81142188e1fd98bb5666889812b2f18c002b33f84eb194"
   },
   "terminal.replay": {
     "assessment": "supported",
@@ -314,8 +314,8 @@
   "update.rollback": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "The offline matrix exercised 216 background cases, 36 manual selections, and 16 command branches with temporary release folders. Three automatic script installs switched and three attempts found no eligible release. Flat layouts and package managers did not switch automatically. The command chose 1.0.0 with 1.1.0 withdrawn, then warned and chose 1.1.0 when the service was unreachable. A separate fixture kept both previous releases and the copy in use.",
-    "fingerprint": "8be4afd86eaaa6927de663fe4ac5d3eb9aa245b3805126bff1482aafa4a9a255"
+    "evidence": "At 68f2496 the offline replay covered 323,200 decisions, 216 background cases, 36 manual selections, and 16 command branches. Only automatic script installs with version folders switched. The command selected 1.0.0 with 1.1.0 withdrawn, then warned and selected 1.1.0 offline. The 40 vapor-update tests included retention of earlier releases and the copy in use.",
+    "fingerprint": "740ae59f5c5703fdff4c28815b1060151f26bbef775aecca21ecc8395094c0fe"
   },
   "update.rollout": {
     "assessment": "supported",
