@@ -177,6 +177,72 @@ fn withdrawing_a_pass_grant_closes_its_outstanding_feedback_invitation() {
 }
 
 #[test]
+fn revisiting_an_expired_rank_map_withholds_the_whole_pass() {
+    for offered in [true, false] {
+        let (db, run, mut q) = fixture();
+        let search = |q: &EvidenceSearch, now| {
+            db.search_field_memory("desk", Some(&run), q, || now, &|_| Ok(true))
+                .unwrap()
+                .unwrap()
+        };
+        let after_use = |answer: Option<&Answer>, now| {
+            db.field_feedback_after_use("desk", &run, "books", answer, || now, &|_| Ok(true))
+                .unwrap()
+        };
+        let offer = |now| after_use(None, now).unwrap().invitation;
+        let export = |now| {
+            db.field_feedback_cohort("desk", "books", || now, &|_| Ok(true))
+                .unwrap()
+        };
+        let operations = ["a".repeat(32), "b".repeat(32)];
+        for op in &operations {
+            q.lookup_id = Some(op.clone());
+            search(&q, 11);
+        }
+        let invitation = offered.then(|| offer(12).unwrap());
+        // Give the other lookup an earlier data deadline, whichever lookup was drawn.
+        let other = operations
+            .iter()
+            .find(|id| invitation.as_ref().is_none_or(|i| i.lookup_id != **id))
+            .unwrap();
+        db.field_transaction("desk", (), |c| {
+            c.execute_cached(
+                "UPDATE _field_feedback_lookup SET until_sec=13 WHERE operation=?1",
+                &[other.as_str().into()],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(export(13).unwrap().receipts.len(), 2);
+        if offered {
+            assert_eq!(offer(13), invitation);
+        }
+
+        q.lookup_id = Some(other.clone());
+        assert!(search(&q, 14).rows.is_empty());
+        assert!(offer(15).is_none());
+        if let Some(i) = invitation {
+            let answer = Answer {
+                project: "books".into(),
+                receipt_id: i.receipt_id,
+                response: Judgment::Skip,
+            };
+            assert!(after_use(Some(&answer), 15).is_none());
+        }
+        let c = db
+            .field_feedback_coverage("desk", "books", || 16, &|_| Ok(true))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (c.incomplete_passes, c.invalidated_invitations),
+            (1, u32::from(offered))
+        );
+        assert_eq!((c.answered, c.declined), (0, 0));
+        assert!(export(16).is_none());
+    }
+}
+
+#[test]
 fn caller_key_is_checked_at_capture_and_again_after_registered_policy_changes() {
     for initially_blocked in [false, true] {
         let (db, run, q) = fixture();

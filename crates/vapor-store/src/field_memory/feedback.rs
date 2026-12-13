@@ -160,7 +160,8 @@ pub(super) fn observe(
         .min(reader.now.saturating_add(DAY));
     if let Some(old) = old.first() {
         if old.get_opt_string(3).is_none() || old.get_u64(4) <= reader.now {
-            return Ok(());
+            // Without the prior pages we cannot tell a retry from a change to the sample.
+            return invalidate(db, reader.project, run);
         }
         let id = old.get_string(0);
         let mut pages: Pages = old.json(3).map_err(|_| "Invalid local Field rank map")?;
