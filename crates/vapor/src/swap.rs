@@ -6364,7 +6364,14 @@ mod tests {
         let seen = Arc::clone(&states);
         let mut config = RunnerConfig::new(ProviderKind::Claude, dir.to_string_lossy().as_ref());
         config.cols = 200;
-        config.pace = Pace::default().faster(10);
+        // Shorten the pauses before input. The client confirms or exits on
+        // a pipe or PTY signal. Scheduling a subprocess to handle that signal
+        // must not itself turn a withdrawal into a review timeout.
+        let pace = Pace::default();
+        config.pace = Pace {
+            answer_grace: pace.answer_grace,
+            ..pace.faster(10)
+        };
         config.approvals.mode = crate::approvals::ApprovalMode::Auto;
         let result = PtySessionRunner::new(config, store)
             .with_spawn_customizer(move |_, mut spec| {
