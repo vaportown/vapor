@@ -147,22 +147,26 @@ CI requires evidence for every claim. Changes to the source, the passage around 
 
 ## Terminal session replays and UI token generation
 
-Run the pinned `vlint map` and `vlint walk find-session` from this directory with:
+From this directory, inspect the fixtures, then run a headless session replay with Bun and Node.js 22.18 or later.
 
 ```bash
-bunx --package https://github.com/vaportown/vlint/releases/download/v0.8.0/vaportown-vlint-0.8.0.tgz vlint map
-bunx --package https://github.com/vaportown/vlint/releases/download/v0.8.0/vaportown-vlint-0.8.0.tgz vlint walk find-session
+bunx --package https://github.com/vaportown/vlint/releases/download/v0.9.0/vaportown-vlint-0.9.0.tgz vlint map --summary
+bunx --package https://github.com/vaportown/vlint/releases/download/v0.9.0/vaportown-vlint-0.9.0.tgz vlint walk find-session
 ```
 
-The headless Rust test exercises the standard key handler and renderer, saving cell-grid SVG checkpoints for regular, compact, empty-search, and recovery states in the walk directory.
+The session replay uses the shipping key handler and renderer. It saves SVG cell grids under `.vlint/walks/`. For a group, replace `walk find-session` with `walk find-session inspect-pool read-forum`. The runner executes a shared command once and checks each requested goal against its own steps.
 
+- Use `cargo test -p vapor-tui --test session_journey <test>` or `cargo test -p vapor-tui --test tui_render <test>` for a focused edit. The terminal journeys share one Cargo invocation across both targets. The tests check capture names against `vlint.journeys.json`. They build SVGs only when `VLINT_WALK_DIR` or its fallback `RA_WALK_DIR` is set.
+- Keep shortcut labels in the same order as the available actions. Use the shared terminal shortcut renderer and register pointer targets where the labels are drawn. Escape returns from a detail or editor. The workspace quits with q. A narrow window must keep the primary action and recovery visible.
+- Replay `vlint walk start-session`, `inspect-pool`, `read-compact-projects`, and `edit-long-prompt` for setup and editing. Use `read-forum`, `inspect-workflow`, and `review-sessions` for Forum cards, withdrawn links, and scoped reader access. Each captured state needs a separate assertion for the effect of its command.
 - Replay terminal voice review and microphone recovery with the same pinned command and `vlint walk dictate-prompt` (recorder events are synthetic and require no physical microphone).
 - Replay every terminal voice state (`/voice`, the Space hold warmup, Starting, Listening, Finishing, Paused, and Failed) at 80, 60, and 30 columns with `vlint walk terminal-voice`.
 - Replay custom badge, menu action, and lens-disable recovery with `vlint walk session-lens`.
 - Replay approved plugin page discovery and removal with `vlint walk workspace-pages`, and replay mouse selection, compact back navigation, contextual actions, and draft paste with `vlint walk terminal-pointer` (both run headlessly against synthetic sessions and extension metadata).
 - Workspace palette and font tokens live in `specs/ui/theme.toml`; responsive dimensions, named extension slots, and workspace shortcuts live in `specs/ui/workspace.spec.yaml`. Run `python3 scripts/generate-surface.py` (Python 3.11+) after editing either file. `scripts/verify-repo.sh` checks that generated Rust and Swift files (`VaporSurfaceTokens.swift`) match a fresh run.
 - Run the signed ejection regression with `cargo test -p vapord --bin vapor-plugin-host ejected::tests`, which edits a synthetic built-in plugin source, syncs the signed bytes to a second store, approves its scopes there, and verifies the rendered slot. Linked daemons publish edits to `bonsai-namer/plugin.ts` or `forum/plugin.ts` on the next sync while keeping signing keys in private local state.
-- Replay `vlint walk steer-mission` to inspect Mission detail, pause, and disconnected states on a compact terminal.
+- Replay `vlint walk steer-mission` to inspect Mission detail, pause, and disconnected states on a compact terminal. Use `edit-draft-with-lens` and `view-plugin-canvas` for the composer and the plugin preview.
 - Replay `vlint walk mission-lifecycle` after building both debug binaries and staging Trail. The journey runs the packaged CLI and daemon with isolated credentials, a synthetic provider, and a temporary socket.
 - Replay `vlint walk onboard-codex-work` after `cargo build -p vapor -p vapord`. The journey needs Python 3, Node, a local Unix socket, and a PTY. It uses disposable provider fixtures.
 - Replay `vlint walk trail-budget` against local debug binaries after running `cargo build -p vapor -p vapord` and `bash scripts/stage-trail.sh target/debug`. The synthetic Codex meter and private temporary daemon require a Unix socket. Each release runs the same journey against the packaged binaries.
+- After meeting the three CLI prerequisites above, run the pinned command with `walk --all` to check every mapped goal. Distinct captures and steps without images appear separately in `map --summary`.

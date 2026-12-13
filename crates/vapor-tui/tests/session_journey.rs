@@ -3,8 +3,10 @@
 
 //! Replays keypresses against the production reducer and Ratatui renderer.
 use crossterm::event::KeyCode;
-use ratatui::{Terminal, backend::TestBackend, style::Color};
+use ratatui::{Terminal, backend::TestBackend};
+mod support;
 use std::time::{Duration, Instant};
+use support::checkpoint;
 use vapor_proto::{PoolSnapshot, TaskRecord};
 use vapor_tui::{GraphicsMode, TuiAction, TuiState, ui};
 
@@ -14,52 +16,6 @@ fn task(id: &str, title: &str, state: &str) -> TaskRecord {
         "prompt":"Check the session browser on two screens.", "cwd":"/demo/terminal",
         "rex_session":"demo", "headline":"Read the search results", "created_at_secs":12, "updated_at_secs":20
     })).unwrap()
-}
-
-fn checkpoint(state: &TuiState, cols: u16, name: &str) -> String {
-    use std::fmt::Write;
-    let mut terminal = Terminal::new(TestBackend::new(cols, 22)).unwrap();
-    terminal.draw(|f| ui::draw_frame(f, state)).unwrap();
-    let buffer = terminal.backend().buffer();
-    let mut text = String::new();
-    let mut svg = format!(
-        r##"<svg xmlns="http://www.w3.org/2000/svg" width="{}" height="396"><rect width="100%" height="100%" fill="#101010"/><g font-family="monospace" font-size="14">"##,
-        cols * 9
-    );
-    let rgb = |c: Color, default: &str| match c {
-        Color::Rgb(r, g, b) => format!("#{r:02x}{g:02x}{b:02x}"),
-        Color::DarkGray => "#606060".into(),
-        _ => default.to_owned(),
-    };
-    for y in 0..22 {
-        for x in 0..cols {
-            let cell = &buffer[(x, y)];
-            text.push_str(cell.symbol());
-            let glyph = cell
-                .symbol()
-                .replace('&', "&amp;")
-                .replace('<', "&lt;")
-                .replace('>', "&gt;");
-            let _ = write!(
-                svg,
-                r#"<rect x="{}" y="{}" width="9" height="18" fill="{}"/><text x="{}" y="{}" fill="{}">{glyph}</text>"#,
-                x * 9,
-                y * 18,
-                rgb(cell.bg, "#101010"),
-                x * 9,
-                y * 18 + 14,
-                rgb(cell.fg, "#f2f2f0")
-            );
-        }
-        text.push('\n');
-    }
-    if let Some(dir) =
-        std::env::var_os("VLINT_WALK_DIR").or_else(|| std::env::var_os("RA_WALK_DIR"))
-    {
-        svg.push_str("</g></svg>");
-        std::fs::write(std::path::Path::new(&dir).join(name), svg).unwrap();
-    }
-    text
 }
 
 // spec[verify ui.chip.project-label]
@@ -206,6 +162,7 @@ fn find_session_then_recover_from_empty_search() {
     }
     state.handle_key(KeyCode::Enter);
     assert_eq!(state.selected_task().unwrap().id, "b");
+    state.set_terminal_width(54);
     state.handle_key(KeyCode::Enter);
     assert!(checkpoint(&state, 54, "compact.svg").contains("Read the search results"));
     state.handle_key(KeyCode::Esc);
@@ -277,7 +234,9 @@ fn find_session_then_recover_the_current_chapter_after_a_wrapper_change() {
     assert!(pending.contains("Check both screen sizes."));
     assert!(pending.find("Check both screen sizes.") < pending.rfind("Width verified."));
     assert!(pending.rfind("Width verified.") < pending.find("Try portrait."));
+    state.set_terminal_width(54);
     state.handle_key(KeyCode::Enter);
+    assert!(state.detail_open);
     let mut compact = Terminal::new(TestBackend::new(54, 13)).unwrap();
     compact.draw(|frame| ui::draw_frame(frame, &state)).unwrap();
     let short = compact
@@ -293,6 +252,7 @@ fn find_session_then_recover_the_current_chapter_after_a_wrapper_change() {
     rows.sessions[0].pending_turn = None;
     rows.sessions[0].pending_from = None;
     state.apply_session_summaries(&read, Some(rows.clone()));
+    state.set_terminal_width(110);
     let ready = checkpoint(&state, 110, "summary-ready.svg");
     assert!(ready.contains("Tablet preset"));
     assert!(ready.contains("Check both screen sizes."));
@@ -742,6 +702,21 @@ fn voice_states() {
                 bottom.contains(row),
                 "{name} at {cols}: {bottom:?}\n{frame}"
             );
+            if name == "idle" {
+                assert!(
+                    frame.contains("quit."),
+                    "First-use note cut off at {cols}:\n{frame}"
+                );
+            }
+            if name == "failed" {
+                assert!(
+                    frame.contains("again."),
+                    "Retry instruction cut off at {cols}:\n{frame}"
+                );
+            }
+            if name == "finishing" {
+                assert!(!frame.contains("Esc pause"));
+            }
         }
     }
 }
@@ -776,6 +751,7 @@ fn review_a_scoped_session_lens() {
         .into_iter()
         .collect(),
     );
+    state.set_terminal_width(72);
     assert!(checkpoint(&state, 72, "lens-row.svg").contains("Build passed"));
     state.handle_key(KeyCode::Char('.'));
     assert!(checkpoint(&state, 72, "lens-menu.svg").contains("Inspect result"));
@@ -834,6 +810,7 @@ fn plugin_canvas_raster_is_visible_and_cleared_when_leaving_detail() {
         "Local",
     );
     state.update_tasks(vec![task("a", "Weather chart", "working")]);
+    state.set_terminal_width(72);
     state.handle_key(KeyCode::Char('1'));
     state.handle_key(KeyCode::Enter);
     state.slots.entry("a".into()).or_default().insert(
@@ -934,7 +911,10 @@ fn discover_workspace_page_and_recover_after_removal() {
     state.page_link =
         Some("vapor://workspace/page?id=review&plugin_id=example%2Freview&host_id=fixture".into());
     let web = checkpoint(&state, 64, "web-page.svg");
-    assert!(web.contains("Release chart") && web.contains("Open in Vapor"));
+    assert!(
+        web.contains("Release chart") && web.contains("Open in Vapor") && web.contains("Esc pages"),
+        "{web}"
+    );
     assert!(!web.contains("Private HTML fixture"));
     state.terminal_links = false;
     let plain = checkpoint(&state, 48, "plain-web-page.svg");
@@ -969,6 +949,7 @@ fn choose_with_pointer_and_recover_in_a_compact_terminal() {
         row,
         modifiers: KeyModifiers::NONE,
     };
+    state.set_terminal_width(54);
     let screen = checkpoint(&state, 54, "pointer-list.svg");
     let row = |snapshot: &str, find: &str| {
         snapshot
@@ -1015,11 +996,15 @@ fn choose_with_pointer_and_recover_in_a_compact_terminal() {
         title: "Release notes".into(),
         plugin_id: "example/notes".into(),
     }];
-    checkpoint(&state, 54, "pointer-session-return.svg");
+    state.set_terminal_width(30);
+    let tabs = checkpoint(&state, 30, "pointer-session-return.svg");
+    assert!(tabs.contains("1 Sessions") && tabs.contains("5 Missions") && tabs.contains("q Quit"));
+    let plugins = tabs.lines().last().unwrap().find("4 Plugins").unwrap() as u16;
     assert_eq!(
-        state.handle_mouse(mouse(M::Down(MouseButton::Left), 35, 21)),
+        state.handle_mouse(mouse(M::Down(MouseButton::Left), plugins, 21)),
         Some(TuiAction::LoadPlugins)
     );
+    state.set_terminal_width(54);
     let pages = checkpoint(&state, 54, "pointer-pages.svg");
     let action = state.handle_mouse(mouse(
         M::Down(MouseButton::Left),
@@ -1046,6 +1031,283 @@ fn choose_with_pointer_and_recover_in_a_compact_terminal() {
     assert!(state.workspace_page.is_none());
 }
 
+fn click_label(state: &mut TuiState, frame: &str, label: &str) {
+    use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+    let (row, line) = frame
+        .lines()
+        .enumerate()
+        .find(|(_, line)| line.contains(label))
+        .unwrap();
+    let before = line.split_once(label).unwrap().0;
+    let event = MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: unicode_width::UnicodeWidthStr::width(before) as u16,
+        row: row as u16,
+        modifiers: KeyModifiers::NONE,
+    };
+    assert_eq!(state.handle_mouse(event), None);
+}
+
+// spec[verify ui.navigation.compact-detail]
+#[test]
+fn empty_sessions_always_offer_a_next_action() {
+    let mut state = TuiState::new(
+        Default::default(),
+        GraphicsMode::UnicodeTruecolor,
+        "Rex",
+        "Local",
+    );
+    state.set_terminal_width(54);
+    state.handle_key(KeyCode::Char('1'));
+    for key in [KeyCode::Enter, KeyCode::Tab] {
+        assert_eq!(state.handle_key(key), None);
+        assert!(!state.detail_open);
+    }
+    let empty = checkpoint(&state, 54, "sessions-start.svg");
+    assert!(
+        empty.contains("No tracked sessions") && empty.contains("n New prompt"),
+        "{empty}"
+    );
+    assert!(!empty.contains("Enter detail") && !empty.contains("Esc back"));
+    click_label(&mut state, &empty, "n New prompt");
+    assert_eq!(state.editor, vapor_app_core::InputMode::Composer);
+    state.handle_key(KeyCode::Esc);
+    state.handle_key(KeyCode::Char('n'));
+    let editor = checkpoint(&state, 54, "sessions-compose.svg");
+    assert!(
+        editor.contains("F2 dictate")
+            && !editor.contains("q Quit")
+            && !editor.contains("Enter send"),
+        "{editor}"
+    );
+    assert!(
+        editor.contains("Describe the work") && !editor.contains("No tracked sessions"),
+        "{editor}"
+    );
+    assert!(state.draft.is_empty());
+    state.handle_key(KeyCode::Char('q'));
+    state.handle_key(KeyCode::Char('1'));
+    assert_eq!(state.draft, "q1");
+    let draft = checkpoint(&state, 30, "sessions-draft.svg");
+    assert!(
+        draft.contains("Enter send") && draft.contains("Esc close"),
+        "{draft}"
+    );
+    state.handle_key(KeyCode::Esc);
+    assert!(!state.should_quit);
+}
+
+// spec[verify ui.navigation.compact-detail]
+#[test]
+fn compact_detail_survives_search_and_host_loss() {
+    let mut state = TuiState::new(
+        Default::default(),
+        GraphicsMode::UnicodeTruecolor,
+        "Rex",
+        "Local",
+    );
+    state.set_terminal_width(54);
+    state.update_tasks(vec![task("a", "Review sidebar", "working")]);
+    state.handle_key(KeyCode::Char('1'));
+    state.handle_key(KeyCode::Enter);
+    assert!(state.detail_open);
+    state.handle_key(KeyCode::Char('/'));
+    state.handle_key(KeyCode::Char('z'));
+    assert!(!state.detail_open);
+    let search = checkpoint(&state, 54, "sessions-filter.svg");
+    assert!(
+        search.contains("No matching sessions") && search.contains("Esc clear"),
+        "{search}"
+    );
+    assert!(!search.contains("q Quit") && !search.contains("↑↓ select"));
+    state.handle_key(KeyCode::Enter);
+    state.handle_key(KeyCode::Enter);
+    assert!(!state.detail_open);
+    let stalled = checkpoint(&state, 54, "sessions-no-matches.svg");
+    click_label(&mut state, &stalled, "Esc clear search");
+    assert_eq!(state.sessions.total_matching, 1);
+    state.handle_key(KeyCode::Enter);
+    state.update_tasks(vec![]);
+    assert!(!state.detail_open);
+    state.set_terminal_width(110);
+    let lost = checkpoint(&state, 110, "sessions-disconnected.svg");
+    assert!(lost.contains("No tracked sessions") && lost.contains("n New prompt"));
+    assert!(!lost.contains("Session detail") && !lost.contains("Review sidebar"));
+}
+
+// spec[verify ui.navigation.compact-detail]
+#[test]
+fn a_live_removal_closes_only_the_missing_detail() {
+    use vapor_tui::surface_feed::SurfaceProjection;
+    let mut feed = SurfaceProjection::default();
+    let mut state = TuiState::new(
+        Default::default(),
+        GraphicsMode::UnicodeTruecolor,
+        "Rex",
+        "Local",
+    );
+    state.set_terminal_width(54);
+    state.handle_key(KeyCode::Char('1'));
+    state.update_tasks(
+        ["a", "b", "c"]
+            .into_iter()
+            .map(|id| {
+                let mut row = task(id, id, "working");
+                row.host_id = Some(vapor_proto::HostId("studio".into()));
+                row
+            })
+            .collect(),
+    );
+    let mut remove = |state: &mut TuiState, id: &str| {
+        let frame = serde_json::json!({
+            "kind": "event",
+            "body": {"type":"task_removed","task_id":id,"host_id":"studio"}
+        });
+        feed.receive(state, &serde_json::to_vec(&frame).unwrap())
+            .unwrap();
+    };
+    state.handle_key(KeyCode::Enter);
+    assert!(state.detail_open);
+    remove(&mut state, "c");
+    assert!(state.detail_open);
+    remove(&mut state, "a");
+    assert!(!state.detail_open);
+    assert_eq!(state.selected_task().unwrap().id, "b");
+    state.handle_key(KeyCode::Enter);
+    remove(&mut state, "b");
+    assert!(!state.detail_open);
+    assert!(state.selected_task().is_none());
+}
+
+// spec[verify ui.navigation.compact-detail]
+#[test]
+fn read_a_long_session_without_changing_selection() {
+    use crossterm::event::{KeyModifiers, MouseEvent, MouseEventKind};
+    for width in [30, 54] {
+        let mut state = TuiState::new(
+            Default::default(),
+            GraphicsMode::UnicodeTruecolor,
+            "Rex",
+            "Local",
+        );
+        state.set_terminal_width(width);
+        state.handle_key(KeyCode::Char('1'));
+        let mut first = task("a", "Deployment review", "working");
+        first.prompt = format!("{}Final note", "Review the staging run. ".repeat(60));
+        let other = task("b", "Second session", "working");
+        state.update_tasks(vec![first.clone(), other.clone()]);
+        state.handle_key(KeyCode::Enter);
+        let top = checkpoint(&state, width, &format!("detail-first-{width}.svg"));
+        assert!(top.contains("Sessions (2)"), "{top}");
+        assert!(
+            top.contains("PgDn more") && !top.contains("Final note"),
+            "{top}"
+        );
+        if width == 30 {
+            click_label(&mut state, &top, "PgDn more");
+        } else {
+            state.handle_key(KeyCode::PageDown);
+        }
+        assert_eq!(state.selected_task().unwrap().id, "a");
+        for _ in 0..12 {
+            state.handle_key(KeyCode::PageDown);
+        }
+        let tail = checkpoint(&state, width, &format!("detail-last-{width}.svg"));
+        assert!(
+            tail.contains("Final note") && tail.contains("PgUp") && tail.contains("Esc top"),
+            "{tail}"
+        );
+        assert!(!tail.contains("PgDn more"));
+        state.handle_key(KeyCode::Esc);
+        assert!(state.detail_open);
+        let mouse = MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: 6,
+            row: 9,
+            modifiers: KeyModifiers::NONE,
+        };
+        assert_eq!(state.handle_mouse(mouse), None);
+        assert_eq!(state.selected_task().unwrap().id, "a");
+        state.handle_key(KeyCode::Esc);
+        assert!(
+            state.detail_open,
+            "The wheel scrolls the detail without moving the selection"
+        );
+        state.handle_key(KeyCode::End);
+        click_label(&mut state, &tail, "‹ Sessions");
+        assert!(!state.detail_open);
+        assert_eq!(state.selected_task().unwrap().id, "a");
+        state.handle_key(KeyCode::Enter);
+        let mut terminal = Terminal::new(TestBackend::new(width, 22)).unwrap();
+        terminal
+            .draw(|frame| ui::draw_frame(frame, &state))
+            .unwrap();
+        state.handle_key(KeyCode::End);
+        first.prompt = "Shorter after refresh".into();
+        state.update_tasks(vec![first, other]);
+        terminal
+            .draw(|frame| ui::draw_frame(frame, &state))
+            .unwrap();
+        let cells = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        assert!(cells.contains("Shorter after refresh") && !cells.contains("PgUp"));
+        assert_eq!(state.selected_task().unwrap().id, "a");
+        state.handle_key(KeyCode::Esc);
+        assert!(!state.detail_open);
+    }
+}
+
+#[test]
+fn escape_at_a_workspace_root_never_quits() {
+    for tab in '1'..='5' {
+        let mut state = TuiState::new(
+            Default::default(),
+            GraphicsMode::UnicodeTruecolor,
+            "Rex",
+            "Local",
+        );
+        state.handle_key(KeyCode::Char(tab));
+        assert_eq!(state.handle_key(KeyCode::Esc), None);
+        assert!(!state.should_quit, "Esc quit workspace {tab}");
+        state.handle_key(KeyCode::Char('q'));
+        assert!(state.should_quit);
+    }
+}
+
+#[test]
+fn wide_session_detail_cannot_consume_the_back_gesture_for_search() {
+    let mut state = TuiState::new(
+        Default::default(),
+        GraphicsMode::UnicodeTruecolor,
+        "Rex",
+        "Local",
+    );
+    state.set_terminal_width(110);
+    state.update_tasks(vec![task("a", "Review guide", "working")]);
+    for key in [
+        KeyCode::Char('1'),
+        KeyCode::Char('/'),
+        KeyCode::Char('g'),
+        KeyCode::Enter,
+    ] {
+        state.handle_key(key);
+    }
+    let split = checkpoint(&state, 110, "sessions-split.svg");
+    assert!(
+        split.contains("Session detail") && split.contains("Esc clear"),
+        "{split}"
+    );
+    assert!(!split.contains("Enter detail") && !split.contains("Esc back"));
+    state.handle_key(KeyCode::Enter);
+    state.handle_key(KeyCode::Esc);
+    assert!(state.sessions.query.is_empty() && !state.should_quit);
+}
+
 #[test]
 fn steer_mission_and_recover_on_a_compact_terminal() {
     use vapor_proto::missions::{Mission, MissionAction, MissionStatus};
@@ -1068,8 +1330,23 @@ fn steer_mission_and_recover_on_a_compact_terminal() {
         "last_result":"Tested the package.","active_run_id":null,"pending_wake":false
     })).unwrap());
     state.mission_notice = None;
+    let list = checkpoint(&state, 60, "mission-list.svg");
+    assert!(
+        list.contains("Enter detail") && list.contains("p pause") && list.contains("w wake"),
+        "{list}"
+    );
+    assert!(!list.contains("resume") && !list.contains("pages"));
     state.handle_key(KeyCode::Enter);
     let detail = checkpoint(&state, 60, "mission-detail.svg");
+    assert!(!detail.contains("W Workflows"));
+    for _ in 0..80 {
+        state.handle_key(KeyCode::Down);
+    }
+    let end = checkpoint(&state, 30, "mission-end.svg");
+    assert!(
+        end.contains("Tested the package.") && end.contains("Esc back"),
+        "{end}"
+    );
     for label in [
         "Care for the guides",
         "Forum question q-release",
@@ -1080,6 +1357,7 @@ fn steer_mission_and_recover_on_a_compact_terminal() {
     }
     let workflow = &vapor_app_core::workflow_preview::catalog()[0];
     state.missions[0].brief.instructions = workflow.link(1).unwrap();
+    assert!(checkpoint(&state, 54, "mission-linked.svg").contains("W Workflows"));
     assert_eq!(state.handle_key(KeyCode::Char('W')), None);
     let overlay = checkpoint(&state, 54, "workflow-mission.svg");
     assert!(overlay.contains(&workflow.title));
@@ -1104,7 +1382,23 @@ fn steer_mission_and_recover_on_a_compact_terminal() {
         })
     );
     state.missions[0].status = MissionStatus::Paused;
-    assert!(checkpoint(&state, 60, "mission-paused.svg").contains("paused"));
+    let paused = checkpoint(&state, 60, "mission-paused.svg");
+    assert!(
+        paused.contains("paused") && paused.contains("p resume"),
+        "{paused}"
+    );
+    assert!(!paused.contains("p pause") && !paused.contains("w wake"));
+    assert_eq!(state.handle_key(KeyCode::Char('w')), None);
+    state.missions[0].status = MissionStatus::Ended;
+    let ended = checkpoint(&state, 60, "mission-ended.svg");
+    assert!(
+        ended.contains("ended")
+            && !ended.contains("p pause")
+            && !ended.contains("p resume")
+            && !ended.contains("w wake"),
+        "{ended}"
+    );
+    assert_eq!(state.handle_key(KeyCode::Char('p')), None);
     state.missions.clear();
     state.mission_notice = Some("Studio is offline".into());
     assert!(checkpoint(&state, 60, "mission-offline.svg").contains("Studio is offline"));
@@ -1114,6 +1408,43 @@ fn steer_mission_and_recover_on_a_compact_terminal() {
     );
     state.mission_notice = None;
     assert!(checkpoint(&state, 60, "mission-recovery.svg").contains("No Missions on this host"));
+}
+
+#[test]
+fn forum_refresh_keeps_the_thread_identity_and_reveals_an_empty_list() {
+    use serde_json::json;
+    let mut state = TuiState::new(
+        Default::default(),
+        GraphicsMode::UnicodeTruecolor,
+        "Rex",
+        "Local",
+    );
+    state.handle_key(KeyCode::Char('3'));
+    let list = |titles: &[&str]| {
+        let items = titles
+            .iter()
+            .map(|title| json!({"id":title, "title":title}))
+            .collect::<Vec<_>>();
+        serde_json::from_value(json!({"kind":"section_list","sections":[{"id":"threads","title":"Threads","items":items}]})).unwrap()
+    };
+    state.set_forum_page(Some(list(&["Release notes", "Review guide"])));
+    state.handle_key(KeyCode::Down);
+    state.set_forum_page(Some(list(&["Review guide", "Release notes"])));
+    assert_eq!(state.forum_selection, 0);
+    let refreshed = checkpoint(&state, 54, "forum-threads.svg");
+    assert!(refreshed.contains("Review guide") && refreshed.contains("Enter open"));
+    assert_eq!(state.handle_key(KeyCode::Enter), Some(TuiAction::LoadForum));
+    assert_eq!(state.forum_thread.as_deref(), Some("Review guide"));
+    assert_eq!(state.handle_key(KeyCode::Esc), Some(TuiAction::LoadForum));
+    state.set_forum_page(Some(list(&[])));
+    let empty = checkpoint(&state, 30, "forum-empty.svg");
+    assert!(
+        empty.contains("No threads")
+            && !empty.contains("Enter open")
+            && empty.contains("r refresh"),
+        "{empty}"
+    );
+    assert_eq!(state.handle_key(KeyCode::Enter), None);
 }
 
 #[test]
@@ -1157,7 +1488,7 @@ fn forum_cards_switch_to_the_original_post_and_scroll_at_narrow_widths() {
             .collect::<Vec<_>>()
             .join("\n")
     };
-    let rendered = checkpoint(&state, 72, "forum-native-panel");
+    let rendered = checkpoint(&state, 72, "forum-native-panel.svg");
     assert!(
         rendered.contains("Target: iPhone") && rendered.contains("Result: Passed"),
         "{rendered}"
@@ -1165,7 +1496,8 @@ fn forum_cards_switch_to_the_original_post_and_scroll_at_narrow_widths() {
     assert!(!rendered.contains("key_value_card"));
     assert!(rendered.contains("Tab show source") && !rendered.contains("select thread"));
     state.handle_key(KeyCode::Tab);
-    assert!(screen(&state, 72, 20).contains("vapor-view-v1"));
+    let source = checkpoint(&state, 72, "forum-source.svg");
+    assert!(source.contains("vapor-view-v1") && source.contains("Tab show panels"));
     for _ in 0..40 {
         state.handle_key(KeyCode::Down);
     }
@@ -1177,7 +1509,18 @@ fn forum_cards_switch_to_the_original_post_and_scroll_at_narrow_widths() {
     let changed = screen(&state, 72, 20);
     assert!(changed.contains("New text") && !changed.contains("Passed"));
     state.set_forum_page(None);
-    assert!(!screen(&state, 72, 20).contains("New text"));
+    state.status_message = Some("Studio is offline".into());
+    let offline = checkpoint(&state, 42, "forum-offline.svg");
+    assert!(
+        !offline.contains("New text")
+            && offline.contains("Studio is offline")
+            && offline.contains("r refresh"),
+        "{offline}"
+    );
+    assert_eq!(
+        state.handle_key(KeyCode::Char('r')),
+        Some(TuiAction::LoadForum)
+    );
 }
 
 #[test]
@@ -1212,7 +1555,7 @@ fn forum_scroll_reaches_the_last_post_after_seventy_thousand_lines() {
     for _ in 0..70_100 {
         state.handle_key(KeyCode::Down);
     }
-    let screen = checkpoint(&state, 72, "forum-large-thread-last-post");
+    let screen = checkpoint(&state, 72, "forum-large-thread-last-post.svg");
     assert!(screen.contains("Final: Reached"), "{screen}");
 }
 
@@ -1255,12 +1598,41 @@ fn inspect_two_workflow_links_in_a_forum_post_and_return_after_withdrawal() {
     assert_eq!(state.handle_key(KeyCode::Esc), None);
     assert_eq!(state.handle_key(KeyCode::Down), None);
     assert_eq!(state.handle_key(KeyCode::Enter), None);
+    let stale = checkpoint(&state, 72, "workflow-stale.svg");
+    assert!(stale.contains("This workflow revision or step is unavailable."));
     assert!(
-        checkpoint(&state, 72, "workflow-stale.svg")
-            .contains("This workflow revision or step is unavailable.")
+        stale.contains("Esc back") && !stale.contains("Enter"),
+        "{stale}"
     );
     state.set_forum_page(Some(thread("Withdrawn references".into())));
     assert!(checkpoint(&state, 42, "workflow-return.svg").contains("Withdrawn references"));
+}
+
+#[test]
+fn standalone_workflow_keeps_its_controls_reachable() {
+    use vapor_tui::workflow_view::{WorkflowPanel, catalog};
+    let workflow = catalog()
+        .iter()
+        .find(|w| w.slug == "review-a-change")
+        .unwrap();
+    let mut panel = WorkflowPanel::from_link(&workflow.link(3).unwrap()).unwrap();
+    let plain = support::surface(64, "workflow-step.svg", |f| panel.draw(f));
+    assert!(
+        plain.contains("Tab example") && plain.contains("q Close") && !plain.contains("scrub"),
+        "{plain}"
+    );
+    for key in [KeyCode::Tab, KeyCode::Tab, KeyCode::Right, KeyCode::Right] {
+        assert!(!panel.key(key));
+    }
+    let compact = support::surface(30, "workflow-example.svg", |f| panel.draw(f));
+    for label in ["Summarize", "skipped", "←→ scrub", "q Close"] {
+        assert!(compact.contains(label), "Missing {label} in {compact}");
+    }
+    assert_eq!(compact.matches(&workflow.title).count(), 1, "{compact}");
+    assert!(compact.contains("step completion"), "{compact}");
+    assert!(!panel.key(KeyCode::Up));
+    assert!(!panel.key(KeyCode::Esc));
+    assert!(panel.key(KeyCode::Char('q')));
 }
 
 // spec[verify forum.view.documents]
@@ -1280,7 +1652,7 @@ fn forum_navigation_restarts_the_view_and_keeps_post_fragments_literal() {
     for _ in 0..130 {
         state.handle_key(KeyCode::Down);
     }
-    assert!(checkpoint(&state, 52, "forum-first-page").contains("] next"));
+    assert!(checkpoint(&state, 52, "forum-first-page.svg").contains("] next"));
     assert_eq!(state.handle_key(KeyCode::Char('[')), None);
     assert_eq!(
         state.handle_key(KeyCode::Char(']')),
@@ -1291,7 +1663,7 @@ fn forum_navigation_restarts_the_view_and_keeps_post_fragments_literal() {
         "posts":[{"id":"large","author":"A","created_at_secs":1,"body":partial},
                  {"id":"last","author":"B","created_at_secs":2,"body":"line\n".repeat(55)}],"start":cursor});
     state.set_forum_page(Some(serde_json::from_value(second).unwrap()));
-    let rendered = checkpoint(&state, 52, "forum-next-page");
+    let rendered = checkpoint(&state, 52, "forum-next-page.svg");
     assert!(
         rendered.contains("vapor-view-v1") && rendered.contains("[ previous"),
         "{rendered}"

@@ -15,7 +15,10 @@ pub(crate) enum WidgetId {
     Tab(char),
     Pages,
     Session(String),
+    DetailBody,
+    DetailPage(KeyCode),
     Page(String, String),
+    NewPrompt,
     Back,
     KeepAwake,
     PageBody,
@@ -94,6 +97,16 @@ impl TuiState {
         }
         let target = target?;
         match (&target, event.kind) {
+            (WidgetId::DetailPage(key), _) if left => self.handle_key(*key),
+            (WidgetId::DetailBody, MouseEventKind::ScrollUp | MouseEventKind::ScrollDown) => {
+                self.detail_reader
+                    .wheel(if event.kind == MouseEventKind::ScrollDown {
+                        1
+                    } else {
+                        -1
+                    });
+                None
+            }
             (
                 WidgetId::Sessions
                 | WidgetId::Session(_)
@@ -130,7 +143,11 @@ impl TuiState {
                 self.handle_key(KeyCode::Enter)
             }
             (WidgetId::KeepAwake, _) if left => self.handle_key(KeyCode::F(12)),
-            (WidgetId::Back, _) if left => self.handle_key(KeyCode::Esc),
+            (WidgetId::NewPrompt, _) if left => self.handle_key(KeyCode::Char('n')),
+            (WidgetId::Back, _) if left => {
+                self.detail_reader.clear();
+                self.handle_key(KeyCode::Esc)
+            }
             (WidgetId::Tab(key), _) if left => self.handle_key(KeyCode::Char(*key)),
             _ => None,
         }

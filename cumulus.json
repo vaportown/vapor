@@ -114,8 +114,10 @@
       "maxAgeDays": 365,
       "statement": "The find-session journey writes terminal checkpoints to the output directory supplied by vlint.",
       "sources": [
-        {"path": "vlint.journeys.json", "pointer": "/journeys/find-session/run", "equals": ["cargo", "test", "-p", "vapor-tui", "--test", "session_journey", "find_session_then_recover"]},
-        {"path": "crates/vapor-tui/tests/session_journey.rs", "contains": "std::env::var_os(\"VLINT_WALK_DIR\")"}
+        {"path": "vlint.journeys.json", "pointer": "/journeys/find-session/run", "equals": ["cargo", "test", "-p", "vapor-tui", "--test", "session_journey", "--test", "tui_render"]},
+        {"path": "crates/vapor-tui/tests/session_journey.rs", "contains": "use support::checkpoint;"},
+        {"path": "crates/vapor-tui/tests/support/mod.rs", "contains": "[\"VLINT_WALK_DIR\", \"RA_WALK_DIR\"]"},
+        {"path": "crates/vapor-tui/tests/support/mod.rs", "contains": ".filter_map(std::env::var_os)"}
       ],
       "mentions": ["vlint walk find-session"],
       "terms": ["`ra`", "ra walk ", "ra.journeys.json"],

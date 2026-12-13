@@ -13,6 +13,7 @@ mod forum_thread;
 pub mod graphics;
 mod keep_awake;
 mod pointer;
+mod session_detail;
 pub mod sessions_view;
 pub mod surface_feed;
 pub mod ui;

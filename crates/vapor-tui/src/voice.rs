@@ -60,7 +60,7 @@ pub const DICTATION_CAP: usize = 64 * 1024;
 const UNDO_DEPTH: usize = 32;
 
 pub const USAGE: &str = "Usage: /voice [hold|tap|off]";
-pub const FIRST_USE: &str = "Speech becomes text on this Mac through the Vapor app. Escape pauses and keeps your words (Claude Code's Escape discards them), and a draft with dictated words stays when the prompt closes; Ctrl-U clears it. Enter sends. /voice lasts until you quit.";
+pub const FIRST_USE: &str = "Speech becomes text on this Mac through the Vapor app. Escape pauses and keeps your words. A dictated draft stays when the prompt closes. Ctrl-U clears it. Enter sends. /voice lasts until you quit.";
 pub const OVER_SSH: &str =
     "Voice is not available over SSH: the microphone is on the other computer.";
 pub const NOT_MAC: &str = "Voice needs Vapor for Mac. This computer has no speech recognition yet.";
@@ -953,7 +953,7 @@ impl TuiState {
             line
         } else {
             v.mode = VoiceMode::Off;
-            format!("{line} Voice is off; F2 tries again.")
+            format!("{line} Voice is off. F2 tries again.")
         });
         if self.editor != InputMode::Composer && words > 0 {
             self.editor = InputMode::Composer;
@@ -1159,11 +1159,11 @@ impl TuiState {
             VoiceMode::Off => "Voice off. F2 dictates.",
             VoiceMode::Hold => {
                 v.last_mode = target;
-                "Voice on (hold). Hold Space to talk; F2 toggles."
+                "Voice on (hold). Hold Space to talk. F2 toggles."
             }
             VoiceMode::Tap => {
                 v.last_mode = target;
-                "Voice on (tap). Tap Space on an empty prompt to talk; F2 toggles."
+                "Voice on (tap). Tap Space on an empty prompt to talk. F2 toggles."
             }
         };
         v.notice = Some(if target != VoiceMode::Off && !v.told_first {

@@ -173,6 +173,21 @@ fn back_block<'a>(state: &TuiState, area: Rect, title: &'a str, label: &'a str) 
     ]))
 }
 
+/// Clamp to the final visible row after a host refresh, a resize, or repeated scrolling.
+fn draw_scrolled(frame: &mut Frame, area: Rect, state: &TuiState, text: Paragraph<'_>) {
+    let paragraph = text.wrap(Wrap { trim: false });
+    let requested = state.page_scroll.get();
+    if requested != 0 {
+        let last = paragraph
+            .line_count(area.width)
+            .saturating_sub(usize::from(area.height));
+        state
+            .page_scroll
+            .set(requested.min(u16::try_from(last).unwrap_or(u16::MAX)));
+    }
+    frame.render_widget(paragraph.scroll((state.page_scroll.get(), 0)), area);
+}
+
 fn plugins(frame: &mut Frame, area: Rect, state: &TuiState) {
     if let Some((page, node)) = &state.workspace_page {
         let title: String = page.title.chars().filter(|c| !c.is_control()).collect();
@@ -191,27 +206,7 @@ fn plugins(frame: &mut Frame, area: Rect, state: &TuiState) {
         .split(body);
         let rendered = crate::canvas::draw(frame, state, viewport[1], node);
         let rect = if rendered { viewport[0] } else { body };
-        let lines = text
-            .lines()
-            .map(|l| {
-                l.chars()
-                    .count()
-                    .div_ceil(usize::from(rect.width.max(1)))
-                    .max(1)
-            })
-            .sum::<usize>();
-        let max_scroll = lines
-            .saturating_sub(usize::from(rect.height))
-            .min(usize::from(u16::MAX)) as u16;
-        state
-            .page_scroll
-            .set(state.page_scroll.get().min(max_scroll));
-        frame.render_widget(
-            Paragraph::new(text)
-                .wrap(Wrap { trim: false })
-                .scroll((state.page_scroll.get(), 0)),
-            rect,
-        );
+        draw_scrolled(frame, rect, state, Paragraph::new(text));
         return;
     }
     let lifecycle = if state.plugins.is_empty() {
@@ -296,6 +291,7 @@ fn plugins(frame: &mut Frame, area: Rect, state: &TuiState) {
 
 pub fn draw(frame: &mut Frame, area: Rect, state: &TuiState) {
     match state.workspace {
+        WorkspaceTab::Sessions if state.editor == InputMode::Composer => {}
         WorkspaceTab::Sessions => sessions(frame, area, state),
         WorkspaceTab::Forum => forum(frame, area, state),
         WorkspaceTab::Missions => missions(frame, area, state),
@@ -307,6 +303,12 @@ pub fn draw(frame: &mut Frame, area: Rect, state: &TuiState) {
         mode => {
             let width = area.width.saturating_sub(4).min(72);
             let inner_width = width.saturating_sub(2);
+            let room = area.height.saturating_sub(2);
+            let limit = if mode == InputMode::Composer && state.voice.notice.is_some() {
+                room
+            } else {
+                room.min(10)
+            };
             let mut caret = None;
             let text: Text<'static> = match mode {
                 InputMode::ContextMenu => Text::from(
@@ -328,27 +330,15 @@ pub fn draw(frame: &mut Frame, area: Rect, state: &TuiState) {
                 ),
                 InputMode::Composer => {
                     state.composer_width.set(inner_width);
-                    let (text, at) =
-                        composer_text(state, inner_width, area.height.saturating_sub(2).min(10));
+                    let (text, at) = composer_text(state, inner_width, limit);
                     caret = Some(at);
                     text
                 }
                 _ => Text::from(state.draft.clone()),
             };
-            // Voice lines wrap, so they count by the rows they take; other text keeps its
-            // line count.
-            let voice_lines = mode == InputMode::Composer
-                && (state.voice.recording() || state.voice.notice.is_some());
-            let inner = usize::from(width.saturating_sub(2)).max(1);
-            let rows = if voice_lines {
-                text.lines
-                    .iter()
-                    .map(|line| line.width().div_ceil(inner).max(1))
-                    .sum()
-            } else {
-                text.lines.len()
-            };
-            let height = area.height.min((rows.min(10) as u16 + 2).max(5));
+            let paragraph = Paragraph::new(text).wrap(Wrap { trim: false });
+            let rows = paragraph.line_count(inner_width).min(usize::from(limit)) as u16;
+            let height = area.height.min(rows.saturating_add(2).max(5));
             let rect = Rect::new(
                 area.x + (area.width - width) / 2,
                 area.y + (area.height - height) / 2,
@@ -357,7 +347,7 @@ pub fn draw(frame: &mut Frame, area: Rect, state: &TuiState) {
             );
             let title = match mode {
                 InputMode::Search => "Search sessions",
-                InputMode::Composer => "Dispatch prompt · F2 dictate · Enter send",
+                InputMode::Composer => "New prompt",
                 InputMode::ContextMenu => "Session actions",
                 InputMode::Normal => unreachable!(),
             };
@@ -408,12 +398,7 @@ pub fn draw(frame: &mut Frame, area: Rect, state: &TuiState) {
             {
                 frame_block = frame_block.title_bottom(row);
             }
-            frame.render_widget(
-                Paragraph::new(text)
-                    .wrap(Wrap { trim: false })
-                    .block(frame_block),
-                rect,
-            );
+            frame.render_widget(paragraph.block(frame_block), rect);
             if let Some((x, y)) = caret
                 && x < rect.width.saturating_sub(2)
                 && y < rect.height.saturating_sub(2)
@@ -462,7 +447,11 @@ fn composer_text(state: &TuiState, width: u16, height: u16) -> (Text<'static>, (
     let reserved = lines.len()
         + hints.lines().count()
         + tools.lines().count()
-        + usize::from(voice.notice.is_some());
+        + voice.notice.as_ref().map_or(0, |notice| {
+            Paragraph::new(notice.as_str())
+                .wrap(Wrap { trim: false })
+                .line_count(width)
+        });
     let available = usize::from(height).saturating_sub(reserved).max(1) as u16;
     let view = state.composer.view(&state.draft, width, available);
     let caret = (
@@ -481,6 +470,9 @@ fn composer_text(state: &TuiState, width: u16, height: u16) -> (Text<'static>, (
             composer_line(text, tone, starts_line)
         })
         .collect();
+    if state.draft.is_empty() && !voice.recording() && voice.notice.is_none() {
+        body = vec![Line::styled("Describe the work", dim)];
+    }
     let caption =
         voice.phase == voice::VoicePhase::Listening && voice.piece() > voice::CAPTION_AFTER;
     let mut anchor = Vec::new();
@@ -872,66 +864,50 @@ pub(crate) fn visible_icons(state: &TuiState, screen: Rect) -> Vec<(u16, u16, &s
         .collect()
 }
 
-// Reserve space for both texts even when the first wraps beyond its share.
-fn summary_pair(
-    frame: &mut Frame,
-    state: &TuiState,
-    area: Rect,
-    chapter: &str,
-    turn: &str,
-    pending: bool,
-) {
-    let with_labels = area.height >= 4;
-    let gap = u16::from(area.height >= 6);
-    let chapter_line = summary_line(state, chapter, pending);
-    let first = if chapter_line.width() <= usize::from(area.width) {
-        (1 + gap + u16::from(with_labels)).min(area.height / 2)
-    } else {
-        area.height / 2
-    };
-    let [top, bottom] =
-        Layout::vertical([Constraint::Length(first), Constraint::Fill(1)]).areas(area);
-    let labels = match (pending, state.summary_phase) {
-        (true, None) => ["Request · Summarizing", "Response"],
-        (true, Some(_)) => ["Request", "Response"],
-        (false, _) => ["Chapter", "Latest turn"],
-    };
-    for (part, label, line) in [
-        (top, labels[0], chapter_line),
-        (bottom, labels[1], summary_line(state, turn, pending)),
-    ] {
-        let mut content = Text::default();
-        if gap > 0 {
-            content.push_line("");
-        }
-        if with_labels {
-            content.push_line(Line::styled(label, Style::default().fg(MUTED)));
-        }
-        content.push_line(line);
-        frame.render_widget(Paragraph::new(content).wrap(Wrap { trim: false }), part);
-    }
-}
-
+// spec[impl ui.navigation.compact-detail]
 fn sessions(frame: &mut Frame, area: Rect, state: &TuiState) {
+    let title = if state.sessions.query.is_empty() {
+        "Sessions".into()
+    } else {
+        format!("Sessions / {}", state.sessions.query)
+    };
+    if state.sessions.total_matching == 0 {
+        state.detail_reader.clear();
+        let (message, action, target) = if state.sessions.query.is_empty() {
+            ("No tracked sessions", "n New prompt", WidgetId::NewPrompt)
+        } else {
+            ("No matching sessions", "Esc clear search", WidgetId::Back)
+        };
+        let border = block(title);
+        let inner = border.inner(area);
+        let mut lines = vec![Line::raw(message)];
+        if state.editor == InputMode::Normal && inner.height >= 2 {
+            let mut style = Style::new().fg(ACCENT);
+            if state.hovered(&target) {
+                style = style.add_modifier(Modifier::UNDERLINED);
+            }
+            lines.push(Line::styled(action, style));
+            state.record(
+                Rect::new(
+                    inner.x,
+                    inner.y + 1,
+                    inner.width.min(action.len() as u16),
+                    1,
+                ),
+                target,
+            );
+        }
+        frame.render_widget(Paragraph::new(lines).block(border), area);
+        return;
+    }
+
     let list_area = session_list_area(area, state.detail_open);
     if let Some(rect) = list_area {
         let (cells, selected, offset) = session_lines(state, rect.height);
-        let mut lines = cells
+        let lines = cells
             .iter()
             .map(|line| line.render(state))
             .collect::<Vec<_>>();
-        if lines.is_empty() {
-            lines.push(ListItem::new(if state.sessions.query.is_empty() {
-                "No tracked sessions"
-            } else {
-                "No matching sessions"
-            }));
-        }
-        let title = if state.sessions.query.is_empty() {
-            "Sessions".into()
-        } else {
-            format!("Sessions / {}", state.sessions.query)
-        };
         let list = List::new(lines)
             .block(block(title.as_str()))
             .highlight_style(Style::default().bg(color(surface::SELECTION)).fg(INK));
@@ -956,7 +932,10 @@ fn sessions(frame: &mut Frame, area: Rect, state: &TuiState) {
         }
     }
     let detail_area = match list_area {
-        Some(rect) if rect.width == area.width => return,
+        Some(rect) if rect.width == area.width => {
+            state.detail_reader.clear();
+            return;
+        }
         Some(rect) => Rect::new(rect.right(), area.y, area.width - rect.width, area.height),
         None => area,
     };
@@ -1014,32 +993,28 @@ fn sessions(frame: &mut Frame, area: Rect, state: &TuiState) {
         ..inner
     };
     // spec[impl session.summary.generated+2]
-    if let Some((chapter, turn, pending)) = summary {
-        let header = (body.height() as u16).min(text.height.saturating_sub(4));
-        let [top, rest] =
-            Layout::vertical([Constraint::Length(header), Constraint::Fill(1)]).areas(text);
-        frame.render_widget(Paragraph::new(body).wrap(Wrap { trim: false }), top);
-        let current = if let Some(confirmed) =
-            row.filter(|s| pending && s.source == "supplied_digests" && rest.height >= 8)
-        {
-            let [finished, current] =
-                Layout::vertical([Constraint::Fill(1), Constraint::Fill(1)]).areas(rest);
-            summary_pair(
-                frame,
-                state,
-                finished,
-                &confirmed.chapter.summary,
-                &confirmed.latest_turn.summary,
-                false,
-            );
-            current
-        } else {
-            rest
+    // spec[impl summary.pending.original]
+    let sections = summary.map(|(chapter, turn, pending)| {
+        let labels = match (pending, state.summary_phase) {
+            (true, None) => ["Request · Summarizing", "Response"],
+            (true, Some(_)) => ["Request", "Response"],
+            (false, _) => ["Chapter", "Latest turn"],
         };
-        summary_pair(frame, state, current, chapter, turn, pending);
-    } else {
-        frame.render_widget(Paragraph::new(body).wrap(Wrap { trim: false }), text);
-    }
+        crate::session_detail::Sections {
+            pending,
+            confirmed: row
+                .filter(|s| pending && s.source == "supplied_digests")
+                .map(|s| {
+                    [
+                        summary_line(state, &s.chapter.summary, false),
+                        summary_line(state, &s.latest_turn.summary, false),
+                    ]
+                }),
+            chapter: (labels[0], summary_line(state, chapter, pending)),
+            latest: (labels[1], summary_line(state, turn, pending)),
+        }
+    });
+    crate::session_detail::draw(frame, state, text, inner.bottom(), body, sections);
     if state.editor == InputMode::Normal
         && let Some(node) = canvas
     {
@@ -1122,13 +1097,10 @@ fn missions(frame: &mut Frame, area: Rect, state: &TuiState) {
             lines.push(Line::styled("Recent passes", Style::default().fg(ACCENT)));
             lines.extend(state.mission_history.iter().map(|s| Line::from(s.as_str())));
         }
-        frame.render_widget(
-            Paragraph::new(lines)
-                .block(block("Mission"))
-                .wrap(Wrap { trim: false })
-                .scroll((state.page_scroll.get(), 0)),
-            area,
-        );
+        let border = block("Mission");
+        let inner = border.inner(area);
+        frame.render_widget(border, area);
+        draw_scrolled(frame, inner, state, Paragraph::new(lines));
         return;
     }
     if state.missions.is_empty() {
@@ -1190,8 +1162,23 @@ fn forum(frame: &mut Frame, area: Rect, state: &TuiState) {
                     lines.push(ListItem::new(item.title.as_str()));
                 }
             }
+            if state.forum_threads().is_empty() {
+                lines.push(ListItem::new("No threads"));
+            }
         }
-        _ => lines.push(ListItem::new("Forum is unavailable")),
+        _ => {
+            let message = state
+                .status_message
+                .as_deref()
+                .unwrap_or("Forum is unavailable");
+            frame.render_widget(
+                Paragraph::new(message)
+                    .block(block("Forum"))
+                    .wrap(Wrap { trim: true }),
+                area,
+            );
+            return;
+        }
     }
     let mut selection = ListState::default().with_selected(selected);
     frame.render_stateful_widget(

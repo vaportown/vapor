@@ -1,0 +1,383 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+//! A terminal detail keeps the latest turn in view and exposes the complete text on demand.
+
+use crate::{TuiState, pointer::WidgetId, ui::color};
+use crossterm::event::KeyCode;
+use ratatui::{
+    Frame,
+    layout::Rect,
+    style::{Modifier, Style},
+    text::{Line, Text},
+    widgets::{Paragraph, Wrap},
+};
+use std::cell::Cell;
+use vapor_app_core::InputMode;
+use vapor_proto::surface;
+
+pub(crate) struct Sections {
+    pub pending: bool,
+    pub confirmed: Option<[Line<'static>; 2]>,
+    pub chapter: (&'static str, Line<'static>),
+    pub latest: (&'static str, Line<'static>),
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct Position {
+    pending: Option<bool>,
+    offset: u16,
+    last: u16,
+    first_step: u16,
+    step: u16,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Reader(Cell<Position>);
+
+impl Reader {
+    pub(crate) fn clear(&self) {
+        self.0.set(Position::default());
+    }
+
+    pub(crate) fn scrolled(&self) -> bool {
+        self.0.get().offset > 0
+    }
+
+    pub(crate) fn key(&self, key: KeyCode) -> bool {
+        let mut page = self.0.get();
+        if page.last == 0 {
+            return false;
+        }
+        page.offset = match key {
+            KeyCode::Esc if page.offset > 0 => 0,
+            KeyCode::Home => 0,
+            KeyCode::End => page.last,
+            KeyCode::PageUp => page.offset.saturating_sub(page.step),
+            KeyCode::PageDown if page.offset == 0 => page.first_step.min(page.last),
+            KeyCode::PageDown => page.offset.saturating_add(page.step).min(page.last),
+            _ => return false,
+        };
+        self.0.set(page);
+        true
+    }
+
+    pub(crate) fn wheel(&self, delta: i16) {
+        let mut page = self.0.get();
+        page.offset = page.offset.saturating_add_signed(delta).min(page.last);
+        self.0.set(page);
+    }
+}
+
+fn wrapped(text: Text<'_>) -> Paragraph<'_> {
+    Paragraph::new(text).wrap(Wrap { trim: false })
+}
+
+fn height(content: &Paragraph<'_>, width: u16) -> u16 {
+    content.line_count(width).min(usize::from(u16::MAX)) as u16
+}
+
+struct Part {
+    paragraph: Paragraph<'static>,
+    rows: u16,
+    preview: u16,
+}
+
+impl Part {
+    fn new(body: Text<'static>, width: u16) -> Self {
+        let paragraph = wrapped(body);
+        let rows = height(&paragraph, width);
+        Self {
+            paragraph,
+            rows,
+            preview: rows,
+        }
+    }
+}
+
+// Preserve a line of each text in the initial view. Omit labels on the shortest
+// terminals and leave the complete text in the same order for scrolling.
+fn pair(lines: [(&'static str, Line<'static>); 2], width: u16, space: u16) -> [Part; 2] {
+    let [mut first, mut second] = lines.map(|(label, line)| {
+        let mut text = Text::default();
+        if space >= 6 {
+            text.push_line("");
+        }
+        if space == 0 || space >= 4 {
+            text.push_line(Line::styled(label, Style::new().fg(color(surface::MUTED))));
+        }
+        text.push_line(line);
+        Part::new(text, width)
+    });
+    let split = (space / 2).max(space.saturating_sub(second.rows));
+    first.preview = first.rows.min(split);
+    second.preview = second.rows.min(space - first.preview);
+    [first, second]
+}
+
+fn parts(body: Text<'static>, sections: Option<Sections>, area: Rect) -> Vec<Part> {
+    let mut header = Part::new(body, area.width);
+    let Some(sections) = sections else {
+        return vec![header];
+    };
+    header.preview = header.rows.min(area.height.saturating_sub(4).max(1));
+    let mut space = area.height - header.preview;
+    let mut parts = vec![header];
+    if let Some([chapter, latest]) = sections.confirmed {
+        // A short detail opens on the original. The confirmed pair remains
+        // between the header and the request when the reader pages through it.
+        let prior = if space >= 8 { space / 2 } else { 0 };
+        for part in pair(
+            [("Chapter", chapter), ("Latest turn", latest)],
+            area.width,
+            prior,
+        ) {
+            space -= part.preview;
+            parts.push(part);
+        }
+    }
+    for part in pair([sections.chapter, sections.latest], area.width, space) {
+        space -= part.preview;
+        parts.push(part);
+    }
+    for part in &mut parts {
+        if space > 0 && part.preview > 0 {
+            let spare = space.min(part.rows - part.preview);
+            part.preview += spare;
+            space -= spare;
+        }
+    }
+    parts
+}
+
+// spec[impl ui.navigation.compact-detail]
+pub(crate) fn draw(
+    frame: &mut Frame,
+    state: &TuiState,
+    area: Rect,
+    border_y: u16,
+    body: Text<'static>,
+    sections: Option<Sections>,
+) {
+    if area.is_empty() {
+        state.detail_reader.clear();
+        return;
+    }
+
+    let pending = sections.as_ref().map(|s| s.pending);
+    let parts = parts(body, sections, area);
+    let total = parts
+        .iter()
+        .fold(0_u16, |rows, part| rows.saturating_add(part.rows));
+    let last = total.saturating_sub(area.height);
+    let old = state.detail_reader.0.get();
+    let offset = if old.pending == pending {
+        old.offset.min(last)
+    } else {
+        0
+    };
+
+    // The opening view previews several regions of one document. Begin the
+    // next page one row before the first gap, so paging cannot skip text.
+    let step = area.height.saturating_sub(1).max(1);
+    let mut contiguous = 0_u16;
+    for part in &parts {
+        contiguous = contiguous.saturating_add(part.preview);
+        if part.preview < part.rows {
+            break;
+        }
+    }
+    state.detail_reader.0.set(Position {
+        pending,
+        offset,
+        last,
+        first_step: step.min(contiguous.saturating_sub(1).max(1)),
+        step,
+    });
+    let mut skip = offset;
+    let mut y = area.y;
+    for part in parts {
+        if skip >= part.rows {
+            skip -= part.rows;
+            continue;
+        }
+        let available = if offset == 0 && last > 0 {
+            part.preview
+        } else {
+            part.rows - skip
+        };
+        let visible = available.min(area.bottom() - y);
+        if visible > 0 {
+            frame.render_widget(
+                part.paragraph.scroll((skip, 0)),
+                Rect::new(area.x, y, area.width, visible),
+            );
+            y += visible;
+        }
+        skip = 0;
+    }
+    if last == 0 || state.editor != InputMode::Normal {
+        return;
+    }
+    state.record(area, WidgetId::DetailBody);
+    let mut x = area.x;
+    for (enabled, key, hint) in [
+        (offset > 0, KeyCode::PageUp, "PgUp previous"),
+        (offset < last, KeyCode::PageDown, "PgDn more"),
+    ] {
+        if !enabled || x.saturating_add(hint.len() as u16) > area.right() {
+            continue;
+        }
+        let target = WidgetId::DetailPage(key);
+        let rect = Rect::new(x, border_y, hint.len() as u16, 1);
+        let mut style = Style::new().fg(color(surface::ACCENT));
+        if state.hovered(&target) {
+            style = style.add_modifier(Modifier::UNDERLINED);
+        }
+        state.record(rect, target);
+        frame.render_widget(Line::styled(hint, style), rect);
+        x = rect.right().saturating_add(2);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::GraphicsMode;
+    use ratatui::{Terminal, backend::TestBackend};
+
+    fn render(state: &TuiState, width: u16, pending: bool) -> String {
+        render_at(state, width, 15, pending, None)
+    }
+
+    fn render_at(
+        state: &TuiState,
+        width: u16,
+        rows: u16,
+        pending: bool,
+        confirmed: Option<[Line<'static>; 2]>,
+    ) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(width, rows + 1)).unwrap();
+        let chapter = if pending {
+            format!("Request start {}request-tail", "source line ".repeat(70))
+        } else {
+            "The chapter is ready".into()
+        };
+        let latest = if pending {
+            format!("Response start {}response-tail", "another line ".repeat(70))
+        } else {
+            "The result is ready".into()
+        };
+        let detail = Sections {
+            pending,
+            confirmed,
+            chapter: ("Chapter", Line::from(chapter)),
+            latest: ("Latest turn", Line::from(latest)),
+        };
+        terminal
+            .draw(|frame| {
+                draw(
+                    frame,
+                    state,
+                    Rect::new(1, 0, width - 2, rows),
+                    rows,
+                    Text::from("Original title\nReading files"),
+                    Some(detail),
+                );
+            })
+            .unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect()
+    }
+
+    // spec[verify ui.navigation.compact-detail]
+    #[test]
+    fn a_pending_original_keeps_the_confirmed_pair_in_the_scrollable_detail() {
+        for width in [30, 54] {
+            let mut state =
+                TuiState::new(Default::default(), GraphicsMode::UnicodeTruecolor, "", "");
+            state.set_terminal_width(width);
+            state.handle_key(KeyCode::Char('1'));
+            let view = |state: &TuiState, height| {
+                let confirmed = [
+                    Line::from(format!(
+                        "Saved chapter {}chapter-tail",
+                        "detail ".repeat(55)
+                    )),
+                    Line::from(format!("Saved turn {}turn-tail", "detail ".repeat(48))),
+                ];
+                render_at(state, width, height, true, Some(confirmed))
+            };
+            let first = view(&state, 15);
+            let labels = [
+                "Saved chapter",
+                "Saved turn",
+                "Request start",
+                "Response start",
+            ];
+            let positions = labels.map(|label| {
+                first
+                    .find(label)
+                    .unwrap_or_else(|| panic!("{label}: {first}"))
+            });
+            assert!(positions.windows(2).all(|p| p[0] < p[1]), "{first}");
+
+            let compact = view(&state, 6);
+            assert!(
+                compact.contains("Request start") && compact.contains("Response start"),
+                "{compact}"
+            );
+            let mut seen = String::new();
+            for _ in 0..40 {
+                state.handle_key(KeyCode::PageDown);
+                seen.push_str(&view(&state, 6));
+            }
+            for marker in ["chapter-tail", "turn-tail", "request-tail", "response-tail"] {
+                assert!(seen.contains(marker), "Missing {marker} at width {width}");
+            }
+            state.handle_key(KeyCode::Esc);
+            assert_eq!(first, view(&state, 15));
+        }
+    }
+
+    // spec[verify ui.navigation.compact-detail]
+    #[test]
+    fn pending_text_and_its_replacement_are_readable_at_both_compact_widths() {
+        for width in [30, 54] {
+            let mut state =
+                TuiState::new(Default::default(), GraphicsMode::UnicodeTruecolor, "", "");
+            state.set_terminal_width(width);
+            state.handle_key(KeyCode::Char('1'));
+            let first = render(&state, width, true);
+            assert!(
+                first.contains("Request start") && first.contains("Response start"),
+                "{first}"
+            );
+            assert!(first.contains("PgDn more"));
+            let mut saw_request = false;
+            let mut saw_response = false;
+            for _ in 0..20 {
+                state.handle_key(KeyCode::PageDown);
+                let view = render(&state, width, true);
+                saw_request |= view.contains("request-tail");
+                saw_response |= view.contains("response-tail");
+            }
+            assert!(saw_request && saw_response);
+            state.handle_key(KeyCode::Home);
+            assert_eq!(render(&state, width, true), first);
+            state.handle_key(KeyCode::End);
+            assert!(render(&state, width, true).contains("response-tail"));
+            let finished = render(&state, width, false);
+            assert!(finished.contains("Original title"));
+            assert!(finished.contains("The chapter is ready"));
+            assert!(finished.find("The chapter is ready") < finished.find("The result is ready"));
+            assert!(finished.contains("The result is ready"));
+            assert!(!finished.contains("response-tail") && !finished.contains("PgUp"));
+        }
+    }
+}
