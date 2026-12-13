@@ -201,6 +201,56 @@ fn wire_capture_sends_no_prompt_folder_or_question() {
     assert_eq!(db.get_task("new").unwrap().unwrap(), task);
 }
 
+// spec[verify sync.never.prompt]
+#[test]
+fn task_writes_reuse_the_statement_and_release_bindings_after_commit_or_rollback() {
+    use vapor_os::rusqlite::StatementStatus;
+
+    for reject in [false, true] {
+        let db = VaporStore::open_in_memory("host").unwrap();
+        let first = marked_task("first", "host");
+        db.upsert_task(&first).unwrap();
+        let pending = db.pending_outbox_ops(8).unwrap();
+        if reject {
+            // Install the fault after the first write, so the cached statement must
+            // account for the new trigger. FAIL leaves rollback to the transaction.
+            db.inner
+                .lock()
+                .unwrap()
+                .conn
+                .exec_batch(
+                    "CREATE TEMP TRIGGER reject_queue AFTER INSERT ON _vapor_outbox
+                 BEGIN SELECT RAISE(FAIL,'rejected'); END;",
+                )
+                .unwrap();
+        }
+        let mut update = first.clone();
+        update.prompt.push_str(" again");
+        let result = db.upsert_task(&update);
+        if reject {
+            assert!(result.unwrap_err().contains("rejected"));
+            assert_eq!(db.get_task("first").unwrap(), Some(first));
+            assert_eq!(db.pending_outbox_ops(8).unwrap(), pending);
+        } else {
+            result.unwrap();
+            assert_eq!(db.get_task("first").unwrap(), Some(update));
+            let queued = db.pending_outbox_ops(8).unwrap();
+            assert_eq!(queued.len(), 1);
+            assert_eq!(readable(&serde_json::to_vec(&queued).unwrap()), None);
+        }
+
+        // A fresh statement has zero runs. The one returned to this connection
+        // retains its program and releases every value bound by the writer.
+        let inner = Arc::into_inner(db.inner).unwrap().into_inner().unwrap();
+        let conn = inner.conn.into_companion_connection();
+        let stmt = conn.prepare_cached(TASK_UPSERT).unwrap();
+        assert!(stmt.get_status(StatementStatus::Run) >= 2);
+        let sql = stmt.expanded_sql().unwrap();
+        assert_eq!(sql.matches("NULL").count(), stmt.parameter_count());
+        assert_eq!(readable(sql.as_bytes()), None);
+    }
+}
+
 #[test]
 fn queued_outbox_bytes_hold_no_session_text() {
     // What waits in the outbox is blanked when it is written, not only when it is sent.

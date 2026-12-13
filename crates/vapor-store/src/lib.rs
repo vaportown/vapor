@@ -2113,6 +2113,20 @@ fn write_task(
     )
 }
 
+const TASK_UPSERT: &str = "INSERT INTO core_tasks
+         (id, record_json, facets_json, field_hlcs_json, hlc, fence, changed_cols_json, envelope_json, updated_at_secs, deleted)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0)
+         ON CONFLICT(id) DO UPDATE SET
+           record_json = excluded.record_json,
+           facets_json = excluded.facets_json,
+           field_hlcs_json = excluded.field_hlcs_json,
+           hlc = excluded.hlc,
+           fence = excluded.fence,
+           changed_cols_json = excluded.changed_cols_json,
+           envelope_json = excluded.envelope_json,
+           updated_at_secs = excluded.updated_at_secs,
+           deleted = 0";
+
 /// [`write_task`]; `restamp_facets` stamps and sends the facet bag even when it is unchanged.
 fn write_task_with(
     conn: &SqliteConn,
@@ -2247,20 +2261,8 @@ fn write_task_with(
         serde_json::to_string(&new_val).map_err(|e| e.to_string())?
     };
 
-    conn.execute(
-        "INSERT INTO core_tasks
-         (id, record_json, facets_json, field_hlcs_json, hlc, fence, changed_cols_json, envelope_json, updated_at_secs, deleted)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0)
-         ON CONFLICT(id) DO UPDATE SET
-           record_json = excluded.record_json,
-           facets_json = excluded.facets_json,
-           field_hlcs_json = excluded.field_hlcs_json,
-           hlc = excluded.hlc,
-           fence = excluded.fence,
-           changed_cols_json = excluded.changed_cols_json,
-           envelope_json = excluded.envelope_json,
-           updated_at_secs = excluded.updated_at_secs,
-           deleted = 0",
+    conn.execute_cached(
+        TASK_UPSERT,
         &[
             SqlVal::from(task.id.as_str()),
             SqlVal::from(record_json),
