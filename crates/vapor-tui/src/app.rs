@@ -74,6 +74,7 @@ pub struct TuiState {
     pub forum_thread: Option<String>,
     forum_cursors: Vec<ForumPageCursor>,
     pub forum_selection: usize,
+    pub(crate) forum_index: crate::workspace::ForumIndexScroll,
     pub missions: Vec<vapor_proto::missions::Mission>,
     pub mission_selection: usize,
     pub mission_detail: bool,
@@ -220,6 +221,7 @@ impl TuiState {
             forum_thread: None,
             forum_cursors: Vec::new(),
             forum_selection: 0,
+            forum_index: Default::default(),
             missions: Vec::new(),
             mission_selection: 0,
             mission_detail: false,
@@ -810,6 +812,9 @@ impl TuiState {
             }
             _ => None,
         };
+        if !matches!(page, Some(ViewNode::SectionList { .. })) {
+            self.forum_index = Default::default();
+        }
         if self.workspace == WorkspaceTab::Forum
             && self.workflows.as_ref().is_some_and(|open| {
                 !self
@@ -990,6 +995,12 @@ impl TuiState {
                 KeyCode::Char('r') => return Some(TuiAction::LoadForum),
                 _ => {}
             }
+            if self.forum_thread.is_none()
+                && matches!(self.forum, Some(ViewNode::SectionList { .. }))
+                && self.forum_index.handle(key)
+            {
+                return None;
+            }
         }
         if self.workspace == WorkspaceTab::Missions
             && self.editor == InputMode::Normal
@@ -1141,6 +1152,7 @@ impl TuiState {
             KeyIntent::SwitchTab(tab) => {
                 self.detail_reader.clear();
                 self.status_message = None;
+                self.forum_index.reading = false;
                 self.workspace = tab;
                 self.workspace_page = None;
                 self.page_scroll.set(0);
