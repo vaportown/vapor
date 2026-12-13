@@ -12,6 +12,7 @@ pub mod fuel_governor;
 pub mod health;
 pub mod landing;
 pub mod lease;
+pub mod loop_detect;
 pub mod messaging;
 pub mod mission_routing;
 pub mod mission_row;
@@ -21,6 +22,7 @@ pub mod rotation;
 pub mod routing_config;
 pub mod settings;
 pub mod shepherd;
+pub mod stream_timeout;
 pub mod typed_input;
 
 pub use contracts::*;
@@ -31,6 +33,10 @@ pub use dispatch::{
     resolve_dispatch_with_config, route_dispatch, route_dispatch_with_config,
 };
 pub use lease::{PoolLedger, RemoveAccountError};
+pub use loop_detect::{
+    DEFAULT_LOOP_MAX_REPEATS, DEFAULT_LOOP_WINDOW_SIZE, LoopDetectPolicy, LoopDetectPolicyError,
+    LoopDetection, LoopDetector, StepSignature, ToolCallStep, ToolResultStatus,
+};
 pub use naming::{
     NameSignals, builtin_session_name, clean_terminal_title, strip_status_glyph, tidy_title,
 };
@@ -40,3 +46,4 @@ pub use ranking::{
 };
 pub use rotation::InPlaceRotation;
 pub use routing_config::{RouteOverride, RoutingConfig, RoutingRule};
+pub use stream_timeout::{StreamTimeoutError, StreamTimeoutKind};

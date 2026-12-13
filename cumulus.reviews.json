@@ -104,8 +104,8 @@
   "terminal.replay": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "The pinned vlint 0.9.0 find-session walk passed on the updated Forum fixtures. The 110-column list, 54-column detail, empty result, and recovery checkpoints were present. All 127 SVGs matched the legacy RA_WALK_DIR run and the 0.8.0 replay byte for byte.",
-    "fingerprint": "9037d6ea0e0c7d2d6e721834e3f68c39abcfd9c83b65bd08b4db2432700b4487"
+    "evidence": "At e8b6a151, the pinned vlint 0.9.2 command replayed all 20 journeys and 142 steps. Two terminal targets covered 17 journeys, including the 110 and 54 column session views, empty search, and recovery. All 127 SVGs matched a separate RA_WALK_DIR run byte for byte. The isolated CLI journeys used the debug binaries and checksum-pinned Trail 0.6.6.",
+    "fingerprint": "1ff50e9ac06dcc4acd9a43f421e117a7454abaf5549b18788eeedeead95fe24f"
   },
   "update.interval": {
     "assessment": "supported",

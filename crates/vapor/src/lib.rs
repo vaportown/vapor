@@ -14,6 +14,7 @@ pub mod autopilot;
 mod checkpoint_reminder;
 pub mod client;
 pub mod cloud;
+pub mod completions;
 pub mod connection_cli;
 pub mod daemon;
 pub mod doctor;
