@@ -1,96 +1,109 @@
-# Unified Vapor architecture: views, local ML, malleable slots, and per-user D1 sync
+# How Vapor clients share state
 
-This document specifies the multi-client architecture uniting **`vapord`**, **`vapor-tui`**, **`Vapor.app` (macOS)**, **`VaporIOS` (iPhone and iPad)**, **`vaportown` Cloud Relay**, and the **Vapor plugin packages** (`@vapor/forum`, `@vapor/notes`, `@vapor/bonsai-namer`, and user-authored lenses).
+A session can be running on a Linux host while you read its progress on a Mac. The host's `vapord` owns the running session. A client can display that session without running a second copy of the coding agent.
 
-It extends the page-plugin and sync specifications in [03: Vapor app UI-page plugin architecture](https://github.com/vaportown/vapor-forum/blob/main/wiki/03-app-ui-plugin-architecture.md), [04: Managed SQLite and Cloudflare D1 sync, local embeddings, and GC](https://github.com/vaportown/vapor-forum/blob/main/wiki/04-sqlite-d1-sync-embeddings-and-gc.md), and [05: Agentic SDK, data modeling, and additive migrations](https://github.com/vaportown/vapor-forum/blob/main/wiki/05-agentic-sdk-and-data-model.md).
+Start on the machine running the agent. Compare the session ID you see there with the one you select on the paired device. A phone may have a saved row even while the host is asleep. Sending an answer needs a live connection to the host.
 
----
+```sh
+vapor daemon status
+vapor sessions
+```
 
-## 1. Shared client core (`vapor-app-core` + UniFFI)
+The [installation guide](../README.md#install) lists the hosts you can run today. The [platform walkthrough](https://vapor.town/blog/cross-platform-rust) uses two subscriptions to show why the host makes the routing decision once.
 
-All Vapor app clients share one state, sync, search, key-intent, and UI-slot engine in Rust (**`vapor-app-core`**), paired with native 120 Hz renderers:
+## Follow a session into the client
+
+Suppose you select a session whose tests are running. A new session starts, moving the selected one down a row. The client needs to keep the same conversation open. If it remembers only a row number, your next reply could go to the wrong place.
 
 ```mermaid
 flowchart TD
-    Spec["Declarative View & Token Spec (specs/ui/workspace.spec.yaml + theme.toml)"]
-    Core["vapor-app-core (Rust: Store, SQLite Sync, Search, KeyIntents, QuickJS-NG Slot Engine)"]
-    DB[("Local WAL SQLite (~/.local/share/vapor/vapor.db)")]
-    ML["VaporML Service (ANE Parakeet + MLX Gemma/Inkling/Cerebellum/Clef)"]
-
-    TUI["vapor-tui (Rust Native: Immediate Layout + Kitty Graphics + DEC 2026)"]
-    Mac["VaporApp (macOS: AppKit 120 Hz Layer-Backed + VaporUI)"]
-    iOS["VaporIOS (iOS/iPadOS: UIKit 120 Hz + Shared VaporUI)"]
-
-    Core <--> DB
-    Core <--> ML
-    Core -->|"Direct Rust link"| TUI
-    Core -->|"UniFFI C-ABI / XCFramework"| Mac
-    Core -->|"UniFFI C-ABI / XCFramework"| iOS
-    Spec --> TUI
-    Spec --> Mac
-    Mac -.->|"Shared Responsive VaporUI (Compact == iOS)"| iOS
+    Host["vapord on the machine running the agent"]
+    Live["Local connection or Cloud Relay"]
+    Core["vapor-app-core"]
+    Views["Session list and selected record"]
+    Terminal["Terminal"]
+    Apple["Apple clients"]
+    Host <--> Live
+    Live <--> Core
+    Core --> Views
+    Views -->|"Rust"| Terminal
+    Views -->|"UniFFI"| Apple
 ```
 
-### Design invariants
-1. **Single client core (`vapor-app-core`):**
-   - `SurfaceSession` connects through a local Unix socket or a configured HTTP origin. A paired client sends its bearer credential over verified TLS or loopback.
-   - WebSocket events and HTTP reads share a sequence. Each read carries its starting sequence and refresh generation so consumers can preserve newer edits. A relay access denial closes the session.
-   - Owns `PoolReducer`, `TaskPresentation` (`Needs you`, `Working`, `Ready`, and `Recent`), `SessionBrowser` multi-word search and selection stability, `ProjectCatalog` Git-worktree folding, modal and chord `KeyIntent` resolution, local SQLite sync outbox, and plugin slot evaluation.
-   - Linked directly into `vapor-tui` in Rust and exposed via **UniFFI** to macOS and iOS.
-2. **Shared design tokens and immediate TUI layout:**
-   - `vapor-tui`, `Vapor.app`, and `VaporIOS` share the **Obsidian Swiss-Grid** palette (`#141414` panel, `#101010` footer, `#1c1c1c` field, `#1b1b1b` menu, `#f2f2f0` ink, `#e85d2a` accent, 6-slot OKLCH provider palette, and `OpenMono Nerd` glyphs).
-   - `vapor-tui` uses immediate-mode `split(rect, axis, tracks)` layout, `define_primitive` focus, key, and mouse contracts, a z-ordered `OverlayHost` (matching `VaporOverlayCoordinator`), and content-addressed Kitty Graphics Protocol sprites (`\x1b_Ga=T,f=100,c=2,r=1...` inside DEC Mode 2026 synchronized frames).
-3. **Responsive narrow Mac and iOS parity (`ViewportClass`):**
-   - Setting `Vapor.app` minimum width to **`360pt`** lets one `ViewportClass` govern layout across Apple platforms and TUI:
-     - **`Regular` (`>= 620pt` or `>= 100 cols`):** Two-column split (`296pt` sidebar + `1px` hairline + detail, composer, or plugin pane).
-     - **`Compact` (`< 620pt` or `< 100 cols`):** Collapses into the single-column `VaporIOS` stack with custom UIKit 120 Hz `VaporSmoothScrollView`, cross-platform `VaporOverlayCoordinator` menus (zero stock `Menu` or `Picker`), and native SwiftUI `Path` SVG provider marks.
-4. **Build-time spec-to-native generation:**
-   - Run `python3 scripts/generate-surface.py --check` to compare the generated theme and layout definitions. Use `vlint walk find-session` to replay a terminal interaction at several widths. The [Mac project](https://github.com/vaportown/vapor-mac/blob/main/AGENTS.md) documents the Mac and iOS journeys.
+1. The [client connection](../crates/vapor-app-core/src/network_session.rs) reads state over HTTP and receives events over a WebSocket. It associates a refresh with a generation and the sequence at the start of the read. A client can use those values to recognize a late response to an earlier refresh.
+2. [`SessionBrowser`](../crates/vapor-app-core/src/presenter.rs) can select the record by ID. The same module groups sessions, filters a search, and folds related Git worktrees together. A new sort order can change a row's position without changing the selected ID.
+3. The [terminal client](../crates/vapor-tui/) calls Rust directly. [Bindings](../crates/vapor-app-core/src/bindings.rs) expose the shared logic to the [Apple clients](https://github.com/vaportown/vapor-mac). Each client handles input and draws the result.
 
----
+Run the selection test from the repository root. It exercises the presenter, worktree grouping, key handling, and C interface together.
 
-## 2. On-device ML infrastructure (`VaporML`)
+```sh
+cargo test -p vapor-app-core --lib session_browser_selection_stability_worktree_folding_keys_and_c_abi
+```
 
-`VaporML` scopes hardware-accelerated local inference across macOS (`vapord` `/v1/ml/*` loopback for CLI, TUI, and plugins) and iOS (in-process), isolating **Apple Neural Engine (ANE)** workloads from **Metal GPU (MLX)** workloads so voice dictation does not contend with language model inference. Candidate models use permissive open licenses (`Apache-2.0` across `FluidAudio`, `EmbeddingGemma 2`, `Gemma 4`, `Inkling 2 Mini`, `Cerebellum-2B` and `Cloudflare/clef-flash`, plus `CC-BY-4.0` with NVIDIA attribution for `parakeet-ultra-coreml`):
+### What changes when the window narrows
 
-| Capability | Candidate models and tiering | Quantized size | Hardware and runtime | Role and target latency budget |
-| :--- | :--- | :--- | :--- | :--- |
-| **Voice prompting** | **`FluidInference/parakeet-ultra-coreml`** (`CC-BY-4.0`, Parakeet TDT 0.6B v3; 35 MB `whistle` first-run fallback) | **632 MB** (shared App Group cache) | **Core ML ANE** (`FluidAudio`, `Apache-2.0`) | Hold-to-speak dictation (`300 ms` rolling preview target, `3.5s` quiet-trough commit, hallucination guard, and `<= 50 ms` target release-to-ready ceiling). |
-| **Multimodal embeddings** | **`EmbeddingGemma 2`** (`Apache-2.0`, Gemma 4 base; MRL 256d `int8` + 256-bit binary) | **~400 MB** | **MLX / Core ML** | Unified text, code, screenshot, and audio semantic search (`<= 1 ms` target Hamming scan budget -> `int8` + `FTS5` RRF; computed locally, never synced). |
-| **Local LLM** | **32 GB+ Mac:** **`Inkling 2 Mini`** (`Apache-2.0`, 26.4B / 3.4B active looped MoE) or **`Gemma 4 26B-A4B`**<br>**16–24 GB Mac:** **`Gemma 4 E4B`**<br>**iOS & 8 GB Mac:** **`Gemma 4 E2B`** | `18 GB` / `2.5 GB` / `1.3 GB` | **MLX Swift** (+ DSpark drafter) | Offline summarization, session naming, prompt refinement, and Forum compaction. |
-| **Single-pass decision router** | **iOS & 8–16 GB Mac:** **`Cerebellum-2B`** (`Apache-2.0`)<br>**24 GB+ Mac:** **`Cloudflare/clef-flash`** (`Apache-2.0`, 9B) | `1.2 GB` / `5.5 GB` | **MLX / `/v1/ml/decide`** (prefill-only, 0 output tokens) | Single-pass (`10 to 35 ms` target prefill budget) calibrated probability scoring over schemas for `route_dispatch`, attention triage, and safety checks. |
+The [workspace specification](../specs/ui/workspace.spec.yaml) gives the regular layout a minimum width of 100 terminal columns or 620 points. A compact client can put the list and detail on separate screens. The selected session is the link between those screens.
 
----
+The same file names the keyboard actions and the places a plugin can draw. Colors and fonts live in [the theme](../specs/ui/theme.toml). To check that the Rust and Swift definitions match those files, run the generator in check mode with Python 3.11 or later.
 
-## 3. Malleable UI slots and QuickJS-NG TypeScript runtime
+```sh
+python3 scripts/generate-surface.py --check
+```
 
-Drawing on **Symbolics CLIM Presentation Types**, **Smalltalk Morphic**, and **Emacs `defadvice`**, Vapor separates **open entity facets** from **composable slot presenters** so core Vapor views can be extended without forking native Swift or Rust code:
+## What depends on the device
 
-1. **Open `facets` map:** Core entities (`TaskRecord`, `AccountRecord`, `Project`, and `ForumPost`) carry `facets: Map<Namespace, JsonValue>` persisted in SQLite and synced via D1.
-2. **Named semantic slots and `:around` / `:after` / `:replace` advice:**
-   - Core views expose stable slots: `session.row.{leading_visual, title, badges, meta, trailing_actions, context_menu}`, `session.detail.{header_visual, attention_card, body_cards, footer}`, `composer.{chips, tools, text_transforms}`, and `workspace.pages`.
-   - Example (`@vapor/bonsai-namer`): hooks `name_task`, generates a concise session title and draws a stable block avatar from the session ID. It stores the `128×128` PNG in `_vapor_blobs` (`sha256:...`), writes `facets["session-art"]`, and wraps `session.row.leading_visual` with an `:around` `IconTile` lens that renders natively in macOS (`18×18pt` `CALayer`), iOS (`18×18pt` `UIImage`), and Kitty TUI (`2×1` cell PNG with `OpenMono Nerd` fallback on standard terminals).
-3. **Embedded QuickJS-NG TypeScript sandbox (with optional in-isolate `wasmi` compute):**
-   - **`rquickjs` (QuickJS-NG) + Rust TypeScript type-stripping** runs inside `vapor-app-core` and `vapor-plugin-host`.
-   - Plugins are zero-build `.ts` files (`64 MB` heap limit; per evaluation, 40,000 interpreter steps and `50 ms` of the evaluating thread's CPU time, checked every 10,000 steps, with wall time counted instead when that CPU time cannot be read, and a `1 s` wall-clock backstop; both time limits are read with the step count, so an evaluation can pass one by a stretch of up to 10,000 steps, bounded in work rather than time; they apply to each plugin evaluation, and a call into the app core that evaluates several plugins holds the `CoreInner` lock for all of them, at worst the number of plugins times (`1 s` plus that stretch); in `vapord` each evaluation also runs in the `vapor-plugin-host` helper, stopped after `3 s`; zero ambient I/O globals, pure bytecode interpretation compatible with iOS App Store rules) targeting a `<= 2 ms` hot-reload budget and syncing across devices via D1.
-   - Inside each QuickJS isolate, a deterministic WASI-free WebAssembly interpreter (`wasmi`) is available as an optional compute kernel (`WebAssembly.instantiate`) while keeping `.ts` as the single authoring format. Desktop OS helpers (`vapor-browser`, `claude-reset`) run under `vapord` with macOS Seatbelt or Linux Landlock profiles.
-4. **Signed `.vpkg` registry:**
-   - Static Git-backed index plus content-addressed `.vpkg` bundles on Cloudflare R2 (`$0` egress), Ed25519-signed (`minisign`), presenting permission-diff approval cards whenever an install or upgrade requests capability scopes (`storage`, `facets_write`, `ml`, `network`, or `ui_slots`).
+A common interface does not give every machine the same hardware or installed models. Two examples show the boundaries.
 
----
+- **Dictation.** On a Mac, the terminal asks Vapor for Mac to record and transcribe. The words enter the terminal prompt. Submitting the prompt is a separate action. See the [voice controls and recovery steps](voice.md).
+- **Search.** The [local vector index](../crates/vapor-store/src/vectors.rs) can store a feature hash for a document before a local embedding service supplies a vector. The presence of an index entry alone cannot tell you that a model ran.
 
-## 4. Unified `vapor.db`, per-user isolated D1 + R2 sync, and unit economics
+## Add a badge without taking over the row
 
-Local state consolidates into `~/.local/share/vapor/vapor.db` (WAL SQLite with `core_*`, `plugin_<id>__*`, `_vapor_outbox`, `_vapor_blobs`, and local-only `_vapor_vec_index`; raw credentials remain in `0600` local files or Keychain).
+A facet is data attached to a record under a namespace. A slot is a place to draw something. For example, a plugin can read the session's metadata and add a badge in `session.row.badges`. It can leave the title, selection, and context menu to the client.
 
-### Sync mechanics and `$10/mo` cost bounds
-On Vapor Pro (`$10/mo`, or **`~$9.41/mo` net after Stripe**), Cloudflare Workers Paid includes **100,000 D1 databases at `$0` base surcharge**:
-- **Per-user isolated D1 (`vapor-u-<accountId>`):** Provisioned via the Cloudflare D1 Control Plane API on first Pro sync (`users.d1_database_id` in the central auth D1) and sequenced through single-threaded `UserPoolDO`. Every user gets physical tenant isolation, safe plugin `CREATE TABLE` DDL, and single-command vapor.town account deletion (`DROP DATABASE`).
-- **Trigger-deduplicated outbox and string HLC:** Rapid local edits to the same `(namespace, table_name, pk)` coalesce in SQLite via `UNIQUE(namespace, table_name, pk)` triggers before the `1.5s` flush, using fixed-width lexicographic HLCs (`<ms:13><counter:4>-<device:16hex>`) for field-level LWW and `max(fence)` for task claims.
-- **Session text stays on its host:** every session record change leaves the device with `prompt`, `cwd`, `project`, `headline`, and `rex_session` as `""`, `rex_window` and `rex_block` as `null`, `attention.message` as `""`, the `title` as `"Session on another computer"`, and `title_pinned` as `false`. Every key stays, because released decoders require them. The store applies this to the outgoing copy when it writes a record, and again at send time, which covers rows queued by older builds and records this device writes for another host. The local `record_json` and the full-text index keep the real values. On apply, a host keeps its own record's prompt, folder, project, headline, attention, terminal session and window and block names, and generated title regardless of the incoming stamp. This includes changes from clients that support manual titles, even when another device writes a locally deleted record again. Other devices take the empty values. The fields are left out, not encrypted. On another host's sessions this removes "Copy prompt", the folder line, re-dispatch text, the project group, prompt and title matches in search, and the question text, and changes the generated icon; they remain on the host that ran the session. Session facets leave by an allow-list, in the record's `facets` bag and in each session facet row: `vapor.native_session`, `vapor.resume`, `vapor.lost`, `vapor.trigger`, `vapor.mission`, `vapor.routing`, and `vapor.settings` as they are; `session-art` with only `icon_sha256` (64 lowercase hex digits), `fallback_glyph` (1 or 2 characters, none ASCII), and `accent_hex` (`#` and 6 or 8 hex digits); `vapor.landing` with only `pr`, `phase` (one of its six values), `checks_passed`, `checks_total`, `merge`, and `merge_refused`, each only with its type, and `repo`, `url`, and `detail` as `""`; every other namespace as `{}` with its key kept. `crates/vapor-store/src/session_facet_blanking.json` is shared with the relay, which applies the same rule on arrival; each side tests its code against it. Every push reads its ops through `pending_outbox_ops`, which applies the rule. Queued bytes are blanked when written, and bytes an older build queued are rewritten once when the store opens. The host that ran the session keeps its stored values. With facet rows on, it never takes an incoming bag for its own record. With rows off, it keeps a value whose incoming copy is its sent blank. Either way, a landing for the same pull request never takes a blank repository, URL, or detail. What leaves readable: a pinned title, the record's non-text fields (provider, model, account name, state, times, ids), the allow-listed namespaces' ids, times, work class, and settings names, the landing's number, phase, and counts, and the session art with its icon image.
-- **D1, R2, and local storage split:**
-  - **Blobs `> 8 KB` (icons, screenshots, audio, and snapshots)** go to **Cloudflare R2** (`$0.015/GB-mo`, 50× lower than D1's `$0.75/GB-mo`, `$0` egress), gated by `sha256` verification and outbound secret scrubbing.
-  - **`FTS5` and `int8` embeddings stay local** (never creating shadow FTS5 tables in D1, avoiding 10–25× D1 row-write amplification), and plugin D1 tables cap at `<= 3` secondary indexes.
-- **Hard quotas per vapor.town account in `UserPoolDO`:**
-  - `500 MB` D1 cap (`$0.375/mo` max), `10 GB` R2 cap (`$0.15/mo` max), `500,000` synced write ops/mo (`60/min` token bucket per plugin, `~$0.50–$1.20/mo` max), and indexed `server_seq` pulls (`50M` scans/mo = `$0.05/mo`).
-  - Under this quota model, a typical active Pro user is budgeted at **`~$0.06/mo` (`99%` gross margin)**, and a 100%-saturated user stays bounded below **`~$1.20–$1.89/mo` (`>80%` gross margin)**, falling back to local-only SQLite if a runaway plugin exhausts its rate bucket.
+The [composition code](../crates/vapor-app-core/src/ts_runtime.rs) accepts four ways to combine a plugin view with the default.
+
+| Mode | Result |
+| --- | --- |
+| `Before` | Put the plugin view before the default view. |
+| `After` | Keep the default first and append the plugin view. |
+| `Around` | Put the default view in the placeholder supplied by the plugin. |
+| `Replace` | Use the plugin view in the slot. |
+
+If the composed result exceeds the [presentation limits](../crates/vapor-app-core/src/presentation_limits.rs), the client keeps the default. To see a plugin wrap a view, run the example test.
+
+```sh
+cargo test -p vapor-app-core --lib bonsai_namer_and_around_slot_lens_wrap_default_slot_in_icon_tile
+```
+
+### Where plugin code runs
+
+The app core runs a TypeScript presentation in a fresh QuickJS-NG runtime. The default heap limit is 64 MiB. It checks for interruption every 10,000 interpreter steps. A default evaluation gets 40,000 steps, 50 milliseconds of thread CPU time, and a one-second wall-clock limit. Where the thread clock is unavailable, the 50 milliseconds count elapsed time.
+
+These limits apply to each evaluation. Work between interruption checks can run past the time limit, and a single call can evaluate multiple plugins. The [optional WebAssembly interpreter](../crates/vapor-app-core/src/wasm_compute.rs) accepts bounded integer computation without imports.
+
+The daemon runs presentations in a separate `vapor-plugin-host` process. A native helper has different permissions. Review [the package, requested permissions, and helper settings](extensions.md) before installing either kind.
+
+## What crosses a device boundary
+
+Opening a session on a connected host and reading a synced copy can show different titles. Cloud Relay can carry the full session during a live request. A [paired client's local replica](../crates/vapor-app-core/src/mobile_replica.rs) can also contain a copy of a row received through sync.
+
+| Example | In the outgoing session row |
+| --- | --- |
+| A title you pinned locally | The title becomes `Session on another computer`. The host removes the pin. |
+| A prompt about a file in the working directory | The prompt, directory, project, headline, terminal names, and attention message are blank. |
+| A pull request landing | The phase, number, counts, and merge flags can travel. The repository, URL, and free-text detail are empty. |
+| A custom badge | An unrecognized facet namespace can travel with an empty object. The plugin may need to rebuild the badge locally. |
+
+The [host's filters](../crates/vapor-store/src/scrub.rs) preserve the shape older clients expect. The row can carry identifiers, timestamps, routing and settings information, and selected session art. Review the [relay's data handling](https://vapor.town/docs/cloud-relay) before assuming that a field absent from the row is absent from all traffic or storage.
+
+### How to debug a delayed update
+
+1. **Check the host first.** Compare `vapor sessions` on the host with the live client. A cached list can outlast the connection.
+2. **Check the field.** A missing pinned title on a synced device follows the filtering rule above. Repeating sync will give the same result.
+3. **Check how the change traveled.** The [outbox](../crates/vapor-store/src/sync_blobs.rs) can replace an individual JSON value above 8 KiB with a SHA-256 reference to a separate upload. The row and uploaded bytes have separate lifetimes.
+4. **Check the clocks.** When the relay advertises clock bounds and supplies its time, the [receiver](../crates/vapor-store/src/sync_clock.rs) can hold a change dated too far in the future while other updates continue. A higher sync position alone does not mean every earlier row was applied.
+
+## Earlier design work
+
+The [original design](https://github.com/vaportown/vapor/blob/f8a262e54515cca2b5785d173fd4b5e4cad08fd8/docs/unified-architecture.md) includes candidate local models, rendering targets, and estimates for D1 and R2 storage costs. Treat those as planning assumptions. The design builds on proposals for [page plugins](https://github.com/vaportown/vapor-forum/blob/main/wiki/03-app-ui-plugin-architecture.md), [storage and sync](https://github.com/vaportown/vapor-forum/blob/main/wiki/04-sqlite-d1-sync-embeddings-and-gc.md), and [data migrations](https://github.com/vaportown/vapor-forum/blob/main/wiki/05-agentic-sdk-and-data-model.md).

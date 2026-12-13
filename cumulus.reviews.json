@@ -1,4 +1,10 @@
 {
+  "dispatch.placement": {
+    "assessment": "supported",
+    "date": "2026-12-13",
+    "evidence": "compute_route_plan looks for a matching tab with space, then a reusable pane, then the next available tab name. The default cap, four-pane grid, earlier free slot, finished pane, and lower cap fixtures and dispatch properties passed.",
+    "fingerprint": "f303a513409ae9aa46c64f64017a785dcb1911c14b28209fbd0e679a49457d6e"
+  },
   "field.evidence": {
     "assessment": "supported",
     "date": "2026-12-13",
@@ -20,32 +26,38 @@
   "install.directory": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "The 0.7.24 installer defaults to ~/.local/bin. test-install.py at eb003b0 used VAPOR_INSTALL_DIR and a temporary home. Repeat installation and failed staging preserved the running daemon and its lease.",
-    "fingerprint": "77156079f83617cb9144581d65c64dcca724d5c51ab1495bd012515579828047"
+    "evidence": "install.sh defaults to ~/.local/bin. test-install.py passed with a temporary VAPOR_INSTALL_DIR for the shipped 0.7.25 binaries and a source-built daemon. Reinstall and failed staging preserved the running process and lease.",
+    "fingerprint": "689c5d5a0cb4ff1fb3e8889ac681478c54f78fa3ec6ebcd872ced02371eb87e8"
   },
   "install.glibc": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "The installer and check-linux-gnu-abi.py agree on glibc 2.39 at eb003b0. The recorded libc outputs in test-install-target.py selected the GNU or musl archive as expected.",
-    "fingerprint": "1e2edca0aeff0feb98b3bdb17627fefd6463617926e12ca43c6968c5e68269da"
+    "evidence": "The ABI check limits GNU references to glibc 2.39. The installer checks both the C library and libsqlite3.so.0. test-install-target.py and test-install-release-choice.py passed for both archives, missing SQLite, unknown libc, overrides, and failed downloads. The older Ubuntu results remain tied to 0.7.3.",
+    "fingerprint": "40ea4ec352469629af294ce8a80092f9d401e9340ddd890d80a94f00835035e1"
   },
   "install.platforms": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "At eb003b0, scripts/install.sh names Apple silicon, ARM64 Linux, and the GNU and musl targets for x86-64 Linux. The 0.7.24 release and test-install-target.py cover those targets.",
-    "fingerprint": "81f50fe9a68dfa78c137fcc7976efc5f89a01d076711142be6e01c8ae5a8b798"
+    "evidence": "Release 0.7.25 publishes Apple silicon, ARM64 Linux musl, and x86-64 Linux GNU and musl archives. Its installer lists the same targets. There is no native Windows archive. Both installer selection suites passed.",
+    "fingerprint": "a6cb4e78bbf6993161b3bac1c6ecf33f57466dcea28490779cdb1d55cef39b4a"
   },
   "land.cancel": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "At eb003b0, ended sets its client deadline from CANCEL_WAIT (45 seconds). The daemon handles recall separately. The landing cancellation and queued-merge outcome tests passed.",
-    "fingerprint": "300429361ee79eb03576794e9080f8300f84e167949ec4a195087465b4d138c1"
+    "evidence": "The CLI polls for up to 45 seconds in ended. The daemon stores a pending cancellation and checks the change again after the recall request. The CLI tests cover pending, recalled, failed, and merged outcomes.",
+    "fingerprint": "503c5022bf38aa9cb1f7f91ca1f12b0b913189558a4581f6bf3c46b9b95543a4"
   },
   "land.forges": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "At eb003b0, vapor land --forges --json returned ten families. The matrix, command table, landing guide, and agent guide distinguish merge and recall support from watch-only support. Editing a matrix capability reopened review. A nearby helper comment did not.",
-    "fingerprint": "ea630cbefd6880ca386e13394278934d46e2477ce20887e9182c87f09aa65932"
+    "evidence": "Compared the CLI tables and JSON with release 0.7.25 and the adapter calls in forge_client.rs. Ten identifiers and the field names match. Three families need a manual landing, four use direct requests, and three support withdrawal. Eleven example URLs and three shorthand targets parsed. The mapping, cancellation, and watch-only CLI tests passed without live forge writes.",
+    "fingerprint": "d6385810459416603dbdbc11641541927566bbe9b2c95291356a77855117faf3"
+  },
+  "messaging.fallback": {
+    "assessment": "supported",
+    "date": "2026-12-13",
+    "evidence": "Read can_deliver, the wrapper capability, and the inbox fallback to main_turn. The messaging tests passed for side questions, free prompts, and human activity. Compared both command help texts with the agent guide.",
+    "fingerprint": "a306652c7f4555c77a5620d605cb53852bdd24d1782a1bf9438d5a2c05612a1f"
   },
   "mission.replay": {
     "assessment": "supported",
@@ -55,21 +67,33 @@
   },
   "pro.monthly": {
     "assessment": "supported",
-    "date": "2026-12-12",
-    "evidence": "On 2026-12-12 the public https://vapor.town/api/billing/plans monthly plan had amountCents 1000, currency usd, and interval month. The Monthly option at https://vapor.town/pricing displayed $10/month.",
-    "fingerprint": "1a20a6248674fd016c4f5f0f800dcb4482d2aa06aeaa3e5493139e0fc1e0362f"
+    "date": "2026-12-13",
+    "evidence": "On 2026-12-13 the monthly entry at vapor.town/api/billing/plans returned amountCents 1000, interval month, and currency usd. A fresh browser on /pricing showed $10 per month.",
+    "fingerprint": "52e9ace39fbc082d56f8b3e83cca4e72d2a1d3dd743d10d112b4afa3786da4f2"
   },
   "rotation.handoff": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "At 22578c7 both providers filter for user and assistant turns. Claude Code drops the oldest turns above 20. Codex evicts the oldest before appending. Five handoff and rollout tests passed, including a two-turn Codex to Claude Code JSON handoff without a staged transcript. The watermark can contain the original path, and the bundle includes the terminal tail.",
-    "fingerprint": "94fcac969b66cd1dfd59f6f864fc97b3210090f8f697ca611f4bd05ab5100529"
+    "evidence": "Claude Code and Codex retain up to 20 user and assistant messages combined. The window of 80 screen lines and the original path in the watermark are separate from any staged transcript. The build_handoff and oversized-record tests passed, including the Codex to Claude Code case without a copied log.",
+    "fingerprint": "7ddedb8583acc86002a3d14e9ac99c1bf00c3aaa4484b5c8912124379861b9e7"
   },
   "rotation.order": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "At eb003b0, ReplacementAdmitted requests CheckOriginalBeforeStop. Progress, renewed quota, or leaving the limit screen cancels the switch. The PTY test real_pty_original_progress_during_admission_cancels_the_rotation and the rotation tests passed.",
-    "fingerprint": "c0eb6ec3f8474daf1e7d12bfed86a32f9842a26bc2f7bd9b275b2a0ccea6a9b0"
+    "evidence": "Followed replacement admission through CheckOriginalBeforeStop and the last progress check before stopping the old process. The original-progress PTY regression, seven rotation tests, and arbitrary-event property passed.",
+    "fingerprint": "285450a0532bfae227a1a386fe949f6f521857c78541f82b47ede1bf9f7c7a65"
+  },
+  "routing.threshold": {
+    "assessment": "supported",
+    "date": "2026-12-13",
+    "evidence": "Ran the README example against the Rust ranking function with equal reset dates and no sessions. B ranked first at 90 percent and A at 89 percent. The demotion example and ranking property passed.",
+    "fingerprint": "a5b1c04c9f294f6cd88c76a1ed586345691e1e151091bed2f208d2cff0a33948"
+  },
+  "sync.session-row": {
+    "assessment": "supported",
+    "date": "2026-12-13",
+    "evidence": "The host replaces a pinned title and drops text in the outgoing session envelope. The 14 sent_text_tests passed. Compared the local facet filters, separate blob references, the Cloud Relay guide, and the relay session-fields implementation with a live request and a saved row described separately.",
+    "fingerprint": "0e71c753e5e518949b83d24852af41a19baafa174b99214a8efc70966e197255"
   },
   "telemetry.consent": {
     "assessment": "supported",
@@ -80,13 +104,13 @@
   "terminal.replay": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "vlint 0.9.0 ran both terminal targets together across 17 journeys. The 110-column session list, 54-column detail, empty search, recovery, revised Mission brief, Forum source and reading views, and claim deadline pages passed. All 120 SVGs matched a separate RA_WALK_DIR run byte for byte.",
-    "fingerprint": "55ce8594daa52a5d6eb4a3212187453a3a4ab508dde93021b47a2c2286f34d48"
+    "evidence": "The pinned vlint 0.9.0 find-session walk passed on the updated Forum fixtures. The 110-column list, 54-column detail, empty result, and recovery checkpoints were present. All 127 SVGs matched the legacy RA_WALK_DIR run and the 0.8.0 replay byte for byte.",
+    "fingerprint": "9037d6ea0e0c7d2d6e721834e3f68c39abcfd9c83b65bd08b4db2432700b4487"
   },
   "update.interval": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "At eb003b0, update.rs sets the next check to 12 hours plus a delay below 12 hours. The jitter_stays_in_range test passed. The two-minute initial delay has a separate spread.",
-    "fingerprint": "85ecc2e8aed9f57343e3db6e0f878bbb996c1749c862868fc871c048cf4c5971"
+    "evidence": "The initial wait is 120 seconds plus jitter below 480 seconds. Later waits start at 12 hours and add less than 12 hours. jitter_stays_in_range passed.",
+    "fingerprint": "09c6e151aaf21091414a4c0898dd59beafa0ff95bb844f22999aa6d266e42236"
   }
 }

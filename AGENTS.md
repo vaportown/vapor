@@ -30,6 +30,16 @@ All coding and writing agents must read and obey synced [`WRITING.md`](WRITING.m
 - **Backstage vs. frontstage:** Keep internal TLA+, Lean 4, and protocol identifiers (`NoStaleOriginalStop`, `OSC 7501`, `PoolLease`, `SwapEpoch`) inside `## Verification & architecture` or `specs/`, never in README hero openings or top-level feature bullets.
 - **Canonical names and URLs:** Write `Vapor` for the product suite (`vaportown` is the GitHub org; `vapor.town` is the domain). Point every repository and raw asset URL to `vaportown/*` (never `hraness/*`).
 
+### Public content and research
+
+Before planning public guides, articles, comparisons, or marketing copy, read the [Vapor editorial guide](https://github.com/vaportown/vaportown/blob/main/docs/editorial/guide.md). Apply it to the README and docs here as well.
+
+- Start with the decision the reader needs to make. Run fresh Ahrefs Keywords Explorer research for that market. Inspect actual search results and check Google Search Console when our pages have relevant impressions. Record the date, query, intent, coverage, and limits of the evidence in a private brief. If data is missing, say so in the brief and leave estimates out.
+- Treat names in a request as examples. Include the closest alternatives, a built-in or manual approach, and cases where another product is the better fit. Compare the same operation on each. Separate what you tested from what the vendor documents.
+- Map each need to a destination. Update the best page for a shared intent. Give a different decision its own guide, comparison, or working tool when a reader could use it independently. Link the pages where the next decision arises.
+- Open with a reproducible situation and show the input, outcome, and one case that changes the outcome. Identify the relevant release. Distinguish a source build, a passing test, and a downloadable product. Replace stale incidents with small public fixtures. Never use a resolved bug as evidence of a current limitation.
+- Exercise published commands with disposable fixtures and verify the expected output. For commands that need hardware, credentials, or authorization you lack, state what you could verify. Check both fresh and returning users, including a second terminal when a service stays in the foreground. Verify the rendered text, source version, and links. Link to public primary sources beside the claims they support. Keep private notes, raw search data, and private Field examples out of public repositories.
+
 ---
 
 ## Names and required behaviour (`vapor-spec`)

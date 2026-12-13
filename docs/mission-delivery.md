@@ -93,9 +93,35 @@ The Mission model covers admission, competing launch claims, controller restart,
 
 The archive contains one native runtime under the names `vapor` and `vapord`. Either file can be copied and run under its public name. Cargo builds each command independently for source installations. The package keeps the plugin host in a separate executable and process. The CLI and daemon keep their own entry points, process lifetimes, and panic handling.
 
-Vapor 0.7.3 runs on x86-64 Ubuntu 24.04 with glibc 2.39 and system SQLite 3.45. The release job built and exercised the GNU archive on 24.04, then installed and exercised those same bytes on 26.04. The earlier 0.7.0 through 0.7.2 GNU archives require glibc 2.43. [Vapor 0.7.3 downloads](https://github.com/vaportown/vapor/releases/tag/v0.7.3) · [Ubuntu package checks](https://github.com/vaportown/vapor/actions/runs/47788838005)
+### Which Linux archive the installer chooses
 
-The release workflow also builds a static x86-64 archive against musl, with SQLite compiled in, for x86-64 Linux systems whose glibc is older than 2.39, whose C library is musl, or that lack the system SQLite library the GNU archive loads. The static build ships only in releases that carry that archive: 0.7.8 and earlier carry only the GNU archive for x86-64. The static build takes about 1.2 times the glibc build's time on x86-64 in our test workload, the performance-budget tests, which are mostly SQLite work (measured on three runner CPU types), and about the same on ARM64 (one type). In this workload its peak memory was 4.5 to 5.3 MiB above the glibc build's (52.4 to 52.5 MiB against 47.2 to 47.9 MiB); how much memory a long-running daemon keeps has not been measured. Before the static builds gave SQLite its own allocator, the x86-64 static build took about twice the glibc build's time. The installer chooses the static archive on those systems from `getconf GNU_LIBC_VERSION`, then `ldd --version`, and `ldconfig -p` or the library folders for `libsqlite3.so.0`, and decides from the release's `SHA256SUMS`, which it first checks is whole, whether the release carries it. From a release without it, the installer stops with an error and leaves any existing install alone; it installs the GNU archive only when no C library could be identified. A failed download or checksum is an error, never a reason to pick another archive. Before each release, CI installs the static archive with the installer, without a network and on a read-only root, in Ubuntu 22.04, Debian 12, AlmaLinux 9, Alpine, and stock Ubuntu 24.04 (which lacks the SQLite library) containers, and the GNU archive in an Ubuntu 24.04 container with that library added. In each it runs `vapor trail`, starts `vapord`, and has `vapor daemon status` read the daemon's health through its socket. Every musl executable in an archive must have no program interpreter and no shared library. [Container install check](../scripts/test-install-containers.sh) · [Installer release choice](../scripts/test-install-release-choice.py) · [Static check](../scripts/check-static-binary.sh)
+On an x86-64 host, the distribution name alone cannot tell you which binary to install. Two machines on Ubuntu 24.04 can need different archives because one lacks the SQLite runtime library.
+
+| Linux host | Archive the installer selects |
+| --- | --- |
+| x86-64 with glibc 2.39 or later and `libsqlite3.so.0` | GNU, linked to the system libraries |
+| x86-64 with older glibc, musl, or no system SQLite library | Static musl, with SQLite included |
+| ARM64 | Static musl, with SQLite included |
+
+The [installer](../scripts/install.sh) checks `getconf GNU_LIBC_VERSION` and falls back to `ldd --version`. It looks for SQLite in `ldconfig -p` and the system library directories. Set `VAPOR_TARGET` to select a build for your architecture explicitly. Forcing the GNU build on a host that lacks either library can leave you with a binary that cannot start.
+
+The installer checks the release's `SHA256SUMS` before choosing an archive. If it cannot identify the C library, it prefers static musl and can use GNU when the release lists only GNU. If it knows the host needs musl and the release lacks that archive, it stops before replacing the installation. A download or checksum failure stops the install. [Release choice tests](../scripts/test-install-release-choice.py)
+
+For a pinned release, check the tag. Through 0.7.8, x86-64 Linux releases offered only GNU. Releases 0.7.0 through 0.7.2 require glibc 2.43. The [0.7.3 release](https://github.com/vaportown/vapor/releases/tag/v0.7.3) ran with glibc 2.39 and SQLite 3.45 on Ubuntu 24.04. The [release job](https://github.com/vaportown/vapor/actions/runs/47788838005) installed and ran the same archive on Ubuntu 26.04.
+
+### What the Linux checks measure
+
+The [container test](../scripts/test-install-containers.sh) installs without a network on a read-only root. On Ubuntu 22.04, Debian 12, AlmaLinux 9, Alpine, and stock Ubuntu 24.04 without SQLite, it expects musl. Adding SQLite to Ubuntu 24.04 changes the expected archive to GNU. In each container, the test runs `vapor trail`, starts `vapord`, and calls `vapor daemon status` through the local socket. A [separate check](../scripts/check-static-binary.sh) rejects a musl executable with a program interpreter or a shared library dependency.
+
+The performance tests spend most of their time in SQLite. Treat the figures below as measurements of that workload. They do not estimate how much memory a long-running daemon retains.
+
+| Measurement | Static build compared with glibc |
+| --- | --- |
+| Elapsed time on x86-64, three runner CPU types | About 1.2 times as long. Before SQLite had its own allocator, it took about twice as long. |
+| Elapsed time on ARM64, one runner CPU type | About the same |
+| Peak memory | 52.4 to 52.5 MiB for static versus 47.2 to 47.9 MiB for glibc, a difference of 4.5 to 5.3 MiB |
+
+### Size budgets and upgrades
 
 CI measures the released files on disk. On Linux x86-64 the full runtime has a 7 MiB limit. All native executables together have a 13 MiB limit, below the 13,863,704 bytes shipped for Linux x86-64 in 0.6.6. CI also builds each role independently with the same toolchain and settings. The macOS, Linux ARM64, and static x86-64 archives have separate caps, including the SQLite library bundled with the musl builds. Each role pays its standalone size less half of the bytes saved by linking them together. The CLI share must fit 3.5 MiB and the daemon share must fit 4 MiB. Separate checks measure startup time and peak resident memory from each public name. [Footprint measurement](../scripts/runtime-sizes.py) · [Startup and health checks](../scripts/test-runtime-footprint.py)
 

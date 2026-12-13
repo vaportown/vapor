@@ -1,7 +1,7 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-//! `vapor prs`: track, babysit, and sweep internal and external change requests
+//! `vapor prs`: follow reviews, checks, and post-merge work
 //! across GitHub, GitLab, Bitbucket, Forgejo/Gitea/Codeberg, Azure DevOps,
 //! SourceHut (`sr.ht`), Gerrit, Phabricator/Phorge, Tangled, and AWS CodeCommit.
 
@@ -18,7 +18,7 @@ use vapor_proto::{
 const SUPPORTED_FORGES: &str =
     "github|gitlab|bitbucket|forgejo|azure_devops|sourcehut|gerrit|phabricator|tangled|codecommit";
 
-const HELP: &str = "Track and babysit open internal and external change requests in vapord.
+const HELP: &str = "Follow an open change across sessions and remember work to do after it merges.
 
   vapor prs list [--json]
   vapor prs forges [--json]
@@ -32,10 +32,13 @@ const HELP: &str = "Track and babysit open internal and external change requests
   vapor prs revivals [--json]
   vapor prs ack <event-key> [--json]
 
-Supports GitHub (and Enterprise), GitLab (and self-managed), Bitbucket,
-Forgejo/Gitea/Codeberg, Azure DevOps, SourceHut (sr.ht), Gerrit,
-Phabricator/Phorge, Tangled, and AWS CodeCommit. Run `vapor prs forges` to see
-the full forge coverage matrix, or read docs/forge-coverage.md.";
+Use track with a full HTTPS URL. Add --external for an upstream change.
+To request a reminder after a merge, supply both --followup-repo and
+--followup-goal. If the session ends, check revivals and use ack after
+you handle a reminder. Tracking a change leaves merging to you.
+
+Run `vapor prs forges` for discovery and merge support on each host.
+See docs/forge-coverage.md for credentials and URL examples.";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Plan {
@@ -417,8 +420,8 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
                 return Ok(0);
             }
             println!(
-                "{:<26} {:<16} {:<24} {:<28} SELF-HOSTED",
-                "FORGE", "DISCOVERY", "LAND CHECKS", "MERGE & RECALL"
+                "{:<26} {:<16} {:<24} {:<28} Self-hosted",
+                "Forge", "Discovery", "Landing checks", "Merge and recall"
             );
             for row in FORGE_COVERAGE_MATRIX {
                 println!(
