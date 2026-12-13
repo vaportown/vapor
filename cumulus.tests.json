@@ -1786,6 +1786,62 @@
       "expect": ["field.search"],
       "expectBroken": []
     },
+    "field.ranked-order": {
+      "path": "crates/vapor-proto/src/field_evidence.rs",
+      "before": "whole |= folded == needle;",
+      "after": "whole |= folded.contains(&needle);",
+      "expect": ["field.search"],
+      "expectBroken": []
+    },
+    "field.ranked-tie": {
+      "path": "crates/vapor-store/src/field_memory/search.rs",
+      "before": "*prior >= strength",
+      "after": "*prior > strength",
+      "expect": ["field.search"],
+      "expectBroken": []
+    },
+    "field.ranked-validation": {
+      "path": "crates/vapor-proto/src/field_evidence.rs",
+      "before": "ordered && matches_read(&self.read(&row.receipt.reference), row)",
+      "after": "matches_read(&self.read(&row.receipt.reference), row)",
+      "expect": ["field.search"],
+      "expectBroken": ["field.search"]
+    },
+    "field.ranked-label": {
+      "path": "crates/vapor/src/field_cli/evidence.rs",
+      "before": "EvidenceOrder::Relevance => \"ranked offset\",",
+      "after": "EvidenceOrder::Relevance => \"input offset\",",
+      "expect": ["field.search"],
+      "expectBroken": []
+    },
+    "field.ranked-example": {
+      "path": "crates/vapor-search/examples/cumulus_field.rs",
+      "before": "query.order = EvidenceOrder::Relevance;",
+      "after": "query.order = EvidenceOrder::Pins;",
+      "expect": ["field.search"],
+      "expectBroken": []
+    },
+    "field.ranked-default": {
+      "kind": "document",
+      "path": "docs/field-memory.md",
+      "before": "Equal-strength records keep their original pin order.",
+      "after": "Equal-strength records use alphabetical order.",
+      "expect": ["field.search"]
+    },
+    "field.ranked-limit": {
+      "kind": "document",
+      "path": "docs/field-memory.md",
+      "before": "Ranked pages return up to two records.",
+      "after": "Ranked pages return up to sixteen records.",
+      "expect": ["field.search"]
+    },
+    "field.ranked-control": {
+      "path": "crates/vapor/src/field_cli/evidence.rs",
+      "before": "fn relevance_rejects_wrong_order_and_duplicate_pins_even_with_altered_text()",
+      "after": "fn out_of_order_and_duplicate_pins_are_invalid()",
+      "expect": [],
+      "expectBroken": []
+    },
     "field.skip-empty-page": {
       "path": "crates/vapor-store/src/field_memory/search.rs",
       "before": "next_offset: query.next_offset(),",

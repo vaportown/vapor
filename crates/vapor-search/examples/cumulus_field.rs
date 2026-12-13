@@ -14,7 +14,7 @@ use std::{
     process::{Command, Output},
 };
 use vapor_proto::{
-    field_evidence::{EvidenceLink, EvidenceSearch},
+    field_evidence::{EvidenceLink, EvidenceOrder, EvidenceSearch},
     field_memory::*,
     missions::*,
     search::{DataClass, DocKind, QueryClass, Retriever, SearchQuery},
@@ -356,6 +356,7 @@ fn field(guide: &Guide, revoke: bool) {
         known_through: None,
         effective_at: None,
         text: None,
+        order: EvidenceOrder::Pins,
         links_to: None,
         offset: 0,
     };
@@ -390,6 +391,21 @@ fn field(guide: &Guide, revoke: bool) {
     assert_eq!(matched.rows[0].receipt, claim);
     assert_eq!(matched.rows[0].witnesses, page.rows[0].witnesses);
 
+    // spec[verify field.agents.visibility+2]
+    // The third pin is the only match. Ranked results begin with it, but
+    // the continuation depends on the number of pins, even for an empty page.
+    query.order = EvidenceOrder::Relevance;
+    query.offset = 0;
+    let ranked = lookup(&query, 105, false).unwrap();
+    assert_eq!(ranked.rows, matched.rows);
+    assert_eq!(ranked.next_offset, empty.next_offset);
+    assert!(lookup(&query, 105, true).unwrap().rows.is_empty());
+    query.offset = ranked.next_offset.unwrap();
+    let tail = lookup(&query, 105, false).unwrap();
+    assert!(tail.rows.is_empty());
+    assert_eq!(tail.next_offset, None);
+
+    query.order = EvidenceOrder::Pins;
     query.links_to.as_mut().unwrap().observation = later.reference;
     assert!(lookup(&query, 105, false).unwrap().rows.is_empty());
     query.links_to.as_mut().unwrap().observation = first.reference;
