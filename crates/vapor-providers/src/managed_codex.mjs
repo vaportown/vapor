@@ -709,12 +709,16 @@ function clientArgs(input) {
   let model = null;
   let reviewer = false, workspace = false, onRequest = false, conflictingPolicy = false;
   for (let i = 0; i < input.length; i++) {
-    const flag = input[i];
-    if (flag === "--") {
+    const raw = input[i];
+    // Split only named options that already take a value. The first "="
+    // separates the name. Config entries keep their own key and value.
+    const equals = raw.startsWith("--") ? raw.indexOf("=") : -1;
+    const flag = equals > 0 ? raw.slice(0, equals) : raw;
+    if (raw === "--") {
       argv.push(...input.slice(i));
       break;
     }
-    if (flag === "--approve-for-me" || flag === "--not-so-yolo") {
+    if (raw === "--approve-for-me" || raw === "--not-so-yolo") {
       // Some managed clients predate this spelling. Pass the same bounded
       // policy as Vapor's automatic mode, never a bypass flag.
       if (reviewer || workspace || onRequest || conflictingPolicy) denied("unavailable");
@@ -723,7 +727,7 @@ function clientArgs(input) {
         "-c", 'approvals_reviewer="auto_review"');
       continue;
     }
-    if (switches.includes(flag)) {
+    if (switches.includes(raw)) {
       if (flag !== "--no-alt-screen" && flag !== "--search") conflictingPolicy = true;
       argv.push(flag);
       continue;
@@ -740,7 +744,7 @@ function clientArgs(input) {
         "--config",
       ].includes(flag)
     ) {
-      const value = input[++i];
+      const value = equals > 0 ? raw.slice(equals + 1) : input[++i];
       if (typeof value !== "string" || !value || value.startsWith("-"))
         denied("unavailable");
       if (flag === "-c" || flag === "--config") {
@@ -758,7 +762,11 @@ function clientArgs(input) {
         if (!onRequest && value === "on-request") onRequest = true;
         else conflictingPolicy = true;
       }
-      if (flag === "--model" || flag === "-m") model = value;
+      if (flag === "--model" || flag === "-m") {
+        // Admission and the client must agree on a single model.
+        if (model !== null) denied("unavailable");
+        model = value;
+      }
       argv.push(flag, value);
       continue;
     }
