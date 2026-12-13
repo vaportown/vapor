@@ -200,8 +200,8 @@
   "rotation.order": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "ReplacementAdmitted requests CheckOriginalBeforeStop. Progress, renewed quota, or leaving the limit screen can cancel the switch. The rotation property tests and the PTY test for progress during admission passed. Verified both shared guide examples and the README against the order of effects. The README FAQ and limit example describe the recheck, including renewed access before the pane switches.",
-    "fingerprint": "5e6ba0a9957cda4756bcf33c838aa98993c0d99515c6c25ccdbba2d56b378cef"
+    "evidence": "On cc1bb8e7 with #404, traced admission through CheckOriginalBeforeStop to the input and output checks under the target lock. Original progress and pending input prevent a stop. The original-progress PTY, queued writer checks, and all seven rotation tests including the arbitrary-event property passed on the same sources.",
+    "fingerprint": "6e4123cf4479bcba97975ca96a34017554d25ae16fc53e1024dbeb791658e0d7"
   },
   "rotation.reset": {
     "assessment": "supported",

@@ -712,7 +712,7 @@ impl Approver {
         if let Some(pending) = self.current.as_mut()
             && pending
                 .menu_generation
-                .is_some_and(|seen| seen != generation)
+                .is_some_and(|seen| generation > seen)
         {
             pending.person_took_over(now);
         }
@@ -736,7 +736,9 @@ impl Approver {
         }
         step.keys = None;
         step.judge = None;
-        if input.current != first {
+        // A key read before this request may flush afterwards. It blocks
+        // automation here but cannot count as an answer to this request.
+        if input.current > first {
             pending.person_took_over(now);
         } else if let Some(record) = self.leave_to_person(
             ReviewCause::PersonTookOver,
@@ -2478,6 +2480,35 @@ mod tests {
                 };
                 assert_eq!(done.records[0].state, expected, "{mode:?}, {second_input}");
             }
+        }
+    }
+
+    #[test]
+    fn input_buffered_before_a_menu_cannot_answer_it_after_delivery() {
+        // spec[verify approval-request.left-needs-you]
+        for mode in [ApprovalMode::Off, ApprovalMode::Auto] {
+            let mut rig = Rig::new(mode);
+            let question = request("second", 0);
+            // A key from the preceding menu flushes after the next one appears.
+            for (ms, flushed) in [(10, 0), (100, 0), (200, 1)] {
+                let now = rig.start + Duration::from_millis(ms);
+                rig.approver.input_before_display(now, flushed);
+                let mut step = rig.unwritten_at(ms, Some(&question), None);
+                rig.approver.keep_selection(
+                    now,
+                    1_000,
+                    MenuInput {
+                        menu_start: 0,
+                        before_display: 1,
+                        current: flushed,
+                    },
+                    &mut step,
+                );
+                assert!(step.keys.is_none() && step.judge.is_none());
+            }
+            rig.prompt = true;
+            let done = rig.at(400, None, None);
+            assert_eq!(done.records[0].state, ApprovalState::Withdrawn, "{mode:?}");
         }
     }
 
