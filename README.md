@@ -47,9 +47,16 @@ vapor claude
 
 You choose the client. The local service (`vapord`) selects an eligible subscription configured on this machine, called a **harness**.
 
-Suppose both harnesses have half a week until reset and neither is busy. A has used 10% of its week and 90% of its five-hour allowance. B has used 80% of its week but only 20% of its five-hour allowance.
+Suppose both harnesses have half a week until reset. Both are healthy, idle, and eligible for a Frontier session, the tier requested by `vapor claude`. Use the default routing settings with no scheduled Mission work.
 
-**Vapor picks B.** At 90% use in five hours, A falls behind B. Lower A's five-hour reading to 89% and A wins because it has more of its week left. [Follow the ranking decision from Rust to the app](https://vapor.town/blog/cross-platform-rust#host).
+| Harness | Five-hour allowance used | Weekly allowance used |
+| --- | ---: | ---: |
+| A | 90% | 10% |
+| B | 20% | 60% |
+
+**Vapor picks B.** At 90% use of the five-hour allowance, A falls behind B. Change A's reading to 89% and Vapor picks A. With both harnesses below the five-hour threshold, A has more of its weekly allowance left than it needs to keep pace until reset.
+
+A harness can rank first and miss out on a session. At 80% weekly use it cannot take another Frontier session. Vapor can also request a different tier to conserve fuel. [Follow the decision through the Rust code](https://vapor.town/blog/cross-platform-rust#host) or [run the five cases](crates/vapor/src/swap.rs) with `cargo test -p vapor --lib readme_claude_launch`.
 
 - **At a limit**, Vapor checks that a replacement is ready before it stops Claude Code or Codex. A handoff can include up to 20 messages from you and the agent combined. [What reaches the next session](#rotation-at-a-quota-limit)
 - **For parallel work**, `vapor dispatch` starts a session in [Rex](https://www.superlogical.com/rex). Vapor fills free slots in matching tabs before it reuses an exited pane. [How tabs fill](#rex-session-dispatch-and-routingtoml)
@@ -261,7 +268,7 @@ This table describes the main branch. Run `vapor --help` to see the commands in 
 | `vapor event ls` · `show <seq>` · `tail` · `types` | Read what happened on this host, in the order `vapord` recorded it: sessions starting and ending, harness changes, and leases. Events hold ids, states, and times, never prompt text. See [the event log](docs/events.md). |
 | `vapor trigger add` · `ls` · `show` · `fire` · `test` · `firings` | Run actions when events are recorded, such as a session ending: a `user.` event other triggers can match, or a notification on the firing. See [triggers](docs/triggers.md). |
 | `vapor guide` | Print the reference for an agent working in a Vapor session. Every session Vapor starts gets a short primer that points its agent here. Switch the primer off with `--no-primer` or `VAPOR_PRIMER=0`. See [agents](docs/agents.md). |
-| `vapor land [target] --no-merge` · `--list` · `--cancel` · `--forges` | Watch one change from a Vapor session. With permission, use `--merge` to let an active watch request a merge on a supported forge. [Landing](docs/landing.md) |
+| `vapor land [target] --no-merge` · `--list` · `--cancel` · `--forges` | Watch one change from a Vapor session. With permission, use `vapor land --merge <url>` with the reviewed change's full URL. [Landing](docs/landing.md) |
 | `vapor prs track` · `list` · `sweep` · `revivals` · `ack` · `forges` | Follow a change across restarts, inspect review activity, and save a follow-up for after the merge. [Review tracking](docs/session-messaging-and-pr-shepherd.md) |
 | `vapor msg send <id> "<text>" [--mode btw\|main\|urgent] [--expect-reply]` · `reply <correlation-id> "<text>"` | Ask a running session a question or answer one. [Choose a delivery mode](docs/session-messaging-and-pr-shepherd.md#delivery-modes). |
 | `vapor routing show` · `vapor routing preview <class>` · `vapor routing setup` | Read, preview, or discuss the model preferences on this host. |
@@ -575,7 +582,7 @@ Start with `vapor land --forges`. SourceHut, Phabricator, and Tangled need a sep
 
 ### What is the difference between `vapor land` and `vapor prs`?
 
-Use `vapor land --no-merge` for a short watch on a pushed branch. A new push changes which commit the daemon checks. The watch can run for up to 24 hours. A new `vapor land` request without `--no-merge` can authorize a merge.
+Use `vapor land --no-merge` for a short watch on a pushed branch. A new push changes which commit the daemon checks. The watch can run for up to 24 hours. A new `vapor land` request without `--no-merge` can authorize a merge. If changes on different forges share a repository path and number, [manage them on their forges](docs/landing.md). They can share a watch on the same host.
 
 Use `vapor prs track <url>` when you care about the result after the session ends. For example, track a library fix upstream and record what to update in your project when it merges.
 

@@ -26,7 +26,12 @@
         {"path": "crates/vapord/src/forge_client.rs", "range": {"start": "pub(crate) async fn gitlab_get(host: &str, api_path: &str) -> Result<String, String> {", "end": "pub(crate) async fn gitlab_inspect("}},
         {"path": "crates/vapord/src/forge_client.rs", "range": {"start": "pub(crate) async fn azure_devops_inspect(", "end": "async fn sourcehut_fetch_patchset_json(host: &str, repo: &str, pr: u64) -> Result<String, String> {"}},
         {"path": "crates/vapord/src/forge_client.rs", "range": {"start": "pub(crate) async fn non_github_landing_checks(", "end": "fn parses_gitlab_mr_jobs_notes_and_search_results() {"}},
-        {"path": "crates/vapor/src/land_cli.rs", "range": {"start": "fn github_dot_com(row: &Value) -> bool {", "end": "fn types_lines(marker: Option<String>) -> bool {"}}
+        {"path": "crates/vapor/src/land_cli.rs", "range": {"start": "fn github_dot_com(row: &Value) -> bool {", "end": "fn types_lines(marker: Option<String>) -> bool {"}},
+        {"path": "crates/vapor/src/land_cli.rs", "range": {"start": "async fn resolve(", "end": "fn terminal_safe(text: &str) -> String {"}},
+        {"path": "crates/vapor/src/land_cli.rs", "range": {"start": "fn pick(list: &[Value], target: Option<&(String, u64)>) -> Result<String, String> {", "end": "const CANCEL_WAIT: Duration = Duration::from_secs(45);"}},
+        {"path": "crates/vapor-store/src/landings.rs", "range": {"start": "pub fn landing_join(", "end": "pub fn landing_due("}},
+        {"path": "crates/vapord/src/landing.rs", "range": {"start": "pub async fn register_landing(&self, req: LandRequest) -> Result<LandResponse, LandError> {", "end": "pub fn list_landings(&self, filter: &ListFilter) -> Result<Vec<LandingRecord>, LandError> {"}},
+        {"path": "crates/vapord/src/forge_client.rs", "range": {"start": "pub(crate) fn parse_gitlab_jobs_as_checks(jobs_json: &str) -> Result<Vec<Check>, String> {", "end": "pub(crate) fn parse_gitlab_mr_observation("}}
       ],
       "targets": [
         {"path": "docs/landing.md", "quote": "Forge capabilities vary by host", "context": "line"},
@@ -44,10 +49,18 @@
         {"path": "README.md", "quote": "Follow a change across restarts", "context": "line"},
         {"path": "README.md", "quote": "The [forge guide]", "context": "line"},
         {"path": "README.md", "quote": "Start with `vapor land --forges`.", "context": "line"},
-        {"path": "docs/session-messaging-and-pr-shepherd.md", "quote": "On an open change the", "context": "line"}
+        {"path": "docs/session-messaging-and-pr-shepherd.md", "quote": "On an open change the", "context": "line"},
+        {"path": "docs/landing.md", "quote": "If you use several forges", "context": "line"},
+        {"path": "docs/landing.md", "quote": "A check Vapor classifies", "context": "line"},
+        {"path": "docs/landing.md", "quote": "Ask for a merge after review", "context": "line"},
+        {"path": "docs/landing.md", "quote": "Cancellation matches the repository", "context": "line"},
+        {"path": "docs/forge-coverage.md", "quote": "When using more than one forge", "context": "line"},
+        {"path": "docs/forge-coverage.md", "quote": "A failed job with `allow_failure`", "context": "line"},
+        {"path": "crates/vapor/src/guide.md", "quote": "with the reviewed change's full URL", "context": "line"},
+        {"path": "README.md", "quote": "They can share a watch on the same host.", "context": "line"}
       ],
       "terms": ["GitHub only", "on `github.com`"],
-      "review": "Compare both CLI tables and JSON with the adapters and the guide. Check credentials, discovery, which results represent CI, the exact merge request and any branch deletion, and recall. Run the forge parser, method mapping, and CLI message tests."
+      "review": "Compare both CLI tables and JSON with the adapters and the guide. Check credentials, discovery, which results represent CI, the exact merge request and any branch deletion, and recall. Run the forge parser, method mapping, and CLI message tests. Trace an explicit URL through watch registration, approval, and cancellation. Verify the store key, GitLab failure handling, and which check logs can reach the session."
     },
     "land.cancel": {
       "maxAgeDays": 365,
@@ -257,15 +270,23 @@
     },
     "routing.threshold": {
       "maxAgeDays": 365,
-      "statement": "At 90% use of the five-hour window a harness falls behind another below the threshold.",
+      "statement": "Five-hour use at 90% affects ranking. Frontier eligibility ends at 80% weekly use. The reserve can change the tier before selection.",
       "sources": [
-        {"path": "crates/vapor-core/src/ranking.rs", "range": {"start": "pub enum QuotaBucket {", "end": "pub fn window_limited(window: &QuotaWindow, observed: u64, now: u64) -> bool {"}}
+        {"path": "crates/vapor-core/src/ranking.rs", "range": {"start": "pub enum QuotaBucket {", "end": "pub(crate) fn select_cross_provider_tier("}},
+        {"path": "crates/vapor-core/src/lease.rs", "range": {"start": "pub fn acquire_with_governor(", "end": "pub fn renew(&mut self, token: LeaseToken, now_secs: u64, ttl_secs: u64) -> bool {"}},
+        {"path": "crates/vapor-core/src/fuel_governor.rs", "range": {"start": "pub const DEFAULT_WINDOW_CAPACITY_MICROFUEL: i64 = 100_000_000;", "end": "pub fn modulate_family_order("}},
+        {"path": "crates/vapor-core/src/health.rs", "range": {"start": "pub struct HealthAwareRankKey {", "end": "#[cfg(test)]"}},
+        {"path": "crates/vapor/src/swap.rs", "range": {"start": "pub fn new(provider: ProviderKind, cwd: impl Into<String>) -> Self {", "end": "pub struct SessionOutcome {"}},
+        {"path": "crates/vapor/src/swap.rs", "range": {"start": "fn readme_claude_launch_checks_frontier_eligibility_after_ranking() {", "end": "fn a_limit_lifts_at_the_latest_reset_among_full_meters_model_meters_included() {"}}
       ],
       "targets": [
         {"path": "README.md", "quote": "**Vapor picks B.**", "context": "line"},
-        {"path": "README.md", "quote": "Suppose both harnesses have half a week", "context": "line"}
+        {"path": "README.md", "quote": "Suppose both harnesses have half a week", "context": "line"},
+        {"path": "README.md", "quote": "| A | 90% | 10% |", "context": "line"},
+        {"path": "README.md", "quote": "| B | 20% | 60% |", "context": "line"},
+        {"path": "README.md", "quote": "At 80% weekly use", "context": "line"}
       ],
-      "review": "Compare the example with five_hour_demotion_dominates_weekly_spare and run the ranking properties. Check the order at both 89 and 90 percent."
+      "review": "Run cargo test -p vapor --lib readme_claude_launch and the ranking and lease properties. Check both routing strategies at 89 and 90 percent. Compare the default reserve with 10 fuel and verify the tier and selected harness at 79 and 80 percent weekly use."
     },
     "dispatch.placement": {
       "maxAgeDays": 365,

@@ -50,8 +50,8 @@
   "land.forges": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "Compared the CLI tables and JSON with release 0.7.25 and the adapter calls in forge_client.rs. Ten identifiers and the field names match. Three families need a manual landing, four use direct requests, and three support withdrawal. Eleven example URLs and three shorthand targets parsed. The mapping, cancellation, and watch-only CLI tests passed without live forge writes.",
-    "fingerprint": "d6385810459416603dbdbc11641541927566bbe9b2c95291356a77855117faf3"
+    "evidence": "Compared the 0.7.25 CLI keys and ten forge identifiers with both local tables, JSON, and adapter calls. Three families require manual landing and three support withdrawal. Checked GitLab allow_failure, Actions log retrieval, and the watch key in landing_join and pick. Ran the URL, merge method, recall, and receipt tests, including repeated watches on three forges, without live writes.",
+    "fingerprint": "db13c58cde5958bc28be437b7d730928438dc2a1a6c6c6205eefb5a9ec54ceea"
   },
   "messaging.fallback": {
     "assessment": "supported",
@@ -86,8 +86,8 @@
   "routing.threshold": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "Ran the README example against the Rust ranking function with equal reset dates and no sessions. B ranked first at 90 percent and A at 89 percent. The demotion example and ranking property passed.",
-    "fingerprint": "a5b1c04c9f294f6cd88c76a1ed586345691e1e151091bed2f208d2cff0a33948"
+    "evidence": "Ran cargo test -p vapor --lib readme_claude_launch and the ranking and lease properties. Both strategies selected B at 90% and A at 89% when B used 60% weekly. At 80% weekly B ranked first but took only a Standard session with the default reserve. With a 10 fuel reserve, B took Frontier at 79% and A at 80%.",
+    "fingerprint": "a91652b31a2d2de4ebacc97e20316eb3837ba6fdb0b9baf0265ec364f96722a5"
   },
   "sync.session-row": {
     "assessment": "supported",

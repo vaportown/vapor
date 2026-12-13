@@ -22,9 +22,11 @@ const HELP: &str = "Watch a pushed change from a Vapor session.
   vapor land --forges [--json]
 
 Use vapor land --no-merge to watch without requesting a merge. On a new
-landing, omitting that flag requests a merge. Use --merge to upgrade a watch.
-Without a target, gh pr view finds the pull request for this branch. For
-another forge, pass the full HTTPS change URL.
+landing, omitting that flag requests a merge. After approval, run
+vapor land --merge <url> with the full HTTPS URL of the reviewed change.
+Without a target, gh pr view finds the pull request for this branch.
+If two forges have the same repository path and change number, manage
+those changes on the forges. They can share one local watch.
 
 vapord reports failures and follows new commits on the same branch. A draft
 or hold label reported by the forge prevents Vapor from requesting a merge.
@@ -536,9 +538,9 @@ fn registered(reply: &Value) -> String {
             "vapord is following {url} (watch only). A maintainer must land the change outside Vapor."
         )
     } else if landing["merge"] == false {
-        if reply["created"] == false {
+        if reply["created"] == false && forge.is_some() {
             format!(
-                "vapord is watching {url}. It queues no merge (run `vapor land --merge` to enable merging)."
+                "vapord is watching {url}. It queues no merge. After approval, use `vapor land --merge <url>` with the full URL of the reviewed change."
             )
         } else {
             format!("vapord is watching {url}. It queues no merge.")
@@ -980,6 +982,22 @@ mod tests {
     }
 
     #[test]
+    fn joining_a_watch_keeps_the_change_target_in_the_merge_hint() {
+        for url in [
+            "https://gitlab.com/acme/platform/api/-/merge_requests/12",
+            "https://dev.azure.com/acme/platform/_git/api/pullrequest/12",
+            "https://github.com/acme/api/pull/12",
+        ] {
+            let text = registered(&json!({
+                "created": false, "landing": {"url": url, "merge": false}
+            }));
+            assert!(text.contains(url), "{text}");
+            assert!(text.contains("`vapor land --merge <url>`"), "{text}");
+            assert!(!text.contains("`vapor land --merge`"), "{text}");
+        }
+    }
+
+    #[test]
     fn messages_distinguish_watching_a_change_from_withdrawing_auto_merge() {
         for url in [
             "https://lists.sr.ht/~alice/dev/patches/77",
@@ -1142,10 +1160,7 @@ mod tests {
         let watch = json!({"landing": {"url": "u", "merge": false}});
         assert!(registered(&watch).starts_with("vapord is watching u. It queues no merge.\n"));
         let joined_watch = json!({"created": false, "landing": {"url": "u", "merge": false}});
-        assert!(
-            registered(&joined_watch)
-                .starts_with("vapord is watching u. It queues no merge (run `vapor land --merge` to enable merging).\n")
-        );
+        assert_eq!(registered(&joined_watch), registered(&watch));
         let rebase = json!({"created": true, "landing": {
             "url": "u", "merge": true, "merge_method": "rebase",
         }});

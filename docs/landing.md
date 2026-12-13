@@ -9,6 +9,8 @@ vapor land --list
 
 On a **new** landing, omitting `--no-merge` asks Vapor to merge when checks pass. Use `--no-merge` if the change needs review. If another session is watching the same change, check the landing's mode and the forge for any merge someone has requested.
 
+**If you use several forges**, check the repository path and number before you start a watch. This host [groups landings](../crates/vapor-store/src/landings.rs) by local host, repository path, and change number. GitHub `team/api#84` and GitLab `team/api!84` can share a watch. Passing a full URL tells Vapor where to read the change, but it cannot separate those two registrations. If they overlap, manage them directly on each forge.
+
 A failed check can reach the session at its next empty prompt. In this example the GitHub Actions job named `Required` failed on commit `358e171`.
 
 ```text
@@ -30,10 +32,10 @@ vapor land --forges [--json]
 | --- | --- |
 | Watch a change on another forge | `vapor land --no-merge "$CHANGE_URL"` with the full HTTPS URL. [See examples](forge-coverage.md#url-and-shorthand-examples). |
 | Watch a GitHub pull request by number | `vapor land 84 --repo team/api --no-merge`. Without `--repo`, `gh` looks up the repository from this folder. Without a target, `gh pr view` finds the branch's pull request. |
-| Ask for a merge after review | `vapor land --merge` for the current branch. This can upgrade a watch in place. Joining a watch without `--merge` keeps it in watch mode. |
+| Ask for a merge after review | `vapor land --merge "$CHANGE_URL"` with the full URL you reviewed. This can upgrade a watch in place. Omitting the target asks `gh` for the current branch's pull request, even if you watched a different change. |
 | Pick a merge method | Add `--method squash` (default), `--method merge`, or `--method rebase` to a merge request. [Check the actual operation on your forge](forge-coverage.md#how-merge-methods-translate). |
 | See progress and delivery problems | `vapor land --list` shows this host's landings, phases, check counts, and non-default methods. Look for [`cannot message its session`](#sessions-that-cannot-be-messaged). |
-| Stop a watch | `vapor land --cancel` uses the calling session's single active landing. Supply a number or URL outside the session or when it has several. |
+| Stop a watch | `vapor land --cancel` uses the calling session's single active landing. Supply a number or URL outside the session or when it has several. Cancellation matches the repository path and number. Check for overlapping targets first. |
 
 ### What a cancel does to a queued merge
 
@@ -68,7 +70,7 @@ Registration needs a running daemon, a Vapor session, and access to the change. 
 
 The [primer](agents.md) points agents to `vapor guide`. A repository can spell out its review policy in `AGENTS.md`. For a project that requires approval before merging, use this instruction.
 
-> After pushing from a Vapor session, run `vapor land --no-merge`. Read any reported failure, fix it, and push to the same branch. Leave the watch in place. Run `vapor land --merge` only after the person authorizes the merge and the required reviews are complete.
+> After pushing from a Vapor session, run `vapor land --no-merge`. Read any reported failure, fix it, and push to the same branch. Leave the watch in place. After the person authorizes the merge and the required reviews are complete, run `vapor land --merge <url>` with the full URL of the change you reviewed.
 
 ## Phases
 
@@ -90,7 +92,7 @@ The session list groups `checking`, `failed`, and `merging` under Working. The `
 Vapor reads the change, checks the jobs, then reads the change again unless a check failed. If the head moved between reads, Vapor discards the decision. Otherwise the [landing rules](../crates/vapor-core/src/landing.rs) apply.
 
 1. The change must be open and free of conflicts. A reported draft, a `hold` label, or a watch-only registration prevents Vapor from requesting a merge. If the forge reports auto-merge, Vapor follows it without requesting another one.
-2. A failed or cancelled check blocks the merge, even if the check is optional.
+2. A check Vapor classifies as failed or cancelled blocks a new merge request, even if the check is optional. The [GitLab adapter](../crates/vapord/src/forge_client.rs) counts a failed job marked `allow_failure` as passing and a manual job with that flag as skipped. A cancelled job blocks the request in either case.
 3. On GitHub, each named required check must pass or be skipped. A missing result keeps the landing waiting.
 4. Without a list of required names, Vapor looks for workflow checks that were not skipped, then other checks if it found none. It needs the same nonempty set of names to pass on two consecutive reads. [See what happens when a job appears late](https://vapor.town/blog/multi-forge-pr-shepherd-and-btw-messaging).
 

@@ -16,7 +16,7 @@ These 10 forge families accept an explicit change URL. The last column describes
 | Forge | What the landing reads | What Vapor can request |
 | --- | --- | --- |
 | GitHub and GitHub Enterprise | Pull request checks and required check names. An Actions job can supply a log excerpt. | Auto-merge pinned to the head commit. Vapor can withdraw it or [try a direct merge](landing.md#when-the-merge-is-queued) on certain refusals. |
-| GitLab | Jobs in the head pipeline of the merge request, including projects in nested groups | Merge when the pipeline succeeds, with the expected commit. Vapor can cancel that request. |
+| GitLab | Jobs in the head pipeline, including projects in nested groups. A failed job with `allow_failure` counts as passing. | Merge when the pipeline succeeds, with the expected commit. Vapor can cancel that request. |
 | Azure Repos | Pull request statuses for the organization, project, and repository | Set auto-complete or withdraw it before the merge. |
 | Bitbucket | Pull request statuses on Cloud, commit build statuses on Data Center | Direct merge. Vapor reads the head again before sending the request. A push can race that request. |
 | Forgejo, Gitea, and Codeberg | Combined status of the head commit | Direct merge with the expected head in `head_commit_id`. |
@@ -28,7 +28,9 @@ These 10 forge families accept an explicit change URL. The last column describes
 
 **For a SourceHut patchset**, use `vapor prs track`. A landing that sees no checks for five minutes can stop while the patch is under review. For other hosts, open the job or status on the forge if the failure message has no log path.
 
-**To stop a landing**, run `vapor land --cancel`. Only GitHub auto-merge, GitLab auto-merge, and Azure auto-complete have withdrawal requests. Check the forge for the outcome. A direct merge can finish before you cancel, and disabling GitHub auto-merge leaves a separate [merge queue](landing.md#limits) entry in place.
+**When using more than one forge**, check for matching paths and numbers. On one host, `team/api#84` on GitHub and `team/api!84` on GitLab can refer to the same [local watch](landing.md). Manage overlapping changes on each forge, even when you have both URLs.
+
+**To stop a single landing in your session**, run `vapor land --cancel`. Only GitHub auto-merge, GitLab auto-merge, and Azure auto-complete have withdrawal requests. Check the forge for the outcome. A direct merge can finish before you cancel, and disabling GitHub auto-merge leaves a separate [merge queue](landing.md#limits) entry in place.
 
 ### How merge methods translate
 

@@ -71,7 +71,7 @@ pub const FORGE_COVERAGE_MATRIX: &[ForgeCoverageRow] = &[
         prs_discovery: "Group and author",
         prs_revivals_and_followups: "Saved alerts and post-merge follow-ups",
         land_watch_and_checks: "Head pipeline jobs",
-        land_failed_log_tail: "Job link when available",
+        land_failed_log_tail: "No excerpt. Open the job on GitLab.",
         land_merge_and_recall: "Auto-merge with recall",
         self_hosted: "Self-managed",
     },
@@ -84,7 +84,7 @@ pub const FORGE_COVERAGE_MATRIX: &[ForgeCoverageRow] = &[
         prs_discovery: "Explicit target",
         prs_revivals_and_followups: "Saved alerts and post-merge follow-ups",
         land_watch_and_checks: "PR or commit statuses",
-        land_failed_log_tail: "Status link when available",
+        land_failed_log_tail: "No excerpt. Open the status on the forge.",
         land_merge_and_recall: "Direct merge, no recall",
         self_hosted: "Data Center",
     },
@@ -97,7 +97,7 @@ pub const FORGE_COVERAGE_MATRIX: &[ForgeCoverageRow] = &[
         prs_discovery: "Explicit target",
         prs_revivals_and_followups: "Saved alerts and post-merge follow-ups",
         land_watch_and_checks: "Combined commit status",
-        land_failed_log_tail: "Status link when available",
+        land_failed_log_tail: "No excerpt. Open the status on the forge.",
         land_merge_and_recall: "Direct merge, no recall",
         self_hosted: "Forgejo or Gitea",
     },
@@ -110,7 +110,7 @@ pub const FORGE_COVERAGE_MATRIX: &[ForgeCoverageRow] = &[
         prs_discovery: "Explicit target",
         prs_revivals_and_followups: "Saved alerts and post-merge follow-ups",
         land_watch_and_checks: "PR statuses",
-        land_failed_log_tail: "Status link when available",
+        land_failed_log_tail: "No excerpt. Open the status on the forge.",
         land_merge_and_recall: "Auto-complete with recall",
         self_hosted: "Server REST 7.1",
     },
@@ -136,7 +136,7 @@ pub const FORGE_COVERAGE_MATRIX: &[ForgeCoverageRow] = &[
         prs_discovery: "Project or owner",
         prs_revivals_and_followups: "Saved alerts and post-merge follow-ups",
         land_watch_and_checks: "Checks and Verified",
-        land_failed_log_tail: "Check link when available",
+        land_failed_log_tail: "No excerpt. Open the check on the forge.",
         land_merge_and_recall: "Submit revision, no recall",
         self_hosted: "Gerrit server",
     },
@@ -149,7 +149,7 @@ pub const FORGE_COVERAGE_MATRIX: &[ForgeCoverageRow] = &[
         prs_discovery: "Explicit target",
         prs_revivals_and_followups: "Saved alerts and post-merge follow-ups",
         land_watch_and_checks: "Harbormaster builds",
-        land_failed_log_tail: "Build link when available",
+        land_failed_log_tail: "No excerpt. Open the Harbormaster build.",
         land_merge_and_recall: "Watch only (land locally)",
         self_hosted: "Phabricator or Phorge",
     },
@@ -162,7 +162,7 @@ pub const FORGE_COVERAGE_MATRIX: &[ForgeCoverageRow] = &[
         prs_discovery: "Explicit target",
         prs_revivals_and_followups: "Saved alerts and post-merge follow-ups",
         land_watch_and_checks: "Spindle checks",
-        land_failed_log_tail: "Check link when available",
+        land_failed_log_tail: "No excerpt. Open the check on the forge.",
         land_merge_and_recall: "Watch only (merge on knot)",
         self_hosted: "Custom appview",
     },
@@ -175,7 +175,7 @@ pub const FORGE_COVERAGE_MATRIX: &[ForgeCoverageRow] = &[
         prs_discovery: "Explicit target",
         prs_revivals_and_followups: "Saved alerts and post-merge follow-ups",
         land_watch_and_checks: "Approval rules",
-        land_failed_log_tail: "Console pull request link",
+        land_failed_log_tail: "No build log. Check approval rules in CodeCommit.",
         land_merge_and_recall: "Direct merge, no recall",
         self_hosted: "AWS regions only",
     },
@@ -1178,6 +1178,22 @@ mod tests {
                 parse_change_request_url(bad, None).is_err(),
                 "expected err for {bad}"
             );
+        }
+    }
+
+    #[test]
+    fn only_github_advertises_a_failure_log_excerpt() {
+        for row in FORGE_COVERAGE_MATRIX {
+            if row.forge == ForgeKind::GitHub {
+                assert!(row.land_failed_log_tail.contains("Actions job log"));
+            } else {
+                assert!(
+                    row.land_failed_log_tail.starts_with("No "),
+                    "{:?} has no Actions log reader",
+                    row.forge
+                );
+                assert!(!row.land_failed_log_tail.contains("link"));
+            }
         }
     }
 
