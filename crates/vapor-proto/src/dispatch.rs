@@ -1,13 +1,16 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-use crate::HostId;
+use crate::{HostId, ProviderKind};
 use serde::{Deserialize, Serialize};
 
 pub const MODEL_SELECTION_FEATURE: &str = "dispatch-model-selection";
 
 /// A local client can recover one launch without guessing from the prompt.
 pub const DISPATCH_RECEIPTS_FEATURE: &str = "local-dispatch-receipts-v1";
+
+/// A local launch receipt can name the provider for the first client.
+pub const PROVIDER_RECEIPTS_FEATURE: &str = "local-dispatch-provider-receipts-v1";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "String")]
@@ -46,14 +49,45 @@ pub enum ReceiptAction {
 #[serde(deny_unknown_fields)]
 pub struct DispatchReceipt {
     pub id: DispatchRequestId,
+    #[serde(deserialize_with = "decode_name")]
     pub action: ReceiptAction,
 }
 
-// An omitted field is the legacy route. A malformed or null receipt cannot opt out.
+// A launch must use named fields. Serde also accepts positional arrays for
+// structs and single-key objects for unit variants. Keep duplicate field
+// detection by passing the original map directly to the derived visitor.
+fn decode_object<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    d: D,
+) -> Result<T, D::Error> {
+    struct Object<T>(std::marker::PhantomData<T>);
+    impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for Object<T> {
+        type Value = T;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a launch object")
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<T, A::Error> {
+            T::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+        }
+    }
+    d.deserialize_map(Object(std::marker::PhantomData))
+}
+
+fn decode_name<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<T, D::Error> {
+    T::deserialize(serde::de::value::StringDeserializer::new(
+        String::deserialize(d)?,
+    ))
+}
+
 fn decode_receipt<'de, D: serde::Deserializer<'de>>(
     d: D,
 ) -> Result<Option<DispatchReceipt>, D::Error> {
-    DispatchReceipt::deserialize(d).map(Some)
+    decode_object(d).map(Some)
+}
+
+fn decode_provider<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<ProviderKind>, D::Error> {
+    decode_name(d).map(Some)
 }
 
 /// A device's selection restricts both the initial launch and a later rotation.
@@ -78,26 +112,71 @@ pub enum ModelChoice {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DispatchRoute {
+    #[serde(deserialize_with = "decode_name")]
     pub choice: ModelChoice,
     pub ultra: bool,
 }
 
 /// Constrained dispatch is a separate wire route. An older host must reject the
 /// request before starting a session if it cannot enforce the requested mode.
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct RoutedDispatchRequest {
     pub prompt: String,
     pub project: Option<String>,
     pub cwd: Option<String>,
     pub host_id: Option<HostId>,
     pub route: DispatchRoute,
-    #[serde(
-        default,
-        deserialize_with = "decode_receipt",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub receipt: Option<DispatchReceipt>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider: Option<ProviderKind>,
+}
+
+impl<'de> Deserialize<'de> for RoutedDispatchRequest {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Fields {
+            prompt: String,
+            project: Option<String>,
+            cwd: Option<String>,
+            host_id: Option<HostId>,
+            #[serde(deserialize_with = "decode_object")]
+            route: DispatchRoute,
+            #[serde(default, deserialize_with = "decode_receipt")]
+            receipt: Option<DispatchReceipt>,
+            #[serde(default, deserialize_with = "decode_provider")]
+            provider: Option<ProviderKind>,
+        }
+        let Fields {
+            prompt,
+            project,
+            cwd,
+            host_id,
+            route,
+            receipt,
+            provider,
+        } = decode_object(d)?;
+        if provider.is_some()
+            && (receipt.is_none()
+                || host_id.as_ref().is_none_or(|h| h.0.trim().is_empty())
+                || route.choice != ModelChoice::Auto
+                || route.ultra)
+        {
+            return Err(serde::de::Error::custom(
+                "Choose a provider with a local launch receipt and Auto without Ultra.",
+            ));
+        }
+        Ok(Self {
+            prompt,
+            project,
+            cwd,
+            host_id,
+            route,
+            receipt,
+            provider,
+        })
+    }
 }
 
 /// A reply names the request and action that produced it. Two separate launches
@@ -167,6 +246,96 @@ mod tests {
                 serde_json::to_value(parsed).unwrap()["receipt"],
                 body["receipt"]
             );
+        }
+    }
+
+    #[test]
+    fn only_an_auto_receipt_for_one_host_can_name_a_provider() {
+        // spec[ref writing.send.once-per-request]
+        let mut body = json!({"prompt":"hello","host_id":"studio","route":{"choice":"auto","ultra":false},
+            "receipt":{"id":"0123456789abcdef0123456789abcdef","action":"check"}});
+        let unpinned: RoutedDispatchRequest = from_value(body.clone()).unwrap();
+        assert!(
+            serde_json::to_value(unpinned)
+                .unwrap()
+                .get("provider")
+                .is_none()
+        );
+        for provider in ["codex", "claude", "antigravity"] {
+            body["provider"] = json!(provider);
+            let parsed: RoutedDispatchRequest = from_value(body.clone()).unwrap();
+            assert_eq!(serde_json::to_value(parsed).unwrap()["provider"], provider);
+        }
+        for (key, value) in [
+            ("provider", Value::Null),
+            ("provider", json!("agy")),
+            ("provider", json!("")),
+            ("route", json!({"choice":"auto","ultra":true})),
+            ("route", json!({"choice":"opus","ultra":false})),
+            ("host_id", Value::Null),
+            ("host_id", json!(" ")),
+            ("receipt", Value::Null),
+        ] {
+            let mut invalid = body.clone();
+            invalid[key] = value;
+            assert!(
+                from_value::<RoutedDispatchRequest>(invalid).is_err(),
+                "{key}"
+            );
+        }
+        for key in ["host_id", "receipt", "route"] {
+            let mut invalid = body.clone();
+            invalid.as_object_mut().unwrap().remove(key);
+            assert!(
+                from_value::<RoutedDispatchRequest>(invalid).is_err(),
+                "{key}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_launch_rejects_positional_fields_and_object_spellings_of_names() {
+        let id = "0123456789abcdef0123456789abcdef";
+        let body = json!({"prompt":"hello","host_id":"studio","provider":"codex",
+            "route":{"choice":"auto","ultra":false},"receipt":{"id":id,"action":"start"}});
+        let rejected = |invalid: Value| {
+            let raw = serde_json::to_vec(&invalid).unwrap();
+            assert!(
+                serde_json::from_slice::<RoutedDispatchRequest>(&raw).is_err(),
+                "{invalid}"
+            );
+            assert!(from_value::<RoutedDispatchRequest>(invalid).is_err());
+        };
+        for (field, value) in [
+            ("provider", json!({"codex":null})),
+            ("receipt", json!([id, "start"])),
+            ("receipt", json!({"id":id,"action":{"start":null}})),
+            ("route", json!(["auto", false])),
+            ("route", json!({"choice":{"auto":null},"ultra":false})),
+        ] {
+            let mut invalid = body.clone();
+            invalid[field] = value;
+            rejected(invalid);
+        }
+        rejected(json!([
+            "hello",
+            null,
+            null,
+            "studio",
+            body["route"],
+            body["receipt"],
+            "codex"
+        ]));
+        let raw = body.to_string();
+        for (key, extra) in [
+            ("provider", "claude"),
+            ("action", "check"),
+            ("choice", "astra"),
+        ] {
+            let field = format!(r#""{key}":"#);
+            let duplicate = raw.replacen(&field, &format!(r#"{field}"{extra}",{field}"#), 1);
+            assert_ne!(duplicate, raw);
+            assert!(serde_json::from_str::<RoutedDispatchRequest>(&duplicate).is_err());
         }
     }
 
