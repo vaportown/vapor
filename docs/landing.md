@@ -1,13 +1,15 @@
 # Watch a pull request from a Vapor session
 
+<!-- watch[land.forges] -->
 After you push a branch, you can let the local Vapor service (`vapord`) follow its checks while you work on something else. Start inside `vapor claude`, `vapor codex`, or `vapor agy`. This example uses the GitHub pull request for the current branch and leaves the merge decision with you.
 
+<!-- watch[land.watch] -->
 ```sh
 vapor land --no-merge
 vapor land --list
 ```
 
-On a **new** landing, omitting `--no-merge` asks Vapor to merge when checks pass. Use `--no-merge` if the change needs review. If another session is watching the same change, check the landing's mode and the forge for any merge someone has requested.
+On a **new** landing, omitting `--no-merge` asks Vapor to merge when checks pass. Use `--no-merge` if the change needs review. Joining without either flag keeps the current mode. `--no-merge` turns off merge requests for the shared watch. `--merge` turns them on. Check the forge for any merge request Vapor already sent.
 
 **If you use several forges**, check the repository path and number before you start a watch. This host [groups landings](../crates/vapor-store/src/landings.rs) by local host, repository path, and change number. GitHub `team/api#84` and GitLab `team/api!84` can share a watch. Passing a full URL tells Vapor where to read the change, but it cannot separate those two registrations. If they overlap, manage them directly on each forge.
 
@@ -39,8 +41,10 @@ vapor land --forges [--json]
 
 ### What a cancel does to a queued merge
 
+<!-- claim[land.cancel] -->
 **Check the forge after cancelling.** Cancellation stops the watch and asks the forge to withdraw a pending merge Vapor requested, where supported. It cannot undo a completed merge, remove a GitHub merge queue entry, or cancel auto-merge that someone else enabled.
 
+<!-- watch[land.cancel] -->
 On GitHub, Vapor runs `gh pr merge --disable-auto <number> -R <owner/name>`. GitLab and Azure Repos have separate [withdrawal requests](forge-coverage.md#coverage-matrix). The daemon reads the change again to learn what happened. Even a successful request can race a merge.
 
 | Result | What to check |
@@ -51,9 +55,16 @@ On GitHub, Vapor runs `gh pr merge --disable-auto <number> -R <owner/name>`. Git
 | No recall result | A pending merge that Vapor did not request can remain active. |
 | `cancelling` | The request is pending. Run `vapor land --list` again. |
 
-The CLI waits up to 45 seconds. A slow forge can take longer. On GitHub a cancellation can involve seven calls with a 20-second limit each. Vapor saves a pending cancellation across restarts and declines new registrations for the same change until the cancellation finishes.
+<!-- claim[land.cancel] -->
+If `vapord` accepts the cancellation and the landing is running, `vapor land --cancel` polls for the result. The CLI checks a 45-second deadline before each poll. The last poll can finish later because it includes a 500 ms pause and a request to the daemon.
 
+<!-- claim[land.cancel] -->
+A cancellation can outlast the CLI. If the daemon reports `cancelling`, run `vapor land --list` later to see the outcome. The daemon stores pending cancellations and resumes them after a restart.
+
+<!-- watch[land.cancel] -->
 If a read is in progress, the daemon finishes it without requesting a merge. If a merge request is in flight, the daemon tries to withdraw it afterward. A landing with nothing to withdraw can end immediately.
+
+While cancellation is pending, the daemon refuses a new landing for the same change.
 
 ## What the agent does after running it
 
@@ -103,6 +114,8 @@ gh pr merge <number> -R <owner/name> --squash --auto --match-head-commit <sha>
 ```
 
 If the repository disables auto-merge or GitHub reports a clean merge state, Vapor can retry once without `--auto`. This can merge immediately. The expected head stays on that request. Other forges use [different operations and commit guards](forge-coverage.md).
+
+Vapor starts a five-minute timer when it first sees a head commit. A new head restarts it. Once the timer expires, Vapor ends the watch and reports it if a poll finds no checks during `checking`. With a merge conflict, Vapor reports the conflict and keeps watching. Skipped checks count as reported, so an all-skipped list does not trigger this timeout.
 
 ## How the forge is read
 
@@ -170,7 +183,7 @@ The [local API](events.md#requests-from-web-pages) handles these routes on the s
 
 ### Register a watch
 
-Send `"merge": false` explicitly to watch. **Omitting `merge` requests a merge.** This sample uses a synthetic repository and session placeholder.
+Send `"merge": false` explicitly to watch. **Omitting `merge` requests a merge on a new landing.** On a running watch, `"merge": false` turns off future merge requests for all sessions. Omit both `merge` and `upgrade_merge` to keep its current mode. This sample uses a synthetic repository and session placeholder.
 
 ```json
 {

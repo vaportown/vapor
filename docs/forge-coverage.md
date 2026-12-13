@@ -51,6 +51,7 @@ GitLab applies the project's merge method. The Bitbucket Data Center request sen
 
 Copy the HTTPS link to the change. With GitHub you can also pass a number to `vapor land` from the repository. For `vapor prs track`, quote shorthand that contains `!` or begins with `~` so the shell passes it through.
 
+<!-- watch[land.watch] -->
 ```sh
 vapor land --no-merge "$CHANGE_URL"
 vapor prs track "$CHANGE_URL" --external

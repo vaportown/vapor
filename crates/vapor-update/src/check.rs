@@ -249,9 +249,42 @@ mod tests {
     }
 
     #[test]
+    fn every_ordinary_rollout_adds_exactly_one_bucket_per_percentage_point() {
+        let mut response = answer(SAMPLE);
+        let installed = v("0.7.8");
+        let mut offered = [false; 100];
+        for percent in 0..=100 {
+            response.rollout_percent = percent;
+            for (bucket, available) in offered.iter_mut().enumerate() {
+                let next = match decide(&installed, &response, bucket as u8) {
+                    Decision::Available {
+                        critical: false, ..
+                    } => true,
+                    Decision::Waiting { .. } => false,
+                    other => panic!("unexpected rollout outcome {other:?}"),
+                };
+                assert!(
+                    !*available || next,
+                    "bucket {bucket} lost its offer at {percent}%"
+                );
+                *available = next;
+            }
+            assert_eq!(
+                offered.iter().filter(|&&yes| yes).count(),
+                usize::from(percent)
+            );
+        }
+    }
+
+    #[test]
     fn the_rollout_bucket_is_stable_and_in_range() {
-        let salt = [7u8; 32];
-        assert_eq!(rollout_bucket(&salt), rollout_bucket(&salt));
+        // Independent SHA-256 vectors pin each seed's bucket across releases.
+        let ascending: [u8; 32] = std::array::from_fn(|i| i as u8);
+        assert_eq!(rollout_bucket(&[0; 32]), 0);
+        assert_eq!(rollout_bucket(&[7; 32]), 34);
+        assert_eq!(rollout_bucket(&[42; 32]), 31);
+        assert_eq!(rollout_bucket(&ascending), 54);
+        assert!((0..=255u8).all(|s| rollout_bucket(&[s; 32]) < 100));
         assert!((0..=255u8).all(|s| rollout_bucket(&[s]) < 100));
     }
 }

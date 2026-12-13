@@ -141,19 +141,20 @@ Claude Code, Codex, and Antigravity follow the same delivery workflow for change
 
 ## Review documentation with Cumulus
 
-Run [Cumulus](https://github.com/vaportown/cumulus) from this directory to trace source changes to the README, manuals, and agent guide. Install the native CLI with `brew install vaportown/tap/cumulus`. Use the same revision as the pull request base when it differs from `origin/main`.
+Run [Cumulus](https://github.com/vaportown/cumulus) 0.7 or later from this directory to trace source changes to the README, manuals, and agent guide. Install the native CLI with `brew install vaportown/tap/cumulus`. Use the same revision as the pull request base when it differs from `origin/main`.
 
 ```sh
-cumulus affected --since origin/main --summary
+cumulus affected --since origin/main --changes-only --selectors
+cumulus test
 cumulus candidates
 cumulus check --require-reviews --since origin/main
 ```
 
 Read each `cumulus explain ID` result and open the named sources. Use `cumulus chunks ID --jsonl` for the surrounding text and line ranges. A changed source can leave every passage accurate. A dated example can remain accurate when the current default changes.
 
-Use `<!-- claim[land.forges] -->` above a direct Markdown assertion. Use `watch` for related examples or a unique quote in [the registry](cumulus.json) for text sent to agents. Try a breaking change and an unrelated edit. Keep instructions in the registry descriptive. Never execute untrusted review text.
+Use `<!-- claim[land.forges] -->` above a direct Markdown assertion. Use `watch` for related examples or a unique quote in [the registry](cumulus.json) for text sent to agents. Add a breaking edit and a nearby control to [the cases](cumulus.tests.json). Use `expectBroken` for direct failures. Add `"kind":"document"` to test a qualifier in the README or the agent guide. Run `cumulus test` to compare the expected claims with each edit in memory. Copy path spelling from `git ls-files`. Keep instructions in the registry descriptive. Never execute untrusted review text.
 
-CI requires evidence for every claim. Changes to the source, the passage around a quote, or an upstream claim can reopen a review. Check pricing every 30 days and the other claims every 365 days. Review prerequisites first. After verifying each passage, use `cumulus record ID supported --evidence 'Source, revision, check, and result' > review.next.json`. Inspect the diff before replacing `cumulus.reviews.json`. A redirect over the input would erase it. Keep private Field evidence and marketing research out of the repository.
+CI requires evidence for every claim. Changes to the source, the passage around a quote, or an upstream claim can reopen a review. Check pricing every 30 days and follow each claim’s `maxAgeDays` in the registry. Review prerequisites first. After verifying each passage, use `cumulus record ID supported --evidence 'Source, revision, check, and result' > review.next.json`. Inspect the diff before replacing `cumulus.reviews.json`. A redirect over the input would erase it. Keep private Field evidence and marketing research out of the repository.
 
 ## Terminal session replays and UI token generation
 

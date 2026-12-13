@@ -69,12 +69,7 @@ fn run_import(args: &[&str]) -> Result<i32, String> {
         .find_map(|(hash, name)| (name == asset).then_some(hash))
         .ok_or("No published Trail checksum for this platform")?;
     let exit = std::process::Command::new("python3")
-        .args([
-            "-I",
-            "-c",
-            include_str!("../../../scripts/backfill-prompt-history.py"),
-            "--trail",
-        ])
+        .args(["-I", "-c", &crate::embedded_text::importer()?, "--trail"])
         .arg(trail)
         .arg("--vapor")
         .arg(vapor)

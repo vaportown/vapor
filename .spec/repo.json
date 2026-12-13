@@ -12,6 +12,12 @@
     ]
   },
   "exceptions": [
+    {"name": "account", "path": "cumulus.json", "reason": "Selectors match Rust identifiers, the Codex rate-limit method, and telemetry wire events byte for byte. Move these anchors with their producers. CI checks the claim prose separately."},
+    {"name": "task", "path": "cumulus.json", "reason": "The Field grant selector matches VAPOR_TASK_ID and the diagram check matches the name_task plugin action. Update them with the protocol names. CI checks the claim prose separately."},
+    {"name": "account", "path": "cumulus.tests.json", "reason": "The edit fixtures quote Rust identifiers and the Trail --account flag. Change the fixtures with the implementation."},
+    {"name": "task", "path": "cumulus.tests.json", "reason": "The diagram and dispatcher fixtures deliberately change the name_task wire action. Remove when the plugin contract changes."},
+    {"name": "account", "path": "docs/diagrams/architecture-*.svg", "reason": "The generated pool card has the stable data-card-id accounts. CI permits only this attribute and checks the labels separately."},
+    {"name": "task", "path": "docs/diagrams/architecture-*.svg", "reason": "The diagram quotes the name_task plugin action. Update with the wire protocol. CI rejects the retired term elsewhere in the generated labels."},
     {"name": "account", "path": "crates/**", "reason": "identifiers, wire names, and interface strings here are renamed in a later layer of the rename plan; remove this exception when that layer lands"},
     {"name": "task", "path": "crates/**", "reason": "identifiers, wire names, and interface strings here are renamed in a later layer of the rename plan; remove this exception when that layer lands"},
     {"name": "account", "path": "scripts/**", "reason": "identifiers, wire names, and interface strings here are renamed in a later layer of the rename plan; remove this exception when that layer lands"},

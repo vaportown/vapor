@@ -51,7 +51,11 @@ jobs:
       - name: Check names and citations against the pinned spec
         uses: vaportown/vapor-spec@4545ec6b1b192fe811a389765d75593b23bbc619 # main 2026-12-08
       - name: Install the verified Cumulus release
-        uses: vaportown/cumulus@d2958a3aeb61740d8a1495e13345d165a1285c2d # v0.3.0
+        uses: vaportown/cumulus@1326825dd00e09e6eb2b6c919ac9a562b6ace20b # v0.7.1
+      - name: Check claim prose and diagram labels apart from wire names
+        run: bash scripts/test-cumulus-language.sh
+      - name: Check which claims each source edit affects
+        run: cumulus test
       - name: Check passages affected by the integration commit
         run: cumulus check --require-reviews --summary
       - name: Replay a documentation move and a Field evidence limit change
@@ -66,13 +70,15 @@ jobs:
         run: |
           if [ "$EVENT" != "pull_request" ]; then
             for scope in code tla lean kani tamarin macos view shadow vocab client local_files; do echo "$scope=true" >> "$GITHUB_OUTPUT"; done
-            # The heavy model configurations run on pull requests that change
-            # their models and by hand (formal-tla-heavy), never on a push.
-            echo "tlaheavy=false" >> "$GITHUB_OUTPUT"
-            # A push to main builds no release archives; a tag does, in release.yml.
-            echo "release=false" >> "$GITHUB_OUTPUT"
-            echo "apple_sdk=false" >> "$GITHUB_OUTPUT"
-            echo "windows=false" >> "$GITHUB_OUTPUT"
+            {
+              # The heavy model configurations run on pull requests that change
+              # their models and by hand (formal-tla-heavy), never on a push.
+              echo "tlaheavy=false"
+              # A push to main builds no release archives; a tag does, in release.yml.
+              echo "release=false"
+              echo "apple_sdk=false"
+              echo "windows=false"
+            } >> "$GITHUB_OUTPUT"
             exit 0
           fi
           # The jobs check out GitHub's synthetic merge. A comparison with the
@@ -95,7 +101,12 @@ jobs:
           grep -Eq '^(Cargo\.(toml|lock)$|crates/vapor-files/|crates/vapor-os/(src/(object_dir|import_file)\.rs|Cargo.toml)$|\.github/workflows/ci\.yml$)' <<< "$DIFF" && echo "local_files=true" >> "$GITHUB_OUTPUT" || echo "local_files=false" >> "$GITHUB_OUTPUT"
           grep -Eq '^(Cargo\.(toml|lock)$|crates/vapor-(app-core/|(store|os)/Cargo\.toml$)|scripts/(check-apple-sqlite-abi\.py|package-app-core-xcframework\.sh)$|\.github/workflows/release-build\.yml$)' <<< "$DIFF" && echo "apple_sdk=true" >> "$GITHUB_OUTPUT" || echo "apple_sdk=false" >> "$GITHUB_OUTPUT"
           grep -Eq '^specs/((GroupChain|GroupRecovery|Removal|ClockSkew)[^/]*|check\.sh|tla2tools\.py)$' <<< "$DIFF" && echo "tlaheavy=true" >> "$GITHUB_OUTPUT" || echo "tlaheavy=false" >> "$GITHUB_OUTPUT"
-          grep -Evq '^docs/|^$' <<< "$DIFF" && echo "code=true" >> "$GITHUB_OUTPUT" || echo "code=false" >> "$GITHUB_OUTPUT"
+          # The Unix dispatch test runs the routing guide's hook and rules.
+          if grep -Evq '^docs/|^$' <<< "$DIFF" || grep -Fxq 'docs/programmable-routing.md' <<< "$DIFF"; then
+            echo "code=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "code=false" >> "$GITHUB_OUTPUT"
+          fi
           grep -Eq '^(specs/|crates/vapor-core/|crates/vapor-store/src/missions|crates/vapord/src/missions|crates/vapor-proto/src/missions|\.github/workflows/ci\.yml)' <<< "$DIFF" && echo "tla=true" >> "$GITHUB_OUTPUT" || echo "tla=false" >> "$GITHUB_OUTPUT"
           grep -Eq '^(proofs/|crates/vapor-(core|proto)/|Cargo\.(toml|lock)$|\.github/workflows/ci\.yml)' <<< "$DIFF" && echo "lean=true" >> "$GITHUB_OUTPUT" || echo "lean=false" >> "$GITHUB_OUTPUT"
           grep -Eq '^(crates/vapor-vt/|\.github/workflows/ci\.yml)' <<< "$DIFF" && echo "kani=true" >> "$GITHUB_OUTPUT" || echo "kani=false" >> "$GITHUB_OUTPUT"
@@ -108,7 +119,7 @@ jobs:
           # Every input of the release builds. This is the only copy of the list:
           # add a path here when release-build.yml starts to read it.
           RELEASE='^(crates/|Cargo\.(toml|lock)$|budgets\.json$'
-          RELEASE="$RELEASE"'|scripts/(install\.sh|stage-[^/]*\.sh|trail-release\.sha256|runtime-sizes\.py)$'
+          RELEASE="$RELEASE"'|scripts/(install\.sh|stage-[^/]*\.sh|trail-release\.sha256|backfill-prompt-history\.py|runtime-sizes\.py)$'
           RELEASE="$RELEASE"'|scripts/(check-(linux-gnu|apple-sqlite)-abi\.py|package-app-core-xcframework\.sh|test-release-archive\.py|test-install[^/]*\.py)$'
           RELEASE="$RELEASE"'|scripts/(test-install-containers\.sh|check-static-binary\.sh|check-static-perf\.sh|pull-image\.sh)$'
           RELEASE="$RELEASE"'|scripts/(test-runtime-footprint\.py|test-trail\.py|runtime-footprint-child\.c)$'
@@ -153,12 +164,18 @@ jobs:
         run: bash scripts/verify-repo.sh
       - name: Check the release manifest writer
         run: python3 -I scripts/test-release-manifest.py
+      - name: Check prompt import limits and retries
+        run: python3 -I scripts/test-prompt-history-limits.py
       - name: Enforce cargo-deny supply-chain policy
         uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
         with:
           command: check advisories licenses bans sources
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --exclude vapor-view-peers --exclude vapor-vocab --exclude vapor-client --all-targets -- -D warnings
+      - name: Install the verified Cumulus release for the Field replay
+        uses: vaportown/cumulus@1326825dd00e09e6eb2b6c919ac9a562b6ace20b # v0.7.1
+      - name: Exercise passage retrieval and Field permissions in memory
+        run: cargo run --locked -p vapor-search --example cumulus_field
       - name: Observe logind idle inhibition and process-death cleanup
         run: |
           cargo build --locked -p vapor-os --example qualify_keep_awake
