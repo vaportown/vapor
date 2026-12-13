@@ -388,14 +388,17 @@ impl Job<'_> {
             request: &prompt,
             response: &answer,
         };
-        let _preview;
         let result = match self.verify_context(&record, generation, prev).await {
             Ok(()) => {
-                _preview = self
-                    .state
+                self.state
                     .chapter_reads()
-                    .begin(&record, prev, &prompt, &answer);
-                self.call(&account, &route, generation, prev, quote, &input)
+                    .call_digest(
+                        &record,
+                        prev,
+                        (&prompt, &answer),
+                        self.reserve(&route, generation, prev, quote),
+                        || self.infer(&account, &route, &input),
+                    )
                     .await
             }
             Err(reason) => Err(reason),
@@ -474,19 +477,17 @@ impl Job<'_> {
         }
     }
 
-    async fn call(
+    async fn reserve(
         &self,
-        account: &AccountRecord,
         route: &ModelRoute,
         generation: u64,
         previous: u64,
         quote: CapacityQuote,
-        input: &Input<'_>,
-    ) -> Result<Attempt, &'static str> {
+    ) -> Result<Reserved, &'static str> {
         let db = self.db.clone();
         let effect = self.effect.clone();
         let m = route.model.clone();
-        match crate::blocking::run(move || {
+        crate::blocking::run(move || {
             db.reserve_digest(
                 &effect,
                 generation,
@@ -499,11 +500,15 @@ impl Job<'_> {
         .await
         .ok()
         .and_then(Result::ok)
-        .ok_or("budget")?
-        {
-            Reserved::Granted => {}
-            Reserved::Refused(reason) => return Err(reason),
-        }
+        .ok_or("budget")
+    }
+
+    async fn infer(
+        &self,
+        account: &AccountRecord,
+        route: &ModelRoute,
+        input: &Input<'_>,
+    ) -> Result<Attempt, &'static str> {
         let data = (
             input.turn,
             input.previous_chapter.to_owned(),

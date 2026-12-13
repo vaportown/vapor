@@ -368,14 +368,18 @@ impl TuiState {
         })
     }
 
-    /// Replace the entire private projection, including an empty or denied response.
-    pub fn apply_session_summaries(&mut self, read: &SummaryRead, next: Option<SessionSummaries>) {
+    /// Replace the private projection. A late reply cannot renew a preview's lifetime.
+    pub fn apply_session_summaries(
+        &mut self,
+        read: &SummaryRead,
+        next: Option<SessionSummaries>,
+    ) -> bool {
         if read.generation != self.summary_generation {
-            return;
+            return false;
         }
         let Some(next) = next.filter(|rows| read.query.accepts(rows)) else {
             self.clear_session_summaries();
-            return;
+            return false;
         };
         if self.summaries.as_ref().is_some_and(|old| {
             old.sessions.iter().any(|previous| {
@@ -394,6 +398,21 @@ impl TuiState {
                 self.drop_stale_summaries();
             } else {
                 self.present();
+            }
+        }
+        true
+    }
+
+    pub fn has_pending_turns(&self) -> bool {
+        self.summaries
+            .as_ref()
+            .is_some_and(|batch| batch.sessions.iter().any(|row| row.pending_turn.is_some()))
+    }
+
+    pub fn clear_pending_turns(&mut self) {
+        if let Some(batch) = self.summaries.as_mut() {
+            for row in &mut batch.sessions {
+                row.pending_turn = None;
             }
         }
     }

@@ -753,6 +753,13 @@ fn session_title(state: &TuiState, task: &vapor_proto::TaskRecord, slot: &str) -
         .unwrap_or_else(|| projected(state, &task.id, slot, &task.title))
 }
 
+fn live_activity(task: &vapor_proto::TaskRecord) -> &'static str {
+    use vapor_proto::LiveActivity;
+    LiveActivity::from_label(&task.headline)
+        .unwrap_or(LiveActivity::Working)
+        .label()
+}
+
 fn summary_text(row: &SessionSummary) -> Option<(&str, &str, bool)> {
     if let Some(pending) = &row.pending_turn {
         Some((&pending.request, &pending.response, true))
@@ -793,15 +800,16 @@ fn session_lines(state: &TuiState, height: u16) -> (Vec<SessionLine<'_>>, Option
         for row in &section.rows {
             let first = lines.len();
             lines.push(SessionLine::Title(row));
-            if let Some((_, turn, pending)) =
-                state.session_summary(&row.task).and_then(summary_text)
-            {
-                lines.push(SessionLine::Turn(row, turn, pending));
+            if let Some(summary) = state.session_summary(&row.task) {
+                if summary.source == "supplied_digests" {
+                    lines.push(SessionLine::Turn(row, &summary.latest_turn.summary, false));
+                }
+                if let Some(pending) = &summary.pending_turn {
+                    lines.push(SessionLine::Turn(row, &pending.response, true));
+                }
             }
-            if row.task.state == vapor_proto::TaskState::Working
-                && let Some(live) = vapor_proto::LiveActivity::from_label(&row.task.headline)
-            {
-                lines.push(SessionLine::Activity(row, live.label()));
+            if row.task.state == vapor_proto::TaskState::Working {
+                lines.push(SessionLine::Activity(row, live_activity(&row.task)));
             }
             if row.selected {
                 selected = Some(first);
@@ -864,6 +872,46 @@ pub(crate) fn visible_icons(state: &TuiState, screen: Rect) -> Vec<(u16, u16, &s
         .collect()
 }
 
+// Reserve space for both texts even when the first wraps beyond its share.
+fn summary_pair(
+    frame: &mut Frame,
+    state: &TuiState,
+    area: Rect,
+    chapter: &str,
+    turn: &str,
+    pending: bool,
+) {
+    let with_labels = area.height >= 4;
+    let gap = u16::from(area.height >= 6);
+    let chapter_line = summary_line(state, chapter, pending);
+    let first = if chapter_line.width() <= usize::from(area.width) {
+        (1 + gap + u16::from(with_labels)).min(area.height / 2)
+    } else {
+        area.height / 2
+    };
+    let [top, bottom] =
+        Layout::vertical([Constraint::Length(first), Constraint::Fill(1)]).areas(area);
+    let labels = match (pending, state.summary_phase) {
+        (true, None) => ["Request · Summarizing", "Response"],
+        (true, Some(_)) => ["Request", "Response"],
+        (false, _) => ["Chapter", "Latest turn"],
+    };
+    for (part, label, line) in [
+        (top, labels[0], chapter_line),
+        (bottom, labels[1], summary_line(state, turn, pending)),
+    ] {
+        let mut content = Text::default();
+        if gap > 0 {
+            content.push_line("");
+        }
+        if with_labels {
+            content.push_line(Line::styled(label, Style::default().fg(MUTED)));
+        }
+        content.push_line(line);
+        frame.render_widget(Paragraph::new(content).wrap(Wrap { trim: false }), part);
+    }
+}
+
 fn sessions(frame: &mut Frame, area: Rect, state: &TuiState) {
     let list_area = session_list_area(area, state.detail_open);
     if let Some(rect) = list_area {
@@ -916,7 +964,6 @@ fn sessions(frame: &mut Frame, area: Rect, state: &TuiState) {
         return;
     };
     let title = session_title(state, t, S::SESSION_DETAIL_HEADER_VISUAL);
-    let headline = projected(state, &t.id, S::SESSION_DETAIL_ATTENTION_CARD, &t.headline);
     let mut body = Text::from(vec![
         Line::styled(title, Style::default().add_modifier(Modifier::BOLD)),
         Line::styled(
@@ -925,14 +972,18 @@ fn sessions(frame: &mut Frame, area: Rect, state: &TuiState) {
         ),
         Line::default(),
     ]);
-    if t.state == vapor_proto::TaskState::Working
-        && vapor_proto::LiveActivity::from_label(&headline).is_some()
-    {
-        body.push_line(Line::styled(headline, Style::default().fg(ACCENT)));
+    if t.state == vapor_proto::TaskState::Working {
+        body.push_line(Line::styled(live_activity(t), Style::default().fg(ACCENT)));
     } else {
-        body.extend(Text::from(headline));
+        body.extend(Text::from(projected(
+            state,
+            &t.id,
+            S::SESSION_DETAIL_ATTENTION_CARD,
+            &t.headline,
+        )));
     }
-    let summary = state.session_summary(t).and_then(summary_text);
+    let row = state.session_summary(t);
+    let summary = row.and_then(summary_text);
     if summary.is_none() || slot(state, &t.id, S::SESSION_DETAIL_BODY_CARDS).is_some() {
         let fallback = if summary.is_none() { &t.prompt } else { "" };
         let content = projected(state, &t.id, S::SESSION_DETAIL_BODY_CARDS, fallback);
@@ -965,41 +1016,27 @@ fn sessions(frame: &mut Frame, area: Rect, state: &TuiState) {
     // spec[impl session.summary.generated+2]
     if let Some((chapter, turn, pending)) = summary {
         let header = (body.height() as u16).min(text.height.saturating_sub(4));
-        let available = text.height.saturating_sub(header);
-        let with_labels = available >= 4;
-        let gap = u16::from(available >= 6);
-        let chapter_line = summary_line(state, chapter, pending);
-        let first = if chapter_line.width() <= usize::from(text.width) {
-            (1 + gap + u16::from(with_labels)).min(available / 2)
-        } else {
-            available / 2
-        };
-        let [top, middle, bottom] = Layout::vertical([
-            Constraint::Length(header),
-            Constraint::Length(first),
-            Constraint::Fill(1),
-        ])
-        .areas(text);
+        let [top, rest] =
+            Layout::vertical([Constraint::Length(header), Constraint::Fill(1)]).areas(text);
         frame.render_widget(Paragraph::new(body).wrap(Wrap { trim: false }), top);
-        let labels = match (pending, state.summary_phase) {
-            (true, None) => ["Request · Summarizing", "Response"],
-            (true, Some(_)) => ["Request", "Response"],
-            (false, _) => ["Chapter", "Latest turn"],
+        let current = if let Some(confirmed) =
+            row.filter(|s| pending && s.source == "supplied_digests" && rest.height >= 8)
+        {
+            let [finished, current] =
+                Layout::vertical([Constraint::Fill(1), Constraint::Fill(1)]).areas(rest);
+            summary_pair(
+                frame,
+                state,
+                finished,
+                &confirmed.chapter.summary,
+                &confirmed.latest_turn.summary,
+                false,
+            );
+            current
+        } else {
+            rest
         };
-        for (area, label, line) in [
-            (middle, labels[0], chapter_line),
-            (bottom, labels[1], summary_line(state, turn, pending)),
-        ] {
-            let mut content = Text::default();
-            if gap > 0 {
-                content.push_line("");
-            }
-            if with_labels {
-                content.push_line(Line::styled(label, Style::default().fg(MUTED)));
-            }
-            content.push_line(line);
-            frame.render_widget(Paragraph::new(content).wrap(Wrap { trim: false }), area);
-        }
+        summary_pair(frame, state, current, chapter, turn, pending);
     } else {
         frame.render_widget(Paragraph::new(body).wrap(Wrap { trim: false }), text);
     }

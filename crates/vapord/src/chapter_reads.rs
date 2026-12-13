@@ -14,6 +14,7 @@ use std::{future::Future, sync::Mutex};
 use tokio::sync::{Semaphore, SemaphorePermit};
 use vapor_proto::chapters::PendingTurn;
 use vapor_search::history::DigestSource;
+use vapor_store::mission_effects::digest::Reserved;
 
 /// This checked preview lives only while its authorized inference is in flight.
 /// A caller must also verify the source revision and host binding on every read.
@@ -24,7 +25,7 @@ pub(super) struct Preview {
     pub turn: PendingTurn,
 }
 
-pub(crate) struct Inference<'a> {
+pub(super) struct Inference<'a> {
     registry: &'a ChapterReads,
     preview: Arc<Preview>,
 }
@@ -66,7 +67,30 @@ impl Default for ChapterReads {
 }
 
 impl ChapterReads {
-    pub(crate) fn begin(
+    /// Only a granted reservation may expose the original. The preview ends
+    /// before the caller releases the lease, records usage, or publishes.
+    pub(crate) async fn call_digest<T, F: Future<Output = Result<T, &'static str>>>(
+        &self,
+        source: &DigestSource,
+        previous: u64,
+        (request, response): (&str, &str),
+        reservation: impl Future<Output = Result<Reserved, &'static str>>,
+        infer: impl FnOnce() -> F,
+    ) -> Result<T, &'static str> {
+        // Match the digest provider's input ceiling. Never register a prefix
+        // that a later connection-value check could no longer recognize.
+        if request.len().saturating_add(response.len()) > 32 * 1024 {
+            return Err("unqualified");
+        }
+        match reservation.await? {
+            Reserved::Granted => {}
+            Reserved::Refused(reason) => return Err(reason),
+        }
+        let _preview = self.begin(source, previous, request, response);
+        infer().await
+    }
+
+    pub(super) fn begin(
         &self,
         source: &DigestSource,
         previous: u64,
@@ -80,8 +104,8 @@ impl ChapterReads {
             turn: PendingTurn {
                 turn: source.turn as u32,
                 exchange_id: source.exchange_id.clone(),
-                request: request.chars().take(2048).collect(),
-                response: response.chars().take(2048).collect(),
+                request: request.to_owned(),
+                response: response.to_owned(),
             },
         });
         self.previews
@@ -188,8 +212,91 @@ mod tests {
     };
     use tokio::sync::Notify;
 
+    #[tokio::test]
+    async fn preview_only_spans_granted_inference() {
+        let reads = ChapterReads::default();
+        let source = DigestSource {
+            session_id: "chosen".into(),
+            exchange_id: "exchange".into(),
+            source_revision: "revision".into(),
+            turn: 1,
+            previous_exchange_id: None,
+            member_exchange_ids: vec![],
+            started_at_secs: 0,
+            project: None,
+        };
+        for granted in [false, true] {
+            let reservation = Notify::new();
+            let provider = Notify::new();
+            let accounting = Notify::new();
+            let job = async {
+                let result = reads
+                    .call_digest(
+                        &source,
+                        0,
+                        ("request", "response"),
+                        async {
+                            reservation.notified().await;
+                            Ok(if granted {
+                                Reserved::Granted
+                            } else {
+                                Reserved::Refused("budget")
+                            })
+                        },
+                        || async {
+                            assert!(granted, "a refused reservation started inference");
+                            provider.notified().await;
+                            Ok(())
+                        },
+                    )
+                    .await;
+                accounting.notified().await;
+                result
+            };
+            tokio::pin!(job);
+            assert!(poll!(&mut job).is_pending());
+            assert!(reads.pending("chosen").is_none(), "waiting for reservation");
+            reservation.notify_one();
+            assert!(poll!(&mut job).is_pending());
+            assert_eq!(reads.pending("chosen").is_some(), granted);
+            if granted {
+                provider.notify_one();
+                assert!(poll!(&mut job).is_pending());
+            }
+            assert!(reads.pending("chosen").is_none(), "waiting for accounting");
+            accounting.notify_one();
+            assert_eq!(job.await, if granted { Ok(()) } else { Err("budget") });
+        }
+        {
+            let cancelled = reads.call_digest(
+                &source,
+                0,
+                ("request", "response"),
+                async { Ok(Reserved::Granted) },
+                std::future::pending::<Result<(), &'static str>>,
+            );
+            tokio::pin!(cancelled);
+            assert!(poll!(&mut cancelled).is_pending());
+            assert!(reads.pending("chosen").is_some());
+        }
+        assert!(reads.pending("chosen").is_none());
+        let oversized = "字".repeat(11_000);
+        assert_eq!(
+            reads
+                .call_digest(
+                    &source,
+                    0,
+                    (&oversized, "response"),
+                    async { panic!("oversized request reserved a helper") },
+                    || async { Ok(()) },
+                )
+                .await,
+            Err("unqualified")
+        );
+    }
+
     #[test]
-    fn pending_evidence_is_bounded_and_disappears_even_if_a_reader_keeps_a_reference() {
+    fn pending_evidence_disappears_even_if_a_reader_keeps_a_reference() {
         let reads = ChapterReads::default();
         let source = DigestSource {
             session_id: "chosen".into(),
@@ -204,7 +311,7 @@ mod tests {
         let first = reads.begin(&source, 1, "request", &"測".repeat(2100));
         assert!(reads.pending("other").is_none());
         let retained = reads.pending("chosen").unwrap();
-        assert_eq!(retained.turn.response.chars().count(), 2048);
+        assert_eq!(retained.turn.response.chars().count(), 2100);
         let second = reads.begin(&source, 1, "next", "done");
         drop(first);
         assert_eq!(reads.pending("chosen").unwrap().turn.request, "next");

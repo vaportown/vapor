@@ -5,17 +5,24 @@
 
 use crate::client::{DEFAULT_DAEMON_URL, VaporClient, local_history_home};
 use std::path::PathBuf;
-use std::sync::mpsc::{Receiver, TryRecvError, channel};
+use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::time::{Duration, Instant};
 use tokio::runtime::Handle;
 use vapor_proto::chapters::SessionSummaries;
 use vapor_tui::{TuiState, app::SummaryRead};
+
+const REFRESH: Duration = Duration::from_secs(20);
+// Two normal refresh intervals. Recording pauses network reads, but the
+// terminal keeps collecting replies before painting each frame.
+const PREVIEW: Duration = Duration::from_secs(4);
 
 #[derive(Default)]
 pub(crate) struct SummaryPanel {
     local: Option<(PathBuf, String)>,
     pending: Option<Receiver<Option<SessionSummaries>>>,
     last: Option<(SummaryRead, Instant)>,
+    preview_until: Option<Instant>,
+    retry_after: Option<Instant>,
 }
 
 impl SummaryPanel {
@@ -40,17 +47,10 @@ impl SummaryPanel {
             self.clear(state);
             return;
         };
-        if self.pending.is_some()
-            || self.last.as_ref().is_some_and(|(last, when)| {
-                last == &read && when.elapsed() < Duration::from_secs(20)
-            })
-        {
-            return;
-        }
-        let (tx, rx) = channel();
-        self.pending = Some(rx);
-        self.last = Some((read.clone(), Instant::now()));
         let home = home.clone();
+        let Some(tx) = self.request(&read, Instant::now()) else {
+            return;
+        };
         handle.spawn(async move {
             let rows = match VaporClient::new(DEFAULT_DAEMON_URL, None) {
                 Ok(local) => local.session_summaries(&read.query, &home).await.ok(),
@@ -60,10 +60,37 @@ impl SummaryPanel {
         });
     }
 
+    fn request(
+        &mut self,
+        read: &SummaryRead,
+        now: Instant,
+    ) -> Option<Sender<Option<SessionSummaries>>> {
+        if self.pending.is_some()
+            || self.retry_after.is_some_and(|retry| now < retry)
+            || self.last.as_ref().is_some_and(|(last, when)| {
+                last == read && now.saturating_duration_since(*when) < REFRESH
+            })
+        {
+            return None;
+        }
+        let (tx, rx) = channel();
+        self.pending = Some(rx);
+        self.last = Some((read.clone(), now));
+        Some(tx)
+    }
+
     pub(crate) fn collect(&mut self, state: &mut TuiState, allowed: bool) {
         if !allowed || !state.showing_sessions() {
             self.clear(state);
             return;
+        }
+        self.collect_at(state, Instant::now());
+    }
+
+    fn collect_at(&mut self, state: &mut TuiState, now: Instant) {
+        if self.preview_until.is_some_and(|until| now >= until) {
+            state.clear_pending_turns();
+            self.preview_until = None;
         }
         let Some(receiver) = &self.pending else {
             return;
@@ -74,22 +101,107 @@ impl SummaryPanel {
             Ok(update) => update,
         };
         self.pending = None;
-        let Some((read, _)) = &self.last else {
+        let Some((read, issued)) = &self.last else {
             return;
         };
-        // Only rows with a confirmed in-flight helper need the next UI refresh.
-        let active = next
-            .as_ref()
-            .is_some_and(|batch| batch.sessions.iter().any(|row| row.pending_turn.is_some()));
-        state.apply_session_summaries(read, next);
-        if active {
+        // Denial clears the private generation. Pace retries independently of it.
+        if next.is_none() {
+            self.retry_after = Some(now + REFRESH);
+        }
+        if !state.apply_session_summaries(read, next) {
+            return;
+        }
+        self.preview_until = None;
+        if state.has_pending_turns() {
+            let until = *issued + PREVIEW;
+            if now >= until {
+                state.clear_pending_turns();
+            } else {
+                self.preview_until = Some(until);
+            }
             self.last = None;
         }
     }
 
     fn clear(&mut self, state: &mut TuiState) {
         self.pending = None;
+        self.preview_until = None;
         self.last = None;
         state.clear_session_summaries();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture() -> (TuiState, SummaryRead) {
+        let mut state = TuiState::new(
+            Default::default(),
+            vapor_tui::GraphicsMode::UnicodeTruecolor,
+            "rex",
+            "local",
+        );
+        state.update_tasks(vec![
+            serde_json::from_value(serde_json::json!({
+                "id":"task", "title":"Review", "state":"working", "provider":"codex",
+                "host_id":"station", "session_id":"wrapper", "project":"App",
+                "prompt":"Review the sample.", "cwd":"/sample", "rex_session":"sample",
+                "headline":"Reading files", "created_at_secs":10, "updated_at_secs":20
+            }))
+            .unwrap(),
+        ]);
+        let read = state.summary_query("station", &["task".into()]).unwrap();
+        (state, read)
+    }
+
+    #[test]
+    fn denied_reads_wait_between_attempts_despite_clearing_the_private_generation() {
+        let (mut state, read) = fixture();
+        let mut panel = SummaryPanel::default();
+        let start = Instant::now();
+        panel.request(&read, start).unwrap().send(None).unwrap();
+        panel.collect_at(&mut state, start);
+        let retry = state.summary_query("station", &["task".into()]).unwrap();
+        assert!(read != retry);
+        assert!(
+            panel
+                .request(&retry, start + Duration::from_secs(2))
+                .is_none()
+        );
+        assert!(
+            panel
+                .request(&retry, start + Duration::from_secs(20))
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn previews_expire_from_issue_even_if_a_recording_pauses_refresh_or_delays_delivery() {
+        let preview: SessionSummaries = serde_json::from_value(serde_json::json!({
+            "host_id":"station", "sessions":[{
+                "task_id":"task", "session_id":"wrapper", "source":"supplied_digests",
+                "chapter":{"first_turn":1,"last_turn":1,"title":"App review","summary":"Reviewed layout."},
+                "latest_turn":{"turn":1,"exchange_id":"a","summary":"Layout fits."},
+                "pending_from":2, "pending_turn":{"turn":2,"exchange_id":"b","request":"Check images.","response":"Images fit."}
+            }]
+        })).unwrap();
+        for delivered in [1, 4, 6] {
+            let (mut state, read) = fixture();
+            let mut panel = SummaryPanel::default();
+            let start = Instant::now();
+            let at = |seconds| start + Duration::from_secs(seconds);
+            panel
+                .request(&read, start)
+                .unwrap()
+                .send(Some(preview.clone()))
+                .unwrap();
+            panel.collect_at(&mut state, at(delivered));
+            if delivered < 4 {
+                assert!(state.has_pending_turns());
+                panel.collect_at(&mut state, at(4));
+            }
+            assert!(!state.has_pending_turns());
+        }
     }
 }

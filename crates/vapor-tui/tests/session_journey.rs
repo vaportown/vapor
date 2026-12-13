@@ -270,7 +270,24 @@ fn find_session_then_recover_the_current_chapter_after_a_wrapper_change() {
     assert!(pending.contains("Try portrait."));
     assert!(pending.contains("Portrait preview fits."));
     assert!(pending.contains("Summarizing"));
-    assert!(!pending.contains("Width verified."));
+    assert_eq!(pending.matches("Width verified.").count(), 2);
+    assert!(pending.contains("Reading files"));
+    assert!(pending.contains("Check both screen sizes."));
+    assert!(pending.find("Check both screen sizes.") < pending.rfind("Width verified."));
+    assert!(pending.rfind("Width verified.") < pending.find("Try portrait."));
+    state.handle_key(KeyCode::Enter);
+    let mut compact = Terminal::new(TestBackend::new(54, 13)).unwrap();
+    compact.draw(|frame| ui::draw_frame(frame, &state)).unwrap();
+    let short = compact
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect::<String>();
+    assert!(short.contains("Try portrait."));
+    assert!(short.contains("Portrait preview fits."));
+    state.handle_key(KeyCode::Esc);
     rows.sessions[0].pending_turn = None;
     rows.sessions[0].pending_from = None;
     state.apply_session_summaries(&read, Some(rows.clone()));
@@ -340,6 +357,23 @@ fn find_session_then_recover_the_top_row_after_scrolling_past_a_live_session() {
     let first_activity = scrolled.find("Reading files").unwrap();
     assert!(first_title < first_activity, "{scrolled}");
     assert!(scrolled.contains(&state.selected_task().unwrap().title));
+}
+
+#[test]
+fn find_session_then_recover_unknown_working_headlines_do_not_become_activity() {
+    let mut state = TuiState::new(
+        Default::default(),
+        GraphicsMode::UnicodeTruecolor,
+        "rex",
+        "local",
+    );
+    let mut row = task("a", "Inspect the release", "working");
+    row.headline = "Private tool argument".into();
+    state.update_tasks(vec![row]);
+    state.handle_key(KeyCode::Char('1'));
+    let frame = checkpoint(&state, 110, "summary-legacy.svg");
+    assert!(!frame.contains("Private tool argument"));
+    assert!(frame.matches("Working").count() >= 3);
 }
 
 #[test]

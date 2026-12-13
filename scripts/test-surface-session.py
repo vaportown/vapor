@@ -30,6 +30,7 @@ def read_until(master, marker):
         assert left > 0, ('terminal did not show', marker, bytes(received[-120:]))
         if select.select([master], [], [], left)[0]:
             received.extend(os.read(master, 16384))
+            del received[:-65536]
 
 
 def own_terminal():
@@ -46,17 +47,20 @@ def exercise_terminal(root, env, cli, endpoint):
     try:
         read_until(master, b'ORIGINALTITLE')
         assert cli('tasks', 'rename', 'session-demo', 'Manual').returncode != 0
-        connection = http.client.HTTPConnection(endpoint.removeprefix('http://'), timeout=5)
-        try:
-            event = dict(type='session_status', session_id='demo-wrapper',
-                         activity='working', detail='Reading files')
-            connection.request('POST', '/v1/events/emit', json.dumps({'event': event}),
-                               {'Authorization': 'Bearer ' + env['VAPOR_AUTH_TOKEN'],
-                                'Content-Type': 'application/json'})
-            assert connection.getresponse().status == 204
-        finally:
-            connection.close()
-        read_until(master, b'Reading files')
+        # A terminal sends only changed cells. Moving from Working through
+        # Thinking changes every column before the Reading files update.
+        for label in ('Thinking', 'Reading files'):
+            connection = http.client.HTTPConnection(endpoint.removeprefix('http://'), timeout=5)
+            try:
+                event = dict(type='session_status', session_id='demo-wrapper',
+                             activity='working', detail=label)
+                connection.request('POST', '/v1/events/emit', json.dumps({'event': event}),
+                                   {'Authorization': 'Bearer ' + env['VAPOR_AUTH_TOKEN'],
+                                    'Content-Type': 'application/json'})
+                assert connection.getresponse().status == 204
+            finally:
+                connection.close()
+            read_until(master, label.encode())
         children = subprocess.run(['pgrep', '-P', str(terminal.pid)], capture_output=True, text=True, check=True)
         helpers = {int(pid) for pid in children.stdout.split()}
         assert helpers, 'live session helper exited before terminal closed'
@@ -82,7 +86,11 @@ def exercise_terminal(root, env, cli, endpoint):
         os.close(master)
         if terminal.poll() is None:
             terminal.terminate()
-            terminal.wait(timeout=6)
+            try:
+                terminal.wait(timeout=6)
+            except subprocess.TimeoutExpired:
+                terminal.kill()
+                terminal.wait(timeout=6)
 
 
 def scoped_summary_denial(root):

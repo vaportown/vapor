@@ -308,12 +308,15 @@ pub(super) async fn read(
     if query.completion_only {
         return completion::read(&state, query, &selected, dir).await;
     }
-    let reader = match verified(&state, &query, &selected, dir, false).await {
-        Ok((reader, _)) => reader,
+    let (reader, receipt) = match verified(&state, &query, &selected, dir, false).await {
+        Ok(result) => result,
         Err(reason) => return unavailable(reason),
     };
     if let Some(denied) = refusal(&state, &guard, &headers, peer) {
         return denied;
+    }
+    if !receipt.preview_current(&state) {
+        return unavailable("scope_changed");
     }
     let report = Report {
         state: "ready",
@@ -326,6 +329,7 @@ pub(super) async fn read(
     ([(header::CACHE_CONTROL, "no-store")], Json(report)).into_response()
 }
 
+#[derive(Clone)]
 struct BatchReceipt {
     binding: (ChapterBinding, String),
     last_revision: u64,
@@ -353,12 +357,18 @@ impl BatchReceipt {
         };
         rows.last().map_or(0, |turn| turn.revision) == self.last_revision
             && index.history_session_has_exclusions(host, sid).ok() == Some(self.exclusions)
-            && self.preview.as_ref().is_none_or(|prior| {
-                state
-                    .chapter_reads()
-                    .pending(sid)
-                    .is_some_and(|now| Arc::ptr_eq(prior, &now))
-            })
+            && self.preview_current(state)
+    }
+
+    /// Binding checks and other rows can finish after the inference. Recheck
+    /// the exact in-memory preview after the last await on each response path.
+    fn preview_current(&self, state: &DaemonState) -> bool {
+        self.preview.as_ref().is_none_or(|prior| {
+            state
+                .chapter_reads()
+                .pending(&self.binding.1)
+                .is_some_and(|now| Arc::ptr_eq(prior, &now))
+        })
     }
 }
 
@@ -473,10 +483,7 @@ async fn verified(
         }
     }
     if let Some(p) = &preview {
-        let mut turn = p.turn.clone();
-        if !redact(state, &mut turn.request).await || !redact(state, &mut turn.response).await {
-            return Err("withheld");
-        }
+        let turn = display_pending(state, &p.turn).await?;
         snapshot.key.push(SourceRevision {
             exchange_id: turn.exchange_id.clone(),
             expected_revision: p.revision.clone(),
@@ -488,15 +495,8 @@ async fn verified(
     if !verify(&bin, &selected.1, &snapshot.key).await {
         return Err("source_unavailable");
     }
-    if let Some(preview) = &preview {
+    if preview.is_some() {
         snapshot.key.pop();
-        if !state
-            .chapter_reads()
-            .pending(&selected.1)
-            .is_some_and(|p| Arc::ptr_eq(&p, preview))
-        {
-            return Err("scope_changed");
-        }
     }
     if !matches!(binding(state,query).await,Ok(Some(ref now)) if now==selected) {
         return Err("scope_changed");
@@ -518,6 +518,44 @@ async fn verified(
         preview,
     };
     Ok((reader, receipt))
+}
+
+fn displayable(row: &SessionSummary) -> bool {
+    // A replacement can expand a formerly valid field. Keep other requested
+    // rows available when one can no longer fit a client's chapter view.
+    let bounded = |text: &str, cap| !text.trim().is_empty() && text.chars().count() <= cap;
+    let chapter = &row.chapter;
+    let last = chapter.last_turn;
+    chapter.first_turn > 0
+        && chapter.first_turn <= last
+        && row.latest_turn.turn == last
+        && !row.latest_turn.exchange_id.is_empty()
+        && chapter
+            .title
+            .as_ref()
+            .is_none_or(|title| bounded(title, 96))
+        && bounded(&chapter.summary, 2048)
+        && bounded(&row.latest_turn.summary, 512)
+        && row.pending_from.is_none_or(|turn| {
+            turn > 0
+                && (last.checked_add(1) == Some(turn)
+                    || (row.source == "indexed_activity" && turn <= last))
+        })
+        && row.pending_turn.as_ref().is_none_or(|preview| {
+            !preview.exchange_id.is_empty() && row.pending_from == Some(preview.turn)
+        })
+}
+
+fn publish_rows(
+    state: &DaemonState,
+    ready: Vec<(SessionSummary, BatchReceipt)>,
+) -> Vec<SessionSummary> {
+    ready
+        .into_iter()
+        .filter_map(|(row, receipt)| {
+            (displayable(&row) && receipt.preview_current(state)).then_some(row)
+        })
+        .collect()
 }
 
 pub(super) async fn summaries(
@@ -560,26 +598,21 @@ pub(super) async fn summaries(
                     verified(state, &selected, &binding, dir, true).await.ok()?;
                 let chapter = reader.chapters.pop()?;
                 let latest_turn = reader.latest_turn?;
-                if chapter.last_turn != latest_turn.turn {
-                    return None;
-                }
-                Some((
-                    SessionSummary {
-                        task_id: selected.task_id,
-                        session_id: selected.session_id,
-                        source: reader.source,
-                        chapter: ChapterSummary {
-                            first_turn: chapter.first_turn,
-                            last_turn: chapter.last_turn,
-                            summary: chapter.summary,
-                            title: chapter.title,
-                        },
-                        latest_turn,
-                        pending_from: reader.pending_from,
-                        pending_turn: reader.pending_turn,
+                let row = SessionSummary {
+                    task_id: selected.task_id,
+                    session_id: selected.session_id,
+                    source: reader.source,
+                    chapter: ChapterSummary {
+                        first_turn: chapter.first_turn,
+                        last_turn: chapter.last_turn,
+                        summary: chapter.summary,
+                        title: chapter.title,
                     },
-                    receipt,
-                ))
+                    latest_turn,
+                    pending_from: reader.pending_from,
+                    pending_turn: reader.pending_turn,
+                };
+                Some((row, receipt))
             }
         })
         .buffer_unordered(2);
@@ -600,9 +633,7 @@ pub(super) async fn summaries(
             };
             ready
                 .into_iter()
-                .filter_map(|(row, receipt)| {
-                    receipt.current(&state, &index, &row.task_id).then_some(row)
-                })
+                .filter(|(row, receipt)| receipt.current(&state, &index, &row.task_id))
                 .collect()
         })
         .await
@@ -613,9 +644,24 @@ pub(super) async fn summaries(
     }
     let response = SessionSummaries {
         host_id: query.host_id.clone(),
-        sessions,
+        sessions: publish_rows(&state, sessions),
     };
     ([(header::CACHE_CONTROL, "no-store")], Json(response)).into_response()
+}
+
+async fn display_pending(
+    state: &DaemonState,
+    original: &PendingTurn,
+) -> Result<PendingTurn, &'static str> {
+    let mut turn = original.clone();
+    if !redact(state, &mut turn.request).await || !redact(state, &mut turn.response).await {
+        return Err("withheld");
+    }
+    // A protected value can cross the display boundary or gain characters
+    // during replacement. Limit both fields only after checking them in full.
+    turn.request = turn.request.chars().take(2048).collect();
+    turn.response = turn.response.chars().take(2048).collect();
+    Ok(turn)
 }
 
 async fn redact(state: &DaemonState, text: &mut String) -> bool {
@@ -642,6 +688,85 @@ mod tests {
     use vapor_core::RoutingPolicy;
     use vapor_proto::LeaseToken;
     use vapor_providers::mission_receipts::{self, Source};
+
+    #[test]
+    fn summary_batch_omits_only_rows_invalid_after_redaction() {
+        let baseline: SessionSummary = serde_json::from_value(json!({
+            "task_id":"a","source":"supplied_digests",
+            "chapter":{"first_turn":1,"last_turn":2,"title":"Review","summary":"Reviewed both sizes."},
+            "latest_turn":{"turn":2,"exchange_id":"b","summary":"Checked the layout."},
+            "pending_from":3
+        })).unwrap();
+        assert!(displayable(&baseline));
+        let mut old = baseline.clone();
+        old.pending_from = Some(2);
+        assert!(!displayable(&old));
+        old.source = "indexed_activity".into();
+        assert!(displayable(&old));
+        old.pending_from = Some(4);
+        assert!(!displayable(&old));
+        for (kind, limit) in [("title", 96), ("chapter", 2048), ("turn", 512)] {
+            let mut row = baseline.clone();
+            let field = |row: &mut SessionSummary, value| match kind {
+                "title" => row.chapter.title = Some(value),
+                "chapter" => row.chapter.summary = value,
+                _ => row.latest_turn.summary = value,
+            };
+            field(&mut row, "字".repeat(limit));
+            assert!(displayable(&row));
+            field(&mut row, "字".repeat(limit + 1));
+            assert_eq!(
+                [&row, &baseline]
+                    .into_iter()
+                    .filter(|r| displayable(r))
+                    .count(),
+                1
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn preview_rechecks_registered_values_before_shortening_both_fields() {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        let state = DaemonState::new(RoutingPolicy::default(), None, None);
+        state.set_local_token("fixture".into());
+        state.set_connections(true);
+        let record = history::DigestSource {
+            session_id: "chosen".into(),
+            exchange_id: "exchange".into(),
+            source_revision: "revision".into(),
+            turn: 1,
+            previous_exchange_id: None,
+            member_exchange_ids: vec![],
+            started_at_secs: 0,
+            project: None,
+        };
+        let value = "fixture-value";
+        let request = format!("{}{value}", "字 ".repeat(1021));
+        let response = format!("{}{value}", "字 ".repeat(1017));
+        let _guard = state.chapter_reads().begin(&record, 0, &request, &response);
+        let registration = json!({
+            "name": "forge", "kind": "bearer", "hosts": ["api.example.com"],
+            "about": "Synthetic fixture", "value_b64": STANDARD.encode(value)
+        });
+        let status = crate::http::router(state.clone())
+            .oneshot(
+                Request::post("/v2/connections/add")
+                    .header("authorization", "Bearer fixture")
+                    .header("content-type", "application/json")
+                    .body(Body::from(registration.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .status();
+        assert!(status.is_success(), "{status}");
+        let pending = state.chapter_reads().pending("chosen").unwrap();
+        let row = display_pending(&state, &pending.turn).await.unwrap();
+        assert!(!row.request.contains("fixt"));
+        assert!(row.request.ends_with("[conne"));
+        assert_eq!(row.response.chars().count(), 2048);
+    }
 
     // spec[verify session.title.not-redundant]
     #[test]
@@ -848,11 +973,24 @@ mod tests {
             preview: state.chapter_reads().pending(&sid),
         };
         assert!(proof.current(&state, &index, "focus"));
+        // Inference can finish while a slower row checks its binding or lane.
+        let mut delayed: SessionSummary = serde_json::from_value(json!({
+            "task_id":"focus","session_id":"pane","source":"indexed_activity",
+            "chapter":{"first_turn":1,"last_turn":1,"summary":"Sample review."},
+            "latest_turn":{"turn":1,"exchange_id":"exchange","summary":"Reviewed."},
+            "pending_from":1
+        }))
+        .unwrap();
+        delayed.pending_turn = proof.preview.as_ref().map(|p| p.turn.clone());
+        let rows = vec![(delayed, proof.clone())];
+        assert_eq!(publish_rows(&state, rows.clone()).len(), 1);
         drop(preview);
+        assert!(publish_rows(&state, rows.clone()).is_empty());
         assert!(!proof.current(&state, &index, "focus"));
         let _another = state
             .chapter_reads()
             .begin(&source, 0, "request", "response");
+        assert!(publish_rows(&state, rows).is_empty());
         assert!(!proof.current(&state, &index, "focus"));
         proof.preview = state.chapter_reads().pending(&sid);
         assert!(proof.current(&state, &index, "focus"));
