@@ -21,6 +21,7 @@ use vapor_search::{
 pub(crate) mod chapter_reads;
 #[path = "chapter_history.rs"]
 mod chapters;
+pub(crate) use chapters::{MissionCompletion, mission_completion};
 #[path = "summary_policy.rs"]
 pub(crate) mod summary_policy;
 

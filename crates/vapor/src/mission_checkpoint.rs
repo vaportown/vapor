@@ -158,6 +158,11 @@ pub(crate) async fn field(resource: &str, request: Value) -> Result<Vec<u8>, Str
     private_bytes(&client, &run, resource, json!({"request": request})).await
 }
 
+pub(crate) fn reminder_submitted(run: &str) -> std::io::Result<()> {
+    let home = home().map_err(std::io::Error::other)?;
+    mission_receipts::checkpoint_reminder_submitted(&home, run)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
