@@ -4881,7 +4881,27 @@ async fn a_lost_session_needs_a_pane_or_an_attached_wrapper_to_resume() {
             let (status, _) = http_request(addr, "POST", &path, None).await;
             assert_eq!(status, 502);
             assert_eq!(state.list_tasks().len(), 2);
-            assert_eq!(state.get_task(&original.id), Some(retained));
+            // Dispatch can finish the original icon while the lookup is pending.
+            // Allow only that first publication, computed from the original id.
+            // Every other field, including any earlier icon, must be unchanged.
+            let current = state.get_task(&original.id).unwrap();
+            let mut expected = retained;
+            if !expected.facets.contains_key("session-art")
+                && current.facets.contains_key("session-art")
+            {
+                let icon =
+                    vapor_app_core::generate_procedural_icon_png(&original.id, None, 128).unwrap();
+                expected.facets.insert(
+                    "session-art".into(),
+                    serde_json::json!({
+                        "generator": "procedural",
+                        "icon_sha256": icon.sha256,
+                        "fallback_glyph": icon.fallback_glyph,
+                        "accent_hex": icon.accent_hex,
+                    }),
+                );
+            }
+            assert_eq!(current, expected);
             mock.inner.lock().unwrap().resume_lookup_unavailable = false;
         } else {
             assert_eq!(pending.state, TaskState::Failed);
