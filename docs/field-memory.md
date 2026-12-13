@@ -154,6 +154,10 @@ Expect one row for `claim/first-exercise#r1`. Both records mention Linux. Only t
 
 `text` matches a literal substring, ignoring case, in an observation, a claim’s proposition or statement, or a withdrawal reason. Both filters are optional. The time filters for a [historical read](#read-an-assertion-as-of-a-particular-revision) work here too.
 
-You can give the host up to 16 pins. It examines two positions per page, including pins that have no visible match. If you receive `next_offset`, set `offset` to that value and repeat the request even if this page was empty. Add `--markdown` after `--stdin` to print the source text with exact references. The lookup stays on the host and creates no separate search index.
+You can give the host up to 16 pins. In pin order, the host examines two positions per page, including pins that have no visible match. If you receive `next_offset`, set `offset` to that value and repeat the request even if this page was empty. Add `--markdown` after `--stdin` to print the source text with exact references. The lookup stays on the host and creates no separate search index.
+
+Add `"order": "relevance"` and a nonempty `text` to rank matching evidence across the supplied pins. A whole-field literal match comes first, followed by the number of nonoverlapping matches in the record’s visible text. Matching ignores letter case. Equal-strength records keep their original pin order. For a claim, the host examines its proposition and statement. The default order remains `pins`.
+
+Ranked pages return up to two records. Each request checks at most sixteen exact pins and their current source grants, lineage, protected text, and expiry. Only those admitted records can affect the order. Continue using the supplied offset with the same query. Each page is a fresh read, so withdrawals between requests can move a record into an earlier page. Restart at offset zero for an updated first page. The continuation depends only on the number of supplied pins and can lead to an empty page.
 
 For a sample of many lookups, see [how to grade retrievals](field-retrieval-grades.md).
