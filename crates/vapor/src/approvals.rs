@@ -37,6 +37,7 @@ use vapor_store::local_health::ReviewCause;
 use vapor_vt::{ApprovalKind, ApprovalRequest, FolderStep};
 
 use crate::autopilot::{Pace, TermModes};
+use crate::session_approval::{Policy, SessionApproval};
 
 /// What Vapor does with a request for permission.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -377,7 +378,15 @@ struct Pending {
     acted_on: Option<ApprovalRequest>,
     last_sent: Option<Instant>,
     moves: u32,
+    judging: Option<std::sync::Arc<()>>,
     confirmation: Confirmation,
+}
+
+/// The client cleared a menu without showing work or a fresh prompt.
+#[derive(Debug)]
+struct ClearedRequest {
+    request: ApprovalRequest,
+    needs_person: bool,
 }
 
 /// A clipped frame or a different set of choices cannot prove that the
@@ -486,12 +495,12 @@ pub fn checked_out_branch(folder: &Path) -> Option<String> {
 #[derive(Debug)]
 pub struct Approver {
     mode: ApprovalMode,
+    session_enabled: bool,
     pace: Pace,
     session_id: SessionId,
     seq: u64,
     current: Option<Pending>,
-    /// An unresolved menu hidden by a blank frame.
-    cleared: Option<ApprovalRequest>,
+    cleared: Option<ClearedRequest>,
     /// How long a judge may take before the request is left to the person.
     judge_deadline: Duration,
     /// Layer 0 deterministic fast-allow for benign workspace operations (< 1 ms).
@@ -505,6 +514,7 @@ impl Approver {
     pub fn new(mode: ApprovalMode, session_id: SessionId, pace: Pace) -> Self {
         Self {
             mode,
+            session_enabled: true,
             pace,
             session_id,
             seq: 0,
@@ -553,6 +563,42 @@ impl Approver {
         self.mode
     }
 
+    /// Apply the person's current master switch without widening the launch policy.
+    /// A judge can finish after the switch has gone off and on again. Leave that
+    /// particular prompt with the person and preserve evidence of any earlier Enter.
+    pub(crate) fn apply_session_policy(
+        &mut self,
+        enabled: bool,
+        interrupted: bool,
+        now_secs: u64,
+    ) -> Option<ApprovalRecord> {
+        self.session_enabled = enabled;
+        if !interrupted {
+            return None;
+        }
+        if let Some(cleared) = self.cleared.as_mut() {
+            cleared.needs_person = true;
+        }
+        self.leave_to_person(
+            ReviewCause::Disabled,
+            "Vapor Approve was switched off for this session.",
+            now_secs,
+        )
+    }
+
+    /// The worker holds only a weak reference. Replacing the request, handing
+    /// it to the person or settling it retires the lookup without waiting.
+    pub(crate) fn watch_judgment(&mut self, id: &str) -> Option<impl Fn() -> bool + use<>> {
+        let pending = self.current.as_mut()?;
+        if pending.phase != Phase::Judging || pending.record.approval_id != id {
+            return None;
+        }
+        let started = pending.first_seen;
+        let deadline = self.judge_deadline;
+        let watch = std::sync::Arc::downgrade(pending.judging.insert(std::sync::Arc::new(())));
+        Some(move || watch.upgrade().is_some() && started.elapsed() < deadline)
+    }
+
     fn leave_to_person(
         &mut self,
         cause: ReviewCause,
@@ -563,6 +609,7 @@ impl Approver {
         if !matches!(pending.phase, Phase::Judging | Phase::Approving) {
             return None;
         }
+        pending.judging = None;
         pending.phase = Phase::Escalated;
         pending.confirmation = Confirmation::NotOffered;
         pending.cause = Some(cause);
@@ -579,7 +626,7 @@ impl Approver {
     /// reported as waiting on the person until Vapor has left it to them.
     #[must_use]
     pub const fn handles_requests(&self) -> bool {
-        !matches!(self.mode, ApprovalMode::Off)
+        self.session_enabled && !matches!(self.mode, ApprovalMode::Off)
     }
 
     /// Whether Vapor is still dealing with the request on screen itself. While it is, the
@@ -809,10 +856,12 @@ impl Approver {
                 if reading.is_none()
                     && !at_prompt
                     && (done.request.unclear.is_none() || self.cleared.is_none())
-                    && (!matches!(done.phase, Phase::Judging | Phase::Approving)
-                        || done.confirmation != Confirmation::NotOffered)
                 {
-                    self.cleared = Some(done.request);
+                    self.cleared = Some(ClearedRequest {
+                        request: done.request,
+                        needs_person: !matches!(done.phase, Phase::Judging | Phase::Approving)
+                            || done.confirmation != Confirmation::NotOffered,
+                    });
                 }
                 step.records.push(settled(
                     done.record,
@@ -888,6 +937,7 @@ impl Approver {
                 Phase::PersonTook(_) => ReviewCause::PersonTookOver,
                 _ => ReviewCause::DeliveryFailed,
             });
+            pending.judging = None;
             pending.phase = if matches!(pending.phase, Phase::PersonTook(_)) {
                 Phase::EscalatedAfterInput
             } else {
@@ -983,6 +1033,21 @@ impl Approver {
         step
     }
 
+    pub(crate) fn judged_for_session(
+        &mut self,
+        control: &SessionApproval,
+        policy: Policy,
+        approval_id: &str,
+        result: Result<(Verdict, ApprovalJudge), String>,
+        now_secs: u64,
+    ) -> Option<ApprovalRecord> {
+        // The switch can change after the loop takes its snapshot. Commit the
+        // verdict under the same read lock as the revision check.
+        control
+            .if_current(policy, || self.judged(approval_id, result, now_secs))
+            .flatten()
+    }
+
     /// A judge's verdict, or its failure, for `approval_id`. Returns the record to report.
     pub fn judged(
         &mut self,
@@ -1014,6 +1079,7 @@ impl Approver {
                 now_secs,
             );
         }
+        pending.judging = None;
         let mut record = pending.record.clone();
         match result {
             Ok((verdict, judge)) => {
@@ -1104,13 +1170,17 @@ impl Approver {
                     hard_floor_with(kind, text, &floor_facts)
                 }
             });
+        let mode = if self.session_enabled {
+            self.mode
+        } else {
+            ApprovalMode::Off
+        };
         // A clipped reading cannot consume a hidden menu. Wait for a full reading.
         let held = request.unclear.is_none()
-            && self
-                .cleared
-                .take()
-                .is_some_and(|cleared| !shows_new_action(&cleared, request));
-        let (phase, judge, cause) = match (self.mode, floor) {
+            && self.cleared.take().is_some_and(|cleared| {
+                cleared.needs_person && !shows_new_action(&cleared.request, request)
+            });
+        let (phase, judge, cause) = match (mode, floor) {
             _ if facts.private_mailbox => {
                 record.rationale =
                     Some("This pass received a private answer. You decide in the terminal.".into());
@@ -1190,6 +1260,7 @@ impl Approver {
                 acted_on: None,
                 last_sent: None,
                 moves: 0,
+                judging: None,
                 confirmation: Confirmation::NotOffered,
             },
             judge,
@@ -1208,6 +1279,7 @@ impl Pending {
             Phase::Approving => "You took over before Vapor submitted the approved choice.",
             _ => return,
         };
+        self.judging = None;
         self.confirmation = Confirmation::NotOffered;
         self.record.rationale = Some(why.into());
         self.cause = Some(ReviewCause::PersonTookOver);
@@ -1303,6 +1375,36 @@ mod tests {
                     .unwrap()
                     .contains(marker)
             );
+        }
+    }
+
+    #[test]
+    fn a_private_mailbox_pass_keeps_its_limits_after_session_approval_is_reenabled() {
+        for mode in [ApprovalMode::Auto, ApprovalMode::Review, ApprovalMode::Off] {
+            for fast in [false, true] {
+                let mut rig = Rig::new(mode);
+                rig.approver = rig.approver.with_fast_allow(fast);
+                rig.facts.private_mailbox = true;
+                let marker = "private-reply-marker";
+                rig.facts.task = Some(marker.into());
+                rig.approver.apply_session_policy(false, true, 1_000);
+                let disabled = rig.at(0, Some(&request("echo private-reply-marker", 0)), None);
+                assert!(disabled.judge.is_none() && disabled.keys.is_none());
+                let private_reason = &disabled.records.last().unwrap().rationale;
+                rig.approver.apply_session_policy(true, false, 1_001);
+                let mut safe = request("cargo test -p vapor-vt", 0);
+                safe.reason = Some(marker.into());
+                let enabled = rig.at(1_000, Some(&safe), None);
+                assert!(enabled.judge.is_none() && enabled.keys.is_none());
+                let settled = enabled.records.last().unwrap();
+                assert_eq!(settled.state, ApprovalState::Escalated);
+                assert_eq!(&settled.rationale, private_reason);
+                assert!(settled.client_reason.is_none());
+                assert!(rig.at(1_500, Some(&safe), None).keys.is_none());
+                for records in [disabled.records, enabled.records] {
+                    assert!(!serde_json::to_string(&records).unwrap().contains(marker));
+                }
+            }
         }
     }
 
@@ -1563,6 +1665,150 @@ mod tests {
         assert!(rig.approver.judged(id, verdict, 1_001).is_none());
     }
 
+    #[test]
+    fn a_queued_judge_only_belongs_to_one_live_request() {
+        // spec[verify approval-request.reread]
+        for change in ["replace", "clear", "person", "choices", "exit", "verdict"] {
+            let mut rig = Rig::new(ApprovalMode::Auto);
+            let mut r = request("echo first", 0);
+            let id = rig.at(0, Some(&r), None).judge.unwrap().0;
+            assert!(rig.approver.watch_judgment("another").is_none());
+            let pending = rig.approver.watch_judgment(&id).unwrap();
+            assert!(pending());
+            match change {
+                "replace" => {
+                    assert!(
+                        rig.at(20, Some(&request("echo next", 0)), None)
+                            .judge
+                            .is_some()
+                    );
+                }
+                "clear" => {
+                    rig.at(20, None, None);
+                    assert!(rig.at(40, Some(&r), None).judge.is_some());
+                }
+                "person" => {
+                    rig.at(20, Some(&r), Some(0));
+                }
+                "choices" => {
+                    r.choice_count += 1;
+                    rig.at(20, Some(&r), None);
+                }
+                "exit" => {
+                    rig.approver.client_exited(1_000, LastScreen::Unread);
+                }
+                _ => approve(&mut rig, &id),
+            }
+            assert!(!pending(), "{change}");
+        }
+    }
+
+    #[test]
+    fn turning_off_during_judgment_keeps_the_question_with_the_person_after_reenable() {
+        let mut rig = Rig::new(ApprovalMode::Auto);
+        let first = request("echo first", 0);
+        let id = rig.at(0, Some(&first), None).judge.unwrap().0;
+        let pending = rig.approver.watch_judgment(&id).unwrap();
+        assert!(pending());
+        let record = rig
+            .approver
+            .apply_session_policy(false, true, 1001)
+            .unwrap();
+        assert_eq!(record.state, ApprovalState::Escalated);
+        assert!(!pending());
+        assert_eq!(rig.approver.review_cause(&id), Some(ReviewCause::Disabled));
+        assert!(rig.approver.waiting_on_person().is_some());
+        rig.approver.apply_session_policy(true, false, 1002);
+        let late = rig.approver.judged(
+            &id,
+            Ok((
+                Verdict::Approve {
+                    rationale: "checked".into(),
+                },
+                judge(),
+            )),
+            1003,
+        );
+        assert!(late.is_none());
+        assert!(!pending());
+        assert_eq!(rig.approver.review_cause(&id), Some(ReviewCause::Disabled));
+        assert!(rig.at(4000, Some(&first), None).keys.is_none());
+        assert!(
+            rig.at(4100, Some(&request("echo second", 0)), None)
+                .judge
+                .is_some()
+        );
+        assert_eq!(rig.approver.review_cause(&id), None);
+    }
+
+    #[test]
+    fn a_verdict_from_before_a_session_switch_cannot_set_the_review_cause() {
+        // spec[verify approval-request.reread]
+        for reenable in [false, true] {
+            for result in [
+                Err("late error".into()),
+                Ok((
+                    Verdict::Escalate {
+                        rationale: "late advice".into(),
+                    },
+                    judge(),
+                )),
+                Ok((
+                    Verdict::Approve {
+                        rationale: "late approval".into(),
+                    },
+                    judge(),
+                )),
+            ] {
+                let control = SessionApproval::new(true);
+                let mut rig = Rig::new(ApprovalMode::Auto);
+                let question = request("echo first", 0);
+                let id = rig.at(0, Some(&question), None).judge.unwrap().0;
+                let policy = control.current();
+                control.set_enabled(false);
+                if reenable {
+                    control.set_enabled(true);
+                }
+                let late = rig
+                    .approver
+                    .judged_for_session(&control, policy, &id, result, 1001);
+                assert!(late.is_none());
+                assert_eq!(rig.approver.review_cause(&id), None);
+                let record = rig
+                    .approver
+                    .apply_session_policy(reenable, true, 1002)
+                    .unwrap();
+                assert_eq!(rig.approver.review_cause(&id), Some(ReviewCause::Disabled));
+                assert_eq!(record.approval_id, id);
+                assert!(record.judge.is_none());
+                assert!(rig.at(1200, Some(&question), None).keys.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn enabled_session_never_widens_an_explicit_review_or_off_policy() {
+        for mode in [ApprovalMode::Off, ApprovalMode::Review] {
+            let mut rig = Rig::new(mode);
+            rig.approver.apply_session_policy(false, true, 1001);
+            rig.approver.apply_session_policy(true, false, 1002);
+            let question = request("echo first", 0);
+            let observed = rig.at(0, Some(&question), None);
+            if let Some((id, _)) = observed.judge {
+                let verdict = Verdict::Approve {
+                    rationale: "checked".into(),
+                };
+                assert!(
+                    rig.approver
+                        .judged(&id, Ok((verdict, judge())), 1003)
+                        .is_some()
+                );
+            }
+            assert!(rig.at(1200, Some(&question), None).keys.is_none());
+            assert!(rig.approver.waiting_on_person().is_some());
+        }
+    }
+
     /// A rig whose request the judge approved, with the request on screen.
     fn approved_rig() -> (Rig, ApprovalRequest) {
         let mut rig = Rig::new(ApprovalMode::Auto);
@@ -1585,21 +1831,31 @@ mod tests {
     }
 
     #[test]
-    fn a_blank_redraw_cannot_reset_an_uncertain_enter() {
+    fn a_blank_redraw_cannot_authorize_an_uncertain_or_interrupted_answer() {
         // spec[verify approval-request.reread]
-        let (mut rig, r) = approved_rig();
-        assert!(rig.unwritten_at(400, Some(&r), None).keys.is_some());
-        assert_eq!(
-            rig.at(420, None, None).records[0].state,
-            ApprovalState::Withdrawn
-        );
-        let back = rig.at(440, Some(&r), None);
-        assert!(back.judge.is_none() && back.keys.is_none());
-        assert_eq!(back.records.last().unwrap().state, ApprovalState::Escalated);
-        rig.prompt = true;
-        rig.at(460, None, None);
-        rig.prompt = false;
-        assert!(rig.at(480, Some(&r), None).judge.is_some());
+        for interrupted in [false, true] {
+            let (mut rig, r) = approved_rig();
+            if interrupted {
+                rig.approver.apply_session_policy(false, true, 1_000);
+                rig.approver.apply_session_policy(true, false, 1_000);
+            } else {
+                assert_eq!(rig.unwritten_at(400, Some(&r), None).keys, Some(&b"\r"[..]));
+            }
+            for ms in [420, 700] {
+                let gone = rig.at(ms, None, None);
+                assert_eq!(gone.records[0].state, ApprovalState::Withdrawn);
+                assert!(rig.at(ms + 10, None, None).records.is_empty());
+                let back = rig.at(ms + 20, Some(&r), None);
+                assert!(back.judge.is_none() && back.keys.is_none());
+                assert_eq!(back.records.last().unwrap().state, ApprovalState::Escalated);
+                assert!(rig.approver.waiting_on_person().is_some());
+                assert!(rig.at(ms + 50, Some(&r), None).keys.is_none());
+            }
+            rig.prompt = true;
+            rig.at(900, None, None);
+            rig.prompt = false;
+            assert!(rig.at(1_000, Some(&r), None).judge.is_some());
+        }
     }
 
     #[test]
@@ -1645,6 +1901,22 @@ mod tests {
             .client_exited(1_001, LastScreen::Prompt)
             .unwrap();
         assert_eq!(done.state, ApprovalState::Approved);
+    }
+
+    #[test]
+    fn a_blank_redraw_across_an_off_on_cycle_leaves_the_request_to_the_person() {
+        // spec[verify approval-request.left-needs-you]
+        let mut rig = Rig::new(ApprovalMode::Auto);
+        let r = request("cargo test", 0);
+        assert!(rig.at(0, Some(&r), None).judge.is_some());
+        rig.at(100, None, None);
+        rig.approver.apply_session_policy(false, true, 1_000);
+        rig.approver.apply_session_policy(true, false, 1_000);
+        let back = rig.at(200, Some(&r), None);
+        assert!(back.judge.is_none() && back.keys.is_none());
+        assert_eq!(back.records.last().unwrap().state, ApprovalState::Escalated);
+        let other = request("cargo build", 0);
+        assert!(rig.at(300, Some(&other), None).judge.is_some());
     }
 
     #[test]
@@ -1740,7 +2012,7 @@ mod tests {
     }
 
     #[test]
-    fn a_deferred_approval_never_follows_a_different_request() {
+    fn a_deferred_approval_never_follows_a_different_request_or_a_policy_change() {
         // spec[verify approval-request.reread]
         let (mut rig, r) = approved_rig();
         rig.unwritten_at(400, Some(&r), None);
@@ -1750,6 +2022,13 @@ mod tests {
         assert!(replaced.keys.is_none());
         assert_eq!(replaced.records[0].state, ApprovalState::Withdrawn);
         assert!(replaced.judge.is_some());
+        let (mut rig, r) = approved_rig();
+        rig.unwritten_at(400, Some(&r), None);
+        rig.approver.key_deferred_for_output();
+        rig.approver
+            .apply_session_policy(false, true, 1_001)
+            .unwrap();
+        assert!(rig.at(420, Some(&r), None).keys.is_none());
     }
 
     #[test]
@@ -2357,12 +2636,19 @@ mod tests {
 
     #[test]
     fn local_review_reasons_follow_one_request_without_reading_the_explanation() {
+        let control = SessionApproval::new(true);
         let mut rig = Rig::new(ApprovalMode::Auto);
         let r = request("cargo test", 0);
         let first = rig.at(0, Some(&r), None).judge.unwrap().0;
         let text = "The client did not take Vapor's answer.".to_owned();
         rig.approver
-            .judged(&first, Err(text.clone()), 1_001)
+            .judged_for_session(
+                &control,
+                control.current(),
+                &first,
+                Err(text.clone()),
+                1_001,
+            )
             .unwrap();
         assert_eq!(
             rig.approver.review_cause(&first),

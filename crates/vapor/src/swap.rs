@@ -52,6 +52,7 @@ use crate::autopilot::{
     InboxAction, Observed, Pace, Status, StatusTracker, TermModes,
 };
 use crate::host_tty::{self, RawModeGuard, TermSize};
+use crate::session_approval::{Policy as SessionPolicy, SessionApproval};
 use crate::title::TitleWatch;
 
 /// A judge's verdict and who gave it, or why nobody could.
@@ -634,6 +635,10 @@ pub struct RunnerConfig {
 }
 
 impl RunnerConfig {
+    fn permits_judge_prewarm(&self) -> bool {
+        !self.private_mailbox && self.approvals.mode != crate::approvals::ApprovalMode::Off
+    }
+
     /// Creates a sensible default configuration for `provider` in `cwd`.
     pub fn new(provider: ProviderKind, cwd: impl Into<String>) -> Self {
         let pid = std::process::id();
@@ -1884,6 +1889,30 @@ impl Drop for ApproverAtExit {
     }
 }
 
+/// Check the request and the session policy again after account lookup.
+fn judge_with_accounts(
+    gate: &SessionApproval,
+    policy: SessionPolicy,
+    pending: impl Fn() -> bool,
+    lookup: impl FnOnce() -> Result<Vec<AccountRecord>, String>,
+    judge: impl FnOnce(&[AccountRecord]) -> JudgeResult,
+) -> Option<JudgeResult> {
+    // Admit the call under the policy lock. A running judge must never delay
+    // the switch, and the reader checks the revision again on its verdict.
+    let current = || gate.if_current(policy, &pending) == Some(true);
+    if !current() {
+        return None;
+    }
+    let accounts = lookup();
+    if !current() {
+        return None;
+    }
+    Some(match accounts {
+        Ok(accounts) => judge(&accounts),
+        Err(err) => judge(&[]).map_err(|_| err),
+    })
+}
+
 fn unquote_toml_str(value: &str) -> &str {
     let trimmed = value.trim();
     if trimmed.len() >= 2
@@ -2074,6 +2103,7 @@ pub struct PtySessionRunner<T: PoolTransport> {
     inbox: Option<InboxLink>,
     on_spawn: Option<SpawnCallback>,
     session_token: Option<SessionTokenSource>,
+    approval_control: SessionApproval,
     size_source: Option<SizeSource>,
     /// Size every child PTY is created with and kept at; follows the host terminal.
     size: Cell<TermSize>,
@@ -2108,6 +2138,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             inbox: None,
             on_spawn: None,
             session_token: None,
+            approval_control: SessionApproval::new(true),
             size_source: None,
             size: Cell::new(size),
             limited: RefCell::new(BTreeMap::new()),
@@ -2209,6 +2240,13 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         F: Fn(&str) -> JudgeResult + Send + Sync + 'static,
     {
         self.judge = Some(Arc::new(f));
+        self
+    }
+
+    /// The local host controls automatic answers for this wrapper through this handle.
+    #[must_use]
+    pub fn with_session_approval(mut self, control: SessionApproval) -> Self {
+        self.approval_control = control;
         self
     }
 
@@ -2545,11 +2583,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let effective_judges = self.config.approvals.judges.effective_for(oversight);
         // Each judge gets its own time; past all of them, and a margin, the person decides.
         let judge_deadline = judge_deadline_for(&effective_judges);
-        let prewarm_owned = !self.config.private_mailbox
-            && !matches!(
-                self.config.approvals.mode,
-                crate::approvals::ApprovalMode::Off
-            )
+        let mut last_policy = self.approval_control.current();
+        let may_prewarm = self.config.permits_judge_prewarm()
             && self.judge.is_none()
             && self.spawn_customizer.is_none();
         // Dropped when the session is over, however this function is left.
@@ -2563,23 +2598,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             .with_fast_allow(self.config.approvals.fast_allow && self.judge.is_none())
             .with_oversight(oversight),
             on_event: self.on_event.clone(),
-            prewarm_owned,
+            prewarm_owned: false,
         };
-        if prewarm_owned {
-            let transport = Arc::clone(&self.transport);
-            let judges = effective_judges.clone();
-            let session_account = active.account.id.clone();
-            std::thread::spawn(move || {
-                if let Ok(accounts) = transport.list_accounts() {
-                    vapor_providers::judge::prewarm_judge(
-                        &judges,
-                        &accounts,
-                        Some(&session_account),
-                    );
-                }
-            });
-        }
-        let (judged_tx, judged_rx) = mpsc::channel::<(String, JudgeResult)>();
+        approver.apply_session_policy(last_policy.enabled, false, now_secs());
+        let (judged_tx, judged_rx) = mpsc::channel::<(SessionPolicy, String, JudgeResult)>();
         let mut facts = SessionFacts {
             private_mailbox: self.config.private_mailbox,
             cwd: self.config.cwd.clone(),
@@ -3081,13 +3103,58 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             let now = Instant::now();
             let typed_ago = router.since_last_typed();
             let selection = menu_input.unwrap_or_else(|| router.selection());
-            active.answer_folder(
-                now,
-                &mut answerer,
-                view.folder_question.as_ref(),
-                Some(selection),
-            );
-            active.answer_copy(now, view.account_copy.as_ref(), Some(selection));
+            let policy = self.approval_control.current();
+            if policy != last_policy {
+                // A disable and re-enable can occur between two frames. Nothing queued
+                // by the earlier policy is an answer under the new one.
+                let interrupted =
+                    last_policy.enabled || policy.revision > last_policy.revision.saturating_add(1);
+                if interrupted {
+                    continuation.client_replaced(unix_ms(SystemTime::now()));
+                    answerer.yield_current();
+                    active.copier.yield_current();
+                }
+                if let Some(record) =
+                    approver.apply_session_policy(policy.enabled, interrupted, now_secs())
+                {
+                    refresh_work |= record.state.is_final();
+                    self.report_approval(
+                        record,
+                        &approver,
+                        &active,
+                        &mut host_out,
+                        &mut last_osc_status,
+                    )?;
+                }
+                last_policy = policy;
+            }
+            if policy.enabled && may_prewarm && !approver.prewarm_owned {
+                approver.prewarm_owned = true;
+                let transport = Arc::clone(&self.transport);
+                let judges = effective_judges.clone();
+                let session_account = active.account.id.clone();
+                let control = self.approval_control.clone();
+                std::thread::spawn(move || {
+                    if let Ok(accounts) = transport.list_accounts() {
+                        control.if_current(policy, || {
+                            vapor_providers::judge::prewarm_judge(
+                                &judges,
+                                &accounts,
+                                Some(&session_account),
+                            );
+                        });
+                    }
+                });
+            }
+            self.approval_control.if_current(policy, || {
+                active.answer_folder(
+                    now,
+                    &mut answerer,
+                    view.folder_question.as_ref(),
+                    Some(selection),
+                );
+                active.answer_copy(now, view.account_copy.as_ref(), Some(selection));
+            });
             // A session parked at its limit answers Claude's limit menu with the choice to
             // wait here, so the client continues on its own at its reset. One key at a time,
             // each read back before the next, and Enter only on that choice. Never a paid
@@ -3146,8 +3213,16 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             }
             // Verdicts that came back, then the request on screen. A frame part-way drawn
             // is not read: a request does not leave the screen while it is redrawn.
-            while let Ok((approval_id, result)) = judged_rx.try_recv() {
-                if let Some(record) = approver.judged(&approval_id, result, now_secs()) {
+            while let Ok((judged_policy, approval_id, result)) = judged_rx.try_recv() {
+                if judged_policy == policy
+                    && let Some(record) = approver.judged_for_session(
+                        &self.approval_control,
+                        policy,
+                        &approval_id,
+                        result,
+                        now_secs(),
+                    )
+                {
                     refresh_work |= record.state.is_final();
                     self.report_approval(
                         record,
@@ -3163,6 +3238,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 && is_limit_state(view.classification).is_none()
                 && active.screen.frame_complete()
                 && active.screen.drawn_since_resize()
+                && self.approval_control.current() == policy
             {
                 let stamp = now_secs();
                 // Attribute input at the boundary between frames. Rounding a
@@ -3195,35 +3271,46 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     &mut step,
                 );
                 if let Some(key) = step.keys {
-                    active.send_approval_key(key, || selection.current(), &mut approver);
+                    self.approval_control.if_current(policy, || {
+                        active.send_approval_key(key, || selection.current(), &mut approver);
+                    });
                 }
-                if let Some((approval_id, prompt)) = step.judge {
+                if let Some((approval_id, prompt)) = step.judge
+                    && let Some(pending) = approver.watch_judgment(&approval_id)
+                {
                     let transport = Arc::clone(&self.transport);
                     let judges = self.config.approvals.judges.effective_for(oversight);
                     let judge = self.judge.clone();
                     let session_account = active.account.id.clone();
                     let done = judged_tx.clone();
                     let wake = active.wake_tx.clone();
+                    let gate = self.approval_control.clone();
                     std::thread::spawn(move || {
-                        let result = match judge {
-                            Some(judge) => judge(&prompt),
-                            None => match transport.list_accounts() {
-                                Ok(accounts) => vapor_providers::judge::run_judge(
+                        let result = judge_with_accounts(
+                            &gate,
+                            policy,
+                            pending,
+                            || {
+                                if judge.is_some() {
+                                    Ok(Vec::new())
+                                } else {
+                                    transport.list_accounts()
+                                }
+                            },
+                            |accounts| match &judge {
+                                Some(judge) => judge(&prompt),
+                                None => vapor_providers::judge::run_judge(
                                     &judges,
-                                    &accounts,
+                                    accounts,
                                     Some(&session_account),
                                     &prompt,
                                 ),
-                                Err(err) => vapor_providers::judge::run_judge(
-                                    &judges,
-                                    &[],
-                                    Some(&session_account),
-                                    &prompt,
-                                )
-                                .map_err(|_| err),
                             },
+                        );
+                        let Some(result) = result else {
+                            return;
                         };
-                        let _ = done.send((approval_id, result));
+                        let _ = done.send((policy, approval_id, result));
                         let _ = wake.send(PtyEvent::Wake);
                     });
                 }
@@ -3238,8 +3325,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     )?;
                 }
             }
-            let answering =
-                answerer.answering(now) || approver.engaged() || active.copier.answering(now);
+            let answering = policy.enabled
+                && (answerer.answering(now) || approver.engaged() || active.copier.answering(now));
 
             let had_blocked_handoff = active.blocked_handoff.is_some();
             if std::mem::take(&mut active.screen_reset) {
@@ -3373,7 +3460,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     && vapor_vt::prompt_echo(to_vt_provider(active.provider), &active.screen, text)
                         == Some(vapor_vt::PromptEcho::Complete)
             };
-            let next_action = if exit_requested {
+            let next_action = if exit_requested || !policy.enabled {
                 ContinueAction::Nothing
             } else {
                 // A message being typed owns the composer until it is settled.
@@ -3391,8 +3478,13 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             match next_action {
                 ContinueAction::Type(bytes) => {
                     if !matches!(
-                        active.send_turn(&bytes, &router, input_at_detection),
-                        Ok(true)
+                        self.approval_control
+                            .if_current(policy, || active.send_turn(
+                                &bytes,
+                                &router,
+                                input_at_detection
+                            )),
+                        Some(Ok(true))
                     ) {
                         continuation.withheld();
                     }
@@ -3774,6 +3866,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     let admission = wait_for_replacement_admission(
                         &mut rep,
                         self.config.admission_timeout,
+                        &self.approval_control,
                         FolderAnswerer::new(
                             self.config.auto_approve_folder,
                             replacement_folders,
@@ -4693,11 +4786,13 @@ enum AdmissionResult {
 fn wait_for_replacement_admission(
     rep: &mut LivePty,
     timeout: Duration,
+    gate: &SessionApproval,
     mut answerer: FolderAnswerer,
 ) -> AdmissionResult {
     let mut deadline = Instant::now() + timeout;
     let mut view = ScreenView::default();
     let mut last = Instant::now();
+    let admitted_policy = gate.current();
 
     loop {
         let now = Instant::now();
@@ -4725,8 +4820,13 @@ fn wait_for_replacement_admission(
         }
 
         let now = Instant::now();
-        rep.answer_folder(now, &mut answerer, view.folder_question.as_ref(), None);
-        rep.answer_copy(now, view.account_copy.as_ref(), None);
+        let permitted = gate.if_current(admitted_policy, || {
+            rep.answer_folder(now, &mut answerer, view.folder_question.as_ref(), None);
+            rep.answer_copy(now, view.account_copy.as_ref(), None);
+        });
+        if permitted.is_none() && (view.folder_question.is_some() || view.account_copy.is_some()) {
+            return AdmissionResult::TimedOut;
+        }
         if view.account_copy.is_some() {
             // Nobody else will answer it: a replacement left to wait cannot take over.
             if !rep.copier.enabled() || rep.copier.left_to_person().is_some() {
@@ -5960,6 +6060,104 @@ mod key_hooks {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_policy_change_during_account_lookup_retires_the_queued_judge() {
+        // spec[verify approval-request.reread]
+        for lookup_failed in [false, true] {
+            for updates in [&[][..], &[false], &[false, true]] {
+                let gate = SessionApproval::new(true);
+                let mut lookups = 0;
+                let mut starts = 0;
+                let result = judge_with_accounts(
+                    &gate,
+                    gate.current(),
+                    || true,
+                    || {
+                        lookups += 1;
+                        for &enabled in updates {
+                            gate.set_enabled(enabled);
+                        }
+                        if lookup_failed {
+                            Err("lookup".into())
+                        } else {
+                            Ok(Vec::new())
+                        }
+                    },
+                    |_| {
+                        starts += 1;
+                        Err("judge".into())
+                    },
+                );
+                assert_eq!(lookups, 1);
+                assert_eq!(starts, usize::from(updates.is_empty()));
+                let error = if lookup_failed { "lookup" } else { "judge" };
+                assert_eq!(result, updates.is_empty().then(|| Err(error.into())));
+            }
+        }
+    }
+
+    #[test]
+    fn only_a_pending_request_can_start_a_judge_after_lookup() {
+        // spec[verify approval-request.reread]
+        let gate = SessionApproval::new(true);
+        let pending = std::cell::Cell::new(true);
+        let result = judge_with_accounts(
+            &gate,
+            gate.current(),
+            || pending.get(),
+            || {
+                pending.set(false);
+                Ok(Vec::new())
+            },
+            |_| panic!("the request left while lookup was running"),
+        );
+        assert!(result.is_none());
+    }
+
+    #[test]
+    fn private_mailbox_passes_cannot_prewarm_an_approval_judge() {
+        use crate::approvals::ApprovalMode;
+        let mut config = RunnerConfig::new(ProviderKind::Claude, ".");
+        for mode in [ApprovalMode::Auto, ApprovalMode::Review, ApprovalMode::Off] {
+            config.approvals.mode = mode;
+            config.private_mailbox = false;
+            assert_eq!(config.permits_judge_prewarm(), mode != ApprovalMode::Off);
+            config.private_mailbox = true;
+            assert!(!config.permits_judge_prewarm());
+        }
+    }
+
+    #[test]
+    fn a_person_changing_the_selection_owns_the_next_key() {
+        // The script owns the output stream. EOF from a stand-in process
+        // must never race the synthetic menu's final write.
+        let (mut pty, _reader, written, _) = idle_handoff_client();
+        pty.provider = ProviderKind::Codex;
+        let router = InputRouter::new(Arc::clone(&pty.writer));
+        pty.draw(vapor_vt::samples::CODEX_FOLDER_QUESTION.as_bytes());
+        let selected = router.selection();
+        assert!(ScreenView::read(&pty).folder_question.is_some());
+        router.forward(b"\x1b[B");
+        let sent = pty.send_keys_if(b"\r", || selected.current()).unwrap();
+        assert_eq!(written.text(), "\x1b[B");
+        assert!(!sent);
+        // The decision is made with the writer held. Its predicate only reads
+        // an atomic counter, so it does not take the input or routing locks.
+        assert!(
+            !pty.send_keys_if(b"\r", || {
+                assert!(matches!(
+                    pty.writer.try_lock(),
+                    Err(std::sync::TryLockError::WouldBlock)
+                ));
+                false
+            })
+            .unwrap()
+        );
+        let updated = router.selection();
+        assert!(pty.send_keys_if(b"\r", || updated.current()).unwrap());
+        assert_eq!(written.text(), "\x1b[B\r");
+    }
 
     #[test]
     fn chapter_observation_belongs_to_the_current_lease_and_child() {
@@ -7796,6 +7994,7 @@ mod tests {
                 let result = wait_for_replacement_admission(
                     &mut pty,
                     Duration::from_secs(1),
+                    &SessionApproval::new(true),
                     FolderAnswerer::finished(Instant::now()),
                 );
                 assert_eq!(

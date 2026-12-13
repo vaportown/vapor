@@ -193,7 +193,8 @@ def run(directory, parent_namespace):
             "TMPDIR": temporary,
             "TRAIL_DB": str(home / "trail.db"),
             "VAPOR_CODEX_BIN": str(fake),
-            "VAPOR_TELEMETRY": "0",
+            "VAPOR_TELEMETRY_DISABLED": "1",
+            "DO_NOT_TRACK": "1",
         }
         command = [
             daemon,
@@ -420,6 +421,11 @@ def main():
                 archive.extractall(folder, filter="data")
             (directory,) = Path(folder).iterdir()
             run(directory, args.person_cli)
+
+        # The workflow can run against a checkout from before session approval.
+        # Keep the archive journeys in the checkout and share its isolated namespace.
+        approval = Path(__file__).with_name("test-session-approval.py")
+        subprocess.run([sys.executable, approval, *sys.argv[1:]], check=True)
 
 
 if __name__ == "__main__":
