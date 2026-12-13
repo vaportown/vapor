@@ -285,6 +285,13 @@ async fn the_meta_route_lists_the_events_feature_and_the_log() {
     assert_eq!(meta.features.len(), 25);
     assert!(meta.has_feature(vapor_proto::selection_effects::FUEL_FEATURE));
     assert!(meta.has_feature(vapor_proto::session_approval::FEATURE));
+    assert!(meta.features.iter().any(|feature| {
+        feature.name == vapor_proto::session_approval::FEATURE
+            && feature
+                .levels
+                .iter()
+                .any(|level| level == "launch-choice-v1")
+    }));
     assert!(meta.has_feature(vapor_proto::forum_claim::FEATURE));
     assert!(meta.has_feature(vapor_proto::dispatch::DISPATCH_RECEIPTS_FEATURE));
     assert!(meta.has_feature(vapor_proto::selection_effects::FEATURE));

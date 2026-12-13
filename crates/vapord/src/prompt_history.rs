@@ -469,12 +469,26 @@ mod tests {
         );
     }
 
+    // spec[verify naming.compat.features]
     #[tokio::test]
     async fn hybrid_capability_is_advertised_on_the_local_transport_only() {
         let state = DaemonState::new(RoutingPolicy::default(), None, None);
         for (router, expected) in [
             (crate::http::router(state.clone()), true),
             (crate::http::relay_router(state.clone()), false),
+            (
+                axum::Router::new()
+                    .nest(
+                        "/v2",
+                        crate::events_v2::routes(
+                            state.clone(),
+                            crate::events_v2::HostRule::Remote,
+                            None,
+                        ),
+                    )
+                    .with_state(state.clone()),
+                false,
+            ),
         ] {
             let reply = router
                 .oneshot(
@@ -496,6 +510,20 @@ mod tests {
             );
             assert_eq!(meta.has_feature(vapor_proto::chapters::FEATURE), expected);
             assert_eq!(meta.has_feature("history-session-summaries-v1"), expected);
+            assert_eq!(
+                meta.has_feature(vapor_proto::session_approval::FEATURE),
+                expected
+            );
+            assert_eq!(
+                meta.features.iter().any(|feature| {
+                    feature.name == vapor_proto::session_approval::FEATURE
+                        && feature
+                            .levels
+                            .iter()
+                            .any(|level| level == "launch-choice-v1")
+                }),
+                expected
+            );
             assert!(!meta.has_feature("rename"));
             assert_eq!(
                 meta.has_feature(vapor_proto::chapters::COMPLETION_FEATURE),
