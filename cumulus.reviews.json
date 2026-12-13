@@ -50,8 +50,8 @@
   "field.search": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "Vapor f8a262e and the candidate example. Compared the CLI, daemon, pin filters, disclosure checks, and guide. The in-memory Mission replay followed an empty page to the claim with one witness. A later revision, a protected source, a different purpose, revocation, and disclosure expiry prevented access. The 0528ec5 guide pins two revisions. Direct support yields the claim and filtering for challenge yields no row. The Rust code pages by two input positions, caps pins at sixteen, and continues across an empty page.",
-    "fingerprint": "2fae787a37217a7ec0fb6ee95686141de4753a71c02063183831cf64fbc8e9bf"
+    "evidence": "On c0625629 with this patch, checked both guides against the limits, grant checks, ranking, and CLI offset labels. Cumulus 0.7.1 passed 570 cases. The in-memory Mission replay found the third pin after an empty input page and on the first ranked page, then followed the ranked offset to an empty page. Both orders returned the same claim and witness. Protecting the source hid the claim. A different purpose, expiry, and revocation denied access.",
+    "fingerprint": "3c2ef451688af7962a46ecf8e9781db3463bcba6a87cbfe866ade3f78c7b4feb"
   },
   "forum.navigation": {
     "assessment": "supported",

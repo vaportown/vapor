@@ -868,12 +868,12 @@
     },
     "field.search": {
       "maxAgeDays": 365,
-      "statement": "Field searches filter up to sixteen exact revisions in pages of two input positions. A Mission pass needs a current grant for the purpose, each result, and its sources. The guide index grants no access.",
+      "statement": "Field searches check up to sixteen exact revisions. Pin order examines two input positions per page. Relevance order ranks visible matches across the pins, preserves pin order for ties, and returns up to two rows per page. A Mission pass needs a current grant for the purpose, each result, and its sources. The guide index grants no access.",
       "sources": [
         {"path": "crates/vapor-proto/src/field_evidence.rs", "line": "pub const MAX_PINS: usize = 16;"},
         {"path": "crates/vapor-proto/src/field_evidence.rs", "line": "pub const PAGE_PINS: usize = 2;"},
         {"path": "crates/vapor-proto/src/field_memory.rs", "range": {"start": "pub fn exact_reference(reference: &str) -> Option<(&str, u32)> {", "end": "(rev > 0 && stable_reference(name) && rev.to_string() == suffix).then_some((name, rev))"}},
-        {"path": "crates/vapor-proto/src/field_evidence.rs", "range": {"start": "pub fn valid(&self) -> bool {", "end": "&& self.matches(row)"}},
+        {"path": "crates/vapor-proto/src/field_evidence.rs", "range": {"start": "pub fn valid(&self) -> bool {", "end": "ordered && matches_read(&self.read(&row.receipt.reference), row)"}},
         {"path": "crates/vapor-store/src/field_memory/search.rs", "range": {"start": "pub fn search_field_memory(", "end": "Ok(Some(page))"}},
         {"path": "crates/vapor-store/src/field_memory.rs", "range": {"start": "fn active_mission(", "end": "AND json_extract(m.data,'$.brief_generation')=r.brief_generation\","}},
         {"path": "crates/vapor-store/src/field_memory.rs", "range": {"start": "let Some(mission) = active_mission(db, host, project, id)? else {", "end": "fn for_disclosure("}},
@@ -887,7 +887,7 @@
         {"path": "crates/vapor/src/field_cli.rs", "line": "Self::Search(_) => Ok((\"field/search\", original)),"},
         {"path": "crates/vapor/src/field_cli.rs", "range": {"start": "let markdown = matches!(args,[kind,op,flag,format] if kind==\"memory\" && op==\"search\" && flag==\"--stdin\" && format==\"--markdown\");", "end": "if input != \"--stdin\" {"}},
         {"path": "crates/vapor/src/field_cli.rs", "range": {"start": "let in_pass = kind == \"memory\" && std::env::var_os(\"VAPOR_TASK_ID\").is_some();", "end": "Some(crate::client::local_person_home(purpose)?)"}},
-        {"path": "crates/vapor/src/field_cli/evidence.rs", "range": {"start": "if !query.accepts(&page) {", "end": "writeln!(out, \"\\nContinue at input offset {offset}.\").unwrap();"}},
+        {"path": "crates/vapor/src/field_cli/evidence.rs", "range": {"start": "if !query.accepts(&page) {", "end": "writeln!(out, \"\\nContinue at {position} {offset}.\").unwrap();"}},
         {"path": "crates/vapord/src/field_memory.rs", "range": {"start": "crate::missions::authorize(&state, id, cap).map_err(|_| StatusCode::FORBIDDEN)?;", "end": "let actor = pass.as_ref().map(|(id, _)| id.as_str());"}},
         {"path": "crates/vapord/src/field_memory.rs", "range": {"start": "CheckedOperation::Entry(MemoryAction::Search(q)) => {", "end": "Some(page) => Json(page).into_response(),"}},
         {"path": "crates/vapor-search/examples/cumulus_field.rs", "range": {"start": "let pins_for = |p: &Passage| match (p.path.as_str(), p.claim.as_str()) {", "end": "assert!(q.accepts(&page));"}},
@@ -902,11 +902,13 @@
         {"path": "docs/field-memory.md", "quote": "`text` matches a literal substring"},
         {"path": "crates/vapor/src/guide.md", "quote": "Use `vapor field memory search --stdin`"},
         {"path": "docs/field-memory.md", "quote": "You can give the host", "context": "line"},
+        {"path": "docs/field-memory.md", "quote": "A whole-field literal match comes first", "context": "line"},
+        {"path": "docs/field-memory.md", "quote": "Ranked pages return", "context": "line"},
         {"path": "docs/field-memory.md", "quote": "Expect one row for `claim/", "context": "line"},
         {"path": "docs/field-memory.md", "quote": "\"links_to\": {", "context": "line"},
         {"path": "docs/field-memory.md", "quote": "Supply the exact revisions", "context": "line"}
       ],
-      "review": "Compare the guide and command with the pin limit, offsets, literal text, direct links, and historical filters. Follow an empty page to the next match. Run the in-memory replay. Check the exact revision, witness count, and denial for a different purpose, a protected source, an expired disclosure, or a revoked grant. Keep private results out of the guide index."
+      "review": "Compare the guide and command with the pin limit, offsets, literal text, direct links, and historical filters. Follow an empty page in pin order. Check the same match on the first ranked page and follow its continuation to an empty page. Run the in-memory replay. Check the exact revision, witness count, and denial for a different purpose, a protected source, an expired disclosure, or a revoked grant. Keep private results out of the guide index."
     },
     "pool.ranking": {
       "maxAgeDays": 365,
