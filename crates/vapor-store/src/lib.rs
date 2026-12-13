@@ -1030,6 +1030,8 @@ impl VaporStore {
                 let changed_cols: Vec<String> = row.json(7).unwrap_or_default();
                 let mut envelope: Value = row.json(8).unwrap_or(Value::Object(Default::default()));
                 let namespace = row.get_string(1);
+                let table = row.get_string(2);
+                let pk = row.get_string(3);
                 let op = row.get_string(4);
                 // Older Forum triggers on newer SQLite stored the per-field clock object
                 // as JSON text. Preserve already queued edits without rewriting the outbox.
@@ -1042,21 +1044,19 @@ impl VaporStore {
                 {
                     *clocks = Value::Object(fields);
                 }
-                scrub_secrets(&mut envelope);
+                if namespace == "core" && table == "core_tasks" && op == "upsert" {
+                    scrub::scrub_task_envelope(&pk, &mut envelope);
+                } else {
+                    scrub_secrets(&mut envelope);
+                }
                 // Every push reads its ops here, so this is where a session record and a
                 // session facet row take their sent form. It also covers rows queued by a
                 // build that sent them readable.
-                blank_sent_envelope(
-                    &namespace,
-                    &row.get_string(2),
-                    &row.get_string(3),
-                    &mut envelope,
-                );
+                blank_sent_envelope(&namespace, &table, &pk, &mut envelope);
                 if namespace == "core"
-                    && row.get_string(2) == "core_plugins"
+                    && table == "core_plugins"
                     && op == "upsert"
-                    && (changed_cols != ["package"]
-                        || !offers::sendable(&row.get_string(3), &envelope))
+                    && (changed_cols != ["package"] || !offers::sendable(&pk, &envelope))
                 {
                     // Keep older unreviewable bytes local. A newly queued replacement
                     // gets its own sequence and can sync normally.
@@ -1068,8 +1068,8 @@ impl VaporStore {
                 ops.push(SyncOp {
                     local_seq: row.get_i64(0),
                     namespace,
-                    table: row.get_string(2),
-                    pk: row.get_string(3),
+                    table,
+                    pk,
                     op,
                     hlc: HlcStamp(row.get_string(5)),
                     fence: row.get_i64(6),
@@ -2233,7 +2233,7 @@ fn write_task_with(
     let changed_cols_json = serde_json::to_string(&changed_cols).map_err(|e| e.to_string())?;
 
     // Outbound envelope is scrubbed before entering SQLite triggers / _vapor_outbox.
-    scrub_secrets(&mut new_val);
+    scrub::scrub_task_envelope(&task.id, &mut new_val);
     let envelope_json = {
         if let Some(object) = new_val.as_object_mut() {
             object.remove("pid");
@@ -3392,6 +3392,9 @@ fn paths_overlap(a: &[String], b: &[String]) -> bool {
 
 #[cfg(test)]
 mod sent_text_tests;
+
+#[cfg(test)]
+mod task_id_sync_tests;
 
 #[cfg(test)]
 mod session_facet_tests;
