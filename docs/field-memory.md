@@ -176,8 +176,7 @@ For a sample of many lookups, see [how to grade retrievals](field-retrieval-grad
 
 ## View selected revisions with an app
 
-<!-- claim[field.portable-app] -->
-Preview a signed app file with sample records. Vapor verifies the signature and prints the publisher key and SHA-256 digest.
+Preview a signed app file with sample records. Find the publisher key and SHA-256 digest above the sample.
 
 ```sh
 vapor field app inspect reading-list.vapor-app.json

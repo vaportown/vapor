@@ -931,6 +931,8 @@
       ],
       "targets": [
         {"path": "crates/vapor/src/guide.md", "quote": "Use `vapor field app inspect FILE`"},
+        {"path": "docs/field-memory.md", "quote": "Preview a signed app file"},
+        {"path": "docs/field-memory.md", "quote": "vapor field app "},
         {"path": "docs/field-memory.md", "quote": "Compare the key with the one the publisher gave you"},
         {"path": "docs/field-memory.md", "quote": "--stdin --app reading-list.vapor-app.json"},
         {"path": "docs/field-memory.md", "quote": "The title identifies the revision"},

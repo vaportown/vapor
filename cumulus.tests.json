@@ -1918,6 +1918,13 @@
       "after": "Preview a signed app file with project records.",
       "expect": ["field.portable-app"]
     },
+    "field.app-inspect-command": {
+      "kind": "document",
+      "path": "docs/field-memory.md",
+      "before": "vapor field app inspect reading-list.vapor-app.json",
+      "after": "vapor field app import reading-list.vapor-app.json",
+      "expect": ["field.portable-app"]
+    },
     "field.app-unrelated": {
       "path": "crates/vapor-store/src/portable_app.rs",
       "before": "/// The publisher signed the enclosed definition and reuse terms.",

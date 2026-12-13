@@ -44,8 +44,8 @@
   "field.portable-app": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "On c38f5c6c with field_cli/portable.rs and the v1 fixture, all 15 Field CLI tests passed. Two in-memory stores rendered different notes at the same revision and hid protected evidence under both versions. The tests reject another project and a file without reuse permission and preserve continuation offsets. The CLI inspected two browser exports, matched both SHA-256 digests and publisher keys, and refused an altered label and incorrect digest.",
-    "fingerprint": "11def1030fb2cf41f93ac479a2105e2b7fc77766cf07501cc34ab0283c91a43f"
+    "evidence": "On c38f5c6c with field_cli/portable.rs and the v1 fixture, all 15 Field CLI tests passed. Two in-memory stores rendered different notes at the same revision and hid protected evidence under both versions. The tests reject another project and a file without reuse permission and preserve continuation offsets. The CLI inspected two browser exports, matched both SHA-256 digests and publisher keys, and refused an altered label and incorrect digest. The replay and both document edits passed with Cumulus 0.7.1.",
+    "fingerprint": "c260476ac5f12911e44988a5f4f2234c0fd6003f61f66223667b5820949c0680"
   },
   "field.replay": {
     "assessment": "supported",
