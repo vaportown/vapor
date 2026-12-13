@@ -266,6 +266,9 @@ where
     on_tick_or_action(None, &mut state);
     state.workspace = vapor_app_core::WorkspaceTab::Sessions;
     let mut last_refresh = Instant::now();
+    let animate = (std::env::var_os("NO_COLOR").is_none()
+        && std::env::var_os("VAPOR_REDUCE_MOTION").is_none())
+    .then(Instant::now);
     let mut kitty_overlay = None;
     let mut previous_link = None;
 
@@ -276,6 +279,7 @@ where
             controller.refresh(&mut state);
         }
         apply_updates(&mut state);
+        state.summary_phase = animate.map(|start| (start.elapsed().as_millis() / 250) as usize);
         state.voice_stall(busy.elapsed());
         if std::mem::take(&mut state.external_editor_requested)
             && state.editor == vapor_app_core::InputMode::Composer
@@ -331,18 +335,8 @@ where
             on_tick_or_action(None, &mut state);
             let size = terminal.size()?;
             let area = ratatui::layout::Rect::new(0, 0, size.width, size.height);
-            let mut ids = workspace::visible_rows(&state, area)
-                .into_iter()
-                .take(128)
-                .map(|(_, _, r)| r.task.id.clone())
-                .collect::<Vec<_>>();
             if state.workspace == vapor_app_core::WorkspaceTab::Sessions {
-                if let Some(selected) = state.selected_task()
-                    && !ids.contains(&selected.id)
-                {
-                    ids.truncate(127);
-                    ids.push(selected.id.clone());
-                }
+                let ids = state.session_refresh_ids(area);
                 on_tick_or_action(Some(TuiAction::LoadVisuals(ids)), &mut state);
             }
             if state.workspace == vapor_app_core::WorkspaceTab::Missions {

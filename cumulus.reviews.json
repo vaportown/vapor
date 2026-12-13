@@ -14,8 +14,8 @@
   "forum.navigation": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "The headless Forum navigation and card tests passed. In the terminal, 3, Enter, the bracket keys, and Esc dispatch LoadForum. Vapor for Mac v0.14.27 (cec2233) calls answerForumQuestion from MainWindowView and IOSForumPage. No reply was sent.",
-    "fingerprint": "492c1a66e404d570f4253debc7bbc8aa363050f67f2f722c44522de3778927dd"
+    "evidence": "Four Forum session journey tests passed. In workspace_keys.rs and app.rs, 3 loads Forum, Enter selects the thread, brackets change page, and Esc clears the thread. command.rs sends the project, thread, and cursor to forum_page_at. Vapor for Mac and iOS 0.14.27 call answerForumQuestion in MainWindowView.swift and IOSForumPage.swift.",
+    "fingerprint": "7cecf5e79d286b8799e4b1d13f2cbb94be91fe63dadd6fb4bb79802faef3fb38"
   },
   "install.directory": {
     "assessment": "supported",

@@ -2721,6 +2721,19 @@ echo '{"result":{"session_id":"s","block_id":"anchor"}}'
             );
             std::fs::remove_dir_all(dir).unwrap();
             for status in [r#"echo '{"api_revision":25,"instance_id":"a"}'"#, "exit 1"] {
+                // The executable stays the same across replies. Each case starts
+                // a fresh client, and the command log covers that case alone.
+                let script = r#"#!/bin/sh
+if [ "$1 $2 $3" = "api call server.status" ]; then
+    STATUS
+    exit 0
+fi
+echo "$1 $2" >> "{dir}/calls"
+IFS= read -r answer < "{dir}/answer" || exit 2
+printf '%s\n' "$answer"
+"#
+                .replace("STATUS", status);
+                let (dir, bin) = fake_rex("legacy-anchor", &script);
                 for (session, window, block) in [
                     ("s", "w", "anchor"),
                     ("s", "other", "b"),
@@ -2728,23 +2741,14 @@ echo '{"result":{"session_id":"s","block_id":"anchor"}}'
                     ("s", "w", "  "),
                     ("s", "w", "b"),
                 ] {
-                    let script = r#"#!/bin/sh
-if [ "$1 $2 $3" = "api call server.status" ]; then
-    STATUS
-    exit 0
-fi
-echo "$1 $2" >> "{dir}/calls"
-echo '{"session_id":"SESSION","window_id":"WINDOW","block_id":"BLOCK"}'
-"#
-                    .replace("STATUS", status)
-                    .replace("SESSION", session)
-                    .replace("WINDOW", window)
-                    .replace("BLOCK", block);
-                    let (dir, bin) = fake_rex("legacy-anchor", &script);
-                    let client = CliRexClient::with_binary(bin);
+                    let answer = serde_json::json!({
+                        "session_id": session, "window_id": window, "block_id": block
+                    });
+                    std::fs::write(dir.join("answer"), format!("{answer}\n")).unwrap();
+                    let client = CliRexClient::with_binary(bin.clone());
                     let reply = client.spawn_receipted_task(&plan, "task-b", ProviderKind::Codex);
                     let calls = std::fs::read_to_string(dir.join("calls")).unwrap();
-                    std::fs::remove_dir_all(dir).unwrap();
+                    std::fs::remove_file(dir.join("calls")).unwrap();
                     if (session, window, block) == ("s", "w", "b") {
                         assert_eq!(reply.unwrap().block_id.as_deref(), Some("b"));
                         assert_eq!(calls.lines().count(), 2, "{calls}");
@@ -2754,6 +2758,7 @@ echo '{"session_id":"SESSION","window_id":"WINDOW","block_id":"BLOCK"}'
                         assert_eq!(calls, "split --json\n");
                     }
                 }
+                std::fs::remove_dir_all(dir).unwrap();
             }
         }
 

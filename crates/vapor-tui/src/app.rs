@@ -9,6 +9,9 @@ use vapor_app_core::{
     resolve_key_intent,
 };
 use vapor_core::rank_accounts;
+use vapor_proto::chapters::{
+    MAX_SESSION_SUMMARIES, SessionSelection, SessionSummaries, SessionSummary, SessionSummaryQuery,
+};
 use vapor_proto::{AccountRecord, PoolSnapshot, ProviderKind};
 use vapor_proto::{ForumPageCursor, PluginInfo, TaskRecord, ViewNode, ViewportClass};
 
@@ -46,11 +49,6 @@ pub enum TuiAction {
     LoadPlugins,
     OpenWorkspacePage(vapor_proto::WorkspacePage),
     Dispatch(String),
-    Rename {
-        id: String,
-        host: Option<String>,
-        title: String,
-    },
     /// Open the earned-reset claim URL for the selected account.
     OpenResetUrl(String),
 }
@@ -92,9 +90,13 @@ pub struct TuiState {
     pub page_selection: usize,
     pub page_scroll: std::cell::Cell<u16>,
     pub(crate) tasks: Vec<TaskRecord>,
+    // Person-only text stays out of shared task records, slots, and plugin inputs.
+    summaries: Option<SessionSummaries>,
+    summary_sources: Vec<SummarySource>,
+    summary_generation: u64,
+    pub(crate) summary_phase: Option<usize>,
     browser: SessionBrowser,
     pub sessions: SessionPresentation,
-    editing_task: Option<(String, Option<String>)>,
     pub slots: std::collections::BTreeMap<String, std::collections::BTreeMap<String, ViewNode>>,
     pub(crate) menu_selection: usize,
     pub(crate) icons: std::collections::HashMap<String, String>,
@@ -109,6 +111,57 @@ pub struct TuiState {
     pub should_quit: bool,
     /// The run's `/voice` setting and the open recording, if any.
     pub voice: crate::voice::Voice,
+}
+
+/// The native conversation and account stay local even when the wrapper is reused.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SummarySource {
+    task_id: String,
+    host: Option<vapor_proto::HostId>,
+    wrapper: Option<vapor_proto::SessionId>,
+    account: Option<vapor_proto::AccountId>,
+    provider: ProviderKind,
+    native: Option<serde_json::Value>,
+    created: u64,
+}
+
+impl SummarySource {
+    fn capture(task: &TaskRecord) -> Self {
+        Self {
+            task_id: task.id.clone(),
+            host: task.host_id.clone(),
+            wrapper: task.session_id.clone(),
+            account: task.account_id.clone(),
+            provider: task.provider,
+            native: task.facets.get(vapor_proto::NATIVE_SESSION_FACET).cloned(),
+            created: task.created_at_secs,
+        }
+    }
+
+    fn matches(&self, task: &TaskRecord) -> bool {
+        self.task_id == task.id
+            && self.host == task.host_id
+            && self.wrapper == task.session_id
+            && self.account == task.account_id
+            && self.provider == task.provider
+            && self.created == task.created_at_secs
+            && self.native.as_ref() == task.facets.get(vapor_proto::NATIVE_SESSION_FACET)
+    }
+}
+
+/// Only the query crosses the local transport. A late answer must also match
+/// the generation in which the terminal observed those conversations.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SummaryRead {
+    pub query: SessionSummaryQuery,
+    generation: u64,
+    observed: Vec<(vapor_proto::TaskState, u64)>,
+}
+
+fn belongs_to(host: &str, row: &SessionSummary, task: &TaskRecord) -> bool {
+    task.id == row.task_id
+        && task.host_id.as_ref().is_some_and(|id| id.0 == host)
+        && row.session_id.as_deref() == task.session_id.as_ref().map(|id| id.0.as_str())
 }
 
 impl TuiState {
@@ -154,9 +207,12 @@ impl TuiState {
             page_selection: 0,
             page_scroll: std::cell::Cell::new(0),
             tasks: Vec::new(),
+            summaries: None,
+            summary_sources: Vec::new(),
+            summary_generation: 0,
+            summary_phase: None,
             browser: SessionBrowser::new(),
             sessions: SessionBrowser::new().present(&[], ViewportClass::Regular),
-            editing_task: None,
             icons: Default::default(),
             slots: Default::default(),
             menu_selection: 0,
@@ -218,14 +274,190 @@ impl TuiState {
     }
 
     pub(crate) fn present(&mut self) {
-        self.sessions = self.browser.present(&self.tasks, self.sessions.viewport);
+        self.drop_stale_summaries();
+        let batch = self.summaries.as_ref();
+        self.sessions =
+            self.browser
+                .present_with_titles(&self.tasks, self.sessions.viewport, |task| {
+                    let active = batch?;
+                    active
+                        .sessions
+                        .iter()
+                        .find(|row| belongs_to(&active.host_id, row, task))?
+                        .chapter
+                        .title
+                        .as_deref()
+                });
+    }
+
+    /// Only a visible Sessions surface may retain the local chapter projection.
+    pub fn showing_sessions(&self) -> bool {
+        self.workspace == WorkspaceTab::Sessions
+    }
+
+    /// Fetch visuals for the rows on screen, including compact detail.
+    pub fn session_refresh_ids(&self, area: ratatui::layout::Rect) -> Vec<String> {
+        let mut ids = crate::workspace::visible_rows(self, area)
+            .into_iter()
+            .take(128)
+            .map(|(_, _, row)| row.task.id.clone())
+            .collect::<Vec<_>>();
+        if let Some(selected) = self.selected_task()
+            && !ids.contains(&selected.id)
+        {
+            ids.truncate(127);
+            ids.push(selected.id.clone());
+        }
+        ids
+    }
+
+    /// Prioritize the detail pane if the terminal can fit more than one batch.
+    pub fn summary_query(&mut self, host_id: &str, visible: &[String]) -> Option<SummaryRead> {
+        let mut tasks: Vec<SessionSelection> = Vec::new();
+        let mut sources = Vec::new();
+        let mut observed = Vec::new();
+        // A typo can hide every match. Recheck the previous local selection
+        // while editing so Backspace can recover titles that remain authorized.
+        // The visible rows alone determine which plugin slots and icons load.
+        let prior = self
+            .summary_sources
+            .iter()
+            .filter(|_| self.editor == InputMode::Search)
+            .map(|source| &source.task_id);
+        for id in self
+            .sessions
+            .selected_task_id
+            .iter()
+            .chain(visible)
+            .chain(prior)
+        {
+            if tasks.iter().any(|row| row.task_id == *id) {
+                continue;
+            }
+            if let Some(task) = self
+                .tasks
+                .iter()
+                .find(|t| &t.id == id && t.host_id.as_ref().is_some_and(|host| host.0 == host_id))
+            {
+                tasks.push(SessionSelection {
+                    task_id: id.clone(),
+                    session_id: task.session_id.as_ref().map(|id| id.0.clone()),
+                });
+                sources.push(SummarySource::capture(task));
+                observed.push((task.state, task.updated_at_secs));
+                if tasks.len() == MAX_SESSION_SUMMARIES {
+                    break;
+                }
+            }
+        }
+        let query = SessionSummaryQuery {
+            host_id: host_id.into(),
+            tasks,
+        };
+        if !query.valid() {
+            return None;
+        }
+        if self.summary_sources != sources {
+            self.summary_generation = self.summary_generation.wrapping_add(1);
+            self.summary_sources = sources;
+        }
+        Some(SummaryRead {
+            query,
+            generation: self.summary_generation,
+            observed,
+        })
+    }
+
+    /// Replace the private projection. A late reply cannot renew a preview's lifetime.
+    pub fn apply_session_summaries(
+        &mut self,
+        read: &SummaryRead,
+        next: Option<SessionSummaries>,
+    ) -> bool {
+        if read.generation != self.summary_generation {
+            return false;
+        }
+        let Some(next) = next.filter(|rows| read.query.accepts(rows)) else {
+            self.clear_session_summaries();
+            return false;
+        };
+        if self.summaries.as_ref().is_some_and(|old| {
+            old.sessions.iter().any(|previous| {
+                !next
+                    .sessions
+                    .iter()
+                    .any(|row| row.task_id == previous.task_id)
+            })
+        }) {
+            self.summary_generation = self.summary_generation.wrapping_add(1);
+        }
+        let next = Some(next);
+        if self.summaries != next {
+            self.summaries = next;
+            if self.browser.query().is_empty() {
+                self.drop_stale_summaries();
+            } else {
+                self.present();
+            }
+        }
+        true
+    }
+
+    pub fn has_pending_turns(&self) -> bool {
+        self.summaries
+            .as_ref()
+            .is_some_and(|batch| batch.sessions.iter().any(|row| row.pending_turn.is_some()))
+    }
+
+    pub fn clear_pending_turns(&mut self) {
+        if let Some(batch) = self.summaries.as_mut() {
+            for row in &mut batch.sessions {
+                row.pending_turn = None;
+            }
+        }
+    }
+
+    pub fn clear_session_summaries(&mut self) {
+        if !self.summary_sources.is_empty() {
+            self.summary_generation = self.summary_generation.wrapping_add(1);
+            self.summary_sources.clear();
+        }
+        if self.summaries.take().is_some() && !self.browser.query().is_empty() {
+            self.present();
+        }
+    }
+
+    fn drop_stale_summaries(&mut self) {
+        let before = self.summary_sources.len();
+        self.summary_sources
+            .retain(|source| self.tasks.iter().any(|task| source.matches(task)));
+        if before != self.summary_sources.len() {
+            // Detect a switch away and back even within one refresh interval.
+            self.summary_generation = self.summary_generation.wrapping_add(1);
+        }
+        if let Some(batch) = &mut self.summaries {
+            batch.sessions.retain(|row| {
+                self.summary_sources
+                    .iter()
+                    .any(|source| source.task_id == row.task_id)
+            });
+        }
+    }
+
+    pub(crate) fn session_summary(&self, task: &TaskRecord) -> Option<&SessionSummary> {
+        let batch = self.summaries.as_ref()?;
+        batch
+            .sessions
+            .iter()
+            .find(|row| belongs_to(&batch.host_id, row, task))
     }
 
     /// Recompute row labels only when crossing the compact layout breakpoint.
     pub fn set_terminal_width(&mut self, cols: u16) {
         let viewport = ViewportClass::from_terminal_cols(cols);
         if self.sessions.viewport != viewport {
-            self.sessions = self.browser.present(&self.tasks, viewport);
+            self.sessions.viewport = viewport;
+            self.present();
         }
     }
 
@@ -596,14 +828,6 @@ impl TuiState {
                     InputMode::Composer if !self.draft.trim().is_empty() => {
                         return self.dispatch_draft();
                     }
-                    InputMode::Rename => {
-                        let (id, host) = self.editing_task.clone()?;
-                        return Some(TuiAction::Rename {
-                            id,
-                            host,
-                            title: self.draft.trim().to_owned(),
-                        });
-                    }
                     InputMode::ContextMenu => {
                         match crate::workspace::menu_items(self)
                             .get(self.menu_selection)
@@ -613,7 +837,6 @@ impl TuiState {
                                 self.editor = InputMode::Normal;
                                 self.detail_open = true;
                             }
-                            Some("session.rename") => self.begin_rename(),
                             Some("composer.open") => {
                                 self.editor = InputMode::Composer;
                                 self.draft = self.voice_reopen();
@@ -639,8 +862,8 @@ impl TuiState {
                 KeyIntent::SelectNext | KeyIntent::SelectPrev
                     if self.editor == InputMode::Search =>
                 {
-                    self.browser.move_selection(
-                        &self.tasks,
+                    self.browser.move_in_view(
+                        &self.sessions,
                         if intent == KeyIntent::SelectNext {
                             1
                         } else {
@@ -699,7 +922,7 @@ impl TuiState {
                         -1
                     };
                     if self.workspace == WorkspaceTab::Sessions {
-                        self.browser.move_selection(&self.tasks, delta);
+                        self.browser.move_in_view(&self.sessions, delta);
                         self.present();
                     } else if self.workspace == WorkspaceTab::Missions {
                         if self.mission_detail {
@@ -797,9 +1020,6 @@ impl TuiState {
                     self.browser.set_query("");
                     self.present();
                 }
-                KeyIntent::RenameSelected if self.workspace == WorkspaceTab::Sessions => {
-                    self.begin_rename()
-                }
                 KeyIntent::OpenContextMenu
                     if self.workspace == WorkspaceTab::Sessions
                         && self.selected_task().is_some() =>
@@ -843,19 +1063,6 @@ impl TuiState {
                 None
             }
             _ => None,
-        }
-    }
-
-    fn begin_rename(&mut self) {
-        if let Some(task) = self.selected_task() {
-            if self.tasks.iter().filter(|row| row.id == task.id).count() != 1 {
-                self.status_message = Some("Multiple hosts advertise this session. Use VAPOR_HOST_ID with vapor sessions rename.".into());
-                return;
-            }
-            let title = task.title.clone();
-            self.editing_task = Some((task.id.clone(), task.host_id.as_ref().map(|h| h.0.clone())));
-            self.draft = title;
-            self.editor = InputMode::Rename;
         }
     }
 

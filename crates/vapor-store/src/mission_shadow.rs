@@ -222,7 +222,7 @@ fn enroll_one(
             task.updated_at_secs.into(),
             end,
             title.into(),
-            if task.title_pinned { "person" } else { "auto" }.into(),
+            "auto".into(),
             json!({"via":via,"by":by}).to_string().into(),
         ],
     )?;
@@ -524,7 +524,7 @@ impl ShadowWorker {
                             created: task.created_at_secs,
                             updated: task.updated_at_secs,
                             title: task.title.chars().take(120).collect(),
-                            title_source: if task.title_pinned { "person" } else { "auto" },
+                            title_source: "auto",
                             pid: task.pid,
                         });
                     }

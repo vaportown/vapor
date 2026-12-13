@@ -541,7 +541,7 @@ fn draw_footer(frame: &mut Frame, area: Rect, state: &TuiState) {
     if state.workspace != vapor_app_core::WorkspaceTab::Pool {
         let help = match state.workspace {
             vapor_app_core::WorkspaceTab::Sessions => {
-                "/ search · n dispatch · r rename · Enter detail · Esc back"
+                "/ search · n dispatch · Enter detail · Esc back"
             }
             vapor_app_core::WorkspaceTab::Missions if state.mission_detail => {
                 "W Workflows · w wake · p pause/resume · Esc back"
