@@ -174,13 +174,21 @@ impl MissionPanel {
                 notice,
             }) => {
                 let same_page = cursors == state.mission_cursors;
-                let selected = state.missions.get(state.mission_selection).map(|m| &m.id);
+                // A reconnect can return another host at the same page cursor.
+                // spec[impl mission.reference.host-qualified+2]
+                let selected = state.missions.get(state.mission_selection);
                 state.mission_has_next = page.next_cursor.is_some() || page.missions.len() > ROWS;
                 page.missions.truncate(ROWS);
-                let position =
-                    selected.and_then(|id| page.missions.iter().position(|m| m.id == *id));
+                let position = selected.and_then(|old| {
+                    page.missions
+                        .iter()
+                        .position(|m| m.host == old.host && m.id == old.id)
+                });
                 state.mission_selection = if same_page { position.unwrap_or(0) } else { 0 };
                 state.mission_detail &= same_page && position.is_some();
+                if !state.mission_detail {
+                    state.mission_history.clear();
+                }
                 state.missions = page.missions;
                 state.recheck_mission_workflows();
                 state.mission_cursors = cursors;
@@ -205,8 +213,68 @@ impl MissionPanel {
         }
         if let Some(action) = self.queued_history.take()
             && state.mission_detail
+            && let TuiAction::MissionHistory { id, host } = &action
+            && state
+                .missions
+                .get(state.mission_selection)
+                .is_some_and(|m| &m.id == id && &m.host == host)
         {
             self.start(action, state, client, runtime);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vapor_proto::missions::Mission;
+    use vapor_tui::GraphicsMode;
+
+    fn mission(host: &str, id: &str) -> Mission {
+        serde_json::from_value(serde_json::json!({
+            "id":id, "host":host, "revision":1, "status":"active",
+            "brief":{"title":"Review", "instructions":"Check the results.", "project":"Work",
+                "cwd":"/work", "work_class":"taste", "daily_microfuel":20000000,
+                "capacity_microfuel":60000000, "estimate_microfuel":10000000, "wake":{"kind":"manual"}},
+            "balance_microfuel":20000000, "goals":[], "pending_wake":false
+        })).unwrap()
+    }
+
+    // spec[verify mission.reference.host-qualified+2]
+    #[tokio::test]
+    async fn pass_history_belongs_to_one_mission_on_one_host() {
+        let client = VaporClient::new("http://127.0.0.1:1", None).unwrap();
+        for (host, id, keep) in [
+            ("one", "report", true),
+            ("two", "report", false),
+            ("one", "notes", false),
+        ] {
+            let mut state = TuiState::new(
+                Default::default(),
+                GraphicsMode::UnicodeTruecolor,
+                "rex",
+                "local",
+            );
+            state.missions = vec![mission("one", "report")];
+            state.mission_detail = true;
+            state.mission_history.push("Reserved".into());
+            let mut panel = MissionPanel::new();
+            let (tx, rx) = channel();
+            panel.pending = Some(rx);
+            tx.send(Ok(Update::Page {
+                page: MissionList {
+                    host: host.into(),
+                    missions: vec![mission(host, "earlier"), mission(host, id)],
+                    next_cursor: None,
+                },
+                cursors: Vec::new(),
+                notice: None,
+            }))
+            .unwrap();
+            panel.collect(&mut state, &client, &Handle::current());
+            assert_eq!(state.mission_detail, keep, "{host} {id}");
+            assert_eq!(state.mission_selection, usize::from(keep));
+            assert_eq!(state.mission_history.len(), usize::from(keep));
         }
     }
 }
