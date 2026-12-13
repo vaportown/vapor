@@ -188,6 +188,7 @@ enum Command {
         json: bool,
     },
     Telemetry(Vec<String>),
+    Completions(crate::completions::Action),
     Update(Vec<String>),
 }
 
@@ -359,6 +360,7 @@ where
         }
         "cloud" => parse_cloud_args(iter),
         "telemetry" => Ok(Command::Telemetry(iter.collect())),
+        "completions" => crate::completions::parse_args(iter).map(Command::Completions),
         other => Err(format!(
             "unknown subcommand `{other}` (run `vapor --help` for usage)"
         )),
@@ -1359,6 +1361,7 @@ USAGE:
   vapor telemetry [status | enable | disable | reset]
       Usage data and crash reports, on by default in release builds after a one-time
       notice. Off with `vapor telemetry disable`, DO_NOT_TRACK=1, or CI. See README.
+  vapor completions <bash|zsh|fish>         Print shell completion script for bash, zsh, or fish
   vapor --help | --version
 
 ENVIRONMENT:
@@ -1402,6 +1405,7 @@ pub async fn run_from_env() -> ExitCode {
             Command::Update(_)
                 | Command::Version
                 | Command::Help
+                | Command::Completions(_)
                 | Command::DescribeFact
                 | Command::LocalFacts
                 | Command::SessionsView(_)
@@ -1478,6 +1482,14 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
             Ok(0)
         }
         Command::Telemetry(args) => crate::telemetry::run(&args),
+        Command::Completions(crate::completions::Action::Generate(shell)) => {
+            print!("{}", crate::completions::generate(shell));
+            Ok(0)
+        }
+        Command::Completions(crate::completions::Action::Help) => {
+            println!("{}", crate::completions::help_text());
+            Ok(0)
+        }
         Command::Tui { override_graphics } => {
             let client = VaporClient::from_env()?;
             let mut feed = client.surface_feed().await;
@@ -4799,5 +4811,35 @@ mod tests {
         assert!(listed[0].builtin && listed[0].enabled);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn completions_subcommand_parses_supported_shells_and_rejects_invalid() {
+        use crate::completions::{Action, Shell};
+
+        assert_eq!(
+            parse_args(["completions", "bash"].map(String::from)),
+            Ok(Command::Completions(Action::Generate(Shell::Bash)))
+        );
+        assert_eq!(
+            parse_args(["completions", "zsh"].map(String::from)),
+            Ok(Command::Completions(Action::Generate(Shell::Zsh)))
+        );
+        assert_eq!(
+            parse_args(["completions", "fish"].map(String::from)),
+            Ok(Command::Completions(Action::Generate(Shell::Fish)))
+        );
+        assert_eq!(
+            parse_args(["completions", "--help"].map(String::from)),
+            Ok(Command::Completions(Action::Help))
+        );
+
+        let err = parse_args(["completions", "tcsh"].map(String::from)).unwrap_err();
+        assert!(err.contains("unsupported shell `tcsh`"));
+
+        let missing = parse_args(["completions"].map(String::from)).unwrap_err();
+        assert!(missing.contains("vapor completions <bash|zsh|fish>"));
+
+        assert!(help_text().contains("vapor completions <bash|zsh|fish>"));
     }
 }
