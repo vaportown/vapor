@@ -168,6 +168,11 @@ impl ApprovalHistory {
             .map(|r| &mut r.receipt)
             .filter(|r| !r.state.is_final())
             .map(|r| {
+                // An open review can carry a judge's recommendation. It
+                // cannot explain why the session closed without an answer.
+                if r.state == ApprovalState::Reviewing || r.rationale.is_none() {
+                    r.rationale = Some("The session ended before an answer was confirmed.".into());
+                }
                 r.state = ApprovalState::Withdrawn;
                 r.decided_at_secs = Some(now_secs);
                 r.clone()
@@ -334,6 +339,29 @@ mod tests {
             assert_eq!(history.for_session("s")[1].state, Withdrawn);
             assert!(history.record(&record("other", 1, Escalated)));
         }
+    }
+
+    // spec[verify health.review.outcomes]
+    #[test]
+    fn closing_the_session_explains_the_withdrawal_and_preserves_the_handoff() {
+        let history = ApprovalHistory::default();
+        let mut open = record("s", 1, ApprovalState::Reviewing);
+        open.rationale = Some("Tests.".into());
+        history.record(&open);
+        let mut handoff = record("s", 2, ApprovalState::Escalated);
+        handoff.rationale = Some("Choose a destination.".into());
+        history.record(&handoff);
+        let closed = history.settle_open("s", 50);
+        assert_eq!(closed.len(), 2);
+        assert_eq!(
+            closed[0].rationale.as_deref(),
+            Some("The session ended before an answer was confirmed.")
+        );
+        assert_eq!(closed[1].rationale, handoff.rationale);
+        assert!(history.settle_open("s", 51).is_empty());
+        let confirmed = record("s", 1, ApprovalState::Approved);
+        assert!(history.record(&confirmed));
+        assert_eq!(history.for_session("s")[0], confirmed);
     }
 
     #[test]

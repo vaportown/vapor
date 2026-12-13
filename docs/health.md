@@ -75,9 +75,22 @@ Use `vapor health --session ID --json` to inspect `development.current.approvals
 | `verdict_delivery_ms` | From the judge returning until the wrapper receives the result |
 | `verdict_to_write_ms` | From receipt of the result until Vapor finishes writing Enter |
 | `request_to_write_ms` | From recognition until Vapor finishes writing Enter, including answers that require no judge |
-| `acceptance_ms` | From Enter until the client moves on or the answer grace period confirms the menu has closed |
+| `acceptance_ms` | From Enter until the client shows progress, an empty prompt, or a different request |
 | `person_ms` | From handoff until the wrapper observes your answer |
 | `withdrawn_ms` | From recognition until withdrawal, including any wait after handoff |
+
+Look at `withdrawn_at` when a request disappears. Each withdrawal counts once, at the last stage Vapor could observe. A short screen clear during a redraw keeps one review and its deadline. A blank screen alone cannot confirm an answer.
+
+| Stage | What Vapor observed |
+| --- | --- |
+| `before_lookup` | The request ended before Vapor recorded a lookup. Some local checks skip lookup. |
+| `in_review` | Lookup started. Vapor recorded no result. |
+| `after_verdict` | The judge returned a result. Vapor recorded no Enter. |
+| `after_write` | Vapor wrote Enter and could not confirm that the client accepted it. Check the terminal before trying again. |
+| `after_handoff` | The request reached you before it closed. Check `causes` for the reason Vapor asked you. |
+| `unmeasured` | The observation lacks stage information. |
+
+For a specific request, run `vapor trail approvals --session ID` on the host. When Trail recorded the request, `rationale` can explain a withdrawal or preserve the earlier handoff reason. Treat that output as private. It can include command text and paths.
 
 `causes` groups the requests that reached you. `answer_expired` counts deadlines reached before Vapor could write Enter. A withdrawal contributes no successful review. A technical failure stays in the count if the request is withdrawn or you answer it. Private Mission mailboxes skip wrapper capture.
 
@@ -90,10 +103,11 @@ Vapor groups measurements by the version and build revision of the process that 
 Run `vapor health` to compare Auto across builds. In `vapor health --json`, look for these metrics in `development.comparisons`.
 
 - `auto_review_intervention` compares the share of Auto decisions that reached you. A request that reached you counts once, even if you answered it or the client withdrew it later. A withdrawal before a decision stays out of the denominator.
+- `auto_review_withdrawal` compares the share of closed Auto requests that ended without a confirmed answer. Each build contributes withdrawals and recorded answers. Open reviews, pending handoffs, and failures with no recorded outcome stay out. Use `withdrawal` for the rate across the full window.
 - `auto_review_latency` compares the median time for requests Vapor approved without a handoff. Fewer completed reviews can make that median fall. Check `withdrawn` and `untimed` alongside the handoff rate.
 - `auto_review_failure` compares the technical failure rate in Auto. A judge asking you to decide can raise the handoff rate without raising the error rate.
 
-With fewer than 20 matched observations per build, Vapor reports too few samples. With more data, it compares approximate intervals for median latency, handoff rate, or failure rate. Inspect the sample counts and the individual stages before acting on a regression. Repeated calls on the same machine can share a bottleneck. A signal never changes a route, approval setting, or installed build.
+With fewer than 20 matched observations per build, Vapor reports too few samples. With more data, it compares approximate intervals for median latency, handoff rate, withdrawal rate, or failure rate. Inspect the sample counts and the individual stages before acting on a regression. Repeated calls on the same machine can share a bottleneck. A signal never changes a route, approval setting, or installed build.
 
 ## Control local capture
 

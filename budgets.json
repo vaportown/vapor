@@ -17,9 +17,9 @@
       "note": "p99 latency of route_dispatch across 100 active Rex sessions (release; ratcheted 25 -> 10 -> 6 us; measured 2.6-3.6 us)."
     },
     "approval_menu_ms_p95": {
-      "max": 8,
+      "max": 4,
       "unit": "ms",
-      "goal": 4,
+      "goal": 2,
       "note": "p95 time to parse a Codex command menu and check its original lines and 64 joined readings against the fixed rules. The release test takes the best of three rounds of 40 menus. It excludes reviewer time and terminal I/O."
     },
     "mission_backfill_10000_ms": {

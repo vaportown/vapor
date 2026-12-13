@@ -21,6 +21,7 @@ pub enum Metric {
     AutoReviewFailure,
     AutoReviewLatency,
     AutoReviewIntervention,
+    AutoReviewWithdrawal,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -49,6 +50,7 @@ pub struct Comparison {
 pub enum Unit {
     FailurePercent,
     InterventionPercent,
+    WithdrawalPercent,
     MedianMs,
 }
 
@@ -125,6 +127,9 @@ impl Comparisons {
                 ..
             } => {
                 // spec[impl health.development.revisions]
+                if let Some(withdrawn) = outcome.withdrawal() {
+                    add(AutoReviewWithdrawal, u64::from(withdrawn));
+                }
                 if let Some(interrupted) = outcome.intervention(reached_person) {
                     add(AutoReviewIntervention, u64::from(interrupted));
                     if !interrupted && let Some(elapsed) = review_ms {
@@ -171,6 +176,7 @@ impl Comparisons {
                 | Metric::DispatchFailure
                 | Metric::AutoReviewFailure => Unit::FailurePercent,
                 Metric::AutoReviewIntervention => Unit::InterventionPercent,
+                Metric::AutoReviewWithdrawal => Unit::WithdrawalPercent,
                 _ => Unit::MedianMs,
             };
             let (before, lo, hi) = unit.interval(previous);
@@ -206,7 +212,7 @@ impl Unit {
         let n = count as f64;
         let z = 1.96;
         match self {
-            Self::FailurePercent | Self::InterventionPercent => {
+            Self::FailurePercent | Self::InterventionPercent | Self::WithdrawalPercent => {
                 // Wilson score interval stays useful at zero observed failures.
                 let p = values.iter().sum::<u64>() as f64 / n;
                 let divisor = 1.0 + z * z / n;

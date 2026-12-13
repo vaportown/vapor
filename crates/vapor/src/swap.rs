@@ -47,7 +47,10 @@ use vapor_vt::{
     shows_draft,
 };
 
-use crate::approvals::{ApprovalSettings, Approver, LastScreen, MenuInput, SessionFacts};
+use crate::approvals::{
+    APPROVAL_REDRAW_SETTLE, ApprovalFrame, ApprovalSettings, Approver, LastScreen, MenuInput,
+    SessionFacts,
+};
 use crate::autopilot::{
     AccountCopier, Continuation, ContinueAction, FolderAnswerer, INBOX_PERSON_QUIET_MS, Inbox,
     InboxAction, Observed, Pace, Status, StatusTracker, TermModes,
@@ -794,6 +797,16 @@ enum PtyEvent {
     Eof,
 }
 
+/// The last complete screen that could prove that the client moved on.
+/// Compare the parsed menu across complete observations. A digest can
+/// only invalidate an interrupted observation, never establish a match.
+struct ApprovalProgress {
+    class: ScreenClassification,
+    menu: Option<ApprovalRequest>,
+    since: Instant,
+    digest: u64,
+}
+
 struct LivePty {
     trail_source: Option<crate::trail::NativeSource>,
     /// The client's own conversation id, when it is known at launch.
@@ -823,6 +836,7 @@ struct LivePty {
     /// many times a second, as Codex does under an MCP tool approval: its output never
     /// goes quiet, but its screen does.
     last_change: Instant,
+    approval_progress: Option<ApprovalProgress>,
     /// A digest of the visible text, to tell when it changed.
     screen_digest: u64,
     /// The screen epoch at which `screen_digest` was last computed.
@@ -1117,6 +1131,7 @@ impl LivePty {
             started_at: SystemTime::now(),
             last_output: Instant::now(),
             last_change: Instant::now(),
+            approval_progress: None,
             screen_digest: 0,
             digest_epoch: 0,
             native_status: false,
@@ -1137,6 +1152,61 @@ impl LivePty {
             copy_asked_at: None,
             choice_audit: Default::default(),
         })
+    }
+
+    /// Count progress only while it is visible. A synchronized
+    /// redraw can leave the grid unchanged for a long time before showing it.
+    fn approval_frame<'a>(&mut self, view: &'a ScreenView, now: Instant) -> ApprovalFrame<'a> {
+        if !self.screen.frame_complete()
+            || !self.screen.drawn_since_resize()
+            || !self.output_current()
+        {
+            // Split color or cursor controls can leave the visible grid
+            // untouched. They neither prove progress nor erase its start.
+            if self
+                .approval_progress
+                .as_ref()
+                .is_some_and(|frame| frame.digest != self.screen_digest)
+            {
+                self.approval_progress = None;
+            }
+            return ApprovalFrame::Incomplete;
+        }
+        let previous = self.approval_progress.take();
+        if view.folder_question.is_some()
+            || view.account_copy.is_some()
+            || is_limit_state(view.classification).is_some()
+        {
+            return ApprovalFrame::OtherDialog;
+        }
+        let menu = view.approval.is_some();
+        if !menu && !view.at_empty_prompt && !at_work(view.classification) {
+            // Measure absence from the first visible clear, even when a
+            // synchronized redraw changed the grid much earlier.
+            return ApprovalFrame::Missing(Duration::ZERO);
+        }
+        // A status counter outside the menu must not restart the
+        // timer. A changed action, selection, or choice must restart it.
+        let mut progress = previous
+            .filter(|frame| {
+                frame.menu == view.approval && (menu || frame.class == view.classification)
+            })
+            .unwrap_or_else(|| ApprovalProgress {
+                class: view.classification,
+                menu: view.approval.clone(),
+                since: now,
+                digest: self.screen_digest,
+            });
+        let visible_for = now.saturating_duration_since(progress.since);
+        progress.digest = self.screen_digest;
+        self.approval_progress = Some(progress);
+        if let Some(request) = &view.approval {
+            ApprovalFrame::Visible(request, visible_for)
+        } else if visible_for >= APPROVAL_REDRAW_SETTLE {
+            ApprovalFrame::Progress
+        } else {
+            ApprovalFrame::Incomplete
+        }
     }
 
     fn observe_launch_choice(&mut self, gate: &SessionApproval, view: &ScreenView, input: u64) {
@@ -1825,6 +1895,7 @@ impl LivePty {
 
     /// Resizes the child's PTY (delivering `SIGWINCH`) and the mirrored screen model.
     fn resize(&mut self, size: TermSize) {
+        self.approval_progress = None;
         let _ = self.master.resize(PtySize {
             rows: size.rows.max(1),
             cols: size.cols.max(1),
@@ -1998,7 +2069,8 @@ fn compute_inbox_readiness(
 struct ApproverAtExit {
     approver: Approver,
     on_event: Option<EventCallback>,
-    prewarm_owned: bool,
+    activation: JudgeActivation,
+    standby: vapor_providers::judge::JudgeStandby,
 }
 
 impl std::ops::Deref for ApproverAtExit {
@@ -2022,9 +2094,37 @@ impl Drop for ApproverAtExit {
         {
             cb(PoolEvent::ApprovalUpdated(record));
         }
-        if self.prewarm_owned {
-            vapor_providers::judge::shutdown_standby();
+    }
+}
+
+#[derive(Default)]
+struct JudgeActivation(
+    Option<(
+        SessionPolicy,
+        AccountId,
+        vapor_core::approval::OversightLevel,
+    )>,
+);
+
+impl JudgeActivation {
+    fn changed(
+        &mut self,
+        policy: SessionPolicy,
+        account: &AccountId,
+        oversight: vapor_core::approval::OversightLevel,
+    ) -> bool {
+        if !policy.enabled {
+            return self.0.take().is_some();
         }
+        if let Some((previous, session, level)) = &self.0
+            && *previous == policy
+            && session == account
+            && *level == oversight
+        {
+            return false;
+        }
+        self.0 = Some((policy, account.clone(), oversight));
+        true
     }
 }
 
@@ -2749,9 +2849,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 + Duration::from_secs(15)
         };
         let mut oversight = session_oversight(active.provider);
-        let effective_judges = self.config.approvals.judges.effective_for(oversight);
         // Each judge gets its own time; past all of them, and a margin, the person decides.
-        let judge_deadline = judge_deadline_for(&effective_judges);
+        let judge_deadline =
+            judge_deadline_for(&self.config.approvals.judges.effective_for(oversight));
         let mut last_policy = self.approval_control.current();
         let may_prewarm = self.config.permits_judge_prewarm()
             && self.judge.is_none()
@@ -2767,7 +2867,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             .with_fast_allow(self.config.approvals.fast_allow && self.judge.is_none())
             .with_oversight(oversight),
             on_event: self.on_event.clone(),
-            prewarm_owned: false,
+            activation: JudgeActivation::default(),
+            standby: vapor_providers::judge::JudgeStandby::default(),
         };
         approver.apply_session_policy(last_policy.enabled, false, now_secs());
         let (judged_tx, judged_rx) = mpsc::channel::<(SessionPolicy, String, JudgeResult)>();
@@ -2825,7 +2926,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     if active.eof_seen {
                         Ok(PtyEvent::Eof)
                     } else {
-                        active.rx.recv_timeout(POLL_INTERVAL)
+                        active
+                            .rx
+                            .recv_timeout(approver.poll_timeout(Instant::now(), POLL_INTERVAL))
                     }
                 },
                 Ok,
@@ -2846,7 +2949,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     let cls = view.classification;
                     // A question can take several writes. Keep the input from
                     // before its first visible bytes across redraws and idle ticks.
-                    if view.folder_question.is_none()
+                    if approver.current_record().is_none()
+                        && view.folder_question.is_none()
                         && view.account_copy.is_none()
                         && view.approval.is_none()
                         && (view.at_empty_prompt || at_work(cls))
@@ -2884,8 +2988,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     if limit_reason.is_some()
                         && active.screen.frame_complete()
                         && active.screen.drawn_since_resize()
-                        && let Some(record) =
-                            approver.client_exited(now_secs(), LastScreen::Neither)
+                        && let Some(record) = approver.displaced(now_secs())
                     {
                         self.emit_event(PoolEvent::ApprovalUpdated(record));
                     }
@@ -3297,23 +3400,23 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 }
                 last_policy = policy;
             }
-            if policy.enabled && may_prewarm && !approver.prewarm_owned {
-                approver.prewarm_owned = true;
-                let transport = Arc::clone(&self.transport);
-                let judges = effective_judges.clone();
-                let session_account = active.account.id.clone();
-                let control = self.approval_control.clone();
-                std::thread::spawn(move || {
-                    if let Ok(accounts) = transport.list_accounts() {
-                        control.if_current(policy, || {
-                            vapor_providers::judge::prewarm_judge(
-                                &judges,
-                                &accounts,
-                                Some(&session_account),
-                            );
-                        });
-                    }
-                });
+            if may_prewarm
+                && approver
+                    .activation
+                    .changed(policy, &active.account.id, oversight)
+            {
+                if policy.enabled {
+                    let transport = Arc::clone(&self.transport);
+                    let control = self.approval_control.clone();
+                    approver.standby.activate(
+                        self.config.approvals.judges.effective_for(oversight),
+                        active.account.id.clone(),
+                        move || control.current() == policy,
+                        move || transport.list_accounts().ok(),
+                    );
+                } else {
+                    approver.standby.disable();
+                }
             }
             active.observe_launch_choice(
                 &self.approval_control,
@@ -3426,23 +3529,21 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     )?;
                 }
             }
-            if view.folder_question.is_none()
-                && view.account_copy.is_none()
-                && is_limit_state(view.classification).is_none()
-                && active.screen.frame_complete()
-                && active.screen.drawn_since_resize()
-                && self.approval_control.current() == policy
-            {
+            if self.approval_control.current() == policy {
                 let stamp = now_secs();
-                // Attribute input at the boundary between frames. Rounding a
-                // timestamp to milliseconds can join two adjacent requests.
-                approver.input_before_display(now, before_selection.generation);
+                let frame = active.approval_frame(&view, now);
+                // Input before this frame belongs to the request being replaced.
+                // During an unfinished redraw input immediately stops the review.
+                let before = if matches!(frame, ApprovalFrame::Incomplete) {
+                    router.selection().generation
+                } else {
+                    before_selection.generation
+                };
+                approver.input_before_display(now, before);
                 let mut step = approver.observe_before_input(
                     now,
                     stamp,
-                    view.approval.as_ref(),
-                    view.at_empty_prompt,
-                    now.duration_since(active.last_change),
+                    frame,
                     None,
                     active.provider,
                     &active.account.id,
@@ -3450,29 +3551,35 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     || active.screen.tail_text(40),
                     &active.modes,
                 );
-                if view.approval.is_none() && at_work(view.classification) {
-                    approver.work_resumed();
+                let visible = matches!(frame, ApprovalFrame::Visible(..));
+                if visible {
+                    approver.keep_selection(
+                        now,
+                        stamp,
+                        MenuInput {
+                            menu_start: selection.generation,
+                            before_display: before_selection.read,
+                            current: router.selection().generation,
+                        },
+                        &mut step,
+                    );
+                } else if matches!(frame, ApprovalFrame::Progress) {
+                    menu_input = None;
                 }
-                approver.keep_selection(
-                    now,
-                    stamp,
-                    MenuInput {
-                        menu_start: selection.generation,
-                        before_display: before_selection.read,
-                        current: router.selection().generation,
-                    },
-                    &mut step,
-                );
-                if view.approval.is_some()
+                if visible
                     && selection.current()
                     && active.output_current()
                     && self.approval_control.current() == policy
                 {
+                    let wake = active.wake_tx.clone();
                     approver.advance_checks(
                         Instant::now(),
                         stamp,
                         &facts,
                         || active.screen.tail_text(40),
+                        move || {
+                            let _ = wake.send(PtyEvent::Wake);
+                        },
                         &mut step,
                     );
                 }
@@ -3499,7 +3606,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     }
                 }
                 if let Some((approval_id, prompt)) =
-                    approver.dispatch_review(step.judge, active.output_current())
+                    approver.dispatch_review(step.judge, visible && active.output_current())
                     && selection.current()
                     && let Some(pending) = approver.watch_judgment(&approval_id)
                 {
@@ -3508,6 +3615,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     let judges = self.config.approvals.judges.effective_for(oversight);
                     let judge = self.judge.clone();
                     let session_account = active.account.id.clone();
+                    let standby = approver.standby.ticket();
                     let done = judged_tx.clone();
                     let wake = active.wake_tx.clone();
                     let gate = self.approval_control.clone();
@@ -3530,7 +3638,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             },
                             |accounts| match &judge {
                                 Some(judge) => judge(&prompt),
-                                None => vapor_providers::judge::run_judge(
+                                None => standby.run_judge(
                                     &judges,
                                     accounts,
                                     Some(&session_account),
@@ -6467,6 +6575,27 @@ mod tests {
     }
 
     #[test]
+    fn prewarm_follows_account_oversight_and_each_policy_activation_once() {
+        use vapor_core::approval::OversightLevel::{Elevated, Fast};
+        let mut activation = JudgeActivation::default();
+        let control = SessionApproval::new(false);
+        let first = AccountId("first".into());
+        let second = AccountId("second".into());
+        assert!(!activation.changed(control.current(), &first, Fast));
+        control.set_enabled(true);
+        assert!(activation.changed(control.current(), &first, Elevated));
+        assert!(!activation.changed(control.current(), &first, Elevated));
+        assert!(activation.changed(control.current(), &second, Elevated));
+        assert!(activation.changed(control.current(), &second, Fast));
+        control.set_enabled(false);
+        control.set_enabled(true);
+        assert!(activation.changed(control.current(), &second, Fast));
+        control.set_enabled(false);
+        assert!(activation.changed(control.current(), &second, Fast));
+        assert!(!activation.changed(control.current(), &second, Fast));
+    }
+
+    #[test]
     fn private_mailbox_passes_cannot_prewarm_an_approval_judge() {
         use crate::approvals::ApprovalMode;
         let mut config = RunnerConfig::new(ProviderKind::Claude, ".");
@@ -7230,22 +7359,50 @@ mod tests {
 
     #[test]
     fn an_enter_whose_write_failed_is_not_reported_approved() {
-        // Every key write fails. The client clears the request once Vapor tried to press
-        // it, so only the failed write stands between the request and Approved.
-        let dir = unique_temp_dir("key-write-failed");
-        let failed = dir.join("failed");
+        // spec[verify health.review.outcomes]
+        use vapor_store::local_health::{Development, ReviewCause, Scope};
+        let dir = tempfile::tempdir().unwrap();
+        let store = Development::in_state(dir.path());
+        store.configure(true).unwrap();
+        let failed = dir.path().join("failed");
         super::key_hooks::KEYS_FAIL.with(|path| *path.borrow_mut() = Some(failed.clone()));
-        let states = run_approval_session(
+        let (states, result) = run_approval_with(
+            health::Health::fixture(&store),
             "key-write-failed-run",
             &format!(
                 "#!/bin/sh\nstty -icanon -echo\ncat '$QUESTION'\n{}{CLEAR}exit 0\n",
                 wait_for(&failed.to_string_lossy())
             ),
             approves,
+            BufWriter::default(),
         );
         super::key_hooks::KEYS_FAIL.with(|path| *path.borrow_mut() = None);
-        let _ = fs::remove_dir_all(&dir);
-        assert_eq!(states, [ApprovalState::Reviewing, ApprovalState::Withdrawn]);
+        assert_eq!(result.unwrap().exit_code, 0);
+        assert!(failed.is_file());
+        let a = store.report(Scope::default()).unwrap().current.approvals;
+        assert_eq!((a.auto, a.withdrawn, a.approved), (1, 1, 0));
+        assert_eq!((a.request_to_write_ms.count, a.acceptance_ms.count), (0, 0));
+
+        // The client can take longer than the grace period to see the marker.
+        // Only an expired write can put a handoff before the withdrawal.
+        if a.answer_expired == 0 {
+            assert_eq!((a.reached_person, a.failed), (0, 0));
+            assert_eq!(states, [ApprovalState::Reviewing, ApprovalState::Withdrawn]);
+        } else {
+            assert_eq!((a.answer_expired, a.reached_person, a.failed), (1, 1, 1));
+            assert_eq!(a.causes.get(&ReviewCause::DeliveryFailed), Some(&1));
+            assert!(
+                Duration::from_millis(a.review_ms.p50.unwrap()) >= Pace::default().answer_grace
+            );
+            assert_eq!(
+                states,
+                [
+                    ApprovalState::Reviewing,
+                    ApprovalState::Escalated,
+                    ApprovalState::Withdrawn,
+                ]
+            );
+        }
     }
 
     #[test]
@@ -7642,6 +7799,65 @@ mod tests {
     }
 
     #[test]
+    fn failed_approval_write_before_and_at_the_answer_deadline() {
+        // spec[verify approval-request.reread]
+        for still_open in [false, true] {
+            let (mut pty, _reader, attempts, pace) = idle_handoff_client();
+            // Fail inside the writer, after checking the screen under the lock.
+            let mut tried = attempts.clone();
+            pty.writer = Arc::new(Mutex::new(Box::new(FailingHost(move |bytes: &[u8]| {
+                tried.write_all(bytes).unwrap();
+                true
+            }))));
+            // Keep the writer's clock behind both synthetic observations.
+            let start = Instant::now() + Duration::from_secs(60);
+            let mut approver = approved_sample(&mut pty, start, pace);
+            let offered = start + Duration::from_millis(400);
+            let key = sample_step(&mut approver, &pty, offered).keys.unwrap();
+            assert_eq!(key, b"\r");
+            pty.send_approval_key(key, || true, &mut approver);
+            assert!(approver.written_answer().is_none());
+
+            // The client either clears the menu before expiry or leaves
+            // it on screen for the first observation at the deadline.
+            let deadline = offered + pace.answer_grace;
+            assert_eq!(approver.key_deadline(), Some(deadline));
+            let before = deadline - Duration::from_nanos(1);
+            let waiting = sample_step(&mut approver, &pty, before);
+            assert!(waiting.records.is_empty() && waiting.keys.is_none());
+            assert_eq!(
+                approver.current_record().unwrap().state,
+                ApprovalState::Reviewing
+            );
+            if still_open {
+                let expired = sample_step(&mut approver, &pty, deadline);
+                assert!(expired.keys.is_none());
+                let [record] = expired.records.as_slice() else {
+                    panic!("expected one handoff");
+                };
+                assert_eq!(record.state, ApprovalState::Escalated);
+            }
+            let id = &approver.current_record().unwrap().approval_id;
+            assert_eq!(approver.answer_expired(id), still_open);
+            assert_eq!(
+                approver.review_cause(id),
+                still_open.then_some(vapor_store::local_health::ReviewCause::DeliveryFailed)
+            );
+            pty.draw(vapor_vt::samples::CLAUDE_IDLE.as_bytes());
+            let clear = sample_step(
+                &mut approver,
+                &pty,
+                if still_open { deadline } else { before },
+            );
+            assert!(clear.keys.is_none());
+            assert_eq!(clear.records.len(), 1);
+            assert_eq!(clear.records[0].state, ApprovalState::Withdrawn);
+            assert!(approver.current_record().is_none());
+            assert_eq!(attempts.text(), "\r");
+        }
+    }
+
+    #[test]
     fn a_failed_approval_flush_never_writes_again_on_a_redrawn_menu() {
         // spec[verify approval-request.reread]
         use crate::approvals::ApprovalMode;
@@ -7966,7 +8182,7 @@ mod tests {
         use crate::approvals::ApprovalMode;
         pty.draw(vapor_vt::samples::CLAUDE_COMMAND_APPROVAL.as_bytes());
         let mut approver = Approver::new(ApprovalMode::Auto, SessionId("fixture".into()), pace);
-        let (id, prompt) = sample_step(&mut approver, pty, start).judge.unwrap();
+        let (id, prompt) = terminal_step(&mut approver, pty, start).judge.unwrap();
         assert!(approver.judged(&id, approves(&prompt), 1_000).is_none());
         approver
     }
@@ -8031,6 +8247,424 @@ mod tests {
             .approvals;
         assert_eq!((a.withdrawn, a.failed, a.answer_expired), (1, 1, 1));
         assert_eq!((a.request_to_write_ms.count, a.acceptance_ms.count), (0, 0));
+    }
+
+    fn terminal_step(
+        approver: &mut Approver,
+        pty: &mut LivePty,
+        at: Instant,
+    ) -> crate::approvals::ApproverStep {
+        let view = ScreenView::read(pty);
+        let frame = pty.approval_frame(&view, at);
+        approver.observe_before_input(
+            at,
+            1_000,
+            frame,
+            None,
+            pty.provider,
+            &pty.account.id,
+            &SessionFacts::default(),
+            || pty.screen.tail_text(40),
+            &pty.modes,
+        )
+    }
+
+    fn approval_screens() -> [(ProviderKind, &'static str, &'static str, &'static str); 3] {
+        use vapor_vt::samples::*;
+        let codex = "\x1b[2J\x1b[H  Would you like to run the following command?\r\n\r\n  Thread: /root/check\r\n\r\n  Environment: local\r\n\r\n  Reason: Run the test suite.\r\n\r\n  $ cargo test\r\n\r\n› 1. Yes, proceed (y)\r\n  2. No, and tell Codex what to do differently (esc)\r\n\r\n  Press enter to confirm or esc to cancel or o to open thread";
+        [
+            (
+                ProviderKind::Claude,
+                CLAUDE_COMMAND_APPROVAL,
+                CLAUDE_WORKING,
+                CLAUDE_IDLE,
+            ),
+            (ProviderKind::Codex, codex, CODEX_WORKING, CODEX_IDLE),
+            (
+                ProviderKind::Antigravity,
+                ANTIGRAVITY_COMMAND_APPROVAL,
+                ANTIGRAVITY_WORKING,
+                ANTIGRAVITY_IDLE,
+            ),
+        ]
+    }
+
+    // spec[verify approval-request.reread]
+    #[test]
+    fn a_hidden_clear_starts_the_gap_only_when_the_clear_is_visible() {
+        use crate::approvals::{ApprovalMode, ApproverStep};
+        let (mut pty, _reader, _written, pace) = idle_handoff_client();
+        for (provider, menu, _, _) in approval_screens() {
+            pty.provider = provider;
+            let start = Instant::now();
+            let at = |ms| start + Duration::from_millis(ms);
+            let mut approver = Approver::new(ApprovalMode::Auto, SessionId("blank".into()), pace);
+            pty.draw(menu.as_bytes());
+            let (id, prompt) = terminal_step(&mut approver, &mut pty, start).judge.unwrap();
+            pty.draw(b"\x1b[?2026h\x1b[2J\x1b[H");
+            assert_eq!(
+                terminal_step(&mut approver, &mut pty, at(10)),
+                ApproverStep::default()
+            );
+            pty.draw(b"\x1b[?2026l");
+            assert_eq!(
+                terminal_step(&mut approver, &mut pty, at(260)),
+                ApproverStep::default()
+            );
+            assert!(approver.judged(&id, approves(&prompt), 1_000).is_none());
+            pty.draw(menu.as_bytes());
+            assert_eq!(
+                terminal_step(&mut approver, &mut pty, at(261)),
+                ApproverStep::default()
+            );
+            assert_eq!(
+                terminal_step(&mut approver, &mut pty, at(281)).keys,
+                Some(&b"\r"[..])
+            );
+        }
+    }
+
+    fn different_menu(menu: &str) -> String {
+        menu.replace(vapor_vt::samples::APPROVAL_COMMAND, "cargo check")
+            .replace("  $ cargo test", "  $ cargo check")
+            .replace("   ls\r", "   cargo check\r")
+    }
+
+    // spec[verify approval-request.reread]
+    #[test]
+    fn a_status_counter_cannot_starve_a_stable_replacement() {
+        use crate::approvals::{ApprovalMode, ApproverStep};
+        let (mut pty, _reader, _written, pace) = idle_handoff_client();
+        for (provider, menu, _, _) in approval_screens() {
+            pty.provider = provider;
+            let start = Instant::now();
+            let at = |ms| start + Duration::from_millis(ms);
+            let mut approver = Approver::new(ApprovalMode::Auto, SessionId("counter".into()), pace);
+            pty.draw(menu.as_bytes());
+            let (id, prompt) = terminal_step(&mut approver, &mut pty, start).judge.unwrap();
+            assert!(approver.judged(&id, approves(&prompt), 1_000).is_none());
+            assert_eq!(
+                terminal_step(&mut approver, &mut pty, at(20)).keys,
+                Some(&b"\r"[..])
+            );
+            approver.key_written(at(20));
+            let other = different_menu(menu).replacen("\x1b[H", "\x1b[H\r\n", 1);
+            pty.draw(other.as_bytes());
+            let shown = ScreenView::read(&pty).approval.unwrap();
+            assert_eq!(shown.summary, "cargo check");
+            let mut keys = 0;
+            for ms in (30..=80).step_by(5) {
+                pty.draw(format!("\x1b[1;95H{}", ms / 5 % 10).as_bytes());
+                assert_eq!(ScreenView::read(&pty).approval.as_ref(), Some(&shown));
+                let step = terminal_step(&mut approver, &mut pty, at(ms));
+                if ms < 45 {
+                    assert_eq!(step, ApproverStep::default());
+                } else if ms == 45 {
+                    assert_eq!(step.records[0].state, ApprovalState::Approved);
+                    let (next, question) = step.judge.unwrap();
+                    assert_ne!(next, id);
+                    assert!(approver.judged(&next, approves(&question), 1_000).is_none());
+                }
+                if let Some(key) = step.keys {
+                    assert_eq!(key, b"\r");
+                    keys += 1;
+                    approver.key_written(at(ms));
+                }
+            }
+            assert_eq!(keys, 1);
+        }
+    }
+
+    // spec[verify approval-request.once-only]
+    #[test]
+    fn a_fleeting_second_menu_cannot_confirm_an_answer_or_restore_a_verdict() {
+        use crate::approvals::{ApprovalMode, ApproverStep};
+        let (mut pty, _reader, _written, pace) = idle_handoff_client();
+        for (provider, menu, _, _) in approval_screens() {
+            pty.provider = provider;
+            let other = different_menu(menu);
+            for written in [false, true] {
+                let start = Instant::now();
+                let at = |ms| start + Duration::from_millis(ms);
+                let mut approver =
+                    Approver::new(ApprovalMode::Auto, SessionId("competing".into()), pace);
+                pty.draw(menu.as_bytes());
+                let (id, prompt) = terminal_step(&mut approver, &mut pty, start).judge.unwrap();
+                assert!(approver.judged(&id, approves(&prompt), 1000).is_none());
+                if written {
+                    assert_eq!(
+                        terminal_step(&mut approver, &mut pty, at(20)).keys,
+                        Some(&b"\r"[..])
+                    );
+                    approver.key_written(at(20));
+                }
+                pty.draw(other.as_bytes());
+                assert_eq!(
+                    terminal_step(&mut approver, &mut pty, at(30)),
+                    ApproverStep::default()
+                );
+                pty.draw(menu.as_bytes());
+                for ms in [31, 51, 70] {
+                    let step = terminal_step(&mut approver, &mut pty, at(ms));
+                    assert!(step.keys.is_none() && step.judge.is_none());
+                    assert!(
+                        !step
+                            .records
+                            .iter()
+                            .any(|r| r.state == ApprovalState::Approved)
+                    );
+                }
+                assert_eq!(approver.current_record().unwrap().approval_id, id);
+                assert_eq!(approver.waiting_on_person().is_some(), !written);
+                pty.draw(other.as_bytes());
+                assert_eq!(
+                    terminal_step(&mut approver, &mut pty, at(80)),
+                    ApproverStep::default()
+                );
+                let next = terminal_step(&mut approver, &mut pty, at(100));
+                assert_eq!(
+                    next.records[0].state,
+                    if written {
+                        ApprovalState::Approved
+                    } else {
+                        ApprovalState::Withdrawn
+                    }
+                );
+                assert_ne!(next.judge.unwrap().0, id);
+            }
+        }
+    }
+
+    // spec[verify approval-request.reread]
+    #[test]
+    fn a_queued_frame_cannot_confirm_enter_by_showing_a_different_menu() {
+        use crate::approvals::{ApprovalMode, ApproverStep};
+        let (mut pty, _reader, _written, pace) = idle_handoff_client();
+        for (provider, menu, _, _) in approval_screens() {
+            pty.provider = provider;
+            let changed = different_menu(menu);
+            assert_ne!(changed, menu);
+            let start = Instant::now();
+            let at = |ms| start + Duration::from_millis(ms);
+            let mut approver = Approver::new(ApprovalMode::Auto, SessionId("queued".into()), pace);
+            pty.draw(menu.as_bytes());
+            let (id, prompt) = terminal_step(&mut approver, &mut pty, start).judge.unwrap();
+            assert!(approver.judged(&id, approves(&prompt), 1_000).is_none());
+            assert_eq!(
+                terminal_step(&mut approver, &mut pty, at(20)).keys,
+                Some(&b"\r"[..])
+            );
+            approver.key_written(at(20));
+
+            // Two writes have already completed. Only the first is displayed.
+            pty.reads.fetch_add(2, Ordering::Release);
+            pty.absorb(changed.as_bytes(), false);
+            assert!(!pty.output_current());
+            assert_eq!(
+                ScreenView::read(&pty).approval.unwrap().summary,
+                "cargo check"
+            );
+            assert_eq!(
+                terminal_step(&mut approver, &mut pty, at(30)),
+                ApproverStep::default()
+            );
+            pty.absorb(menu.as_bytes(), false);
+            assert!(pty.output_current());
+            for ms in [31, 51] {
+                assert_eq!(
+                    terminal_step(&mut approver, &mut pty, at(ms)),
+                    ApproverStep::default()
+                );
+            }
+            assert_eq!(approver.current_record().unwrap().approval_id, id);
+        }
+    }
+
+    // spec[verify health.review.outcomes]
+    #[test]
+    fn split_controls_do_not_starve_an_unchanged_work_screen() {
+        use crate::approvals::ApproverStep;
+        use vapor_vt::samples::CLAUDE_WORKING;
+        let (mut pty, _reader, _written, pace) = idle_handoff_client();
+        for (open, close, queued) in [
+            ("\x1b[", "0m", false),
+            ("\x1b[?2026h", "\x1b[?2026l", false),
+            ("\x1b[0m", "\x1b[0m", true),
+        ] {
+            let start = Instant::now();
+            let at = |ms| start + Duration::from_millis(ms);
+            let mut approver = approved_sample(&mut pty, start, pace);
+            assert_eq!(
+                terminal_step(&mut approver, &mut pty, at(20)).keys,
+                Some(&b"\r"[..])
+            );
+            approver.key_written(at(20));
+            pty.draw(CLAUDE_WORKING.as_bytes());
+            assert_eq!(
+                terminal_step(&mut approver, &mut pty, at(30)),
+                ApproverStep::default()
+            );
+            for ms in [40, 50] {
+                if queued {
+                    pty.reads.fetch_add(1, Ordering::Release);
+                }
+                pty.draw(open.as_bytes());
+                assert_eq!(
+                    terminal_step(&mut approver, &mut pty, at(ms - 1)),
+                    ApproverStep::default()
+                );
+                if queued {
+                    pty.absorb(close.as_bytes(), false);
+                } else {
+                    pty.draw(close.as_bytes());
+                }
+                let step = terminal_step(&mut approver, &mut pty, at(ms));
+                if ms == 40 {
+                    assert_eq!(step, ApproverStep::default());
+                } else {
+                    assert_eq!(step.records.len(), 1);
+                    assert_eq!(step.records[0].state, ApprovalState::Approved);
+                }
+            }
+        }
+    }
+
+    // spec[verify approval-request.reread]
+    #[test]
+    fn hidden_work_cannot_confirm_an_answer_or_start_an_identical_review() {
+        use crate::approvals::{ApprovalMode, ApproverStep};
+        let (mut pty, _reader, _written, pace) = idle_handoff_client();
+        for (provider, menu, work, idle) in approval_screens() {
+            pty.provider = provider;
+            for background in [work, idle] {
+                let start = Instant::now();
+                let at = |ms| start + Duration::from_millis(ms);
+                let mut approver =
+                    Approver::new(ApprovalMode::Auto, SessionId("hidden".into()), pace);
+                pty.draw(menu.as_bytes());
+                let open = terminal_step(&mut approver, &mut pty, start);
+                let (id, prompt) = open.judge.unwrap();
+                assert!(approver.judged(&id, approves(&prompt), 1_000).is_none());
+                assert_eq!(
+                    terminal_step(&mut approver, &mut pty, at(20)).keys,
+                    Some(&b"\r"[..])
+                );
+                approver.key_written(at(20));
+
+                // Synchronized output changed the grid at 60 but kept
+                // the background hidden until the closing sequence at 90.
+                pty.draw(format!("\x1b[?2026h{background}").as_bytes());
+                assert!(!pty.screen.frame_complete());
+                assert_eq!(
+                    terminal_step(&mut approver, &mut pty, at(60)),
+                    ApproverStep::default()
+                );
+                pty.draw(b"\x1b[?2026l");
+                assert!(pty.screen.frame_complete());
+                assert_eq!(
+                    terminal_step(&mut approver, &mut pty, at(90)),
+                    ApproverStep::default(),
+                    "{provider:?}"
+                );
+                pty.draw(menu.as_bytes());
+                for ms in [91, 111] {
+                    assert_eq!(
+                        terminal_step(&mut approver, &mut pty, at(ms)),
+                        ApproverStep::default()
+                    );
+                }
+                assert_eq!(approver.current_record().unwrap().approval_id, id);
+                pty.draw(background.as_bytes());
+                assert_eq!(
+                    terminal_step(&mut approver, &mut pty, at(120)),
+                    ApproverStep::default()
+                );
+                let moved = terminal_step(&mut approver, &mut pty, at(140));
+                assert_eq!(moved.records.len(), 1);
+                assert_eq!(moved.records[0].state, ApprovalState::Approved);
+            }
+        }
+    }
+
+    // spec[verify approval-request.reread]
+    #[test]
+    fn split_menu_redraws_keep_one_review_until_a_settled_work_frame() {
+        use crate::approvals::{ApprovalMode, ApproverStep};
+        let (mut pty, _reader, written, pace) = idle_handoff_client();
+        for (provider, menu, work, _) in approval_screens() {
+            pty.provider = provider;
+            let mut approver = Approver::new(ApprovalMode::Auto, SessionId("redraw".into()), pace);
+            let start = Instant::now();
+            let at = |ms| start + Duration::from_millis(ms);
+            pty.draw(menu.as_bytes());
+            let open = terminal_step(&mut approver, &mut pty, start);
+            let (id, prompt) = open.judge.expect("readable permission request");
+            let live = approver.watch_judgment(&id).unwrap();
+            for (i, split) in [7, 9, 16, 23].into_iter().enumerate() {
+                let ms = 10 * (i as u64 + 1);
+                let (left, right) = menu.as_bytes().split_at(split);
+                pty.draw(left);
+                assert!(ScreenView::read(&pty).approval.is_none());
+                assert_eq!(
+                    terminal_step(&mut approver, &mut pty, at(ms)),
+                    ApproverStep::default()
+                );
+                assert!(live());
+                pty.draw(right);
+                assert_eq!(
+                    terminal_step(&mut approver, &mut pty, at(ms + 1)),
+                    ApproverStep::default()
+                );
+            }
+            assert!(approver.judged(&id, approves(&prompt), 1_000).is_none());
+            assert!(!live());
+            let answer = terminal_step(&mut approver, &mut pty, at(60));
+            assert_eq!(answer.keys, Some(&b"\r"[..]));
+            approver.key_written(at(60));
+            // A glimpse of the background under the same menu cannot
+            // confirm the answer or authorize a second submission.
+            pty.draw(work.as_bytes());
+            assert_eq!(
+                terminal_step(&mut approver, &mut pty, at(61)),
+                ApproverStep::default()
+            );
+            pty.draw(menu.as_bytes());
+            assert_eq!(
+                terminal_step(&mut approver, &mut pty, at(63)),
+                ApproverStep::default()
+            );
+            pty.draw(work.as_bytes());
+            assert_eq!(
+                terminal_step(&mut approver, &mut pty, at(75)),
+                ApproverStep::default()
+            );
+            let progress = terminal_step(&mut approver, &mut pty, at(95));
+            assert_eq!(progress.records.len(), 1, "{provider:?}");
+            assert_eq!(progress.records[0].state, ApprovalState::Approved);
+            pty.draw(menu.as_bytes());
+            let next = terminal_step(&mut approver, &mut pty, at(100));
+            assert_ne!(next.judge.unwrap().0, id);
+            assert!(next.keys.is_none());
+        }
+        assert_eq!(written.text(), "");
+    }
+
+    // spec[verify approval-request.reread]
+    #[test]
+    fn launch_questions_retire_a_review_even_when_the_client_never_redraws_again() {
+        use vapor_vt::samples::{CLAUDE_ACCOUNT_COPY_QUESTION, CLAUDE_FOLDER_QUESTION};
+        let (mut pty, _reader, written, pace) = idle_handoff_client();
+        for dialog in [CLAUDE_ACCOUNT_COPY_QUESTION, CLAUDE_FOLDER_QUESTION] {
+            let at = Instant::now();
+            let mut approver = approved_sample(&mut pty, at, pace);
+            pty.draw(dialog.as_bytes());
+            let end = terminal_step(&mut approver, &mut pty, at + Duration::from_millis(10));
+            assert!(end.keys.is_none());
+            assert_eq!(end.records.len(), 1);
+            assert_eq!(end.records[0].state, ApprovalState::Withdrawn);
+            assert!(!approver.engaged());
+        }
+        assert_eq!(written.text(), "");
     }
 
     #[test]

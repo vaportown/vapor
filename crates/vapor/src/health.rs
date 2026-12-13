@@ -12,6 +12,7 @@ use std::fmt::Write;
 use vapor_os::host_health::HostHealth;
 use vapor_store::local_health::{
     Comparison, Development, Distribution, Fraction, Metric, Report, ReviewCause, Scope, Signal,
+    WithdrawalStage,
 };
 
 const USAGE: &str = "usage: vapor health [--json] [--session ID] [--mission ID] [--harness ID] [--model ID] [--client VERSION] | development on|off";
@@ -207,6 +208,7 @@ fn bounded_latency(lower: &Distribution, upper: &Distribution) -> String {
 fn approval_change(change: &Comparison) -> Option<String> {
     let (name, suffix) = match change.metric {
         Metric::AutoReviewIntervention => ("Handoffs in Auto", "%"),
+        Metric::AutoReviewWithdrawal => ("Withdrawals in Auto", "%"),
         Metric::AutoReviewFailure => ("Review errors in Auto", "%"),
         Metric::AutoReviewLatency => ("Median approval time in Auto", " ms"),
         _ => return None,
@@ -324,6 +326,11 @@ impl Snapshot {
             "Intervention in Auto  {}",
             percent(&approvals.intervention)
         );
+        let _ = writeln!(
+            text,
+            "Withdrawn among closed requests in Auto  {}",
+            percent(&approvals.withdrawal)
+        );
         for row in self
             .development
             .comparisons
@@ -352,6 +359,17 @@ impl Snapshot {
                 ReviewCause::PersonTookOver => "You took over",
             };
             let _ = writeln!(text, "  {reason}  {count}");
+        }
+        for (stage, count) in &approvals.withdrawn_at {
+            let when = match stage {
+                WithdrawalStage::BeforeLookup => "before a recorded lookup",
+                WithdrawalStage::InReview => "during review",
+                WithdrawalStage::AfterVerdict => "after a review result",
+                WithdrawalStage::AfterWrite => "after Enter without confirmation",
+                WithdrawalStage::AfterHandoff => "after handoff",
+                WithdrawalStage::Unmeasured => "with no stage recorded",
+            };
+            let _ = writeln!(text, "  Withdrawn {when}  {count}");
         }
         if approvals.answer_expired > 0 {
             let _ = writeln!(
@@ -470,6 +488,13 @@ mod tests {
             approval_change(&change).unwrap(),
             "Handoffs in Auto  50.0% to 5.0% (20 matched per build, improved)"
         );
+        change.metric = Metric::AutoReviewWithdrawal;
+        change.unit = Unit::WithdrawalPercent;
+        assert!(
+            approval_change(&change)
+                .unwrap()
+                .starts_with("Withdrawals in Auto  50.0% to 5.0%")
+        );
         change.metric = Metric::AutoReviewFailure;
         change.unit = Unit::FailurePercent;
         assert!(
@@ -486,6 +511,39 @@ mod tests {
         );
         change.metric = Metric::SwitchLatency;
         assert_eq!(approval_change(&change), None);
+    }
+
+    // spec[verify health.review.outcomes]
+    #[test]
+    fn withdrawals_show_the_last_stage_even_without_a_measured_answer() {
+        let mut current = vapor_store::local_health::Window {
+            observations: 3,
+            ..Default::default()
+        };
+        current.approvals.withdrawn = 3;
+        current.approvals.withdrawn_at.extend([
+            (WithdrawalStage::AfterWrite, 2),
+            (WithdrawalStage::Unmeasured, 1),
+        ]);
+        let report = Snapshot {
+            version: 1,
+            host: None,
+            development: Report {
+                enabled: true,
+                at_secs: 0,
+                retention_secs: 60,
+                max_observations: 10,
+                current,
+                previous: None,
+                comparisons: Vec::new(),
+                other_build_observations: 0,
+            },
+        };
+        let text = report.text();
+        assert!(text.contains("3 withdrawn"));
+        assert!(text.contains("Withdrawn after Enter without confirmation  2"));
+        assert!(text.contains("Withdrawn with no stage recorded  1"));
+        assert!(!text.contains("Withdrawn during review"));
     }
 
     #[test]
