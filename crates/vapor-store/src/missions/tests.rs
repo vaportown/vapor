@@ -1372,6 +1372,87 @@ fn mission_passes_list_two_passes_started_in_one_second_newest_first() {
 }
 
 #[test]
+fn forum_claim_receipts_follow_the_eligible_pass_and_leave_its_funding_untouched() {
+    use vapor_proto::forum_claim::{ClaimCommand, ClaimLookup, ClaimOperation};
+    let db = VaporStore::open_in_memory(HOST).unwrap();
+    create(&db, MissionWake::At { at_secs: 100 });
+    let run = db.mission_admit(HOST, 100).unwrap().unwrap();
+    let claim = ClaimCommand {
+        request_id: "receipt-1".into(),
+        project: "vapor".into(),
+        work_item_id: format!("claim.{}.review", db.device_id()),
+        expected_fence: 0,
+        operation: ClaimOperation::Claim {
+            title: "Review the release".into(),
+            advisory_paths: vec![],
+            depends_on: vec![],
+            lease_secs: 60,
+        },
+    };
+    let submit = |cmd: &ClaimCommand| db.mission_forum_claim(HOST, &run.id, cmd, || 101);
+    let read = || {
+        db.read_forum_claim(
+            HOST,
+            Some(&run.id),
+            &ClaimLookup {
+                project: claim.project.clone(),
+                work_item_id: claim.work_item_id.clone(),
+            },
+            || 101,
+        )
+    };
+    assert!(submit(&claim).is_err());
+    db.mission_claim_launch(HOST, &run.id).unwrap();
+    let before = read_mission(&db, 101);
+    let receipt = submit(&claim).unwrap();
+    assert_eq!(read().unwrap().fence, receipt.fence);
+    assert_eq!(receipt.holder.as_deref(), Some(run.id.as_str()));
+    assert_eq!(read_mission(&db, 101), before);
+    assert_eq!(submit(&claim).unwrap(), receipt);
+    let other = ClaimCommand {
+        project: "other".into(),
+        work_item_id: format!("claim.{}.other", db.device_id()),
+        request_id: "other".into(),
+        ..claim.clone()
+    };
+    assert!(submit(&other).is_err());
+    db.person_forum_claim(HOST, &other, || 101).unwrap();
+    let foreign = ClaimLookup {
+        project: other.project,
+        work_item_id: other.work_item_id,
+    };
+    assert!(db.read_forum_claim(HOST, None, &foreign, || 101).is_ok());
+    assert!(
+        db.read_forum_claim(HOST, Some(&run.id), &foreign, || 101)
+            .is_err()
+    );
+    let pause = command("m", "pause", before.revision, MissionAction::Pause);
+    let paused = db.mission_command(HOST, &pause, 101).unwrap();
+    assert!(submit(&claim).is_err());
+    assert!(read().is_err());
+    assert!(db.mission_admit(HOST, 101).unwrap().is_none());
+    let resume = command("m", "resume", paused.revision, MissionAction::Resume);
+    let resumed = db.mission_command(HOST, &resume, 101).unwrap();
+    assert_eq!(submit(&claim).unwrap(), receipt);
+    assert_eq!(read().unwrap().holder, receipt.holder);
+    let edit = command(
+        "m",
+        "edit",
+        resumed.revision,
+        MissionAction::Edit {
+            brief: brief(MissionWake::Manual),
+        },
+    );
+    db.mission_command(HOST, &edit, 101).unwrap();
+    assert!(submit(&claim).is_err());
+    assert!(read().is_err());
+    assert_eq!(
+        db.forum_snapshot("vapor").unwrap().tasks[0].fence,
+        receipt.fence
+    );
+}
+
+#[test]
 fn field_memory_is_attributed_limited_and_rechecked_for_each_active_pass() {
     use vapor_proto::field_memory::*;
     let db = VaporStore::open_in_memory(HOST).unwrap();

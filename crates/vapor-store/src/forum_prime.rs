@@ -2,63 +2,75 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 //! Read active Forum context independently of the display snapshot's recent history.
-use crate::{ForumPrimeContext, SqlVal, SqliteConn};
+use crate::{ForumPrimeContext, SqlVal, SqliteConn, forum_claims::ACTIVE_AT};
 use std::fmt::Write;
 
 pub(super) fn build(
     conn: &SqliteConn,
     project: &str,
     max_tokens: usize,
+    now: u64,
 ) -> Result<ForumPrimeContext, String> {
+    let _snapshot = conn.read_snapshot()?;
     let budget = max_tokens.clamp(32, 8192);
     let bytes = budget * 4;
     let all = project.trim().is_empty() || project == "*";
-    let scope = if all { "" } else { " AND project=?1" };
-    let project_param = [SqlVal::from(project)];
-    let params = if all { &[][..] } else { &project_param[..] };
+    let scope = if all { "" } else { " AND project=?" };
+    let values = [SqlVal::from(now), SqlVal::from(project)];
+    let params = |table: &str| match (table, all) {
+        ("_vapor_forum_tasks", false) => &values[..],
+        ("_vapor_forum_tasks", true) => &values[..1],
+        (_, false) => &values[1..],
+        (_, true) => &[],
+    };
     let mut brief = format!("# Vapor Forum Prime — `{project}`");
     let count = |table: &str, condition: &str| -> Result<usize, String> {
         Ok(conn.query(
-            &format!("SELECT COUNT(*) FROM plugin_forum__{table} WHERE {condition}{scope}"),
-            params,
+            &format!("SELECT COUNT(*) FROM {table} WHERE {condition}{scope}"),
+            params(table),
         )?[0]
             .get_u64(0) as usize)
     };
-    let kept = count("decisions", "status='kept'")?;
-    let open = count("questions", "answer IS NULL AND audience='owner'")?;
-    let active = count("tasks", "status IN ('claimed','in_progress')")?;
+    let kept = count("plugin_forum__decisions", "status='kept'")?;
+    let open = count(
+        "plugin_forum__questions",
+        "answer IS NULL AND audience='owner'",
+    )?;
+    let active = count("_vapor_forum_tasks", ACTIVE_AT)?;
     let sections = [
         (
             "Kept Decisions",
-            "decisions",
+            "plugin_forum__decisions",
             "status='kept'",
             "substr(title,1,1024) || ': ' || substr(summary,1,8192)",
             100,
         ),
         (
             "Open Questions",
-            "questions",
+            "plugin_forum__questions",
             "answer IS NULL",
             "'[' || audience || '] (' || substr(author,1,256) || ') ' || substr(question,1,8192)",
             100,
         ),
         (
             "Active Fenced Claims",
-            "tasks",
-            "status IN ('claimed','in_progress')",
-            "id || ' (' || coalesce(assignee,'unassigned') || ', fence=' || fence || '): ' || substr(title,1,1024) || ' paths=' || substr(advisory_paths_json,1,2048)",
+            "_vapor_forum_tasks",
+            ACTIVE_AT,
+            "id || ' (' || coalesce(assignee,'unassigned') || ', fence=' || fence ||
+               coalesce(', due=' || strftime('%Y-%m-%d %H:%M:%S UTC',json_extract(envelope_json,'$.expires_at_secs'),'unixepoch'),'') ||
+               '): ' || substr(title,1,1024) || ' paths=' || substr(advisory_paths_json,1,2048)",
             100,
         ),
         (
             "Recent Answers",
-            "questions",
+            "plugin_forum__questions",
             "answer IS NOT NULL",
             "substr(question,1,1024) || ': ' || substr(answer,1,8192)",
             5,
         ),
         (
             "Recent Threads",
-            "threads",
+            "plugin_forum__threads",
             "1",
             "id || ' [' || status || '] ' || substr(title,1,1024)",
             5,
@@ -69,10 +81,10 @@ pub(super) fn build(
             break;
         }
         let sql = format!(
-            "SELECT {line} FROM plugin_forum__{table} WHERE {condition}{scope}
+            "SELECT {line} FROM {table} WHERE {condition}{scope}
             ORDER BY updated_at_secs DESC,id LIMIT {limit}"
         );
-        let rows = conn.query(&sql, params)?;
+        let rows = conn.query(&sql, params(table))?;
         if !rows.is_empty() {
             write!(brief, "\n\n## {label}").unwrap();
         }
