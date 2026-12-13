@@ -3,6 +3,8 @@ name = "vapor-events"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+homepage.workspace = true
+repository.workspace = true
 
 # The event log's envelope, type registry, and pure log rules. No I/O: the store
 # keeps the rows and the daemon serves them.

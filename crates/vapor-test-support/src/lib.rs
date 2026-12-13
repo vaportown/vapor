@@ -4,6 +4,8 @@
 //! Helpers shared by the workspace's tests. Nothing here is built into a shipped binary.
 #![cfg(unix)]
 
+pub mod vcr;
+
 use std::io::{PipeReader, PipeWriter, Read, Write};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::ffi::OsStrExt;

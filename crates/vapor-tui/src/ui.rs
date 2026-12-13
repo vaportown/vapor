@@ -10,7 +10,7 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, BorderType, Borders, Cell, Paragraph, Row, Table, TableState},
 };
-use vapor_core::rank_accounts;
+use vapor_app_core::{InputMode, WorkspaceTab};
 use vapor_proto::{AccountReadiness, AccountRecord, BasisPoints, ModelTier, ProviderKind};
 
 use crate::{
@@ -61,10 +61,10 @@ pub(crate) fn page_hyperlink(state: &TuiState, area: Rect) -> Option<(u16, u16, 
     if state.workflows.is_some() {
         return None;
     }
-    if state.workspace != vapor_app_core::WorkspaceTab::Plugins
+    if state.workspace != WorkspaceTab::Plugins
         || !state.terminal_links
         || state.status_message.is_some()
-        || state.editor != vapor_app_core::InputMode::Normal
+        || state.editor != InputMode::Normal
         || area.width < PAGE_LINK_LABEL.len() as u16
         || area.height < 11
     {
@@ -75,11 +75,40 @@ pub(crate) fn page_hyperlink(state: &TuiState, area: Rect) -> Option<(u16, u16, 
         return None;
     }
     let uri = state.page_link.as_deref()?;
-    Some((area.x, area.bottom() - 2, uri))
+    Some((area.x, area.bottom() - 1 - tab_rows(state, area), uri))
 }
 
 pub(crate) fn page_link_label() -> &'static str {
     PAGE_LINK_LABEL
+}
+
+fn tab_width() -> usize {
+    WorkspaceTab::ALL
+        .iter()
+        .map(|tab| tab.label().len() + 3)
+        .sum::<usize>()
+        + "q Quit".len()
+}
+
+fn tab_rows(state: &TuiState, area: Rect) -> u16 {
+    // Two labeled rows fit from 27 columns. Leave six body rows on short terminals.
+    1 + u16::from(
+        state.editor == InputMode::Normal
+            && area.height >= 13
+            && (27..tab_width()).contains(&usize::from(area.width)),
+    )
+}
+
+pub(crate) fn workspace_areas(state: &TuiState, area: Rect) -> [Rect; 3] {
+    let extra = u16::from(
+        state.keep_awake.is_some() && state.editor == InputMode::Normal && area.height >= 12,
+    );
+    Layout::vertical([
+        Constraint::Length(3),
+        Constraint::Min(6),
+        Constraint::Length(1 + tab_rows(state, area) + extra),
+    ])
+    .areas(area)
 }
 
 /// Renders a complete Ratatui frame for the current [`TuiState`].
@@ -96,22 +125,22 @@ pub fn draw_frame(frame: &mut Frame, state: &TuiState) {
         area,
     );
 
-    let root = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(3),
-            Constraint::Min(6),
-            Constraint::Length(2),
-        ])
-        .split(area);
-
+    let root = workspace_areas(state, area);
     draw_header(frame, root[0], state);
-    if state.workspace == vapor_app_core::WorkspaceTab::Pool {
-        draw_main_split(frame, root[1], state);
+    let mut can_reset = false;
+    if state.workspace == WorkspaceTab::Pool {
+        let ranked = state.ranked_accounts();
+        can_reset = state.active_pane == ActivePane::Pool
+            && ranked.get(state.selected_account).is_some_and(|row| {
+                row.usage
+                    .as_ref()
+                    .is_some_and(|usage| usage.earned_reset_available)
+            });
+        draw_main_split(frame, root[1], state, &ranked);
     } else {
         crate::workspace::draw(frame, root[1], state);
     }
-    draw_footer(frame, root[2], state);
+    draw_footer(frame, root[2], state, can_reset);
 }
 
 /// Emits a positioned Kitty Graphics Protocol overlay (an anti-aliased `tiny-skia` pooled
@@ -124,7 +153,7 @@ pub fn render_kitty_overlay(state: &TuiState, area: Rect) -> Option<String> {
         return None;
     }
 
-    if state.workspace != vapor_app_core::WorkspaceTab::Pool {
+    if state.workspace != WorkspaceTab::Pool {
         let mut out = state.canvas.borrow().overlay().unwrap_or_default();
         for (col, row, sha) in crate::workspace::visible_icons(state, area) {
             if let Some(encoded) = state.icons.get(sha) {
@@ -149,13 +178,27 @@ pub fn render_kitty_overlay(state: &TuiState, area: Rect) -> Option<String> {
 }
 
 fn draw_header(frame: &mut Frame, area: Rect, state: &TuiState) {
-    if state.workspace != vapor_app_core::WorkspaceTab::Pool {
-        let text = format!(
-            " VAPOR   {}    {} session{}",
-            state.workspace.label(),
-            state.tasks.len(),
-            if state.tasks.len() == 1 { "" } else { "s" }
-        );
+    if state.workspace != WorkspaceTab::Pool {
+        let mut text = format!(" VAPOR   {}", state.workspace.label());
+        if state.workspace == WorkspaceTab::Forum {
+            text.push_str(" · ");
+            if state.forum_project().is_empty() {
+                text.push_str("All projects");
+            } else {
+                text.push_str(&crate::forum_panel::clean(state.forum_project(), false));
+            }
+        }
+        if state.workspace == WorkspaceTab::Sessions && !state.tasks.is_empty() {
+            let total = state.tasks.len();
+            let count = if state.sessions.query.is_empty() {
+                format!(" ({total})")
+            } else {
+                format!(" ({} of {total})", state.sessions.total_matching)
+            };
+            if text.len() + count.len() <= usize::from(area.width) {
+                text.push_str(&count);
+            }
+        }
         frame.render_widget(
             Paragraph::new(text)
                 .style(Style::default().fg(TEXT_PRIMARY).bg(BG_PANEL))
@@ -198,15 +241,6 @@ fn draw_header(frame: &mut Frame, area: Rect, state: &TuiState) {
                 .add_modifier(Modifier::BOLD),
         ),
         Span::raw(" "),
-        Span::styled(&state.rex_summary, Style::default().fg(TEXT_PRIMARY)),
-        Span::styled(" · ", Style::default().fg(TEXT_MUTED)),
-        Span::styled(
-            format!(" {} ", state.daemon_label),
-            Style::default().fg(READY).bg(BG_SELECTED),
-        ),
-        Span::raw(" "),
-        Span::styled(format!(" {} ", state.graphics_mode.badge()), gfx_style),
-        Span::styled(" · ", Style::default().fg(TEXT_MUTED)),
         Span::styled(
             format!("{ready_accounts}/{total_accounts} ready"),
             Style::default().fg(if ready_accounts > 0 { READY } else { WARN }),
@@ -218,15 +252,37 @@ fn draw_header(frame: &mut Frame, area: Rect, state: &TuiState) {
         ),
     ];
 
-    // Show a crisp Unicode pooled capacity bar when in Unicode fallback mode.
-    if state.graphics_mode == GraphicsMode::UnicodeTruecolor && area.width >= 64 {
+    // Reserve space for the Kitty image. Ancillary diagnostics must fit as a group.
+    let limit = usize::from(area.width.saturating_sub(2));
+    let available = if state.graphics_mode == GraphicsMode::KittyGraphics && area.width >= 48 {
+        limit.saturating_sub(usize::from(KITTY_GAUGE_COLS) + 1)
+    } else {
+        limit
+    };
+    let context = [
+        Span::styled(" · ", Style::new().fg(TEXT_MUTED)),
+        Span::styled(&state.rex_summary, Style::default().fg(TEXT_PRIMARY)),
+        Span::styled(" · ", Style::default().fg(TEXT_MUTED)),
+        Span::styled(
+            format!(" {} ", state.daemon_label),
+            Style::default().fg(READY).bg(BG_SELECTED),
+        ),
+        Span::raw(" "),
+        Span::styled(format!(" {} ", state.graphics_mode.badge()), gfx_style),
+    ];
+    let occupied = |items: &[Span<'_>]| items.iter().map(Span::width).sum::<usize>();
+    if occupied(&spans) + occupied(&context) <= available {
+        spans.extend(context);
+    }
+    if state.graphics_mode == GraphicsMode::UnicodeTruecolor {
         let pct = pooled_bps / 100;
-        let color = bps_color(pooled_bps);
-        spans.push(Span::styled(" · ", Style::default().fg(TEXT_MUTED)));
-        spans.push(Span::styled(
-            format!("pool {} {:>3}%", unicode_bar(pooled_bps, 8), pct),
-            Style::default().fg(color),
-        ));
+        let gauge = Span::styled(
+            format!(" · pool {} {pct:>3}%", unicode_bar(pooled_bps, 8)),
+            Style::default().fg(bps_color(pooled_bps)),
+        );
+        if occupied(&spans) + gauge.width() <= available {
+            spans.push(gauge);
+        }
     }
 
     let block = Block::default()
@@ -239,7 +295,7 @@ fn draw_header(frame: &mut Frame, area: Rect, state: &TuiState) {
     frame.render_widget(header, area);
 }
 
-fn draw_main_split(frame: &mut Frame, area: Rect, state: &TuiState) {
+fn draw_main_split(frame: &mut Frame, area: Rect, state: &TuiState, ranked: &[&AccountRecord]) {
     let chunks = if area.width >= 155 {
         Layout::default()
             .direction(Direction::Horizontal)
@@ -252,11 +308,11 @@ fn draw_main_split(frame: &mut Frame, area: Rect, state: &TuiState) {
             .split(area)
     };
 
-    draw_pool_table(frame, chunks[0], state);
+    draw_pool_table(frame, chunks[0], state, ranked);
     draw_sessions_table(frame, chunks[1], state);
 }
 
-fn draw_pool_table(frame: &mut Frame, area: Rect, state: &TuiState) {
+fn draw_pool_table(frame: &mut Frame, area: Rect, state: &TuiState, ranked: &[&AccountRecord]) {
     let is_active = state.active_pane == ActivePane::Pool;
     let border_color = if is_active { ACCENT } else { BORDER_DIM };
 
@@ -272,12 +328,12 @@ fn draw_pool_table(frame: &mut Frame, area: Rect, state: &TuiState) {
         .border_style(Style::default().fg(border_color))
         .style(Style::default().bg(BG_PANEL));
 
-    let ranked = rank_accounts(&state.snapshot.accounts, state.snapshot.generated_at_secs);
     if ranked.is_empty() {
-        let empty = Paragraph::new(Line::from(Span::styled(
-            "No harnesses in the pool.",
-            Style::default().fg(TEXT_MUTED),
-        )))
+        let empty = Paragraph::new(vec![
+            Line::styled("No harnesses in the pool.", Style::new().fg(TEXT_PRIMARY)),
+            Line::styled("Run in another terminal", Style::new().fg(TEXT_MUTED)),
+            Line::styled("vapor harness import", Style::new().fg(ACCENT)),
+        ])
         .alignment(Alignment::Center)
         .block(block);
         frame.render_widget(empty, area);
@@ -287,36 +343,83 @@ fn draw_pool_table(frame: &mut Frame, area: Rect, state: &TuiState) {
     let selected = ranked[state.selected_account.min(ranked.len() - 1)];
     let block = block.title_bottom(format!(" Trail · {} ", account_runway(selected)));
 
-    let header_cells = [
-        "#",
-        "Provider",
-        "Harness",
-        "Readiness",
-        "5h Usage",
-        "7d Usage",
-        "Sess",
-        "Reset",
-    ]
-    .into_iter()
-    .map(|h| Cell::from(h).style(Style::default().fg(TEXT_MUTED).add_modifier(Modifier::BOLD)));
-    let header = Row::new(header_cells).height(1);
-
-    let rows: Vec<Row> = ranked
-        .iter()
-        .enumerate()
-        .map(|(idx, acc)| build_account_row(idx + 1, acc))
-        .collect();
-
-    let widths = [
-        Constraint::Length(3),
-        Constraint::Length(9),
-        Constraint::Min(12),
-        Constraint::Length(10),
-        Constraint::Length(14),
-        Constraint::Length(14),
-        Constraint::Length(6),
-        Constraint::Length(6),
-    ];
+    // Give the harness name and state space before adding meters and diagnostics.
+    let full = area.width >= 83;
+    let meters = area.width >= 43;
+    let reset = area.width >= 31;
+    let mut fields = Vec::with_capacity(8);
+    if full {
+        fields.extend([
+            ("#", Constraint::Length(3)),
+            ("Provider", Constraint::Length(9)),
+        ]);
+    }
+    fields.extend([
+        ("Harness", Constraint::Min(12)),
+        ("Readiness", Constraint::Length(10)),
+    ]);
+    if meters {
+        let size = Constraint::Length(if full { 14 } else { 5 });
+        fields.extend([
+            (if full { "5h usage" } else { "5h" }, size),
+            (if full { "7d usage" } else { "7d" }, size),
+        ]);
+    }
+    if full {
+        fields.push(("Sess", Constraint::Length(6)));
+    }
+    if reset {
+        fields.push(("Reset", Constraint::Length(5)));
+    }
+    let header = table_header(fields.iter().map(|(name, _)| *name));
+    let widths = fields.iter().map(|(_, width)| *width);
+    let rows = ranked.iter().enumerate().map(|(idx, acc)| {
+        let mut row = Vec::with_capacity(fields.len());
+        if full {
+            row.push(Cell::from(format!("{:>2}", idx + 1)).style(Style::new().fg(TEXT_MUTED)));
+            row.push(provider_pill_cell(acc.provider));
+        }
+        row.push(Cell::from(acc.label.as_str()).style(Style::new().fg(TEXT_PRIMARY)));
+        row.push(readiness_badge_cell(&acc.readiness));
+        if meters {
+            let usage = acc.usage.as_ref();
+            for window in [
+                usage.and_then(|u| u.five_hour.as_ref()),
+                usage.and_then(|u| u.weekly.as_ref()),
+            ] {
+                row.push(quota_cell(window.map(|w| w.used), full));
+            }
+        }
+        if full {
+            let sessions = if acc.active_frontier_sessions > 0 {
+                format!("{}({}F)", acc.active_sessions, acc.active_frontier_sessions)
+            } else {
+                acc.active_sessions.to_string()
+            };
+            row.push(
+                Cell::from(sessions).style(Style::new().fg(if acc.active_sessions > 0 {
+                    ACCENT
+                } else {
+                    TEXT_MUTED
+                })),
+            );
+        }
+        if reset {
+            row.push(
+                if acc.usage.as_ref().is_some_and(|u| u.earned_reset_available) {
+                    Cell::from("RESET").style(
+                        Style::new()
+                            .fg(BG_SURFACE)
+                            .bg(WARN)
+                            .add_modifier(Modifier::BOLD),
+                    )
+                } else {
+                    Cell::from("·").style(Style::new().fg(TEXT_MUTED))
+                },
+            );
+        }
+        Row::new(row)
+    });
 
     let highlight_style = if is_active {
         Style::default()
@@ -355,58 +458,8 @@ pub fn account_runway(account: &AccountRecord) -> String {
     }
 }
 
-fn build_account_row<'a>(rank: usize, acc: &'a AccountRecord) -> Row<'a> {
-    let rank_cell = Cell::from(format!("{rank:>2}")).style(Style::default().fg(TEXT_MUTED));
-    let provider_cell = provider_pill_cell(acc.provider);
-    let label_cell = Cell::from(acc.label.as_str()).style(Style::default().fg(TEXT_PRIMARY));
-    let readiness_cell = readiness_badge_cell(&acc.readiness);
-
-    let five_h_cell = quota_cell(
-        acc.usage
-            .as_ref()
-            .and_then(|u| u.five_hour.as_ref())
-            .map(|w| w.used),
-    );
-    let weekly_cell = quota_cell(
-        acc.usage
-            .as_ref()
-            .and_then(|u| u.weekly.as_ref())
-            .map(|w| w.used),
-    );
-
-    let sess_str = if acc.active_frontier_sessions > 0 {
-        format!("{}({}F)", acc.active_sessions, acc.active_frontier_sessions)
-    } else {
-        acc.active_sessions.to_string()
-    };
-    let sess_cell = Cell::from(sess_str).style(Style::default().fg(if acc.active_sessions > 0 {
-        ACCENT
-    } else {
-        TEXT_MUTED
-    }));
-
-    let has_reset = acc.usage.as_ref().is_some_and(|u| u.earned_reset_available);
-    let reset_cell = if has_reset {
-        Cell::from("RESET").style(
-            Style::default()
-                .fg(BG_SURFACE)
-                .bg(WARN)
-                .add_modifier(Modifier::BOLD),
-        )
-    } else {
-        Cell::from("—").style(Style::default().fg(TEXT_MUTED))
-    };
-
-    Row::new([
-        rank_cell,
-        provider_cell,
-        label_cell,
-        readiness_cell,
-        five_h_cell,
-        weekly_cell,
-        sess_cell,
-        reset_cell,
-    ])
+fn table_header(labels: impl IntoIterator<Item = &'static str>) -> Row<'static> {
+    Row::new(labels).style(Style::new().fg(TEXT_MUTED).add_modifier(Modifier::BOLD))
 }
 
 fn draw_sessions_table(frame: &mut Frame, area: Rect, state: &TuiState) {
@@ -415,7 +468,7 @@ fn draw_sessions_table(frame: &mut Frame, area: Rect, state: &TuiState) {
 
     let block = Block::default()
         .title(Span::styled(
-            " Active Sessions ",
+            " Active sessions ",
             Style::default()
                 .fg(if is_active { ACCENT } else { TEXT_PRIMARY })
                 .add_modifier(Modifier::BOLD),
@@ -436,14 +489,12 @@ fn draw_sessions_table(frame: &mut Frame, area: Rect, state: &TuiState) {
         return;
     }
 
-    let header = Row::new(
-        ["Session", "Host", "Provider", "Harness", "Tier", "TTL"]
-            .into_iter()
-            .map(|h| {
-                Cell::from(h).style(Style::default().fg(TEXT_MUTED).add_modifier(Modifier::BOLD))
-            }),
-    )
-    .height(1);
+    let compact = area.width < 57;
+    let header = if compact {
+        table_header(["Session", "Harness", "TTL"])
+    } else {
+        table_header(["Session", "Host", "Provider", "Harness", "Tier", "TTL"])
+    };
 
     let now = state.snapshot.generated_at_secs;
     let rows: Vec<Row> = state
@@ -461,31 +512,46 @@ fn draw_sessions_table(frame: &mut Frame, area: Rect, state: &TuiState) {
                 READY
             };
 
+            let session =
+                Cell::from(lease.session_id.0.as_str()).style(Style::new().fg(TEXT_PRIMARY));
+            let harness =
+                Cell::from(lease.account_id.0.as_str()).style(Style::new().fg(TEXT_PRIMARY));
+            let ttl = Cell::from(ttl_text).style(Style::new().fg(ttl_color));
+            if compact {
+                return Row::new([session, harness, ttl]);
+            }
             let tier_label = match lease.tier {
                 ModelTier::Frontier => "Frontier",
                 ModelTier::Standard => "Standard",
                 ModelTier::Hydrogen => "Hydrogen",
             };
-
             Row::new([
-                Cell::from(lease.session_id.0.as_str()).style(Style::default().fg(TEXT_PRIMARY)),
-                Cell::from(lease.host_id.0.as_str()).style(Style::default().fg(TEXT_MUTED)),
+                session,
+                Cell::from(lease.host_id.0.as_str()).style(Style::new().fg(TEXT_MUTED)),
                 provider_pill_cell(lease.provider),
-                Cell::from(lease.account_id.0.as_str()).style(Style::default().fg(TEXT_PRIMARY)),
-                Cell::from(tier_label).style(Style::default().fg(ACCENT)),
-                Cell::from(ttl_text).style(Style::default().fg(ttl_color)),
+                harness,
+                Cell::from(tier_label).style(Style::new().fg(ACCENT)),
+                ttl,
             ])
         })
         .collect();
 
-    let widths = [
-        Constraint::Min(8),
-        Constraint::Length(8),
-        Constraint::Length(8),
-        Constraint::Min(10),
-        Constraint::Length(8),
-        Constraint::Length(6),
-    ];
+    let widths: &[Constraint] = if compact {
+        &[
+            Constraint::Length(8),
+            Constraint::Min(12),
+            Constraint::Length(6),
+        ]
+    } else {
+        &[
+            Constraint::Min(8),
+            Constraint::Length(8),
+            Constraint::Length(8),
+            Constraint::Min(12),
+            Constraint::Length(8),
+            Constraint::Length(6),
+        ]
+    };
 
     let highlight_style = if is_active {
         Style::default()
@@ -507,114 +573,316 @@ fn draw_sessions_table(frame: &mut Frame, area: Rect, state: &TuiState) {
     frame.render_stateful_widget(table, area, &mut table_state);
 }
 
-fn draw_footer(frame: &mut Frame, area: Rect, state: &TuiState) {
+fn draw_footer(frame: &mut Frame, area: Rect, state: &TuiState, can_reset: bool) {
+    let tab_height = tab_rows(state, frame.area());
+    let area = if area.height == 2 + tab_height
+        && let Some(status) = state.keep_awake
+    {
+        let [switch, footer] =
+            Layout::vertical([Constraint::Length(1), Constraint::Length(1 + tab_height)])
+                .areas(area);
+        let label = status.label();
+        frame.render_widget(
+            Paragraph::new(label).style(Style::default().fg(ACCENT)),
+            switch,
+        );
+        state.record(
+            Rect::new(
+                switch.x,
+                switch.y,
+                switch.width.min(label.chars().count() as u16),
+                1,
+            ),
+            crate::pointer::WidgetId::KeepAwake,
+        );
+        footer
+    } else {
+        area
+    };
     let rows = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(1), Constraint::Length(1)])
+        .constraints([Constraint::Length(1), Constraint::Length(tab_height)])
         .split(area);
 
-    if state.workspace != vapor_app_core::WorkspaceTab::Pool {
-        let help = match state.workspace {
-            vapor_app_core::WorkspaceTab::Sessions => {
-                "/ search · n dispatch · r rename · Enter detail · Esc back"
+    if state.editor != InputMode::Normal {
+        let controls: &[&str] = match state.editor {
+            InputMode::Search if state.sessions.total_matching == 0 => {
+                &["Esc clear", "Enter apply"]
             }
-            vapor_app_core::WorkspaceTab::Missions if state.mission_detail => {
-                "W Workflows · w wake · p pause/resume · Esc back"
-            }
-            vapor_app_core::WorkspaceTab::Missions => {
-                "n new · w wake · p pause/resume · [ ] pages · r refresh"
-            }
-            vapor_app_core::WorkspaceTab::Forum => match &state.forum_view {
-                None => "j/k select thread · Enter open · Esc back",
-                Some(view) if !view.workflow_links.is_empty() => {
-                    "W Workflows · j/k scroll · Esc back"
+            InputMode::Search => &["Esc clear", "Enter apply", "↑↓ select"],
+            InputMode::ContextMenu => &["Enter choose", "Esc close", "↑↓ select"],
+            InputMode::Composer => match state.voice.phase {
+                crate::voice::VoicePhase::Finishing => &[],
+                crate::voice::VoicePhase::Arming => &["F2 cancel"],
+                crate::voice::VoicePhase::Listening => &["Esc pause", "Enter send"],
+                _ if state.draft.trim().is_empty() && state.voice.host.is_ok() => {
+                    &["F2 dictate", "Esc close", "Ctrl+G edit"]
                 }
-                Some(view) if !view.has_panels => "j/k scroll · Esc back",
-                Some(view) if view.source => "Tab show panels · j/k scroll · Esc back",
-                Some(_) => "Tab show source · j/k scroll · Esc back",
+                _ if state.draft.trim().is_empty() => &["Esc close", "Ctrl+G edit"],
+                _ if state.voice.host.is_err() => &["Enter send", "Esc close", "Ctrl+G edit"],
+                _ => &["Enter send", "Esc close", "F2 dictate", "Ctrl+G edit"],
             },
-            vapor_app_core::WorkspaceTab::Plugins if state.workspace_page.is_some() => {
-                "j/k scroll · Esc pages"
-            }
-            vapor_app_core::WorkspaceTab::Plugins => "j/k select page · Enter open",
-            _ => "1 Sessions · 2 Pool · 3 Forum · 4 Plugins   5 Missions",
+            InputMode::Normal => &[],
         };
-        frame.render_widget(
-            Paragraph::new(if page_hyperlink(state, frame.area()).is_some() {
-                PAGE_LINK_LABEL
-            } else {
-                state.status_message.as_deref().unwrap_or(help)
-            }),
-            rows[0],
-        );
-        for (label, x, key) in [
-            ("1 Sessions", 0, '1'),
-            ("2 Pool", 13, '2'),
-            ("3 Forum", 22, '3'),
-            ("4 Plugins", 32, '4'),
-            ("5 Missions", 44, '5'),
-        ] {
-            let tab = Rect::new(
-                rows[1].x.saturating_add(x),
-                rows[1].y,
-                label.len() as u16,
-                1,
-            )
-            .intersection(rows[1]);
-            state.record(tab, crate::pointer::WidgetId::Tab(key));
+        if let Some(message) = &state.status_message {
+            frame.render_widget(
+                Paragraph::new(crate::forum_panel::clean(message, false)),
+                rows[0],
+            );
         }
-        frame.render_widget(
-            Paragraph::new("1 Sessions   2 Pool   3 Forum   4 Plugins   5 Missions   q Quit")
-                .style(Style::default().fg(ACCENT)),
-            rows[1],
-        );
+        frame.render_widget(shortcuts(rows[1].width, controls), rows[1]);
         return;
     }
-    let status_text = state
-        .status_message
-        .as_deref()
-        .unwrap_or("1 Sessions   2 Pool   3 Forum   4 Plugins   5 Missions");
-    let status_line = Paragraph::new(Line::from(vec![
-        Span::styled(" ● ", Style::default().fg(READY)),
-        Span::styled(status_text, Style::default().fg(TEXT_PRIMARY)),
-    ]))
-    .style(Style::default().bg(BG_SURFACE));
-    frame.render_widget(status_line, rows[0]);
 
-    let keys = Paragraph::new(Line::from(vec![
-        Span::styled(
-            " j/k",
-            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(" nav · ", Style::default().fg(TEXT_MUTED)),
-        Span::styled(
-            "Tab",
-            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(" pane · ", Style::default().fg(TEXT_MUTED)),
-        Span::styled(
-            "p",
-            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(" probe · ", Style::default().fg(TEXT_MUTED)),
-        Span::styled(
-            "r",
-            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(" reset · ", Style::default().fg(TEXT_MUTED)),
-        Span::styled(
-            "g",
-            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(" gfx · ", Style::default().fg(TEXT_MUTED)),
-        Span::styled(
-            "q",
-            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(" quit", Style::default().fg(TEXT_MUTED)),
-    ]))
-    .style(Style::default().bg(BG_SURFACE));
-    frame.render_widget(keys, rows[1]);
+    if page_hyperlink(state, frame.area()).is_some() {
+        let link = if rows[0].width >= (PAGE_LINK_LABEL.len() + 12) as u16 {
+            format!("{PAGE_LINK_LABEL} · Esc pages")
+        } else {
+            PAGE_LINK_LABEL.to_owned()
+        };
+        frame.render_widget(Paragraph::new(link), rows[0]);
+    } else if let Some(message) = &state.status_message
+        && !(state.workspace == WorkspaceTab::Forum && state.forum_page().is_none())
+    {
+        frame.render_widget(
+            Paragraph::new(crate::forum_panel::clean(message, false)),
+            rows[0],
+        );
+    } else {
+        let actions = workspace_actions(state, can_reset, area.width);
+        frame.render_widget(shortcuts(rows[0].width, &actions), rows[0]);
+    }
+    draw_tabs(frame, rows[1], state);
+}
+
+/// Keep the highest priority commands visible. Drop whole hints, never half a command.
+fn shortcuts(width: u16, actions: &[&'static str]) -> Line<'static> {
+    shortcut_rows(Rect::new(0, 0, width, 1), actions)
+        .pop()
+        .unwrap_or_default()
+}
+
+pub(crate) fn shortcut_rows(area: Rect, actions: &[&'static str]) -> Vec<Line<'static>> {
+    use unicode_width::UnicodeWidthStr;
+    let max_rows = usize::from((area.height / 6).clamp(1, 3));
+    let width = usize::from(area.width);
+    let mut rows = Vec::new();
+    let mut spans = Vec::new();
+    let mut remaining = width;
+    for &action in actions {
+        if action.width() > width {
+            continue;
+        }
+        if !spans.is_empty() && action.width() + 3 > remaining {
+            if rows.len() + 1 == max_rows {
+                continue;
+            }
+            rows.push(Line::from(std::mem::take(&mut spans)));
+            remaining = width;
+        }
+        remaining -= action.width();
+        if !spans.is_empty() {
+            remaining -= 3;
+            spans.push(Span::styled(" · ", Style::new().fg(TEXT_MUTED)));
+        }
+        let (key, effect) = action.split_at(action.find(' ').unwrap_or(action.len()));
+        spans.push(Span::styled(
+            key,
+            Style::new().fg(ACCENT).add_modifier(Modifier::BOLD),
+        ));
+        spans.push(Span::styled(effect, Style::new().fg(TEXT_PRIMARY)));
+    }
+    rows.push(Line::from(spans));
+    rows
+}
+
+// Keep the document switch visible alongside Back. At 39 columns the
+// full labels for Back, source, and scrolling fit on one line.
+fn reading_hint(width: u16, source: bool, panels: bool) -> &'static str {
+    match (width < 39, source, panels) {
+        (true, false, _) => "Tab source",
+        (true, true, false) => "Tab text",
+        (true, true, true) => "Tab panels",
+        (false, false, _) => "Tab show source",
+        (false, true, false) => "Tab show text",
+        (false, true, true) => "Tab show panels",
+    }
+}
+
+fn scroll_hint(width: u16) -> &'static str {
+    if width < 34 { "↑↓" } else { "j/k scroll" }
+}
+
+fn workspace_actions(state: &TuiState, can_reset: bool, width: u16) -> Vec<&'static str> {
+    let mut keys = Vec::with_capacity(8);
+    match state.workspace {
+        WorkspaceTab::Sessions => {
+            let compact = vapor_proto::ViewportClass::from_terminal_cols(width)
+                == vapor_proto::ViewportClass::Compact;
+            if state.detail_reader.scrolled() {
+                keys.push("Esc top");
+            } else if compact && state.detail_open {
+                keys.push("Esc back");
+            } else if state.sessions.selected_task_id.is_some() {
+                if !state.sessions.query.is_empty() {
+                    keys.push("Esc clear");
+                }
+                if compact {
+                    keys.push("Enter detail");
+                }
+            }
+            if !state.tasks.is_empty() {
+                keys.push("/ search");
+            }
+            if state.sessions.selected_task_id.is_some() {
+                keys.push(". actions");
+            }
+            if !state.tasks.is_empty() {
+                keys.push("n New prompt");
+            }
+        }
+        WorkspaceTab::Missions => {
+            if state.mission_detail {
+                keys.push("Esc back");
+                if let Some(mission) = state.missions.get(state.mission_selection) {
+                    keys.push(reading_hint(
+                        width,
+                        state.mission_reading.source.get(),
+                        false,
+                    ));
+                    if state.mission_reading.shows_workflows(mission) {
+                        keys.push("W Workflows");
+                    }
+                }
+                keys.push(scroll_hint(width));
+            } else if state.missions.get(state.mission_selection).is_some() {
+                keys.push("Enter detail");
+            }
+            keys.extend(state.mission_controls().iter().map(|(_, label, _)| *label));
+            if !state.mission_detail {
+                if !state.mission_cursors.is_empty() {
+                    keys.push("[ previous");
+                }
+                if state.mission_has_next {
+                    keys.push("] next");
+                }
+                keys.push("n new");
+            }
+            keys.push("r refresh");
+        }
+        WorkspaceTab::Pool => {
+            if can_reset {
+                keys.push("r reset");
+            }
+            if !state.snapshot.accounts.is_empty() || !state.snapshot.leases.is_empty() {
+                keys.extend(["Tab pane", "j/k nav", "p probe"]);
+            }
+            keys.push("g graphics");
+        }
+        WorkspaceTab::Forum => {
+            if state.forum_thread.is_some() {
+                keys.push("Esc back");
+            }
+            if let Some(view) = &state.forum_view
+                && view.has_reading()
+            {
+                keys.push(reading_hint(width, view.source, view.has_panels));
+            }
+            if state.forum_cursor().is_some() {
+                keys.push("[ previous");
+            }
+            if state.next_forum_cursor().is_some() {
+                keys.push("] next");
+            }
+            if let Some(view) = &state.forum_view {
+                if !view.workflow_links.is_empty() {
+                    keys.push("W Workflows");
+                }
+                keys.push(scroll_hint(width));
+            } else if state.forum_thread.is_none() && state.forum_index.reading.get() {
+                let back = if state.forum_threads().is_empty() {
+                    "Esc list"
+                } else {
+                    "Esc threads"
+                };
+                keys.extend([back, "j/k scroll", "PgUp/PgDn page"]);
+            } else if state.forum_thread.is_none() {
+                let threads = state.forum_threads().len();
+                if threads > 0 {
+                    keys.push("Enter open");
+                }
+                if state.forum_index.scrollable() {
+                    keys.push("PgUp/PgDn read");
+                }
+                if threads > 1 {
+                    keys.push("j/k select thread");
+                }
+            }
+            keys.push("r refresh");
+        }
+        WorkspaceTab::Plugins if state.workspace_page.is_some() => {
+            keys.extend(["Esc pages", "j/k scroll"]);
+        }
+        WorkspaceTab::Plugins if !state.workspace_pages.is_empty() => {
+            keys.extend(["Enter open", "j/k select page"]);
+        }
+        WorkspaceTab::Plugins => keys.push("4 refresh"),
+    }
+    keys
+}
+
+// spec[impl ui.action.gesture]
+fn draw_tabs(frame: &mut Frame, area: Rect, state: &TuiState) {
+    use crate::pointer::WidgetId;
+    let width = usize::from(area.width);
+    let gap = if width >= tab_width() + 10 {
+        "   "
+    } else {
+        " "
+    };
+    let compact = width < tab_width() && area.height == 1;
+    let mut offset = 0;
+    let mut spans = Vec::new();
+    let mut row = area.y;
+    for tab in WorkspaceTab::ALL {
+        if tab == WorkspaceTab::Plugins && area.height == 2 {
+            frame.render_widget(
+                Line::from(std::mem::take(&mut spans)),
+                Rect::new(area.x, row, area.width, 1),
+            );
+            row += 1;
+            offset = 0;
+        }
+        let key = tab.number_shortcut();
+        let selected = tab == state.workspace;
+        let label = if !compact || selected {
+            format!("{key} {}", tab.label())
+        } else {
+            key.to_string()
+        };
+        let target = WidgetId::Tab(key);
+        let mut style = if selected {
+            Style::new()
+                .fg(BG_SURFACE)
+                .bg(ACCENT)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::new().fg(TEXT_PRIMARY)
+        };
+        if state.hovered(&target) {
+            style = style.add_modifier(Modifier::UNDERLINED);
+        }
+        let hit = Rect::new(area.x.saturating_add(offset), row, label.len() as u16, 1);
+        state.record(hit.intersection(area), target);
+        offset = offset.saturating_add((label.len() + gap.len()) as u16);
+        spans.push(Span::styled(label, style));
+        spans.push(Span::raw(gap));
+    }
+    spans.push(Span::styled("q Quit", Style::new().fg(TEXT_MUTED)));
+    frame.render_widget(
+        Line::from(spans),
+        Rect::new(area.x, row, area.width, 1).intersection(area),
+    );
 }
 
 fn provider_pill_cell(provider: ProviderKind) -> Cell<'static> {
@@ -648,14 +916,18 @@ fn readiness_badge_cell(readiness: &AccountReadiness) -> Cell<'static> {
     }
 }
 
-fn quota_cell(used: Option<BasisPoints>) -> Cell<'static> {
+fn quota_cell(used: Option<BasisPoints>, full: bool) -> Cell<'static> {
     let Some(bps) = used else {
         return Cell::from("  n/a").style(Style::default().fg(TEXT_MUTED));
     };
     let val = bps.0.min(10_000);
     let pct = val / 100;
-    let bar = unicode_bar(val, 8);
-    Cell::from(format!("{bar} {pct:>3}%")).style(Style::default().fg(bps_color(val)))
+    let text = if full {
+        format!("{} {pct:>3}%", unicode_bar(val, 8))
+    } else {
+        format!("{pct:>3}%")
+    };
+    Cell::from(text).style(Style::default().fg(bps_color(val)))
 }
 
 fn unicode_bar(used_bps: u16, width: usize) -> String {
@@ -730,13 +1002,17 @@ mod native_page_links {
             height_pt: 64,
         };
         let area = Rect::new(0, 0, 64, 20);
-        state.workspace = vapor_app_core::WorkspaceTab::Plugins;
+        state.workspace = WorkspaceTab::Plugins;
         state.workspace_page = Some((page, node));
         state.terminal_links = true;
         assert!(page_hyperlink(&state, area).is_none());
         let url = "vapor://workspace/page?id=chart&plugin_id=example%2Fdata&host_id=host-1";
         state.page_link = Some(url.into());
         assert_eq!(page_hyperlink(&state, area), Some((0, 18, url)));
+        assert_eq!(
+            page_hyperlink(&state, Rect::new(0, 0, 30, 20)),
+            Some((0, 17, url))
+        );
         state.status_message = Some("Disconnected".into());
         assert!(page_hyperlink(&state, area).is_none());
         state.status_message = None;

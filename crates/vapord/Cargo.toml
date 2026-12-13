@@ -4,6 +4,9 @@ default-run = "vapord"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+description = "Local Vapor daemon for coding-agent session supervision, quota routing, and PR shepherding."
 
 [dependencies]
 aho-corasick = { version = "1", default-features = false, features = ["std"] }

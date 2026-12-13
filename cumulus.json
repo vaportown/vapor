@@ -1,0 +1,1334 @@
+{
+  "version": 1,
+  "documents": [
+    "docs/diagrams/README.md",
+    "docs/prompt-history.md",
+    "crates/vapor-providers/src/primer.md",
+    "AGENTS.md",
+    "README.md",
+    "STYLE.md",
+    "crates/vapor/src/guide.md",
+    "crates/vapor-update/src/lib.rs",
+    "crates/vapor/src/telemetry.rs",
+    "crates/vapor-providers/src/codex.rs",
+    "crates/vapor-telemetry/src/lib.rs",
+    "docs/field-memory.md",
+    "docs/forge-coverage.md",
+    "docs/landing.md",
+    "docs/mission-delivery.md",
+    "docs/programmable-routing.md",
+    "docs/unified-architecture.md",
+    "docs/session-messaging-and-pr-shepherd.md"
+  ],
+  "claims": {
+    "development.diagram": {
+      "maxAgeDays": 180,
+      "statement": "Both versions of the architecture diagram show the session list, setup checks, and plugin actions for naming, routing, and resets.",
+      "sources": [
+        {"path": "crates/vapord/src/state.rs", "line": "action: Cow::Borrowed(\"name_task\"),"},
+        {"path": "crates/vapord/src/state.rs", "line": "action: \"route_dispatch\","},
+        {"path": "docs/diagrams/architecture-dark.svg", "contains": "data-card-id=\"accounts\""},
+        {"path": "docs/diagrams/architecture-dark.svg", "contains": ">name_task</text>"},
+        {"path": "docs/diagrams/architecture-dark.svg", "contains": ">route_dispatch</text>"},
+        {"path": "docs/diagrams/architecture-dark.svg", "contains": ">claim_reset</text>"},
+        {"path": "docs/diagrams/architecture-dark.svg", "contains": ">vapor sessions</text>"},
+        {"path": "docs/diagrams/architecture-dark.svg", "contains": ">vapor doctor</text>"},
+        {"path": "docs/diagrams/architecture-dark.svg", "contains": "at a Claude Code or Codex limit."},
+        {"path": "docs/diagrams/architecture-light.svg", "contains": "data-card-id=\"accounts\""},
+        {"path": "docs/diagrams/architecture-light.svg", "contains": ">name_task</text>"},
+        {"path": "docs/diagrams/architecture-light.svg", "contains": ">route_dispatch</text>"},
+        {"path": "docs/diagrams/architecture-light.svg", "contains": ">claim_reset</text>"},
+        {"path": "docs/diagrams/architecture-light.svg", "contains": ">vapor sessions</text>"},
+        {"path": "docs/diagrams/architecture-light.svg", "contains": ">vapor doctor</text>"},
+        {"path": "docs/diagrams/architecture-light.svg", "contains": "at a Claude Code or Codex limit."}
+      ],
+      "targets": [
+        {"path": "README.md", "quote": "<img alt=\"Vapor architecture", "context": "line"},
+        {"path": "README.md", "quote": "<source media=\"(prefers-color-scheme: dark)\" srcset=\"docs/diagrams/architecture-dark.svg\"", "context": "line"},
+        {"path": "README.md", "quote": "<source media=\"(prefers-color-scheme: light)\" srcset=\"docs/diagrams/architecture-light.svg\"", "context": "line"},
+        {"path": "docs/diagrams/README.md", "quote": "are generated from", "context": "line"},
+        {"path": "docs/diagrams/README.md", "quote": "node ../vapor-diagrams/src/cli.ts render vapor", "context": "line"}
+      ],
+      "review": "Render both files from the diagram catalog and compare the SVGs with the README images. Verify the visible commands and JSON action names against the CLI and daemon. Preserve the stable diagram card IDs."
+    },
+    "development.checks": {
+      "dependsOn": ["field.evidence", "terminal.replay"],
+      "maxAgeDays": 120,
+      "statement": "Cumulus traces a Field limit to the guide. The spec checker connects names to behaviour rules. vlint captures the terminal session journey.",
+      "sources": [
+        {"path": ".github/workflows/ci.yml", "range": {"start": "uses: vaportown/vapor-spec@4545ec6b1b192fe811a389765d75593b23bbc619 # main 2026-12-08", "end": "run: bash scripts/test-cumulus-field.sh"}},
+        {"path": "vlint.journeys.json", "pointer": "/journeys/find-session/run"}
+      ],
+      "targets": [
+        {"path": "README.md", "quote": "- [Cumulus](", "context": "line"},
+        {"path": "README.md", "quote": "- [vapor-spec](", "context": "line"},
+        {"path": "README.md", "quote": "- [vlint](", "context": "line"}
+      ],
+      "review": "Run the three README commands with the pinned tools and a sibling spec checkout. Compare the spec statement, both Field locations, and the captured session screens with the guide."
+    },
+    "history.import": {
+      "dependsOn": ["trail.bundle"],
+      "maxAgeDays": 120,
+      "statement": "The local importer verifies the bundled Trail reader. It plans by default and writes only with --apply. Pages contain up to 64 exchanges. Each request fits 5 MiB. A refresh retries the original IDs.",
+      "sources": [
+        {"path": "crates/vapor/src/history_cli.rs", "range": {"start": "fn import_options(args: &[&str]) -> Result<(), String> {", "end": "if after.is_none() || after.zip(before).is_some_and(|(a, b)| a >= b) {"}},
+        {"path": "crates/vapor/src/history_cli.rs", "range": {"start": "fn run_import(args: &[&str]) -> Result<i32, String> {", "end": ".map_err(|_| \"Python 3 is required for the local history importer\")?;"}},
+        {"path": "crates/vapor/src/history_cli.rs", "range": {"start": "let home = crate::client::local_history_home(\"Prompt history\")?;", "end": "return run_import(options);"}},
+        {"path": "crates/vapor/src/client.rs", "range": {"start": "pub(crate) fn local_history_home(purpose: &str) -> Result<PathBuf, String> {", "end": "/// Environment variable overriding the `vapord` URL."}},
+        {"path": "crates/vapord/src/prompt_history.rs", "range": {"start": "async fn apply(", "end": "SearchIndex::open_in_memory()?.history_plan(&host, batch)"}},
+        {"path": "crates/vapor-search/src/history.rs", "line": "pub const MAX_DOCS: usize = 64;"},
+        {"path": "crates/vapor/src/history_cli.rs", "line": "let body = input(5 * 1024 * 1024)?;"},
+        {"path": "crates/vapord/src/prompt_history.rs", "line": ".layer(DefaultBodyLimit::max(5 * 1024 * 1024))"},
+        {"path": "scripts/backfill-prompt-history.py"},
+        {"path": "crates/vapor/build.rs", "contains": "(\"../../scripts/backfill-prompt-history.py\", \"import.z\"),"},
+        {"path": "crates/vapor/src/embedded_text.rs", "range": {"start": "pub(crate) fn importer() -> Result<String, String> {", "end": "decode(include_bytes!(concat!(env!(\"OUT_DIR\"), \"/import.z\")), SIZE)"}},
+        {"path": "crates/vapor-search/src/history.rs", "line": "pub const MAX_TEXT: usize = 64 * 1024;"},
+        {"path": "crates/vapord/src/connections.rs", "line": "const MAX_BODY: usize = 64 * 1024;"},
+        {"path": "crates/vapord/src/connections/redaction.rs", "range": {"start": "pub(crate) async fn checked_name_text(&self, text: String) -> std::io::Result<String> {", "end": "serde_json::to_writer(std::io::Cursor::new(&mut bytes[..]), &data)"}}
+      ],
+      "targets": [
+        {"path": "docs/prompt-history.md", "quote": "vapor history import --after", "context": "line"},
+        {"path": "docs/prompt-history.md", "quote": "The default run compares", "context": "line"},
+        {"path": "docs/prompt-history.md", "quote": "The source-checkout helper’s", "context": "line"}
+      ],
+      "terms": ["--source-counts-only", "bundled Trail", "history import --after"],
+      "review": "Use a temporary home and synthetic transcripts. Check version, checksum, and caller refusals. Compare a plan, apply, interrupted run, and retry. Test 65 human prompts and a page over 5 MiB after JSON escaping. Check which IDs a refresh retries after a rewrite. Exclude assistant replies."
+    },
+    "land.forges": {
+      "maxAgeDays": 365,
+      "statement": "Vapor tracks ten forge families. A landing can request a merge on seven and can attempt to withdraw auto-merge on GitHub, GitLab, and Azure Repos.",
+      "sources": [
+        {"path": "crates/vapor/src/land_cli.rs", "contains": "vapor land --forges"},
+        {"path": "crates/vapor-core/src/forge.rs", "range": {"start": "pub const FORGE_COVERAGE_MATRIX: &[ForgeCoverageRow] = &[", "end": "];"}},
+        {"path": "crates/vapord/src/forge_client.rs", "range": {"start": "pub(crate) fn host_allows_ambient_token(forge: ForgeKind, target_host: &str) -> bool {", "end": "pub(crate) fn parse_gitlab_mr_landing_view(mr_json: &str) -> Result<PrView, String> {"}},
+        {"path": "crates/vapord/src/forge_client.rs", "range": {"start": "pub(crate) async fn gitlab_get(host: &str, api_path: &str) -> Result<String, String> {", "end": "pub(crate) async fn gitlab_inspect("}},
+        {"path": "crates/vapord/src/forge_client.rs", "range": {"start": "pub(crate) async fn azure_devops_inspect(", "end": "async fn sourcehut_fetch_patchset_json(host: &str, repo: &str, pr: u64) -> Result<String, String> {"}},
+        {"path": "crates/vapord/src/forge_client.rs", "range": {"start": "pub(crate) async fn non_github_landing_checks(", "end": "fn parses_gitlab_mr_jobs_notes_and_search_results() {"}},
+        {"path": "crates/vapor/src/land_cli.rs", "range": {"start": "fn github_dot_com(row: &Value) -> bool {", "end": "fn types_lines(marker: Option<String>) -> bool {"}},
+        {"path": "crates/vapor/src/land_cli.rs", "range": {"start": "async fn resolve(", "end": "fn terminal_safe(text: &str) -> String {"}},
+        {"path": "crates/vapor/src/land_cli.rs", "range": {"start": "fn pick(list: &[Value], target: Option<&(String, u64)>) -> Result<String, String> {", "end": "/// How long a cancel waits for a landing the daemon could not end at once. The"}},
+        {"path": "crates/vapor-store/src/landings.rs", "range": {"start": "pub fn landing_join(", "end": "pub fn landing_due("}},
+        {"path": "crates/vapord/src/landing.rs", "range": {"start": "pub async fn register_landing(&self, req: LandRequest) -> Result<LandResponse, LandError> {", "end": "pub fn list_landings(&self, filter: &ListFilter) -> Result<Vec<LandingRecord>, LandError> {"}},
+        {"path": "crates/vapord/src/forge_client.rs", "range": {"start": "pub(crate) fn parse_gitlab_jobs_as_checks(jobs_json: &str) -> Result<Vec<Check>, String> {", "end": "pub(crate) fn parse_gitlab_mr_observation("}},
+        {"path": "crates/vapor/src/land_cli.rs", "line": "\"--forges\" | \"forges\" => forges = true,"},
+        {"path": "crates/vapor/src/land_cli.rs", "line": "return Ok(Plan::Forges { json });"},
+        {"path": "crates/vapor/src/land_cli.rs", "line": "serde_json::to_string_pretty(FORGE_COVERAGE_MATRIX)"},
+        {"path": "crates/vapor/src/land_cli.rs", "range": {"start": "for row in FORGE_COVERAGE_MATRIX {", "end": "row.self_hosted"}}
+      ],
+      "targets": [
+        {"path": "docs/landing.md", "quote": "to check credentials, signals", "context": "line"},
+        {"path": "docs/landing.md", "quote": "On GitHub, Vapor runs `gh pr merge --disable-auto", "context": "line"},
+        {"path": "docs/forge-coverage.md", "quote": "These 10 forge families", "context": "line"},
+        {"path": "docs/forge-coverage.md", "quote": "Only GitHub auto-merge", "context": "line"},
+        {"path": "docs/forge-coverage.md", "quote": "The Bitbucket Data Center request sends", "context": "line"},
+        {"path": "docs/forge-coverage.md", "quote": "The `glab` fallback", "context": "line"},
+        {"path": "docs/forge-coverage.md", "quote": "The `az repos pr show` fallback", "context": "line"},
+        {"path": "docs/forge-coverage.md", "quote": "For Bitbucket Cloud, use a", "context": "line"},
+        {"path": "crates/vapor/src/guide.md", "quote": "lists merge and recall support per forge", "context": "line"},
+        {"path": "crates/vapor/src/guide.md", "quote": "Vapor skips a merge when", "context": "line"},
+        {"path": "README.md", "quote": "Compare 10 Git forge families", "context": "line"},
+        {"path": "README.md", "quote": "With permission, use `vapor land --merge", "context": "line"},
+        {"path": "README.md", "quote": "Follow a change across restarts", "context": "line"},
+        {"path": "README.md", "quote": "The [forge guide]", "context": "line"},
+        {"path": "README.md", "quote": "Start with `vapor land --forges`.", "context": "line"},
+        {"path": "docs/session-messaging-and-pr-shepherd.md", "quote": "On an open change the", "context": "line"},
+        {"path": "docs/landing.md", "quote": "If you use several forges", "context": "line"},
+        {"path": "docs/landing.md", "quote": "A check Vapor classifies", "context": "line"},
+        {"path": "docs/landing.md", "quote": "Ask for a merge after review", "context": "line"},
+        {"path": "docs/landing.md", "quote": "Cancellation matches the repository", "context": "line"},
+        {"path": "docs/forge-coverage.md", "quote": "When using more than one forge", "context": "line"},
+        {"path": "docs/forge-coverage.md", "quote": "A failed job with `allow_failure`", "context": "line"},
+        {"path": "crates/vapor/src/guide.md", "quote": "with the reviewed change's full URL", "context": "line"},
+        {"path": "README.md", "quote": "They can share a watch on the same host.", "context": "line"},
+        {"path": "README.md", "quote": "**For a review**", "context": "line"},
+        {"path": "README.md", "quote": "If changes on different forges share", "context": "line"},
+        {"path": "docs/landing.md", "quote": "vapor land --forges [--json]", "context": "line"},
+        {"path": "docs/forge-coverage.md", "quote": "The project chooses the submit strategy", "context": "line"}
+      ],
+      "terms": ["GitHub only", "on `github.com`"],
+      "review": "Compare both CLI tables and JSON with the adapters and the guide. Check credentials, discovery, which results represent CI, the exact merge request and any branch deletion, and recall. Run the forge parser, method mapping, and CLI message tests. Trace an explicit URL through watch registration, approval, and cancellation. Verify the store key, GitLab failure handling, and which check logs can reach the session."
+    },
+    "land.cancel": {
+      "maxAgeDays": 365,
+      "statement": "The CLI checks a 45-second deadline before each cancellation poll. The last poll can finish later. The daemon can complete the recall after the CLI exits.",
+      "sources": [
+        {"path": "crates/vapor/src/land_cli.rs", "line": "\"--cancel\" => cancel = true,"},
+        {"path": "crates/vapor/src/land_cli.rs", "line": "let wait = Duration::from_secs(30);"},
+        {"path": "crates/vapor/src/land_cli.rs", "line": "!matches!(landing[\"phase\"].as_str(), Some(\"merged\" | \"abandoned\"))"},
+        {"path": "crates/vapor/src/land_cli.rs", "range": {"start": "let found: Vec<&Value> = list", "end": "match found.as_slice() {"}},
+        {"path": "crates/vapor/src/land_cli.rs", "range": {"start": "const CANCEL_WAIT: Duration = Duration::from_secs(45);", "end": "const CANCEL_POLL: Duration = Duration::from_millis(500);"}},
+        {"path": "crates/vapor/src/land_cli.rs", "range": {"start": "let until = tokio::time::Instant::now() + CANCEL_WAIT;", "end": "Some(found) => left = found.clone(),"}},
+        {"path": "crates/vapor/src/land_cli.rs", "range": {"start": "match left[\"merge_recall\"].as_str() {", "end": "None => stopped,"}},
+        {"path": "crates/vapor/src/land_cli.rs", "line": "(None, None) => (None, own_landings(identity_from_env())?),"},
+        {"path": "crates/vapor/src/land_cli.rs", "range": {"start": "let (_, left) = exchange(&client, \"DELETE\", &path, None).await?;", "end": "println!(\"{}\", cancelled(&left, merging));"}},
+        {"path": "crates/vapor-core/src/landing.rs", "range": {"start": "fn recalled(&mut self, outcome: MergeRecall, now: u64, out: &mut Vec<Effect>) {", "end": "fn finish(&mut self, phase: LandingPhase, detail: &str, out: &mut Vec<Effect>) {"}},
+        {"path": "crates/vapor-core/src/landing.rs", "range": {"start": "if pr.auto_merge {", "end": "let ready = self.ready(checks);"}},
+        {"path": "crates/vapor-core/src/landing.rs", "range": {"start": "Observation::Cancelled if state.merge_queued => {", "end": "Observation::Cancelled => state.finish(LandingPhase::Abandoned, \"cancelled\", &mut out),"}},
+        {"path": "crates/vapord/src/landing.rs", "range": {"start": "let auto_merge = match value.get(\"autoMergeRequest\") {", "end": "let conflicting = matches!("}},
+        {"path": "crates/vapord/src/landing.rs", "line": "\"number,state,isDraft,headRefOid,labels,autoMergeRequest,mergeable,mergeStateStatus\";"},
+        {"path": "crates/vapord/src/landing.rs", "line": "[\"pr\", \"merge\", \"--disable-auto\", number, \"-R\", repo]"},
+        {"path": "crates/vapord/src/landing.rs", "range": {"start": "let asked = forge.recall_merge_for_url(url, repo, pr).await;", "end": "let reason = asked"}},
+        {"path": "crates/vapord/src/landing.rs", "line": ".ok_or(LandError::Cancelling)?;"},
+        {"path": "crates/vapord/src/landing.rs", "range": {"start": "let later = || -> Result<LandingRecord, LandError> {", "end": "if effects.contains(&Effect::RecallMerge) {"}},
+        {"path": "crates/vapord/src/landing.rs", "range": {"start": "db.landing_merge_sha(&row.id, Some(&sha))?;", "end": "let reason = match &failure {"}},
+        {"path": "crates/vapord/src/landing.rs", "range": {"start": "Effect::RecallMerge => {", "end": "effects.extend(step(state, Observation::Recall(outcome), now));"}},
+        {"path": "crates/vapord/src/landing.rs", "range": {"start": "let mut seen = if due.cancel_requested.is_some() {", "end": "seen = Observation::Cancelled;"}},
+        {"path": "crates/vapord/src/landing.rs", "range": {"start": ".is_some_and(|row| row.cancel_requested.is_some())", "end": "db.landing_cancel(id, at)?;"}},
+        {"path": "crates/vapord/src/landing.rs", "range": {"start": "let left = state.cancel_landing(&id).await.map_err(refused)?;", "end": "Ok((status, Json(left)))"}}
+      ],
+      "targets": [
+        {"path": "docs/landing.md", "quote": "Stop a watch", "context": "line"},
+        {"path": "docs/landing.md", "quote": "The follow-up read found", "context": "line"},
+        {"path": "docs/landing.md", "quote": "DELETE /v1/landings/{id}", "context": "line"},
+        {"path": "docs/landing.md", "quote": "A pending merge that Vapor", "context": "line"},
+        {"path": "docs/landing.md", "quote": "While cancellation is pending", "context": "line"},
+        {"path": "docs/landing.md", "quote": "It records the intended commit", "context": "line"},
+        {"path": "docs/landing.md", "quote": "GitHub's merge queue is separate.", "context": "line"},
+        {"path": "docs/landing.md", "quote": "The request is pending", "context": "line"},
+        {"path": "crates/vapor/src/guide.md", "quote": "--cancel", "context": "line"},
+        {"path": "docs/landing.md", "quote": "The session gets a merge notification", "context": "line"}
+      ],
+      "mentions": ["45 seconds"],
+      "terms": ["45-second", "merge recalled", "--disable-auto"],
+      "review": "Compare the check in ended with the sleep and request that follow it. Run the cancellation tests for a pending read, a queued merge, a failed recall, and a restart. Check whether the GitHub command reads or controls the merge queue. Compare the command, guide, and API status codes."
+    },
+    "field.evidence": {
+      "maxAgeDays": 365,
+      "statement": "A Field claim accepts up to eight observations.",
+      "sources": [
+        {"path": "crates/vapor-store/src/field_memory.rs", "line": "&& (1..=8).contains(&evidence.len())"},
+        {"path": "crates/vapor-store/src/field_memory.rs", "line": "if !valid_body(write) || !safe(&write.operation_id, check)? {"}
+      ],
+      "targets": [
+        {"path": "docs/field-memory.md", "quote": "Each claim accepts"}
+      ],
+      "review": "Read valid_body and compare the supporting and challenging observations with the documented limit."
+    },
+    "field.grants": {
+      "maxAgeDays": 365,
+      "statement": "A Field memory grant permits at most 32 new writes, with zero for read-only access.",
+      "sources": [
+        {"path": "crates/vapor-store/src/field_memory.rs", "line": "|| grant.max_writes > 32"},
+        {"path": "crates/vapor-store/src/field_memory/write.rs", "range": {"start": "if let Some(g) = &self.grant {", "end": "let row = self.db.query_cached("}}
+      ],
+      "targets": [
+        {"path": "docs/field-memory.md", "quote": "A grant allows"},
+        {"path": "docs/field-memory.md", "quote": "The local person grants one active pass", "context": "line"},
+        {"path": "docs/field-memory.md", "quote": "\"max_writes\":", "context": "line"}
+      ],
+      "review": "Check the grant validator and the per-pass write counter. Verify the zero-write case without editing anyone’s memory."
+    },
+    "mission.checkpoint": {
+      "statement": "Checkpoint reminders start disabled. For an opted-in Mission pass, the wrapper needs Vapor Approve, automatic continuation, a fresh host response, and an idle prompt to send the reminder. A pass gets at most one claim.",
+      "review": "Compare vapor guide with the daemon setting, receipt store, and wrapper. Exercise an expired request, a changed draft, a revoked approval, and a repeated claim for one pass. Confirm a pending reminder blocks the automatic retry on that frame.",
+      "sources": [
+        {
+          "path": "crates/vapord/src/state.rs",
+          "range": {
+            "start": "mission_checkpoint_reminders: std::env::var_os(\"VAPOR_MISSION_CHECKPOINT_REMINDERS\")",
+            "end": ".is_some_and(|value| value == \"1\"),"
+          }
+        },
+        {
+          "path": "crates/vapord/src/session_approval/checkpoint.rs",
+          "range": {
+            "start": "pub(super) async fn claim(",
+            "end": "#[cfg(test)]"
+          }
+        },
+        {
+          "path": "crates/vapor-store/src/missions/checkpoint_reminder.rs"
+        },
+        {
+          "path": "crates/vapor/src/command.rs",
+          "line": "let reminder = config.mission_run_id.clone().filter(|_| config.auto_continue)"
+        },
+        {
+          "path": "crates/vapor/src/command.rs",
+          "line": ".with_checkpoint_reminder(reminder)"
+        },
+        {
+          "path": "crates/vapor/src/checkpoint_reminder.rs",
+          "range": {
+            "start": "pub(crate) fn request_current(&self, now: Instant, now_ms: u64) -> bool {",
+            "end": "#[cfg(test)]"
+          }
+        },
+        {
+          "path": "crates/vapor/src/swap.rs",
+          "range": {
+            "start": "let mut reminder_owns_frame = false;",
+            "end": "reminder.request_current("
+          }
+        }
+      ],
+      "targets": [
+        {
+          "path": "crates/vapor/src/guide.md",
+          "quote": "Finishing a Mission checkpoint.",
+          "context": "line"
+        }
+      ],
+      "terms": [
+        "VAPOR_MISSION_CHECKPOINT_REMINDERS",
+        "checkpoint reminders"
+      ],
+      "maxAgeDays": 180
+    },
+    "mission.replay": {
+      "maxAgeDays": 365,
+      "statement": "The Mission lifecycle replay runs from the project root.",
+      "sources": [
+        {"path": "vlint.journeys.json", "pointer": "/journeys/mission-lifecycle/run", "equals": ["python3", "scripts/test-mission-lifecycle.py", "target/debug"]}
+      ],
+      "mentions": ["vlint walk mission-lifecycle", "python3 scripts/test-mission-lifecycle.py target/debug"],
+      "review": "Compare the command and prerequisites with the registered steps. Run the replay with the isolated daemon and synthetic provider."
+    },
+    "install.platforms": {
+      "maxAgeDays": 365,
+      "statement": "The CLI installer selects Apple silicon, x86-64 Linux, and ARM64 Linux archives. VAPOR_TARGET must match the host.",
+      "sources": [
+        {"path": "scripts/install.sh", "range": {"start": "if [ -n \"${VAPOR_TARGET:-}\" ]; then", "end": "printf '%s\\t%s\\t%s\\n' \"$VAPOR_TARGET\" sure \"VAPOR_TARGET is set\""}},
+        {"path": "scripts/install.sh", "line": "os=\"$(uname -s)\""},
+        {"path": "scripts/install.sh", "line": "arch=\"$(uname -m)\""},
+        {"path": "scripts/install.sh", "line": "Darwin/arm64) fits=\"aarch64-apple-darwin\" ;;"},
+        {"path": "scripts/install.sh", "line": "Linux/x86_64) fits=\"x86_64-unknown-linux-gnu x86_64-unknown-linux-musl\" ;;"},
+        {"path": "scripts/install.sh", "line": "Linux/aarch64 | Linux/arm64) fits=\"aarch64-unknown-linux-musl\" ;;"},
+        {"path": "scripts/install.sh", "contains": "\"aarch64-apple-darwin\" sure"},
+        {"path": "scripts/install.sh", "line": "linux_x86_64_target \"$getconf_output\" \"$ldd_output\" \"$sqlite\""},
+        {"path": "scripts/install.sh", "contains": "\"aarch64-unknown-linux-musl\" sure"}
+      ],
+      "targets": [
+        {"path": "README.md", "quote": "run this in a terminal.", "context": "line"},
+        {"path": "README.md", "quote": "**From Windows**", "context": "line"},
+        {"path": "README.md", "quote": "curl -fsSL https://raw.githubusercontent.com/vaportown/vapor/main/", "context": "line"},
+        {"path": "README.md", "quote": "### CLI only", "context": "line"},
+        {"path": "docs/mission-delivery.md", "quote": "Set `VAPOR_TARGET`", "context": "line"},
+        {"path": "README.md", "quote": "On Linux x86-64, the installer", "context": "line"}
+      ],
+      "review": "Compare each installer target with the archives in the public release. Check both x86-64 builds. Verify the README installer URL, override compatibility, and the default ARM64 build."
+    },
+    "install.glibc": {
+      "maxAgeDays": 365,
+      "statement": "The x86-64 GNU build needs glibc 2.39 or later and the system SQLite library. The installer prefers a static build for older glibc, musl, missing SQLite, or an unidentified C library. It can try GNU on a release without a static build if it cannot identify the C library.",
+      "dependsOn": ["install.platforms"],
+      "sources": [
+        {"path": "scripts/install.sh", "range": {"start": "linux_x86_64_target() {", "end": "printf '%s\\t%s\\t%s\\n' \"x86_64-unknown-linux-musl\" unsure \"ldd reports no glibc version\""}},
+        {"path": "scripts/install.sh", "range": {"start": "if [ -z \"$expected\" ] && [ \"$target\" = x86_64-unknown-linux-musl ] && [ -z \"${VAPOR_TARGET:-}\" ]; then", "end": "log \"Release ${version} has no static x86-64 archive; installing ${target}, which needs glibc ${GLIBC_FLOOR} or later...\""}},
+        {"path": "scripts/install.sh", "range": {"start": "system_sqlite_present() {", "end": "[ -e \"$folder/$SQLITE_LIBRARY\" ] && return 0"}},
+        {"path": "scripts/install.sh", "line": "GLIBC_FLOOR=2.39"},
+        {"path": "scripts/install.sh", "line": "SQLITE_LIBRARY=libsqlite3.so.0"},
+        {"path": "scripts/install.sh", "range": {"start": "version_at_least() {", "end": "[ \"$have_major\" -gt \"$need_major\" ] || { [ \"$have_major\" -eq \"$need_major\" ] && [ \"$have_minor\" -ge \"$need_minor\" ]; }"}},
+        {"path": "scripts/install.sh", "line": "elif ! version_at_least \"$glibc\" \"$GLIBC_FLOOR\"; then"},
+        {"path": "scripts/install.sh", "contains": "\"x86_64-unknown-linux-musl\" sure \"glibc $glibc is older"},
+        {"path": "scripts/install.sh", "line": "elif [ \"$3\" = no ]; then"},
+        {"path": "scripts/install.sh", "contains": "\"x86_64-unknown-linux-musl\" sure \"glibc $glibc, but the system SQLite"},
+        {"path": "scripts/install.sh", "contains": "\"x86_64-unknown-linux-gnu\" sure \"glibc $glibc meets"},
+        {"path": "scripts/check-linux-gnu-abi.py", "line": "if newest > (2, 39):"}
+      ],
+      "targets": [
+        {"path": "README.md", "quote": "On Linux x86-64, the installer", "context": "line"},
+        {"path": "docs/mission-delivery.md", "quote": "x86-64 with glibc 2.39 or later", "context": "line"},
+        {"path": "docs/mission-delivery.md", "quote": "If it cannot identify the C library", "context": "line"},
+        {"path": "docs/mission-delivery.md", "quote": "For a pinned release, check the tag.", "context": "line"},
+        {"path": "docs/mission-delivery.md", "quote": "The [installer]", "context": "line"},
+        {"path": "docs/mission-delivery.md", "quote": "x86-64 with older glibc", "context": "line"},
+        {"path": "docs/mission-delivery.md", "quote": "| ARM64 | Static musl", "context": "line"},
+        {"path": "docs/mission-delivery.md", "quote": "The installer checks the release", "context": "line"}
+      ],
+      "terms": ["glibc 2.39"],
+      "review": "Compare the GNU ABI check and installer fallback. Include a host with glibc 2.39 and no SQLite library. Preserve measurements for a named historical release."
+    },
+    "install.directory": {
+      "maxAgeDays": 365,
+      "statement": "The installer defaults to ~/.local/bin and accepts VAPOR_INSTALL_DIR.",
+      "sources": [
+        {"path": "scripts/install.sh", "line": "INSTALL_DIR=\"${VAPOR_INSTALL_DIR:-$HOME/.local/bin}\""},
+        {"path": "scripts/install.sh", "line": "mv -f \"$stage_dir/vapor\" \"$INSTALL_DIR/vapor\""},
+        {"path": "scripts/install.sh", "line": "mv -f \"$stage_dir/vapord\" \"$INSTALL_DIR/vapord\""}
+      ],
+      "mentions": ["VAPOR_INSTALL_DIR"],
+      "review": "Read install.sh and verify the override in a temporary installation directory."
+    },
+    "update.rollout": {
+      "maxAgeDays": 180,
+      "statement": "A successful first background check retains its rollout seed in writable update state. The same seed selects the same bucket and stays out of the request. Critical updates and installs below the supported minimum skip the staged wait.",
+      "sources": [
+        {"path": "crates/vapor-update/src/lib.rs", "range": {"start": "pub fn rollout_bucket(&self) -> u8 {", "end": "check::rollout_bucket(&seed)"}},
+        {"path": "crates/vapor-update/src/check.rs", "range": {"start": "pub fn decide(installed: &Version, answer: &CheckResponse, bucket: u8) -> Decision {", "end": "manifest_url: latest.manifest_url.clone(),"}},
+        {"path": "crates/vapor-update/src/lib.rs", "range": {"start": "let result = updater.check(ctx.settings.channel);", "end": "let mut out = Background {"}},
+        {"path": "crates/vapor-update/src/lib.rs", "line": "let _ = state.save(&ctx.state_dir);"},
+        {"path": "crates/vapor-update/src/state.rs", "range": {"start": "/// 32 random bytes, hex, that place this install in a rollout bucket. Never sent.", "end": "pub rollout_seed: Option<String>,"}},
+        {"path": "crates/vapor-update/src/check.rs", "range": {"start": "pub fn rollout_bucket(seed: &[u8]) -> u8 {", "end": "hasher.finalize()[0] % 100"}},
+        {"path": "crates/vapor-update/src/check.rs", "range": {"start": "pub fn check_url(base: &str, q: &Query<'_>) -> String {", "end": "q.install"}},
+        {"path": "crates/vapor-update/src/lib.rs", "range": {"start": "pub fn check(&self, channel: Channel) -> Result<Checked, UpdateError> {", "end": "let answer = self.fetch.get(&url, CHECK_LIMIT).and_then(|body| {"}}
+      ],
+      "targets": [
+        {"path": "README.md", "quote": "For staged releases, Vapor stores", "context": "line"},
+        {"path": "crates/vapor-update/src/lib.rs", "quote": "This install's rollout bucket, from a random", "context": "line"},
+        {"path": "crates/vapor-update/src/lib.rs", "quote": "state. The seed", "context": "line"}
+      ],
+      "review": "Start with an empty update state. Run two background checks on a zero-percent release and compare the stored seeds. Check the rollout hash against the fixed seed examples and inspect the request URL for the seed. Test the rollout boundary, a critical update, an unsupported release, and a withdrawn install."
+    },
+    "update.rollback": {
+      "maxAgeDays": 180,
+      "statement": "Rollback picks the newest eligible older release on disk. The manual command warns when the withdrawal list is unavailable. Automatic rollback needs auto mode and a script install with version folders.",
+      "sources": [
+        {
+          "path": "crates/vapor-update/src/lib.rs",
+          "range": {
+            "start": "decision: check::decide(&installed, &answer, self.ctx.rollout_bucket()),",
+            "end": "from_endpoint: false,"
+          }
+        },
+        {
+          "path": "crates/vapor-update/src/lib.rs",
+          "range": {
+            "start": "pub fn background_check(ctx: &Context, fetch: &dyn Fetch, keys: &[&str]) -> Background {",
+            "end": "let auto = ctx.settings.mode == settings::Mode::Auto && ctx.method == InstallMethod::Script;"
+          }
+        },
+        {
+          "path": "crates/vapor-update/src/lib.rs",
+          "range": {
+            "start": "Decision::RollBack if auto && !ctx.plain => match updater.rollback(&checked.blocked) {",
+            "end": "state.last_result = Some(\"this release was withdrawn\".into());"
+          }
+        },
+        {
+          "path": "crates/vapor-update/src/lib.rs",
+          "range": {
+            "start": "pub fn rollback(&self, blocked: &[Version]) -> Result<(Version, Version), UpdateError> {",
+            "end": "Ok((from, to.version))"
+          }
+        },
+        {
+          "path": "crates/vapor-update/src/layout.rs",
+          "range": {
+            "start": "pub fn rollback_target(&self, than: &Version, blocked: &[Version]) -> Option<Release> {",
+            "end": "/// A folder name for `version` that no folder has: the version itself, or the"
+          }
+        },
+        {
+          "path": "crates/vapor/src/update_cli.rs",
+          "range": {
+            "start": "let self_updates = ctx.method == InstallMethod::Script;",
+            "end": "if let Some(version) = opts.version {"
+          }
+        },
+        {
+          "path": "crates/vapor/src/update_cli.rs",
+          "range": {
+            "start": "async fn blocked_releases(ctx: &Context, channel: vapor_update::settings::Channel) -> Vec<Version> {",
+            "end": "/// Records a check's outcome in usage telemetry and passes it on."
+          }
+        },
+        {
+          "path": "crates/vapor-update/src/layout.rs",
+          "line": "pub const PREVIOUS_KEPT: usize = 2;"
+        },
+        {
+          "path": "crates/vapor-update/src/layout.rs",
+          "range": {
+            "start": "pub fn prune(&self, keep: &[Version]) -> Vec<Release> {",
+            "end": "|| Self::in_use(&self.release_dir(release))"
+          }
+        },
+        {
+          "path": "crates/vapor-update/src/check.rs",
+          "range": {
+            "start": "let blocked = |v: &Version| {",
+            "end": "return Decision::RollBack;"
+          }
+        }
+      ],
+      "targets": [
+        {
+          "path": "README.md",
+          "quote": "Vapor keeps the current release",
+          "context": "line"
+        },
+        {
+          "path": "README.md",
+          "quote": "| `vapor update [--check] [--rollback]`",
+          "context": "line"
+        },
+        {
+          "path": "crates/vapor-update/src/lib.rs",
+          "quote": "//! releases the update service lists",
+          "context": "line"
+        },
+        {
+          "path": "crates/vapor-update/src/lib.rs",
+          "quote": "//! manual rollback warns",
+          "context": "line"
+        },
+        {
+          "path": "crates/vapor-update/src/lib.rs",
+          "quote": "//! Automatic rollback needs",
+          "context": "line"
+        }
+      ],
+      "review": "Withdraw the current version and one earlier copy. Test a second fallback and no eligible copy. Repeat with the service offline and inspect the warning before the switch. Compare auto, notify, package manager, and plain installs. Check which versions pruning preserves."
+    },
+    "update.interval": {
+      "maxAgeDays": 365,
+      "statement": "After its initial check, the daemon waits between 12 and 24 hours before the next update check.",
+      "sources": [
+        {"path": "crates/vapord/src/update.rs", "line": "next_check = Instant::now() + Duration::from_secs(12 * 3600) + jitter(12 * 3600);"},
+        {"path": "crates/vapord/src/update.rs", "line": "Duration::from_secs(mixed % range_secs.max(1))"},
+        {"path": "crates/vapord/src/update.rs", "line": "&& Instant::now() >= next_check"}
+      ],
+      "targets": [
+        {"path": "README.md", "quote": "The daemon checks for updates", "context": "line"}
+      ],
+      "review": "Compare the recurring interval with jitter_stays_in_range. The initial delay is separate."
+    },
+    "terminal.replay": {
+      "maxAgeDays": 365,
+      "statement": "The find-session journey writes terminal checkpoints to the output directory supplied by vlint.",
+      "sources": [
+        {"path": "vlint.journeys.json", "pointer": "/journeys/find-session/run", "equals": ["cargo", "test", "-p", "vapor-tui", "--test", "session_journey", "--test", "tui_render"]},
+        {"path": "crates/vapor-tui/tests/session_journey.rs", "contains": "use support::checkpoint;"},
+        {"path": "crates/vapor-tui/tests/session_journey.rs", "contains": "checkpoint(&state, 110, \"regular.svg\")"},
+        {"path": "crates/vapor-tui/tests/session_journey.rs", "contains": "checkpoint(&state, 54, \"compact.svg\")"},
+        {"path": "crates/vapor-tui/tests/session_journey.rs", "contains": "checkpoint(&state, 54, \"empty.svg\")"},
+        {"path": "crates/vapor-tui/tests/session_journey.rs", "contains": "checkpoint(&state, 54, \"recovered.svg\")"},
+        {"path": "crates/vapor-tui/tests/support/mod.rs", "range": {"start": "let Some(dir) = [\"VLINT_WALK_DIR\", \"RA_WALK_DIR\"]", "end": ".find(|path| !path.is_empty())"}},
+        {"path": "crates/vapor-tui/tests/support/mod.rs", "line": "std::fs::write(std::path::Path::new(&dir).join(name), svg).unwrap();"}
+      ],
+      "mentions": ["vlint walk find-session"],
+      "terms": ["`ra`", "ra walk ", "ra.journeys.json"],
+      "review": "Run the pinned vlint walk from AGENTS.md. Verify the SVG checkpoints at each width and compare the output directories for current and legacy callers.",
+      "targets": [
+        {"path": "AGENTS.md", "quote": "The session replay uses the shipping key handler", "context": "line"},
+        {"path": "AGENTS.md", "quote": "The terminal journeys share one Cargo invocation", "context": "line"}
+      ]
+    },
+    "rotation.order": {
+      "maxAgeDays": 365,
+      "statement": "Vapor checks the replacement and then rechecks the original before stopping it. Progress in the original can cancel the switch.",
+      "sources": [
+        {"path": "crates/vapor-core/src/rotation.rs", "range": {"start": "RotationInput::ReplacementAdmitted { .. } => {", "end": "effects.push(RotationEffect::CheckOriginalBeforeStop);"}},
+        {"path": "crates/vapor-core/src/rotation.rs", "range": {"start": "let must_withdraw = *transcript_advanced || *quota_renewed || !*still_limited;", "end": "if must_withdraw {"}},
+        {"path": "crates/vapor-providers/src/stage.rs", "line": "Ok(inode == wm.inode && meta.len() == wm.byte_len)"},
+        {"path": "crates/vapor/src/swap.rs", "range": {"start": "let input = match admission {", "end": "let (next, _) = rotation.step(input);"}},
+        {"path": "crates/vapor/src/swap.rs", "range": {"start": "RotationEffect::CheckOriginalBeforeStop => {", "end": "quota_renewed: false,"}},
+        {"path": "crates/vapor/src/swap.rs", "range": {"start": "RotationEffect::CommitInPlaceSwap {", "end": "active.kill_and_reap();"}}
+      ],
+      "targets": [
+        {"path": "README.md", "quote": "**At a limit**", "context": "line"},
+        {"path": "README.md", "quote": "Vapor starts the replacement and waits", "context": "line"},
+        {"path": "README.md", "quote": "Vapor checks the replacement and the original", "context": "line"},
+        {"path": "STYLE.md", "quote": "checks that the replacement is ready, then rechecks the original session"},
+        {"path": "README.md", "quote": "Policy can permit a switch", "context": "line"},
+        {"path": "README.md", "quote": "lets the same session", "context": "line"}
+      ],
+      "terms": ["has exited before starting", "exited and launches"],
+      "review": "Trace replacement admission, the progress check, and the final switch. Run the original-progress PTY test and the rotation properties. Correct a shared example in vaportown/.github before syncing it."
+    },
+    "rotation.handoff": {
+      "maxAgeDays": 365,
+      "statement": "The JSON handoff can include up to 20 recent user and assistant messages in total, the original path, and up to 80 terminal lines. The Codex reader skips records over 2 MiB. Switching from Codex to Claude Code skips staging the native log.",
+      "sources": [
+        {"path": "crates/vapor-providers/src/claude.rs", "line": "const MAX_RECENT_TURNS: usize = 20;"},
+        {"path": "crates/vapor-providers/src/claude.rs", "line": "recent_turns = extract_public_turns(&raw, MAX_RECENT_TURNS);"},
+        {"path": "crates/vapor-providers/src/claude.rs", "range": {"start": "if let Some(turn) = parse_claude_turn(&val) {", "end": "turns.drain(0..(turns.len() - max_turns));"}},
+        {"path": "crates/vapor-providers/src/claude.rs", "range": {"start": "fn parse_claude_turn(val: &Value) -> Option<PublicTurn> {", "end": "let content = msg.get(\"content\")?;"}},
+        {"path": "crates/vapor-providers/src/codex.rs", "line": "const MAX_RECENT_TURNS: usize = 20;"},
+        {"path": "crates/vapor-providers/src/codex.rs", "range": {"start": "if let Some(turn) = parse_codex_turn(&val) {", "end": "turns.drain(0..(turns.len() - max_turns));"}},
+        {"path": "crates/vapor-providers/src/codex.rs", "range": {"start": "&& let Some(turn) = parse_codex_turn(&record)", "end": "turns.push_back(turn);"}},
+        {"path": "crates/vapor-providers/src/codex.rs", "range": {"start": "if item_type == Some(\"user_message\") {", "end": "let content = target.get(\"content\")?;"}},
+        {"path": "crates/vapor-providers/src/codex.rs", "line": "recent_turns = read_public_turns(src_rollout)"},
+        {"path": "crates/vapor-providers/src/codex.rs", "range": {"start": "// claim[rotation.handoff]", "end": "staged_transcript_path = Some(staged_dst.to_string_lossy().into_owned());"}},
+        {"path": "crates/vapor-providers/src/codex.rs", "range": {"start": "if !source_is_managed {", "end": "watermark = Some(wm);"}},
+        {"path": "crates/vapor-providers/src/stage.rs", "line": "path: path.to_string_lossy().into_owned(),"},
+        {"path": "crates/vapor-providers/src/stage.rs", "line": "let payload = serde_json::to_vec_pretty(bundle)"},
+        {"path": "crates/vapor/src/swap.rs", "line": "let screen_tail = active.screen.tail_text(80);"},
+        {"path": "crates/vapor-providers/src/codex.rs", "line": "redacted_screen_tail: screen_tail.to_string(),"},
+        {"path": "crates/vapor-providers/src/claude.rs", "line": "redacted_screen_tail: screen_tail.to_string(),"},
+        {"path": "crates/vapor-proto/src/lib.rs", "range": {"start": "pub struct HandoffBundle {", "end": "pub continuation_prompt: String,"}},
+        {"path": "crates/vapor-providers/src/codex.rs", "line": "write_handoff_json(handoff_dir, &bundle)"},
+        {"path": "crates/vapor-providers/src/claude.rs", "line": "write_handoff_json(handoff_dir, &bundle)"},
+        {"path": "crates/vapor-providers/src/codex.rs", "line": "const RECORD_LIMIT: u64 = 2 * 1024 * 1024;"}
+      ],
+      "targets": [
+        {"path": "README.md", "quote": "A handoff can include up to 20 messages", "context": "line"},
+        {"path": "README.md", "quote": "docs/images/limit-switch.png", "context": "line"},
+        {"path": "README.md", "quote": "The JSON handoff can include up to 20 recent user and assistant messages in total.", "context": "line"},
+        {"path": "README.md", "quote": "When the Codex reader selects messages", "context": "line"},
+        {"path": "README.md", "quote": "Recent messages can reach", "context": "line"},
+        {"path": "README.md", "quote": "Vapor can copy the log for the active conversation.", "context": "line"},
+        {"path": "README.md", "quote": "Vapor can stage a copy of the Claude transcript", "context": "line"}
+      ],
+      "terms": ["20-turn handoff", "last 20 turns", "full transcript path"],
+      "review": "Trace both role filters, the limits, and which turns each reader drops. Compare the generated JSON with the README and screenshot caption. Run the oversized rollout and build_handoff tests. Check the staged copy and the original path in the watermark separately."
+    },
+    "telemetry.consent": {
+      "maxAgeDays": 365,
+      "statement": "The CLI and daemon share consent when they read the same file. The default is ~/.config/vapor/telemetry.json. On Linux an absolute XDG_CONFIG_HOME overrides the config directory. Environment opt-outs apply only to processes that inherit them.",
+      "sources": [
+        {"path": "crates/vapor-telemetry/src/consent.rs", "range": {"start": "let linux = vapor_os::paths::Platform::current() == vapor_os::paths::Platform::Linux;", "end": "Some(home?.join(\".config\").join(\"vapor\").join(\"telemetry.json\"))"}},
+        {"path": "crates/vapor-telemetry/src/lib.rs", "range": {"start": "let home = std::env::var_os(\"HOME\")", "end": "consent: consent::path(&|k| std::env::var(k).ok(), Some(&home))?,"}},
+        {"path": "crates/vapor-telemetry/src/lib.rs", "range": {"start": "let paths = Paths::current()?;", "end": "process_overrides(false),"}},
+        {"path": "crates/vapor-telemetry/src/lib.rs", "range": {"start": "pub fn process_overrides(all: bool) -> Vec<Override> {", "end": "&|| vapor_os::host::preference_is_true(\"town.vapor\", \"DisableTelemetry\") == Some(true),"}},
+        {"path": "crates/vapor-telemetry/src/policy.rs", "range": {"start": "pub fn truthy(value: Option<&str>) -> bool {", "end": "!v.is_empty() && v != \"0\" && !v.eq_ignore_ascii_case(\"false\")"}},
+        {"path": "crates/vapor-telemetry/src/policy.rs", "range": {"start": "if truthy(env(\"VAPOR_TELEMETRY_DISABLED\").as_deref()) {", "end": "if !official_build {"}},
+        {"path": "crates/vapor-telemetry/src/policy.rs", "range": {"start": "pub fn decide(overrides: &[Override], consent: &Loaded, remote_enabled: bool) -> State {", "end": "return State::Off(Off::Disabled);"}},
+        {"path": "crates/vapor/src/telemetry.rs", "line": "let paths = Paths::current().ok_or(\"HOME must name an absolute folder\")?;"},
+        {"path": "crates/vapor/src/telemetry.rs", "range": {"start": "\"disable\" => {", "end": "println!(\"{}\", disabled_text(&paths.consent));"}},
+        {"path": "crates/vapor-telemetry/src/consent.rs", "range": {"start": "pub fn disable(path: &Path) -> io::Result<Consent> {", "end": "c.enabled = false;"}},
+        {"path": "crates/vapor-telemetry/src/spool.rs", "range": {"start": "pub fn clear(dir: &Path) {", "end": "let _ = std::fs::remove_file(taken_path(dir));"}},
+        {"path": "crates/vapor/src/telemetry.rs", "line": "let consent = consent::enable(&paths.consent).map_err(failed)?;"},
+        {"path": "crates/vapor-telemetry/src/consent.rs", "line": "c.enabled = true;"},
+        {"path": "crates/vapor-telemetry/src/lib.rs", "range": {"start": "pub fn refresh(&self) {", "end": "fn install_id(inner: &Inner) -> Option<&str> {"}},
+        {"path": "crates/vapord/src/telemetry.rs", "line": "recorder.refresh();"},
+        {"path": "crates/vapor/src/daemon.rs", "range": {"start": "pub fn telemetry_opt_out_env() -> Vec<(String, String)> {", "end": ".map(|key| (key.to_string(), \"1\".to_string()))"}},
+        {"path": "crates/vapor/src/daemon.rs", "line": "let plist_xml = add_environment(&plist_xml, &telemetry_opt_out_env()).unwrap_or(plist_xml);"},
+        {"path": "crates/vapor/src/daemon.rs", "line": "add_environment(changed.as_deref().unwrap_or(&xml), &telemetry_opt_out_env())"},
+        {"path": "crates/vapor/src/daemon.rs", "range": {"start": "if loaded && !restart && state.pid.is_some_and(|pid| pid > 0) {", "end": "let reconfigure = (!loaded || restart) && upgrade_installed_launch_agent(&plist_path)?;"}}
+      ],
+      "targets": [
+        {"path": "README.md", "quote": "`vapor telemetry status` · `enable`", "context": "line"},
+        {"path": "README.md", "quote": "`vapor telemetry disable`", "context": "line"},
+        {"path": "README.md", "quote": "VAPOR_TELEMETRY_DISABLED=1", "context": "line"},
+        {"path": "README.md", "quote": "`CI` in its environment", "context": "line"},
+        {"path": "README.md", "quote": "The macOS preference `DisableTelemetry`", "context": "line"},
+        {"path": "README.md", "quote": "`vapor telemetry enable`", "context": "line"},
+        {"path": "crates/vapor/src/telemetry.rs", "quote": "Telemetry is off", "context": "line"},
+        {"path": "crates/vapor/src/telemetry.rs", "quote": "A running `vapord` applies", "context": "line"},
+        {"path": "crates/vapor-telemetry/src/lib.rs", "quote": "Run `vapor telemetry disable`", "context": "line"},
+        {"path": "crates/vapor-telemetry/src/lib.rs", "quote": "This also applies to `vapord` if it", "context": "line"},
+        {"path": "crates/vapor-telemetry/src/lib.rs", "quote": "DO_NOT_TRACK=1 and VAPOR_TELEMETRY_DISABLED=1", "context": "line"},
+        {"path": "crates/vapor-telemetry/src/lib.rs", "quote": "//! first-run notice has been shown.", "context": "line"},
+        {"path": "crates/vapor-telemetry/src/lib.rs", "quote": "//! read the same file.", "context": "line"}
+      ],
+      "review": "Compare the CLI notice, disable message, and README with the path resolver and daemon refresh. Test absolute and relative XDG_CONFIG_HOME values, process overrides, and LaunchAgent settings. Use temporary homes for CLI tests."
+    },
+    "forum.navigation": {
+      "statement": "The terminal opens Forum on 3, opens a thread on Enter, pages with brackets, and returns to the list on Esc. Tab shows the Markdown source for a complete post or Mission brief. A person can answer from Vapor for Mac or a paired iPhone.",
+      "maxAgeDays": 120,
+      "sources": [
+        {"path": "crates/vapor-app-core/src/workspace_keys.rs", "range": {"start": "fn normal_key(key: &str) -> KeyIntent {", "end": "\"Tab\" => KeyIntent::CyclePane,"}},
+        {"path": "crates/vapor-app-core/src/workspace_keys.rs", "line": "\"Enter\" | \"Return\" => KeyIntent::Confirm,"},
+        {"path": "crates/vapor-app-core/src/workspace_keys.rs", "line": "\"Esc\" | \"Escape\" => KeyIntent::Dismiss,"},
+        {"path": "crates/vapor-tui/src/app.rs", "range": {"start": "fn enter_forum(&mut self) {", "end": "pub(crate) fn forum_has_items(&self) -> bool {"}},
+        {"path": "crates/vapor-tui/src/app.rs", "range": {"start": "KeyIntent::SwitchTab(tab) => {", "end": "WorkspaceTab::Missions => Some(TuiAction::LoadMissions),"}},
+        {"path": "crates/vapor-tui/src/app.rs", "range": {"start": "KeyCode::Char(']') => {", "end": "KeyCode::Char('r') => return Some(TuiAction::LoadForum),"}},
+        {"path": "crates/vapor-tui/src/app.rs", "range": {"start": "let source = &self.mission_reading.source;", "end": "view.offset.set(0);"}},
+        {"path": "crates/vapor-tui/src/app.rs", "range": {"start": "if self.workspace == WorkspaceTab::Forum && self.forum_index.can_open.get() =>", "end": "KeyIntent::Confirm | KeyIntent::CyclePane"}},
+        {"path": "crates/vapor/src/command.rs", "range": {"start": "Some(TuiAction::LoadForum) => {", "end": "state.set_forum_page(Some(page));"}},
+        {"path": "crates/vapor-tui/src/app.rs", "line": ".set(view.offset.get().saturating_add_signed(delta));"},
+        {"path": "crates/vapor-tui/src/app.rs", "line": "if self.workspace == WorkspaceTab::Missions && self.mission_detail =>"}
+      ],
+      "targets": [
+        {"path": "crates/vapor/src/guide.md", "quote": "press 5 for Missions or 3 for Forum"},
+        {"path": "README.md", "quote": "A whole `vapor-view-v1` block in a post", "context": "line"}
+      ],
+      "terms": ["press 5 for Missions or 3 for Forum", "press 3 to read Forum", "answers it in `vapor tui`", "for the previous page"],
+      "review": "Run the Forum cases in the terminal session journey. Compare the keys with the action sent to the host. Check the answer controls in the current Mac and iOS release before directing someone there."
+    },
+    "pro.monthly": {
+      "statement": "The monthly Vapor Pro plan costs USD 10 per month.",
+      "scope": "Public monthly plan before tax",
+      "maxAgeDays": 30,
+      "targets": [
+        {"path": "README.md", "quote": "[Vapor Pro](https://vapor.town/pricing)"}
+      ],
+      "review": "Read the public billing plans endpoint at vapor.town/api/billing/plans. Select the monthly plan by ID and verify amountCents, interval, and currency against the pricing page. Use fresh Ahrefs and Search Console research before editing marketing copy."
+    },
+    "dispatch.provider": {
+      "maxAgeDays": 365,
+      "statement": "An explicit provider selects the first client for a dispatch. Rules and the routing hook can change the Rex window.",
+      "sources": [
+        {"path": "crates/vapor/src/command.rs", "range": {"start": "\"--provider\" if provider.is_none() => {", "end": "host_id = Some(HostId(dispatch_value(&mut iter, \"--host\")?));"}},
+        {"path": "crates/vapor/src/command.rs", "range": {"start": "Ok(Command::Dispatch {", "end": "/// Strips `--session <id>` (or `--session=<id>`) from provider args, returning"}},
+        {"path": "crates/vapor/src/command.rs", "range": {"start": "crate::client::dispatch_with_route(&request, json).await", "end": "Command::SessionResume { ids, all } => {"}},
+        {"path": "crates/vapor-core/src/routing_config.rs", "range": {"start": "pub fn matches(", "end": "pub fn to_route_override(&self) -> RouteOverride {"}},
+        {"path": "crates/vapor-core/src/routing_config.rs", "range": {"start": "\"default_provider\" => {", "end": "config.default_provider = Some(parse_provider(&s, &key, line)?);"}},
+        {"path": "crates/vapor-core/src/routing_config.rs", "range": {"start": "\"prompt_contains\" => {", "end": "rule.provider = Some(parse_provider(&s, &key, line)?);"}},
+        {"path": "crates/vapor-core/src/routing_config.rs", "range": {"start": "\"set_provider\" => {", "end": "rule.set_provider = Some(parse_provider(&s, &key, line)?);"}},
+        {"path": "crates/vapor-core/src/routing_config.rs", "line": "provider: self.set_provider,"},
+        {"path": "crates/vapor-core/src/routing_config.rs", "line": ".find(|rule| rule.matches(project, cwd, prompt, provider))"},
+        {"path": "crates/vapor-core/src/dispatch.rs", "range": {"start": "let mut provider_pinned = provider.is_some() || config.default_provider.is_some();", "end": "provider = overrides.provider.unwrap_or(provider);"}},
+        {"path": "crates/vapord/src/state.rs", "range": {"start": "struct RouteDispatchPluginRequest<'a> {", "end": "default_plan: &'a RoutePlan,"}},
+        {"path": "crates/vapord/src/state.rs", "range": {"start": "let mut provider = req.provider.unwrap_or(resolved.provider);", "end": "default_plan: &plan,"}},
+        {"path": "crates/vapord/src/state.rs", "range": {"start": "if req.provider.is_none()", "end": "provider_pinned = true;"}},
+        {"path": "crates/vapord/src/state.rs", "range": {"start": "if req.provider.is_some() && mission.is_none() {", "end": "if let Some((run, work_class, _)) = mission {"}},
+        {"path": "crates/vapord/src/state.rs", "range": {"start": "if mission.is_none() && (!provider_pinned || selection.is_some()) {", "end": "provider = initial_provider;"}},
+        {"path": "crates/vapord/src/model_dispatch.rs", "line": "order.retain(|family| pinned_provider.is_none_or(|p| family.provider() == p));"},
+        {"path": "crates/vapor/src/command.rs", "range": {"start": "config.pin_initial_provider =", "end": "config.native_auto_review ="}},
+        {"path": "crates/vapor/src/swap.rs", "line": "&& !self.config.pin_initial_provider,"},
+        {"path": "crates/vapor/src/swap.rs", "line": "&& self.config.pin_initial_provider"}
+      ],
+      "targets": [
+        {"path": "README.md", "quote": "`vapor dispatch [--project", "context": "line"},
+        {"path": "docs/programmable-routing.md", "quote": "| `provider` |", "context": "line"},
+        {"path": "docs/programmable-routing.md", "quote": "The [`route_dispatch` request]", "context": "line"},
+        {"path": "docs/programmable-routing.md", "quote": "{\"window_label\":", "context": "line"},
+        {"path": "docs/programmable-routing.md", "quote": "vapor dispatch --project my-app", "context": "line"},
+        {"path": "README.md", "quote": "set_provider = "},
+        {"path": "docs/programmable-routing.md", "quote": "set_provider = "},
+        {"path": "docs/programmable-routing.md", "quote": "A rule can set `set_project`", "context": "line"},
+        {"path": "README.md", "quote": "default_provider = ", "context": "line"},
+        {"path": "docs/programmable-routing.md", "quote": "default_provider = ", "context": "line"},
+        {"path": "docs/programmable-routing.md", "quote": "A `route_dispatch` hook can change", "context": "line"},
+        {"path": "docs/programmable-routing.md", "quote": "look for `\"route_dispatch_plugin\"", "context": "line"},
+        {"path": "docs/programmable-routing.md", "quote": "| Prompt | Client flag | First client | Rex window | Why |"},
+        {"path": "docs/programmable-routing.md", "quote": "| Prompt | Client flag | First client | Rex window |\n"}
+      ],
+      "terms": ["`--provider` selects", "`set_provider`", "`route_dispatch` hook"],
+      "review": "Run the dispatch hook test with and without the provider flag. Compare the request, the launch, and the selected window. Check model admission and the first lease separately from later switches."
+    },
+    "dispatch.placement": {
+      "maxAgeDays": 365,
+      "statement": "Rex dispatch fills a matching window, tries to reuse a finished pane, then opens another window in that bucket. The default cap is four.",
+      "sources": [
+        {"path": "crates/vapor-core/src/dispatch.rs", "line": "pub const DEFAULT_MAX_PANES_PER_WINDOW: usize = 4;"},
+        {"path": "crates/vapor-core/src/dispatch.rs", "range": {"start": "fn compute_route_plan(", "end": "pub fn extract_at_project(prompt: &str) -> (Option<&str>, &str) {"}},
+        {"path": "crates/vapor-core/src/dispatch.rs", "range": {"start": "fn matching_windows<'a, 'b>(", "end": "fn tokenize_raw(input: &str) -> Vec<String> {"}},
+        {"path": "crates/vapor-core/src/dispatch.rs", "range": {"start": "let mut cap = config", "end": "let (at_project, prompt_body) = extract_at_project(prompt);"}},
+        {"path": "crates/vapor-core/src/dispatch.rs", "line": "cap = overrides.max_panes_per_window.unwrap_or(cap).max(1);"},
+        {"path": "crates/vapor-core/src/dispatch.rs", "range": {"start": "let cap = override_fields", "end": "override_route_intent(base, override_fields).into_plan(rex_sessions, cap)"}},
+        {"path": "crates/vapor-core/src/dispatch.rs", "range": {"start": "let window_target = override_fields", "end": ".unwrap_or(base.window_label);"}},
+        {"path": "crates/vapor-core/src/dispatch.rs", "range": {"start": "pub fn classify_window_bucket(prompt: &str) -> &'static str {", "end": "classify_window_bucket(prompt).to_string()"}},
+        {"path": "crates/vapor-core/src/routing_config.rs", "range": {"start": "pub fn matches(", "end": "pub fn to_route_override(&self) -> RouteOverride {"}},
+        {"path": "crates/vapor-core/src/routing_config.rs", "line": ".find(|rule| rule.matches(project, cwd, prompt, provider))"},
+        {"path": "crates/vapor-core/src/routing_config.rs", "line": "window_label: self.set_window.clone(),"},
+        {"path": "crates/vapor-core/src/routing_config.rs", "line": "config.max_panes_per_window = Some(value.into_usize(&key, line)?);"},
+        {"path": "crates/vapor-core/src/routing_config.rs", "line": "config.buckets.insert(key, keywords);"},
+        {"path": "crates/vapor-core/src/routing_config.rs", "range": {"start": "\"set_window\" => {", "end": "rule.set_window = Some(value.into_string(&key, line)?)"}},
+        {"path": "crates/vapor-core/src/routing_config.rs", "line": "rule.max_panes_per_window = Some(value.into_usize(&key, line)?);"},
+        {"path": "crates/vapord/src/state.rs", "line": "const MAX_REUSE_CHECKS: usize = 8;"},
+        {"path": "crates/vapor-core/src/routing_config.rs", "line": "max_panes_per_window: self.max_panes_per_window,"},
+        {"path": "crates/vapord/src/state.rs", "range": {"start": "async fn mark_reusable_slots(", "end": "!ended.is_empty()"}},
+        {"path": "crates/vapord/src/state.rs", "range": {"start": "let mut resolved = resolve_dispatch_with_config(", "end": "let source = resolved.intent.pane_label_input(prompt_body).to_owned();"}},
+        {"path": "crates/vapord/src/state.rs", "range": {"start": "let base_intent = resolved.intent.clone();", "end": "if let RoutePlacement::NewWindow { ref session_id } = plan.placement.clone()"}},
+        {"path": "crates/vapord/src/state.rs", "line": ".mark_reusable_slots(&mut rex_sessions, session_id, &target_bucket)"}
+      ],
+      "targets": [
+        {"path": "README.md", "quote": "Vapor fills free slots", "context": "line"},
+        {"path": "README.md", "quote": "Vapor chooses a Rex tab", "context": "line"},
+        {"path": "README.md", "quote": "set_window = ", "context": "line"},
+        {"path": "docs/programmable-routing.md", "quote": "set_window = "},
+        {"path": "README.md", "quote": "max_panes_per_window = ", "context": "line"},
+        {"path": "docs/programmable-routing.md", "quote": "max_panes_per_window = 4", "context": "line"},
+        {"path": "docs/programmable-routing.md", "quote": "A hook can also supply", "context": "line"},
+        {"path": "docs/programmable-routing.md", "quote": "| `prompt_contains` |", "context": "line"},
+        {"path": "docs/programmable-routing.md", "quote": "release = [", "context": "line"},
+        {"path": "docs/programmable-routing.md", "quote": "A rule can set `set_project`", "context": "line"},
+        {"path": "docs/programmable-routing.md", "quote": "Vapor checks rules in file order", "context": "line"},
+        {"path": "docs/programmable-routing.md", "quote": "| `project` |", "context": "line"},
+        {"path": "docs/programmable-routing.md", "quote": "| `cwd_prefix` |", "context": "line"},
+        {"path": "docs/programmable-routing.md", "quote": "| Prompt | Client flag | First client | Rex window | Why |"},
+        {"path": "docs/programmable-routing.md", "quote": "| Prompt | Client flag | First client | Rex window |\n"}
+      ],
+      "terms": ["`max_panes_per_window`", "2×2 grid", "reusable pane"],
+      "review": "Run the seeded dispatch tests and grid, window, and pane reuse cases. Check the configured limit, Rex exit confirmation, and bucket name against the examples."
+    },
+    "cli.doctor": {
+      "maxAgeDays": 365,
+      "statement": "Vapor doctor reports service status and harness counts from the daemon snapshot. Its exit code alone cannot establish availability.",
+      "sources": [
+        {"path": "crates/vapor/src/command.rs", "range": {"start": "fn parse_doctor_args<I>(iter: I) -> Result<Command, String>", "end": "Ok(Command::Doctor { json })"}},
+        {"path": "crates/vapor/src/command.rs", "range": {"start": "Command::Doctor { json } => {", "end": "mut extra_args,"}},
+        {"path": "crates/vapor/src/doctor.rs", "range": {"start": "pub overall: CheckStatus,", "end": "pub vapor_mac: VaporMacReport,"}},
+        {"path": "crates/vapor/src/doctor.rs", "range": {"start": "let (vapord, rex, vapor_browser, vapor_mac) = tokio::join!(", "end": "let overall = compute_overall_status(&vapord, &rex, &vapor_browser, &vapor_mac);"}},
+        {"path": "crates/vapor/src/doctor.rs", "range": {"start": "pub fn compute_overall_status(", "end": "async fn probe_vapor_mac(home: &Path) -> VaporMacReport {"}},
+        {"path": "crates/vapor/src/doctor.rs", "range": {"start": "pub fn summarize_snapshot(", "end": "(counts, active_leases)"}}
+      ],
+      "targets": [
+        {"path": "README.md", "quote": "`vapor doctor [--json]`", "context": "line"},
+        {"path": "crates/vapor/src/guide.md", "quote": "`vapor doctor` reports", "context": "line"},
+        {"path": "README.md", "quote": "Read the service status and harness counts", "context": "line"}
+      ],
+      "terms": ["vapor doctor", "verify sign-ins"],
+      "review": "Run the CLI against a temporary daemon and mock services. Compare the JSON status, exit code, and snapshot counts with one service offline, then with the daemon offline."
+    },
+    "rotation.signals": {
+      "maxAgeDays": 365,
+      "statement": "Claude Code and Codex can trigger an in-place switch. A quota error in an Antigravity log cannot trigger one.",
+      "sources": [
+        {"path": "crates/vapor/src/swap.rs", "range": {"start": "fn fresh_limit(&self, failure: TurnFailure, len: u64) -> Option<TurnFailure> {", "end": "(len != 0 && failure.at_ms > unix_ms(self.started_at)).then_some(failure)"}},
+        {"path": "crates/vapor/src/swap.rs", "range": {"start": "fn is_limit_state(cls: ScreenClassification) -> Option<&'static str> {", "end": "/// What a session remembers about the limit on its screen until a new turn begins. A"}},
+        {"path": "crates/vapor-providers/src/antigravity.rs", "range": {"start": "pub(crate) const QUOTA_ERROR_PATTERNS: &[&str] = &[", "end": "pub(crate) const TRANSIENT_ERROR_PATTERNS: &[&str] = &["}},
+        {"path": "crates/vapor-providers/src/interrupted.rs", "range": {"start": "fn agy_cause(step: &Value) -> Option<(FailureKind, &'static str)> {", "end": "return Some((FailureKind::UsageLimit, \"Antigravity usage limit reached\"));"}}
+      ],
+      "targets": [
+        {"path": "README.md", "quote": "Vapor detects the five-hour", "context": "line"},
+        {"path": "README.md", "quote": "**A replacement is a new process.**", "context": "line"}
+      ],
+      "terms": ["in-band limit signal", "Antigravity sessions stay"],
+      "review": "Run the Antigravity failure parser, then compare the wrapper’s log and screen decisions. Check that recognizing a provider error alone cannot move a session."
+    },
+    "rotation.reset": {
+      "maxAgeDays": 365,
+      "statement": "Vapor can try a free Codex reset before switching and keep the session on the same harness when the reset succeeds.",
+      "sources": [
+        {"path": "crates/vapor/src/swap.rs", "range": {"start": "let earned_reset_hint = active", "end": "limit.set_redeemed(router.enters() + active.enters_written.get());"}},
+        {"path": "crates/vapor/src/command.rs", "line": ".block_on(reset_client.claim_reset(&account.id))"},
+        {"path": "crates/vapor-providers/src/codex_rpc.rs", "range": {"start": "let verify_val = client.call(\"account/rateLimits/read\", json!({}), deadline)?;", "end": "reason: Some(format!(\"reset confirmed ({outcome_str})\")),"}}
+      ],
+      "targets": [
+        {"path": "README.md", "quote": "At a Codex limit, Vapor can try a banked reset", "context": "line"},
+        {"path": "README.md", "quote": "lets the same session", "context": "line"},
+        {"path": "README.md", "quote": "At a Codex limit, Vapor can try", "context": "line"}
+      ],
+      "terms": ["reset banked", "free reset before"],
+      "review": "Trace the session callback, the second usage reading, and the decision to switch. With mock Codex fixtures, verify a confirmed reset keeps the session on the harness and a different session's transcript cannot trigger a claim."
+    },
+    "session.continuation": {
+      "maxAgeDays": 120,
+      "statement": "Vapor can ask once per eligible transient failure at an idle prompt. The first wait is 15 seconds. The delay doubles to 30 minutes and the limit is 12 in six hours. User input or a changed draft can prevent submission.",
+      "sources": [
+        {"path": "crates/vapor/src/command.rs", "range": {"start": "fn extract_autopilot_flags(", "end": "Ok(autopilot)"}},
+        {"path": "crates/vapor-providers/src/interrupted.rs", "range": {"start": "/// The first retry waits this long after the failure. Each further failure of the", "end": "/// What kind of failure ended the latest turn."}},
+        {"path": "crates/vapor-providers/src/interrupted.rs", "range": {"start": "use ContinuationDecision::{Continue, LeaveToPerson, WaitUntil};", "end": "WaitUntil(due)"}},
+        {"path": "crates/vapor/src/autopilot.rs", "range": {"start": "if let Some((due, typed_ms)) = self.pending_enter {", "end": "return ContinueAction::Type(b\"\\r\".to_vec());"}},
+        {"path": "crates/vapor/src/swap.rs", "range": {"start": "let mut draft_shown = |text: &str| {", "end": "continuation.tick_in_editor("}},
+        {"path": "crates/vapor/src/command.rs", "line": "config.auto_continue = autopilot.continue_turns;"},
+        {"path": "crates/vapor/src/swap.rs", "line": "Continuation::new(self.config.auto_continue, unix_ms(active.started_at))"},
+        {"path": "crates/vapor-providers/src/interrupted.rs", "line": "pub const CONTINUE_PROMPT: &str = \"Continue the interrupted turn from the last confirmed result. Check completed work before repeating any action.\";"},
+        {"path": "crates/vapor-providers/src/interrupted.rs", "range": {"start": "first_wait_ms: FIRST_WAIT_MS,", "end": "most_failures: MOST_FAILURES,"}},
+        {"path": "crates/vapor/src/autopilot.rs", "range": {"start": "if !at_empty_prompt || !self.turn_seen {", "end": "self.pending_enter = Some((now + self.pace.enter_delay, now_ms));"}},
+        {"path": "crates/vapor/src/swap.rs", "range": {"start": "let at_empty_prompt = view.at_empty_prompt", "end": "clear_to_submit: view.folder_question.is_none()"}},
+        {"path": "crates/vapor/src/swap.rs", "line": "at_empty_prompt: seen.at_empty_prompt && !inbox.typing(),"},
+        {"path": "crates/vapor/src/swap.rs", "line": "&mut || failures.read(active.last_output),"}
+      ],
+      "targets": [
+        {"path": "README.md", "quote": "**Transient API failures.**", "context": "line"},
+        {"path": "crates/vapor/src/guide.md", "quote": "**After a transient API error.**", "context": "line"},
+        {"path": "crates/vapor/src/guide.md", "quote": "`VAPOR_AUTO_CONTINUE=0`", "context": "line"},
+        {"path": "crates/vapor/src/guide.md", "quote": "Vapor pauses its permission answers", "context": "line"},
+        {"path": "README.md", "quote": "Use [launch options]", "context": "line"},
+        {"path": "README.md", "quote": "At an idle, empty prompt", "context": "line"}
+      ],
+      "terms": ["auto-continue", "VAPOR_AUTO_CONTINUE", "transient API", "retry a turn"],
+      "review": "Run the interruption policy, client opt-out, and autopilot tests. Check the first and last eligible wait, the thirteenth failure, a usage limit, and a person editing the prompt before Enter. Compare the continuation sentence in the guide with the client."
+    },
+    "land.duration": {
+      "maxAgeDays": 365,
+      "statement": "The daemon stops a watch on an unmerged change once it is more than 24 hours old.",
+      "sources": [
+        {"path": "crates/vapor-core/src/landing.rs", "line": "pub const MAX_AGE_SECS: u64 = 24 * 60 * 60;"},
+        {"path": "crates/vapor-core/src/landing.rs", "range": {"start": "fn expire(&mut self, now: u64, out: &mut Vec<Effect>) -> bool {", "end": "fn new_head(&mut self, sha: String, now: u64) {"}},
+        {"path": "crates/vapor-core/src/landing.rs", "line": "const TIMED_OUT: &str = \"timed out after 24 hours\";"}
+      ],
+      "targets": [
+        {"path": "docs/landing.md", "quote": "| `abandoned` |", "context": "line"},
+        {"path": "README.md", "quote": "A new push changes which commit", "context": "line"},
+        {"path": "crates/vapor/src/guide.md", "quote": "A delayed line can group", "context": "line"},
+        {"path": "docs/landing.md", "quote": "The landing timed out on", "context": "line"},
+        {"path": "docs/landing.md", "quote": "The pull request merged after the forge refused", "context": "line"},
+        {"path": "docs/landing.md", "quote": "A landing follows a change", "context": "line"}
+      ],
+      "terms": ["24 hours", "stopped watching"],
+      "review": "Check the core landing tests at the boundary and one second later. Separate a watch on an unmerged change from a post-merge advisory check."
+    },
+    "trail.record": {
+      "maxAgeDays": 120,
+      "statement": "The bundled Trail indexes metadata by default. Earlier text can survive a rebuild. Prices depend on the recorded usage and known rates.",
+      "targets": [
+        {"path": "crates/vapor/src/guide.md", "quote": "One fuel represents", "context": "line"},
+        {"path": "crates/vapor/src/guide.md", "quote": "`vapor trail list --project", "context": "line"},
+        {"path": "crates/vapor/src/guide.md", "quote": "Treat output from `vapor trail show", "context": "line"},
+        {"path": "README.md", "quote": "`vapor trail --help`", "context": "line"},
+        {"path": "README.md", "quote": "One fuel represents one cent", "context": "line"},
+        {"path": "crates/vapor/src/guide.md", "quote": "`vapor trail status`", "context": "line"},
+        {"path": "crates/vapor/src/guide.md", "quote": "`vapor trail fuel`", "context": "line"},
+        {"path": "crates/vapor/src/guide.md", "quote": "`vapor trail forecast", "context": "line"}
+      ],
+      "terms": ["Trail records", "--include-text", "never prompt text", "per call", "fuel represents"],
+      "review": "Verify the release and compare the staged digest. Use a disposable database with synthetic exchanges. Test a default sync, on-demand show, opt-in sync, and default rebuild. Check known and missing rates and compare totals with the individual calls. Check the status counts, UTC filters, and forecast with sparse quota readings.",
+      "dependsOn": ["trail.bundle"]
+    },
+    "field.replay": {
+      "maxAgeDays": 365,
+      "statement": "The Cumulus replay reuses embeddings across moves and source edits. The guide index can find outdated text for repair. Citations require a successful review check and a current supporting assessment for the passage.",
+      "sources": [
+        {"path": "crates/vapor-search/examples/cumulus_field.rs", "line": "self.status == \"ok\" && self.assessment.as_deref() == Some(\"supported\")"},
+        {"path": "crates/vapor-search/examples/cumulus_field.rs", "line": "class: DataClass::Content,"},
+        {"path": "crates/vapor-search/examples/cumulus_field.rs", "line": "index: SearchIndex::open_in_memory().unwrap(),"},
+        {"path": "crates/vapor-search/examples/cumulus_field.rs", "range": {"start": "fn refresh(&mut self, dir: &Path) -> Option<Vec<Value>> {", "end": "self.verified = check.status.success();"}},
+        {"path": "crates/vapor-search/examples/cumulus_field.rs", "range": {"start": "fn find(&self, term: &str) -> Vec<&Passage> {", "end": "assert_eq!(hits[0].score.embed_model.as_deref(), Some(HASH_MODEL));"}},
+        {"path": "crates/vapor-search/examples/cumulus_field.rs", "range": {"start": "let moved = guide.citations(\"Falcon\")[0].clone();", "end": "assert_eq!(first.fingerprint, moved.fingerprint);"}},
+        {"path": "crates/vapor-search/examples/cumulus_field.rs", "range": {"start": "fs::write(&source, DEFAULTS.replace(\"60\", \"90\")).unwrap();", "end": "field(&guide, false);"}},
+        {"path": "crates/vapor-search/examples/cumulus_field.rs", "range": {"start": "let mut expired = reviews.clone();", "end": "assert!(!unreviewed.current());"}},
+        {"path": "scripts/test-cumulus-field.sh", "range": {"start": "collect_chunks() {", "end": "' moved.json changed.json > /dev/null"}}
+      ],
+      "targets": [
+        {"path": "docs/field-memory.md", "quote": "To cite a passage as reviewed"},
+        {"path": "docs/field-memory.md", "quote": "Index only approved documents"},
+        {"path": "docs/field-memory.md", "quote": "Run `bash scripts/test-cumulus-field.sh`"},
+        {"path": "docs/field-memory.md", "quote": "With Cumulus 0.7 and Rust installed"},
+        {"path": "docs/field-memory.md", "quote": "--example cumulus_field"},
+        {"path": "docs/field-memory.md", "quote": "The example uses a temporary guide"}
+      ],
+      "review": "Run both replays with a temporary guide and synthetic evidence. Compare keys, locations, and fingerprints across a move, a source change, and a text edit. Check duplicate locations, expired and absent assessments, and a failed refresh. Confirm both search modes find text for repair while citations stay empty."
+    },
+    "field.search": {
+      "maxAgeDays": 365,
+      "statement": "Field searches check up to sixteen exact revisions. Pin order examines two input positions per page. Relevance order ranks visible matches across the pins, preserves pin order for ties, and returns up to two rows per page. A Mission pass needs a current grant for the purpose, each result, and its sources. The guide index grants no access.",
+      "sources": [
+        {"path": "crates/vapor-proto/src/field_evidence.rs", "line": "pub const MAX_PINS: usize = 16;"},
+        {"path": "crates/vapor-proto/src/field_evidence.rs", "line": "pub const PAGE_PINS: usize = 2;"},
+        {"path": "crates/vapor-proto/src/field_memory.rs", "range": {"start": "pub fn exact_reference(reference: &str) -> Option<(&str, u32)> {", "end": "(rev > 0 && stable_reference(name) && rev.to_string() == suffix).then_some((name, rev))"}},
+        {"path": "crates/vapor-proto/src/field_evidence.rs", "range": {"start": "pub fn valid(&self) -> bool {", "end": "ordered && matches_read(&self.read(&row.receipt.reference), row)"}},
+        {"path": "crates/vapor-store/src/field_memory/search.rs", "range": {"start": "pub fn search_field_memory(", "end": "Ok(Some(page))"}},
+        {"path": "crates/vapor-store/src/field_memory.rs", "range": {"start": "fn active_mission(", "end": "AND json_extract(m.data,'$.brief_generation')=r.brief_generation\","}},
+        {"path": "crates/vapor-store/src/field_memory.rs", "range": {"start": "let Some(mission) = active_mission(db, host, project, id)? else {", "end": "fn for_disclosure("}},
+        {"path": "crates/vapor-store/src/field_memory.rs", "range": {"start": "let Some(mut reader) = Self::open(db, host, &query.project, run, now, check)? else {", "end": "fn read("}},
+        {"path": "crates/vapor-store/src/field_memory.rs", "range": {"start": "let (name, revision) = match exact_reference(&query.reference) {", "end": "if current != entry.witnesses {"}},
+        {"path": "crates/vapor-store/src/field_memory.rs", "range": {"start": "fn permits_entry(&self, entry: &MemoryEntry) -> Result<bool, String> {", "end": "fn witnesses("}},
+        {"path": "crates/vapor-store/src/field_memory.rs", "line": "evidence.iter().map(|e| e.observation.as_str()).collect()"},
+        {"path": "crates/vapor-store/src/field_memory.rs", "range": {"start": "let mut roots = BTreeSet::new();", "end": "Ok(Some(roots.into_iter().collect()))"}},
+        {"path": "crates/vapor-store/src/field_memory.rs", "line": "\"UPDATE _field_memory_grants SET policy=NULL WHERE host=?1 AND project=?2 AND run=?3 AND policy IS NOT NULL\","},
+        {"path": "crates/vapor/src/field_cli.rs", "line": "(\"memory\", \"search\") => (\"/v1/field/memory/search\", \"Field memory\"),"},
+        {"path": "crates/vapor/src/field_cli.rs", "line": "Self::Search(_) => Ok((\"field/search\", original)),"},
+        {"path": "crates/vapor/src/field_cli.rs", "range": {"start": "let markdown = matches!(args,[kind,op,flag,format] if kind==\"memory\" && op==\"search\" && flag==\"--stdin\" && format==\"--markdown\");", "end": "if input != \"--stdin\" {"}},
+        {"path": "crates/vapor/src/field_cli.rs", "range": {"start": "let in_pass = kind == \"memory\" && std::env::var_os(\"VAPOR_TASK_ID\").is_some();", "end": "Some(crate::client::local_person_home(purpose)?)"}},
+        {"path": "crates/vapor/src/field_cli/evidence.rs", "range": {"start": "if !query.accepts(&page) {", "end": "writeln!(out, \"\\nContinue at {position} {offset}.\").unwrap();"}},
+        {"path": "crates/vapord/src/field_memory.rs", "range": {"start": "crate::missions::authorize(&state, id, cap).map_err(|_| StatusCode::FORBIDDEN)?;", "end": "let actor = pass.as_ref().map(|(id, _)| id.as_str());"}},
+        {"path": "crates/vapord/src/field_memory.rs", "range": {"start": "CheckedOperation::Entry(MemoryAction::Search(q)) => {", "end": "Some(page) => Json(page).into_response(),"}},
+        {"path": "crates/vapor-search/examples/cumulus_field.rs", "range": {"start": "let pins_for = |p: &Passage| match (p.path.as_str(), p.claim.as_str()) {", "end": "assert!(q.accepts(&page));"}},
+        {"path": "crates/vapor-search/examples/cumulus_field.rs", "range": {"start": "assert!(lookup(&query, 101, false).is_none());", "end": "assert!(guide.find(\"Latercanary\").is_empty());"}}
+      ],
+      "targets": [
+        {"path": "docs/field-memory.md", "quote": "The host maps the guide claim"},
+        {"path": "docs/field-memory.md", "quote": "The purpose must match"},
+        {"path": "docs/field-memory.md", "quote": "\"records\":["},
+        {"path": "docs/field-memory.md", "quote": "vapor field memory search --stdin"},
+        {"path": "docs/field-memory.md", "quote": "\"pins\": ["},
+        {"path": "docs/field-memory.md", "quote": "`text` matches a literal substring"},
+        {"path": "crates/vapor/src/guide.md", "quote": "Use `vapor field memory search --stdin`"},
+        {"path": "docs/field-memory.md", "quote": "You can give the host", "context": "line"},
+        {"path": "docs/field-memory.md", "quote": "A whole-field literal match comes first", "context": "line"},
+        {"path": "docs/field-memory.md", "quote": "Ranked pages return", "context": "line"},
+        {"path": "docs/field-memory.md", "quote": "Expect one row for `claim/", "context": "line"},
+        {"path": "docs/field-memory.md", "quote": "\"links_to\": {", "context": "line"},
+        {"path": "docs/field-memory.md", "quote": "Supply the exact revisions", "context": "line"}
+      ],
+      "review": "Compare the guide and command with the pin limit, offsets, literal text, direct links, and historical filters. Follow an empty page in pin order. Check the same match on the first ranked page and follow its continuation to an empty page. Run the in-memory replay. Check the exact revision, witness count, and denial for a different purpose, a protected source, an expired disclosure, or a revoked grant. Keep private results out of the guide index."
+    },
+    "pool.ranking": {
+      "maxAgeDays": 365,
+      "statement": "Direct commands start with the named provider. By default, vapord prefers a healthy harness in use over an untouched one at the same priority. At 90% usage in the 5-hour window, the used harness drops behind its untouched peer.",
+      "sources": [
+        {"path": "crates/vapor-proto/src/lib.rs", "line": "pub const NINETY_PERCENT: Self = Self(9_000);"},
+        {"path": "crates/vapor-core/src/ranking.rs", "range": {"start": "pub struct RankKey {", "end": "pub remaining_bps: Reverse<u16>,"}},
+        {"path": "crates/vapor-core/src/ranking.rs", "line": ".is_some_and(|w| w.used >= BasisPoints::NINETY_PERCENT)"},
+        {"path": "crates/vapor-core/src/ranking.rs", "range": {"start": "fn project_window(", "end": "keyed.sort_by(|(ka, _), (kb, _)| ka.cmp(kb));"}},
+        {"path": "crates/vapor-core/src/ranking.rs", "range": {"start": "pub fn window_limited(window: &QuotaWindow, observed: u64, now: u64) -> bool {", "end": "pub const LIMIT_SEEN: &str = \"Usage limit reached in a session\";"}},
+        {"path": "crates/vapor-core/src/ranking.rs", "range": {"start": "has_queued_images: bool,", "end": "&& weekly.used >= BasisPoints::EIGHTY_PERCENT"}},
+        {"path": "crates/vapor-core/src/health.rs", "range": {"start": "pub struct HealthAwareRankKey {", "end": "keyed.sort_by(|(ka, _), (kb, _)| ka.cmp(kb));"}},
+        {"path": "crates/vapord/src/slot_switch.rs", "range": {"start": "pub(crate) fn drain_strategy_from_env() -> DrainStrategy {", "end": "drain_strategy_from_env()"}},
+        {"path": "crates/vapord/src/state.rs", "range": {"start": "pub async fn acquire_lease(&self, req: AcquireLeaseRequest) -> io::Result<Option<Lease>> {", "end": "horizon.pressure,"}},
+        {"path": "crates/vapord/src/state.rs", "contains": "PLUGIN_TIMEOUT: Duration = Duration::from_millis(1000);"},
+        {"path": "crates/vapor-core/src/lease.rs", "range": {"start": "let effective_policy = RoutingPolicy {", "end": "let token = LeaseToken(self.next_token);"}},
+        {"path": "crates/vapor/src/command.rs", "range": {"start": "let mut config = RunnerConfig::new(provider, cwd.to_string_lossy().into_owned());", "end": "let mut native_resume = false;"}},
+        {"path": "crates/vapor/src/swap.rs", "line": "&& !self.config.pin_initial_provider,"},
+        {"path": "crates/vapor-proto/src/lib.rs", "line": "pub const EIGHTY_PERCENT: Self = Self(8_000);"}
+      ],
+      "targets": [
+        {"path": "README.md", "quote": "| `vapor claude` ·", "context": "line"},
+        {"path": "docs/programmable-routing.md", "quote": "Run `vapor pool status`", "context": "line"},
+        {"path": "docs/programmable-routing.md", "quote": "Vapor considers the suggestion", "context": "line"},
+        {"path": "README.md", "quote": "two Claude Code subscriptions", "context": "line"},
+        {"path": "README.md", "quote": "Suppose both harnesses", "context": "line"},
+        {"path": "README.md", "quote": "Vapor looks for another eligible", "context": "line"},
+        {"path": "README.md", "quote": "`vapor harness import` finds local", "context": "line"},
+        {"path": "README.md", "quote": "Extra arguments go to the client", "context": "line"},
+        {"path": "docs/programmable-routing.md", "quote": "Starting `vapor claude`", "context": "line"}
+      ],
+      "review": "Try two eligible Claude harnesses in both orders. Compare the default with spread below and at the 90% mark. Check reset timing, active sessions, and an unavailable reading. Verify a hook cannot select a held harness or change the initial provider.",
+      "terms": ["most headroom", "most 5-hour", "VAPOR_DRAIN_STRATEGY", "time until reset"]
+    },
+    "pool.local": {
+      "maxAgeDays": 365,
+      "statement": "When vapord is unreachable, the CLI can use the local pool. It ranks eligible harnesses using saved usage and sessions in this process.",
+      "sources": [
+        {"path": "crates/vapor/src/client.rs", "range": {"start": "pub fn open(path: PathBuf) -> Result<Self, String> {", "end": "home.join(\".config\").join(\"vapor\").join(\"pool.json\")"}},
+        {"path": "crates/vapor/src/client.rs", "range": {"start": "impl PoolTransport for LocalPoolStore {", "end": "Ok(guard.ledger.acquire(&req, now, &policy))"}},
+        {"path": "crates/vapor/src/client.rs", "line": "let fallback = LocalPoolStore::open(LocalPoolStore::default_path())?;"},
+        {"path": "crates/vapor/src/client.rs", "range": {"start": "match self.req_sync(ep, \"POST\", \"/v1/leases/acquire\", Some(&body)) {", "end": "return fb.acquire_lease(req);"}},
+        {"path": "crates/vapor-core/src/lease.rs", "range": {"start": "pub fn acquire(", "end": "vapor_proto::FuelPressureBand::Abundant,"}},
+        {"path": "crates/vapor-core/src/lease.rs", "range": {"start": "let effective_policy = RoutingPolicy {", "end": "let token = LeaseToken(self.next_token);"}},
+        {"path": "crates/vapor-core/src/ranking.rs", "range": {"start": "fn project_window(", "end": "keyed.sort_by(|(ka, _), (kb, _)| ka.cmp(kb));"}},
+        {"path": "crates/vapor-core/src/ranking.rs", "range": {"start": "pub fn window_limited(window: &QuotaWindow, observed: u64, now: u64) -> bool {", "end": "pub const LIMIT_SEEN: &str = \"Usage limit reached in a session\";"}}
+      ],
+      "review": "Use a temporary pool. Try two equally eligible harnesses in reverse ID order and repeat the launch while the first session is active. Compare transport failure with a reply that finds no eligible harness.",
+      "terms": ["enrollment order", "rank eligible harnesses"]
+    },
+    "land.watch": {
+      "maxAgeDays": 365,
+      "statement": "The primer recommends vapor land --no-merge to watch checks without queuing a merge. When a session joins a running watch, omitting both flags preserves its mode. The --no-merge flag turns off future merge requests for the shared watch and --merge turns them on.",
+      "sources": [
+        {"path": "crates/vapor/src/land_cli.rs", "range": {"start": "\"--no-merge\" => no_merge = true,", "end": "\"--merge\" => explicit_merge = true,"}},
+        {"path": "crates/vapor/src/land_cli.rs", "range": {"start": "if no_merge && explicit_merge {", "end": "return Err(format!(\"--method does not go with --no-merge. {USE}\"));"}},
+        {"path": "crates/vapor/src/land_cli.rs", "range": {"start": "merge: !no_merge,", "end": "upgrade_merge: explicit_merge,"}},
+        {"path": "crates/vapor/src/land_cli.rs", "range": {"start": "\"merge\": merge,", "end": "body[\"upgrade_merge\"] = true.into();"}},
+        {"path": "crates/vapor-proto/src/lib.rs", "range": {"start": "/// Queue the merge once the required checks pass. `false` only watches.", "end": "pub upgrade_merge: bool,"}},
+        {"path": "crates/vapord/src/landing.rs", "range": {"start": "merge: req.merge,", "end": "upgrade_merge: req.upgrade_merge,"}},
+        {"path": "crates/vapor-store/src/landings.rs", "range": {"start": "if new.upgrade_merge && new.merge {", "end": "(new.id.to_owned(), true)"}},
+        {"path": "crates/vapor-core/src/landing.rs", "range": {"start": "let wait = if !ready {", "end": "self.detail = wait.to_owned();"}}
+      ],
+      "targets": [
+        {"path": "AGENTS.md", "quote": "Tell agents the choice that commits the person to nothing", "context": "line"},
+        {"path": "crates/vapor-providers/src/primer.md", "quote": "After pushing a pull request, run", "context": "line"},
+        {"path": "docs/landing.md", "quote": "`POST /v1/landings`", "context": "line"},
+        {"path": "crates/vapor/src/guide.md", "quote": "Without a target, Vapor asks", "context": "line"},
+        {"path": "docs/landing.md", "quote": "vapor land [<number>", "context": "line"},
+        {"path": "docs/landing.md", "quote": "Joining without either flag", "context": "line"},
+        {"path": "docs/landing.md", "quote": "Ask for a merge after review", "context": "line"},
+        {"path": "docs/landing.md", "quote": "Pick a merge method", "context": "line"},
+        {"path": "docs/landing.md", "quote": "A repository can spell out", "context": "line"},
+        {"path": "docs/landing.md", "quote": "Omitting `merge`", "context": "line"},
+        {"path": "README.md", "quote": "With permission, use `vapor land --merge", "context": "line"},
+        {"path": "docs/landing.md", "quote": "The optional `merge_method` accepts", "context": "line"},
+        {"path": "README.md", "quote": "To upgrade a running watch", "context": "line"},
+        {"path": "README.md", "quote": "**For a review**", "context": "line"},
+        {"path": "docs/forge-coverage.md", "quote": "Both commands read the [same table]", "context": "line"},
+        {"path": "docs/landing.md", "quote": "[See examples](forge-coverage.md#url-and-shorthand-examples)", "context": "line"},
+        {"path": "docs/landing.md", "quote": "Read any reported failure", "context": "line"},
+        {"path": "docs/session-messaging-and-pr-shepherd.md", "quote": "Use [`vapor land --no-merge`](landing.md)", "context": "line"}
+      ],
+      "terms": ["vapor land --no-merge", "watch-only landing"],
+      "review": "Compare the primer and guide with the CLI flags and request fields. In a temporary store, start with merging enabled. Join from a second session with --no-merge. Join without flags in each mode and request an explicit upgrade with --merge. Verify that passing checks cannot queue a merge on a watch-only landing."
+    },
+    "release.archive": {
+      "maxAgeDays": 365,
+      "statement": "Release archives count one shared runtime and add the separate plugin host for the combined size. Each target has two limits. Vapor Trail has its own limit.",
+      "sources": [
+        {"path": "budgets.json", "pointer": "/releaseTargets/x86_64-unknown-linux-gnu/imageMiB", "equals": 16.75},
+        {"path": "budgets.json", "pointer": "/releaseTargets/x86_64-unknown-linux-gnu/executablesMiB", "equals": 23.0},
+        {"path": "budgets.json", "pointer": "/releaseTargets/x86_64-unknown-linux-musl/imageMiB", "equals": 18.0},
+        {"path": "budgets.json", "pointer": "/releaseTargets/x86_64-unknown-linux-musl/executablesMiB", "equals": 25.5},
+        {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-unknown-linux-musl/imageMiB", "equals": 14.75},
+        {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-unknown-linux-musl/executablesMiB", "equals": 21.25},
+        {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-apple-darwin/imageMiB", "equals": 13.0},
+        {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-apple-darwin/executablesMiB", "equals": 18.5},
+        {"path": "budgets.json", "pointer": "/trailExecutableMiB", "equals": 6.0},
+        {"path": "scripts/runtime-sizes.py", "line": "if not cli.samefile(daemon) or cli.samefile(helper):"},
+        {"path": "scripts/runtime-sizes.py", "range": {"start": "def archive(target, stage):", "end": "if trail > config[\"trailExecutableMiB\"] * 1024**2:"}},
+        {"path": "scripts/test-release-archive.py", "line": "subprocess.run([\"python3\", \"scripts/runtime-sizes.py\", \"--archive\", target, str(extracted)], check=True)"},
+        {"path": ".github/workflows/release-build.yml", "line": "python3 scripts/test-release-archive.py --package-only \"$TARGET\""},
+        {"path": ".github/workflows/release-build.yml", "line": "python3 scripts/test-release-archive.py \"$TARGET\""}
+      ],
+      "targets": [
+        {"path": "docs/mission-delivery.md", "quote": "Runtime and plugin host (MiB)"},
+        {"path": "docs/mission-delivery.md", "quote": ".releaseTargets | to_entries[]", "context": "line"}
+      ],
+      "terms": ["runtime has a", "native executables together", "MiB limit"],
+      "review": "Compare every table row with releaseTargets and the separate Trail limit. Trace both archive test modes. Use hard links for the command names and a distinct host. Test each cap exactly and one byte over. Preserve measurements for named releases."
+    },
+    "release.shares": {
+      "maxAgeDays": 365,
+      "statement": "Linux CI subtracts half the net link savings from each standalone size, rounding each share up to a byte. The CLI and daemon have separate limits.",
+      "sources": [
+        {"path": "budgets.json", "pointer": "/budgets/vapor_bin_mb/max", "equals": 6.5},
+        {"path": "budgets.json", "pointer": "/budgets/vapord_bin_mb/max", "equals": 10.5},
+        {"path": "scripts/runtime-sizes.py", "range": {"start": "def measure(build, stage):", "end": "print(f\"PERF_METRIC {metric}={size / (1024 * 1024):.9f}\")"}},
+        {"path": "scripts/check-budgets.sh", "line": "SIZES=\"$(python3 \"$ROOT_DIR/scripts/runtime-sizes.py\" \"$ROOT_DIR/target/release\" \"$release\")\""},
+        {"path": "scripts/check-budgets.sh", "line": "ok = actual <= limit"},
+        {"path": ".github/workflows/ci.yml", "line": "run: bash scripts/check-budgets.sh --release"}
+      ],
+      "terms": ["CLI share", "daemon share"],
+      "review": "Compare vapor_bin_mb and vapord_bin_mb maxima with the guide. Trace the release budget step. Compare each reported share with the standalone size minus half the savings for odd and even byte counts."
+    },
+    "install.layout": {
+      "maxAgeDays": 365,
+      "statement": "During an upgrade the installer switches current for linked installations under the user's home directory. It replaces files individually for root or outside that directory.",
+      "sources": [
+        {"path": "scripts/install.sh", "range": {"start": "layout=linked", "end": "[ \"$(id -u)\" != 0 ] || layout=plain"}},
+        {"path": "scripts/install.sh", "line": "[ \"$layout\" = plain ] || ln -s \"$data_dir/current/$name\" \"$stage_dir/$name\""},
+        {"path": "scripts/install.sh", "line": "replace_link \"$data_dir/.current.$$\" \"$data_dir/current\""},
+        {"path": "scripts/install.sh", "line": "lock_fd 9"},
+        {"path": "scripts/install.sh", "line": "[ \"$layout\" = plain ] || [ -z \"$previous_current\" ] || publish_current"},
+        {"path": "scripts/install.sh", "line": "mv -f \"$stage_dir/previous/$name\" \"$INSTALL_DIR/$name\" || restore_failed=true"}
+      ],
+      "targets": [
+        {"path": "README.md", "quote": "A per-user install keeps", "context": "line"},
+        {"path": "README.md", "quote": "The CLI installer puts", "context": "line"}
+      ],
+      "review": "Use disposable archives and a temporary home. Reinstall inside and outside that home, inspect the receipt and links, and hold an open executable across the switch. Fail a rename and verify the previous paths."
+    },
+    "land.head": {
+      "maxAgeDays": 365,
+      "statement": "Vapor discards a poll if the pull request head changes between reads. On GitHub, both the automatic merge and the direct retry name the commit whose checks Vapor read.",
+      "sources": [
+        {"path": "crates/vapord/src/landing.rs", "range": {"start": "let mut view = forge.pr_for_url(url, repo, pr).await?;", "end": "view = again;"}},
+        {"path": "crates/vapor-core/src/landing.rs", "line": "sha: self.head_sha.clone(),"},
+        {"path": "crates/vapord/src/landing.rs", "line": ".queue_merge_for_url(&row.url, &row.repo, row.pr, &sha, state.merge_method)"},
+        {"path": "crates/vapord/src/landing.rs", "range": {"start": "fn merge_method_flag(method: MergeMethod) -> &'static str {", "end": "|| lower.contains(\"pull request is in clean status\")"}},
+        {"path": "crates/vapord/src/landing.rs", "line": "if !valid_repo(repo) || !valid_sha(sha) || pr == 0 {"},
+        {"path": "crates/vapord/src/landing.rs", "range": {"start": "let out = gh_json_on_host(host, &merge_args(&number, repo, sha, method))", "end": "Err(MergeFailure::Refused(gh_failure(&out)))"}}
+      ],
+      "targets": [
+        {"path": "docs/landing.md", "quote": "On GitHub, a squash landing", "context": "line"},
+        {"path": "docs/landing.md", "quote": "Vapor reads the change", "context": "line"},
+        {"path": "docs/landing.md", "quote": "On GitHub, each `gh` call", "context": "line"},
+        {"path": "docs/landing.md", "quote": "If the repository disables auto-merge", "context": "line"},
+        {"path": "docs/landing.md", "quote": "gh pr merge <number> -R <owner/name> --squash", "context": "line"}
+      ],
+      "terms": ["--match-head-commit <sha>", "between reads"],
+      "review": "Compare the GitHub arguments for both merge paths. Use the fake forge to change the head between reads. Count reads with cached and missing required names, and with a failed check."
+    },
+    "land.checks": {
+      "maxAgeDays": 365,
+      "statement": "Without named requirements, Vapor needs the same nonempty set of passing check names on two reads. During checking, a poll with no checks and no conflict ends the watch at least five minutes after Vapor first sees the head.",
+      "sources": [
+        {"path": "crates/vapor-core/src/landing.rs", "line": "pub const NO_CHECKS_SECS: u64 = 300;"},
+        {"path": "crates/vapor-core/src/landing.rs", "line": "pub const MERGE_ATTEMPTS: u32 = 3;"},
+        {"path": "crates/vapor-core/src/landing.rs", "range": {"start": "pub fn failed(self) -> bool {", "end": "matches!(self, Self::Pass | Self::Skipping)"}},
+        {"path": "crates/vapor-core/src/landing.rs", "range": {"start": "pub fn required_set(checks: &[Check], required: &[String]) -> RequiredSet {", "end": "fallback: true,"}},
+        {"path": "crates/vapor-core/src/landing.rs", "range": {"start": "self.sha_since = now;", "end": "self.merge_attempts = 0;"}},
+        {"path": "crates/vapor-core/src/landing.rs", "range": {"start": "if pr.head_sha != self.head_sha {", "end": "let live = checks.iter().filter(|c| c.bucket != Bucket::Skipping);"}},
+        {"path": "crates/vapor-core/src/landing.rs", "range": {"start": "if self.phase == LandingPhase::Failed {", "end": "if self.phase == LandingPhase::Merging {"}},
+        {"path": "crates/vapor-core/src/landing.rs", "range": {"start": "fn ready(&mut self, checks: &[Check]) -> bool {", "end": "same"}},
+        {"path": "crates/vapor-core/src/landing.rs", "range": {"start": "Observation::MergeFailed { sha } => {", "end": "state.notify(key, NotifyKind::MergeFailed, &mut out);"}},
+        {"path": "crates/vapord/src/landing.rs", "range": {"start": "NotifyKind::NoChecks => format!(", "end": "NotifyKind::MergeFailed => merge_failed_line(label, sha, false),"}}
+      ],
+      "targets": [
+        {"path": "docs/landing.md", "quote": "Vapor starts a five-minute timer", "context": "line"},
+        {"path": "docs/landing.md", "quote": "The change must be open", "context": "line"},
+        {"path": "docs/landing.md", "quote": "A check Vapor classifies", "context": "line"},
+        {"path": "docs/landing.md", "quote": "A missing result keeps the landing waiting", "context": "line"},
+        {"path": "docs/landing.md", "quote": "Without a list of required", "context": "line"},
+        {"path": "docs/landing.md", "quote": "**No checks.**", "context": "line"},
+        {"path": "docs/landing.md", "quote": "If the head moved", "context": "line"}
+      ],
+      "terms": ["no required checks", "no checks during"],
+      "review": "Exercise the reducer with missing, skipped, cancelled, and status-only checks. Change the set and the head between polls. Test empty results at 299 and 300 seconds and repeat with a merge conflict."
+    },
+    "telemetry.delivery": {
+      "maxAgeDays": 365,
+      "statement": "The daemon waits one minute for its first telemetry flush, then 15 minutes between attempts. A failed post discards the remaining events taken from the queue. A remote pause expires after 24 hours.",
+      "sources": [
+        {"path": ".github/workflows/release-build.yml", "line": "VAPOR_OFFICIAL_BUILD: ${{ (github.event_name != 'pull_request' && github.repository == 'vaportown/vapor' && startsWith(github.ref, 'refs/tags/v')) && '1' || '' }}"},
+        {"path": "crates/vapor-telemetry/src/build.rs", "line": "!cfg!(debug_assertions) && option_env!(\"VAPOR_OFFICIAL_BUILD\") == Some(\"1\")"},
+        {"path": "crates/vapor-telemetry/src/policy.rs", "range": {"start": "if !remote_enabled {", "end": "return State::AwaitingNotice;"}},
+        {"path": "crates/vapor-os/src/paths.rs", "range": {"start": "const STATE: Kind = Kind {", "end": "xdg: \"XDG_STATE_HOME\","}},
+        {"path": "crates/vapor-os/src/paths.rs", "range": {"start": "let old = home.join(kind.under_home).join(\"vapor\");", "end": "let state = folder(&STATE);"}},
+        {"path": "crates/vapor-telemetry/src/lib.rs", "line": "pub const DEFAULT_BASE_URL: &str = \"https://vapor.town\";"},
+        {"path": "crates/vapor-telemetry/src/lib.rs", "range": {"start": "pub fn base_url() -> String {", "end": ".unwrap_or_else(|| DEFAULT_BASE_URL.to_owned())"}},
+        {"path": "crates/vapor-telemetry/src/lib.rs", "line": "state_dir: vapor_os::paths::state_dir()?.join(\"telemetry\"),"},
+        {"path": "crates/vapor-telemetry/src/lib.rs", "range": {"start": "fn emit(&self, inner: &Inner, event: &Event, distinct_id: &str, identified: bool) {", "end": "let _ = spool::append(&self.paths.state_dir, &envelope);"}},
+        {"path": "crates/vapor-telemetry/src/lib.rs", "range": {"start": "pub fn remote_config_due(&self) -> bool {", "end": "spool::batches(spool::take(&self.paths.state_dir))"}},
+        {"path": "crates/vapor-telemetry/src/spool.rs", "line": "pub const MAX_SPOOL_BYTES: u64 = 256 * 1024;"},
+        {"path": "crates/vapor-telemetry/src/spool.rs", "line": "dir.join(\"spool.jsonl\")"},
+        {"path": "crates/vapor-telemetry/src/spool.rs", "range": {"start": "pub fn append(dir: &Path, event: &Value) -> io::Result<bool> {", "end": "Ok(true)"}},
+        {"path": "crates/vapor-telemetry/src/spool.rs", "range": {"start": "pub fn take(dir: &Path) -> Vec<Value> {", "end": ".take(MAX_SPOOL_BYTES as usize / 64)"}},
+        {"path": "crates/vapor-telemetry/src/state.rs", "line": "pub const REMOTE_CONFIG_TTL_SECS: u64 = 24 * 60 * 60;"},
+        {"path": "crates/vapor-telemetry/src/state.rs", "range": {"start": "pub fn remote_enabled(remote: Option<&RemoteConfig>, now: u64) -> bool {", "end": "let enabled = value.get(\"enabled\")?.as_bool()?;"}},
+        {"path": "crates/vapord/src/command.rs", "line": "let telemetry_sender = crate::telemetry::spawn_flusher(shutdown_rx.clone());"},
+        {"path": "crates/vapord/src/telemetry.rs", "line": "const FIRST_FLUSH: Duration = Duration::from_secs(60);"},
+        {"path": "crates/vapord/src/telemetry.rs", "line": "const FLUSH_INTERVAL: Duration = Duration::from_secs(15 * 60);"},
+        {"path": "crates/vapord/src/telemetry.rs", "range": {"start": "if recorder.debug() || matches!(recorder.state(), State::Off(Off::Override(_))) {", "end": "flush_once(recorder, &base).await;"}},
+        {"path": "crates/vapord/src/telemetry.rs", "range": {"start": "if recorder.remote_config_due()", "end": "async fn request("}}
+      ],
+      "targets": [
+        {"path": "crates/vapor/src/telemetry.rs", "quote": "Sends to: {}", "context": "line"},
+        {"path": "crates/vapor-telemetry/src/lib.rs", "quote": "The daemon sends them to", "context": "line"},
+        {"path": "README.md", "quote": "Sends to: https://", "context": "line"},
+        {"path": "README.md", "quote": "The [release workflow](.github/workflows/release-build.yml)", "context": "line"},
+        {"path": "README.md", "quote": "The CLI queues telemetry locally", "context": "line"},
+        {"path": "README.md", "quote": "The `vapord` sender waits", "context": "line"},
+        {"path": "README.md", "quote": "When telemetry is on, `vapord` requests", "context": "line"}
+      ],
+      "terms": ["spool.jsonl", "remote pause expires", "between attempts"],
+      "review": "Read the client policy, spool, and daemon sender. With synthetic events and a fake transport, compare missing notice, disabled consent, expired pause, failed fetch, and failed first batch. Check the writer size threshold and state path on Linux."
+    },
+    "telemetry.identity": {
+      "maxAgeDays": 365,
+      "statement": "Signing out rotates the installation ID but leaves queued telemetry intact. A matching device rejection can clear the queue. A stale rejection cannot clear it.",
+      "sources": [
+        {"path": "crates/vapor-telemetry/src/lib.rs", "range": {"start": "pub fn current_user(paths: &Paths) -> Option<String> {", "end": "/// What [`Recorder::device_rejected`] did."}},
+        {"path": "crates/vapor-telemetry/src/lib.rs", "range": {"start": "pub fn read_user_id(cloud: &Path) -> Option<String> {", "end": "ok.then(|| id.to_owned())"}},
+        {"path": "crates/vapor-telemetry/src/lib.rs", "range": {"start": "fn emit_as_current(&self, inner: &Inner, event: &Event) {", "end": "self.emit(inner, event, &id, false);"}},
+        {"path": "crates/vapor-telemetry/src/lib.rs", "range": {"start": "pub fn signed_in(&self) {", "end": "Rejection::Forgotten"}},
+        {"path": "crates/vapor-telemetry/src/consent.rs", "range": {"start": "pub fn rotate_existing(path: &Path) -> io::Result<Option<Consent>> {", "end": "#[cfg(test)]"}},
+        {"path": "crates/vapor/src/telemetry.rs", "range": {"start": "let signed_in_now = recorder.paths().cloud.exists();", "end": "recorder.signed_out(self.prior_user.as_deref())"}}
+      ],
+      "targets": [
+        {"path": "README.md", "quote": "recognizes a rejected device credential", "context": "line"},
+        {"path": "README.md", "quote": "| `account_signed_in`", "context": "line"},
+        {"path": "README.md", "quote": "| `$identify`", "context": "line"}
+      ],
+      "terms": ["after sign-out", "rejected device credential"],
+      "review": "Compare the CLI sign-in and sign-out events with the recorder and device rejection. Use temporary files and synthetic IDs. Inspect queued event names and IDs before and after sign-out. Try a stale device rejection and a matching one."
+    },
+    "telemetry.events": {
+      "maxAgeDays": 365,
+      "statement": "The CLI skips usage recording for passive commands and omits the normal completion event for agent commands. A crash report can include a relative source path.",
+      "sources": [
+        {"path": "crates/vapor/src/telemetry.rs", "range": {"start": "const TRAIL_WAIT_REPORT: &str = \"trail session-waits\";", "end": "| TRAIL_WAIT_REPORT"}},
+        {"path": "crates/vapor/src/telemetry.rs", "line": "if passive(command) {"},
+        {"path": "crates/vapor/src/telemetry.rs", "range": {"start": "if passive(self.command) {", "end": "recorder.daily_active();"}},
+        {"path": "crates/vapor/src/telemetry.rs", "line": "const AGENT_COMMANDS: &[&str] = &[\"event\", \"report\", \"notification\", \"ask\", \"land\"];"},
+        {"path": "crates/vapor/src/telemetry.rs", "range": {"start": "pub(crate) fn command_name(args: &[String]) -> &'static str {", "end": "_ => \"unknown\","}},
+        {"path": "crates/vapor/src/trail.rs", "range": {"start": "pub(crate) fn is_wait_report(mut args: &[String]) -> bool {", "end": "command => return command == \"session-waits\","}},
+        {"path": "crates/vapor-telemetry/src/event.rs", "range": {"start": "impl App {", "end": "pub enum Event {"}},
+        {"path": "crates/vapor-telemetry/src/event.rs", "range": {"start": "pub fn duration_bucket(duration: Duration) -> &'static str {", "end": "Self::Exception(props) => return props.clone(),"}},
+        {"path": "crates/vapor-telemetry/src/event.rs", "range": {"start": "pub fn envelope(", "end": "\"properties\": properties,"}},
+        {"path": "crates/vapor-telemetry/src/lib.rs", "range": {"start": "pub fn mark_notice_shown(&self) -> std::io::Result<()> {", "end": "self.emit_as_current(&inner, &Event::AppDailyActive);"}},
+        {"path": "crates/vapor-telemetry/src/lib.rs", "range": {"start": "pub fn record_panic(&self, info: &std::panic::PanicHookInfo<'_>) {", "end": "duration: started.elapsed(),"}},
+        {"path": "crates/vapord/src/telemetry.rs", "range": {"start": "fn event_for(event: &PoolEvent) -> Option<(String, Event)> {", "end": "/// Records `session_started` and `rotation_performed` from the daemon's pool events."}},
+        {"path": "crates/vapor-telemetry/src/panic.rs", "range": {"start": "pub const WITHHELD: &str = \"panic (message withheld)\";", "end": ".unwrap_or(WITHHELD)"}},
+        {"path": "crates/vapor-telemetry/src/panic.rs", "range": {"start": "let site = location.map(|(file, line)| {", "end": "let value = scrub(message);"}},
+        {"path": "crates/vapor-telemetry/src/scrub.rs", "range": {"start": "pub const MAX_MESSAGE_BYTES: usize = 1024;", "end": "truncate(text, MAX_MESSAGE_BYTES)"}},
+        {"path": "crates/vapor-telemetry/src/scrub.rs", "range": {"start": "pub fn relative_path(path: &str) -> String {", "end": "scrub(name)"}},
+        {"path": "crates/vapor-telemetry/src/scrub.rs", "range": {"start": "fn redact_word(word: &str) -> String {", "end": "aws_keys(&word)"}}
+      ],
+      "targets": [
+        {"path": "README.md", "quote": "Each event includes the app", "context": "line"},
+        {"path": "README.md", "quote": "| `install_first_run`", "context": "line"},
+        {"path": "README.md", "quote": "| `app_daily_active`", "context": "line"},
+        {"path": "README.md", "quote": "| `command_run`", "context": "line"},
+        {"path": "README.md", "quote": "| `session_started`", "context": "line"},
+        {"path": "README.md", "quote": "| `rotation_performed`", "context": "line"},
+        {"path": "README.md", "quote": "| `update_checked`", "context": "line"},
+        {"path": "README.md", "quote": "| `update_applied`", "context": "line"},
+        {"path": "README.md", "quote": "| `$exception`", "context": "line"},
+        {"path": "README.md", "quote": "repository names, host names, branch names", "context": "line"}
+      ],
+      "terms": ["normal `command_run`", "relative source path or file name"],
+      "review": "Compare the README event table with the event envelope, CLI command classifier, panic handling, and scrubber. Use synthetic commands and panic text. Verify the skipped commands, filtered paths, and maximum message size."
+    },
+    "reset.window": {
+      "maxAgeDays": 365,
+      "statement": "Vapor blocks an automatic repeat on a Codex harness through its recorded window, with a six-hour fallback. An explicit request outside a session can ask for another reset.",
+      "sources": [
+        {"path": "crates/vapor/src/command.rs", "line": "\"claim-reset\" | \"renew\" => {"},
+        {"path": "crates/vapor/src/command.rs", "line": "let resp = client.claim_reset_by_person(&AccountId(account_id)).await?;"},
+        {"path": "crates/vapor/src/client.rs", "range": {"start": "fn person_claim_query(session: Option<&str>) -> String {", "end": "None => \"?by=person\".to_string(),"}},
+        {"path": "crates/vapor/src/client.rs", "line": "let session = std::env::var(crate::swap::SESSION_ID_ENV).ok();"},
+        {"path": "crates/vapord/src/http.rs", "line": "if by == Some(\"person\") && !names_a_session {"},
+        {"path": "crates/vapord/src/http.rs", "line": "query.session.is_some()"},
+        {"path": "crates/vapor-providers/src/codex_rpc.rs", "line": "if requester == ClaimRequester::Unattended"},
+        {"path": "crates/vapor-providers/src/codex_rpc.rs", "line": "&& journal.spent_on_open_window(account_id, observed_at_secs)"},
+        {"path": "crates/vapor-providers/src/codex_rpc.rs", "line": "pub const AUTO_CLAIM_COOLDOWN_SECS: u64 = 6 * 3_600;"},
+        {"path": "crates/vapor-providers/src/codex_rpc.rs", "range": {"start": "fn restored_until(before: &UsageSnapshot, verified: &UsageSnapshot, now_secs: u64) -> Option<u64> {", "end": "(until > now_secs && until - now_secs <= RESTORED_UNTIL_MAX_SECS).then_some(until)"}},
+        {"path": "crates/vapor-providers/src/codex_rpc.rs", "range": {"start": "fn may_have_spent(&self) -> bool {", "end": "_ => now_secs.saturating_sub(entry.updated_at_secs) < AUTO_CLAIM_COOLDOWN_SECS,"}}
+      ],
+      "terms": ["one per limit window", "another automatic claim"],
+      "review": "Compare CLI and session requests. Use disposable app-server fixtures for concurrent requests, a lost response, a known window, and missing reset times. Check the fallback boundary. Never spend a credit."
+    },
+    "reset.background": {
+      "maxAgeDays": 365,
+      "statement": "Background Codex claims need a fresh local reading, an available credit, and a full five-hour or weekly window with more than one hour left. The daemon skips held and managed harnesses, spaces attempts by six hours per harness, and accepts an opt-out.",
+      "sources": [
+        {"path": "crates/vapord/src/state.rs", "line": "std::env::var(\"VAPOR_AUTO_CLAIM_RESET\").ok().as_deref(),"},
+        {"path": "crates/vapord/src/probe.rs", "line": "let native = observed.is_some();"},
+        {"path": "crates/vapord/src/state.rs", "line": "let native = native && account.provider == ProviderKind::Codex;"},
+        {"path": "crates/vapord/src/state.rs", "line": "native_codex.push((row.id.clone(), version));"},
+        {"path": "crates/vapord/src/state.rs", "line": "self.auto_claim_resets(&native_codex, codex_bin).await;"},
+        {"path": "crates/vapord/src/auto_claim.rs", "line": "const MIN_WAIT_SECS: u64 = 3_600;"},
+        {"path": "crates/vapord/src/auto_claim.rs", "range": {"start": "pub(crate) fn enabled(value: Option<&str>) -> bool {", "end": ".is_some_and(|reset| reset > now.saturating_add(MIN_WAIT_SECS))"}},
+        {"path": "crates/vapord/src/auto_claim.rs", "range": {"start": "if !self.auto_claim_flag().load(Ordering::Relaxed) {", "end": ".claim_codex_reset(row, *revision, codex_bin, ClaimRequester::Unattended)"}},
+        {"path": "crates/vapord/src/state.rs", "range": {"start": "pub(crate) async fn begin_auto_claim(&self, id: &AccountId, revision: u64, now: u64) -> bool {", "end": "claims.insert(id.clone(), now);"}},
+        {"path": "crates/vapor-providers/src/codex_rpc.rs", "line": "pub const AUTO_CLAIM_COOLDOWN_SECS: u64 = 6 * 3_600;"},
+        {"path": "crates/vapor-providers/src/codex_rpc.rs", "line": "age < AUTO_CLAIM_COOLDOWN_SECS || (!settled && age < DEFAULT_WEEKLY_SECS)"},
+        {"path": "crates/vapor-providers/src/codex_rpc.rs", "line": "!available_credits.is_empty() && (!ordinary_usage_allowed || rate_limit_reached);"}
+      ],
+      "terms": ["VAPOR_AUTO_CLAIM_RESET", "background claims"],
+      "review": "Trace the fresh reading into the probe. Run the mock probe cases for an exhausted harness, missing credit, short wait, managed or held harness, opt-out, and uncertain result. Distinguish the daemon cooldown from the window guard. Use synthetic fixtures only.",
+      "targets": [
+        {"path": "README.md", "quote": "**[Reset claiming](", "context": "line"}
+      ]
+    },
+    "reset.claude": {
+      "maxAgeDays": 365,
+      "statement": "An explicit Claude request can use a reset. The built-in browser path checks the local sign-in email and requires a single eligible Reset for free control. After submission, verify usage.",
+      "sources": [
+        {"path": "crates/vapor/src/command.rs", "line": "\"claim-reset\" | \"renew\" => {"},
+        {"path": "crates/vapor/src/command.rs", "line": "let resp = client.claim_reset_by_person(&AccountId(account_id)).await?;"},
+        {"path": "crates/vapord/src/state.rs", "line": "let capability = format!(\"claim_reset:{}\", account.provider.as_str());"},
+        {"path": "crates/vapord/src/state.rs", "line": "if has_runnable_plugin"},
+        {"path": "crates/vapord/src/state.rs", "line": "let unique_local = crate::trail::local_enrollment(&account, self.host_id())"},
+        {"path": "crates/vapord/src/state.rs", "line": "let Some(payer) = payer else {"},
+        {"path": "crates/vapord/src/state.rs", "range": {"start": "vapor_providers::claude_reset::claim_claude_reset_via_browser(", "end": "Some(&payer.email),"}},
+        {"path": "crates/vapord/src/state.rs", "line": "if outcome.status == ClaimResetStatus::Submitted {"},
+        {"path": "crates/vapor-providers/src/claude_reset.rs", "line": "pub const DEFAULT_CLAUDE_USAGE_URL: &str = \"https://claude.ai/settings/usage\";"},
+        {"path": "crates/vapor-providers/src/claude_reset.rs", "line": "pub const EXACT_OFFER_LABEL: &str = \"reset for free\";"},
+        {"path": "crates/vapor-providers/src/claude_reset.rs", "range": {"start": "pub fn is_eligible_reset_control(candidate: &CandidateControl) -> bool {", "end": "normalized == EXACT_OFFER_LABEL"}},
+        {"path": "crates/vapor-providers/src/claude_reset.rs", "range": {"start": "pub fn decide_action(", "end": "reason: format!(\"Ambiguous page state: found {n} 'Reset for free' controls\"),"}},
+        {"path": "crates/vapor-providers/src/claude_reset.rs", "line": "status: ClaimResetStatus::Submitted,"}
+      ],
+      "terms": ["Claude reset", "claim-reset claude:", "Reset for free"],
+      "review": "Compare the explicit command and built-in browser path with the reset guide. Trace handler precedence, email matching, a single free offer, and submitted status. Use mock page observations for mismatched emails, multiple offers, paid controls, and repeat clicks. Never open a browser or redeem an offer.",
+      "targets": [
+        {"path": "README.md", "quote": "**[Reset claiming](", "context": "line"}
+      ]
+    },
+    "trail.bundle": {
+      "statement": "Vapor stages a versioned Trail reader beside the CLI. The staging script and history importer use the release checksums for the selected target.",
+      "sources": [
+        {"path": "scripts/stage-trail.sh", "range": {"start": "name=vapor-trail-$version", "end": "mv -f \"$stage\" \"$dest/$name\""}},
+        {"path": "scripts/test-release-archive.py", "line": "assert subprocess.check_output([str(extracted / \"vapor\"), \"trail\", \"--version\"], text=True, timeout=10).strip() == \"vapor-trail 0.6.7\""},
+        {"path": "scripts/stage-trail.sh", "line": "version=0.6.7"},
+        {"path": "scripts/trail-release.sha256"},
+        {"path": "crates/vapor-providers/src/trail.rs", "range": {"start": "/// The `trail` binary from the pinned vapor-trail release, staged beside `vapor` and `vapord`.", "end": "if !path.is_file() {"}}
+      ],
+      "maxAgeDays": 120,
+      "review": "Compare the four release digests with the signed GitHub assets. Match the installer, provider path, history reader, and archive test to the same version. Try the staged binary beside the CLI and a mismatched pin in an isolated home."
+    },
+    "routing.threshold": {
+      "maxAgeDays": 365,
+      "statement": "Five-hour use at 90% affects ranking. Frontier eligibility ends at 80% weekly use. The reserve can change the tier before selection.",
+      "sources": [
+        {"path": "crates/vapor-core/src/ranking.rs", "range": {"start": "pub enum QuotaBucket {", "end": "pub const LIMIT_SEEN: &str = \"Usage limit reached in a session\";"}},
+        {"path": "crates/vapor-core/src/ranking.rs", "range": {"start": "pub fn is_account_eligible(", "end": "pub(crate) fn select_cross_provider_tier("}},
+        {"path": "crates/vapor-core/src/lease.rs", "range": {"start": "pub fn acquire_with_governor(", "end": "pub fn renew(&mut self, token: LeaseToken, now_secs: u64, ttl_secs: u64) -> bool {"}},
+        {"path": "crates/vapor-core/src/fuel_governor.rs", "range": {"start": "pub const DEFAULT_WINDOW_CAPACITY_MICROFUEL: i64 = 100_000_000;", "end": "pub fn modulate_family_order("}},
+        {"path": "crates/vapor-core/src/health.rs", "range": {"start": "pub struct HealthAwareRankKey {", "end": "#[cfg(test)]"}},
+        {"path": "crates/vapor/src/swap.rs", "range": {"start": "pub fn new(provider: ProviderKind, cwd: impl Into<String>) -> Self {", "end": "pub struct SessionOutcome {"}},
+        {"path": "crates/vapor/src/swap.rs", "range": {"start": "fn readme_claude_launch_checks_frontier_eligibility_after_ranking() {", "end": "fn a_limit_lifts_at_the_latest_reset_among_full_meters_model_meters_included() {"}},
+        {"path": "crates/vapor-proto/src/lib.rs", "line": "pub const NINETY_PERCENT: Self = Self(9_000);"},
+        {"path": "crates/vapor-proto/src/lib.rs", "line": "pub const EIGHTY_PERCENT: Self = Self(8_000);"}
+      ],
+      "targets": [
+        {"path": "README.md", "quote": "**Vapor picks B.**", "context": "line"},
+        {"path": "README.md", "quote": "Suppose both harnesses have half a week", "context": "line"},
+        {"path": "README.md", "quote": "| A | 90%", "context": "line"},
+        {"path": "README.md", "quote": "| B | 20%", "context": "line"},
+        {"path": "README.md", "quote": "At 80% weekly use", "context": "line"}
+      ],
+      "review": "Run cargo test -p vapor --lib readme_claude_launch and the ranking and lease properties. Check both routing strategies at 89 and 90 percent. Compare the default reserve with 10 fuel and verify the tier and selected harness at 79 and 80 percent weekly use."
+    },
+    "messaging.fallback": {
+      "maxAgeDays": 365,
+      "statement": "Side questions use /btw when supported and otherwise wait for a main prompt. Human activity blocks every mode.",
+      "sources": [
+        {"path": "crates/vapor-core/src/messaging.rs", "range": {"start": "pub const fn can_deliver(", "end": "pub fn format_courteous_message("}},
+        {"path": "crates/vapor-proto/src/lib.rs", "range": {"start": "pub const fn supports_btw(self) -> bool {", "end": "pub const fn concurrency_mode(self) -> ProviderConcurrency {"}}
+      ],
+      "targets": [
+        {"path": "README.md", "quote": "If the recipient supports side conversations", "context": "line"},
+        {"path": "crates/vapor/src/guide.md", "quote": "The default `--mode btw`", "context": "line"},
+        {"path": "crates/vapor/src/guide.md", "quote": "Every mode waits while the person", "context": "line"},
+        {"path": "docs/session-messaging-and-pr-shepherd.md", "quote": "During foreground work when the person is free.", "context": "line"},
+        {"path": "docs/session-messaging-and-pr-shepherd.md", "quote": "Otherwise it waits for a free main prompt.", "context": "line"},
+        {"path": "docs/session-messaging-and-pr-shepherd.md", "quote": "Every mode waits while the person", "context": "line"}
+      ],
+      "review": "Compare each delivery mode in the messaging tests with the recipient capability and readiness passed to the inbox. Verify the guide and CLI help."
+    },
+    "sync.session-row": {
+      "maxAgeDays": 365,
+      "statement": "Outgoing session rows omit free text and replace pinned titles. Live requests and separate uploads have different contents.",
+      "sources": [
+        {"path": "crates/vapor-store/src/scrub.rs", "range": {"start": "pub const UNKNOWN_HOST_TITLE: &str = \"Session on another computer\";", "end": "fn upload_reference(value: &Value) -> bool {"}},
+        {"path": "crates/vapor-store/src/scrub.rs", "range": {"start": "fn sent_landing(fields: &serde_json::Map<String, Value>) -> Value {", "end": "pub fn blank_sent_envelope(namespace: &str, table: &str, pk: &str, envelope: &mut Value) {"}},
+        {"path": "crates/vapor-store/src/sync_blobs.rs", "range": {"start": "pub fn externalize(db: &VaporStore, op: &mut SyncOp, now: u64) -> Result<bool, String> {", "end": "pub fn column_refs(envelope: &Value) -> Result<Vec<JsonBlob>, String> {"}}
+      ],
+      "targets": [
+        {"path": "README.md", "quote": "The title **Session on another computer**", "context": "line"},
+        {"path": "README.md", "quote": "A stored row can identify", "context": "line"},
+        {"path": "README.md", "quote": "A stored row is only part of the data.", "context": "line"},
+        {"path": "docs/unified-architecture.md", "quote": "The title becomes", "context": "line"},
+        {"path": "docs/unified-architecture.md", "quote": "The [host's filters]", "context": "line"},
+        {"path": "docs/unified-architecture.md", "quote": "The row and uploaded bytes have separate lifetimes.", "context": "line"}
+      ],
+      "review": "Run the sent_text_tests and check the host filter and blob references against the relay session fields and Cloud Relay guide. Compare a title pinned locally with the outgoing title."
+    }
+  }
+}

@@ -4,6 +4,8 @@ description = "Vapor's opt-out usage telemetry: the shared consent file, the eve
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+homepage.workspace = true
+repository.workspace = true
 
 # The consent file, spool, and state files are local I/O; sending happens in vapord.
 [dependencies]

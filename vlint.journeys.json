@@ -1,0 +1,307 @@
+{
+  "version": 1,
+  "journeys": {
+    "mission-lifecycle": {
+      "title": "Start a Mission and return after a Forum answer",
+      "start": "A private temporary daemon owns a synthetic project, fixture provider, and real fuel ledger.",
+      "steps": [
+        {"action":"Give the project an ongoing brief, start a pass, and checkpoint its progress.","expect":"The host records one linked session and its reserved fuel."},
+        {"action":"Answer the pass's Forum question, then resume when the host has fuel.","expect":"The next pass receives the answer and its own session identity."}
+      ],
+      "run":["python3","scripts/test-mission-lifecycle.py","target/debug"],
+      "sources":["scripts/test-mission-lifecycle.py","crates/vapord/src/missions.rs","crates/vapor-store/src/missions.rs"]
+    },
+    "steer-mission": {
+      "title": "Read a Mission and decide when it returns",
+      "start": "Open the actual terminal workspace with a synthetic Mission.",
+      "steps": [
+        {"action":"Select an active Mission.","expect":"Enter opens detail. Pause and wake are available.","image":"mission-list.svg"},
+        {"action":"Open its brief, goals, and next return.","expect":"The project and pending Forum question appear. The brief has no Workflow shortcut.","image":"mission-detail.svg"},
+        {"action":"Scroll past the end and resize to 30 columns.","expect":"The last result and the route back remain visible.","image":"mission-end.svg"},
+        {"action":"Refresh the brief with a Workflow link.","expect":"The footer offers W for Workflows.","image":"mission-linked.svg"},
+        {"action":"Open the linked Workflow.","expect":"The selected Workflow opens without waking the Mission.","image":"workflow-mission.svg"},
+        {"action":"Remove the link in a refreshed brief.","expect":"The overlay closes with the same Mission in view.","image":"workflow-withdrawn.svg"},
+        {"action":"Receive a wake request with outstanding fuel debt.","expect":"The Mission waits for fuel and keeps its Forum question visible.","image":"mission-fuel-wait.svg"},
+        {"action":"Pause the displayed revision and load the reply.","expect":"The row shows paused. Resume replaces pause and wake.","image":"mission-paused.svg"},
+        {"action":"Receive the ended revision.","expect":"Pause, resume, and wake are unavailable.","image":"mission-ended.svg"},
+        {"action":"Disconnect the host.","expect":"The error names the host and the footer offers refresh.","image":"mission-offline.svg"},
+        {"action":"Refresh after reconnecting.","expect":"The host reports no Missions and offers a way to create one.","image":"mission-recovery.svg"}
+      ],
+      "run":["cargo","test","-p","vapor-tui","--test","session_journey","--test","tui_render"],
+      "sources":["crates/vapor-tui/src/workspace.rs","crates/vapor-tui/src/app.rs","crates/vapor-tui/tests/session_journey.rs"]
+    },
+    "onboard-codex-work": {
+      "title": "Import and launch a managed Codex harness",
+      "start": "A temporary home contains two synthetic work harnesses. One has an expired check and the other belongs to another host.",
+      "steps": [
+        {"action":"Run vapor harness import.","expect":"The local harness offers its verification command. The other harness shows its assigned-machine restriction."},
+        {"action":"Verify the local harness, then repeat the import.","expect":"Vapor reports the enrollment it has and keeps the second harness unavailable."},
+        {"action":"Start vapor codex and let the synthetic client exit.","expect":"Codex starts in the selected work harness on a foreground terminal. The profile manager releases its session record."}
+      ],
+      "run":["python3","scripts/test-account-onboarding.py","target/debug"],
+      "sources":["scripts/test-account-onboarding.py","crates/vapor-providers/src/onboarding.rs","crates/vapord/src/qualification.rs"]
+    },
+    "trail-budget": {
+      "title": "Check a fuel budget against a verified provider login meter",
+      "start": "A temporary local daemon has an enrolled synthetic Codex harness with one native meter.",
+      "steps": [
+        {"action":"Probe the harness and request a budget forecast.","expect":"The CLI reports the native 25% meter. Pool status projects the reset before exhaustion from the previous readings. The fuel budget remains unknown until priced calls have enough coverage."},
+        {"action":"Acquire and release a local lease.","expect":"The lease exposes a verified opaque provider login until release."},
+        {"action":"Change the enrollment to a different harness configuration folder.","expect":"The earlier provider login identity is unavailable until another successful probe."}
+      ],
+      "run": ["python3","scripts/test-trail.py","target/debug"],
+      "sources": ["crates/vapord/src/trail.rs","crates/vapor/src/trail.rs","scripts/test-trail.py"]
+    },
+    "find-session": {
+      "title": "Find and read a session on wide and narrow terminals",
+      "start": "The real terminal renderer shows two synthetic sessions in a Ratatui TestBackend.",
+      "steps": [
+        {"action":"Open Sessions in a 110-column terminal.","expect":"Needs you comes before Working, with the selected session alongside its detail.","image":"regular.svg"},
+        {"action":"Search for terminal receipts, confirm, and open the result in 54 columns.","expect":"The selected session's prompt and headline fill the compact detail view.","image":"compact.svg"},
+        {"action":"Return to the list and add a character that matches no session.","expect":"The empty search explains that no sessions match.","image":"empty.svg"},
+        {"action":"Press Escape to clear the query.","expect":"Both sessions return and can be selected.","image":"recovered.svg"},
+        {"action":"Open a long session at 30 columns.","expect":"The prompt starts below the current activity. PgDn offers more text.","image":"detail-first-30.svg"},
+        {"action":"Click PgDn and continue to the end.","expect":"The final note stays visible. Escape returns to the top.","image":"detail-last-30.svg"},
+        {"action":"Open a long session at 54 columns.","expect":"The same controls appear only while more text remains.","image":"detail-first-54.svg"},
+        {"action":"Page through the detail, return to the top, scroll, and receive a shorter update.","expect":"The final note is reachable. The update restores the first line and keeps the selected session.","image":"detail-last-54.svg"},
+        {"action":"Watch a working session in a compact list.","expect":"Reading files appears under the automatic title.","image":"summary-working.svg"},
+        {"action":"Open the session while the helper runs.","expect":"The chapter and latest turn remain above the pending request and response.","image":"summary-pending.svg"},
+        {"action":"Read the completed chapter.","expect":"The chapter summary precedes the latest turn in detail. The list shows the latest turn and live activity.","image":"summary-ready.svg"},
+        {"action":"Attach a new session to the same row.","expect":"Editing files replaces Reading files. A late reply cannot restore the previous summary.","image":"summary-rebound.svg"},
+        {"action":"Scroll through working sessions in 54 columns.","expect":"The first visible activity stays with its session title.","image":"summary-scroll.svg"},
+        {"action":"Open a working session with an unrecognized status.","expect":"The list and detail show Working without the original status text.","image":"summary-legacy.svg"},
+        {"action":"Pause while searching for tablet.","expect":"Both generated titles remain visible after a refresh.","image":"search-titles.svg"},
+        {"action":"Withdraw the northern session’s summaries.","expect":"Only the southern session matches the search.","image":"search-withdrawal.svg"},
+        {"action":"Press r, then open the session menu with the period key.","expect":"The title stays automatic and the menu offers no title editor.","image":"automatic-title.svg"}
+      ],
+      "run": ["cargo","test","-p","vapor-tui","--test","session_journey","--test","tui_render"],
+      "sources": ["crates/vapor-tui/src/workspace.rs","crates/vapor-tui/src/session_detail.rs","crates/vapor-tui/src/app.rs","crates/vapor-app-core/src/presenter.rs","crates/vapor-tui/tests/session_journey.rs"]
+    },
+    "dictate-prompt": {
+      "title": "Dictate, review, and send a terminal prompt",
+      "start": "The terminal composer receives synthetic microphone events through the native recorder protocol.",
+      "steps": [
+        {"action":"Open a prompt, type an introduction, and press F2.","expect":"The voice row reads Listening with the elapsed time. The partial words are drawn dimmed after the draft and are not part of it.","image":"voice-preview.svg"},
+        {"action":"Press F2 again and receive the final words.","expect":"The words go in at the end of the draft as one edit, and the row offers Resume F2.","image":"voice-review.svg"},
+        {"action":"Resume, and simulate a recorder whose microphone access is off.","expect":"The row reads Failed with the reason, and the draft is kept. Enter sends it once.","image":"voice-recovery.svg"}
+      ],
+      "run":["cargo","test","-p","vapor-tui","--test","session_journey","--test","tui_render"],
+      "sources":["crates/vapor-tui/src/voice.rs","crates/vapor-tui/src/dictation.rs","crates/vapor-tui/src/workspace.rs","crates/vapor-tui/tests/session_journey.rs"]
+    },
+    "terminal-voice": {
+      "title": "Talk with Space or F2 in the terminal prompt at three widths",
+      "start": "The terminal composer receives synthetic keys and recorder events. No microphone or helper runs. Each step saves the frame at 80, 60, and 30 columns.",
+      "steps": [
+        {"action":"Type /voice and press Enter.","expect":"The voice row shows the hint to hold Space, narrowing to F2 talk at 30 columns.","image":"voice-idle-80.svg"},
+        {"action":"Check the same state at 60 columns.","expect":"The voice row offers Space or F2.","image":"voice-idle-60.svg"},
+        {"action":"Check the same state at 30 columns.","expect":"The shorter F2 talk hint fits.","image":"voice-idle-30.svg"},
+        {"action":"Press Space, then two Space repeats at a steady rate.","expect":"The voice row reads keep holding…; irregular typed spaces never show it.","image":"voice-warmup-80.svg"},
+        {"action":"Check the same state at 60 columns.","expect":"The row asks you to keep holding.","image":"voice-warmup-60.svg"},
+        {"action":"Check the same state at 30 columns.","expect":"An ellipsis fits on the prompt border.","image":"voice-warmup-30.svg"},
+        {"action":"Press F2.","expect":"The voice row reads Starting… until the recorder reports that it listens.","image":"voice-arming-80.svg"},
+        {"action":"Check the same state at 60 columns.","expect":"The row reads Starting.","image":"voice-arming-60.svg"},
+        {"action":"Check the same state at 30 columns.","expect":"The starting indicator fits on the prompt border.","image":"voice-arming-30.svg"},
+        {"action":"Let the recorder listen for 42 seconds.","expect":"A dot, Listening, and 0:42 show. The words heard so far are drawn dimmed.","image":"voice-listening-80.svg"},
+        {"action":"Check the same state at 60 columns.","expect":"The row retains the elapsed time and F2 pause.","image":"voice-listening-60.svg"},
+        {"action":"Check the same state at 30 columns.","expect":"The recording dot and elapsed time remain visible.","image":"voice-listening-30.svg"},
+        {"action":"Press F2 to pause.","expect":"The voice row reads Finishing… while the last words arrive.","image":"voice-finishing-80.svg"},
+        {"action":"Check the same state at 60 columns.","expect":"The row reads Finishing.","image":"voice-finishing-60.svg"},
+        {"action":"Check the same state at 30 columns.","expect":"The finishing indicator fits on the prompt border.","image":"voice-finishing-30.svg"},
+        {"action":"Receive the final words.","expect":"Resume F2 comes first, then Paused 0:42.","image":"voice-paused-80.svg"},
+        {"action":"Check the same state at 60 columns.","expect":"Resume F2 and the elapsed time remain visible.","image":"voice-paused-60.svg"},
+        {"action":"Check the same state at 30 columns.","expect":"The row retains the F2 resume shortcut.","image":"voice-paused-30.svg"},
+        {"action":"Start again with microphone access off.","expect":"The voice row reads Failed with the reason, and voice turns off.","image":"voice-failed-80.svg"},
+        {"action":"Check the same state at 60 columns.","expect":"The microphone access reason fits.","image":"voice-failed-60.svg"},
+        {"action":"Check the same state at 30 columns.","expect":"The row retains the failure state.","image":"voice-failed-30.svg"}
+      ],
+      "run":["cargo","test","-p","vapor-tui","--test","session_journey","--test","tui_render"],
+      "sources":["crates/vapor-tui/src/voice.rs","crates/vapor-tui/src/workspace.rs","crates/vapor-tui/tests/session_journey.rs"]
+    },
+    "session-lens": {
+      "title":"Read a session lens and use its menu action",
+      "start":"A session has a scoped build badge and a menu action.",
+      "steps":[
+        {"action":"Open Sessions.","expect":"The real row includes the Build passed badge.","image":"lens-row.svg"},
+        {"action":"Open its context menu.","expect":"The lens supplies an Inspect result action.","image":"lens-menu.svg"},
+        {"action":"Confirm the action.","expect":"The selected session opens in detail.","image":"lens-detail.svg"},
+        {"action":"Return and disable the lens.","expect":"The original row remains selectable.","image":"lens-default.svg"}
+      ],
+      "sources":["crates/vapor-tui/src/workspace.rs","crates/vapor-tui/src/app.rs","crates/vapor-tui/tests/session_journey.rs"],
+      "run":["cargo","test","-p","vapor-tui","--test","session_journey","--test","tui_render"]
+    },
+    "edit-draft-with-lens": {
+      "title":"Edit a draft with an approved composer action",
+      "start":"A paired composer lens advertises a local Quote lines action.",
+      "steps":[
+        {"action":"Open the draft.","expect":"The F4 Quote lines shortcut is visible.","image":"draft-transform.svg"},
+        {"action":"Apply it and continue typing.","expect":"The quoted draft remains editable.","image":"draft-edited.svg"}
+      ],
+      "sources":["crates/vapor-tui/src/workspace.rs","crates/vapor-tui/src/app.rs"],
+      "run":["cargo","test","-p","vapor-tui","--test","session_journey","--test","tui_render"]
+    },
+    "view-plugin-canvas": {
+      "title":"Read a plugin chart in a terminal session",
+      "start":"A reviewed lens provides a vector chart in session detail.",
+      "steps":[
+        {"action":"Open the session.","expect":"The terminal paints chart pixels in the detail pane.","image":"lens-chart.svg"},
+        {"action":"Return to the session list.","expect":"The chart is removed and the row remains available.","image":"lens-chart-back.svg"}
+      ],
+      "sources":["crates/vapor-tui/src/canvas.rs","crates/vapor-tui/src/workspace.rs"],
+      "run":["cargo","test","-p","vapor-tui","--test","session_journey","--test","tui_render"]
+    },
+    "terminal-pointer": {
+      "title":"Navigate sessions and plugin pages with the mouse",
+      "start":"Two synthetic sessions are visible in a compact terminal.",
+      "steps":[
+        {"action":"Open Sessions in a narrow window.","expect":"Each visible row has its own mouse target.","image":"pointer-list.svg"},
+        {"action":"Select a row.","expect":"The session opens with a back control.","image":"pointer-detail.svg"},
+        {"action":"Click the back control.","expect":"The list returns at the same width.","image":"pointer-back.svg"},
+        {"action":"Right-click another row.","expect":"Its session actions open.","image":"pointer-menu.svg"},
+        {"action":"Return from the menu action and paste a two-line prompt.","expect":"The draft remains editable.","image":"pointer-draft.svg"},
+        {"action":"Close the draft and resize to 30 columns.","expect":"All five labeled tabs and the quit shortcut fit across two rows.","image":"pointer-session-return.svg"},
+        {"action":"Click the visible Plugins label.","expect":"Release notes appears in the page list.","image":"pointer-pages.svg"},
+        {"action":"Open Release notes, scroll, and click the back control.","expect":"The page scrolls and returns to the catalog.","image":"pointer-open.svg"}
+      ],
+      "run":["cargo","test","-p","vapor-tui","--test","session_journey","--test","tui_render"],
+      "sources":["crates/vapor-tui/src/pointer.rs","crates/vapor-tui/src/workspace.rs","crates/vapor-tui/tests/session_journey.rs"]
+    },
+    "workspace-pages": {
+      "title":"Open an installed workspace page",
+      "start":"An approved extension provides a release notes page.",
+      "steps":[
+        {"action":"Open Plugins.","expect":"The page title and its publisher package appear.","image":"pages.svg"},
+        {"action":"Open Release notes.","expect":"The shared ViewNode shows its review status.","image":"page.svg"},
+        {"action":"View the page’s embedded chart on a paired host.","expect":"The chart title and Open in Vapor link appear.","image":"web-page.svg"},
+        {"action":"Use a plain terminal.","expect":"The chart title remains visible.","image":"plain-web-page.svg"},
+        {"action":"Return after the page is removed.","expect":"The empty state replaces the entry.","image":"page-removed.svg"}
+      ],
+      "run":["cargo","test","-p","vapor-tui","--test","session_journey","--test","tui_render"],
+      "sources":["crates/vapor-tui/src/app.rs","crates/vapor-tui/src/workspace.rs","crates/vapor-tui/tests/session_journey.rs"]
+    },
+    "start-session": {
+      "title": "Start a prompt and recover an empty view",
+      "start": "Sessions opens in a 54-column terminal with synthetic host snapshots.",
+      "steps": [
+        {"action":"Press Enter and Tab before the first session.","expect":"The list stays visible and offers a new prompt.","image":"sessions-start.svg"},
+        {"action":"Click New prompt, close the editor, and press n.","expect":"Both routes open the editor. Its hint leaves the draft empty.","image":"sessions-compose.svg"},
+        {"action":"Type q and 1 at 30 columns.","expect":"Both characters enter the draft. Enter sends and Escape closes the editor.","image":"sessions-draft.svg"},
+        {"action":"Open search from a detail and enter a query with no matches.","expect":"The compact list returns and Escape clears the search.","image":"sessions-filter.svg"},
+        {"action":"Confirm the filter and click the visible clear search command.","expect":"The original session returns without opening an empty detail.","image":"sessions-no-matches.svg"},
+        {"action":"Search with the list and detail side by side.","expect":"Escape clears the search in one step. There is no prompt to reopen the visible detail.","image":"sessions-split.svg"},
+        {"action":"Remove the selected session in a host refresh and widen the terminal.","expect":"The first prompt action returns. Neither pane retains the withdrawn session.","image":"sessions-disconnected.svg"},
+        {"action":"Remove another session, the selected session, and the final session through live events.","expect":"Only a missing selection closes the detail. A replacement row never opens by itself."},
+        {"action":"Press Escape at each workspace root, then q.","expect":"Only q quits the workspace."}
+      ],
+      "run":["cargo","test","-p","vapor-tui","--test","session_journey","--test","tui_render"],
+      "sources":["crates/vapor-tui/src/app.rs","crates/vapor-tui/src/ui.rs","crates/vapor-tui/src/workspace.rs","crates/vapor-tui/src/surface_feed.rs","crates/vapor-tui/tests/session_journey.rs"]
+    },
+    "inspect-pool": {
+      "title": "Check harness readiness and the active session",
+      "start": "Pool receives a synthetic quota snapshot with one earned reset and one active session.",
+      "steps": [
+        {"action":"Open an empty Pool at 30 columns.","expect":"The setup command discovers local harnesses.","image":"pool-empty.svg"},
+        {"action":"Load a ready harness and a limited harness.","expect":"The summary, meters, and active session share the same snapshot.","image":"pool-wide.svg"},
+        {"action":"Select the limited harness at 54 columns.","expect":"The earned reset, current usage, and reset shortcut fit.","image":"pool-reset.svg"},
+        {"action":"Press Tab and switch to a 30-column terminal.","expect":"The session identity and remaining time fit. The inactive harness has no reset action.","image":"pool-active.svg"},
+        {"action":"Try r from the active session pane, then return to the harness and try again.","expect":"Only the focused harness returns an open-link request."},
+        {"action":"Change quota and lease order through a full refresh and through live events.","expect":"The same harness and session stay selected. A reset targets the selected harness."},
+        {"action":"Click the visible Missions tab in Pool.","expect":"The workspace requests the Missions list."}
+      ],
+      "run":["cargo","test","-p","vapor-tui","--test","session_journey","--test","tui_render"],
+      "sources":["crates/vapor-tui/src/app.rs","crates/vapor-tui/src/ui.rs","crates/vapor-tui/src/pointer.rs","crates/vapor-tui/src/surface_feed.rs","crates/vapor-tui/tests/tui_render.rs"]
+    },
+    "read-compact-projects": {
+      "title": "Find a project from its compact label",
+      "start": "Two project names have a shared prefix.",
+      "steps": [
+        {"action":"Display both projects at 68 columns.","expect":"The labels distinguish the two projects.","image":"compact-projects.svg"},
+        {"action":"Search within the full name and widen the terminal.","expect":"Only the matching session remains."}
+      ],
+      "run":["cargo","test","-p","vapor-tui","--test","session_journey","--test","tui_render"],
+      "sources":["crates/vapor-tui/src/app.rs","crates/vapor-tui/src/ui.rs","crates/vapor-tui/src/workspace.rs","crates/vapor-tui/tests/session_journey.rs"]
+    },
+    "edit-long-prompt": {
+      "title": "Review the beginning and end of a long prompt",
+      "start": "The composer contains indentation, blank lines, and a trailing newline.",
+      "steps": [
+        {"action":"Append enough lines to scroll.","expect":"The final line stays visible at the caret.","image":"composer-tail.svg"},
+        {"action":"Press Ctrl+Home.","expect":"The original indentation returns to view.","image":"composer-start.svg"},
+        {"action":"Try to send more than a direct launch can carry.","expect":"The text stays editable and no dispatch occurs."}
+      ],
+      "run":["cargo","test","-p","vapor-tui","--test","session_journey","--test","tui_render"],
+      "sources":["crates/vapor-tui/src/compose.rs","crates/vapor-tui/src/workspace.rs","crates/vapor-tui/tests/session_journey.rs"]
+    },
+    "read-forum": {
+      "title": "Read a Forum card, page through a thread, and recover",
+      "start": "A synthetic host supplies cards, post fragments, and a long thread.",
+      "steps": [
+        {"action":"Select a thread and refresh after reordering.","expect":"The selection follows the same thread and Enter opens that thread.","image":"forum-threads.svg"},
+        {"action":"Refresh after the selected thread disappears.","expect":"A buffered Enter cannot open the replacement until it appears on screen.","image":"forum-replacement.svg"},
+        {"action":"Select a multiline title at 54 columns.","expect":"Both lines of the selected title fit.","image":"forum-wide-thread.svg"},
+        {"action":"Resize to 30 columns and open the thread.","expect":"The title wraps at a word boundary and Enter opens the same thread.","image":"forum-wrapped-thread.svg"},
+        {"action":"Return to an empty thread list.","expect":"The list offers refresh without an open action.","image":"forum-empty.svg"},
+        {"action":"Leave a thread and select a session in another project.","expect":"Forum names that project and opens its list without the previous thread or page.","image":"forum-project.svg"},
+        {"action":"Open Forum without a session while the host is offline.","expect":"The header names all projects and refresh retries the request.","image":"forum-project-offline.svg"},
+        {"action":"Connect to an empty Field at 30 columns.","expect":"One explanation replaces empty headings. Refresh is available.","image":"forum-first-visit.svg"},
+        {"action":"Load a question before anyone starts a thread.","expect":"The question and author appear without thread controls.","image":"forum-questions.svg"},
+        {"action":"Read the claims at 40 columns.","expect":"Both holders, fences, and UTC deadlines fit after wrapping.","image":"forum-claim-deadline-compact.svg"},
+        {"action":"Read the claims at 96 columns.","expect":"The active and expired claims keep their holders, fences, and UTC deadlines.","image":"forum-claim-deadline.svg"},
+        {"action":"Select the second thread below a list of claims.","expect":"The thread stays visible and the footer offers page navigation.","image":"forum-claim-selected.svg"},
+        {"action":"Press Home to read the first claim.","expect":"Escape returns to the thread list and Enter cannot open a thread while reading.","image":"forum-claim-read.svg"},
+        {"action":"Page through the claims.","expect":"Every holder and the complete reported deadline are reachable.","image":"forum-claim-pages.svg"},
+        {"action":"Press Escape, open the selected thread, and return.","expect":"The same thread is selected and Enter can open it again.","image":"forum-claim-return.svg"},
+        {"action":"Read a complete card.","expect":"The terminal shows the target and result and offers the original source.","image":"forum-native-panel.svg"},
+        {"action":"Press Tab.","expect":"The original post replaces the card and Tab restores it.","image":"forum-source.svg"},
+        {"action":"Scroll to the end of the first page.","expect":"The footer offers only the next direction.","image":"forum-first-page.svg"},
+        {"action":"Load the next page.","expect":"A partial card remains literal and the previous page is available.","image":"forum-next-page.svg"},
+        {"action":"Scroll past 70,000 lines.","expect":"The final post remains reachable.","image":"forum-large-thread-last-post.svg"},
+        {"action":"Disconnect and press r.","expect":"The stale post disappears and refresh requests the Forum page.","image":"forum-offline.svg"}
+      ],
+      "run":["cargo","test","-p","vapor-tui","--test","session_journey","--test","tui_render"],
+      "sources":["crates/vapor/src/command.rs","crates/vapor-app-core/plugins/forum-plugin.ts","crates/vapor-tui/src/document.rs","crates/vapor-tui/src/forum_thread.rs","crates/vapor-tui/src/forum_panel.rs","crates/vapor-tui/src/app.rs","crates/vapor-tui/src/ui.rs","crates/vapor-tui/src/workspace.rs","crates/vapor-tui/tests/session_journey.rs"]
+    },
+    "read-markdown": {
+      "title": "Read a Mission brief and inspect a Forum post’s source",
+      "start": "A synthetic Mission and a Forum post contain headings, emphasis, code, a table, and a link.",
+      "steps": [
+        {"action":"Open the Mission at 68 columns.","expect":"Status and the last result precede the numbered installation steps.","image":"mission-reading.svg"},
+        {"action":"Receive a revised brief for the same Mission.","expect":"The revised step replaces the earlier command.","image":"mission-revised.svg"},
+        {"action":"Open the Forum post at 42 columns.","expect":"The table and link remain readable in the narrow pane.","image":"forum-reading.svg"},
+        {"action":"Press Tab and widen the terminal.","expect":"The heading and inline markers appear in the source.","image":"forum-markdown-source.svg"},
+        {"action":"Press Tab again and narrow the terminal to 17 columns.","expect":"Each table value appears beside its column heading.","image":"forum-read-again.svg"}
+      ],
+      "run":["cargo","test","-p","vapor-tui","--test","session_journey","--test","tui_render"],
+      "sources":["crates/vapor-app-core/src/markdown/mod.rs","crates/vapor-app-core/src/markdown/chunks.rs","crates/vapor-tui/src/document.rs","crates/vapor-tui/src/forum_thread.rs","crates/vapor-tui/src/ui.rs","crates/vapor-tui/tests/documents/mod.rs","crates/vapor-tui/tests/session_journey.rs"]
+    },
+    "inspect-workflow": {
+      "title": "Inspect a published Workflow and return to Forum",
+      "start": "A Forum post links to a current step and a withdrawn revision. The published examples are local fixtures.",
+      "steps": [
+        {"action":"Press W in the thread.","expect":"Choose among the linked steps.","image":"workflow-links.svg"},
+        {"action":"Open the first step.","expect":"The step shows both prerequisites.","image":"workflow-join.svg"},
+        {"action":"Return and choose the unavailable revision.","expect":"Escape returns to the links. There is no open action.","image":"workflow-stale.svg"},
+        {"action":"Refresh the thread without those links.","expect":"The overlay closes and the refreshed post is in view.","image":"workflow-return.svg"},
+        {"action":"Open the standalone step at 64 columns.","expect":"The footer offers an example and a way to close.","image":"workflow-step.svg"},
+        {"action":"Select an example, advance twice, and resize to 30 columns.","expect":"The skipped state, time controls, and close command remain visible.","image":"workflow-example.svg"}
+      ],
+      "run":["cargo","test","-p","vapor-tui","--test","session_journey","--test","tui_render"],
+      "sources":["crates/vapor-tui/src/workflow_view.rs","crates/vapor-tui/src/app.rs","crates/vapor-tui/tests/session_journey.rs"]
+    },
+    "review-sessions": {
+      "title": "Inspect a shared Sessions view",
+      "start": "The reader receives only synthetic rows through its scoped view interface.",
+      "steps": [
+        {"action":"Start while the host is offline.","expect":"The reader shows reconnecting and a close command.","image":"reviewed-offline.svg"},
+        {"action":"Receive an authorized row.","expect":"Select is available before saving. Reopen requires a saved row.","image":"reviewed-sessions.svg"},
+        {"action":"Select and save a row in the reader.","expect":"The local reference can reopen the saved revision.","image":"reviewed-saved.svg"},
+        {"action":"Reopen the saved reference.","expect":"The request carries the row and its exact revision. No stale text remains while loading.","image":"reviewed-loading.svg"},
+        {"action":"Receive the saved revision.","expect":"The row returns selected.","image":"reviewed-restored.svg"},
+        {"action":"Lose a page request while reading a longer list.","expect":"A retry message appears alongside the authorized page.","image":"reviewed-retry.svg"},
+        {"action":"Retry and reach the final page.","expect":"Only the previous page is available.","image":"reviewed-last.svg"},
+        {"action":"Withdraw the grant.","expect":"The row disappears and the view reports that it is unavailable.","image":"reviewed-withdrawn.svg"}
+      ],
+      "run":["cargo","test","-p","vapor-tui","--test","session_journey","--test","tui_render"],
+      "sources":["crates/vapor-tui/src/sessions_view.rs","crates/vapor-tui/tests/tui_render.rs"]
+    }
+  }
+}

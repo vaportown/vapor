@@ -1,0 +1,75 @@
+#!/usr/bin/env python3
+# Copyright 2026 XTE Industries LLC
+# SPDX-License-Identifier: FSL-1.1-MIT
+
+"""Package a pull request's Trail pin under a different workflow revision, offline."""
+import hashlib
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tarfile
+import tempfile
+import textwrap
+
+ROOT = Path(__file__).resolve().parents[1]
+WORKFLOW = (ROOT / ".github/workflows/release-build.yml").read_text()
+STEP = WORKFLOW.split("      - name: Package release archive\n", 1)[1].split("\n      - name:", 1)[0]
+COMMAND = textwrap.dedent(STEP.split("        run: |\n", 1)[1])
+TARGET = "x86_64-unknown-linux-gnu"
+TAG = "v0.8.0"
+PREFIX = f"vapor-{TAG}-{TARGET}"
+PAYLOAD = b"fixture helper"
+
+
+def exercise(version, change="", digest=None):
+    with tempfile.TemporaryDirectory(prefix="vapor-package-") as directory:
+        root = Path(directory)
+        scripts = root / "scripts"
+        scripts.mkdir()
+        shutil.copy(ROOT / "scripts/stage-runtime.sh", scripts)
+        stage = (ROOT / "scripts/stage-trail.sh").read_text()
+        stage, count = re.subn(r"(?m)^version=[0-9.]+$", f"version={version}", stage)
+        assert count == 1
+        (scripts / "stage-trail.sh").write_text(stage + "\n" + change + "\n")
+        pinned = digest or hashlib.sha256(PAYLOAD).hexdigest()
+        (scripts / "trail-release.sha256").write_text(f"{pinned}  trail-{TARGET}\n")
+        # Only the download is a stand-in. Run both staging scripts and the workflow's tar command.
+        curl = scripts / "curl"
+        curl.write_text('#!/bin/bash\nprintf %s "fixture helper" > "${!#}"\n')
+        curl.chmod(0o755)
+        build = root / "target" / TARGET / "release"
+        build.mkdir(parents=True)
+        for binary in ("vapor-runtime", "vapor-plugin-host"):
+            (build / binary).write_bytes(binary.encode())
+        for doc in ("LICENSE", "README.md"):
+            (root / doc).write_text(doc)
+        env = dict(PATH=f"{scripts}:{os.defpath}", HOME=directory, GIT_CONFIG_NOSYSTEM="1", TAG=TAG, TARGET=TARGET)
+        subprocess.run(["git", "init", "-q"], cwd=root, env=env, check=True)
+        subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=test@example.invalid",
+                        "commit", "-qm", "fixture", "--allow-empty"], cwd=root, env=env, check=True)
+        result = subprocess.run(["bash", "-eo", "pipefail", "-c", COMMAND], cwd=root, env=env,
+                                capture_output=True, text=True, timeout=15)
+        archive = root / "dist" / (PREFIX + ".tar.gz")
+        if change or digest:
+            assert result.returncode and not archive.exists(), (change, digest)
+            return
+        assert result.returncode == 0, result.stderr
+        with tarfile.open(archive) as package:
+            helper = f"vapor-trail-{version}"
+            expected = ["vapor", "vapord", "vapor-plugin-host", helper, "LICENSE", "README.md", "SOURCE_COMMIT"]
+            assert package.getnames() == [f"{PREFIX}/{name}" for name in expected]
+            daemon = package.getmember(f"{PREFIX}/vapord")
+            assert daemon.islnk() and daemon.linkname == f"{PREFIX}/vapor"
+            assert package.extractfile(f"{PREFIX}/{helper}").read() == PAYLOAD
+
+
+exercise("0.6.4")
+exercise("9.8.7")
+exercise("9.8.7", digest="0" * 64)
+exercise("9.8.7", 'mv "$dest/$name" "$dest/unrelated"')
+exercise("9.8.7", 'cp "$dest/$name" "$dest/vapor-trail-1.0.0"')
+exercise("9.8.7", 'mv "$dest/$name" "$dest/vapor-trail-unversioned"')
+exercise("9.8.7", 'mv "$dest/$name" "$dest/other"; ln -s other "$dest/$name"')
+exercise("9.8.7", 'chmod -x "$dest/$name"')

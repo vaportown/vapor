@@ -76,7 +76,8 @@ impl ModelFamily {
         let mut parts = version
             .split(['.', '-'])
             .map(|p| {
-                if p.is_empty() || !p.bytes().all(|c| c.is_ascii_digit()) {
+                // Invalid or repeated calendar stamps must not outrank a numeric release.
+                if p.is_empty() || p.len() >= 8 || !p.bytes().all(|c| c.is_ascii_digit()) {
                     return None;
                 }
                 p.parse().ok()
@@ -467,7 +468,35 @@ mod tests {
             assert_eq!(ModelFamily::release(id), None);
         }
     }
+    #[test]
+    fn a_broken_snapshot_cannot_win_as_a_minor_or_patch_release() {
+        for id in [
+            "claude-opus-7-20260229",
+            "claude-sonnet-7-3-20261301",
+            "claude-fable-7-0-20260001",
+            "claude-opus-7-20260231-20261201",
+            "gpt-7.1-astra-2026-02-31",
+        ] {
+            assert_eq!(ModelFamily::release(id), None, "{id}");
+        }
+        assert_eq!(
+            ModelFamily::release("claude-opus-7-1-20280229"),
+            ModelFamily::release("claude-opus-7.1-2028-02-29")
+        );
+    }
+
     proptest! {
+        #[test]
+        fn a_snapshot_cannot_outrank_a_newer_version(major in 1u16..1000, minor in 0u16..999, year in 2000u16..9999, month in 1u8..=12, day in 1u8..=28) {
+            let dated = format!("claude-opus-{major}-{minor}-{year:04}{month:02}{day:02}");
+            let iso = format!("claude-opus-{major}.{minor}-{year:04}-{month:02}-{day:02}");
+            let newer = format!("claude-opus-{major}-{}", minor+1);
+            let release = ModelFamily::release(&dated);
+            prop_assert!(release.is_some());
+            prop_assert_eq!(&release, &ModelFamily::release(&iso));
+            prop_assert!(release < ModelFamily::release(&newer));
+        }
+
         #[test]
         fn unrecognized_suffix_cannot_select_an_approved_family(id in "[a-z0-9.-]{0,120}") {
             prop_assert!(ModelFamily::release(&(id + "-mini")).is_none());

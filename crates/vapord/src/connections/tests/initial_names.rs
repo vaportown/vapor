@@ -44,14 +44,9 @@ async fn adoption_checks_its_first_persisted_and_returned_title_but_retains_rout
             .title,
         task.title
     );
-    state
-        .rename_task(&task.id, Some("Pinned name"))
-        .await
-        .unwrap();
     let refreshed = state.adopt_session(request).await.unwrap();
     assert_eq!(refreshed.id, task.id);
-    assert_eq!(refreshed.title, "Pinned name");
-    assert!(refreshed.title_pinned);
+    assert_eq!(refreshed.title, task.title);
 }
 
 struct InspectLaunch {

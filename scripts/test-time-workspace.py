@@ -1,0 +1,364 @@
+#!/usr/bin/env python3
+# Copyright 2026 XTE Industries LLC
+# SPDX-License-Identifier: FSL-1.1-MIT
+
+"""Check coverage and failure propagation in the timed workspace run."""
+
+import importlib.util
+import io
+import json
+import os
+import sys
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+SCRIPT = Path(__file__).with_name("time-workspace.py")
+SPEC = importlib.util.spec_from_file_location("time_workspace", SCRIPT)
+timer = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(timer)
+CARGO = ["cargo", "test", "--workspace", "--exclude", "vapor-client", "--no-fail-fast"]
+FINISHED = {"reason": "build-finished", "success": True}
+
+
+class WorkspaceTiming(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.crates = self.root / "crates"
+        self.target = self.root / "target"
+        self.enterContext(patch.object(timer, "CRATES", self.crates))
+        self.enterContext(patch.object(Path, "cwd", return_value=self.root / "caller"))
+        self.enterContext(patch.dict(os.environ, {"CARGO_HOME": str(self.root / "cargo")}, clear=True))
+        self.targets = [
+            self.artifact("test", "sqlite_alloc", "vapor-store"),
+            self.artifact("lib", "vapor_core", "vapor-core"),
+            self.artifact("test", "dispatch_pbt", "vapor-core"),
+            self.artifact("lib", "vapor_providers", "vapor-providers"),
+            self.artifact("test", "onboarding", "vapor-providers"),
+            self.artifact("lib", "vapor_store", "vapor-store"),
+            self.artifact("lib", "vapor", "vapor"),
+            self.artifact("bin", "vapor", "vapor"),
+            self.artifact("lib", "vapord", "vapord"),
+            self.artifact("test", "daemon_api", "vapord"),
+            self.artifact("test", "e2e_pty_rotation", "vapor"),
+        ]
+
+    def artifact(self, kind, name, package, *, folder=None):
+        manifest = self.crates / package / "Cargo.toml"
+        manifest.parent.mkdir(exist_ok=True, parents=True)
+        manifest.touch()
+        binary = (folder or self.target / "debug" / "deps") / f"{package}-{kind}-{name}"
+        binary.parent.mkdir(exist_ok=True, parents=True)
+        binary.touch(mode=0o700)
+        return {
+            "reason": "compiler-artifact",
+            "manifest_path": str(manifest),
+            "target": {"name": name, "kind": [kind], "test": kind != "example",
+                       "src_path": str(manifest.parent / "src" / (name + ".rs"))},
+            "profile": {"test": True},
+            "executable": str(binary),
+        }
+
+    def metadata(self, targets):
+        packages = {}
+        for r in targets:
+            if not r["profile"]["test"]:
+                continue
+            manifest = r["manifest_path"]
+            name = Path(manifest).parent.name
+            package = packages.setdefault(name, {
+                "name": name, "id": name, "manifest_path": manifest, "targets": [],
+            })
+            package["targets"].append(r["target"])
+        metadata = {"packages": list(packages.values()), "workspace_members": list(packages)}
+        return timer.subprocess.CompletedProcess(["cargo", "metadata"], 0, stdout=json.dumps(metadata))
+
+    def plan(self, targets, cargo=CARGO, *, inventory=None):
+        metadata = self.metadata(targets if inventory is None else inventory)
+        with patch.object(timer.subprocess, "run", return_value=metadata):
+            return timer.plan_suites(cargo, targets, timer.workspace_targets(cargo))
+
+    def test_every_warm_test_runs_once_in_its_crate_and_helpers_never_run(self):
+        # Cargo emits ordinary binaries for integration tests alongside the
+        # same target's unit tests. Different packages can share a test name.
+        helper = dict(self.targets[7], executable=str(self.target / "debug" / "vapor"),
+                      profile={"test": False})
+        Path(helper["executable"]).touch(mode=0o700)
+        app = self.artifact("rlib", "vapor_app_core", "vapor-app-core")
+        app["target"]["kind"].append("staticlib")
+        targets = self.targets + [
+            app, self.artifact("test", "onboarding", "vapor"),
+            self.artifact("example", "qualify", "vapord", folder=self.target / "debug/examples"),
+            self.artifact("bin", "tool", "vapor-store", folder=self.target / "debug/build/store/hash/out"),
+        ]
+        groups, pty = self.plan([helper, *targets])
+        expected = [([r["executable"], "--quiet"], Path(r["manifest_path"]).parent) for r in targets]
+        self.assertCountEqual([(cmd, cwd) for cmd, cwd, _ in [*groups, pty]], expected)
+        self.assertEqual(pty[0], [self.targets[-1]["executable"], "--quiet"])
+        self.assertTrue(all(label for _, _, label in [*groups, pty]))
+
+    def test_two_workers_drain_the_queue_before_the_pty_even_on_failure(self):
+        active = set()
+        started = []
+        finished = []
+        lock = threading.Lock()
+        start = threading.Barrier(2, timeout=5)
+        pty = self.targets[-1]["executable"]
+        failed = self.targets[1]["executable"]
+
+        def invoke(command, **kwargs):
+            with lock:
+                binary = command[0]
+                if binary == pty:
+                    self.assertFalse(active)
+                    self.assertEqual(len(finished), len(self.targets) - 1)
+                active.add(binary)
+                started.append(binary)
+                self.assertLessEqual(len(active), 2)
+                first = not finished
+            if first:
+                start.wait()
+            with lock:
+                active.remove(binary)
+                finished.append(binary)
+            return (int(binary in [failed, pty]), [])
+
+        with patch.object(timer, "run", invoke):
+            results = timer.run_suites(*self.plan(self.targets))
+        longest = [
+            r["executable"] for r in self.targets
+            if r["target"]["kind"] == ["lib"] and r["target"]["name"] in ("vapor_store", "vapord")
+        ]
+        self.assertCountEqual(started[:2], longest)
+        self.assertCountEqual(finished, [t["executable"] for t in self.targets])
+        self.assertEqual(sum(code for code, _ in results), 2)
+        self.assertEqual(finished[-1], pty)
+
+    def assert_cargo_only(self, targets, cargo=CARGO, *, inventory=None):
+        groups, pty = self.plan(targets, cargo, inventory=inventory)
+        commands = [cmd for cmd, _, _ in [*groups, pty]]
+        self.assertEqual(commands[-1], cargo + ["--test", timer.PTY, "--", "--quiet"])
+        declared = targets if inventory is None else inventory
+        names = sorted({r["target"]["name"] for r in declared if r["target"]["kind"] == ["test"]} - {timer.PTY})
+        selectors = [arg for name in names for arg in ("--test", name)]
+        self.assertCountEqual(commands[:-1], [
+            cargo + ["--lib", "--bins", "--examples", "--benches", "--", "--quiet"],
+            cargo + selectors + ["--", "--quiet"],
+        ])
+
+    def test_ambiguous_missing_or_unsupported_artifacts_keep_all_suites_with_cargo(self):
+        pty = self.targets[-1]
+        for replacement in [
+            [], [pty, pty], [dict(pty, profile={"test": False})],
+            [dict(pty, executable=None)], [self.artifact("test", timer.PTY, "other")],
+        ]:
+            with self.subTest(pty=replacement):
+                self.assert_cargo_only(self.targets[:-1] + replacement)
+        for extra in [
+            self.targets[2],
+            dict(self.targets[1], executable=None),
+            dict(self.artifact("bin", "orphan", "vapord"), profile={"test": False}),
+            self.artifact("bench", "extra", "vapor-store"),
+            self.artifact("unknown", "tool", "other"),
+        ]:
+            with self.subTest(extra=extra):
+                self.assert_cargo_only([*self.targets, extra])
+        Path(self.targets[1]["executable"]).unlink()
+        self.assert_cargo_only(self.targets)
+
+    def test_a_helper_cannot_double_as_a_test_or_disappear(self):
+        unit = self.targets[7]
+        path = self.target / "debug" / "vapor"
+        alias = path.with_name("alias")
+        alias.symlink_to(unit["executable"])
+        linked = path.with_name("linked")
+        linked.hardlink_to(unit["executable"])
+        for binary in [unit["executable"], str(alias), str(linked), str(path), None]:
+            helper = dict(unit, executable=binary, profile={"test": False})
+            for ordered in [[helper, *self.targets], [*self.targets, helper]]:
+                with self.subTest(binary=binary, helper_first=ordered[0] is helper):
+                    self.assert_cargo_only(ordered)
+
+    def test_dynamic_rust_libraries_use_the_cargo_environment(self):
+        for key in ["RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS"]:
+            with self.subTest(key=key), patch.dict(os.environ, {key: "-Cprefer-dynamic"}):
+                self.assert_cargo_only(self.targets)
+
+    def test_a_missing_warm_library_cannot_drop_the_package(self):
+        for package in ["vapor-core", "vapor-store", "vapor-providers"]:
+            with self.subTest(package=package):
+                self.assert_cargo_only([
+                    r for r in self.targets if r["target"]["kind"] != ["lib"]
+                    or Path(r["manifest_path"]).parent.name != package
+                ], inventory=self.targets)
+
+    def test_missing_artifact_records_cannot_remove_a_target_from_the_timed_run(self):
+        inventory = self.targets + [
+            self.artifact("lib", "vapor_tui", "vapor-tui"),
+            self.artifact("test", "native_helper", "vapord"),
+            self.artifact("example", "qualify_session_reader", "vapord"),
+            self.artifact("test", "onboarding", "vapor"),
+        ]
+        for missing in inventory:
+            with self.subTest(name=missing["target"]["name"]):
+                report = [r for r in inventory if r is not missing]
+                self.assert_cargo_only(report, inventory=inventory)
+
+    def test_incomplete_metadata_cannot_drop_an_observed_integration(self):
+        for name in ["daemon_api", timer.PTY]:
+            with self.subTest(name=name):
+                inventory = [r for r in self.targets if r["target"]["name"] != name]
+                with self.assertRaisesRegex(ValueError, "inventory"):
+                    self.plan(self.targets, inventory=inventory)
+
+    def test_metadata_must_describe_every_workspace_member(self):
+        metadata = self.metadata(self.targets)
+        reply = json.loads(metadata.stdout)
+        reply["packages"] = [p for p in reply["packages"] if p["name"] != "vapord"]
+        metadata.stdout = json.dumps(reply)
+        with patch.object(timer.subprocess, "run", return_value=metadata):
+            with self.assertRaisesRegex(ValueError, "inventory"):
+                timer.workspace_targets(CARGO)
+
+    def test_an_alias_for_the_workspace_matches_the_canonical_inventory(self):
+        alias = self.root / "link"
+        alias.symlink_to(self.crates, target_is_directory=True)
+        records = []
+        for item in self.targets:
+            def alternate(path):
+                return str(alias / Path(path).relative_to(self.crates))
+            record = dict(item, manifest_path=alternate(item["manifest_path"]),
+                          target=dict(item["target"], src_path=alternate(item["target"]["src_path"])))
+            records.append(record)
+        groups, pty = self.plan(records, inventory=self.targets)
+        self.assertCountEqual([cmd[0] for cmd, _, _ in [*groups, pty]],
+                              [r["executable"] for r in self.targets])
+
+    def test_every_test_runs_in_the_ci_target_directory(self):
+        custom = self.root / "ci-output"
+        for record in self.targets:
+            binary = Path(record["executable"])
+            parent = custom / "debug/build" / binary.stem / "hash/out"
+            parent.mkdir(parents=True)
+            record["executable"] = str(binary.rename(parent / binary.name))
+        with patch.dict(os.environ, {"CARGO_TARGET_DIR": str(custom)}):
+            groups, pty = self.plan(self.targets)
+        self.assertCountEqual([cmd[0] for cmd, _, _ in [*groups, pty]],
+                              [r["executable"] for r in self.targets])
+
+    def test_a_configured_runner_stays_with_cargo_without_reading_its_configuration(self):
+        for root in [self.root / ".cargo", self.root / "caller" / ".cargo", self.root / "cargo"]:
+            root.mkdir(parents=True, exist_ok=True)
+            for name in ["config", "config.toml"]:
+                with self.subTest(root=root.name, file=name):
+                    config = root / name
+                    config.write_text('[target.example]\nrunner = "test-runner"\n')
+                    with patch.object(Path, "open", side_effect=AssertionError("read a local configuration")):
+                        self.assert_cargo_only(self.targets)
+                    config.unlink()
+
+    def test_exclusions_and_build_scripts_do_not_turn_into_test_suites(self):
+        inventory = self.targets + [
+            self.artifact("test", "peers", "vapor-view-peers"),
+            self.artifact("lib", "client", "vapor-client"),
+            self.artifact("custom-build", "build-script-build", "vapor-core"),
+        ]
+        groups, pty = self.plan(self.targets, CARGO + ["--exclude=vapor-view-peers"], inventory=inventory)
+        self.assertCountEqual([cmd[0] for cmd, _, _ in [*groups, pty]],
+                              [r["executable"] for r in self.targets])
+
+    def test_metadata_happens_before_timing_and_a_lookup_failure_cannot_publish(self):
+        report, result = self.root / "artifacts", self.root / "ms"
+        report.write_text("".join(json.dumps(r) + "\n" for r in [*self.targets, FINISHED]))
+        argv = [str(SCRIPT), str(result), str(report), *CARGO[:-1]]
+        with patch.object(sys, "argv", argv), patch.object(timer, "time") as clock, \
+                patch.object(timer.subprocess, "run") as metadata, patch.object(timer, "run_suites") as run:
+            metadata.return_value = timer.subprocess.CompletedProcess([], 1, stderr="private fixture")
+            with self.assertRaisesRegex(ValueError, "Cargo could not list"):
+                timer.main()
+            clock.monotonic.assert_not_called()
+            run.assert_not_called()
+            self.assertFalse(result.exists())
+            self.assertEqual(metadata.call_args.kwargs["stderr"], timer.subprocess.DEVNULL)
+            self.assertIn("--no-deps", metadata.call_args.args[0])
+            self.assertIn("--frozen", metadata.call_args.args[0])
+
+            def inventory(*args, **kwargs):
+                clock.monotonic.assert_not_called()
+                return self.metadata(self.targets)
+
+            metadata.side_effect = inventory
+            clock.monotonic.side_effect = [40.0, 42.5]
+            run.return_value = [(0, [])]
+            with patch.object(sys, "stdout"):
+                self.assertEqual(timer.main(), 0)
+        self.assertEqual(result.read_text(), "2500")
+
+    def test_a_spawn_error_does_not_print_cargo_configuration(self):
+        cargo = CARGO + ["--config", "private-fixture-setting"]
+        plan = self.plan(self.targets, cargo)
+        with patch.object(timer, "run", side_effect=OSError("could not start")), \
+                patch.object(sys, "stderr", io.StringIO()) as errors:
+            result = timer.run_suites(*plan)
+        self.assertTrue(all(code for code, _ in result))
+        self.assertNotIn("private-fixture-setting", errors.getvalue())
+
+    def test_a_spawn_error_does_not_skip_later_tests(self):
+        calls = []
+
+        def invoke(command, **kwargs):
+            calls.append(command[0])
+            if command[0] == self.targets[1]["executable"]:
+                raise OSError("fixture did not start")
+            return 0, []
+
+        with patch.object(timer, "run", invoke), patch("sys.stderr"):
+            results = timer.run_suites(*self.plan(self.targets))
+        self.assertCountEqual(calls, [t["executable"] for t in self.targets])
+        self.assertEqual(calls[-1], self.targets[-1]["executable"])
+        self.assertEqual(sum(code != 0 for code, _ in results), 1)
+
+    def test_runners_and_cross_targets_stay_with_cargo(self):
+        for key in ["CARGO_BUILD_TARGET", "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER"]:
+            with self.subTest(key=key), patch.dict(os.environ, {key: "configured"}):
+                self.assert_cargo_only(self.targets)
+        with patch.dict(os.environ, {"HOST": "native", "TARGET": "other"}):
+            self.assert_cargo_only(self.targets)
+        self.assert_cargo_only(self.targets, CARGO + ["--target", "other"])
+        self.assert_cargo_only(self.targets, CARGO + ["--config=fixture"])
+        cross = self.artifact("test", "cross", "vapor-core", folder=self.target / "other/debug/deps")
+        self.assert_cargo_only([*self.targets, cross])
+
+    def test_a_failed_child_cannot_publish_a_workspace_time(self):
+        report = self.root / "artifacts"
+        result = self.root / "ms"
+        report.write_text("".join(json.dumps(r) + "\n" for r in [*self.targets, FINISHED]))
+        argv = [str(SCRIPT), str(result), str(report), *CARGO[:-1]]
+        with patch.object(sys, "argv", argv), patch.object(sys, "stdout"), \
+                patch.object(timer.subprocess, "run", return_value=self.metadata(self.targets)), \
+                patch.object(timer, "run_suites", return_value=[(1, []), (0, [])]) as run:
+            self.assertEqual(timer.main(), 1)
+        run.assert_called_once_with(*self.plan(self.targets))
+        self.assertFalse(result.exists())
+
+    def test_only_a_complete_successful_build_can_start_the_timer(self):
+        def read(records):
+            return timer.read_targets(map(json.dumps, records))
+
+        self.assertEqual(read([*self.targets, FINISHED]), self.targets)
+        helper = dict(self.targets[7], executable=None, profile={"test": False})
+        self.assert_cargo_only(read([helper, *self.targets, FINISHED]))
+        for records in [
+            [], [FINISHED], self.targets, [*self.targets, dict(FINISHED, success=False)],
+            [*self.targets, FINISHED, self.targets[0]],
+        ]:
+            with self.assertRaises(ValueError):
+                read(records)
+
+
+if __name__ == "__main__":
+    unittest.main()

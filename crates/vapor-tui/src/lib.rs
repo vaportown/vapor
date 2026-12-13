@@ -7,17 +7,21 @@ pub mod app;
 pub(crate) mod canvas;
 pub mod compose;
 mod dictation;
+mod document;
 mod external_editor;
 mod forum_panel;
 mod forum_thread;
 pub mod graphics;
+mod keep_awake;
 mod pointer;
+mod session_detail;
 pub mod sessions_view;
 pub mod surface_feed;
 pub mod ui;
 pub mod voice;
 pub mod workflow_view;
 mod workspace;
+mod wrapped;
 
 use std::io::{self, Stdout, Write};
 use std::time::{Duration, Instant};
@@ -244,6 +248,12 @@ where
         config.rex_summary,
         config.daemon_label,
     );
+    let keep_awake = keep_awake::Controller::start();
+    state.keep_awake = vapor_os::keep_awake::TERMINAL_CONTROL.then_some(if keep_awake.is_some() {
+        keep_awake::Status::Applying
+    } else {
+        keep_awake::Status::WorkerUnavailable
+    });
     state.voice.no_color = std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty());
     let term = std::env::var("TERM").unwrap_or_default();
     let raw_program = std::env::var("TERM_PROGRAM").unwrap_or_default();
@@ -259,13 +269,20 @@ where
     on_tick_or_action(None, &mut state);
     state.workspace = vapor_app_core::WorkspaceTab::Sessions;
     let mut last_refresh = Instant::now();
+    let animate = (std::env::var_os("NO_COLOR").is_none()
+        && std::env::var_os("VAPOR_REDUCE_MOTION").is_none())
+    .then(Instant::now);
     let mut kitty_overlay = None;
     let mut previous_link = None;
 
     while !state.should_quit && signals.received().is_none() {
         // Time the loop spends on other work is not time a held key could have repeated.
         let busy = Instant::now();
+        if let Some(controller) = &keep_awake {
+            controller.refresh(&mut state);
+        }
         apply_updates(&mut state);
+        state.summary_phase = animate.map(|start| (start.elapsed().as_millis() / 250) as usize);
         state.voice_stall(busy.elapsed());
         if std::mem::take(&mut state.external_editor_requested)
             && state.editor == vapor_app_core::InputMode::Composer
@@ -321,19 +338,9 @@ where
             on_tick_or_action(None, &mut state);
             let size = terminal.size()?;
             let area = ratatui::layout::Rect::new(0, 0, size.width, size.height);
-            let mut ids = workspace::visible_rows(&state, area)
-                .into_iter()
-                .take(128)
-                .map(|(_, _, r)| r.task.id.clone())
-                .collect::<Vec<_>>();
             if state.workspace == vapor_app_core::WorkspaceTab::Sessions {
-                if let Some(selected) = state.selected_task()
-                    && !ids.contains(&selected.id)
-                {
-                    ids.truncate(127);
-                    ids.push(selected.id.clone());
-                }
-                on_tick_or_action(Some(TuiAction::LoadVisuals(ids)), &mut state);
+                let visible = state.visible_sessions(area);
+                on_tick_or_action(Some(TuiAction::LoadVisuals(visible)), &mut state);
             }
             if state.workspace == vapor_app_core::WorkspaceTab::Missions {
                 on_tick_or_action(Some(TuiAction::LoadMissions), &mut state);

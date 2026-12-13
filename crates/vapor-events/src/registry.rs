@@ -255,6 +255,12 @@ pub const FAMILIES: &[Family] = &[
         ],
     },
     Family {
+        name: "approval.launch",
+        guarantee: Guarantee::Observed,
+        producer: "The enrolled wrapper observing its active PTY",
+        types: &[live(fact("approval.launch.observed"))],
+    },
+    Family {
         name: "notification",
         guarantee: Guarantee::Atomic,
         producer: "The notification store",
@@ -406,6 +412,9 @@ pub const EVENTS_FEATURE: &str = "events";
 /// The feature a daemon lists in `GET /v2/meta` when it takes the wrapper's
 /// lifecycle reports on `POST /v2/events/reports`.
 pub const REPORTS_FEATURE: &str = "reports";
+
+/// The local session approval level that accepts launch-choice receipts.
+pub const LAUNCH_CHOICE_LEVEL: &str = "launch-choice-v1";
 
 /// One entry of the feature list: a name with optional levels.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]

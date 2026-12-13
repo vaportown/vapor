@@ -12,7 +12,10 @@ pub mod bindings;
 #[cfg(feature = "plugins")]
 pub mod builtin_plugins;
 pub mod ffi;
+#[cfg(feature = "plugins")]
+pub mod forum_page;
 pub mod icons;
+pub mod markdown;
 #[cfg(feature = "native-session")]
 pub mod network_session;
 pub mod sessions_table;
@@ -369,15 +372,19 @@ impl AppCoreStore {
         focused_thread_id: Option<&str>,
     ) -> Result<(ForumSnapshot, ViewNode, u64), String> {
         let snap = self.db.forum_snapshot(project)?;
-        let mut state_val = serde_json::to_value(&snap).map_err(|e| e.to_string())?;
-        if let Some(tid) = focused_thread_id {
-            state_val["focused_thread_id"] = Value::String(tid.to_string());
-        }
+        let snapshot_state = forum_page::index_state(&snap);
+        let focused = if let Some(thread) = focused_thread_id {
+            Some(forum_page::thread_state(&self.db, project, thread, None)?)
+        } else {
+            None
+        };
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let badge = guard
             .ts_engine
-            .evaluate_badge_count("@vapor/forum", &state_val)?;
-        let node = guard.ts_engine.evaluate_page("forum", &state_val)?;
+            .evaluate_badge_count("@vapor/forum", &snapshot_state)?;
+        let node = guard
+            .ts_engine
+            .evaluate_page("forum", focused.as_ref().unwrap_or(&snapshot_state))?;
         Ok((snap, node, badge))
     }
 }
@@ -417,7 +424,6 @@ mod tests {
             model: None,
             attention: None,
             origin: TaskOrigin::Dispatch,
-            title_pinned: false,
             facets: BTreeMap::new(),
         }
     }
@@ -549,11 +555,34 @@ mod tests {
             )
             .unwrap();
 
+        let claim = vapor_proto::forum_claim::ClaimCommand {
+            project: "vapor".into(),
+            work_item_id: format!("claim.{}.review", core.store().device_id()),
+            request_id: "first".into(),
+            expected_fence: 0,
+            operation: vapor_proto::forum_claim::ClaimOperation::Claim {
+                title: "Review import support".into(),
+                advisory_paths: vec![],
+                depends_on: vec![],
+                lease_secs: 60,
+            },
+        };
+        core.store()
+            .person_forum_claim("test-dev", &claim, || 200)
+            .unwrap();
         let (_snap, page_node, badge) = core.present_forum_page("vapor", None).unwrap();
         assert_eq!(badge, 1);
         match page_node {
             ViewNode::SectionList { sections } => {
-                assert_eq!(sections.len(), 4);
+                assert_eq!(sections.len(), 5);
+                assert_eq!(sections[2].id, "fenced_tasks");
+                assert!(sections[2].items.is_empty());
+                assert_eq!(sections[3].id, "expired_claims");
+                assert_eq!(sections[3].items[0].badge.as_deref(), Some("EXPIRED"));
+                assert_eq!(
+                    sections[3].items[0].subtitle.as_deref(),
+                    Some("person · fence 1 · due 1970-01-01 00:04:20 UTC")
+                );
                 assert_eq!(sections[0].items.len(), 1);
                 assert_eq!(sections[1].items[0].badge.as_deref(), Some("NEEDS OWNER"));
             }
@@ -562,6 +591,25 @@ mod tests {
 
         let (_, thread_node, _) = core.present_forum_page("vapor", Some(&thr.id)).unwrap();
         assert!(matches!(thread_node, ViewNode::ThreadView { .. }));
+    }
+
+    #[cfg(feature = "plugins")]
+    #[test]
+    fn long_forum_thread_opens_in_a_bounded_page() {
+        let core = AppCoreStore::new_in_memory("fixture").unwrap();
+        let body = "The project review reports a measured observation. ".repeat(67);
+        let (thread, _) = core
+            .store()
+            .forum_post("lab", None, "Reviews", "Reviewer", &body, 1)
+            .unwrap();
+        for time in 2..=52 {
+            core.store()
+                .forum_post("lab", Some(&thread.id), "", "Reviewer", &body, time)
+                .unwrap();
+        }
+        let (_, page, _) = core.present_forum_page("lab", Some(&thread.id)).unwrap();
+        assert!(matches!(&page, ViewNode::ThreadView { posts, .. } if !posts.is_empty()));
+        assert!(serde_json::to_vec(&page).unwrap().len() <= 128 * 1024);
     }
 
     #[cfg(feature = "plugins")]
@@ -626,6 +674,34 @@ mod tests {
             0x02, 0x07, 0x01, 0x01, b'w', 0x01, b'f', 0x00, 0x00, // 1 import -> forbidden!
         ];
         assert!(WasmComputeInstance::instantiate(&wasm_with_import).is_err());
+    }
+
+    #[test]
+    fn navigation_refresh_selects_one_session_even_if_hosts_reuse_an_id() {
+        let mut a = mk_task("same", "First", TaskState::Working, 110);
+        let mut b = mk_task("same", "Second", TaskState::Working, 100);
+        a.host_id = Some(vapor_proto::HostId("studio".into()));
+        b.host_id = Some(vapor_proto::HostId("laptop".into()));
+        let mut browser = SessionBrowser::new();
+        let initial = browser.present(&[a.clone(), b.clone()], ViewportClass::Compact);
+        assert_eq!(
+            initial.sections[0]
+                .rows
+                .iter()
+                .filter(|r| r.selected)
+                .count(),
+            1
+        );
+        assert!(initial.sections[0].rows[0].selected);
+        browser.move_in_view(&initial, 1);
+        let moved = browser.present(&[a.clone(), b.clone()], ViewportClass::Compact);
+        assert!(!moved.sections[0].rows[0].selected);
+        assert!(moved.sections[0].rows[1].selected);
+        b.updated_at_secs = 120;
+        let refreshed = browser.present(&[a, b.clone()], ViewportClass::Compact);
+        assert!(refreshed.sections[0].rows[0].selected);
+        assert_eq!(refreshed.sections[0].rows[0].task, b);
+        assert!(!refreshed.sections[0].rows[1].selected);
     }
 
     #[test]

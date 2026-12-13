@@ -5,6 +5,7 @@ mod initial_names;
 
 use super::*;
 use axum::body::Body;
+use std::sync::OnceLock;
 use tower::ServiceExt as _;
 use vapor_core::RoutingPolicy;
 
@@ -17,17 +18,57 @@ fn b64(text: &str) -> String {
         .to_string()
 }
 
+struct TestDaemon {
+    state: DaemonState,
+    local: OnceLock<axum::Router>,
+}
+
+impl TestDaemon {
+    fn new(state: DaemonState) -> Self {
+        Self {
+            state,
+            local: OnceLock::new(),
+        }
+    }
+
+    fn with_plugins(self, plugins: crate::plugins::PluginRegistry) -> Self {
+        Self::new(self.state.with_plugins(plugins))
+    }
+
+    fn with_home_dir(self, home: std::path::PathBuf) -> Self {
+        Self::new(self.state.with_home_dir(home))
+    }
+
+    fn with_rex_client(self, rex: Arc<dyn crate::rex_client::RexClient>) -> Self {
+        Self::new(self.state.with_rex_client(rex))
+    }
+
+    fn router(&self) -> axum::Router {
+        // Only the fixture owns the router. Handlers hold the daemon state alone.
+        self.local
+            .get_or_init(|| crate::http::router(self.state.clone()))
+            .clone()
+    }
+}
+
+impl std::ops::Deref for TestDaemon {
+    type Target = DaemonState;
+    fn deref(&self) -> &DaemonState {
+        &self.state
+    }
+}
+
 /// A daemon with its store in memory and its local token set in memory: no test here
 /// reaches a file of a real install or a platform secret store.
-fn daemon(on: bool) -> DaemonState {
+fn daemon(on: bool) -> TestDaemon {
     let state = DaemonState::new(RoutingPolicy::default(), None, None);
     state.set_local_token("t".into());
     state.set_connections(on);
-    state
+    TestDaemon::new(state)
 }
 
 async fn call(
-    state: &DaemonState,
+    state: &TestDaemon,
     method: &str,
     path: &str,
     token: Option<&str>,
@@ -45,7 +86,8 @@ async fn call(
     } else {
         Body::from(body.to_string())
     };
-    let res = crate::http::router(state.clone())
+    let res = state
+        .router()
         .oneshot(req.body(body).unwrap())
         .await
         .unwrap();
@@ -68,7 +110,7 @@ async fn call(
     )
 }
 
-async fn person(state: &DaemonState, path: &str, body: Value) -> (StatusCode, Value) {
+async fn person(state: &TestDaemon, path: &str, body: Value) -> (StatusCode, Value) {
     call(state, "POST", path, Some("t"), body).await
 }
 
@@ -180,10 +222,7 @@ async fn a_local_redaction_batch_hides_a_registered_value_and_never_reads_the_re
             json!({"texts":[format!("before {VALUE} after"),"ordinary text"]}).to_string(),
         ))
         .unwrap();
-    let response = crate::http::router(state.clone())
-        .oneshot(request)
-        .await
-        .unwrap();
+    let response = state.router().oneshot(request).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     let bytes = axum::body::to_bytes(response.into_body(), MAX_BODY)
         .await
@@ -232,7 +271,8 @@ async fn with_the_switch_off_nothing_is_opened_read_or_written() {
     assert_eq!(tables(&state), before, "no table was created");
     assert!(!before.iter().any(|t| t == "connections"));
     // The meta route does not list the switch.
-    let res = crate::http::router(state.clone())
+    let res = state
+        .router()
         .oneshot(
             axum::http::Request::get("/v2/meta")
                 .body(Body::empty())
@@ -273,6 +313,32 @@ fn store_open_retries_after_contention_and_shares_the_success() {
     assert_eq!(state.connection_store_opened(), 1);
 }
 
+#[tokio::test]
+async fn the_local_router_lives_for_one_test_daemon() {
+    let on = daemon(true);
+    let off = daemon(false);
+    let lifetime = Arc::downgrade(on.plugins());
+    let (status, memory) = call(&on, "GET", "status", None, Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(memory["backend"], "memory");
+    assert!(
+        on.local.get().is_some(),
+        "first request did not retain its router"
+    );
+    assert!(off.local.get().is_none());
+    assert_eq!(
+        call(&off, "GET", "status", None, Value::Null).await.0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(off.connection_store_opened(), 0);
+    drop(on);
+    assert!(
+        lifetime.upgrade().is_none(),
+        "router retained the test daemon"
+    );
+}
+
+// spec[verify connection.test.no-real-store]
 #[tokio::test]
 async fn a_test_build_uses_the_memory_store() {
     const _: () = assert!(
@@ -490,10 +556,7 @@ async fn bodies_that_could_echo_a_value_are_refused_generically() {
         .header("authorization", "Bearer t")
         .body(Body::from(raw))
         .unwrap();
-    let res = crate::http::router(state.clone())
-        .oneshot(req)
-        .await
-        .unwrap();
+    let res = state.router().oneshot(req).await.unwrap();
     assert_eq!(res.status(), StatusCode::BAD_REQUEST);
     let bytes = axum::body::to_bytes(res.into_body(), 1 << 20)
         .await
@@ -540,6 +603,7 @@ async fn no_value_reaches_a_file_the_daemon_writes() {
     );
     state.set_local_token("t".into());
     state.set_connections(true);
+    let state = TestDaemon::new(state);
     person(&state, "add", add_body("forge")).await;
     person(
         &state,
@@ -583,7 +647,7 @@ async fn no_value_reaches_a_file_the_daemon_writes() {
 
 /// A daemon whose store is `store`, as a restarted daemon finds it.
 fn restarted(store: Arc<dyn SecretStore>) -> DaemonState {
-    let state = daemon(true);
+    let state = daemon(true).state;
     *state.connection_notes().store.lock().unwrap() = Some(store);
     state
 }
@@ -621,7 +685,7 @@ async fn wrong_values_are_counted_and_checks_wait_even_after_a_restart() {
         answer["error"].as_str().unwrap().contains("1 minute"),
         "{answer}"
     );
-    let again = restarted(store.clone());
+    let again = TestDaemon::new(restarted(store.clone()));
     assert_eq!(
         person(&again, "edit", right.clone()).await.0,
         StatusCode::TOO_MANY_REQUESTS
@@ -698,10 +762,10 @@ async fn a_rotation_keeps_one_live_identity_across_every_store_interruption() {
         };
         let lock = Lockout::key(old_id);
         store.put(&lock, &count.to_item().unwrap()).unwrap();
-        let interrupted = restarted(Arc::new(StopAfterWrites {
+        let interrupted = TestDaemon::new(restarted(Arc::new(StopAfterWrites {
             inner: store.clone(),
             remaining: allowed.into(),
-        }));
+        })));
         let _ = person(
             &interrupted,
             "rotate",
@@ -710,14 +774,14 @@ async fn a_rotation_keeps_one_live_identity_across_every_store_interruption() {
         .await;
 
         // Lose the first restart during its replay as well.
-        let partial = restarted(Arc::new(StopAfterWrites {
+        let partial = TestDaemon::new(restarted(Arc::new(StopAfterWrites {
             inner: store.clone(),
             remaining: 1.into(),
-        }));
+        })));
         let _ = person(&partial, "show", json!({"name":"forge"})).await;
         let mut first_id = None;
         for _ in 0..2 {
-            let again = restarted(store.clone());
+            let again = TestDaemon::new(restarted(store.clone()));
             let (status, shown) = person(&again, "show", json!({"name":"forge"})).await;
             assert_eq!(status, StatusCode::OK, "after {allowed} writes: {shown}");
             let id = shown["id"].as_str().unwrap();
@@ -949,12 +1013,23 @@ async fn a_request_from_inside_a_running_session_is_refused() {
         ))
         .body(Body::from(add_body("forge").to_string()))
         .unwrap();
-    let res = crate::http::router(state.clone())
-        .oneshot(req)
-        .await
-        .unwrap();
+    let res = state.router().oneshot(req).await.unwrap();
     assert_eq!(res.status(), StatusCode::FORBIDDEN);
     assert!(store_of(&state).keys().unwrap().is_empty());
+    // Possession of the synthetic person credential cannot authorize a wrapped
+    // process, or an unidentified peer while a wrapper is running.
+    for peer in [Peer::Process(std::process::id()), Peer::Unknown] {
+        let summaries = axum::http::Request::post("/v1/history/session-summaries")
+            .header("content-type", "application/json")
+            .header("authorization", "Bearer t")
+            .extension(axum::extract::ConnectInfo(peer))
+            .body(Body::from(
+                json!({"host_id":state.host_id().0,"tasks":[{"task_id":"focus","session_id":"wrapper-1"}]}).to_string(),
+            ))
+            .unwrap();
+        let result = state.router().oneshot(summaries).await.unwrap();
+        assert_eq!(result.status(), StatusCode::FORBIDDEN);
+    }
     let model_request = axum::http::Request::post("/v2/dispatch")
         .header("content-type", "application/json")
         .header("authorization", "Bearer t")
@@ -966,7 +1041,8 @@ async fn a_request_from_inside_a_running_session_is_refused() {
         ))
         .unwrap();
     assert_eq!(
-        crate::http::router(state.clone())
+        state
+            .router()
             .oneshot(model_request)
             .await
             .unwrap()
@@ -981,10 +1057,7 @@ async fn a_request_from_inside_a_running_session_is_refused() {
         ))
         .body(Body::from(json!({"texts":["ordinary"]}).to_string()))
         .unwrap();
-    let res = crate::http::router(state.clone())
-        .oneshot(request)
-        .await
-        .unwrap();
+    let res = state.router().oneshot(request).await.unwrap();
     assert_eq!(
         res.status(),
         StatusCode::FORBIDDEN,
@@ -1036,7 +1109,7 @@ async fn registered_values_are_scrubbed_in_each_supported_text_representation() 
     use base64::Engine as _;
     use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
     let state = daemon(true);
-    let app = crate::http::router(state.clone());
+    let app = state.router();
     let raw = "fixture/År⛵️🌊?=/%\\\"!";
     let mut registration = add_body("forge");
     registration["value_b64"] = json!(b64(raw));
@@ -1099,7 +1172,7 @@ async fn registered_values_are_scrubbed_in_each_supported_text_representation() 
 #[tokio::test]
 async fn redaction_reloads_after_changes_preserves_ordinary_text_and_limits_each_caller() {
     let state = daemon(true);
-    let app = crate::http::router(state.clone());
+    let app = state.router();
     let texts = vec![
         VALUE.to_owned(),
         NEW_VALUE.to_owned(),
@@ -1146,9 +1219,7 @@ async fn redaction_reloads_after_changes_preserves_ordinary_text_and_limits_each
     assert_eq!(redact_batch(&app, &plain, &other).await.0, StatusCode::OK);
     let off = daemon(false);
     assert_eq!(
-        redact_batch(&crate::http::router(off.clone()), &plain, "t")
-            .await
-            .0,
+        redact_batch(&off.router(), &plain, "t").await.0,
         StatusCode::NOT_FOUND
     );
     assert_eq!(off.connection_store_opened(), 0);
@@ -1212,7 +1283,7 @@ async fn redaction_refuses_remote_sources_and_invalid_batches_before_loading_val
 #[tokio::test]
 async fn redaction_merges_shared_bytes_and_refuses_labels_containing_a_registered_value() {
     let state = daemon(true);
-    let app = crate::http::router(state.clone());
+    let app = state.router();
     let add = |name, value: &str| {
         let mut body = add_body(name);
         body["value_b64"] = json!(b64(value));
@@ -1255,7 +1326,7 @@ async fn redaction_pauses_and_preserves_a_restored_item_with_an_unreadable_forma
         ("value_b64", json!(b64("short"))),
     ] {
         let state = daemon(true);
-        let app = crate::http::router(state.clone());
+        let app = state.router();
         assert!(
             person(&state, "add", add_body("forge"))
                 .await
@@ -1294,8 +1365,8 @@ async fn redaction_pauses_and_preserves_a_restored_item_with_an_unreadable_forma
     }
 }
 
-#[tokio::test]
-async fn registered_values_stay_out_of_pinned_and_automatic_session_names() {
+#[tokio::test(start_paused = true)]
+async fn registered_values_stay_out_of_automatic_session_names() {
     let state = daemon(true).with_plugins(crate::plugins::PluginRegistry::default());
     assert!(
         person(&state, "add", add_body("forge"))
@@ -1304,46 +1375,31 @@ async fn registered_values_stay_out_of_pinned_and_automatic_session_names() {
             .is_success()
     );
     let task: vapor_proto::TaskRecord = serde_json::from_value(json!({
-        "id":"t-naming","prompt":"","title":"Initial","provider":"codex",
+        "id":"t-naming","session_id":"pane","prompt":"","title":"Initial","provider":"codex",
         "cwd":format!("/fixture/{VALUE}"),"project":"synthetic","rex_session":"",
         "state":"working","headline":"","created_at_secs":1,"updated_at_secs":1,
         "origin":"terminal","facets":{"session-art":{"source":"fixture"}}
     }))
     .unwrap();
     state.hold_tasks().upsert(task);
-    let pinned = state
-        .rename_task("t-naming", Some(&format!("Investigate {VALUE}")))
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(pinned.title, "Investigate [connection forge]");
-    assert!(pinned.title_pinned);
+    state.set_auto_rename_interval_for_test(std::time::Duration::ZERO);
     let (first, rest) = VALUE.split_at(16);
-    let after_tidy = state
-        .rename_task("t-naming", Some(&format!("{first}\u{7}{rest}")))
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(after_tidy.title, "[connection forge]");
-    // Never rewrite a facet's key into another key or persist a partially
-    // checked unpin. Removing the ambiguous extension lets the operation retry.
-    let mut ambiguous = pinned.clone();
-    ambiguous
-        .facets
-        .insert(VALUE.to_owned(), json!("name field"));
-    state.hold_tasks().upsert(ambiguous);
-    assert!(state.rename_task("t-naming", None).await.is_err());
-    let still_pinned = state.get_task("t-naming").unwrap();
-    assert!(still_pinned.title_pinned);
-    assert_eq!(still_pinned.title, pinned.title);
-    state.hold_tasks().upsert(pinned);
-    let unpinned = state.rename_task("t-naming", None).await.unwrap().unwrap();
-    assert_eq!(unpinned.title, "[connection forge]");
-    assert!(!unpinned.title_pinned);
+    for (title, expected) in [
+        (
+            format!("Investigate {VALUE}"),
+            "Investigate [connection forge]",
+        ),
+        (format!("{first}\u{7}{rest}"), "[connection forge]"),
+    ] {
+        state.emit_event(vapor_proto::PoolEvent::SessionTitle {
+            session_id: vapor_proto::SessionId("pane".into()),
+            title,
+        });
+        naming_retry::until(|| state.get_task("t-naming").unwrap().title == expected).await;
+    }
     assert_eq!(
-        unpinned.cwd,
-        format!("/fixture/{VALUE}"),
-        "the helper sees a copy"
+        state.get_task("t-naming").unwrap().cwd,
+        format!("/fixture/{VALUE}")
     );
 }
 

@@ -15,8 +15,8 @@
 //! No rule here needs ink: every one is about which rows are where.
 
 use crate::rows::{
-    contains_ci, eq_norm_str, eq_norm_words, hint_eq_clauses, is_blank, is_decorative,
-    is_dialog_hint, is_hint_separator, menu_option, norm_char, split_once_hint_sep,
+    contains_ci, display_width, eq_norm_str, eq_norm_words, hint_eq_clauses, is_blank,
+    is_decorative, is_dialog_hint, is_hint_separator, menu_option, norm_char, split_once_hint_sep,
     split_once_norm, starts_with_ci, strip_box_frame, strip_prefix_ci, strip_prefix_norm,
     strip_prefix_norm_words, strip_suffix_ci, strip_suffix_norm,
 };
@@ -185,8 +185,20 @@ const ACTIVITY_REACH: usize = 12;
 /// Rows a wrapped usage-limit notice can take in a narrow terminal.
 const NOTICE_ROWS: usize = 8;
 
-const EFFORTS: [&str; 9] = [
-    "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "default",
+const EFFORTS: [&str; 13] = [
+    "none",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+    "ultra",
+    "default",
+    "persistent",
+    "auto",
+    "standard",
+    "extended",
 ];
 
 /// `GPT-6.2-Astra high · ~/work`: the model and its effort, then whatever else the status
@@ -219,19 +231,56 @@ fn warning_footer(text: &str) -> bool {
             || hint_eq_clauses(hint, &["warnings", "f2 to view"]))
 }
 
+/// A shortcut hint can follow a model row, or be the only footer. Before
+/// the model, the full row must match known hints. Otherwise a continuation
+/// starting with the same words would lose the rest of the draft.
+fn shortcut_footer(text: &str, after_model: bool) -> bool {
+    let hints = if let Some((hints, _)) = text.split_once('⚠') {
+        if !warning_footer(&text[hints.len()..]) {
+            return false;
+        }
+        hints
+    } else {
+        text
+    };
+    let mut clauses = crate::rows::hint_clauses(hints);
+    let Some(first) = clauses.next() else {
+        return false;
+    };
+    if !eq_norm_words(first, "← for agents") && !eq_norm_words(first, "? for shortcuts") {
+        return false;
+    }
+    after_model
+        || clauses.all(|clause| {
+            [
+                "? for shortcuts",
+                "⌃/ for side",
+                "⌃/ to switch",
+                "⌃c to archive",
+            ]
+            .iter()
+            .any(|hint| eq_norm_words(clause, hint))
+        })
+}
+
 /// A row the client draws under its editor that takes no answer.
-fn status_footer(text: &str) -> bool {
+fn status_footer(text: &str, after_model: bool) -> bool {
     model_footer(text)
         || warning_footer(text)
         || eq_norm_words(text, "tab to queue message")
-        || starts_with_ci(text, "← for agents")
-        || starts_with_ci(text, "? for shortcuts")
-        || contains_ci(text, "context left")
+        || shortcut_footer(text, after_model)
+        || text.split_once('%').is_some_and(|(percent, suffix)| {
+            !percent.is_empty()
+                && percent.bytes().all(|c| c.is_ascii_digit())
+                && eq_norm_words(suffix, "context left")
+        })
 }
 
 /// The editor at the bottom of a Codex screen.
 struct Editor {
     row: usize,
+    /// Last row of draft text, including any intervening blank rows.
+    last_draft: usize,
     /// An empty prompt or the client's placeholder, with only status rows under it.
     empty: bool,
     /// The status rows under it include the model. The loading screen Codex paints before
@@ -251,6 +300,7 @@ fn empty_prompt(prompt: &str) -> bool {
     text.is_empty()
         || eq_norm_words(text, "ask codex to do anything")
         || eq_norm_words(text, "type a message or /command")
+        || eq_norm_words(text, "ask a follow-up question")
 }
 
 /// The editor: the lowest row that opens with the prompt mark in the first column, a draft's
@@ -265,12 +315,21 @@ fn editor(lines: &[String]) -> Option<Editor> {
         return None;
     }
     let (mut drafted, mut footer, mut model) = (false, false, false);
-    for line in &lines[row + 1..=last] {
+    let mut last_draft = row;
+    let below = &lines[row + 1..=last];
+    // The model anchors the footer. A line in the editor can itself look
+    // like a model or a hint, including while the footer is being redrawn.
+    let model_at = below
+        .iter()
+        .rposition(|line| model_footer(strip_box_frame(line)));
+    for (i, line) in below.iter().enumerate() {
         if is_blank(line) || is_decorative(line) {
             continue;
         }
         let text = strip_box_frame(line);
-        if status_footer(text) {
+        let separated = i > 0 && (is_blank(&below[i - 1]) || is_decorative(&below[i - 1]));
+        if (footer || separated) && model_at.is_none_or(|at| i >= at) && status_footer(text, model)
+        {
             footer = true;
             model |= model_footer(text);
         } else if footer || !line.starts_with(INDENT) {
@@ -278,19 +337,64 @@ fn editor(lines: &[String]) -> Option<Editor> {
             return None;
         } else {
             drafted = true;
+            last_draft = row + 1 + i;
         }
     }
     Some(Editor {
         row,
+        last_draft,
         empty: !drafted && empty_prompt(&lines[row]),
         model_footer: model,
     })
 }
 
 /// The editor holds a draft and no turn is in progress.
-pub(crate) fn shows_draft(lines: &[String]) -> bool {
+fn shows_draft_pane(lines: &[String]) -> bool {
     folder_question(lines).is_none()
-        && editor(lines).is_some_and(|editor| !editor.empty && !working_above(lines, editor.row))
+        && editor(lines).is_some_and(|editor| {
+            !editor.empty && !working_above(lines, editor.row) && !dialog_above(lines, editor.row)
+        })
+}
+
+/// A draft in either pane protects the session from rotation. Only Main's
+/// focused editor can be the destination of a prompt we typed.
+pub(crate) fn draft_for_enter(lines: Vec<String>, width: usize) -> Option<(Vec<String>, usize)> {
+    let (main, width) = if let Some((left, right, column)) = split_side_panes(&lines) {
+        if !main_holds_focus(&left, &right)
+            || !editor(&right).is_some_and(|editor| editor.empty)
+            || matches!(read_pane(&right), Reading::Working | Reading::UsageLimit)
+            || pane_has_dialog(&right)
+        {
+            return None;
+        }
+        (left, column)
+    } else {
+        (lines, width)
+    };
+    if !shows_draft_pane(&main) || pane_has_dialog(&main) {
+        return None;
+    }
+    let input = editor(&main)?;
+    let body = main
+        .into_iter()
+        .take(input.last_draft + 1)
+        .skip(input.row)
+        .collect();
+    Some((body, width))
+}
+
+/// The editor holds a draft and no turn is in progress, across single-pane and side-pane layouts.
+pub(crate) fn shows_draft(lines: &[String]) -> bool {
+    if let Some((left, right, _)) = split_side_panes(lines) {
+        let (l_read, r_read) = (read_pane(&left), read_pane(&right));
+        let (l_draft, r_draft) = (shows_draft_pane(&left), shows_draft_pane(&right));
+        if l_read != Reading::Unknown || r_read != Reading::Unknown || l_draft || r_draft {
+            return l_read != Reading::Working
+                && r_read != Reading::Working
+                && (l_draft || r_draft);
+        }
+    }
+    shows_draft_pane(lines)
 }
 
 /// `• Working (12s • esc to interrupt)`: the status row of a turn in progress, at the
@@ -328,21 +432,49 @@ fn working_above(lines: &[String], editor: usize) -> bool {
 /// How Codex words its refusal at a usage limit, normalized without whitespace.
 const LIMIT_NOTICE: &str = "■you'vehityourusagelimit";
 
+/// `  1 background terminal running · /ps to view · /stop to close`: Codex pins its live
+/// background-terminal strip directly above the editor, below conversation history.
+fn background_terminals_bar(line: &str) -> bool {
+    let Some(rest) = line.strip_prefix(INDENT) else {
+        return false;
+    };
+    if rest.starts_with(char::is_whitespace) {
+        return false;
+    }
+    let Some((count, after)) = rest.split_once(' ') else {
+        return false;
+    };
+    if count.is_empty() || !count.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let Some(after) = strip_prefix_ci(after, "background terminal") else {
+        return false;
+    };
+    let after = strip_prefix_ci(after, "s").unwrap_or(after);
+    let Some(after) = strip_prefix_ci(after, " running") else {
+        return false;
+    };
+    let after = after.trim_start();
+    let Some(sep) = after.chars().next().filter(|c| is_hint_separator(*c)) else {
+        return false;
+    };
+    hint_eq_clauses(&after[sep.len_utf8()..], &["/ps to view", "/stop to close"])
+}
+
 /// Whether the block directly above the editor is Codex's notice that the account hit its
 /// usage limit: `■ You've hit your usage limit. …` from the first column, wrapped onto rows
-/// that also start in the first column, with only blank rows and rules between it and the
-/// editor.
+/// that also start in the first column, with only blank rows, rules, and the client's live
+/// background-terminal strip between it and the editor.
 ///
 /// That is the history fence. Codex appends to its history, so a newer message, a turn's
 /// status or a finished turn's separator would sit between an old notice and the editor,
-/// and a notice with any of them under it is conversation. Rows the client indents (quoted
-/// output, a message's later rows, a background-terminal count) are never the notice and
-/// never part of it.
+/// and a notice with any of them under it is conversation. Rows the client indents in
+/// history (quoted output, a message's later rows) are never the notice and never part of it.
 fn limit_notice_above(lines: &[String], editor: usize) -> bool {
-    let Some(bottom) = (0..editor)
-        .rev()
-        .find(|row| !(is_blank(&lines[*row]) || is_decorative(&lines[*row])))
-    else {
+    let Some(bottom) = (0..editor).rev().find(|row| {
+        let line = &lines[*row];
+        !(is_blank(line) || is_decorative(line) || background_terminals_bar(line))
+    }) else {
         return false;
     };
     let mut top = bottom;
@@ -371,9 +503,11 @@ fn limit_notice_above(lines: &[String], editor: usize) -> bool {
 /// Words a dialog's heading or choice uses. Codex can keep its editor on screen under a
 /// modal, and numbered answers from the conversation can sit right above the editor, so a
 /// numbered row holds the editor only next to wording like this.
-const DIALOG_HEADINGS: [&str; 7] = [
+const DIALOG_HEADINGS: [&str; 9] = [
     "usage limit reached",
     "approve command",
+    "do you want to run this command",
+    "would you like to run the following command",
     "allow this action",
     "do you want to proceed",
     "trust this",
@@ -402,12 +536,61 @@ fn dialog_above(lines: &[String], editor: usize) -> bool {
             .filter(|line| !is_decorative(line))
             .take(6)
     };
+    // Wrapped choices can push the pointer beyond six rows and the
+    // heading off screen. Walk only the adjacent block of answers and
+    // their indented continuations. Stop at the next conversation turn.
+    for line in lines[..editor].iter().rev() {
+        if is_blank(line) || is_decorative(line) {
+            continue;
+        }
+        let row = strip_box_frame(line);
+        if let Some(choice) = menu_option(row).filter(|choice| choice.digit.is_some()) {
+            if row.starts_with(PROMPTS)
+                || (starts_with_ci(choice.label, "Yes, ") && contains_ci(choice.label, "(y)"))
+                || starts_with_ci(choice.label, "No, and tell Codex")
+            {
+                return true;
+            }
+        } else if row.starts_with(PROMPTS)
+            || row.starts_with('•')
+            || !(line.starts_with(char::is_whitespace) || line.starts_with(['│', '┃']))
+        {
+            break;
+        }
+    }
     let heading = near().any(|line| DIALOG_HEADINGS.iter().any(|h| contains_ci(line, h)));
     near().take(3).any(|line| {
         is_dialog_hint(line)
             || ((heading || DIALOG_LABELS.iter().any(|label| contains_ci(line, label)))
                 && menu_option(strip_box_frame(line)).is_some())
     })
+}
+
+/// An approval can keep an unchanged editor visible underneath it. It can also
+/// sit in the other pane, where the combined lines no longer match the form.
+fn pane_has_dialog(lines: &[String]) -> bool {
+    folder_question(lines).is_some()
+        || dialog_above(lines, editor(lines).map_or(lines.len(), |e| e.row))
+        || crate::read_approval_request_lines(
+            crate::ProviderKind::Codex,
+            lines,
+            lines
+                .iter()
+                .map(|line| line.chars().map(display_width).sum::<usize>())
+                .max()
+                .unwrap_or(0),
+        )
+        .is_some()
+}
+
+/// Whether a Codex prompt or approval owns the keyboard in either visible pane.
+/// Test this independently of a draft or an unrecognised screen layout.
+pub fn codex_dialog_visible(screen: &crate::VtScreen) -> bool {
+    let lines = screen.visible_lines();
+    if let Some((left, right, _)) = split_side_panes(&lines) {
+        return pane_has_dialog(&left) || pane_has_dialog(&right);
+    }
+    pane_has_dialog(&lines)
 }
 
 fn is_picker_footer(line: &str) -> bool {
@@ -550,14 +733,109 @@ fn limit_advice(lines: &[String]) -> bool {
     false
 }
 
-/// Reads the bottom of a Codex screen.
-///
-/// A usage-limit refusal is one of three layouts, each the client's own: the notice
-/// directly above an empty editor, the model suggestion directly under the notice, or the
-/// workspace picker with its banner. A turn in progress is the status row directly above
-/// the editor. An idle editor is empty, shows the model under it, has no turn in progress
-/// and no dialog's rows next to it. Anything else, a draft included, is unknown.
-pub(crate) fn read(lines: &[String]) -> Reading {
+/// Splits `line` at an interior `│` divider located at character column `col` or display
+/// width `col`, tolerating rows drawn either sequentially or via `CSI row;col H` across wide
+/// glyphs.
+fn split_at_divider(line: &str, col: usize) -> Option<(&str, &str)> {
+    if line.starts_with('│') {
+        return None;
+    }
+    let mut chars = 0usize;
+    let mut width = 0usize;
+    for (byte_idx, ch) in line.char_indices() {
+        if ch == '│' && (chars == col || width == col) {
+            let left = line[..byte_idx].trim_end();
+            let right = line[byte_idx + ch.len_utf8()..].trim_end();
+            return Some((left, right));
+        }
+        chars += 1;
+        width += display_width(ch);
+        if chars > col && width > col {
+            break;
+        }
+    }
+    None
+}
+
+/// Projects Codex's side-by-side agent split (`⌃/ for side`) into its left (Main) and right
+/// (side thread) panes when a contiguous bottom-anchored `│` column divides at least the
+/// bottom viewport (`>= 4` rows ending at `last`), including under `--no-alt-screen` where
+/// earlier shell output sits above the inline TUI viewport.
+fn split_side_panes(lines: &[String]) -> Option<(Vec<String>, Vec<String>, usize)> {
+    const MIN_SPLIT_ROWS: usize = 4;
+    let last = lines.iter().rposition(|l| !is_blank(l))?;
+    if last + 1 < MIN_SPLIT_ROWS || lines[last].starts_with('│') {
+        return None;
+    }
+    let mut candidates = Vec::new();
+    let mut width = 0usize;
+    for (chars, ch) in lines[last].chars().enumerate() {
+        if ch == '│' {
+            if chars >= 8 && !candidates.contains(&chars) {
+                candidates.push(chars);
+            }
+            if width >= 8 && !candidates.contains(&width) {
+                candidates.push(width);
+            }
+        }
+        width += display_width(ch);
+    }
+    for col in candidates {
+        let mut start = last + 1;
+        while start > 0 && split_at_divider(&lines[start - 1], col).is_some() {
+            start -= 1;
+        }
+        let span = last + 1 - start;
+        if span < MIN_SPLIT_ROWS {
+            continue;
+        }
+        let mut left = Vec::with_capacity(span);
+        let mut right = Vec::with_capacity(span);
+        for row in &lines[start..=last] {
+            let (l, r) = split_at_divider(row, col)?;
+            left.push(l.to_string());
+            right.push(r.to_string());
+        }
+        // At least one side must hold a Codex editor with its model footer (or a limit
+        // picker/suggestion) so a table printed in a shell never masquerades as a split TUI.
+        let has_codex_pane = editor(&left).is_some_and(|e| e.model_footer)
+            || editor(&right).is_some_and(|e| e.model_footer)
+            || workspace_limit_picker(&left)
+            || workspace_limit_picker(&right)
+            || limit_advice(&left)
+            || limit_advice(&right);
+        if has_codex_pane {
+            return Some((left, right, col));
+        }
+    }
+    None
+}
+
+/// Whether Main (the left pane) positively holds keyboard focus rather than the side pane.
+fn main_holds_focus(left: &[String], right: &[String]) -> bool {
+    let Some(l_ed) = editor(left) else {
+        return false;
+    };
+    let l_line = &left[l_ed.row];
+    let r_line = editor(right).map(|r_ed| right[r_ed.row].as_str());
+    if l_line.starts_with('»') {
+        return !r_line.is_some_and(|r| r.starts_with('»'));
+    }
+    // When neither pane uses `»`, require Main to show its full placeholder while the side
+    // pane shows only an unfocused bare `›` mark.
+    if r_line.is_some_and(|r| r.starts_with('»')) {
+        return false;
+    }
+    let l_rest = l_line.strip_prefix(PROMPTS).unwrap_or("").trim();
+    let r_rest = r_line
+        .and_then(|r| r.strip_prefix(PROMPTS))
+        .unwrap_or("")
+        .trim();
+    !l_rest.is_empty() && r_rest.is_empty()
+}
+
+/// Reads the bottom of a single Codex pane.
+fn read_pane(lines: &[String]) -> Reading {
     // The folder question is a screen of its own. `CodexState` has no state for it.
     if folder_question(lines).is_some() {
         return Reading::Unknown;
@@ -583,6 +861,46 @@ pub(crate) fn read(lines: &[String]) -> Reading {
     } else {
         Reading::Unknown
     }
+}
+
+/// Reads the bottom of a Codex screen, whether single-pane or split with a side thread (`│`).
+///
+/// A usage-limit refusal is one of three layouts, each the client's own: the notice
+/// directly above an empty editor, the model suggestion directly under the notice, or the
+/// workspace picker with its banner. In a side-by-side split, both panes share the same
+/// harness and quota: a turn in progress or a typed draft in either pane takes precedence,
+/// and otherwise a usage-limit refusal in either pane reports `UsageLimit`. An idle screen
+/// requires Main to be idle and focused so automated input never lands in the side pane.
+pub(crate) fn read(lines: &[String]) -> Reading {
+    if let Some((left, right, _)) = split_side_panes(lines) {
+        let (l_read, r_read) = (read_pane(&left), read_pane(&right));
+        let (l_draft, r_draft) = (shows_draft_pane(&left), shows_draft_pane(&right));
+        if l_read != Reading::Unknown || r_read != Reading::Unknown || l_draft || r_draft {
+            if l_read == Reading::Working || r_read == Reading::Working {
+                return Reading::Working;
+            }
+            if l_draft || r_draft {
+                return Reading::Unknown;
+            }
+            if l_read == Reading::UsageLimit || r_read == Reading::UsageLimit {
+                if (l_read != Reading::UsageLimit && pane_has_dialog(&left))
+                    || (r_read != Reading::UsageLimit && pane_has_dialog(&right))
+                {
+                    return Reading::Unknown;
+                }
+                return Reading::UsageLimit;
+            }
+            if l_read == Reading::Idle
+                && main_holds_focus(&left, &right)
+                && (r_read == Reading::Idle
+                    || editor(&right).is_some_and(|e| e.empty && !dialog_above(&right, e.row)))
+            {
+                return Reading::Idle;
+            }
+            return Reading::Unknown;
+        }
+    }
+    read_pane(lines)
 }
 
 #[cfg(test)]
@@ -912,6 +1230,15 @@ mod tests {
                     Reading::UsageLimit
                 );
             }
+            // Background terminals stay pinned between history and the editor, so a limit
+            // notice directly above that status bar is still the latest refusal.
+            for status_bar in [
+                "  1 background terminal running · /ps to view · /stop to close",
+                "  2 background terminals running · /ps to view · /stop to close",
+            ] {
+                let rows = format!("{NOTICE}\n\n{status_bar}");
+                assert_eq!(above(&rows, editor), Reading::UsageLimit, "{status_bar}");
+            }
             // The history fence: anything the client drew after the notice makes it
             // conversation.
             for after in [
@@ -919,7 +1246,7 @@ mod tests {
                 "• Working (2s • esc to interrupt)",
                 "─ Worked for 3m ─",
                 "• Done. The limit message above is old.",
-                "  2 background terminals running · /ps to view · /stop to close",
+                "  2 background jobs finished earlier",
                 "⚠ Heads up, you have less than 5% of your weekly limit left.",
             ] {
                 let rows = format!("{NOTICE}\n\n{after}");
@@ -943,6 +1270,124 @@ mod tests {
         }
         // Without the editor nothing says the notice is the last thing drawn.
         assert_eq!(read(&lines(NOTICE)), Reading::Unknown);
+    }
+
+    #[test]
+    fn a_dialog_above_the_echoed_draft_owns_the_keyboard() {
+        let lines = [
+            "Approve command?",
+            "› 1. Yes",
+            "  2. No",
+            "› Resume the guide check",
+            "",
+            "  GPT-6.2-Astra ultra · ~/src/demo",
+        ]
+        .map(str::to_owned);
+        assert_eq!(read(&lines), Reading::Unknown);
+        assert!(!shows_draft(&lines), "an approval is not an editable draft");
+    }
+
+    #[test]
+    fn a_command_question_blocks_the_echo_even_without_a_key_hint() {
+        let rows = [
+            "Do you want to run this command?",
+            "  $ cargo test",
+            "› 1. Yes, proceed",
+            "  2. No, change the plan",
+            "› Resume the guide check",
+            "",
+            "  GPT-6.2-Astra ultra · ~/src/demo",
+        ];
+        for question in [rows[0], "Would you like to run the following command?"] {
+            let mut data = screen(&rows);
+            data[0] = question.to_owned();
+            assert!(pane_has_dialog(&data));
+            assert!(!shows_draft(&data));
+            assert_eq!(read(&data), Reading::Unknown);
+        }
+    }
+
+    #[test]
+    fn selected_answers_cover_the_editor_even_when_the_heading_is_clipped() {
+        let limited = [
+            "■ You’ve hit your usage limit. Try again at 3:13 PM.",
+            "",
+            "» Ask Codex to do anything",
+            "",
+            "  GPT-6.2-Astra ultra · ~/src/demo",
+        ];
+        assert_eq!(read(&screen(&limited)), Reading::UsageLimit);
+        for heading in [
+            "Would you like to run the following command?",
+            "Would you like to make the following edits?",
+            "Would you like to grant these permissions?",
+            "Would you like to send input to this process?",
+            "Do you want to approve network access to \"demo.invalid\"?",
+            "",
+        ] {
+            for choices in [
+                [
+                    "› 1. Yes, proceed (y)",
+                    "  2. No, and tell Codex what to do differently (esc)",
+                ],
+                ["  1. Yes, just this once", "› 2. No"],
+                ["› 1. Yes, grant these permissions for this turn", "  2. No"],
+                ["│ 1. Yes, proceed (y) │", "│ › 2. No │"],
+            ] {
+                let mut rows = vec![
+                    heading,
+                    "  $ cargo test",
+                    "  --workspace",
+                    "  --lib",
+                    "  --locked",
+                    "  --offline",
+                ];
+                rows.extend(choices);
+                rows.extend([
+                    "",
+                    "› Resume from the selected handoff",
+                    "",
+                    "  GPT-6.2-Astra ultra · ~/src/demo",
+                ]);
+                let pane = screen(&rows);
+                assert!(pane_has_dialog(&pane), "{rows:?}");
+                assert!(!shows_draft(&pane));
+                let split = join_side_by_side(&limited, &rows, 72);
+                assert_eq!(read(&split), Reading::Unknown);
+                assert!(!shows_draft(&split));
+            }
+        }
+        let history = lines(
+            "1. Start the build\n2. Run tests\n› Resume from the selected handoff\n\n  GPT-6.2-Astra ultra · ~/src/demo",
+        );
+        assert!(shows_draft(&history));
+        assert!(!pane_has_dialog(&history));
+    }
+
+    #[test]
+    fn a_wrapped_choice_above_the_echo_keeps_the_keyboard() {
+        for rows in [
+            "› 1. Yes, proceed (y)\n  2. Yes, and don't ask again\n     for commands that start\n     with this folder and\n     other arguments (p)\n  3. No, and tell Codex what\n     to do differently (esc)",
+            "  1. Yes, proceed (y)\n  2. No, and tell Codex what to do differently (esc)",
+        ] {
+            let draft = lines(&format!(
+                "{rows}\n› Resume the guide check\n\n  GPT-6.2-Astra ultra · ~/src/demo"
+            ));
+            assert!(pane_has_dialog(&draft), "{rows}");
+            assert!(!shows_draft(&draft));
+            let idle = lines(&format!("{rows}\n{PLAIN}"));
+            assert_eq!(read(&idle), Reading::Unknown);
+        }
+        for history in [
+            "1. Yes, proceed\n2. No, leave it there",
+            "› 1. Yes, proceed (y)\n  2. No\n• Finished checking the guide.",
+        ] {
+            let rows = lines(&format!(
+                "{history}\n› Resume the guide check\n\n  GPT-6.2-Astra ultra · ~/src/demo"
+            ));
+            assert!(shows_draft(&rows), "{history}");
+            assert!(!pane_has_dialog(&rows));
+        }
     }
 
     #[test]
@@ -1002,6 +1447,7 @@ mod tests {
             "GPT-6.2-Astra high · ~/work",
             "gpt-6.2-astra default · ~ · Main [default]",
             "GPT-6.1 Terra xhigh · /tmp",
+            "GPT-6.3-Astra persistent · ~/src/demo · Review the example · Main [default]",
         ] {
             assert!(model_footer(row), "{row}");
         }
@@ -1016,5 +1462,222 @@ mod tests {
         assert!(warning_footer("⚠ 1 warning · f2 to view"));
         assert!(warning_footer("⚠ 12 warnings · f2 to view"));
         assert!(!warning_footer("⚠ weekly limit: 0% left"));
+    }
+
+    fn join_side_by_side(left: &[&str], right: &[&str], width: usize) -> Vec<String> {
+        let len = left.len().max(right.len());
+        (0..len)
+            .map(|i| {
+                let l = left.get(i).copied().unwrap_or("");
+                let r = right.get(i).copied().unwrap_or("");
+                let pad = width.saturating_sub(l.chars().count());
+                format!("{l}{}│{r}", " ".repeat(pad)).trim_end().to_string()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn split_side_pane_preserves_usage_limit_working_idle_and_draft_safety() {
+        // Exact layout captured from live Codex 0.177 with sidecar thread open (Main focused).
+        let left_limited = [
+            "• Finished the example build",
+            "",
+            "■ You’ve hit your usage limit. Visit https://chatgpt.com/settings/usage to purchase",
+            "more credits or try again at Dec 17th, 2026 8:30 AM.",
+            "",
+            "  1 background terminal running · /ps to view · /stop to close",
+            "",
+            "» Ask Codex to do anything",
+            "",
+            "  GPT-6.2-Astra ultra · ~/src/demo · Check README examples · Main [default]",
+            "  ← for agents · ? for shortcuts · ⌃/ for side",
+        ];
+        let right_idle = [
+            "  Test result · 3 examples passed",
+            "",
+            "  Worked for 5s • 10:41 PM",
+            "",
+            "",
+            "",
+            "",
+            "›",
+            "",
+            "  GPT-6.2-Astra ultra · ~/src/demo · Review the guide",
+            "",
+        ];
+        let split_main_focused = join_side_by_side(&left_limited, &right_idle, 96);
+        assert_eq!(read(&split_main_focused), Reading::UsageLimit);
+        assert!(!shows_draft(&split_main_focused));
+
+        // Focus switched to the side pane (`⌃/`): left has `›`, right has `» Ask a follow-up question`.
+        let left_unfocused_limited = [
+            "• Finished the example build",
+            "",
+            "■ You’ve hit your usage limit. Visit https://chatgpt.com/settings/usage to purchase",
+            "more credits or try again at Dec 17th, 2026 8:30 AM.",
+            "",
+            "›",
+            "",
+            "  GPT-6.2-Astra ultra · ~/src/demo · Check README examples",
+            "",
+        ];
+        let right_focused_idle = [
+            "  Test result · 3 examples passed",
+            "",
+            "  Worked for 5s • Dec 11 at 10:41 PM",
+            "",
+            "",
+            "» Ask a follow-up question",
+            "",
+            "  GPT-6.2-Astra ultra · ~/src/demo · Review the guide · Agent",
+            "  ← for agents · ? for shortcuts · Side from main thread · main failed · ⌃/ to switch · ⌃c to archive",
+        ];
+        let split_side_focused =
+            join_side_by_side(&left_unfocused_limited, &right_focused_idle, 96);
+        assert_eq!(read(&split_side_focused), Reading::UsageLimit);
+        assert!(!shows_draft(&split_side_focused));
+
+        // When neither pane is at a limit: Main focused -> Idle; Side focused -> Unknown so
+        // automated prompts are never typed into the side agent's editor.
+        let left_idle = [
+            "• All checks pass.",
+            "─ Worked for 42s ─",
+            "",
+            "» Ask Codex to do anything",
+            "",
+            "  GPT-6.2-Astra ultra · ~/src/demo · Main [default]",
+            "  ← for agents · ? for shortcuts · ⌃/ for side",
+        ];
+        let right_short_idle = [
+            "  Worked for 5s • 10:41 PM",
+            "",
+            "",
+            "›",
+            "",
+            "  GPT-6.2-Astra ultra · ~/src/demo · Side",
+            "",
+        ];
+        assert_eq!(
+            read(&join_side_by_side(&left_idle, &right_short_idle, 72)),
+            Reading::Idle
+        );
+
+        let left_unfocused_idle = [
+            "• All checks pass.",
+            "─ Worked for 42s ─",
+            "",
+            "›",
+            "",
+            "  GPT-6.2-Astra ultra · ~/src/demo",
+            "",
+        ];
+        let right_focused_only_idle = [
+            "  Worked for 5s • 10:41 PM",
+            "",
+            "",
+            "» Ask a follow-up question",
+            "",
+            "  GPT-6.2-Astra ultra · ~/src/demo · Agent",
+            "  ← for agents · ? for shortcuts · ⌃/ to switch",
+        ];
+        assert_eq!(
+            read(&join_side_by_side(
+                &left_unfocused_idle,
+                &right_focused_only_idle,
+                72
+            )),
+            Reading::Unknown
+        );
+
+        // If the side agent is still working while Main hit a limit, report Working until it settles.
+        let right_working = [
+            "• Working (8s • esc to interrupt)",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "›",
+            "",
+            "  GPT-6.2-Astra ultra · ~/src/demo · Side",
+            "",
+        ];
+        assert_eq!(
+            read(&join_side_by_side(&left_limited, &right_working, 96)),
+            Reading::Working
+        );
+
+        // A draft typed in either pane is protected and keeps the reading Unknown.
+        let right_draft = [
+            "  Worked for 5s • 10:41 PM",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "» check the budget numbers",
+            "",
+            "  GPT-6.2-Astra ultra · ~/src/demo · Side",
+            "",
+        ];
+        let split_with_draft = join_side_by_side(&left_limited, &right_draft, 96);
+        assert!(shows_draft(&split_with_draft));
+        assert_eq!(read(&split_with_draft), Reading::Unknown);
+
+        // Under `--no-alt-screen`, unsplit shell output above the inline split viewport neither
+        // hides `UsageLimit` nor poisons `shows_draft`.
+        let mut inline_viewport = vec![
+            "$ vapor codex --no-alt-screen".to_string(),
+            "Launching inline viewport...".to_string(),
+            String::new(),
+        ];
+        inline_viewport.extend(split_main_focused.clone());
+        assert_eq!(read(&inline_viewport), Reading::UsageLimit);
+        assert!(!shows_draft(&inline_viewport));
+
+        // When both panes draw `›`, focus cannot be assumed on Main if the right pane shows
+        // a placeholder (`› Ask a follow-up question`), and a dialog in the right pane also
+        // withholds `Idle`.
+        let left_chevron_only = [
+            "• All checks pass.",
+            "›",
+            "",
+            "  GPT-6.2-Astra ultra · ~/src/demo",
+        ];
+        let right_chevron_placeholder = [
+            "  Worked for 5s",
+            "› Ask a follow-up question",
+            "",
+            "  GPT-6.2-Astra ultra · ~/src/demo · Side",
+        ];
+        assert_eq!(
+            read(&join_side_by_side(
+                &left_chevron_only,
+                &right_chevron_placeholder,
+                60
+            )),
+            Reading::Unknown
+        );
+
+        let right_with_dialog = [
+            "Approve command?",
+            "› 1. Yes",
+            "  2. No",
+            "›",
+            "",
+            "  GPT-6.2-Astra ultra · ~/src/demo · Side",
+            "",
+        ];
+        assert_eq!(
+            read(&join_side_by_side(&left_idle, &right_with_dialog, 72)),
+            Reading::Unknown
+        );
+        assert_eq!(
+            read(&join_side_by_side(&left_limited, &right_with_dialog, 96)),
+            Reading::Unknown,
+            "a limit must not close the other pane's approval"
+        );
     }
 }

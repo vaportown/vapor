@@ -1,0 +1,768 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+//! Shell completion script generation for `bash`, `zsh`, and `fish`.
+
+use std::fmt::Write as _;
+
+/// Supported target shells for `vapor completions <shell>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Shell {
+    Bash,
+    Zsh,
+    Fish,
+}
+
+impl Shell {
+    /// Parse a shell name from the CLI argument.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw {
+            "bash" => Ok(Self::Bash),
+            "zsh" => Ok(Self::Zsh),
+            "fish" => Ok(Self::Fish),
+            other => Err(format!(
+                "unsupported shell `{other}` (expected: bash, zsh, or fish)"
+            )),
+        }
+    }
+}
+
+/// Parsed action for `vapor completions`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    Generate(Shell),
+    Help,
+}
+
+/// Parse arguments after `vapor completions`.
+pub fn parse_args<I>(mut iter: I) -> Result<Action, String>
+where
+    I: Iterator<Item = String>,
+{
+    let Some(first) = iter.next() else {
+        return Err("missing shell name (usage: vapor completions <bash|zsh|fish>)".to_string());
+    };
+    if matches!(first.as_str(), "-h" | "--help") {
+        return Ok(Action::Help);
+    }
+    if let Some(extra) = iter.next() {
+        return Err(format!(
+            "unexpected argument `{extra}` for `vapor completions` (usage: vapor completions <bash|zsh|fish>)"
+        ));
+    }
+    Shell::parse(&first).map(Action::Generate)
+}
+
+/// Usage text for `vapor completions --help`.
+pub fn help_text() -> &'static str {
+    "\
+Print a shell completion script for vapor.
+
+USAGE:
+  vapor completions <bash|zsh|fish>
+
+EXAMPLES:
+  bash:  eval \"$(vapor completions bash)\"
+  zsh:   vapor completions zsh > \"${fpath[1]}/_vapor\"
+  fish:  vapor completions fish > ~/.config/fish/completions/vapor.fish"
+}
+
+/// Specification of a top-level `vapor` command for completion generation.
+///
+/// Lists glossary command and flag names only; retired aliases are omitted.
+struct CommandSpec {
+    name: &'static str,
+    description: &'static str,
+    subcommands: &'static [&'static str],
+    flags: &'static [&'static str],
+}
+
+const PROVIDER_FLAGS: &[&str] = &[
+    "--session",
+    "--no-auto-approve",
+    "--no-auto-continue",
+    "--no-primer",
+    "--approvals",
+    "-h",
+    "--help",
+];
+
+const COMMANDS: &[CommandSpec] = &[
+    CommandSpec {
+        name: "tui",
+        description: "Launch the interactive TUI",
+        subcommands: &[],
+        flags: &["--no-graphics", "--graphics", "-h", "--help"],
+    },
+    CommandSpec {
+        name: "claude",
+        description: "Start a Claude Code session",
+        subcommands: &[],
+        flags: PROVIDER_FLAGS,
+    },
+    CommandSpec {
+        name: "codex",
+        description: "Start a Codex session",
+        subcommands: &[],
+        flags: PROVIDER_FLAGS,
+    },
+    CommandSpec {
+        name: "agy",
+        description: "Start an Antigravity session",
+        subcommands: &[],
+        flags: PROVIDER_FLAGS,
+    },
+    CommandSpec {
+        name: "dispatch",
+        description: "Dispatch a prompt to a session",
+        subcommands: &[],
+        flags: &[
+            "--choice",
+            "--ultra",
+            "--prompt-stdin",
+            "--json",
+            "--host",
+            "--request-id",
+            "--check-receipt",
+            "--project",
+            "-p",
+            "--cwd",
+            "--provider",
+            "-h",
+            "--help",
+        ],
+    },
+    CommandSpec {
+        name: "guide",
+        description: "Print the reference for agents in a Vapor session",
+        subcommands: &[],
+        flags: &["-h", "--help"],
+    },
+    CommandSpec {
+        name: "field",
+        description: "Manage Field quotes, memory, selections, and fuel marks",
+        subcommands: &["quotes", "memory", "selection", "fuel-marks", "feedback"],
+        flags: &["--stdin", "--markdown", "-h", "--help"],
+    },
+    CommandSpec {
+        name: "history",
+        description: "Search and manage local prompt history and chapters",
+        subcommands: &[
+            "prompts",
+            "import",
+            "embed",
+            "chapters",
+            "session-summaries",
+        ],
+        flags: &["--query-stdin", "--after", "--next-batch", "-h", "--help"],
+    },
+    CommandSpec {
+        name: "routing",
+        description: "Choose models for your work",
+        subcommands: &[],
+        flags: &["-h", "--help"],
+    },
+    CommandSpec {
+        name: "mission",
+        description: "Create and steer a project Mission",
+        subcommands: &[
+            "list",
+            "show",
+            "forum-claim-id",
+            "forum-claim",
+            "forum-claim-show",
+        ],
+        flags: &["--json-stdin", "-h", "--help"],
+    },
+    CommandSpec {
+        name: "event",
+        description: "Read what happened on this host, in order",
+        subcommands: &["ls", "show", "tail", "types"],
+        flags: &["--type", "--json", "-h", "--help"],
+    },
+    CommandSpec {
+        name: "files",
+        description: "Add, read, and restore local files",
+        subcommands: &["add", "ls", "show", "restore"],
+        flags: &["--json", "-h", "--help"],
+    },
+    CommandSpec {
+        name: "trigger",
+        description: "Run actions when events happen on this host",
+        subcommands: &["ls", "show"],
+        flags: &["--json", "-h", "--help"],
+    },
+    CommandSpec {
+        name: "notification",
+        description: "Read and answer what needs you on this host",
+        subcommands: &["ls", "form", "paired"],
+        flags: &["--stdin", "--json", "-h", "--help"],
+    },
+    CommandSpec {
+        name: "connection",
+        description: "Inspect and manage host connections",
+        subcommands: &[],
+        flags: &["-h", "--help"],
+    },
+    CommandSpec {
+        name: "ask",
+        description: "Ask the person and wait for the answer",
+        subcommands: &[],
+        flags: &[
+            "--choice",
+            "--many",
+            "--key",
+            "--no-wait",
+            "--forum",
+            "-h",
+            "--help",
+        ],
+    },
+    CommandSpec {
+        name: "report",
+        description: "Leave the person a report",
+        subcommands: &[],
+        flags: &["--body", "--problem", "-h", "--help"],
+    },
+    CommandSpec {
+        name: "land",
+        description: "Watch checks and merge a pull request",
+        subcommands: &[],
+        flags: &[
+            "--no-merge",
+            "--merge",
+            "--method",
+            "--forges",
+            "--list",
+            "--cancel",
+            "-h",
+            "--help",
+        ],
+    },
+    CommandSpec {
+        name: "msg",
+        description: "Ask a question or reply to another session on this host",
+        subcommands: &["send", "reply"],
+        flags: &["--expect-reply", "--mode", "-h", "--help"],
+    },
+    CommandSpec {
+        name: "prs",
+        description: "Follow a review or request a reminder after it merges",
+        subcommands: &["list", "track", "untrack", "sweep", "revivals", "ack"],
+        flags: &[
+            "--external",
+            "--followup-repo",
+            "--followup-goal",
+            "-h",
+            "--help",
+        ],
+    },
+    CommandSpec {
+        name: "forum",
+        description: "Read an attributed Forum post or start a session from it",
+        subcommands: &["show", "start"],
+        flags: &["--json", "--location-json", "--json-stdin", "-h", "--help"],
+    },
+    CommandSpec {
+        name: "trail",
+        description: "Run Vapor Trail on this machine",
+        subcommands: &["status", "list", "show", "fuel", "forecast", "advise"],
+        flags: &[
+            "--provider",
+            "--fuel",
+            "--model",
+            "--project",
+            "-h",
+            "--help",
+        ],
+    },
+    CommandSpec {
+        name: "sessions",
+        description: "List, view, approve, or resume sessions",
+        subcommands: &["view", "approve", "resume"],
+        flags: &["--all", "-h", "--help"],
+    },
+    CommandSpec {
+        name: "fuel",
+        description: "Review and read a host Fuel chart",
+        subcommands: &["view"],
+        flags: &["-h", "--help"],
+    },
+    CommandSpec {
+        name: "workflow",
+        description: "List bundled workflows and their pinned links",
+        subcommands: &["list"],
+        flags: &["-h", "--help"],
+    },
+    CommandSpec {
+        name: "harness",
+        description: "Manage AI harnesses on this host",
+        subcommands: &[
+            "ls",
+            "add",
+            "import",
+            "status",
+            "health",
+            "switch",
+            "hold",
+            "unhold",
+            "qualify",
+            "rm",
+            "claim-reset",
+            "renew",
+        ],
+        flags: &[
+            "--id",
+            "--provider",
+            "--label",
+            "--config-dir",
+            "--host",
+            "--email",
+            "--browser-profile",
+            "--json",
+            "--reason",
+            "--until",
+            "--force",
+            "-f",
+            "-h",
+            "--help",
+        ],
+    },
+    CommandSpec {
+        name: "daemon",
+        description: "Manage the local Vapor daemon service",
+        subcommands: &["install", "start", "restart", "stop", "uninstall", "status"],
+        flags: &["--listen", "--state", "--force", "-h", "--help"],
+    },
+    CommandSpec {
+        name: "update",
+        description: "Install or roll back a signed Vapor release",
+        subcommands: &[],
+        flags: &[
+            "--check",
+            "--channel",
+            "--version",
+            "--yes",
+            "--rollback",
+            "-h",
+            "--help",
+        ],
+    },
+    CommandSpec {
+        name: "login",
+        description: "Sign in to Vapor Cloud",
+        subcommands: &[],
+        flags: &["--url", "-h", "--help"],
+    },
+    CommandSpec {
+        name: "logout",
+        description: "Sign out of Vapor Cloud",
+        subcommands: &[],
+        flags: &["-h", "--help"],
+    },
+    CommandSpec {
+        name: "cloud",
+        description: "Inspect or link Vapor Cloud credentials",
+        subcommands: &["status", "link", "unlink"],
+        flags: &["--json-stdin", "-h", "--help"],
+    },
+    CommandSpec {
+        name: "plugin",
+        description: "Manage plugins and built-in extensions",
+        subcommands: &[
+            "ls", "test", "reload", "new", "inspect", "registry", "install", "eject",
+        ],
+        flags: &[
+            "--capability",
+            "--events",
+            "--force",
+            "--approve",
+            "-h",
+            "--help",
+        ],
+    },
+    CommandSpec {
+        name: "rex",
+        description: "Check Rex terminal multiplexer status",
+        subcommands: &["status"],
+        flags: &["-h", "--help"],
+    },
+    CommandSpec {
+        name: "search",
+        description: "Search Forum posts, session records, and indexed media",
+        subcommands: &[],
+        flags: &["--project", "-h", "--help"],
+    },
+    CommandSpec {
+        name: "index-media",
+        description: "Index a PNG, JPEG, or WAV file for search",
+        subcommands: &[],
+        flags: &["--project", "-h", "--help"],
+    },
+    CommandSpec {
+        name: "describe",
+        description: "List local fact kinds and their evidence",
+        subcommands: &["fact"],
+        flags: &["--json", "-h", "--help"],
+    },
+    CommandSpec {
+        name: "facts",
+        description: "Find setup commands on this machine",
+        subcommands: &[],
+        flags: &["--json", "-h", "--help"],
+    },
+    CommandSpec {
+        name: "health",
+        description: "Inspect local performance and interruptions",
+        subcommands: &["development"],
+        flags: &[
+            "--json",
+            "--session",
+            "--mission",
+            "--harness",
+            "--model",
+            "--client",
+            "-h",
+            "--help",
+        ],
+    },
+    CommandSpec {
+        name: "host",
+        description: "Sample local host health",
+        subcommands: &["health"],
+        flags: &["--json", "--count", "--every-ms", "-h", "--help"],
+    },
+    CommandSpec {
+        name: "doctor",
+        description: "Check daemon, Rex, and Vapor Browser reachability",
+        subcommands: &[],
+        flags: &["--json", "-h", "--help"],
+    },
+    CommandSpec {
+        name: "telemetry",
+        description: "Configure usage data and crash reports",
+        subcommands: &["status", "enable", "disable", "reset"],
+        flags: &["-h", "--help"],
+    },
+    CommandSpec {
+        name: "completions",
+        description: "Print shell completion script for bash, zsh, or fish",
+        subcommands: &["bash", "zsh", "fish"],
+        flags: &["-h", "--help"],
+    },
+    CommandSpec {
+        name: "help",
+        description: "Print usage information",
+        subcommands: &[],
+        flags: &[],
+    },
+    CommandSpec {
+        name: "version",
+        description: "Print the Vapor version",
+        subcommands: &[],
+        flags: &[],
+    },
+];
+
+/// Generate the completion script for `shell`.
+pub fn generate(shell: Shell) -> String {
+    match shell {
+        Shell::Bash => generate_bash(),
+        Shell::Zsh => generate_zsh(),
+        Shell::Fish => generate_fish(),
+    }
+}
+
+fn generate_bash() -> String {
+    let mut out = String::with_capacity(4096);
+    let command_names: Vec<&str> = COMMANDS.iter().map(|c| c.name).collect();
+
+    out.push_str("# bash completion for vapor\n");
+    out.push_str("# Load with: eval \"$(vapor completions bash)\"\n\n");
+    out.push_str("_vapor_completions() {\n");
+    out.push_str("    local cur cmd\n");
+    out.push_str("    cur=\"${COMP_WORDS[COMP_CWORD]}\"\n\n");
+    let _ = writeln!(out, "    local commands=\"{}\"", command_names.join(" "));
+    out.push_str("    local global_flags=\"-h --help -V --version\"\n\n");
+    out.push_str("    if [[ ${COMP_CWORD} -eq 1 ]]; then\n");
+    out.push_str("        if [[ ${cur} == -* ]]; then\n");
+    out.push_str("            COMPREPLY=( $(compgen -W \"${global_flags}\" -- \"${cur}\") )\n");
+    out.push_str("        else\n");
+    out.push_str("            COMPREPLY=( $(compgen -W \"${commands}\" -- \"${cur}\") )\n");
+    out.push_str("        fi\n");
+    out.push_str("        return 0\n");
+    out.push_str("    fi\n\n");
+    out.push_str("    cmd=\"${COMP_WORDS[1]}\"\n");
+    out.push_str("    case \"${cmd}\" in\n");
+    for spec in COMMANDS {
+        let mut words = Vec::with_capacity(spec.subcommands.len() + spec.flags.len());
+        words.extend_from_slice(spec.subcommands);
+        words.extend_from_slice(spec.flags);
+        if words.is_empty() {
+            continue;
+        }
+        let _ = writeln!(out, "        {})", spec.name);
+        let _ = writeln!(
+            out,
+            "            COMPREPLY=( $(compgen -W \"{}\" -- \"${{cur}}\") )",
+            words.join(" ")
+        );
+        out.push_str("            return 0\n");
+        out.push_str("            ;;\n");
+    }
+    out.push_str("    esac\n");
+    out.push_str("}\n\n");
+    out.push_str("complete -o default -F _vapor_completions vapor\n");
+    out
+}
+
+fn escape_single_quotes(s: &str) -> String {
+    s.replace('\'', "'\\''")
+}
+
+fn generate_zsh() -> String {
+    let mut out = String::with_capacity(4096);
+
+    out.push_str("#compdef vapor\n");
+    out.push_str("# zsh completion for vapor\n");
+    out.push_str("# Install with: vapor completions zsh > \"${fpath[1]}/_vapor\"\n\n");
+    out.push_str("_vapor() {\n");
+    out.push_str("    local -a commands\n");
+    out.push_str("    commands=(\n");
+    for spec in COMMANDS {
+        let desc = escape_single_quotes(spec.description);
+        let _ = writeln!(out, "        '{}:{}'", spec.name, desc);
+    }
+    out.push_str("    )\n\n");
+    out.push_str("    local -a global_flags\n");
+    out.push_str("    global_flags=(\n");
+    out.push_str("        '-h[Print usage information]'\n");
+    out.push_str("        '--help[Print usage information]'\n");
+    out.push_str("        '-V[Print the Vapor version]'\n");
+    out.push_str("        '--version[Print the Vapor version]'\n");
+    out.push_str("    )\n\n");
+    out.push_str("    if (( CURRENT == 2 )); then\n");
+    out.push_str("        if [[ \"${words[2]}\" == -* ]]; then\n");
+    out.push_str("            _arguments -s : $global_flags\n");
+    out.push_str("        else\n");
+    out.push_str("            _describe -t commands 'vapor command' commands\n");
+    out.push_str("        fi\n");
+    out.push_str("        return\n");
+    out.push_str("    fi\n\n");
+    out.push_str("    case \"${words[2]}\" in\n");
+    for spec in COMMANDS {
+        let mut words = Vec::with_capacity(spec.subcommands.len() + spec.flags.len());
+        words.extend_from_slice(spec.subcommands);
+        words.extend_from_slice(spec.flags);
+        if words.is_empty() {
+            continue;
+        }
+        let quoted: Vec<String> = words
+            .iter()
+            .map(|w| format!("'{}'", escape_single_quotes(w)))
+            .collect();
+        let _ = writeln!(out, "        {})", spec.name);
+        let _ = writeln!(
+            out,
+            "            _values '{} options' {}",
+            spec.name,
+            quoted.join(" ")
+        );
+        out.push_str("            ;;\n");
+    }
+    out.push_str("        *)\n");
+    out.push_str("            _files\n");
+    out.push_str("            ;;\n");
+    out.push_str("    esac\n");
+    out.push_str("}\n\n");
+    out.push_str("if [[ \"${funcstack[1]}\" == \"_vapor\" ]]; then\n");
+    out.push_str("    _vapor \"$@\"\n");
+    out.push_str("else\n");
+    out.push_str("    compdef _vapor vapor\n");
+    out.push_str("fi\n");
+    out
+}
+
+fn generate_fish() -> String {
+    let mut out = String::with_capacity(4096);
+
+    out.push_str("# fish completion for vapor\n");
+    out.push_str(
+        "# Install with: vapor completions fish > ~/.config/fish/completions/vapor.fish\n\n",
+    );
+    out.push_str("complete -c vapor -f\n\n");
+    out.push_str("# Global flags\n");
+    out.push_str(
+        "complete -c vapor -n '__fish_use_subcommand' -s h -l help -d 'Print usage information'\n",
+    );
+    out.push_str(
+        "complete -c vapor -n '__fish_use_subcommand' -s V -l version -d 'Print the Vapor version'\n\n",
+    );
+    out.push_str("# Top-level subcommands\n");
+    for spec in COMMANDS {
+        let desc = escape_single_quotes(spec.description);
+        let _ = writeln!(
+            out,
+            "complete -c vapor -n '__fish_use_subcommand' -a '{}' -d '{}'",
+            spec.name, desc
+        );
+    }
+    out.push_str("\n# Subcommand options and flags\n");
+    for spec in COMMANDS {
+        if !spec.subcommands.is_empty() {
+            let _ = writeln!(
+                out,
+                "complete -c vapor -n '__fish_seen_subcommand_from {}' -a '{}'",
+                spec.name,
+                spec.subcommands.join(" ")
+            );
+        }
+        for flag in spec.flags {
+            if let Some(long) = flag.strip_prefix("--") {
+                let _ = writeln!(
+                    out,
+                    "complete -c vapor -n '__fish_seen_subcommand_from {}' -l {}",
+                    spec.name, long
+                );
+            } else if let Some(short) = flag.strip_prefix('-')
+                && short.len() == 1
+            {
+                let _ = writeln!(
+                    out,
+                    "complete -c vapor -n '__fish_seen_subcommand_from {}' -s {}",
+                    spec.name, short
+                );
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MAJOR_SUBCOMMANDS: &[&str] = &[
+        "tui",
+        "claude",
+        "codex",
+        "agy",
+        "dispatch",
+        "guide",
+        "harness",
+        "sessions",
+        "daemon",
+        "mission",
+        "trail",
+        "land",
+        "prs",
+        "ask",
+        "report",
+        "msg",
+        "event",
+        "trigger",
+        "notification",
+        "plugin",
+        "doctor",
+        "update",
+        "completions",
+    ];
+
+    #[test]
+    fn parse_valid_shells_and_help() {
+        assert_eq!(
+            parse_args(["bash".to_string()].into_iter()),
+            Ok(Action::Generate(Shell::Bash))
+        );
+        assert_eq!(
+            parse_args(["zsh".to_string()].into_iter()),
+            Ok(Action::Generate(Shell::Zsh))
+        );
+        assert_eq!(
+            parse_args(["fish".to_string()].into_iter()),
+            Ok(Action::Generate(Shell::Fish))
+        );
+        assert_eq!(
+            parse_args(["--help".to_string()].into_iter()),
+            Ok(Action::Help)
+        );
+        assert_eq!(parse_args(["-h".to_string()].into_iter()), Ok(Action::Help));
+    }
+
+    #[test]
+    fn parse_rejects_missing_invalid_or_extra_args() {
+        let missing = parse_args(std::iter::empty()).unwrap_err();
+        assert!(missing.contains("vapor completions <bash|zsh|fish>"));
+
+        let invalid = parse_args(["powershell".to_string()].into_iter()).unwrap_err();
+        assert!(invalid.contains("unsupported shell `powershell`"));
+        assert!(invalid.contains("bash, zsh, or fish"));
+
+        let extra = parse_args(["bash".to_string(), "extra".to_string()].into_iter()).unwrap_err();
+        assert!(extra.contains("unexpected argument `extra`"));
+    }
+
+    #[test]
+    fn bash_completion_contains_major_subcommands_and_structure() {
+        let script = generate(Shell::Bash);
+        assert!(script.contains("_vapor_completions()"));
+        assert!(script.contains("complete -o default -F _vapor_completions vapor"));
+        assert!(
+            script.contains(r#"compgen -W "quotes memory selection fuel-marks feedback --stdin"#)
+        );
+        for cmd in MAJOR_SUBCOMMANDS {
+            assert!(
+                script.contains(cmd),
+                "bash completion missing subcommand `{cmd}`"
+            );
+        }
+    }
+
+    #[test]
+    fn zsh_completion_contains_major_subcommands_and_structure() {
+        let script = generate(Shell::Zsh);
+        assert!(script.starts_with("#compdef vapor\n"));
+        assert!(script.contains("_vapor()"));
+        assert!(script.contains("compdef _vapor vapor"));
+        assert!(script.contains(
+            "_values 'field options' 'quotes' 'memory' 'selection' 'fuel-marks' 'feedback'"
+        ));
+        for cmd in MAJOR_SUBCOMMANDS {
+            assert!(
+                script.contains(&format!("'{cmd}:")),
+                "zsh completion missing subcommand `{cmd}`"
+            );
+        }
+    }
+
+    #[test]
+    fn fish_completion_contains_major_subcommands_and_structure() {
+        let script = generate(Shell::Fish);
+        assert!(script.contains("complete -c vapor -f"));
+        assert!(script.contains(
+            "__fish_seen_subcommand_from field' -a 'quotes memory selection fuel-marks feedback'"
+        ));
+        for cmd in MAJOR_SUBCOMMANDS {
+            assert!(
+                script.contains(&format!("-a '{cmd}'")),
+                "fish completion missing subcommand `{cmd}`"
+            );
+        }
+    }
+
+    #[test]
+    fn completions_omit_retired_command_aliases() {
+        for shell in [Shell::Bash, Shell::Zsh, Shell::Fish] {
+            let script = generate(shell);
+            for alias in crate::compat::aliases::ALIASES {
+                assert!(
+                    !script.contains(&format!("'{}'", alias.retired))
+                        && !script.contains(&format!(" {} ", alias.retired))
+                        && !script.contains(&format!("'{}:", alias.retired)),
+                    "{shell:?} completion leaked retired alias `{}`",
+                    alias.retired
+                );
+            }
+        }
+    }
+}

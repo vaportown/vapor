@@ -5,7 +5,7 @@ use super::*;
 
 use serde_json::json;
 
-fn fixture() -> (VaporStore, String, EvidenceSearch) {
+fn before_enrollment() -> (VaporStore, String, EvidenceSearch) {
     let db = VaporStore::open_in_memory("desk").unwrap();
     let command=serde_json::from_value(json!({"host":"desk","mission_id":"one","request_id":"create","expected_revision":0,
             "action":{"kind":"create","brief":{"title":"Read fixture","project":"books","cwd":"/tmp","instructions":"Read one",
@@ -19,6 +19,12 @@ fn fixture() -> (VaporStore, String, EvidenceSearch) {
         db.grant_field_memory("desk", &grant, || 10, &|_| Ok(true))
             .unwrap()
     );
+    let q=serde_json::from_value(json!({"lookup_id":"a".repeat(32),"project":"books","purpose":"check","pins":["observation/not-returned#r1"]})).unwrap();
+    (db, run, q)
+}
+
+fn fixture() -> (VaporStore, String, EvidenceSearch) {
+    let (db, run, q) = before_enrollment();
     assert!(
         db.enroll_field_feedback(
             "desk",
@@ -32,8 +38,63 @@ fn fixture() -> (VaporStore, String, EvidenceSearch) {
         )
         .unwrap()
     );
-    let q=serde_json::from_value(json!({"lookup_id":"a".repeat(32),"project":"books","purpose":"check","pins":["observation/not-returned#r1"]})).unwrap();
     (db, run, q)
+}
+
+#[test]
+fn a_lookup_id_cannot_enroll_a_project_or_capture_unselected_lookups() {
+    let (db, run, q) = before_enrollment();
+    let search = || {
+        let page = db
+            .search_field_memory("desk", Some(&run), &q, || 11, &|_| Ok(true))
+            .unwrap()
+            .unwrap();
+        serde_json::to_vec(&page).unwrap()
+    };
+    let before = search();
+    assert!(
+        db.field_feedback_after_use("desk", &run, "books", None, || 12, &|_| Ok(true))
+            .unwrap()
+            .is_none()
+    );
+    assert!(!db.field_transaction("desk", false, installed).unwrap());
+    let enable = |project: &str| Enrollment {
+        project: project.into(),
+        mode: Mode::Intensive,
+        until: Some(90),
+    };
+    assert!(
+        db.enroll_field_feedback("desk", &enable("other"), || 10, &|_| Ok(true))
+            .unwrap()
+    );
+    assert_eq!(before, search());
+    db.field_transaction("desk", (), |c| {
+        assert_eq!(
+            count(c, "SELECT COUNT(*) FROM _field_feedback_pass", &[])?,
+            0
+        );
+        assert_eq!(
+            count(c, "SELECT COUNT(*) FROM _field_feedback_lookup", &[])?,
+            0
+        );
+        Ok(())
+    })
+    .unwrap();
+    let too_long = Enrollment {
+        until: Some(11 + 14 * DAY),
+        ..enable("books")
+    };
+    assert!(
+        !db.enroll_field_feedback("desk", &too_long, || 10, &|_| Ok(true))
+            .unwrap()
+    );
+    assert_eq!(
+        db.field_feedback_coverage("desk", "books", || 12, &|_| Ok(true))
+            .unwrap()
+            .unwrap()
+            .mode,
+        None
+    );
 }
 
 #[test]
@@ -71,12 +132,48 @@ fn observer_failure_during_first_lookup_keeps_search_available_and_never_resampl
             .unwrap()
             .is_none()
     );
-    assert!(
-        db.field_feedback_coverage("desk", "books", || 15, &|_| Ok(true))
-            .unwrap()
-            .unwrap()
-            .observer_failed
+    let coverage = db
+        .field_feedback_coverage("desk", "books", || 15, &|_| Ok(true))
+        .unwrap()
+        .unwrap();
+    assert!(coverage.observer_failed);
+    assert_eq!(
+        (coverage.eligible_passes, coverage.eligible_lookups),
+        (0, 0)
     );
+}
+
+// spec[verify field.agents.visibility+2]
+#[test]
+fn withdrawing_a_pass_grant_closes_its_outstanding_feedback_invitation() {
+    let (db, run, q) = fixture();
+    db.search_field_memory("desk", Some(&run), &q, || 11, &|_| Ok(true))
+        .unwrap()
+        .unwrap();
+    let invitation = db
+        .field_feedback_after_use("desk", &run, "books", None, || 12, &|_| Ok(true))
+        .unwrap()
+        .unwrap()
+        .invitation
+        .unwrap();
+    let answer = Answer {
+        project: "books".into(),
+        receipt_id: invitation.receipt_id,
+        response: Judgment::Skip,
+    };
+    assert!(db.revoke_field_memory("desk", "books", &run).unwrap());
+    for response in [None, Some(&answer)] {
+        assert!(
+            db.field_feedback_after_use("desk", &run, "books", response, || 13, &|_| Ok(true))
+                .unwrap()
+                .is_none()
+        );
+    }
+    let coverage = db
+        .field_feedback_coverage("desk", "books", || 14, &|_| Ok(true))
+        .unwrap()
+        .unwrap();
+    assert_eq!((coverage.answered, coverage.declined), (0, 0));
 }
 
 #[test]

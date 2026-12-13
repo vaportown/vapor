@@ -30,7 +30,7 @@ The public walkthrough lets you try a Mission that runs over its allowance. The 
 
 ## Reproduce the runtime evidence
 
-Build both binaries and stage the pinned public Trail release beside them. The journey runs a real daemon, CLI, and PTY wrapper in a temporary home. Rex, harnesses, native transcripts, and usage meters are fixtures.
+Build both binaries and stage the pinned public Trail release beside them. The journey runs the daemon, CLI, and PTY wrapper in a temporary home. Rex, harnesses, native transcripts, and usage meters are fixtures.
 
 ```sh
 cargo build -p vapor -p vapord --bins
@@ -38,7 +38,7 @@ bash scripts/stage-trail.sh target/debug
 python3 scripts/test-mission-lifecycle.py target/debug
 ```
 
-The repository also registers the journey as `ra walk mission-lifecycle`. Its two cases verify these outcomes.
+The repository also registers the journey as `vlint walk mission-lifecycle`. Its two cases verify these outcomes.
 
 1. The restarted host retains the reservation. Harness recovery launches the pass once. Pausing lets the first session finish. The second session receives the owner's exact Forum answer under its requested work class. A retried named event starts a third pass, which spends more than the remaining fuel. A fourth wake stays pending until a grant covers the estimate. Retrying the grant returns the original receipt, and the fourth pass runs once. [Package and routing regressions](https://github.com/vaportown/vapor/pull/82)
 2. Recent calibrated measurements admit a spare-capacity pass and produce measured settlement. Stale readings, a distant reset, insufficient interactive reserve, and unpriced usage each defer work.
@@ -63,7 +63,7 @@ The Mac client and an iPhone simulator also read all three shares of a 60-fuel d
 
 With the Mission paused after its first pass, the iPhone simulator answered its Forum question through the relay and kept the decision. The owner resumed the Mission and retried Resume. Both requests returned the same receipt. The next pass received the answer `Favor paper white`. Sending a named event twice launched one further pass. Trail priced all three passes using fixture provider records.
 
-On a 0.7.4 host, both 0.7.3 and 0.7.4 clients showed **waiting for fuel** after an answer arrived with the Mission still in debt. The test covered a daily refill and a zero-refill Mission. Reusing a consumed question at a later checkpoint left the Mission idle. [Vapor 0.7.4](https://github.com/vaportown/vapor/releases/tag/v0.7.4) · [List, detail, and terminal regressions](https://github.com/vaportown/vapor/pull/84)
+On a 0.7.4 host, both 0.7.3 and 0.7.4 clients showed **waiting for fuel** when an answer arrived before the Mission had repaid its fuel debt. The test covered a daily refill and a zero-refill Mission. Reusing a consumed question at a later checkpoint left the Mission idle. [Vapor 0.7.4](https://github.com/vaportown/vapor/releases/tag/v0.7.4) · [List, detail, and terminal regressions](https://github.com/vaportown/vapor/pull/84)
 
 A separate local test sent five one-off dispatches through the released 0.7.3 CLI and daemon with a fixture provider. Changing the taste order from Fable to Opus selected Opus at maximum effort on the next dispatch. A session with `--provider claude` kept the explicit provider.
 
@@ -71,7 +71,9 @@ A separate local test sent five one-off dispatches through the released 0.7.3 CL
 
 The SQLite regression inserts 10,000 Mission records and gives one a deadline. It verifies that the query finds nothing one second before the deadline, finds the due row at the deadline, and uses the `mission_due` index. Another regression places a live session behind nine overdue estimated receipts. The live session appears first in the recovery batch. The supervisor runs at most two probes concurrently and backs off each unresolved receipt on its own schedule. [Store regressions](../crates/vapor-store/src/missions/tests.rs)
 
-On a 10,000-row SQLite WAL database, 10,000 warm lookups using the production query took 1.50 microseconds at p99 with nothing due and 1.75 microseconds with one due row. Both query plans used the deadline index. These measurements cover the database lookup on one Apple silicon host. With 10,000 quiet Missions, the integrated daemon used 10 ms of CPU over a five-second idle sample and served a 64-Mission page in 0.92 ms at p95 across 25 requests. Its resident memory at the end of the sample was 7,248 KiB.
+On a 10,000-row SQLite WAL database, 10,000 warm lookups using the production query took 1.50 microseconds at p99 with nothing due and 1.75 microseconds with one due row. Both query plans used the deadline index. These measurements cover the database lookup on one Apple silicon host.
+
+With 10,000 quiet Missions, the integrated daemon used 10 ms of CPU over a five-second idle sample and served a 64-Mission page in 0.92 ms at p95 across 25 requests. Its resident memory at the end of the sample was 7,248 KiB.
 
 A Release-mode Mac window with 100 rows scrolled 2,032 points over 241 frame intervals on a 120 Hz display. The median interval was 8.333 ms and p95 was 8.358 ms. No interval exceeded 12.5 ms in that run.
 
@@ -93,13 +95,63 @@ The Mission model covers admission, competing launch claims, controller restart,
 
 The archive contains one native runtime under the names `vapor` and `vapord`. Either file can be copied and run under its public name. Cargo builds each command independently for source installations. The package keeps the plugin host in a separate executable and process. The CLI and daemon keep their own entry points, process lifetimes, and panic handling.
 
-Vapor 0.7.3 runs on x86-64 Ubuntu 24.04 with glibc 2.39 and system SQLite 3.45. The release job built and exercised the GNU archive on 24.04, then installed and exercised those same bytes on 26.04. The earlier 0.7.0 through 0.7.2 GNU archives require glibc 2.43. [Vapor 0.7.3 downloads](https://github.com/vaportown/vapor/releases/tag/v0.7.3) · [Ubuntu package checks](https://github.com/vaportown/vapor/actions/runs/47788838005)
+### Which Linux archive the installer chooses
 
-The release workflow also builds a static x86-64 archive against musl, with SQLite compiled in, for x86-64 Linux systems whose glibc is older than 2.39, whose C library is musl, or that lack the system SQLite library the GNU archive loads. The static build ships only in releases that carry that archive: 0.7.8 and earlier carry only the GNU archive for x86-64. The static build takes about 1.2 times the glibc build's time on x86-64 in our test workload, the performance-budget tests, which are mostly SQLite work (measured on three runner CPU types), and about the same on ARM64 (one type). In this workload its peak memory was 4.5 to 5.3 MiB above the glibc build's (52.4 to 52.5 MiB against 47.2 to 47.9 MiB); how much memory a long-running daemon keeps has not been measured. Before the static builds gave SQLite its own allocator, the x86-64 static build took about twice the glibc build's time. The installer chooses the static archive on those systems from `getconf GNU_LIBC_VERSION`, then `ldd --version`, and `ldconfig -p` or the library folders for `libsqlite3.so.0`, and decides from the release's `SHA256SUMS`, which it first checks is whole, whether the release carries it. From a release without it, the installer stops with an error and leaves any existing install alone; it installs the GNU archive only when no C library could be identified. A failed download or checksum is an error, never a reason to pick another archive. Before each release, CI installs the static archive with the installer, without a network and on a read-only root, in Ubuntu 22.04, Debian 12, AlmaLinux 9, Alpine, and stock Ubuntu 24.04 (which lacks the SQLite library) containers, and the GNU archive in an Ubuntu 24.04 container with that library added. In each it runs `vapor trail`, starts `vapord`, and has `vapor daemon status` read the daemon's health through its socket. Every musl executable in an archive must have no program interpreter and no shared library. [Container install check](../scripts/test-install-containers.sh) · [Installer release choice](../scripts/test-install-release-choice.py) · [Static check](../scripts/check-static-binary.sh)
+On an x86-64 host, the distribution name alone cannot tell you which binary to install. Two machines on Ubuntu 24.04 can need different archives because one lacks the SQLite runtime library.
 
-CI measures the released files on disk. On Linux x86-64 the full runtime has a 7 MiB limit. All native executables together have a 13 MiB limit, below the 13,863,704 bytes shipped for Linux x86-64 in 0.6.6. CI also builds each role independently with the same toolchain and settings. The macOS, Linux ARM64, and static x86-64 archives have separate caps, including the SQLite library bundled with the musl builds. Each role pays its standalone size less half of the bytes saved by linking them together. The CLI share must fit 3.5 MiB and the daemon share must fit 4 MiB. Separate checks measure startup time and peak resident memory from each public name. [Footprint measurement](../scripts/runtime-sizes.py) · [Startup and health checks](../scripts/test-runtime-footprint.py)
+| Linux host | Archive the installer selects |
+| --- | --- |
+| x86-64 with glibc 2.39 or later and `libsqlite3.so.0` | GNU, linked to the system libraries |
+| x86-64 with older glibc, musl, or no system SQLite library | Static musl, with SQLite included |
+| ARM64 | Static musl, with SQLite included |
 
-The installer stages the verified release on the destination filesystem, takes a kernel lock on the destination directory, and replaces each public path by rename. Both names point to the same inode on disk. A running process keeps its original inode and lease. A failed rename or handled interruption restores the previously published paths under the lock. After a power loss, rerunning the installer reinstates the complete release.
+<!-- watch[install.glibc] -->
+The [installer](../scripts/install.sh) checks `getconf GNU_LIBC_VERSION` and falls back to `ldd --version`. It looks for SQLite in `ldconfig -p` and the system library directories. Set `VAPOR_TARGET` to select a build for your architecture explicitly. Forcing the GNU build on a host that lacks either library can leave you with a binary that cannot start.
+
+The installer checks the release's `SHA256SUMS` before choosing an archive. If it cannot identify the C library, it prefers static musl and can use GNU when the release lists only GNU. If it knows the host needs musl and the release lacks that archive, it stops before replacing the installation. A download or checksum failure stops the install. [Release choice tests](../scripts/test-install-release-choice.py)
+
+For a pinned release, check the tag. Through 0.7.8, x86-64 Linux releases offered only GNU. Releases 0.7.0 through 0.7.2 require glibc 2.43. The [0.7.3 release](https://github.com/vaportown/vapor/releases/tag/v0.7.3) ran with glibc 2.39 and SQLite 3.45 on Ubuntu 24.04. The [release job](https://github.com/vaportown/vapor/actions/runs/47788838005) installed and ran the same archive on Ubuntu 26.04.
+
+### What the Linux checks measure
+
+The [container test](../scripts/test-install-containers.sh) installs without a network on a read-only root. On Ubuntu 22.04, Debian 12, AlmaLinux 9, Alpine, and stock Ubuntu 24.04 without SQLite, it expects musl. Adding SQLite to Ubuntu 24.04 changes the expected archive to GNU. In each container, the test runs `vapor trail`, starts `vapord`, and calls `vapor daemon status` through the local socket. A [separate check](../scripts/check-static-binary.sh) rejects a musl executable with a program interpreter or a shared library dependency.
+
+The performance tests spend most of their time in SQLite. Treat the figures below as measurements of that workload. They do not estimate how much memory a long-running daemon retains.
+
+| Measurement | Static build compared with glibc |
+| --- | --- |
+| Elapsed time on x86-64, three runner CPU types | About 1.2 times as long. Before SQLite had its own allocator, it took about twice as long. |
+| Elapsed time on ARM64, one runner CPU type | About the same |
+| Peak memory | 52.4 to 52.5 MiB for static versus 47.2 to 47.9 MiB for glibc, a difference of 4.5 to 5.3 MiB |
+
+### Release size limits
+
+<!-- claim[release.archive] -->
+CI measures the files after extraction. The two command names share the runtime image, so the [archive check](../scripts/runtime-sizes.py) counts the image once, adds the plugin host, and checks the bundled Trail executable separately. To see the limits in MiB for this checkout, run the command below from the repository root.
+
+```sh
+jq -r '.releaseTargets | to_entries[] | [.key, .value.imageMiB, .value.executablesMiB] | @tsv' budgets.json
+```
+
+<!-- watch[release.archive] -->
+The second column limits the runtime alone. The third limits the runtime plus the plugin host. The musl images include SQLite. Read `trailExecutableMiB` in [the same file](../budgets.json) for Trail's separate 6 MiB limit.
+
+| Release target | Runtime (MiB) | Runtime and plugin host (MiB) |
+| --- | ---: | ---: |
+| Linux x86-64 (GNU) | 16.75 | 23 |
+| Linux x86-64 (musl) | 18 | 25.5 |
+| Linux ARM64 (musl) | 14.75 | 21.25 |
+| Apple silicon Mac | 13 | 18.5 |
+
+<!-- claim[release.shares] -->
+[Linux CI](../scripts/check-budgets.sh) also builds the CLI and daemon separately to measure each one's share of the runtime. It subtracts half the bytes saved by linking them together from each standalone size, rounding each share up to a whole byte. The limit is 6.5 MiB for the CLI share and 10.5 MiB for the daemon share. See `vapor_bin_mb` and `vapord_bin_mb` in [the budgets](../budgets.json).
+
+[Startup and health tests](../scripts/test-runtime-footprint.py) measure startup time and peak resident memory for each command.
+
+### Upgrading an installation
+
+<!-- claim[install.layout] -->
+For a non-root installation under your home directory, the installer links the commands through `current`. An upgrade switches `current` to a new release directory in one rename. As root or outside your home directory, the installer replaces each executable by rename.
 
 The published 0.6.7 and 0.7.0 Mac archives were exercised on the same disposable project. The older daemon created a Forum thread, a reply, and a harness lease. The newer daemon read them and created a manual Mission. Starting 0.6.7 and then 0.7.0 again preserved the thread, lease, and Mission. Repeating the original create request returned its recorded result.
 

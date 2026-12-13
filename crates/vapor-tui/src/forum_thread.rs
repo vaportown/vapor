@@ -2,10 +2,11 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 //! Retain a line index for the current terminal width so idle paints visit only visible rows.
+use ratatui::text::Line;
 use std::cell::{Cell, RefCell};
-use unicode_segmentation::UnicodeSegmentation;
-use unicode_width::UnicodeWidthStr;
 use vapor_proto::ThreadPostNode;
+
+use crate::document::{Document, row_starts};
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Role {
@@ -19,12 +20,15 @@ struct Part {
     role: Role,
     source: String,
     panel: Option<String>,
+    reading: Option<Document>,
 }
 
 impl Part {
-    fn text(&self, source: bool) -> &str {
+    fn text(&self, source: bool, width: usize) -> &str {
         if source {
             &self.source
+        } else if let Some(reading) = &self.reading {
+            reading.for_width(width).text()
         } else {
             self.panel.as_deref().unwrap_or(&self.source)
         }
@@ -49,6 +53,7 @@ struct Layout {
 pub(crate) struct ThreadView {
     parts: Vec<Part>,
     pub(crate) has_panels: bool,
+    has_markdown: bool,
     pub(crate) workflow_links: Vec<String>,
     pub(crate) source: bool,
     pub(crate) offset: Cell<usize>,
@@ -56,18 +61,32 @@ pub(crate) struct ThreadView {
 }
 
 impl ThreadView {
-    pub(crate) fn new(title: &str, posts: &[ThreadPostNode]) -> Self {
+    pub(crate) fn has_reading(&self) -> bool {
+        self.has_panels || self.has_markdown
+    }
+
+    pub(crate) fn new(
+        title: &str,
+        posts: &[ThreadPostNode],
+        partial_first: bool,
+        partial_last: bool,
+    ) -> Self {
         let mut parts = vec![Part {
             role: Role::Title,
             source: crate::forum_panel::clean(title, false),
             panel: None,
+            reading: None,
         }];
         let mut remaining_bytes: usize = 256 * 1024;
+        let mut prose_bytes: usize = 256 * 1024;
         let mut remaining_panels = 32;
         let mut link_bytes = 256 * 1024;
         let mut workflow_links = Vec::new();
-        for post in posts {
-            if workflow_links.len() < 8 && post.body.len() <= link_bytes {
+        for (index, post) in posts.iter().enumerate() {
+            // A fragment can look like a complete card or Workflow link by accident.
+            let partial =
+                (partial_first && index == 0) || (partial_last && index + 1 == posts.len());
+            if !partial && workflow_links.len() < 8 && post.body.len() <= link_bytes {
                 link_bytes -= post.body.len();
                 for link in vapor_app_core::workflow_preview::links(&post.body) {
                     if !workflow_links.contains(&link) {
@@ -82,9 +101,11 @@ impl ThreadView {
                 role: Role::Author,
                 source: crate::forum_panel::clean(&post.author, false),
                 panel: None,
+                reading: None,
             });
             let mut panel = None;
-            if remaining_panels > 0
+            if !partial
+                && remaining_panels > 0
                 && post.body.len() <= crate::forum_panel::MAX_POST_BYTES
                 && post.body.starts_with("```vapor-view-v1")
             {
@@ -96,13 +117,33 @@ impl ThreadView {
                     remaining_bytes = 0;
                 }
             }
+            // The native card profile can reject a fence. Preserve that post as
+            // source, including malformed, over-budget, and partial envelopes.
+            // spec[impl forum.view.documents]
+            // Marking invisible characters can expand the displayed bytes.
+            // Beyond the page budget retain literal text with controls neutralized.
+            let within_budget = post.body.len() <= prose_bytes;
+            let source = if within_budget {
+                prose_bytes -= post.body.len();
+                crate::document::source_text(&post.body)
+            } else {
+                crate::forum_panel::clean(&post.body, true)
+            };
+            let reading = if !partial && within_budget && !post.body.contains("```vapor-view-v1") {
+                let doc = Document::read(&post.body);
+                doc.changes(&source).then_some(doc)
+            } else {
+                None
+            };
             parts.push(Part {
                 role: Role::Body,
-                source: crate::forum_panel::clean(&post.body, true),
+                source,
                 panel,
+                reading,
             });
         }
         Self {
+            has_markdown: parts.iter().any(|p| p.reading.is_some()),
             parts,
             has_panels: remaining_panels < 32,
             workflow_links,
@@ -112,7 +153,7 @@ impl ThreadView {
         }
     }
 
-    pub(crate) fn visible(&self, width: u16, height: u16) -> Vec<(Role, &str)> {
+    pub(crate) fn visible(&self, width: u16, height: u16) -> Vec<(Role, Line<'_>)> {
         if width == 0 || height == 0 {
             return Vec::new();
         }
@@ -126,7 +167,10 @@ impl ThreadView {
                 .parts
                 .iter()
                 .map(|part| {
-                    let starts = row_starts(part.text(self.source), usize::from(width));
+                    let starts = row_starts(
+                        part.text(self.source, usize::from(width)),
+                        usize::from(width),
+                    );
                     end += starts.len();
                     PartRows { end, starts }
                 })
@@ -145,12 +189,20 @@ impl ThreadView {
         let part_index = rows.partition_point(|p| p.end <= first);
         let mut output = Vec::with_capacity(height.min(total));
         for (part, index) in self.parts[part_index..].iter().zip(&rows[part_index..]) {
-            let text = part.text(self.source);
+            let text = part.text(self.source, usize::from(width));
             let start_row = first.saturating_sub(index.end - index.starts.len());
             for row in start_row..index.starts.len() {
-                let end = index.starts.get(row + 1).copied().unwrap_or(text.len());
-                let slice = &text[index.starts[row]..end];
-                output.push((part.role, slice.strip_suffix('\n').unwrap_or(slice)));
+                let line = match &part.reading {
+                    Some(doc) if !self.source => {
+                        doc.for_width(usize::from(width)).row(&index.starts, row)
+                    }
+                    _ => {
+                        let end = index.starts.get(row + 1).copied().unwrap_or(text.len());
+                        let slice = &text[index.starts[row]..end];
+                        Line::raw(slice.strip_suffix('\n').unwrap_or(slice))
+                    }
+                };
+                output.push((part.role, line));
                 if output.len() == height {
                     return output;
                 }
@@ -160,44 +212,106 @@ impl ThreadView {
     }
 }
 
-/// Every offset is a UTF-8 grapheme boundary. Preserve whitespace and prefer word breaks.
-fn row_starts(text: &str, width: usize) -> Vec<usize> {
-    let mut starts = vec![0];
-    let mut base = 0;
-    for line in text.split_inclusive('\n') {
-        let body = line.strip_suffix('\n').unwrap_or(line);
-        if body.len() > width || !body.is_ascii() {
-            let mut row_width = 0;
-            let mut last_break = None;
-            for (i, grapheme) in body.grapheme_indices(true) {
-                let cells = grapheme.width();
-                if row_width > 0 && row_width + cells > width {
-                    if let Some((after_space, used)) = last_break.take() {
-                        starts.push(base + after_space);
-                        row_width -= used;
-                    }
-                    if row_width > 0 && row_width + cells > width {
-                        starts.push(base + i);
-                        row_width = 0;
-                    }
-                }
-                row_width += cells;
-                if grapheme.chars().all(char::is_whitespace) {
-                    last_break = Some((i + grapheme.len(), row_width));
-                }
-            }
-        }
-        base += line.len();
-        if line.ends_with('\n') {
-            starts.push(base);
-        }
-    }
-    starts
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use unicode_segmentation::UnicodeSegmentation;
+
+    fn post(body: &str) -> ThreadPostNode {
+        ThreadPostNode {
+            id: "note".into(),
+            body: body.into(),
+            author: "Agent".into(),
+            created_at_secs: 1,
+            badge: None,
+        }
+    }
+
+    // spec[verify markdown.source.utf8]
+    #[test]
+    fn wrapping_and_styling_share_combining_and_emoji_boundaries() {
+        let thread = ThreadView::new(
+            "Title",
+            &[post("**e**\u{301} and `👩`\u{200d}🚀")],
+            false,
+            false,
+        );
+        let body = thread.parts.last().unwrap().text(false, 14);
+        assert_eq!(body, "e\u{301} and 👩‍🚀");
+        for width in 1..=14 {
+            let mut offset = 0;
+            for (role, line) in thread.visible(width, 32) {
+                if !matches!(role, Role::Body) {
+                    continue;
+                }
+                for span in line.spans {
+                    assert!(body.grapheme_indices(true).any(|(i, _)| i == offset));
+                    assert!(body[offset..].starts_with(span.content.as_ref()));
+                    offset += span.content.len();
+                }
+            }
+            assert_eq!(offset, body.len());
+        }
+    }
+
+    // spec[verify markdown.budget.degrade]
+    #[test]
+    fn literal_chunks_rejoin_without_inventing_line_breaks() {
+        let body = format!("# {}終", "é".repeat(66_000));
+        let view = ThreadView::new("Title", &[post(&body)], false, false);
+        assert_eq!(view.parts.last().unwrap().text(false, 28), body);
+        view.offset.set(usize::MAX);
+        assert!(view.visible(28, 1)[0].1.to_string().ends_with('終'));
+    }
+
+    // spec[verify markdown.table.narrow]
+    #[test]
+    fn tables_align_terminal_cells_then_keep_labels_with_values_on_resize() {
+        let table = "| Project | Result |\n| --- | --- |\n| Café | Passed |\n| 東 | Tested |\n";
+        let view = ThreadView::new("Title", &[post(table)], false, false);
+        let body = |width| {
+            view.visible(width, 20)
+                .into_iter()
+                .filter(|(role, _)| matches!(role, Role::Body))
+                .map(|(_, line)| line.to_string())
+                .collect::<Vec<_>>()
+        };
+        let wide = body(50);
+        assert_eq!(
+            wide,
+            ["Project │ Result", "Café    │ Passed", "東      │ Tested"]
+        );
+        let narrow = body(14);
+        for line in [
+            "Project  Café",
+            "Result  Passed",
+            "Project  東",
+            "Result  Tested",
+        ] {
+            assert!(narrow.iter().any(|s| s == line), "{line} in {narrow:?}");
+        }
+        assert_eq!(body(50), wide);
+    }
+
+    // spec[verify forum.view.documents]
+    #[test]
+    fn neither_edge_of_a_partial_post_enters_the_reader() {
+        let body = "**Partial**";
+        let view = ThreadView::new(
+            "Title",
+            &[post(body), post("## Middle"), post(body)],
+            true,
+            true,
+        );
+        let rows: Vec<_> = view
+            .visible(40, 10)
+            .into_iter()
+            .filter(|(role, _)| matches!(role, Role::Body))
+            .map(|(_, line)| line.to_string())
+            .collect();
+        assert_eq!(rows, [body, "Middle", body]);
+        assert!(!view.has_panels && view.has_reading());
+    }
 
     #[test]
     fn wraps_without_splitting_graphemes_and_retains_all_spaces_and_empty_lines() {
@@ -214,7 +328,7 @@ mod tests {
 
     #[test]
     fn scrolling_and_height_changes_reuse_the_same_wrap_index() {
-        let thread = ThreadView::new("A long title for a narrow window", &[]);
+        let thread = ThreadView::new("A long title for a narrow window", &[], false, false);
         let top = thread.visible(6, 2);
         let address = || {
             thread.layout.borrow().as_ref().unwrap().parts[0]
@@ -225,10 +339,10 @@ mod tests {
         thread.offset.set(usize::MAX);
         let bottom = thread.visible(6, 1);
         assert_ne!(top[0].1, bottom[0].1);
-        assert_eq!(bottom[0].1, "window");
+        assert_eq!(bottom[0].1.to_string(), "window");
         assert_eq!(first, address());
         assert_eq!(
-            thread.visible(72, 1)[0].1,
+            thread.visible(72, 1)[0].1.to_string(),
             "A long title for a narrow window"
         );
     }

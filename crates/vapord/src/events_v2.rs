@@ -165,6 +165,10 @@ impl EventLogNotes {
         *self.closing.borrow()
     }
 
+    pub(crate) fn closing(&self) -> watch::Receiver<bool> {
+        self.closing.subscribe()
+    }
+
     /// How many broadcasts the log failed to record, and when the latest was lost.
     pub(crate) fn lost(&self) -> (u64, Option<Timestamp>) {
         let lost = self.lost.load(Ordering::Relaxed);
@@ -846,6 +850,7 @@ pub(crate) fn routes(
     let routes = if matches!(rule, HostRule::Socket | HostRule::Loopback(_)) {
         routes
             .merge(crate::mission_commands::routes().layer(axum::Extension(guard.clone())))
+            .merge(crate::session_approval::routes().layer(axum::Extension(guard.clone())))
             .merge(
                 crate::session_views::management(guard.state.clone())
                     .merge(crate::selection_effects::routes())
@@ -951,6 +956,12 @@ async fn meta(
             levels: Vec::new(),
         });
     }
+    if rule == HostRule::Relay && state.database_path().is_some() {
+        meta.features.push(vapor_events::Feature {
+            name: crate::files::capture::FEATURE.into(),
+            levels: Vec::new(),
+        });
+    }
     if rule != HostRule::Remote {
         meta.features.push(vapor_events::Feature {
             name: vapor_proto::dispatch::MODEL_SELECTION_FEATURE.into(),
@@ -958,35 +969,48 @@ async fn meta(
         });
     }
     if matches!(rule, HostRule::Socket | HostRule::Loopback(_)) {
+        if state.mission_checkpoint_reminders() {
+            meta.features.push(vapor_events::Feature {
+                name: vapor_proto::session_approval::CHECKPOINT_FEATURE.into(),
+                levels: Vec::new(),
+            });
+        }
         for name in [
             vapor_proto::selection_effects::FEATURE,
+            vapor_proto::selection_effects::FUEL_FEATURE,
+            vapor_proto::session_approval::FEATURE,
+            vapor_proto::dispatch::DISPATCH_RECEIPTS_FEATURE,
+            vapor_proto::dispatch::PROVIDER_RECEIPTS_FEATURE,
             vapor_proto::session_views::READ_FEATURE,
             vapor_proto::session_views::SUBSCRIPTIONS_FEATURE,
+            vapor_proto::forum_claim::FEATURE,
             vapor_proto::fuel_views::READ_FEATURE,
+            "local-field-fuel-marks-v1",
             vapor_notify::LOCAL_ANSWER_FEATURE,
             "local-forum-quotes-v1",
             "local-forum-quotes-origin-session-v1",
             vapor_proto::chapters::FEATURE,
             vapor_proto::chapters::COMPLETION_FEATURE,
+            vapor_proto::chapters::SUMMARIES_FEATURE,
             vapor_proto::search::HISTORY_HYBRID_FEATURE,
         ] {
+            // spec[impl naming.compat.features]
+            let levels = if name == vapor_proto::session_approval::FEATURE {
+                vec![vapor_events::registry::LAUNCH_CHOICE_LEVEL.into()]
+            } else {
+                Vec::new()
+            };
             meta.features.push(vapor_events::Feature {
                 name: name.into(),
-                levels: Vec::new(),
+                levels,
             });
         }
     }
     for spec in &mut meta.event_types {
         spec.emitted = state.records_event_type(&spec.name);
     }
-    // What a client gates on beside the event log: renaming sessions, discovering local
-    // sign-ins, and self-update with its restart policy.
-    for name in [
-        "rename",
-        "account-discovery",
-        "update",
-        "confirmed-session-archive",
-    ] {
+    // Clients gate local sign-in discovery, self-update, and archive on these features.
+    for name in ["account-discovery", "update", "confirmed-session-archive"] {
         meta.features.push(vapor_events::Feature {
             name: name.to_owned(),
             levels: Vec::new(),

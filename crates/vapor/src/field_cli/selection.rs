@@ -26,13 +26,11 @@ fn review(op: &str, bytes: &[u8]) -> Result<(&'static str, Review), String> {
     match op {
         "prepare" => {
             let r: PrepareSelection = decode(bytes, INVALID)?;
-            let SelectionSource::FieldForumQuote { quote_id, revision } = &r.source;
             if !request_id(&r.request_id)
                 || !identity_text(&r.host_id, 256)
                 || !identity_text(&r.project, 1024)
                 || !identity_text(&r.recipient.task_id, 256)
-                || !request_id(quote_id)
-                || !request_id(revision)
+                || !r.source.valid()
             {
                 return Err(INVALID.into());
             }

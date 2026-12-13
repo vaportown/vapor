@@ -9,6 +9,7 @@ pub mod dispatch;
 pub mod field_evidence;
 pub mod field_feedback;
 pub mod field_memory;
+pub mod forum_claim;
 pub mod fuel_views;
 pub mod messaging_shepherd;
 pub mod missions;
@@ -16,6 +17,7 @@ pub mod pool_governor;
 
 pub mod search;
 pub mod selection_effects;
+pub mod session_approval;
 pub mod session_views;
 
 pub mod surface;
@@ -564,6 +566,46 @@ pub enum SessionActivity {
     NeedsYou,
 }
 
+/// Fixed, public working states. Unknown work carries no inference timing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LiveActivity {
+    Working,
+    Thinking,
+    ReadingFiles,
+    EditingFiles,
+    RunningCommands,
+    Searching,
+    CallingTools,
+}
+
+impl LiveActivity {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Working => "Working",
+            Self::Thinking => "Thinking",
+            Self::ReadingFiles => "Reading files",
+            Self::EditingFiles => "Editing files",
+            Self::RunningCommands => "Running commands",
+            Self::Searching => "Searching",
+            Self::CallingTools => "Calling tools",
+        }
+    }
+
+    pub fn from_label(label: &str) -> Option<Self> {
+        [
+            Self::Working,
+            Self::Thinking,
+            Self::ReadingFiles,
+            Self::EditingFiles,
+            Self::RunningCommands,
+            Self::Searching,
+            Self::CallingTools,
+        ]
+        .into_iter()
+        .find(|activity| activity.label() == label)
+    }
+}
+
 /// How a task came to be tracked.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -614,9 +656,6 @@ pub struct TaskRecord {
     pub attention: Option<TaskAttention>,
     #[serde(default, skip_serializing_if = "TaskOrigin::is_dispatch")]
     pub origin: TaskOrigin,
-    /// A person chose `title`: automatic renaming leaves it alone until it is unpinned.
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub title_pinned: bool,
     /// Open extension facets bag (`namespace -> json`), omitted on the wire when empty.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub facets: BTreeMap<String, serde_json::Value>,
@@ -627,11 +666,21 @@ fn is_false(value: &bool) -> bool {
 }
 
 impl TaskRecord {
-    /// Identifies a resume initiated by a native Claude conversation ID.
+    /// Whether the wrapper must register this resume before starting Claude.
+    /// Earlier session-ID resumes used an ordinary wrapper without that step.
     pub fn resumes_native_conversation(&self) -> bool {
         self.provider == ProviderKind::Claude
             && self.facets.get(RESUME_FACET).is_some_and(|resume| {
                 resume["from"].as_str().is_some_and(|original| {
+                    if resume["register_before_start"] == true {
+                        return !original.is_empty()
+                            && original != self.id
+                            && resume["id"].as_str().is_some_and(is_conversation_id)
+                            && self.id.rsplit_once("-resume-").is_some_and(|(base, at)| {
+                                original.split("-resume-").next() == Some(base)
+                                    && at.parse::<u64>().is_ok_and(|n| n.to_string() == at)
+                            });
+                    }
                     is_conversation_id(original)
                         && self
                             .id
@@ -756,6 +805,47 @@ impl TaskRecord {
     }
 }
 
+/// Merge strategy used when `vapor land` merges a change request.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum MergeMethod {
+    #[default]
+    Squash,
+    Merge,
+    Rebase,
+}
+
+impl MergeMethod {
+    /// The wire and CLI name.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Squash => "squash",
+            Self::Merge => "merge",
+            Self::Rebase => "rebase",
+        }
+    }
+
+    /// Parses a CLI or wire merge method name.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "squash" => Some(Self::Squash),
+            "merge" => Some(Self::Merge),
+            "rebase" => Some(Self::Rebase),
+            _ => None,
+        }
+    }
+
+    /// Whether this is the default `squash` strategy.
+    #[must_use]
+    pub fn is_squash(&self) -> bool {
+        matches!(self, Self::Squash)
+    }
+}
+
 /// Request payload for `POST /v1/landings`: watch a pushed pull request for a session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LandRequest {
@@ -772,6 +862,12 @@ pub struct LandRequest {
     /// Queue the merge once the required checks pass. `false` only watches.
     #[serde(default = "default_true")]
     pub merge: bool,
+    /// Explicitly upgrade an existing watch-only landing to merge in place.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub upgrade_merge: bool,
+    /// Merge strategy (`squash`, `merge`, or `rebase`). Defaults to `squash`.
+    #[serde(default, skip_serializing_if = "MergeMethod::is_squash")]
+    pub merge_method: MergeMethod,
     /// The wrapper of the session that asked types the lines `vapord` holds for
     /// it (`VAPOR_SESSION_LINES`). A wrapper from before that marker leaves it out.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -822,6 +918,9 @@ pub struct LandingRecord {
     pub detail: String,
     /// Whether `vapord` queues the merge once the required checks pass.
     pub merge: bool,
+    /// Merge strategy (`squash`, `merge`, or `rebase`). Omitted when `squash`.
+    #[serde(default, skip_serializing_if = "MergeMethod::is_squash")]
+    pub merge_method: MergeMethod,
     /// The head commit the checks were last read for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head_sha: Option<String>,
@@ -909,16 +1008,10 @@ impl InboxSettle {
     pub const LEFT_IN_EDITOR: &'static str = "left_in_editor";
 }
 
-/// Request payload for `POST /v1/tasks/{id}/rename`. A title pins that name; `null` (or an
-/// empty one) unpins it and returns the task to its automatic name.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct RenameTaskRequest {
-    #[serde(default)]
-    pub title: Option<String>,
-}
-
 /// Request payload for `POST /v1/dispatch`.
+/// Ignoring a field from a newer route can turn a receipt lookup into a launch.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DispatchRequest {
     pub prompt: String,
     #[serde(default)]
@@ -1457,6 +1550,14 @@ pub struct ViewSection {
     pub items: Vec<ViewListItem>,
 }
 
+/// Inclusive position in a Forum thread, with a UTF-8 byte offset into the displayed post.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForumPageCursor {
+    pub post: String,
+    #[serde(default)]
+    pub offset: usize,
+}
+
 /// Post node inside [`ViewNode::ThreadView`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ThreadPostNode {
@@ -1501,6 +1602,10 @@ pub enum ViewNode {
         title: String,
         status: String,
         posts: Vec<ThreadPostNode>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        start: Option<ForumPageCursor>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        next: Option<ForumPageCursor>,
     },
     KeyValueCard {
         title: String,
@@ -1773,7 +1878,10 @@ pub struct MlIconResponse {
 }
 
 /// Capability permission scopes declared by a `.vpkg` or local Vapor plugin.
+/// Every accepted field must participate in the signed permission review.
+// spec[ref plugin.permission.scopes]
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PluginPermissions {
     #[serde(default)]
     pub storage: bool,
@@ -1846,6 +1954,9 @@ pub struct ForumTask {
     pub fence: i64,
     #[serde(default)]
     pub advisory_paths: Vec<String>,
+    /// Claim deadline in Unix seconds. An unconfirmed replica carries a reported deadline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_secs: Option<u64>,
     #[serde(default)]
     pub depends_on: Vec<String>,
     pub updated_at_secs: u64,
@@ -2060,9 +2171,6 @@ mod tests {
         focus_task_response: FocusTaskResponse,
         project_info: ProjectInfo,
         pool_events: BTreeMap<String, PoolEvent>,
-        renamed_task_record: TaskRecord,
-        rename_task_request: RenameTaskRequest,
-        unpin_task_request: RenameTaskRequest,
         plugin_infos: Vec<PluginInfo>,
     }
 
@@ -2238,14 +2346,12 @@ mod tests {
             model: None,
             attention: None,
             origin: TaskOrigin::Dispatch,
-            title_pinned: false,
             facets: BTreeMap::new(),
         };
 
         let dispatch_response = DispatchResponse {
             task: task_record.clone(),
         };
-        let task_record_for_rename = task_record.clone();
 
         let focus_task_response = FocusTaskResponse {
             focused_block: true,
@@ -2384,15 +2490,6 @@ mod tests {
             focus_task_response,
             project_info,
             pool_events,
-            renamed_task_record: TaskRecord {
-                title: "Router lint cleanup".to_string(),
-                title_pinned: true,
-                ..task_record_for_rename
-            },
-            rename_task_request: RenameTaskRequest {
-                title: Some("Router lint cleanup".to_string()),
-            },
-            unpin_task_request: RenameTaskRequest { title: None },
             plugin_infos: vec![
                 PluginInfo {
                     name: "builtin:session-namer".to_string(),
@@ -2588,6 +2685,7 @@ mod tests {
                 checks_total: 5,
                 detail: "build failed".into(),
                 merge: true,
+                merge_method: MergeMethod::Squash,
                 head_sha: Some("0123abcd".into()),
                 sessions: vec!["record-1".into()],
                 merge_queued: false,

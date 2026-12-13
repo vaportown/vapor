@@ -4,6 +4,7 @@
 """Run the packaged CLI, session helper and daemon with synthetic data in a real terminal."""
 import errno
 import fcntl
+import http.client
 import json
 import os
 from pathlib import Path
@@ -29,6 +30,7 @@ def read_until(master, marker):
         assert left > 0, ('terminal did not show', marker, bytes(received[-120:]))
         if select.select([master], [], [], left)[0]:
             received.extend(os.read(master, 16384))
+            del received[:-65536]
 
 
 def own_terminal():
@@ -36,7 +38,7 @@ def own_terminal():
     fcntl.ioctl(0, termios.TIOCSCTTY, 0)
 
 
-def exercise_terminal(root, env, cli):
+def exercise_terminal(root, env, cli, endpoint):
     master, slave = pty.openpty()
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 35, 135, 0, 0))
     terminal = subprocess.Popen([BINARIES / 'vapor'], cwd=root, env=env,
@@ -44,9 +46,21 @@ def exercise_terminal(root, env, cli):
     os.close(slave)
     try:
         read_until(master, b'ORIGINALTITLE')
-        renamed = cli('tasks', 'rename', 'session-demo', 'STREAMEDTITLE')
-        assert renamed.returncode == 0, renamed.stderr
-        read_until(master, b'STREAMED')
+        assert cli('tasks', 'rename', 'session-demo', 'Manual').returncode != 0
+        # A terminal sends only changed cells. Moving from Working through
+        # Thinking changes every column before the Reading files update.
+        for label in ('Thinking', 'Reading files'):
+            connection = http.client.HTTPConnection(endpoint.removeprefix('http://'), timeout=5)
+            try:
+                event = dict(type='session_status', session_id='demo-wrapper',
+                             activity='working', detail=label)
+                connection.request('POST', '/v1/events/emit', json.dumps({'event': event}),
+                                   {'Authorization': 'Bearer ' + env['VAPOR_AUTH_TOKEN'],
+                                    'Content-Type': 'application/json'})
+                assert connection.getresponse().status == 204
+            finally:
+                connection.close()
+            read_until(master, label.encode())
         children = subprocess.run(['pgrep', '-P', str(terminal.pid)], capture_output=True, text=True, check=True)
         helpers = {int(pid) for pid in children.stdout.split()}
         assert helpers, 'live session helper exited before terminal closed'
@@ -72,16 +86,35 @@ def exercise_terminal(root, env, cli):
         os.close(master)
         if terminal.poll() is None:
             terminal.terminate()
-            terminal.wait(timeout=6)
+            try:
+                terminal.wait(timeout=6)
+            except subprocess.TimeoutExpired:
+                terminal.kill()
+                terminal.wait(timeout=6)
+
+
+def scoped_summary_denial(root):
+    # A scoped caller must fail before parsing input or reading the person's credentials.
+    for key in ("VAPOR_AUTH_TOKEN", "VAPOR_CLOUD_TOKEN", "VAPOR_SESSION_ID"):
+        home = root / key
+        home.mkdir()
+        denied = subprocess.run(
+            [BINARIES / "vapor", "history", "session-summaries", "--query-stdin"],
+            input=b"{}", cwd=home, env={"HOME": str(home), "PATH": os.defpath, key: "fixture"},
+            capture_output=True, timeout=12,
+        )
+        assert denied.returncode and not denied.stdout, key
+        assert b"requires the person's local client" in denied.stderr, (key, denied.stderr)
 
 
 def qualify(root):
+    scoped_summary_denial(root)
     plugins = root / 'plugins'
     plugins.mkdir()
     sock = root / 'v.sock'
     env = {'USERPROFILE': str(root), 'PATH': str(plugins), 'TERM': 'xterm-256color',
            'VAPOR_DAEMON_URL': 'unix://' + str(sock), 'VAPOR_AUTH_TOKEN': 'surface-test-token'}
-    row = dict(id='session-demo', prompt='synthetic', title='ORIGINALTITLE', cwd='', project='Fixture',
+    row = dict(id='session-demo', session_id='demo-wrapper', prompt='synthetic', title='ORIGINALTITLE', cwd='', project='Fixture',
                rex_session='', provider='codex', state='working', headline='', created_at_secs=5, updated_at_secs=5)
     (root / 'tasks.json').write_text(json.dumps([row]))
     log = root / 'daemon.log'
@@ -104,7 +137,7 @@ def qualify(root):
             assert original.returncode == 0 and b'ORIGINALTITLE' in original.stdout, original.stderr
         denied = cli('tasks', environment={**env, 'VAPOR_AUTH_TOKEN': 'wrong'})
         assert denied.returncode != 0 and b'401' in denied.stderr and b'ORIGINALTITLE' not in denied.stdout
-        exercise_terminal(root, env, cli)
+        exercise_terminal(root, env, cli, address[1])
     finally:
         daemon.terminate()
         daemon.wait(timeout=5)

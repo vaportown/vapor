@@ -369,21 +369,7 @@ pub fn hard_floor_with(
             // Each reading only adds reasons to ask.
             // A backslash ending a line can itself be escaped or sit in a comment, where it
             // joins nothing: read the lines as they came, before joining, as well.
-            let blind = line.replace(['\'', '"'], " ");
-            let unjoined = request.replace(['\'', '"'], " ");
-            command_floor(&line, facts, 0)
-                .or_else(|| command_floor(&line.replace('\n', " "), facts, 0))
-                .or_else(|| command_floor(&line.replace('\n', ""), facts, 0))
-                .or_else(|| line.split('\n').find_map(|l| command_floor(l, facts, 0)))
-                .or_else(|| command_floor(&blind, facts, 0))
-                .or_else(|| blind.split('\n').find_map(|l| command_floor(l, facts, 0)))
-                .or_else(|| command_floor(request, facts, 0))
-                .or_else(|| request.split('\n').find_map(|l| command_floor(l, facts, 0)))
-                .or_else(|| {
-                    unjoined
-                        .split('\n')
-                        .find_map(|l| command_floor(l, facts, 0))
-                })
+            command_forms(request, &line, |form| command_floor(form, facts, 0))
         }
         ApprovalActionKind::Edit => {
             if names_secret_file(request, facts) {
@@ -532,8 +518,7 @@ pub fn fast_allow_for_oversight(
         return None;
     }
     let cwd = facts.cwd.trim_end_matches('/');
-    let broad_cwd =
-        cwd.is_empty() || cwd == "/" || facts.home.is_some_and(|h| h.trim_end_matches('/') == cwd);
+    let broad_cwd = broad_folder(cwd, facts.home);
     let safe_workspace_path = |target: &str, active_cwd: &str| -> bool {
         let target = target.trim();
         if target.is_empty() || runs_later(target, active_cwd, facts.home) {
@@ -545,7 +530,7 @@ pub fn fast_allow_for_oversight(
         if secret_path(&path.to_ascii_lowercase(), false) {
             return false;
         }
-        in_temp(&path) || (!broad_cwd && strictly_inside(&path, active_cwd))
+        in_temp(&path, facts.home) || (!broad_cwd && strictly_inside(&path, active_cwd))
     };
 
     match kind {
@@ -728,7 +713,7 @@ fn fast_allow_command(
         if secret_path(&path.to_ascii_lowercase(), false) {
             return false;
         }
-        in_temp(&path) || (!broad_cwd && strictly_inside(&path, initial_cwd))
+        in_temp(&path, facts.home) || (!broad_cwd && strictly_inside(&path, initial_cwd))
     };
     let safe_path = |target: &str, cwds: &[String]| -> bool {
         cwds.iter().all(|active| safe_path_from(target, active))
@@ -1194,7 +1179,52 @@ fn open_quoting(text: &str) -> bool {
     quote.is_some() || depth > 0 || backquoted
 }
 
-/// `text` with each backslash-newline removed: the shell reads both lines as one.
+// spec[impl approval-request.floor]
+// Each call evaluates a pure rule against the same facts. Only repeat a
+// transformation when it can change the bytes passed to the rule. Preserve
+// the first match across quotes, separate lines, and continuations.
+fn command_forms(
+    request: &str,
+    line: &str,
+    mut check: impl FnMut(&str) -> Option<&'static str>,
+) -> Option<&'static str> {
+    if let Some(reason) = check(line) {
+        return Some(reason);
+    }
+    let multiline = line.contains('\n');
+    if multiline
+        && let Some(reason) = check(&line.replace('\n', " "))
+            .or_else(|| check(&line.replace('\n', "")))
+            .or_else(|| line.split('\n').find_map(&mut check))
+    {
+        return Some(reason);
+    }
+    if line.contains(['\'', '"']) {
+        let blind = line.replace(['\'', '"'], " ");
+        if let Some(reason) = check(&blind) {
+            return Some(reason);
+        }
+        if multiline && let Some(reason) = blind.split('\n').find_map(&mut check) {
+            return Some(reason);
+        }
+    }
+    if line == request {
+        return None;
+    }
+    check(request)
+        .or_else(|| request.split('\n').find_map(&mut check))
+        .or_else(|| {
+            if !request.contains(['\'', '"']) {
+                return None;
+            }
+            request
+                .replace(['\'', '"'], " ")
+                .split('\n')
+                .find_map(check)
+        })
+}
+
+/// Remove each backslash and the newline that follows it before reading the command.
 fn join_continuations(text: &str) -> String {
     text.replace("\\\r\n", "").replace("\\\n", "")
 }
@@ -1282,9 +1312,12 @@ fn command_floor(line: &str, facts: &FloorFacts<'_>, depth: usize) -> Option<&'s
                 .iter()
                 .find(|w| !matches!(w.as_str(), "-P" | "-L" | "-e" | "-@" | "--"));
             match target.map(|t| resolve(t, &cwd, home)) {
-                Some(Some(target)) if strictly_inside(&target, &cwd) => cwd = target,
-                // Inside a temporary folder, deletes are judged from there.
-                Some(Some(target)) if in_temp(&target) => cwd = target,
+                Some(Some(target))
+                    if in_temp(&target, home)
+                        || (!broad_folder(&cwd, home) && strictly_inside(&target, &cwd)) =>
+                {
+                    cwd = target;
+                }
                 _ => left_folder = true,
             }
         }
@@ -1539,18 +1572,69 @@ fn strictly_inside(path: &str, folder: &str) -> bool {
     !folder.is_empty() && path.len() > folder.len() + 1 && path.starts_with(&format!("{folder}/"))
 }
 
-/// Whether `path` is inside a temporary folder, other than the folder itself.
-fn in_temp(path: &str) -> bool {
-    [
-        "/tmp",
-        "/private/tmp",
-        "/var/tmp",
-        "/private/var/tmp",
-        "/var/folders",
-        "/private/var/folders",
-    ]
-    .iter()
-    .any(|temp| strictly_inside(path, temp))
+// spec[impl approval-request.floor]
+// A temporary parent does not make a home disposable. Compare both spellings
+// macOS uses for temporary folders without following links in the filesystem.
+fn temp_spelling(path: &str) -> &str {
+    path.strip_prefix("/private")
+        .filter(|s| {
+            matches!(*s, "/tmp" | "/var") || s.starts_with("/tmp/") || s.starts_with("/var/")
+        })
+        .unwrap_or(path)
+}
+
+fn temporary_child(path: &str) -> bool {
+    ["/tmp/", "/var/tmp/", "/var/folders/"]
+        .iter()
+        .any(|root| path.starts_with(root))
+}
+
+fn broad_folder(folder: &str, home: Option<&str>) -> bool {
+    let folder = folder.trim_end_matches('/');
+    if folder.is_empty() {
+        return true;
+    }
+    let Some(home) = home else { return false };
+    // Expand the configured value as a path. Trimming it like a command
+    // argument would lose a final space in the directory name.
+    let Some(home) = resolve("~", "/", Some(home)) else {
+        return true;
+    };
+    if folder == home {
+        return true;
+    }
+    // Only use aliases to withhold permission, including on case-sensitive hosts.
+    let home = home.to_ascii_lowercase();
+    let home = temp_spelling(&home);
+    if !temporary_child(home) && !matches!(home, "/tmp" | "/var/tmp" | "/var/folders") {
+        return false;
+    }
+    let folder = folder.to_ascii_lowercase();
+    let folder = temp_spelling(&folder);
+    folder == home || folder == "/private" || strictly_inside(home, folder)
+}
+
+/// A scratch folder must be separate from the person's home, including
+/// when a shell pattern could select the home or one of its parents.
+fn in_temp(path: &str, home: Option<&str>) -> bool {
+    let path = temp_spelling(path);
+    if !temporary_child(path) {
+        return false;
+    }
+    let Some(home) = home else { return true };
+    let Some(home) = resolve("~", "/", Some(home)) else {
+        return false;
+    };
+    let home = home.to_ascii_lowercase();
+    let home = temp_spelling(&home);
+    let path = path.to_ascii_lowercase();
+    home != "/"
+        && path != home
+        && !strictly_inside(home, &path)
+        && !strictly_inside(&path, home)
+        && !path
+            .find(['*', '?', '[', '{'])
+            .is_some_and(|at| home.starts_with(&path[..at]))
 }
 
 /// Whether deleting `target` from `cwd` stays inside the working folder or a temporary
@@ -1559,7 +1643,7 @@ fn safe_to_delete(target: &str, cwd: &str, home: Option<&str>) -> bool {
     let Some(path) = resolve(target, cwd, home) else {
         return false;
     };
-    if in_temp(&path) {
+    if in_temp(&path, home) {
         return true;
     }
     // A cache inside one of the home folder's cache folders, but not the folder itself.
@@ -1570,9 +1654,7 @@ fn safe_to_delete(target: &str, cwd: &str, home: Option<&str>) -> bool {
     {
         return true;
     }
-    let broad =
-        cwd == "/" || cwd.is_empty() || home.is_some_and(|h| h.trim_end_matches('/') == cwd);
-    !broad && strictly_inside(&path, cwd)
+    !broad_folder(cwd, home) && strictly_inside(&path, cwd)
 }
 
 /// Whether `target` names the whole working folder, everything in it, or its repository.
@@ -1715,7 +1797,7 @@ fn deletes(
                     )
                 });
                 let at_top = |root: &str| resolve(root, cwd, home).is_some_and(|p| p == cwd);
-                let broad = cwd == "/" || home.is_some_and(|h| h.trim_end_matches('/') == cwd);
+                let broad = broad_folder(cwd, home);
                 let from_top = roots.is_empty() || roots.iter().any(|r| at_top(r));
                 if from_top && (!filtered || broad) {
                     return Some(WHOLE);
@@ -2697,6 +2779,63 @@ mod tests {
     const CWD: &str = "/work/site";
     const HOME: Option<&str> = Some("/Users/me");
 
+    // spec[verify approval-request.floor]
+    #[test]
+    fn single_line_commands_check_each_distinct_form_once() {
+        for (text, expected) in [
+            ("cargo test", vec!["cargo test"]),
+            ("echo 'a b'", vec!["echo 'a b'", "echo  a b "]),
+            ("", vec![""]),
+        ] {
+            let mut seen = Vec::new();
+            let result = command_forms(text, &join_continuations(text), |form| {
+                seen.push(form.to_owned());
+                None
+            });
+            assert_eq!(result, None);
+            assert_eq!(seen, expected);
+        }
+    }
+
+    // spec[verify approval-request.floor]
+    proptest::proptest! {
+        #[test]
+        fn command_forms_keep_every_first_occurrence_in_order(
+            chars in proptest::collection::vec(
+                proptest::prop_oneof![
+                    proptest::sample::select(vec!['a', '\\', '\r', '\n', '\'', '"', ' ']),
+                    proptest::prelude::any::<char>()
+                ], 0..60
+            )
+        ) {
+            let raw: String = chars.into_iter().collect();
+            let line = join_continuations(&raw);
+            let blind = line.replace(['\'', '"'], " ");
+            let original = raw.replace(['\'', '"'], " ");
+            // Reference order for an arbitrary deterministic rule that stops at
+            // its first match. Repeated byte strings give it the same result.
+            let mut reference = vec![line.clone(), line.replace('\n', " "), line.replace('\n', "")];
+            reference.extend(line.split('\n').map(String::from));
+            reference.push(blind.clone());
+            reference.extend(blind.split('\n').map(String::from));
+            reference.push(raw.clone());
+            reference.extend(raw.split('\n').map(String::from));
+            reference.extend(original.split('\n').map(String::from));
+            let mut actual = Vec::new();
+            let result = command_forms(&raw, &line, |form| {
+                actual.push(form.to_owned());
+                None
+            });
+            let distinct = |mut v: Vec<String>| {
+                let mut seen = std::collections::BTreeSet::new();
+                v.retain(|item| seen.insert(item.clone()));
+                v
+            };
+            proptest::prop_assert_eq!(result, None);
+            proptest::prop_assert_eq!(distinct(actual), distinct(reference));
+        }
+    }
+
     fn floor(command: &str) -> Option<&'static str> {
         hard_floor(Command, command, CWD, HOME)
     }
@@ -2841,6 +2980,134 @@ mod tests {
     fn a_session_in_the_home_folder_deletes_nothing_recursively_on_its_own() {
         assert!(hard_floor(Command, "rm -rf build", "/Users/me", HOME).is_some());
         assert!(hard_floor(Command, "rm -rf build", "/", HOME).is_some());
+    }
+
+    // spec[verify approval-request.floor]
+    #[test]
+    fn temporary_home_keeps_the_same_delete_boundary() {
+        let home = Some("/private/tmp/team/user/");
+        for command in [
+            "rm -rf ~",
+            "rm -rf ~/x",
+            "rm ${HOME}/notes",
+            "rm -rf $HOME/build/../archive",
+            "rm -rf /tmp/team/user/x",
+            "rm -rf /tmp/team",
+            "rm -rf /tmp/team/*",
+            "cd ~/archive && rm notes",
+            "find ~ -name '*.old' -delete",
+            "rsync --delete src/ ~/archive/",
+        ] {
+            assert!(
+                hard_floor(Command, command, CWD, home).is_some(),
+                "{command}"
+            );
+        }
+        for cwd in [
+            "/private",
+            "/tmp/team",
+            "/tmp/team/user",
+            "/private/tmp/team/user",
+        ] {
+            for command in ["rm -rf ~/x", "find . -name '*.old' -delete"] {
+                assert!(
+                    hard_floor(Command, command, cwd, home).is_some(),
+                    "{cwd}: {command}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn temporary_home_case_variants_do_not_grant_scratch_access() {
+        let facts = FloorFacts {
+            cwd: "/tmp/team/user",
+            home: Some("/private/tmp/Team/User"),
+            branch: None,
+        };
+        assert!(hard_floor_with(Command, "rm notes", &facts).is_some());
+        assert!(fast_allow_with(Edit, "notes", &facts).is_none());
+    }
+
+    #[test]
+    fn temporary_home_preserves_spaces_in_the_configured_path() {
+        let facts = FloorFacts {
+            cwd: CWD,
+            home: Some("/private/tmp/team/user "),
+            branch: None,
+        };
+        assert!(hard_floor_with(Command, "rm ~/notes", &facts).is_some());
+        assert!(fast_allow_with(Edit, "~/notes", &facts).is_none());
+    }
+
+    #[test]
+    fn temporary_home_is_recognized_after_path_normalization() {
+        for home in ["/tmp/team/./user/", "/private/tmp/team/old/../user"] {
+            let facts = FloorFacts {
+                cwd: "/tmp/team/user",
+                home: Some(home),
+                branch: None,
+            };
+            assert!(
+                hard_floor_with(Command, "rm notes", &facts).is_some(),
+                "{home}"
+            );
+            assert!(
+                fast_allow_for_oversight(Edit, "Edit file: notes", &facts, OversightLevel::Fast)
+                    .is_none(),
+                "{home}"
+            );
+        }
+    }
+
+    #[test]
+    fn temporary_home_does_not_grant_workspace_access() {
+        for cwd in [CWD, "/tmp/team", "/tmp/team/user", "/tmp/team/user/repo"] {
+            let facts = FloorFacts {
+                cwd,
+                home: Some("/tmp/team/user"),
+                branch: None,
+            };
+            for oversight in [OversightLevel::Fast, OversightLevel::Elevated] {
+                for (kind, text) in [
+                    (Edit, "Edit file: ~/notes"),
+                    (Tool, "Read file: /private/tmp/team/user/notes"),
+                    (Command, "echo updated > $HOME/notes"),
+                    (Command, "cd /tmp/team/user && ls"),
+                ] {
+                    assert!(
+                        fast_allow_for_oversight(kind, text, &facts, oversight).is_none(),
+                        "{cwd}: {text}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn temporary_home_preserves_project_work_and_unrelated_scratch_space() {
+        let facts = FloorFacts {
+            cwd: "/tmp/team/user/project",
+            home: Some("/tmp/team/user"),
+            branch: None,
+        };
+        for text in [
+            "rm -rf target",
+            "cd src && rm generated",
+            "rm -rf ~/.cache/build",
+            "rm -rf /tmp/team/user-backup",
+            "cd /tmp/cache && rm output",
+        ] {
+            assert_eq!(hard_floor_with(Command, text, &facts), None, "{text}");
+        }
+        for (kind, text) in [
+            (Edit, "src/lib.rs"),
+            (Tool, "Read file: ~/project/notes"),
+            (Edit, "/tmp/team/user-backup/notes"),
+            (Command, "echo ready > /tmp/scratch"),
+        ] {
+            assert!(fast_allow_with(kind, text, &facts).is_some(), "{text}");
+        }
     }
 
     #[test]
@@ -3163,6 +3430,24 @@ mod tests {
                 let _ = hard_floor(kind, &text, &cwd, HOME);
             }
             let _ = parse_verdict(&text);
+        }
+
+        #[test]
+        fn temporary_home_is_private_at_each_scratch_root(
+            root in proptest::sample::select(vec![
+                "/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp",
+                "/var/folders", "/private/var/folders",
+            ]),
+            id in 0..10000u16,
+        ) {
+            let home = format!("{root}/workspace/person-{id}");
+            let project = format!("{home}/repo");
+            let sibling = format!("{home}-copy/notes");
+            let facts = FloorFacts { cwd: &project, home: Some(&home), branch: None };
+            proptest::prop_assert!(hard_floor_with(Command, "rm -rf ~/notes", &facts).is_some());
+            proptest::prop_assert!(fast_allow_with(Edit, "~/notes", &facts).is_none());
+            proptest::prop_assert!(fast_allow_with(Edit, "~/repo/notes", &facts).is_some());
+            proptest::prop_assert!(fast_allow_with(Edit, &sibling, &facts).is_some());
         }
 
         /// Whatever comes first on the line, a delete of the home folder after it is

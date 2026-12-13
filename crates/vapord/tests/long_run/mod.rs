@@ -22,9 +22,9 @@ const LONG_RUN: &[&str] = &[
     "reviewed_sessions::packaged_reader_finds_a_moved_row_and_withholds_a_retired_revision",
     "route_plugin_composition_preserves_bucket_intent_after_source_spill",
     "select_account_hook_prefers_ready_accounts_and_fails_open_for_ineligible_suggestions",
-    "slow_unpin_cannot_overwrite_a_title_pinned_while_namer_ran",
+    "slow_naming_cannot_overwrite_a_newer_terminal_topic",
     "task_lifecycle_plugins_hear_each_transition_with_flat_task_fields",
-    "titles_follow_the_terminal_title_until_a_person_pins_one",
+    "automatic_titles_follow_the_newest_terminal_topic",
     "triggers::a_run_action_runs_its_command_in_the_sandbox_with_the_event_on_stdin",
 ];
 

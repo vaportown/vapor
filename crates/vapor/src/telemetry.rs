@@ -32,6 +32,22 @@ pub(crate) struct Run {
     signed_in_before: bool,
 }
 
+// These commands run without opening the telemetry or account state.
+const TRAIL_WAIT_REPORT: &str = "trail session-waits";
+
+fn passive(command: &str) -> bool {
+    matches!(
+        command,
+        "telemetry"
+            | "workflow"
+            | "facts"
+            | "describe"
+            | "health"
+            | "host health"
+            | TRAIL_WAIT_REPORT
+    )
+}
+
 /// Starts telemetry for a run of `vapor` with `args`: sets up the recorder and the
 /// panic hook, which restores the terminal before it records anything.
 pub(crate) fn begin(args: &[String]) -> Run {
@@ -42,7 +58,7 @@ pub(crate) fn begin(args: &[String]) -> Run {
         signed_in_before: false,
         prior_user: None,
     };
-    if matches!(command, "telemetry" | "workflow" | "host health") {
+    if passive(command) {
         return run;
     }
     let Some(recorder) = telemetry::init(App::Cli) else {
@@ -61,10 +77,15 @@ fn interactive() -> bool {
 }
 
 impl Run {
+    /// The offline wait reader also skips the normal update notice.
+    pub(crate) fn is_trail_wait_report(&self) -> bool {
+        self.command == TRAIL_WAIT_REPORT
+    }
+
     /// Records the run: the first-run notice when due, `command_run`,
     /// `app_daily_active`, and sign-in or sign-out. Writes local files only.
     pub(crate) fn finish(self, outcome: Outcome) {
-        if matches!(self.command, "telemetry" | "workflow" | "host health") {
+        if passive(self.command) {
             return;
         }
         let Some(recorder) = telemetry::global() else {
@@ -141,7 +162,7 @@ const PLUGIN: &[(&str, &str)] = &[
     ("test", "plugin test"),
     ("bundle", "plugin bundle"),
 ];
-const SESSIONS: &[(&str, &str)] = &[("rename", "sessions rename"), ("resume", "sessions resume")];
+const SESSIONS: &[(&str, &str)] = &[("resume", "sessions resume")];
 const CLOUD: &[(&str, &str)] = &[
     ("status", "cloud status"),
     ("link", "cloud link"),
@@ -165,7 +186,11 @@ pub(crate) fn command_name(args: &[String]) -> &'static str {
         "-V" | "--version" | "version" => "version",
         "tui" => "tui",
         "workflow" => "workflow",
+        "describe" => "describe",
+        "facts" => "facts",
+        "health" => "health",
         "host" if second == Some("health") => "host health",
+        "trail" if crate::trail::is_wait_report(&args[1..]) => TRAIL_WAIT_REPORT,
         "trail" => "trail",
         "event" | "events" => "event",
         "trigger" | "triggers" => "trigger",
@@ -197,6 +222,13 @@ pub(crate) fn command_name(args: &[String]) -> &'static str {
 }
 
 const USAGE: &str = "usage: vapor telemetry [status|enable|disable|reset [--force]]";
+
+fn disabled_text(consent: &std::path::Path) -> String {
+    format!(
+        "Telemetry is off in {consent:?}.\n\
+A running `vapord` applies the change when it next reads the same file."
+    )
+}
 
 /// `vapor telemetry status|enable|disable|reset`.
 pub(crate) fn run(args: &[String]) -> Result<i32, String> {
@@ -235,9 +267,7 @@ pub(crate) fn run(args: &[String]) -> Result<i32, String> {
         "disable" => {
             consent::disable(&paths.consent).map_err(failed)?;
             spool::clear(&paths.state_dir);
-            println!(
-                "Telemetry is off for every Vapor app on this machine. Events not yet sent were deleted."
-            );
+            println!("{}", disabled_text(&paths.consent));
             Ok(0)
         }
         "reset" => {
@@ -308,6 +338,15 @@ fn status_text(paths: &Paths) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn telemetry_scope_names_the_consent_file_in_the_disable_message() {
+        let path = std::path::Path::new("/custom/vapor/telemetry.json");
+        let text = disabled_text(path);
+        assert!(text.contains("/custom/vapor/telemetry.json"));
+        assert!(text.contains("vapord"));
+        assert!(!text.contains("every Vapor app"));
+    }
+
     fn name(args: &[&str]) -> &'static str {
         command_name(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>())
     }
@@ -320,9 +359,23 @@ mod tests {
         assert_eq!(name(&["harness", "secret-name"]), "harness");
         assert_eq!(name(&["daemon", "restart"]), "daemon restart");
         assert_eq!(name(&["search", "my private query"]), "search");
+        assert_eq!(
+            name(&["trail", "--d", "ledger", "session-waits"]),
+            TRAIL_WAIT_REPORT
+        );
+        assert_eq!(
+            name(&["trail", "--db", "session-waits", "approvals"]),
+            "trail"
+        );
         assert_eq!(name(&["claude", "--resume", "abc"]), "claude");
         assert_eq!(name(&["cloud", "link", "--json-stdin"]), "cloud link");
         assert_eq!(name(&["/Users/me/some/path"]), "unknown");
         assert_eq!(name(&["--version"]), "version");
     }
+}
+
+#[test]
+fn local_health_does_not_start_analytics_even_with_unknown_arguments() {
+    let args = ["health".to_owned(), "--invalid".to_owned()];
+    assert!(passive(command_name(&args)));
 }

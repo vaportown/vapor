@@ -5,10 +5,11 @@
 //!
 //! A release is installed only from a `vapor-release.json` signed by a key in
 //! [`keys::RELEASE_KEYS`], only when it is newer than the installed one, and only from
-//! an archive whose size and SHA-256 that manifest lists. A blocked release is never
-//! installed, and an install running a blocked release goes back to the newest older one
-//! it kept. Copies installed by a package manager are never changed: they are told the
-//! command that updates them.
+//! an archive whose size and SHA-256 that manifest lists. A check excludes the
+//! releases the update service lists as withdrawn. If that list is unavailable,
+//! manual rollback warns the person and can select a withdrawn release.
+//! Automatic rollback needs a script install with release folders and auto mode.
+//! A package-managed copy reports the command that updates it.
 
 pub mod check;
 pub mod fetch;
@@ -443,8 +444,9 @@ pub fn background_check(ctx: &Context, fetch: &dyn Fetch, keys: &[&str]) -> Back
     }
     let updater = Updater { ctx, fetch, keys };
     let auto = ctx.settings.mode == settings::Mode::Auto && ctx.method == InstallMethod::Script;
-    let mut state = UpdateState::load(&ctx.state_dir);
     let result = updater.check(ctx.settings.channel);
+    // A first check can save a rollout seed. Read its state before recording the outcome.
+    let mut state = UpdateState::load(&ctx.state_dir);
     let mut out = Background {
         checked: Some(CheckOutcome::of(&result)),
         ..Background::default()
@@ -897,6 +899,30 @@ mod tests {
             updater.check(Channel::Stable),
             Err(UpdateError::Network(_))
         ));
+    }
+
+    #[test]
+    fn background_checks_keep_the_first_rollout_seed() {
+        let root = temp("rollout-seed");
+        let mut ctx = context(&root, "0.7.0");
+        ctx.settings.mode = settings::Mode::Notify;
+        let (os, arch) = check::platform();
+        let mut fake = Fake::default();
+        fake.bodies.insert(
+            format!("https://vapor.town/api/update/check?product=vapor&version=0.7.0&channel=stable&os={os}&arch={arch}&install=script"),
+            format!(r#"{{"latest":{{"version":"0.8.0","manifestUrl":"{MANIFEST_URL}"}},"rolloutPercent":0}}"#).into_bytes(),
+        );
+        let check = || {
+            let out = background_check(&ctx, &fake, &[]);
+            assert_eq!(out.checked, Some(CheckOutcome::Current));
+            assert!(out.switched.is_none());
+            UpdateState::load(&ctx.state_dir)
+                .rollout_seed
+                .expect("fresh check retained its seed")
+        };
+        let first = check();
+        assert_eq!(first.len(), 64);
+        assert_eq!(check(), first);
     }
 
     #[test]

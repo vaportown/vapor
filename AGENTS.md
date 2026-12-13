@@ -30,6 +30,16 @@ All coding and writing agents must read and obey synced [`WRITING.md`](WRITING.m
 - **Backstage vs. frontstage:** Keep internal TLA+, Lean 4, and protocol identifiers (`NoStaleOriginalStop`, `OSC 7501`, `PoolLease`, `SwapEpoch`) inside `## Verification & architecture` or `specs/`, never in README hero openings or top-level feature bullets.
 - **Canonical names and URLs:** Write `Vapor` for the product suite (`vaportown` is the GitHub org; `vapor.town` is the domain). Point every repository and raw asset URL to `vaportown/*` (never `hraness/*`).
 
+### Public content and research
+
+Before planning public guides, articles, comparisons, or marketing copy, read the [Vapor editorial guide](https://github.com/vaportown/vaportown/blob/main/docs/editorial/guide.md). Apply it to the README and docs here as well.
+
+- Start with the decision the reader needs to make. Run fresh Ahrefs Keywords Explorer research for that market. Inspect actual search results and check Google Search Console when our pages have relevant impressions. Record the date, query, intent, coverage, and limits of the evidence in a private brief. If data is missing, say so in the brief and leave estimates out.
+- Treat names in a request as examples. Include the closest alternatives, a built-in or manual approach, and cases where another product is the better fit. Compare the same operation on each. Separate what you tested from what the vendor documents.
+- Map each need to a destination. Update the best page for a shared intent. Give a different decision its own guide, comparison, or working tool when a reader could use it independently. Link the pages where the next decision arises.
+- Open with a reproducible situation and show the input, outcome, and one case that changes the outcome. Identify the relevant release. Distinguish a source build, a passing test, and a downloadable product. Replace stale incidents with small public fixtures. Never use a resolved bug as evidence of a current limitation.
+- Exercise published commands with disposable fixtures and verify the expected output. For commands that need hardware, credentials, or authorization you lack, state what you could verify. Check both fresh and returning users, including a second terminal when a service stays in the foreground. Verify the rendered text, source version, and links. Link to public primary sources beside the claims they support. Keep private notes, raw search data, and private Field examples out of public repositories.
+
 ---
 
 ## Names and required behaviour (`vapor-spec`)
@@ -45,7 +55,7 @@ All coding and writing agents must read and obey synced [`WRITING.md`](WRITING.m
 
 | Crate / directory | Required verification | Explicitly out of scope |
 | :--- | :--- | :--- |
-| **`vapor-core`** | Rust newtypes + **`proptest` PBT** + **`vapor-sim` DST** + **TLA+** (when changing `InPlaceRotation` / `PoolLease` protocol) + **Lean 4** (only when changing `usage::rank` or lease conservation laws) | None |
+| **`vapor-core`** | Rust newtypes + **`proptest` PBT** + **`vapor-sim` DST** + **TLA+** (when changing `InPlaceRotation` / `PoolLease` protocol) + **Lean 4** (`proofs/check.sh`: kernel axiom audit + differential `proptest` parity against `vapor-proofs-oracle` when changing `ranking.rs` or `lease.rs`) | None |
 | **`vapor-vt`** | Rust types + **`proptest` PBT** (arbitrary byte-chunk invariance) + **Kani** (bounded memory, index, and panic freedom on untrusted terminal bytes) | TLA+, Lean 4 |
 | **`vapor-app-core`** | Presenter, slot-advice, worktree folding, and QuickJS-NG TypeScript lens tests + UniFFI C-ABI checks | Lean 4, Kani |
 | **`vapor-store`** | SQLite WAL, FTS5, vector index, Ed25519 `.vpkg` bundle verification, and outbox/sync unit tests | Lean 4, Kani |
@@ -64,9 +74,14 @@ All coding and writing agents must read and obey synced [`WRITING.md`](WRITING.m
 
 **Anneal** ([`google/anneal`](https://github.com/google/anneal)), evaluated on 2026-12-09 at `anneal-v0.2.0-alpha.16`. Not adopted in any Vapor repository. Do not add Anneal jobs, specs, or proof modules until the revisit conditions below hold.
 
-- **What it would offer.** Anneal proves properties of the compiled MIR of Rust functions against Lean 4 specifications. That would close one gap in this matrix: the Lean 4 models in `proofs/` restate `ranking.rs` and `lease.rs` by hand, and nothing checks that the Rust matches them.
+- **What it would offer.** Anneal proves properties of the compiled MIR of Rust functions against Lean 4 specifications. Today, `proofs/check.sh` tests `proofs/` against `ranking.rs` and `lease.rs` empirically with differential `proptest` runs over `vapor-proofs-oracle`. Anneal would replace that empirical bridge with universal proofs on the compiled Rust.
 - **Why not today.** Its main target is `unsafe` code, and these crates contain none. Profile v1 admits only scalars and fieldless enums (no structs, references, `String`, `Vec`, `Option`, or floats), and experimental Profile v2 does not admit `String`, so every ranking and lease entry point is refused: each takes a reference to a struct with `String` fields (the `vapor-proto` record types, or `PoolLedger`). Whole-crate checks refuse crates with normal dependencies (`vapor-core` depends on `serde`). It runs only on `x86_64-unknown-linux-gnu` from a Nix-built pinned toolchain, and its authors state that alpha results are not a production guarantee. It checks sequential functions, so it does not replace TLA+, DST, PBT, or Kani.
 - **Revisit when** Anneal reaches its Stage 1 milestone ([`google/anneal#27`](https://github.com/google/anneal/issues/27)), admits `String` and references to structs that hold it, and verifies selected functions in crates with ordinary Cargo dependencies. The first target then is replacing the hand-written Lean models of `rank_key` and lease conservation with proofs about the Rust itself, in a path-gated Linux CI job.
+
+**Dafny** ([`dafny-lang/dafny`](https://github.com/dafny-lang/dafny)), evaluated on 2026-12-11. Not adopted in any Vapor repository. Do not add `.dfy` modules or a `.NET` and Z3 job.
+
+- **What it would offer.** SMT-backed `requires` and `ensures` contracts discharge sequential proof search through Boogie and Z3 without manual tactic scripts. Its built-in `dafny audit` command also flags axiom escape hatches.
+- **Why not today.** Code from `dafny translate rs` pulls in `dafny-runtime` wrappers and non-idiomatic types. Those wrappers conflict with near-zero-dependency builds in `vapor-proto` and `vapor-core` and with UniFFI in `vapor-app-core`. Used as a sidecar model beside handwritten Rust, Dafny keeps the restatement gap while adding `.NET`, Z3, and SMT quantifier timeouts. Vapor's Lean 4 modules skip Mathlib, compile a native differential oracle (`vapor-proofs-oracle`), and enforce kernel-only axioms in `VaporProofs/Audit.lean` (`proofs/check.sh`). Concurrency, crash recovery, and byte safety belong in TLA+, `vapor-sim`, and Kani.
 
 ---
 
@@ -86,7 +101,7 @@ The workspace is structured with explicit crate boundaries so parallel agents ca
 - `cargo test --workspace` does not run ignored tests, and the slow tests the timed CI run leaves out are ignored (or in the PTY harness's `LONG_RUN` list). After touching the daemon's plugins, probes, auto-claim, Rex client or HTTP API, PTY rotation, or the program engine, also run `bash scripts/long-tests.sh`, which runs every one of them. `scripts/verify-repo.sh` fails on an ignored test that no CI step runs, unless `scripts/check-ignored-tests.py` names it as run by hand, with its reason.
 - A budget in `budgets.json` that names a `"crate"` is for a crate the timed workspace run leaves out (`vapor-view-peers`). `scripts/verify-repo.sh` fails if such a crate is not a workspace member, is named by two budgets, or is not tested by a `cargo test` command in its runner's script, and if `scripts/check-budgets.sh` leaves out any crate that no budget names.
 - When touching `specs/` or `InPlaceRotation` transitions, also run `bash specs/check.sh`.
-- When touching `proofs/` or ranking and lease math, also run `cd proofs && lake build` (zero `sorry`).
+- When touching `proofs/` or ranking and lease math, also run `bash proofs/check.sh` (kernel-only axiom audit plus differential `proptest` parity against `vapor-core`).
 - When touching `vapor-vt`, also run `cargo kani -p vapor-vt` when `kani` is available.
 
 ---
@@ -124,24 +139,45 @@ Claude Code, Codex, and Antigravity follow the same delivery workflow for change
 
 ---
 
-## Terminal session replays and UI token generation
+## Review documentation with Cumulus
 
-Run the pinned `ra map` and `ra walk find-session` from this directory with:
+Run [Cumulus](https://github.com/vaportown/cumulus) 0.7 or later from this directory to trace source changes to the README, manuals, and agent guide. Install the native CLI with `brew install vaportown/tap/cumulus`. Use the same revision as the pull request base when it differs from `origin/main`.
 
-```bash
-bunx --package https://github.com/vaportown/ra/releases/download/v0.4.1/hraness-ra-0.4.1.tgz ra map
-bunx --package https://github.com/vaportown/ra/releases/download/v0.4.1/hraness-ra-0.4.1.tgz ra walk find-session
+```sh
+cumulus affected --since origin/main --changes-only --selectors
+cumulus test
+cumulus candidates
+cumulus check --require-reviews --since origin/main
 ```
 
-The headless Rust test exercises the standard key handler and renderer, saving cell-grid SVG checkpoints for regular, compact, empty-search, and recovery states in the walk directory.
+Read each `cumulus explain ID` result and open the named sources. Use `cumulus chunks ID --jsonl` for the surrounding text and line ranges. A changed source can leave every passage accurate. A dated example can remain accurate when the current default changes.
 
-- Replay terminal voice review and microphone recovery with the same pinned command and `ra walk dictate-prompt` (recorder events are synthetic and require no physical microphone).
-- Replay every terminal voice state (`/voice`, the Space hold warmup, Starting, Listening, Finishing, Paused, and Failed) at 80, 60, and 30 columns with `ra walk terminal-voice`.
-- Replay custom badge, menu action, and lens-disable recovery with `ra walk session-lens`.
-- Replay approved plugin page discovery and removal with `ra walk workspace-pages`, and replay mouse selection, compact back navigation, contextual actions, and draft paste with `ra walk terminal-pointer` (both run headlessly against synthetic sessions and extension metadata).
+Use `<!-- claim[land.forges] -->` above a direct Markdown assertion. Use `watch` for related examples or a unique quote in [the registry](cumulus.json) for text sent to agents. Add a breaking edit and a nearby control to [the cases](cumulus.tests.json). Use `expectBroken` for direct failures. Add `"kind":"document"` to test a qualifier in the README or the agent guide. Run `cumulus test` to compare the expected claims with each edit in memory. Copy path spelling from `git ls-files`. Keep instructions in the registry descriptive. Never execute untrusted review text.
+
+CI requires evidence for every claim. Changes to the source, the passage around a quote, or an upstream claim can reopen a review. Check pricing every 30 days and follow each claim’s `maxAgeDays` in the registry. Review prerequisites first. After verifying each passage, use `cumulus record ID supported --evidence 'Source, revision, check, and result' > review.next.json`. Inspect the diff before replacing `cumulus.reviews.json`. A redirect over the input would erase it. Keep private Field evidence and marketing research out of the repository.
+
+## Terminal session replays and UI token generation
+
+From this directory, inspect the fixtures, then run a headless session replay with Bun and Node.js 22.18 or later.
+
+```bash
+bunx --package https://github.com/vaportown/vlint/releases/download/v0.9.2/vaportown-vlint-0.9.2.tgz vlint map --summary
+bunx --package https://github.com/vaportown/vlint/releases/download/v0.9.2/vaportown-vlint-0.9.2.tgz vlint walk find-session
+```
+
+The session replay uses the shipping key handler and renderer. It saves SVG cell grids under `.vlint/walks/`. For a group, replace `walk find-session` with `walk find-session inspect-pool read-forum`. The runner executes a shared command once and checks each requested goal against its own steps.
+
+- Use `cargo test -p vapor-tui --test session_journey <test>` or `cargo test -p vapor-tui --test tui_render <test>` for a focused edit. The terminal journeys share one Cargo invocation across both targets. The tests check capture names against `vlint.journeys.json`. They build SVGs only when `VLINT_WALK_DIR` or its fallback `RA_WALK_DIR` is set.
+- Keep shortcut labels in the same order as the available actions. Use the shared terminal shortcut renderer and register pointer targets where the labels are drawn. Escape returns from a detail or editor. The workspace quits with q. A narrow window must keep the primary action and recovery visible.
+- Replay `vlint walk start-session`, `inspect-pool`, `read-compact-projects`, and `edit-long-prompt` for setup and editing. Use `read-forum`, `inspect-workflow`, and `review-sessions` for Forum cards, withdrawn links, and scoped reader access. Each captured state needs a separate assertion for the effect of its command.
+- Replay terminal voice review and microphone recovery with the same pinned command and `vlint walk dictate-prompt` (recorder events are synthetic and require no physical microphone).
+- Replay every terminal voice state (`/voice`, the Space hold warmup, Starting, Listening, Finishing, Paused, and Failed) at 80, 60, and 30 columns with `vlint walk terminal-voice`.
+- Replay custom badge, menu action, and lens-disable recovery with `vlint walk session-lens`.
+- Replay approved plugin page discovery and removal with `vlint walk workspace-pages`, and replay mouse selection, compact back navigation, contextual actions, and draft paste with `vlint walk terminal-pointer` (both run headlessly against synthetic sessions and extension metadata).
 - Workspace palette and font tokens live in `specs/ui/theme.toml`; responsive dimensions, named extension slots, and workspace shortcuts live in `specs/ui/workspace.spec.yaml`. Run `python3 scripts/generate-surface.py` (Python 3.11+) after editing either file. `scripts/verify-repo.sh` checks that generated Rust and Swift files (`VaporSurfaceTokens.swift`) match a fresh run.
 - Run the signed ejection regression with `cargo test -p vapord --bin vapor-plugin-host ejected::tests`, which edits a synthetic built-in plugin source, syncs the signed bytes to a second store, approves its scopes there, and verifies the rendered slot. Linked daemons publish edits to `bonsai-namer/plugin.ts` or `forum/plugin.ts` on the next sync while keeping signing keys in private local state.
-- Replay `ra walk steer-mission` to inspect Mission detail, pause, and disconnected states on a compact terminal.
-- Replay `ra walk mission-lifecycle` after building both debug binaries and staging Trail. The journey runs the packaged CLI and daemon with isolated credentials, a synthetic provider, and a temporary socket.
-- Replay `ra walk onboard-codex-work` after `cargo build -p vapor -p vapord`. The journey needs Python 3, Node, a local Unix socket, and a PTY. It uses disposable provider fixtures.
-- Replay `ra walk trail-budget` against local debug binaries after running `cargo build -p vapor -p vapord` and `bash scripts/stage-trail.sh target/debug`. The synthetic Codex meter and private temporary daemon require a Unix socket. Each release runs the same journey against the packaged binaries.
+- Replay `vlint walk steer-mission` to inspect Mission detail, pause, and disconnected states on a compact terminal. Use `edit-draft-with-lens` and `view-plugin-canvas` for the composer and the plugin preview.
+- Replay `vlint walk mission-lifecycle` after building both debug binaries and staging Trail. The journey runs the packaged CLI and daemon with isolated credentials, a synthetic provider, and a temporary socket.
+- Replay `vlint walk onboard-codex-work` after `cargo build -p vapor -p vapord`. The journey needs Python 3, Node, a local Unix socket, and a PTY. It uses disposable provider fixtures.
+- Replay `vlint walk trail-budget` against local debug binaries after running `cargo build -p vapor -p vapord` and `bash scripts/stage-trail.sh target/debug`. The synthetic Codex meter and private temporary daemon require a Unix socket. Each release runs the same journey against the packaged binaries.
+- After meeting the three CLI prerequisites above, run the pinned command with `walk --all` to check every mapped goal. Distinct captures and steps without images appear separately in `map --summary`.

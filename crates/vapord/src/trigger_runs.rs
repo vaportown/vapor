@@ -832,14 +832,22 @@ fn recover(
 /// every firing of it the store holds as claimed (live ones, and troubled ones
 /// waiting to be tried again); only live ones take one of the [`MAX_RUNS`] slots.
 fn admit(state: &DaemonState) -> usize {
+    admit_with_timing(state, |at| at.elapsed(), std::thread::sleep)
+}
+
+fn admit_with_timing(
+    state: &DaemonState,
+    elapsed: impl FnOnce(Instant) -> Duration,
+    wait: impl FnOnce(Duration),
+) -> usize {
     let notes = &state.triggers().runs;
     let _admitting = notes.admitting.lock().unwrap_or_else(|e| e.into_inner());
     // After an admission that met a store error, the next waits out a floor, however
     // it was asked for, so no failure path can loop faster than that.
     let floor = notes.admission_floor();
-    let since = notes.retrying().last_failure.map(|at| at.elapsed());
+    let since = notes.retrying().last_failure.map(elapsed);
     if let Some(since) = since.filter(|since| *since < floor) {
-        std::thread::sleep(floor - since);
+        wait(floor - since);
     }
     let troubled_here = std::cell::Cell::new(false);
     let at = Instant::now();
@@ -2795,20 +2803,30 @@ mod tests {
     // faster than that.
     #[tokio::test]
     async fn admissions_after_a_failure_wait_out_the_floor() {
+        // spec[verify trigger.fire.retry-admission]
         let (state, _started) = with_trigger(runner_spec("r", json!({}))).await;
-        let floor = Duration::from_millis(5);
-        *state.triggers().runs.retry.lock().unwrap() = Some(floor);
-        fail(&state, FailAt::Scan, 4);
-        let start = Instant::now();
-        for _ in 0..5 {
-            state.start_runs().await;
-        }
-        // Four admissions followed a failure, so each waited the floor first.
-        assert!(start.elapsed() >= floor * 4, "{:?}", start.elapsed());
-        // After one that met no failure, the next waits for nothing.
-        let start = Instant::now();
-        state.start_runs().await;
-        assert!(start.elapsed() < floor, "{:?}", start.elapsed());
+        let notes = &state.triggers().runs;
+        let ms = Duration::from_millis;
+        *notes.retry.lock().unwrap() = Some(Duration::from_secs(30));
+        *notes.floor.lock().unwrap() = Some(ms(5));
+        fail(&state, FailAt::Scan, 5);
+
+        let scan = |elapsed| {
+            let mut requested = None;
+            admit_with_timing(&state, |_| ms(elapsed), |delay| requested = Some(delay));
+            requested
+        };
+        assert_eq!(scan(0), None);
+        assert!(notes.retrying().due.is_some());
+        assert_eq!(scan(0), Some(ms(5)));
+        assert_eq!(scan(1), Some(ms(4)));
+        assert_eq!(scan(4), Some(ms(1)));
+        assert_eq!(scan(5), None);
+        assert!(notes.retrying().last_failure.is_some());
+        assert_eq!(scan(6), None);
+        // This admission succeeded. Even an immediate follow-up needs no wait.
+        assert!(notes.retrying().last_failure.is_none());
+        assert_eq!(scan(0), None);
     }
 
     // The waits between failed admissions start again from the first after one

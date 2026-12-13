@@ -348,6 +348,7 @@ async fn run(cfg: CliConfig) -> Result<bool, String> {
         install_host_id.clone(),
     )
     .map_err(|err| format!("failed to initialize daemon state: {err}"))?;
+    state.local_health(vapor_store::local_health::Development::local());
 
     if let Some(ref relay) = relay_config {
         state = state.with_host_id(HostId(relay.host_id.clone()));

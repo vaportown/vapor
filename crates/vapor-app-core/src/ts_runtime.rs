@@ -728,6 +728,9 @@ impl TsPluginEngine {
         )?;
         let mut node = serde_json::from_value(value)
             .map_err(|e| format!("invalid page from {}: {e}", plugin.id))?;
+        if id == "forum" {
+            crate::forum_page::bind_cursors(&mut node, arg);
+        }
         if !plugin.prepare_view(&mut node, &mut 256, 0) || !crate::presentation_limits::fits(&node)
         {
             return Err("Page exceeds its presentation limits or grants".into());

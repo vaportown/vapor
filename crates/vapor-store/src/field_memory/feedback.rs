@@ -90,7 +90,8 @@ pub(super) fn observe(
     let db = reader.db;
     let scope: [SqlVal; 2] = [reader.project.into(), run.into()];
     let policy = db.query_cached(
-        "SELECT seed,until_sec FROM _field_feedback_policy WHERE project=?1 AND until_sec>?2",
+        // A failed observer cannot offer or export a sample. Stop collecting its rank maps too.
+        "SELECT seed,until_sec FROM _field_feedback_policy WHERE project=?1 AND until_sec>?2 AND observer_failed=0",
         &[scope[0].clone(), reader.now.into()],
     )?;
     let Some(policy) = policy.first() else {
@@ -238,22 +239,23 @@ fn candidate(
     if rows.is_empty() || rows.len() > MAX_PASS_LOOKUPS {
         return Ok(None);
     }
-    let mut ordered = rows
-        .into_iter()
-        .map(|r| {
-            Ok((
-                priority(
-                    &sample_seed(seed),
-                    b"vapor.field.grade.lookup.v2",
-                    &r.get_string(0),
-                )?,
-                r,
-            ))
-        })
-        .collect::<Result<Vec<_>, String>>()?;
-    ordered.sort_by_key(|v| v.0);
-    // Pick before checking current access; never replace a refused sample with a conveniently readable one.
-    let r = &ordered[0].1;
+    // Select once before checking access. Never substitute a readable lookup for a
+    // refused one. Equal priorities preserve the database's lookup-id order.
+    let public_seed = sample_seed(seed);
+    let mut selected = None;
+    for row in &rows {
+        let key = priority(
+            &public_seed,
+            b"vapor.field.grade.lookup.v2",
+            &row.get_string(0),
+        )?;
+        if selected.is_none_or(|(best, _)| key < best) {
+            selected = Some((key, row));
+        }
+    }
+    let Some((_, r)) = selected else {
+        return Ok(None);
+    };
     if !safe(&r.get_string(0), reader.check)? || !safe(&r.get_string(1), reader.check)? {
         return Ok(None);
     }
@@ -297,7 +299,7 @@ fn candidate(
         id: r.get_string(0),
         operation: r.get_string(1),
         count: seen.len(),
-        eligible: ordered.len() as u8,
+        eligible: rows.len() as u8,
         order: if r.get_string(6) == "pins.v1" {
             EvidenceOrder::Pins
         } else {

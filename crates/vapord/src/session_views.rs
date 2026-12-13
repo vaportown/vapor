@@ -24,7 +24,8 @@ use std::{sync::Arc, time::Duration};
 use tokio::sync::Semaphore;
 use vapor_proto::session_views::*;
 use vapor_store::VaporStore;
-mod fuel;
+pub(crate) mod fuel;
+mod fuel_field;
 type Error = StatusCode;
 const READ_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_SUBSCRIPTIONS: usize = 8;
@@ -33,6 +34,10 @@ static READS: Semaphore = Semaphore::const_new(32);
 
 pub(crate) fn management(state: DaemonState) -> Router<DaemonState> {
     Router::new()
+        .route("/paired-notifications/prepare", post(manage))
+        .route("/paired-notifications/approve", post(manage))
+        .route("/paired-notifications/grants", post(manage))
+        .route("/paired-notifications/revoke", post(manage))
         .route("/session-views/create", post(manage))
         .route("/session-views/create-paired", post(manage))
         .route("/session-views/prepare", post(manage))
@@ -41,6 +46,8 @@ pub(crate) fn management(state: DaemonState) -> Router<DaemonState> {
         .route("/session-views/revoke", post(manage))
         .layer(DefaultBodyLimit::max(8192))
         .merge(fuel::management())
+        // spec[impl grant.acting-session]
+        .merge(fuel_field::routes())
         .route_layer(middleware::from_fn_with_state(state, person))
 }
 
@@ -78,13 +85,23 @@ async fn store<T: Send + 'static>(
     .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
     .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
 }
-// All five person operations share the bounded JSON extractor, blocking job and HTTP
+// Person operations share the bounded JSON extractor, blocking job and HTTP
 // handler. Keep the original JSON bytes so typed decoding still rejects duplicate fields.
 async fn manage(
     State(state): State<DaemonState>,
     uri: Uri,
     Json(body): Json<Box<RawValue>>,
 ) -> Result<Response, Error> {
+    if let Some((_, verb)) = uri.path().rsplit_once("/paired-notifications/") {
+        use crate::relay::paired::notifications;
+        return match verb {
+            "prepare" => notifications::prepare(state, decode(&body)?).await,
+            "approve" => notifications::approve(state, decode(&body)?).await,
+            "grants" => notifications::grants(state, decode(&body)?).await,
+            "revoke" => notifications::revoke(state, decode(&body)?).await,
+            _ => Err(StatusCode::NOT_FOUND),
+        };
+    }
     if uri.path().ends_with("/create-paired") {
         return crate::relay::paired::create(state, decode(&body)?)
             .await
@@ -478,6 +495,63 @@ mod tests {
         }
     }
 
+    // spec[verify grant.acting-session]
+    #[tokio::test]
+    async fn field_fuel_receipts_require_an_independent_local_person_operation() {
+        let person = "fixture-person";
+        let state =
+            DaemonState::new(Default::default(), None, None).with_host_id(HostId("host".into()));
+        let (wrapper, session) = state.tokens().issue("reader", "fixture").unwrap().unwrap();
+        // Use ordinary session authentication as well as a host-wide bearer. The
+        // latter refuses the request before it reaches the person-only route.
+        state.set_local_token(person.into());
+        let local = crate::http::router(state.clone());
+        let app = crate::http::router_with_auth(state, Some(person.into()));
+        let key = json!({"host_id":"host","request_id":format!("{:032x}",1)});
+        let token = format!("vapor-fuel-{}", "a".repeat(64));
+        for op in ["prepare", "save", "status", "search", "forget"] {
+            let path = format!("/v2/field/fuel-marks/{op}");
+            for actor in [&wrapper, &session] {
+                assert_eq!(
+                    call(app.clone(), &path, actor, key.clone(), false).await.0,
+                    StatusCode::UNAUTHORIZED
+                );
+                assert_eq!(
+                    call(local.clone(), &path, actor, key.clone(), false)
+                        .await
+                        .0,
+                    StatusCode::FORBIDDEN
+                );
+            }
+            assert_eq!(
+                call(app.clone(), &path, &token, key.clone(), false).await.0,
+                StatusCode::UNAUTHORIZED
+            );
+            assert_eq!(
+                call(app.clone(), &path, person, key.clone(), true).await.0,
+                StatusCode::FORBIDDEN
+            );
+        }
+        let (status, reply) = call(
+            app.clone(),
+            "/v2/field/fuel-marks/status",
+            person,
+            key.clone(),
+            false,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(reply, json!({"state":"unavailable"}));
+        let mut wrong = key;
+        wrong["host_id"] = json!("elsewhere");
+        assert_eq!(
+            call(app, "/v2/field/fuel-marks/status", person, wrong, false)
+                .await
+                .0,
+            StatusCode::NOT_FOUND
+        );
+    }
+
     #[tokio::test]
     async fn management_preserves_the_typed_json_envelope_before_applying_an_operation() {
         let person = "fixture-person";
@@ -570,6 +644,57 @@ mod tests {
                 "{path}"
             );
         }
+    }
+
+    // spec[verify ui.local.origin-check]
+    #[tokio::test]
+    async fn paired_grant_ids_are_recoverable_only_by_the_local_person() {
+        let state = DaemonState::new(Default::default(), None, None)
+            .with_host_id(HostId("test-host".into()));
+        let person = "fixture-person";
+        let app = crate::http::router_with_auth(state.clone(), Some(person.into()));
+        let path = "/v2/paired-notifications/grants";
+        let body = json!({"host_id":"test-host"});
+        let (code, page) = call(app.clone(), path, person, body.clone(), false).await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(page, json!({"host_id":"test-host","grants":[]}));
+        for invalid in [
+            json!({"host_id":"elsewhere"}),
+            json!({"host_id":"test-host","after":"bad"}),
+        ] {
+            assert_eq!(
+                call(app.clone(), path, person, invalid, false).await.0,
+                StatusCode::BAD_REQUEST
+            );
+        }
+        assert_eq!(
+            call(
+                app.clone(),
+                path,
+                person,
+                json!({"host_id":"test-host","answer":"extra"}),
+                false
+            )
+            .await
+            .0,
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        assert_eq!(
+            call(app.clone(), path, "invalid", body.clone(), false)
+                .await
+                .0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            call(app, path, person, body.clone(), true).await.0,
+            StatusCode::FORBIDDEN
+        );
+        assert_ne!(
+            call(crate::http::relay_router(state), path, person, body, false)
+                .await
+                .0,
+            StatusCode::OK
+        );
     }
 
     #[tokio::test]

@@ -69,12 +69,7 @@ fn run_import(args: &[&str]) -> Result<i32, String> {
         .find_map(|(hash, name)| (name == asset).then_some(hash))
         .ok_or("No published Trail checksum for this platform")?;
     let exit = std::process::Command::new("python3")
-        .args([
-            "-I",
-            "-c",
-            include_str!("../../../scripts/backfill-prompt-history.py"),
-            "--trail",
-        ])
+        .args(["-I", "-c", &crate::embedded_text::importer()?, "--trail"])
         .arg(trail)
         .arg("--vapor")
         .arg(vapor)
@@ -87,19 +82,29 @@ fn run_import(args: &[&str]) -> Result<i32, String> {
 }
 
 pub(crate) async fn run(args: &[String]) -> Result<i32, String> {
-    let usage = "usage: vapor history (prompts|chapters) --query-stdin | embed --next-batch | (plan|apply) --batch-stdin | import --after SECONDS [--before SECONDS] [--refresh-changed-sources] [--apply] | forget SESSION_ID";
+    let usage = "usage: vapor history (prompts|chapters|session-summaries) --query-stdin | embed --next-batch | (plan|apply) --batch-stdin | import --after SECONDS [--before SECONDS] [--refresh-changed-sources] [--apply] | forget SESSION_ID";
     let args: Vec<_> = args.iter().map(String::as_str).collect();
     if args.as_slice() == ["import", "--help"] {
         println!("{IMPORT_HELP}");
         return Ok(0);
     }
-    let home = crate::client::local_person_home("Prompt history")?;
+    let home = crate::client::local_history_home("Prompt history")?;
     if let ["import", options @ ..] = args.as_slice() {
         return run_import(options);
     }
     let client = VaporClient::new(DEFAULT_DAEMON_URL, None)?;
     let person = || crate::trigger_cli::write_token(true, None, None, Some(&home));
     let answer = match args.as_slice() {
+        ["session-summaries", "--query-stdin"] => {
+            let query: vapor_proto::chapters::SessionSummaryQuery =
+                serde_json::from_slice(&input(32768)?)
+                    .map_err(|_| "Invalid session summary query")?;
+            if !query.valid() {
+                return Err("Invalid session summary query".into());
+            }
+            serde_json::to_value(client.session_summaries(&query, &home).await?)
+                .map_err(|_| "Invalid session summaries")?
+        }
         [mode @ ("prompts" | "chapters"), "--query-stdin"] => {
             let request: serde_json::Value =
                 serde_json::from_slice(&input(8192)?).map_err(|_| "Invalid history query")?;

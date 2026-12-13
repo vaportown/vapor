@@ -28,7 +28,9 @@ fn load_legacy_host_id(home: &Path) -> Option<String> {
     identity.host_id
 }
 
-fn valid_id(id: &str) -> bool {
+/// Whether an identifier can name a Vapor installation.
+#[must_use]
+pub fn valid_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 200
         && id

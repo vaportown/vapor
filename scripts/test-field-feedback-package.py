@@ -32,7 +32,7 @@ def main():
         with tarfile.open(args.archive) as archive:
             archive.extractall(home / "package", filter="data")
         (tools,) = (home / "package").iterdir()
-        env = {"HOME": directory, "TMPDIR": directory, "PATH": os.defpath, "VAPOR_TELEMETRY": "0"}
+        env = {"HOME": directory, "TMPDIR": directory, "PATH": os.defpath, "VAPOR_TELEMETRY_DISABLED": "1", "DO_NOT_TRACK": "1"}
         host = subprocess.Popen([tools / "vapord", "--state", config / "pool.json", "--probe-interval-secs", "0"],
                                 env=env, cwd=home, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         try:

@@ -21,22 +21,40 @@ pub(super) async fn run(op: &str) -> Result<i32, String> {
         .take(8193)
         .read_to_end(&mut bytes)
         .map_err(|_| "Cannot read Field feedback")?;
-    let (resource,request)=match (pass,op) {
-        (true,"offer") => ("field/offer",serde_json::to_value(decode::<Project>(&bytes)?)),
-        (true,"grade") => {
-            let a:Answer=decode(&bytes)?;
-            if !opaque(&a.receipt_id)||!a.response.valid(){return Err("Invalid Field grade".into())}
-            ("field/grade",serde_json::to_value(a))
-        }
-        (false,"enroll")=>("/v1/field/feedback/enroll",serde_json::to_value(decode::<Enrollment>(&bytes)?)),
-        (false,"export")=>("/v1/field/feedback/export",serde_json::to_value(decode::<Project>(&bytes)?)),
-        (false,"coverage")=>("/v1/field/feedback/coverage",serde_json::to_value(decode::<Project>(&bytes)?)),
-        _=>return Err("The local person manages and exports feedback. Only the assigned Mission pass can request or answer an invitation".into()),
-    };
-    let request = request.map_err(|_| "Invalid Field feedback request")?;
+    let role_error = "The local person manages and exports feedback. Only the assigned Mission pass can request or answer an invitation";
     let reply = if pass {
+        let (resource, request) = match op {
+            "offer" => (
+                "field/offer",
+                serde_json::to_value(decode::<Project>(&bytes)?),
+            ),
+            "grade" => {
+                let a: Answer = decode(&bytes)?;
+                if !opaque(&a.receipt_id) || !a.response.valid() {
+                    return Err("Invalid Field grade".into());
+                }
+                ("field/grade", serde_json::to_value(a))
+            }
+            _ => return Err(role_error.into()),
+        };
+        let request = request.map_err(|_| "Invalid Field feedback request")?;
         crate::mission_checkpoint::field(resource, request).await?
     } else {
+        let resource = match op {
+            "enroll" => {
+                decode::<Enrollment>(&bytes)?;
+                "/v1/field/feedback/enroll"
+            }
+            "export" | "coverage" => {
+                decode::<Project>(&bytes)?;
+                if op == "export" {
+                    "/v1/field/feedback/export"
+                } else {
+                    "/v1/field/feedback/coverage"
+                }
+            }
+            _ => return Err(role_error.into()),
+        };
         let home = local_person_home("Field feedback")?;
         let client = VaporClient::new(DEFAULT_DAEMON_URL, None)?;
         client

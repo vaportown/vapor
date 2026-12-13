@@ -1,93 +1,26 @@
-# Scoped settings
+# Trace a routing decision to its settings
 
-> **Off by default.** Placement and the mission model route read these settings only while the `routing.scoped` switch is on (see [the switch](#the-routingscoped-switch)). With it off, `vapord` reads `routing.toml` and `mission-routing.json` directly. Today the switch reads only the global scope: commands that write a project, mission, or session scope are not built yet.
-
-Set a value once for the whole machine, override it for one project or one mission, and override it again for one session. Vapor reads the nearest value and records which scope supplied it, so a routing decision can say why it picked a harness.
-
-```json
-{
-  "route": {"pin": {"harness": "codex"}, "effort": "high"},
-  "placement": {"bucket": "billing"}
-}
-```
-
-Written in a mission's settings, this pins the mission's sessions to Codex at high effort and opens them in the `billing` window bucket. Every other setting comes from the project or global scope, or from the built-in default.
-
-## How a value is chosen
-
-The resolver reads seven layers, farthest first, and the nearest layer that sets a key wins:
-
-| Layer | Scope | Where it comes from |
-| --- | --- | --- |
-| `default` | | The built-in default of each key |
-| `global` | global | The machine's global settings |
-| `project` | project | The global settings' section for the session's project |
-| `mission` | mission | The mission's pinned definition |
-| `child` | session | The mission definition's template for this session |
-| `start` | session | The settings passed when the session started |
-| `session` | session | Overrides set on the running session |
-
-Values combine by these rules:
-
-- An object merges key by key at every depth. A mission that sets `route.thresholds.taste` keeps the global `complexity` and `parallel` thresholds.
-- `route.pin` replaces whole, so a harness pinned at one scope never combines with a model pinned at another.
-- A list, string, number, or boolean replaces whole.
-- `fuel.budgets` collects the budgets of every layer; each applies.
-- `null` is refused. A scope removes its value by leaving the key out.
-
-Fractional settings (grades, thresholds, and fractions of a quota) are stored as integers in hundredths: a grade of 6.5 is `650`. The conversion works on the number's decimal text and rounds halves away from zero, so `1.005` is `101`.
-
-A manager whose model set holds a family outside the `mid` set is reported against the layer that wrote it, and that layer's value is ignored: the next layer's value applies.
-
-## Which scope set each value
-
-Every key and every leaf is named by its JSON pointer, in `set_by` and everywhere else: `/route/pin`, not `route.pin`. A hook point is one pointer segment, as in `/hooks/session.route`. `resolve` returns the merged settings, the layer that supplied each leaf, and the nearest layer per key:
-
-```json
-{
-  "/route/pin": "mission",
-  "/route/effort": "mission",
-  "/route/thresholds/taste": "default",
-  "/placement/rules": "global",
-  "/fuel/budgets/0": "mission"
-}
-```
-
-An empty object is a leaf of its own, so `set_by` names a layer for it too. An unknown key, a value of the wrong type, and a key written at a scope that may not set it are returned as problems, each with its layer and JSON pointer. The resolver ignores that layer's value and keeps reading the others.
-
-## File admission
-
-The global `files.max_file_bytes` setting accepts 1 through 1,073,741,824 bytes and defaults to 1 GiB. File uploads use the verified global definition and check its version before committing. An oversize upload reports the size and cap. For an unfinished stream, the size is a lower bound.
-
-## Settings that spend
-
-37 of the 44 keys are spend-bearing. A change can increase fuel, storage, or subscription quota usage, or reach a provider that does. For each, the key table names which direction is wider, for example a higher effort, a lower threshold, a reordered model list, a different working folder, or approvals moving from `review` to `auto`. `wider` compares one key's values and fails closed: a value of the wrong type, a word it does not know, and a number it cannot compare are all wider.
-
-`compare_definition` compares the resolved settings before and after a change to a mission's own definition (the mission and child layers) and marks each widening. `compare_start` does the same for the settings a rule passes when it starts a session, so the start arguments are judged exactly as the mission's own settings are. A key that the compared layers newly set counts as wider, unless the new value is the narrowest the key can take; a deadline set where there was none is narrower, since no deadline is the widest value.
-
-## Today's files
-
-`from_today` maps the placement rules file (`routing.toml` or `routing.json`), the mission routing preferences (`mission-routing.json`), and the approvals settings (`approvals.json`) to one global settings document. Resolved with only that global layer, the values match what the present readers use, including any pane count of at least 1 and the judges as provider and model pairs. A test in the CLI reads every approvals file through both paths and compares them. The `VAPOR_APPROVALS` environment variable stays a per-process override and is not copied.
-
-## The `routing.scoped` switch
-
-Start `vapord` with `VAPOR_ROUTING_SCOPED=1` (`on`, `true`, and `yes` work too) to have placement and the mission model route read the global settings instead of the files. Any other value, or none, leaves the switch off, and `vapord` behaves exactly as it does without this page. While the switch is on, `GET /v2/meta` lists the feature `routing.scoped`.
+To change which Rex tab receives a prompt, edit [the placement rules](programmable-routing.md). To find out which version of those rules a dispatch used, start a foreground host with versioned routing enabled.
 
 ```sh
 VAPOR_ROUTING_SCOPED=1 vapord
 ```
 
-With the switch on, each dispatch and each mission's model choice first carries the three files into the host's global definition in `vapor.db` (the `definitions`, `definition_versions`, and `definition_heads` tables). The first read writes version 1. A later edit to a file writes the next version, with the RFC 6902 patch from the one before, for as long as every version came from the files; a save that leaves the settings as they were writes none. Once a version comes from another writer, the files are no longer carried or read: placement and the model route follow that version. The files are never written or deleted, so turning the switch off, or running an older release, reads them as before.
+Use this command when starting the host. If a service already owns the host, starting a second daemon can fail. The switch is off by default. With it on, `GET /v2/meta` lists `routing.scoped` and the session record can identify the settings used at dispatch.
 
-No retention applies yet: every version is kept, so while the switch carries the files, versions grow by one with each save that changes them. A later part adds retention.
+**The daemon reads the global layer only.** You can use project names in placement rules. The [resolver example](#how-a-value-is-chosen) below tests finer scopes in Rust. Vapor has no command to apply those overrides to a project, Mission, or session.
 
-An unreadable version from another writer falls back to the files for a new dispatch. Once dispatch records a version, the session wrapper asks the local daemon for that version’s family orders at `GET /v1/routing/launch/{id}` and keeps them across login rotations. A missing recorded version stops launch. A session admitted without a settings record, and a wrapper running against a daemon from before this endpoint, use the preferences file.
+## The `routing.scoped` switch
 
-Placement reads `placement.buckets`, `placement.rules`, `placement.default_provider`, and `placement.max_panes_per_window`, and the mission model route reads `route.class_orders`, from the definition's resolved settings. Only the global layer applies: the seeding leaves the project sections and hook points at their defaults, and no mission has a definition yet. A test over a generated corpus of dispatches checks that both readings give the same bucket, Rex session, window, pane, and provider, and the same family order for every work class.
+The variable accepts `1`, `on`, `true`, or `yes`, ignoring case and surrounding whitespace. Any other value, including an unset variable, leaves versioned routing off.
 
-If a file holds a value that no setting carries unchanged, such as a pane count above 2^53, a definition over 64 KiB, a `mission-routing.json` that the model route cannot read, or anything but a regular file at `approvals.json`, `vapord` logs one line naming the file and key and reads the files for that dispatch. While it does, `GET /v2/meta` names the file or the cause in `routingScopedFallback`, without any value from it. A malformed `routing.toml` is read as the defaults, as it is with the switch off.
+| Decision | With the switch off | With the switch on |
+| --- | --- | --- |
+| Project, window, pane, and provider | Read `routing.toml` or `routing.json` | Read the resolved placement rules, buckets, default provider, and pane limit from the global definition |
+| Model family order for a Mission | Read `mission-routing.json` | Read `route.class_orders` from the global definition |
+| How the wrapper answers an approval | Read `approvals.json` and the per-process `VAPOR_APPROVALS` override | Read those same inputs directly |
 
-A session record placed this way carries the settings it read in its `vapor.settings` facet: the definition's hash and the scope that supplied each key.
+Look at the `vapor.settings` field on the session record. In this example the global definition supplies the rules and pane limit. The provider comes from a built-in default. The hash is abbreviated.
 
 ```json
 {
@@ -101,4 +34,97 @@ A session record placed this way carries the settings it read in its `vapor.sett
 }
 ```
 
-`approvals.json` is copied into `approvals.mode` and `approvals.judge`, but the session wrapper reads `approvals.json` and `VAPOR_APPROVALS` directly, with the switch on or off.
+### Which version does a session keep?
+
+Suppose a dispatch records version 3. You then change your model preferences before the session starts. The wrapper asks the local daemon for the recorded family orders at `GET /v1/routing/launch/{id}`. It uses version 3 through subsequent login switches. If the recorded version is missing, launch stops.
+
+A session admitted without a settings record reads the preferences file. A wrapper talking to a daemon that predates this endpoint also uses the file.
+
+### How the host imports files
+
+The daemon checks for changes when it needs settings for a dispatch or a Mission model choice. The first successful import writes version 1 to `vapor.db`. The tables are `definitions`, `definition_versions`, and `definition_heads`.
+
+- While every version came from files, the next read after a change writes a version and an RFC 6902 patch against its predecessor. Saving a file with the same settings adds no version.
+- After a different writer saves a version, the daemon follows that definition and stops importing the files.
+- The database keeps every version. Switching the feature off returns routing to the files. The import leaves them untouched.
+
+The conversion, `from_today`, carries the placement rules, Mission model preferences, and approval settings into one global document. It keeps pane counts of at least one and represents approval judges as provider and model pairs. It copies `approvals.mode` and `approvals.judge`. The environment override belongs to the process.
+
+The dispatch tests compare the bucket, Rex session, window, pane, provider, and family order for each work class across both paths. The CLI tests compare the two readings of the approval fixtures.
+
+### When the host falls back to files
+
+For a new dispatch, check `routingScopedFallback` in `GET /v2/meta`. It names the file or cause without disclosing the setting’s value. The daemon logs the reason and uses the file readers for that decision.
+
+Examples include a pane count above 2^53, a definition over 64 KiB, an unreadable `mission-routing.json`, a pipe in place of `approvals.json`, or an unreadable version saved by another writer. Malformed `routing.toml` uses the placement defaults with either switch setting.
+
+## How a value is chosen
+
+Run the [resolver test](../crates/vapor-core/src/settings/tests.rs) from a source checkout. It builds two sets of settings in memory. The second adds a Mission to a machine that already has placement rules.
+
+```sh
+cargo test -p vapor-core stable_domain_example_reports_the_mission_for_its_keys_and_global_for_the_rest
+```
+
+The test supplies these three overrides as part of its Mission fixture.
+
+```json
+{
+  "route": {"pin": {"harness": "codex"}, "effort": "high"},
+  "placement": {"bucket": "billing"}
+}
+```
+
+The Mission supplies the Codex pin, high effort, and `billing` bucket. Its parent supplies the rules for matching a prompt to a window. Changing one field leaves the rest of the parent’s settings in place.
+
+The resolver reads the following layers in order. The nearest layer allowed to set a key wins, subject to the merge rules below.
+
+| Layer | Scope | Input to the resolver |
+| --- | --- | --- |
+| `default` | Built in | Default for each key |
+| `global` | Host | Machine settings |
+| `project` | Project | Project entry in the global document |
+| `mission` | Mission | Pinned Mission definition |
+| `child` | Session | Session template in that definition |
+| `start` | Session | Settings supplied when starting a session |
+| `session` | Session | Overrides on a running session |
+
+- Objects merge key by key at every depth. Setting `route.thresholds.taste` preserves the parent’s `complexity` and `parallel` thresholds.
+- A `route.pin` replaces the entire parent pin. A harness from one layer cannot accidentally inherit a model pinned at another.
+- A list, string, number, or boolean replaces the previous value. `fuel.budgets` collects budgets from every layer and applies them all.
+- To inherit a value, omit the key. The resolver rejects `null`.
+
+The resolver stores grades, thresholds, and quota fractions in hundredths. A grade of 6.5 becomes `650`. Conversion reads the decimal text and rounds halves away from zero, so `1.005` becomes `101`.
+
+## Which scope set each value
+
+`resolve` returns the merged settings, the nearest layer for each key, and a `set_by` map for individual leaves. It uses JSON pointers. For example, `/hooks/session.route` treats the hook name as one segment. An empty object counts as a leaf.
+
+Here is part of the map for the full test fixture, which also supplies a daily budget.
+
+```json
+{
+  "/route/pin": "mission",
+  "/route/effort": "mission",
+  "/route/thresholds/taste": "default",
+  "/placement/rules": "global",
+  "/fuel/budgets/0": "mission"
+}
+```
+
+An unknown key, the wrong type, or a key set at a forbidden scope produces a problem with the layer and pointer. The resolver skips that value and keeps reading other layers. It also reports a manager whose selected model set includes a family outside `mid` and skips the offending setting.
+
+## Settings that spend
+
+Of the 44 keys in the [settings table](../crates/vapor-core/src/settings/table.rs), 37 can increase fuel, storage, or subscription use, or select a provider that does. The table defines which changes widen each setting. Examples include higher effort, a lower threshold, a reordered model list, a different working folder, and moving approvals from `review` to `auto`.
+
+`wider` compares two values for one key. It treats an invalid type, an unknown word, or an incomparable number as wider.
+
+- `compare_definition` checks the resolved settings before and after a change to a Mission definition or its child template.
+- `compare_start` applies the same comparison to settings a rule supplies at session start.
+
+Pinning a value can increase what a session may spend later. For example, a Mission that sets a lower parallel limit will keep it even if the host reduces the limit further. A newly set key counts as wider unless it takes the narrowest possible value. Adding a deadline where there was none narrows the setting because an unlimited run had the widest allowance.
+
+## File admission
+
+The global `files.max_file_bytes` accepts 1 through 1,073,741,824 bytes. The default is 1 GiB. An upload reads the verified global definition and confirms the version before committing. When an upload exceeds the cap, the error reports the cap and the observed byte count. For an unfinished stream that count is a lower bound.

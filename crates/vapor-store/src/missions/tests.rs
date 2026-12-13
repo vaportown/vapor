@@ -1371,6 +1371,88 @@ fn mission_passes_list_two_passes_started_in_one_second_newest_first() {
     );
 }
 
+// spec[verify field.agents.visibility+2]
+#[test]
+fn forum_claim_receipts_follow_the_eligible_pass_and_leave_its_funding_untouched() {
+    use vapor_proto::forum_claim::{ClaimCommand, ClaimLookup, ClaimOperation};
+    let db = VaporStore::open_in_memory(HOST).unwrap();
+    create(&db, MissionWake::At { at_secs: 100 });
+    let run = db.mission_admit(HOST, 100).unwrap().unwrap();
+    let claim = ClaimCommand {
+        request_id: "receipt-1".into(),
+        project: "vapor".into(),
+        work_item_id: format!("claim.{}.review", db.device_id()),
+        expected_fence: 0,
+        operation: ClaimOperation::Claim {
+            title: "Review the release".into(),
+            advisory_paths: vec![],
+            depends_on: vec![],
+            lease_secs: 60,
+        },
+    };
+    let submit = |cmd: &ClaimCommand| db.mission_forum_claim(HOST, &run.id, cmd, || 101);
+    let read = || {
+        db.read_forum_claim(
+            HOST,
+            Some(&run.id),
+            &ClaimLookup {
+                project: claim.project.clone(),
+                work_item_id: claim.work_item_id.clone(),
+            },
+            || 101,
+        )
+    };
+    assert!(submit(&claim).is_err());
+    db.mission_claim_launch(HOST, &run.id).unwrap();
+    let before = read_mission(&db, 101);
+    let receipt = submit(&claim).unwrap();
+    assert_eq!(read().unwrap().fence, receipt.fence);
+    assert_eq!(receipt.holder.as_deref(), Some(run.id.as_str()));
+    assert_eq!(read_mission(&db, 101), before);
+    assert_eq!(submit(&claim).unwrap(), receipt);
+    let other = ClaimCommand {
+        project: "other".into(),
+        work_item_id: format!("claim.{}.other", db.device_id()),
+        request_id: "other".into(),
+        ..claim.clone()
+    };
+    assert!(submit(&other).is_err());
+    db.person_forum_claim(HOST, &other, || 101).unwrap();
+    let foreign = ClaimLookup {
+        project: other.project,
+        work_item_id: other.work_item_id,
+    };
+    assert!(db.read_forum_claim(HOST, None, &foreign, || 101).is_ok());
+    assert!(
+        db.read_forum_claim(HOST, Some(&run.id), &foreign, || 101)
+            .is_err()
+    );
+    let pause = command("m", "pause", before.revision, MissionAction::Pause);
+    let paused = db.mission_command(HOST, &pause, 101).unwrap();
+    assert!(submit(&claim).is_err());
+    assert!(read().is_err());
+    assert!(db.mission_admit(HOST, 101).unwrap().is_none());
+    let resume = command("m", "resume", paused.revision, MissionAction::Resume);
+    let resumed = db.mission_command(HOST, &resume, 101).unwrap();
+    assert_eq!(submit(&claim).unwrap(), receipt);
+    assert_eq!(read().unwrap().holder, receipt.holder);
+    let edit = command(
+        "m",
+        "edit",
+        resumed.revision,
+        MissionAction::Edit {
+            brief: brief(MissionWake::Manual),
+        },
+    );
+    db.mission_command(HOST, &edit, 101).unwrap();
+    assert!(submit(&claim).is_err());
+    assert!(read().is_err());
+    assert_eq!(
+        db.forum_snapshot("vapor").unwrap().tasks[0].fence,
+        receipt.fence
+    );
+}
+
 #[test]
 fn field_memory_is_attributed_limited_and_rechecked_for_each_active_pass() {
     use vapor_proto::field_memory::*;
@@ -1572,6 +1654,14 @@ fn field_memory_is_attributed_limited_and_rechecked_for_each_active_pass() {
             .len(),
         1
     );
+    // The first pass can see its own observation. Its grant names the other
+    // pass's claim for disclosure but gives it no permission to read that claim.
+    search.pins.push("claim/first-step#r1".into());
+    let page = |q: &_| serde_json::to_vec(&search_at(Some(&first), q, 189, 189).unwrap()).unwrap();
+    let hidden = page(&search);
+    search.pins[1] = "claim/absent#r1".into();
+    assert_eq!(hidden, page(&search));
+    search.pins.pop();
     assert!(search_at(Some(&first), &search, 189, 190).is_none());
     assert!(lookup(Some(&first), &q, 200).is_none());
     assert!(search_at(None, &search, 299, 300).is_none());
@@ -1675,3 +1765,153 @@ fn completed_pass_cannot_reappear_after_restoring_a_primary_only_field_snapshot(
     std::fs::remove_dir_all(dir).unwrap();
 }
 mod fuel_window;
+mod mailbox_wait;
+
+#[test]
+fn a_checkpoint_reminder_claims_one_current_unchanged_pass_and_never_supersedes_a_person() {
+    fn admitted() -> (VaporStore, MissionRun) {
+        let db = VaporStore::open_in_memory(HOST).unwrap();
+        create(&db, MissionWake::At { at_secs: 100 });
+        let run = db.mission_admit(HOST, 100).unwrap().unwrap();
+        db.mission_claim_launch(HOST, &run.id).unwrap();
+        (db, run)
+    }
+    let (db, run) = admitted();
+    let claim = |host: &str, id: &str, ended: u64| {
+        db.checkpoint_reminder(
+            ReminderCheck {
+                host,
+                run: id,
+                ended_at_ms: ended,
+                step: ReminderStep::Claim("proof"),
+            },
+            || Ok(102_000),
+            |_| true,
+            || Ok(true),
+        )
+        .unwrap()
+    };
+    assert!(!claim("another", &run.id, 101_000));
+    assert!(!claim(HOST, "missing-pass", 101_000));
+    assert!(!claim(HOST, &run.id, 100_000));
+    assert!(!claim(HOST, &run.id, 102_001));
+    assert!(claim(HOST, &run.id, 101_000));
+    assert!(!claim(HOST, &run.id, 101_001));
+    assert!(
+        db.mission_run(HOST, &run.id)
+            .unwrap()
+            .unwrap()
+            .checkpoint
+            .is_none()
+    );
+    let recheck = |expected: &str, current| {
+        db.checkpoint_reminder(
+            ReminderCheck {
+                host: HOST,
+                run: &run.id,
+                ended_at_ms: 101_000,
+                step: ReminderStep::Recheck(expected),
+            },
+            || Ok(102_000),
+            |_| current,
+            || panic!("no second write"),
+        )
+        .unwrap()
+    };
+    assert!(recheck("proof", true));
+    assert!(!recheck("other", true));
+    assert!(!recheck("proof", false));
+    let revalidated = std::cell::Cell::new(false);
+    assert!(
+        !db.checkpoint_reminder(
+            ReminderCheck {
+                host: HOST,
+                run: &run.id,
+                ended_at_ms: 101_000,
+                step: ReminderStep::Recheck("proof")
+            },
+            || {
+                assert!(revalidated.get());
+                Ok(162_000)
+            },
+            |_| {
+                revalidated.set(true);
+                true
+            },
+            || panic!("expired")
+        )
+        .unwrap()
+    );
+    for case in [
+        "pause and resume",
+        "ask",
+        "committed mailbox",
+        "checkpoint",
+        "prior marker",
+    ] {
+        let (db, run) = admitted();
+        match case {
+            "pause and resume" => {
+                let revision = read_mission(&db, 101).revision;
+                for (offset, command_id, action) in [
+                    (0, "pause", MissionAction::Pause),
+                    (1, "resume", MissionAction::Resume),
+                ] {
+                    db.mission_command(
+                        HOST,
+                        &command("m", command_id, revision + offset, action),
+                        101,
+                    )
+                    .unwrap();
+                }
+            }
+            "ask" => {
+                db.mission_ask_question(HOST, &run.id, "Which sample?", 101)
+                    .unwrap();
+            }
+            "committed mailbox" => {
+                let content = serde_json::from_value(serde_json::json!({
+                    "kind":"needs_you", "need":"question", "urgency":"active",
+                    "origin":{"how":"declared","signal":"agent"}, "title":"Choose a fixture",
+                    "refs":{"session":run.id}
+                }))
+                .unwrap();
+                let writer = crate::notifications::Write {
+                    host: HOST,
+                    writer: "user",
+                    request_id: None,
+                    trust: vapor_events::Trust::Internal,
+                    now: vapor_events::Timestamp::from_millis(101_000),
+                };
+                db.open_notification(writer, "ntf_fixture", "question-key", content)
+                    .unwrap()
+                    .unwrap();
+            }
+            "checkpoint" => {
+                db.mission_checkpoint(HOST, &checkpoint(&run.id, MissionWake::Manual), 101)
+                    .unwrap();
+            }
+            _ => {}
+        }
+        let claimed = db
+            .checkpoint_reminder(
+                ReminderCheck {
+                    host: HOST,
+                    run: &run.id,
+                    ended_at_ms: 101_000,
+                    step: ReminderStep::Claim("proof"),
+                },
+                || Ok(102_000),
+                |_| true,
+                || {
+                    assert_eq!(
+                        case, "prior marker",
+                        "a retired pass cannot touch its external witness"
+                    );
+                    Ok(false)
+                },
+            )
+            .unwrap();
+        assert!(!claimed, "{case}");
+    }
+}

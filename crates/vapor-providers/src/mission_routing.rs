@@ -15,7 +15,16 @@ use vapor_core::mission_routing::{MissionRoutingPreferences, ModelFamily};
 use vapor_os::private_file::{self, Create};
 use vapor_proto::{AccountId, AccountReadiness, AccountRecord, ProviderKind, missions::WorkClass};
 
-const EFFORTS: [&str; 7] = ["minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
+const EFFORTS: [&str; 8] = [
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "persistent",
+    "max",
+    "ultra",
+];
 const PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 const MAX_OUTPUT: u64 = 4 * 1024 * 1024;
 pub(crate) const WORKFLOW_CONSENT: &str = r#"{"skipWorkflowUsageWarning":true}"#;
@@ -29,6 +38,8 @@ pub struct ModelRoute {
     pub effort: String,
     /// The executable selected by the host. Preferences cannot supply commands.
     pub program: PathBuf,
+    #[serde(skip)]
+    discovered_program: Option<catalog::Program>,
     #[serde(skip)]
     profile_key: String,
     #[serde(skip)]
@@ -58,6 +69,11 @@ fn binding_key(account: &AccountRecord) -> Option<String> {
 
 impl ModelRoute {
     pub fn bind_spawn(&self, spec: &mut vapor_core::contracts::SpawnSpec) -> Result<(), String> {
+        if self.discovered_program.as_ref() != Some(&catalog::Program::inspect(&self.program)?) {
+            return Err(
+                "The client changed after model discovery. Start again to check its models.".into(),
+            );
+        }
         if let Some(identity) = &self.managed_identity {
             if Path::new(&spec.program) != self.program {
                 return Err("The managed Codex launcher changed after model discovery".into());
@@ -307,11 +323,37 @@ fn claude_offers(value: &Value) -> Vec<Offer> {
         .collect()
 }
 
+fn codex_default_effort(
+    family: ModelFamily,
+    levels: impl Iterator<Item = impl AsRef<str>>,
+) -> Option<&'static str> {
+    let mut best: Option<usize> = None;
+    let mut has_persistent = false;
+    for level in levels {
+        let level = level.as_ref();
+        if level == "persistent" {
+            has_persistent = true;
+        }
+        if let Some(pos) = EFFORTS.iter().position(|&e| e == level) {
+            best = Some(best.map_or(pos, |b| b.max(pos)));
+        }
+    }
+    if family == ModelFamily::Astra && has_persistent {
+        return Some("persistent");
+    }
+    best.map(|i| EFFORTS[i])
+}
+
 fn codex_offers(rows: &[Value]) -> Vec<Offer> {
     rows.iter()
         .filter_map(|m| {
-            let id = m["model"].as_str().or_else(|| m["id"].as_str())?;
-            let effort = highest(
+            if !matches!(m.get("hidden"), None | Some(Value::Bool(false))) {
+                return None;
+            }
+            let id = m.get("model").or_else(|| m.get("id"))?.as_str()?;
+            let (family, _) = ModelFamily::release(id)?;
+            let effort = codex_default_effort(
+                family,
                 m["supportedReasoningEfforts"]
                     .as_array()?
                     .iter()
@@ -326,7 +368,7 @@ fn codex_offers(rows: &[Value]) -> Vec<Offer> {
 /// native ID shape. Only Trail can confirm that this exact release has a price.
 pub fn forecast_model(provider: ProviderKind, native_id: &str) -> Option<&str> {
     let candidate = if provider == ProviderKind::Antigravity
-        && let Some((base, "low" | "medium" | "high" | "xhigh" | "max")) =
+        && let Some((base, "low" | "medium" | "high" | "xhigh" | "max" | "persistent")) =
             native_id.rsplit_once('-')
     {
         base
@@ -554,7 +596,7 @@ pub fn resolve(
     class: WorkClass,
     accounts: &[AccountRecord],
 ) -> Result<Vec<ModelRoute>, String> {
-    resolve_with(home, cwd, class, accounts, false, None)
+    resolve_ordered(home, cwd, class, accounts, false, None)
 }
 
 pub fn resolve_for_launch(
@@ -563,7 +605,7 @@ pub fn resolve_for_launch(
     class: WorkClass,
     accounts: &[AccountRecord],
 ) -> Result<Vec<ModelRoute>, String> {
-    resolve_with(home, cwd, class, accounts, true, None)
+    resolve_ordered(home, cwd, class, accounts, true, None)
 }
 
 /// [`resolve`] or, with `refresh_clients`, [`resolve_for_launch`], over the given
@@ -576,24 +618,37 @@ pub fn resolve_ordered(
     refresh_clients: bool,
     prefs: Option<&MissionRoutingPreferences>,
 ) -> Result<Vec<ModelRoute>, String> {
-    resolve_with(home, cwd, class, accounts, refresh_clients, prefs)
+    let discovery = if refresh_clients {
+        Discovery::Launch
+    } else {
+        Discovery::Preview
+    };
+    resolve_using(home, cwd, class, accounts, discovery, prefs, executable)
 }
 
-fn resolve_with(
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Discovery {
+    Preview,
+    Admission,
+    Launch,
+}
+
+/// Check current offers before reserving capacity or opening a pane.
+/// Only a launch can run the native installer.
+pub fn resolve_for_admission(
     home: &Path,
     cwd: &Path,
     class: WorkClass,
     accounts: &[AccountRecord],
-    refresh_clients: bool,
-    prefs: Option<&MissionRoutingPreferences>,
+    prefs: &MissionRoutingPreferences,
 ) -> Result<Vec<ModelRoute>, String> {
     resolve_using(
         home,
         cwd,
         class,
         accounts,
-        refresh_clients,
-        prefs,
+        Discovery::Admission,
+        Some(prefs),
         executable,
     )
 }
@@ -603,7 +658,7 @@ fn resolve_using(
     cwd: &Path,
     class: WorkClass,
     accounts: &[AccountRecord],
-    refresh_clients: bool,
+    discovery: Discovery,
     prefs: Option<&MissionRoutingPreferences>,
     find: impl Fn(&str) -> Option<PathBuf>,
 ) -> Result<Vec<ModelRoute>, String> {
@@ -637,7 +692,7 @@ fn resolve_using(
             problems.insert(format!("{} is not installed", spec.program));
             continue;
         };
-        if refresh_clients
+        if discovery == Discovery::Launch
             && refreshed.insert(bin.clone())
             && let Err(e) = refresh(home, &bin, a.provider)
         {
@@ -646,8 +701,12 @@ fn resolve_using(
         jobs.push((bin, a));
     }
     // Retain pool order across concurrent probes so ties use the pool's capacity ranking.
-    for (bin, a, result) in catalog::probe_all(home, cwd, jobs, refresh_clients)? {
-        let mut offers = match result {
+    for (bin, a, result) in catalog::probe_all(home, cwd, jobs, discovery)? {
+        let catalog::Catalog {
+            mut offers,
+            program,
+            profile_key,
+        } = match result {
             Ok(rows) => rows,
             Err(_) => {
                 problems.insert(format!(
@@ -657,7 +716,7 @@ fn resolve_using(
                 continue;
             }
         };
-        let Some(profile_key) = binding_key(a) else {
+        if binding_key(a).as_ref() != Some(&profile_key) {
             continue;
         };
         offers.sort_by(|a, b| {
@@ -689,6 +748,7 @@ fn resolve_using(
                         model: o.model,
                         effort: o.effort.into(),
                         program: bin.clone(),
+                        discovered_program: Some(program.clone()),
                         profile_key: profile_key.clone(),
                         managed_identity: o.managed_identity,
                     },

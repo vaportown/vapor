@@ -244,6 +244,20 @@ fn a_pause_with_its_decision_counts_once() {
     );
 }
 
+// spec[verify mission.status.one-vocabulary]
+#[test]
+fn a_repeated_pause_counts_once_but_separate_decisions_each_count() {
+    let mut input = session_shaped(paused(PauseKind::Permission));
+    let once = row(&input, CLOCK);
+    input.children.push(input.children[0].clone());
+    assert_eq!(row(&input, CLOCK), once);
+
+    input.decisions.push(about("task-1", "Approve: edit"));
+    assert_eq!(waiting_on_you(&input), 1);
+    input.decisions.push(about("task-1", "Approve: run tests"));
+    assert_eq!(waiting_on_you(&input), 2);
+}
+
 // ---------------------------------------------------------------------------
 // A session-shaped row is its session
 // ---------------------------------------------------------------------------
@@ -1237,7 +1251,7 @@ fn oracle(i: &MissionRowInput) -> (RowState, u32) {
             RecordSubject::Session { id } => live.iter().any(|c| &c.session == id),
         })
         .collect();
-    let uncovered = running
+    let mut uncovered: Vec<&str> = running
         .iter()
         .filter(|c| matches!(c.activity, A::Paused { pause } if pause.needs_person()))
         .filter(|c| {
@@ -1248,8 +1262,11 @@ fn oracle(i: &MissionRowInput) -> (RowState, u32) {
                     }
             })
         })
-        .count();
-    let count = u32::try_from(counted.len() + uncovered).unwrap()
+        .map(|c| c.session.as_str())
+        .collect();
+    uncovered.sort_unstable();
+    uncovered.dedup();
+    let count = u32::try_from(counted.len() + uncovered.len()).unwrap()
         + i.child_missions
             .iter()
             .map(|m| m.waiting_on_you)
@@ -1348,6 +1365,12 @@ fn generated_truth_table_matches_the_rulings() {
             c.session = format!("c{n}");
         }
     }
+    sets.push(vec![
+        child("c0", paused(PauseKind::Lost)),
+        child("c0", paused(PauseKind::Permission)),
+        child("c1", paused(PauseKind::Question)),
+        child("c0", paused(PauseKind::Permission)),
+    ]);
     let shapes = [(false, 0), (false, 1), (false, 2), (true, 1)];
     let child_missions = [
         vec![],

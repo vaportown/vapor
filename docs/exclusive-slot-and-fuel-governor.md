@@ -1,47 +1,79 @@
-# Exclusive-slot harnesses, fuel horizons, and harness health
+# Compare harness health and available fuel
 
-Vapor manages concurrent-profile harnesses (Claude Code and Codex) alongside host-exclusive login harnesses (such as Antigravity) in one pool. When the last standing harness nears exhaustion before the next quota reset, Vapor protects an interactive reserve and steps routine and complex routing down to mid-tier models.
+A subscription can have quota left and be unavailable to a session. Start by checking the active sign-in, the available quota, and the model tier Vapor can offer.
+
+```sh
+vapor harness status
+vapor harness health
+vapor harness health --provider agy --json
+```
+
+The first command lists the harnesses that can take work. The second shows how much capacity Vapor estimates the pool has before a reset. The third narrows the pool to Antigravity. To investigate a particular switch that already happened, [read the local health report](health.md).
+
+## Host-exclusive login slots
+
+Claude Code and Codex can run separate profiles at the same time. Antigravity (`agy`) keeps one active login per machine profile. One harness holds that slot. Its peers are parked. The host sends new sessions and probes to the active login. A parked harness can therefore show a quota reading from its previous turn in the slot.
+
+### Change the active sign-in
+
+To add another Antigravity harness, substitute the intended email address and a Vapor Browser profile you control. Pick an unused harness ID. By default, the profile name matches the ID.
 
 ```sh
 vapor harness add --id antigravity:work --provider agy --label "Work AGY" \
   --email work@example.com --browser-profile antigravity:work
-vapor harness switch antigravity:work
-vapor harness health
 ```
 
-## Host-exclusive login slots
+When you want to change the active sign-in, finish sessions using the slot first. Vapor refuses to sign out while an unexpired lease holds it. The next command signs out of `agy` and opens the Google sign-in page in the selected Browser profile.
 
-Antigravity (`agy`) keeps one active login per machine profile. Vapor models this through `exclusive_host_slot` concurrency so any provider with a single host login follows the same rules:
+```sh
+vapor harness switch antigravity:work
+vapor harness status
+```
 
-- **One active harness, parked peers.** One enrolled harness on the host holds the `active` slot; peer enrollments stay `parked` with their last observed quota snapshot and reset timestamp. Leases attach only to the `active` harness, and usage probes target only the `active` harness so parked snapshots are preserved.
-- **Drain before switch.** Vapor refuses to sign out of an active slot while any unexpired session lease holds it.
-- **Vapor Browser sign-in.** Each enrolled harness maps to a Vapor Browser profile (defaulting to the harness ID, or set with `--browser-profile`). During a switch, Vapor signs out of `agy`, opens the Google OAuth page in that profile, selects only a single matching email tile, and approves consent only when the page displays that same email. If Google asks for a password, 2-step verification, or a passkey, an interactive `vapor harness switch` brings the browser window forward for the person, while an automatic switch closes the tab and opens a `needs_you` authentication notification.
-- **Identity verification.** After the CLI finishes signing in, Vapor inspects the active status line and marks the target harness `active` only when the observed email matches.
+Vapor chooses a single matching email tile and checks the email again on the consent page. If Google needs your help, a manual switch brings the window forward. An automatic switch closes the tab and sends a sign-in notification. After the CLI signs in, the host verifies the email on its status line before marking the target active.
 
 ## Pool fuel horizon and reserve protection
 
-Vapor evaluates fuel pressure across every ready and parked harness in the pool together with scheduled Mission demand due before the earliest known quota reset:
+Suppose you run two healthy harnesses for the same provider and have no scheduled work. Neither quota window has reset.
 
-| Pressure band | Condition | Routing and Mission effect |
+| Harness | Five-hour use | Weekly use | Smaller remaining allowance |
+| --- | ---: | ---: | ---: |
+| A | 90% | 10% | 10% |
+| B | 20% | 80% | 20% |
+
+The [fuel estimate](../crates/vapor-core/src/fuel_governor.rs) uses the smaller remainder on each harness. It assigns 100 fuel to a full window. In this example, the pool has an estimated 30 fuel. With the default 25-fuel reserve and a 15-fuel margin, Vapor starts conserving. A terminal request for Frontier can use Standard on B.
+
+Set the reserve to 10 in the same example and the threshold drops to 25. The pool has 30, so the request can keep Frontier. B ranks first, but its weekly use prevents it from taking Frontier at 80%. A can take it. At 79% weekly use, B can take it too. The [worked example](https://vapor.town/blog/cross-platform-rust#host) holds the reset times and other inputs equal.
+
+### Read the pressure band
+
+The host skips held and signed-out harnesses. It counts usable active and parked harnesses with more than 5% left. A missing meter starts with an estimate of a full window. The estimate describes capacity for routing. It cannot tell you how much any particular prompt will cost.
+
+The [daemon](../crates/vapord/src/slot_switch.rs) checks up to 200 Missions on the host. For each active Mission, it counts a positive estimate for a pending wake or a scheduled visit due by the earliest known future reset. When the reset is unknown it looks ahead five hours. A Mission waiting for an event, an answer, or a manual wake contributes once it has a pending wake.
+
+| Pressure | When it applies | Effect |
 | --- | --- | --- |
-| `abundant` | Headroom exceeds scheduled Mission demand plus interactive reserve and safety margin | Normal owner family preferences and Mission admission |
-| `conserving` | Entering the last standing harness or nearing scheduled demand plus interactive reserve | Steps `routine` work down to `hydrogen` tier and `complex` or `taste` work down to `standard` tier |
-| `protected_reserve` | Remaining pool headroom is at or below the interactive reserve floor | Pauses autonomous Mission admission and reserves remaining headroom for owner-initiated sessions |
+| `protected_reserve` | Nothing qualifies, the pool has at most the reserve left, or its last qualifying harness has at most 15% left. | New autonomous Mission passes wait. Automatic tier selection falls to Hydrogen. |
+| `conserving` | Outside the reserve, capacity is at or below scheduled demand plus reserve and margin, or the last qualifying harness has at most 40% left. | A Frontier request can drop to Standard. Mission family selection caps routine work at Hydrogen and complex or taste work at Standard. |
+| `abundant` | Capacity exceeds those thresholds, or a harness qualifies and the host has no observed meter yet. | Keep the requested tier and the configured family order. |
 
-While a parked peer still holds full quota, draining the active harness stays in `abundant`. Conservation triggers only when pool-wide remaining headroom tightens or only one harness remains standing before fuel resets.
+A single harness with 70% left and no scheduled work can be abundant. A large scheduled pass can make several harnesses conserve. The reserve is separate from [the fuel allowance on a Mission](missions.md#set-the-pace-with-fuel). A grant can refill that allowance while the host waits for a reset.
 
 ## Harness health comparison and drain strategy
 
-Vapor records host-local reliability, responsiveness, and 7-day quota-yield events in `vapor.db`:
+Use `vapor harness health` or `GET /v1/harnesses/health` on the host to compare two time scales.
 
-- **Rolling 5-minute health:** attempts, transient errors, early rate limits, authentication failures, stalls, and time-to-first-output p50/p95 latency produce an integer health score (`0..=100%`). Harnesses below 70% are marked degraded and ranked behind healthy peers.
-- **7-day yield:** measured fuel delivered, observed resets, earned resets, and cooldown time allow side-by-side comparison in `vapor harness health` or `GET /v1/harnesses/health`.
-- **Drain strategy:** Vapor defaults to `sequential_drain`, finishing one started healthy harness before touching untouched reserve harnesses. Set `VAPOR_DRAIN_STRATEGY=spread` to distribute sessions across healthy harnesses instead.
+- **Five minutes.** The [score](../crates/vapor-core/src/health.rs) uses attempts, transient errors, early limits, sign-in failures, stalls, and time to first output. The report includes median and 95th-percentile latency. A score below 70% puts a harness behind healthy peers.
+- **Seven days.** Compare measured fuel delivered, observed resets, earned resets, and time spent cooling down. A busy week can coincide with a recent sign-in problem.
+
+Vapor normally prefers a harness it has started using over an untouched reserve. Health and the five-hour demotion at 90% take precedence. The `spread` strategy removes the preference for a started harness. Other ranking rules can pick the same subscription again.
 
 ## Settings
 
+Set these in the environment that starts `vapord`.
+
 | Setting | Default | Effect |
 | --- | --- | --- |
-| `VAPOR_AUTO_SWITCH_SLOT` | `1` | Automatically switches an exhausted exclusive-slot harness to a parked peer when no earned reset is available and the slot is idle. Set to `0` to switch only on `vapor harness switch`. |
-| `VAPOR_INTERACTIVE_RESERVE_FUEL` | `25` | Interactive fuel buffer held back on the last standing harness until the next quota reset. |
-| `VAPOR_DRAIN_STRATEGY` | `sequential_drain` | Set to `spread` to distribute sessions across healthy harnesses instead of draining sequentially. |
+| `VAPOR_AUTO_SWITCH_SLOT` | `1` | Allows an idle Antigravity slot to switch to an eligible peer after exhaustion when no earned reset is available. Set to `0` for manual changes. |
+| `VAPOR_INTERACTIVE_RESERVE_FUEL` | `25` | Sets the reserve used in the pool calculation, in whole fuel units. |
+| `VAPOR_DRAIN_STRATEGY` | `sequential_drain` | Set to `spread` to remove the preference for a started harness during lease selection. |

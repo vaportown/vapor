@@ -1,0 +1,262 @@
+#!/usr/bin/env python3
+# Copyright 2026 XTE Industries LLC
+# SPDX-License-Identifier: FSL-1.1-MIT
+
+"""Exercise Vapor Approve with a real local host and wrapper in a disposable HOME.
+
+Use python3 scripts/test-session-approval.py target/debug after building vapor and vapord.
+The normal journey uses a private Unix socket. The optional Linux --person-cli flag also
+exercises the installed CLI spelling inside an explicitly isolated loopback-only namespace.
+"""
+
+import argparse
+import ast
+import contextlib
+import http.client
+import json
+import os
+from pathlib import Path
+import re
+import runpy
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+
+# The other real wrapper journey owns the shared Unix connection, private process teardown
+# and network-namespace guard. Loading it as a module does not start either fixture.
+helpers = runpy.run_path(str(Path(__file__).with_name("test-selection-disclosure.py")))
+UnixHost = helpers["UnixHost"]
+process = helpers["process"]
+wait_for = helpers["wait_for"]
+
+CHILD = """
+import os, select, sys, tty
+from pathlib import Path
+home = Path(os.environ["HOME"])
+if not os.isatty(0) or any(a in ["-p", "--print", "--version", "auth"] for a in sys.argv[1:]):
+    sys.exit(1)
+tty.setraw(0)
+state = None
+(home / "child-started").touch()
+while True:
+    wanted = (home / "show").read_text()
+    if wanted != state:
+        state = wanted
+        os.write(1, (home / state).read_bytes())
+        (home / "drawn").write_text(state)
+    if select.select([0], [], [], .03)[0]:
+        data = os.read(0, 1024)
+        if not data:
+            break
+        with (home / "input").open("ab") as captured:
+            captured.write(data)
+"""
+
+
+def check_trail(vapor, home, env, page, session):
+    """Read the same host page through the bundled helper without a local ledger."""
+    unused = home / "unused.db"
+    raw = subprocess.check_output(
+        [vapor, "trail", "--db", unused, "session-waits", "--session", session, "--events-page",
+         "--host", page["host"], "--log", page["log"], "--after", "0"],
+        input=json.dumps(page).encode(), cwd=home, env=env, timeout=10,
+    )
+    assert not unused.exists() and session.encode() not in raw
+    report = json.loads(raw)
+    assert report["coverage"]["next"] == page["next"]
+    choices = report["launch_choices"]
+    assert choices["choices_observed"] == 2 and choices["unsupported_events"] == 0
+    folder = choices["by_kind"]["folder_trust"]
+    assert folder["phases"] == dict(presented=2, waiting_for_person=1, withdrawn=1,
+                                    input_written=1, client_advanced=1)
+
+
+def exercise(binaries, home, parent_namespace, read_trail):
+    if parent_namespace is not None:
+        helpers["check_namespace"](parent_namespace)
+    project, shim, profile = [home / name for name in ("project", "bin", "profile")]
+    config = home / ".config/vapor"
+    for directory in (project, shim, profile, config):
+        directory.mkdir(parents=True, mode=0o700)
+    (config / "host-id").write_text("fixture-host\n")
+    (config / "host-id").chmod(0o600)
+    samples = (Path(__file__).resolve().parents[1] / "crates/vapor-vt/src/samples.rs").read_text()
+
+    def frame(name):
+        match = re.search(r'pub const ' + name + r': &str = (".*?");', samples, re.S)
+        return ast.literal_eval(match.group(1))
+
+    folder = frame("CLAUDE_FOLDER_QUESTION").replace("/tmp/vapor-fixture/project", str(project))
+    folder = folder.replace(" ❯ No, exit", "   No, exit")
+    folder = folder.replace("   Yes, I trust this folder", " ❯ Yes, I trust this folder")
+    (home / "folder").write_text(folder)
+    (home / "idle").write_text(frame("CLAUDE_IDLE"))
+    (home / "show").write_text("idle")
+    harness = shim / "claude"
+    harness.write_text("#!" + sys.executable + "\n" + CHILD)
+    harness.chmod(0o700)
+    endpoint = home / "host.sock"
+    env = {
+        "HOME": str(home), "TMPDIR": str(home), "PATH": str(shim) + ":/usr/bin:/bin",
+        "VAPOR_CLAUDE_BIN": str(harness), "TERM": "xterm",
+        "VAPOR_TELEMETRY_DISABLED": "1", "DO_NOT_TRACK": "1",
+        "VAPOR_HANDOFF_DIR": str(home / "handoffs"),
+    }
+    host = [binaries / "vapord", "--state", config / "pool.json", "--probe-interval-secs", "0"]
+    if parent_namespace is None:
+        env["VAPOR_DAEMON_URL"] = "unix://" + str(endpoint)
+        host += ["--socket", endpoint]
+    token_path = home / ".local/share/vapor/local-token"
+
+    def request(path, body=None, owner=False):
+        conn = UnixHost(endpoint) if parent_namespace is None else http.client.HTTPConnection("127.0.0.1", 7845, timeout=3)
+        headers = {"Content-Type": "application/json"}
+        if owner:
+            headers["Authorization"] = "Bearer " + token_path.read_text().strip()
+        with contextlib.closing(conn):
+            conn.request("GET" if body is None else "POST", path, None if body is None else json.dumps(body), headers)
+            response = conn.getresponse()
+            data = response.read(1024 * 1024)
+            return response.status, json.loads(data) if data.startswith((b"{", b"[")) else None
+
+    def ready():
+        try:
+            return token_path.is_file() and request("/v2/meta")[0] == 200
+        except OSError:
+            return False
+
+    def approval(op, data):
+        route = "/v2/session-approval/" + op
+        if parent_namespace is None or op == "sync":
+            return request(route, data, True)
+        result = subprocess.run([binaries / "vapor", "sessions", "approve", op, "--stdin"],
+                                input=json.dumps(data).encode(), cwd=project, env=env,
+                                capture_output=True, timeout=5)
+        if result.returncode == 0:
+            return 200, json.loads(result.stdout)
+        return None, None
+
+    def draw(name):
+        staged = home / "next"
+        staged.write_text(name)
+        staged.replace(home / "show")
+        witness = home / "drawn"
+        wait_for(lambda: witness.is_file() and witness.read_text() == name, "missing fixture redraw")
+
+    def received():
+        captured = home / "input"
+        return captured.read_bytes() if captured.is_file() else b""
+
+    def check_launch_offer():
+        code, meta = request("/v2/meta")
+        assert code == 200
+        approval, = (f for f in meta["features"] if f["name"] == "local-session-vapor-approve-v1")
+        levels = approval.get("levels")
+        assert isinstance(levels, list) and "launch-choice-v1" in levels
+        launch, = (event for event in meta["event_types"] if event["name"] == "approval.launch.observed")
+        assert launch["emitted"] and launch["guarantee"] == "observed"
+
+    def running(pid):
+        data = request("/v1/tasks")[1]
+        tasks = data if isinstance(data, list) else data.get("tasks", [])
+        return next((r for r in tasks if r["pid"] == pid), None)
+
+    account = {"id": "claude:fixture", "label": "Fixture", "provider": "claude", "config_dir": str(profile),
+               "readiness": "ready", "usage": None, "active_sessions": 0, "active_frontier_sessions": 0, "supports_images": True}
+    with process(host, project, env) as daemon:
+        wait_for(ready, "private daemon did not start")
+        check_launch_offer()
+        assert request("/v1/accounts", account)[0] // 100 == 2
+        with process([binaries / "vapor", "claude", "--no-primer", "--approvals", "off"], project, env) as wrapper:
+            wait_for((home / "child-started").is_file, "no private PTY")
+            task = wait_for(lambda: running(wrapper.pid), "no enrolled wrapper")
+            subject = dict(host_id="fixture-host", task_id=task["id"], session_id=task["session_id"], created_at_secs=task["created_at_secs"])
+
+            def effective(on):
+                code, status = approval("read", subject)
+                return status if code == 200 and status["applied"] and status["enabled"] == on else None
+
+            first = wait_for(lambda: effective(True), "no initial acknowledgment")
+            # Even the fixture person credential cannot impersonate the wrapper's PTY observation.
+            forged = dict(session_id=subject["session_id"], instance=first["instance"], ordinal=1,
+                          kind="folder_trust", phase="client_advanced")
+            assert request("/v2/session-approval/launch-choice", forged, owner=True)[0] == 403
+            assert first["limits"] == {"permissions": "off", "launch_questions": True, "transient_retries": True}
+            change = dict(subject=subject, instance=first["instance"], seen_revision=first["revision"], enabled=False)
+            assert approval("set", dict(change, instance="3" * 32))[0] in (None, 409)
+            assert approval("sync", dict(sequence=999, session_id=subject["session_id"], instance=first["instance"],
+                                         limits=first["limits"], applied_revision=first["revision"]))[0] == 403
+            code, status = approval("set", change)
+            assert code == 200 and not status["applied"]
+            off = wait_for(lambda: effective(False), "no Off acknowledgment")
+            draw("folder")
+            time.sleep(1.3)
+            assert received() == b""
+            draw("idle")
+            time.sleep(.25)
+            assert approval("set", dict(change, seen_revision=off["revision"], enabled=True))[0] == 200
+            on = wait_for(lambda: effective(True), "no On acknowledgment")
+            draw("folder")
+            wait_for(lambda: b"\r" in received(), "the witnessed folder choice was not selected")
+            draw("idle")
+            time.sleep(.3)
+            assert received() == b"\r"
+            assert approval("set", change)[0] in (None, 409)
+            assert approval("set", dict(change, seen_revision=on["revision"]))[0] == 200
+            off = wait_for(lambda: effective(False), "missing pre-restart acknowledgment")
+            def launch_choice_trace():
+                code, page = request("/v2/events?after=0&limit=500")
+                assert code == 200 and page["host"] == "fixture-host"
+                observations = [e["data"] for e in page["events"] if e["type"] == "approval.launch.observed"
+                                and e["trust"] == "internal" and e["data"].get("wrapper_session") == subject["session_id"]]
+                if not any(o["phase"] == "client_advanced" for o in observations):
+                    return None
+                assert all(set(o) == {"wrapper_session", "choice_id", "kind", "phase"} for o in observations)
+                assert all(o["kind"] == "folder_trust" for o in observations)
+                observed = {}
+                for o in observations:
+                    observed.setdefault(o["choice_id"], []).append(o["phase"])
+                assert ["presented", "waiting_for_person", "withdrawn"] in observed.values()
+                assert ["presented", "input_written", "client_advanced"] in observed.values()
+                return observed, page
+            trace, page = wait_for(launch_choice_trace, "no scoped, confirmed launch-choice receipt")
+            if read_trail:
+                check_trail(binaries / "vapor", home, env, page, subject["session_id"])
+            daemon.terminate()
+            daemon.wait(timeout=5)
+            draw("folder")
+            time.sleep(1)
+            assert received() == b"\r"
+            with process(host, project, env):
+                wait_for(ready, "private host did not restart")
+                check_launch_offer()
+                draw("idle")
+                time.sleep(.6)
+                draw("folder")
+                again = wait_for(lambda: effective(False), "private wrapper did not rebind the Off choice")
+                assert (again["subject"], again["instance"], again["revision"]) == (subject, off["instance"], off["revision"])
+                assert received() == b"\r"
+                after_restart, _ = launch_choice_trace()
+                assert all(after_restart.get(key) == phases for key, phases in trace.items())
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("package", type=Path, help="extracted binaries or a verified release archive")
+    parser.add_argument("--person-cli", type=int, metavar="PARENT_NETNS_INODE")
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory(prefix="vsa-", dir="/tmp") as temporary:
+        home = Path(temporary).resolve()
+        package = args.package.resolve()
+        archive_input = not package.is_dir()
+        if archive_input:
+            extracted = home / "package"
+            extracted.mkdir(mode=0o700)
+            with tarfile.open(package) as archive:
+                archive.extractall(extracted, filter="data")
+            (package,) = extracted.iterdir()
+        # A release must include the helper. Debug-only builds can exercise the wrapper alone.
+        exercise(package, home, args.person_cli, archive_input or any(package.glob("vapor-trail-*")))
+    print("Session approval, PTY, private host restart and exact wrapper acknowledgment passed.")

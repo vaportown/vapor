@@ -3,9 +3,13 @@ name = "vapor-test-support"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+homepage.workspace = true
+repository.workspace = true
 publish = false
 
 # Tests only: helpers the workspace's test code shares. Only dev-dependencies name this
 # crate (`scripts/verify-repo.sh` checks), so nothing here reaches a shipped build.
 [dependencies]
 libc = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }

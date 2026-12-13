@@ -4,6 +4,8 @@ description = "The device group's signed chain of versions: record types, canoni
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+homepage.workspace = true
+repository.workspace = true
 
 # No binary links this crate yet. It does no I/O and reads no clock.
 [dependencies]

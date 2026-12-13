@@ -18,14 +18,59 @@ import tempfile
 import time
 
 
+# Match the CLI stdin limit, HTTP body limit, and per-prompt UTF-8 limit.
+MAX_HISTORY_BODY = 5 * 1024 * 1024
+MAX_HISTORY_TEXT = 64 * 1024
+
+
+def encode(body):
+    return json.dumps(body, ensure_ascii=False).encode("utf-8")
+
+
 def run(argv, body=None):
-    data = b"" if body is None else json.dumps(body, ensure_ascii=False).encode()
+    return run_bytes(argv, b"" if body is None else encode(body))
+
+
+def run_bytes(argv, data):
     result = subprocess.run(
         argv, input=data, capture_output=True, timeout=180, check=False
     )
     if result.returncode:
         raise RuntimeError("A local history command failed")
     return json.loads(result.stdout)
+
+
+def send_history(vapor, packet, *, apply):
+    # Check identity conflicts and size before any write. The host validates
+    # and commits each request separately.
+    seen = set()
+    for change in packet["changes"]:
+        if change["exchange_id"] in seen:
+            raise RuntimeError("Duplicate history exchange")
+        seen.add(change["exchange_id"])
+        if change["action"] == "upsert" and len(change["text"].encode("utf-8")) > MAX_HISTORY_TEXT:
+            raise RuntimeError("History text is too large")
+
+    def parts(rows):
+        # Escaping can push valid prompts past the wire limit. Send exactly
+        # the measured bytes, with the same session and project in every part.
+        data = encode(dict(packet, changes=rows))
+        if len(data) <= MAX_HISTORY_BODY and len(rows) <= 64:
+            return [data]
+        if len(rows) < 2:
+            raise RuntimeError("History request is too large")
+        mid = len(rows) // 2
+        return parts(rows[:mid]) + parts(rows[mid:])
+
+    argv = [vapor, "history", "apply" if apply else "plan", "--batch-stdin"]
+    changed = 0
+    for body in parts(packet["changes"]):
+        result = run_bytes(argv, body)
+        count = result.get("changed") if isinstance(result, dict) else None
+        if type(count) is not int or count < 0:
+            raise RuntimeError("Invalid history result")
+        changed += count
+    return changed
 
 
 def readonly(path):
@@ -140,17 +185,16 @@ def main():
         p.error("Invalid time interval")
     if (
         subprocess.check_output([args.trail, "--version"]).strip()
-        != b"vapor-trail 0.6.2"
+        != b"vapor-trail 0.6.7"
     ):
-        p.error("Trail 0.6.2 is required")
+        p.error("Trail 0.6.7 is required")
     if not args.source_counts_only:
         # Verify this exact host can authenticate the caller before replaying source
         # text. An empty plan is in-memory and cannot create a retained index.
         try:
-            run(
-                [args.vapor, "history", "plan", "--batch-stdin"],
-                dict(session_id="codex:" + "0" * 24, project=None, changes=[]),
-            )
+            empty = dict(session_id="codex:" + "0" * 24, project=None, changes=[])
+            if send_history(args.vapor, empty, apply=False) != 0:
+                raise RuntimeError("Invalid empty history plan")
         except (RuntimeError, OSError, subprocess.SubprocessError):
             p.exit(1, "The running local daemon could not authorize History. Check its version and use the owner's local client.\n")
     targets = collections.defaultdict(set)
@@ -159,8 +203,19 @@ def main():
         run([args.trail, "--db", snapshot, "list", "--limit", "1"])
         source_keys = {}
         with readonly(args.trail_db) as live, sqlite3.connect(snapshot) as copied:
-            if live.execute("PRAGMA application_id").fetchone() != (0x54524C31,):
-                p.error("Unrecognized Trail index")
+            try:
+                if live.execute("PRAGMA application_id").fetchone() != (0x54524C31,):
+                    p.error("Unrecognized Trail index")
+            except sqlite3.OperationalError:
+                # Some SQLite builds cannot open a WAL database without
+                # sidecars in read-only mode. Check the empty private index.
+                try:
+                    with readonly(snapshot) as probe:
+                        probe.execute("PRAGMA application_id").fetchone()
+                except sqlite3.OperationalError:
+                    p.exit(1, "Python could not read a temporary Trail index in read-only mode. "
+                           "Put Python 3.9 or later with read-only SQLite WAL support first on PATH and retry.\n")
+                raise
             metadata_snapshot(live, copied)
             for sid, src, id_ in copied.execute(
                 """SELECT s.sid,s.src,e.id FROM exchanges e JOIN sources s ON s.src=e.src
@@ -249,18 +304,8 @@ def main():
 
         def admit(packet, counts, *, retry=False):
             if packet["changes"] and not args.source_counts_only:
-                result = run(
-                    [
-                        args.vapor,
-                        "history",
-                        "apply" if args.apply else "plan",
-                        "--batch-stdin",
-                    ],
-                    packet,
-                )
-                aggregate["changed" if args.apply else "admissible"] += result[
-                    "changed"
-                ]
+                changed = send_history(args.vapor, packet, apply=args.apply)
+                aggregate["changed" if args.apply else "admissible"] += changed
             if retry:
                 aggregate["retried"] += sum(
                     counts[k] for k in ("upsert", "suppress", "unavailable")
@@ -346,7 +391,7 @@ if __name__ == "__main__":
     ) as e:
         # Error strings from commands or rows may contain source text. Emit only the category.
         raise SystemExit(
-            "History backfill stopped; completed pages can be safely retried ("
+            "History import stopped. Repeat the same window to resume ("
             + type(e).__name__
             + ")."
         )

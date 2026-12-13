@@ -1,26 +1,52 @@
 # Evaluate turn and chapter decisions
 
-Run the ten synthetic turns as an acceptance check for a proposed turn helper. Two conversations cover a provider handoff, an automatic retry, an explicit decision, its resolution, a change of objective, a blocked validation and a terminal failure. Each request supplies the current turn and the earlier chapter summaries a reader could have seen by then. It sends no model request and reads no personal trails.
+A coding agent asks which audience to address. A different agent says its test runner is offline and Vapor has queued another attempt. Only the first agent needs an answer. Use the ten synthetic turns in this evaluation to check whether your summary helper can tell the difference.
 
 ```sh
 python3 scripts/eval-turn-digests.py requests
-python3 scripts/eval-turn-digests.py score < responses.json
+python3 scripts/test-turn-digest-eval.py
 ```
 
-Give the requests to the candidate under evaluation. Store its responses in a JSON object keyed by the supplied case IDs. An output has the following shape.
+The first command prints the input for each case. The second tests the scorer with hand-written answers. Both run locally without a model or personal trails.
+
+## Give the helper one turn at a time
+
+The [two conversations](../examples/turn-digests/cases.json) include a provider handoff, an automatic retry, a decision and its resolution, a change of objective, a blocked check, and a failed attempt. Give your candidate each emitted `instruction` and `input`. The scorer keeps the expected answers separate.
+
+Save the results in `responses.json` as one object keyed by the case IDs. This excerpt shows one entry. Supply all ten before scoring.
 
 ```json
 {
-  "starts_chapter": false,
-  "turn_summary": "The guide check passed after the preset was restored.",
-  "chapter_summary": "Traced the guide failure to a missing preset, restored it, and verified the first exercise.",
-  "outcome": "done",
-  "asks": []
+  "guide.2": {
+    "starts_chapter": false,
+    "chapter_title": "Restore the guide preset",
+    "turn_summary": "The first exercise passed on a fresh checkout after the preset returned to the download.",
+    "chapter_summary": "The exercise referred to a missing preset. Restoring it to the package fixed the guide.",
+    "finalized_chapter": null,
+    "outcome": "done",
+    "asks": []
+  }
 }
 ```
 
-The command checks summary lengths, turn outcomes, chapter openings and outstanding asks. Each ask must quote the turn's response. It reports missed asks and false asks separately. The first turn always opens a chapter and its compulsory boundary contributes nothing to the accuracy denominator. A mismatch exits with status 1. An invalid or incomplete response set exits with status 2. The test fixture used to verify the scorer contains hand-authored answers.
+A new provider can continue the same objective. Keep updating the chapter title and summary until the objective changes. At that boundary, put the previous chapter’s final `title` and `summary` in `finalized_chapter` and start a new chapter. Use `null` for the first turn and for continuations.
 
-Passing these cases establishes behavior on this corpus. The scorer checks summary shape, not whether the prose faithfully captures meaning. Each case supplies an annotated predecessor summary. A separate sequential evaluation should feed back the helper's own previous output to measure error accumulation. For an evaluation on personal work, keep labels on the person's host, sample across kinds of work, include quiet turns, and compare a judge with independent outcomes such as test results where available. Report sample counts, judge Fuel and disagreements.
+## Score the decisions
 
-See the [one-call turn and chapter contract](https://github.com/vaportown/vapor-spec/blob/8382eb37c8714f8ddce81dca676335f463e9344e/behaviour/turns-and-summaries.md).
+```sh
+python3 scripts/eval-turn-digests.py score < responses.json
+```
+
+| Result | What to inspect |
+| --- | --- |
+| Exit 0 | The classifications and questions match the labels. There are ten outcomes and **eight** chapter decisions. Both first turns must open a chapter and neither adds to the boundary score. |
+| Exit 1 | Look at `failed_cases`, `missed_asks`, and `false_asks`. Omitting the musician question in `guide.3` misses a decision. Copying the queued retry in `review.2` invents a need for action. |
+| Exit 2 | Check the case IDs, field names, summary lengths, and chapter rules. Each question must appear verbatim in the response. A paraphrase can fail validation before scoring. |
+
+## Check what the score misses
+
+A fluent summary can reverse a decision and pass every length check. Compare summaries with their original turns and independent evidence such as test results. Each fixture supplies a human-written predecessor summary. To see whether errors accumulate, run a second pass with the helper’s own summaries carried forward in conversation order.
+
+For an evaluation on personal work, keep labels on the owner’s host. Sample several kinds of work, including quiet turns. Report how many examples you judged, how much fuel the judge used, and where it disagreed with independent outcomes.
+
+See the [one-call turn and chapter contract](https://github.com/vaportown/vapor-spec/blob/d424214fab169c1a7406677bc1036a18333ed745/behaviour/turns-and-summaries.md).
