@@ -5,6 +5,7 @@
 
 use serde::{Deserialize, Serialize};
 
+pub const CHECKPOINT_FEATURE: &str = "local-session-mission-checkpoint-reminder-v1";
 pub const FEATURE: &str = "local-session-vapor-approve-v1";
 
 /// A host-local record and the exact wrapper session currently attached to it.
@@ -113,3 +114,21 @@ pub struct LaunchChoiceReceipt {
 }
 
 pub const MAX_LAUNCH_CHOICES: u32 = 4096;
+
+/// A live Mission wrapper may check only the checkpoint owed by its own current pass.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CheckpointReminder {
+    pub run: String,
+    pub instance: String,
+    pub after_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub witness: Option<String>,
+}
+
+pub fn valid_checkpoint_witness(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}

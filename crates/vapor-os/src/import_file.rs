@@ -17,6 +17,21 @@ pub struct ImportFile {
     checked_end: bool,
 }
 
+/// Identity, size and change timestamps from a regular file opened without links.
+#[derive(Clone, Debug)]
+pub struct FileVersion(Metadata);
+
+impl PartialEq for FileVersion {
+    fn eq(&self, other: &Self) -> bool {
+        same_version(&self.0, &other.0)
+    }
+}
+
+/// Observe an admitted local file without reading its contents.
+pub fn file_version(path: &Path, cap: u64) -> io::Result<FileVersion> {
+    open_for_import(path, cap).map(|source| FileVersion(source.before))
+}
+
 impl ImportFile {
     /// The source's size at admission. A successful copy writes exactly this many bytes.
     pub fn byte_len(&self) -> u64 {
@@ -197,6 +212,25 @@ mod tests {
         fn drop(&mut self) {
             fs::remove_dir_all(&self.0).unwrap();
         }
+    }
+
+    #[test]
+    fn a_replaced_or_linked_path_cannot_reuse_a_file_version() {
+        let dir = Folder::new();
+        let path = dir.0.join("source");
+        fs::write(&path, b"one").unwrap();
+        let original = file_version(&path, 3).unwrap();
+        assert_eq!(file_version(&path, 3).unwrap(), original);
+        assert!(file_version(&path, 2).is_err());
+        let replacement = dir.0.join("another");
+        fs::write(&replacement, b"two").unwrap();
+        fs::rename(&replacement, &path).unwrap();
+        assert_ne!(file_version(&path, 3).unwrap(), original);
+        let link = dir.0.join("link");
+        symlink(&path, &link).unwrap();
+        assert!(file_version(&link, 3).is_err());
+        fs::remove_file(&path).unwrap();
+        assert!(file_version(&path, 3).is_err());
     }
 
     #[test]

@@ -17,6 +17,7 @@ pub(crate) struct Policy {
 pub struct SessionApproval {
     policy: Arc<RwLock<Policy>>,
     pub(crate) audit: Option<crate::launch_choice::Audit>,
+    instance: Option<Arc<str>>,
 }
 
 impl SessionApproval {
@@ -29,7 +30,19 @@ impl SessionApproval {
                 revision: 0,
             })),
             audit: None,
+            instance: None,
         }
+    }
+
+    pub(crate) fn watched(instance: &str) -> Self {
+        Self {
+            instance: Some(Arc::from(instance)),
+            ..Self::new(false)
+        }
+    }
+
+    pub(crate) fn instance(&self) -> Option<&str> {
+        self.instance.as_deref()
     }
 
     /// Set by the single ordered host reader. Older results are discarded by that reader.
