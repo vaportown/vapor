@@ -888,10 +888,18 @@ mod tests {
     // writer set must fail closed, so observe an isolated client process.
     // Each acknowledgement follows the corresponding descriptor change.
     fn open_rollout(path: &std::path::Path) -> std::process::Child {
-        use std::io::Read;
-        use std::process::{Command, Stdio};
+        start_rollout(std::process::Command::new("/bin/sh"), path)
+    }
 
-        let mut child = Command::new("/bin/sh")
+    fn start_rollout(
+        mut shell: std::process::Command,
+        path: &std::path::Path,
+    ) -> std::process::Child {
+        use std::io::Read;
+        use std::process::Stdio;
+
+        vapor_test_support::inherit_only_stdio(&mut shell);
+        let mut child = shell
             .env_clear()
             .args([
                 "-ec",
@@ -907,6 +915,34 @@ mod tests {
             .unwrap();
         child.stdout.as_mut().unwrap().read_exact(&mut [0]).unwrap();
         child
+    }
+
+    #[test]
+    fn rollout_fixture_excludes_inherited_writers() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::process::CommandExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let path = root.join("rollout.jsonl");
+        let other = std::fs::File::create(root.join("other.jsonl")).unwrap();
+        let mut shell = std::process::Command::new("/bin/sh");
+        // SAFETY: duplicate a writer in the child only. fcntl is async-signal-safe.
+        // F_DUPFD models an unrelated writer without close-on-exec.
+        unsafe {
+            shell.pre_exec(move || {
+                if libc::fcntl(other.as_raw_fd(), libc::F_DUPFD, 10) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = start_rollout(shell, &path);
+        let writers = vapor_os::process::writable_files(child.id());
+        assert!(child.wait().unwrap().success());
+        let mut writers = writers.unwrap();
+        writers.retain(|p| p.starts_with(&root));
+        assert_eq!(writers, [path]);
     }
 
     // Keep the rollout and metadata checks. Replace only the OS answer for
