@@ -52,6 +52,11 @@ impl Reader {
             KeyCode::Esc if page.offset > 0 => 0,
             KeyCode::Home => 0,
             KeyCode::End => page.last,
+            // The opening preview can skip over a saved chapter. Visit
+            // the first full page before returning to that preview.
+            KeyCode::PageUp if page.offset > page.first_step && page.offset <= page.step => {
+                page.first_step
+            }
             KeyCode::PageUp => page.offset.saturating_sub(page.step),
             KeyCode::PageDown if page.offset == 0 => page.first_step.min(page.last),
             KeyCode::PageDown => page.offset.saturating_add(page.step).min(page.last),
@@ -251,7 +256,6 @@ mod tests {
         pending: bool,
         confirmed: Option<[Line<'static>; 2]>,
     ) -> String {
-        let mut terminal = Terminal::new(TestBackend::new(width, rows + 1)).unwrap();
         let chapter = if pending {
             format!("Request start {}request-tail", "source line ".repeat(70))
         } else {
@@ -268,6 +272,11 @@ mod tests {
             chapter: ("Chapter", Line::from(chapter)),
             latest: ("Latest turn", Line::from(latest)),
         };
+        render_sections(state, width, rows, detail)
+    }
+
+    fn render_sections(state: &TuiState, width: u16, rows: u16, detail: Sections) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(width, rows + 1)).unwrap();
         terminal
             .draw(|frame| {
                 draw(
@@ -287,6 +296,43 @@ mod tests {
             .iter()
             .map(|c| c.symbol())
             .collect()
+    }
+
+    // spec[verify ui.navigation.compact-detail]
+    #[test]
+    fn paging_back_from_the_end_reaches_the_rows_hidden_by_a_preview() {
+        for width in [30, 54] {
+            let mut state =
+                TuiState::new(Default::default(), GraphicsMode::UnicodeTruecolor, "", "");
+            state.set_terminal_width(width);
+            state.handle_key(KeyCode::Char('1'));
+            let page = |state: &TuiState| {
+                render_sections(
+                    state,
+                    width,
+                    6,
+                    Sections {
+                        pending: true,
+                        confirmed: Some([Line::from("Saved chapter"), Line::from("Saved reply")]),
+                        chapter: ("Chapter", Line::from("Latest question")),
+                        latest: ("Latest turn", Line::from("Latest answer")),
+                    },
+                )
+            };
+            let opening = page(&state);
+            assert!(opening.contains("Latest answer") && !opening.contains("Saved chapter"));
+            state.handle_key(KeyCode::End);
+            let end = page(&state);
+            assert!(
+                end.contains("Saved reply") && !end.contains("Saved chapter"),
+                "{end}"
+            );
+            state.handle_key(KeyCode::PageUp);
+            let previous = page(&state);
+            assert!(previous.contains("Saved chapter"), "{previous}");
+            state.handle_key(KeyCode::PageUp);
+            assert_eq!(page(&state), opening);
+        }
     }
 
     // spec[verify ui.navigation.compact-detail]
