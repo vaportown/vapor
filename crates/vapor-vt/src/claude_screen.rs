@@ -465,7 +465,7 @@ fn placeholder(prompt: &str) -> bool {
 
 /// The composer's rows: the rule above the draft, the rule under it, and the screen's last
 /// row with text.
-fn composer_bounds(lines: &[String]) -> Option<(usize, usize, usize)> {
+pub(crate) fn composer_bounds(lines: &[String]) -> Option<(usize, usize, usize)> {
     let last = lines.iter().rposition(|l| !is_blank(l))?;
     let bottom = (last.saturating_sub(STATUS_ROWS)..=last)
         .rev()
