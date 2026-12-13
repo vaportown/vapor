@@ -20,14 +20,14 @@
   "dispatch.placement": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "At 1795959 the core dispatch and rule suite passed 28 tests including the 200-seed placement simulation. Verified the four-pane grid, numeric spill labels, and open slots before reuse. The daemon tests verified Rex exit checks after a plugin redirect and opened release then release-2 with the guide’s one-pane cap. The README’s api rule sets ci and Codex. An explicit Claude choice keeps that bucket. Compared both tables at 0528ec5 with the Rex dispatch fixtures. The custom release bucket takes precedence, the migration rule caps each window at one, and the hook moves the request to release.",
-    "fingerprint": "a3c665bfd4ebc2081a44a86829c1e17722bae68b68503a1ad5e495ab4b7f193e"
+    "evidence": "At 1795959 the core dispatch and rule suite passed 28 tests including the 200-seed placement simulation. Verified the four-pane grid, numeric spill labels, and open slots before reuse. The daemon tests verified Rex exit checks after a plugin redirect and opened release then release-2 with the guide’s one-pane cap. The README’s api rule sets ci and Codex. An explicit Claude choice keeps that bucket. Compared both tables at 0528ec5 with the Rex dispatch fixtures. The custom release bucket takes precedence, the migration rule caps each window at one, and the hook moves the request to release. Replayed the guide TOML and JSON, 28 dispatch and parser tests, and the 200-seed placement simulation. Edits to the bucket header, keyword binding, window key, and both cap assignments reach the guide. The release example carries its section header in the same retrieval passage.",
+    "fingerprint": "872fd69b461c5518b59f01de88a5ef4f596978e3d9e143e464b59aadcc9aeadd"
   },
   "dispatch.provider": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "The routing fixture reads the guide’s TOML and JSON. With Claude pinned the hook saw Claude and the launch kept Claude. Without the flag it saw the Codex rule and launched Antigravity. Both launches applied the window override. Deleting either precedence guard broke the test. Parser, provider receipt, first lease, enrollment, and later switch tests passed at 1795959. Checked the six table rows against the guide TOML, hook reply, caller override, and rule fallback. Mutating the first client in either table invalidated both affected claims.",
-    "fingerprint": "ec1c9e556446c6ddbf0af312c13a43485c3af95e971e13e72a4e20373fe06be4"
+    "evidence": "The routing fixture reads the guide’s TOML and JSON. With Claude pinned the hook saw Claude and the launch kept Claude. Without the flag it saw the Codex rule and launched Antigravity. Both launches applied the window override. Deleting either precedence guard broke the test. Parser, provider receipt, first lease, enrollment, and later switch tests passed at 1795959. Checked the six table rows against the guide TOML, hook reply, caller override, and rule fallback. Mutating the first client in either table invalidated both affected claims. Replayed the daemon hook with and without a pinned client. Matched the rules table, project, working directory prefix, and prompt keyword parser to the examples. Edits to those shared matchers reopen both routing claims. A change to the bucket header affects only placement.",
+    "fingerprint": "881b52b2e023f8d834ab44b3aec451433df84ef1fcef445d937cae07a5ac342e"
   },
   "field.evidence": {
     "assessment": "supported",
@@ -50,8 +50,8 @@
   "field.search": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "Ran the Cumulus retrieval example against the Field implementation at c062562. In pin order the first page was empty. Relevance put the matching claim on the first page and returned an empty continuation. Repeated matches ranked ahead of a single match, and ties kept pin order. A protected premise, later revision, wrong purpose, expiry, and revocation withheld access. The store and protocol tests covered pin bounds, whole fields, and direct links. The order uses snake case and only the default can be omitted. Seven further edits changed the wire form, project, sequence or time filter, witness check, or protected text check. Each reopened review.",
-    "fingerprint": "63812c1dac1cfa71b77ab2d775973588f426244791b88c17a7a3b9c691a6afbd"
+    "evidence": "The in-memory example checked two pin positions per page, an empty first page with a continuation, and the same match and witness on the first ranked page. The ranked tail was empty. A stronger hit came first. A tie kept the earlier pin first. The wrong purpose, protected premise, expired disclosure, revoked grant, and later revision supplied no usable evidence. Read the sixteen-pin limit, default order, wire names, matching, and offset labels against the CLI and guide. Both native readers agreed on the 620 edit cases, including witness, project, timestamp, and order mutations.",
+    "fingerprint": "22fe6f8a82ff0e577f87aed0eb868978c6f523a7c4eb7ff2dffe8ea884bae1fe"
   },
   "forum.navigation": {
     "assessment": "supported",
@@ -200,8 +200,8 @@
   "rotation.order": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "ReplacementAdmitted requests CheckOriginalBeforeStop. Progress, renewed quota, or leaving the limit screen can cancel the switch. The rotation property tests and the PTY test for progress during admission passed. Verified both shared guide examples and the README against the order of effects. The README FAQ and limit example describe the recheck, including renewed access before the pane switches.",
-    "fingerprint": "5e6ba0a9957cda4756bcf33c838aa98993c0d99515c6c25ccdbba2d56b378cef"
+    "evidence": "On cc1bb8e7 with #404, traced admission through CheckOriginalBeforeStop to the input and output checks under the target lock. Original progress and pending input prevent a stop. The original-progress PTY, queued writer checks, and all seven rotation tests including the arbitrary-event property passed on the same sources.",
+    "fingerprint": "6e4123cf4479bcba97975ca96a34017554d25ae16fc53e1024dbeb791658e0d7"
   },
   "rotation.reset": {
     "assessment": "supported",

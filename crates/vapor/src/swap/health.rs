@@ -5,7 +5,7 @@
 //! a screen, command, prompt, path, or decision text in a measurement.
 
 use super::{PromptDelivery, RunnerConfig, WalkOutcome};
-use crate::approvals::ApprovalMode;
+use crate::approvals::{ApprovalMode, Approver};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use vapor_proto::{ApprovalState, LiveActivity, PoolEvent, SessionActivity};
@@ -29,11 +29,6 @@ impl Health {
         let Some(observer) = Observer::for_session(id.clone()) else {
             return Self::default();
         };
-        let mode = match config.approvals.mode {
-            ApprovalMode::Auto => ReviewMode::Auto,
-            ApprovalMode::Review => ReviewMode::Review,
-            ApprovalMode::Off => ReviewMode::Off,
-        };
         Self(Some(Arc::new(Mutex::new(Session {
             observer,
             launch: task
@@ -47,7 +42,7 @@ impl Health {
                 })
                 .map(str::to_owned),
             id,
-            mode,
+            mode: ReviewMode::Off,
             model: None,
             harness: None,
             work: Work::default(),
@@ -84,14 +79,32 @@ impl Health {
         self.with(|state| state.model = model.map(String::from));
     }
 
-    pub(super) fn intervention(&self, request: &str, reason: ReviewCause) {
-        self.with(|state| {
-            if let Some((id, review)) = &mut state.review
-                && id == request
-            {
-                review.cause = Some(reason);
-            }
-        });
+    // spec[impl health.review.outcomes]
+    pub(super) fn approval_context(
+        &self,
+        record: &vapor_proto::ApprovalRecord,
+        approver: &Approver,
+    ) {
+        // Reviewing opens every request, including an immediate escalation.
+        // A later policy change applies to the next request.
+        match record.state {
+            ApprovalState::Reviewing => self.with(|state| {
+                state.mode = match (approver.handles_requests(), approver.mode()) {
+                    (true, ApprovalMode::Auto) => ReviewMode::Auto,
+                    (true, ApprovalMode::Review) => ReviewMode::Review,
+                    _ => ReviewMode::Off,
+                };
+            }),
+            ApprovalState::Escalated => self.with(|state| {
+                if let Some((id, review)) = &mut state.review
+                    && id == &record.approval_id
+                    && let Some(cause) = approver.review_cause(id)
+                {
+                    review.cause = Some(cause);
+                }
+            }),
+            _ => {}
+        }
     }
 
     pub(super) fn event(&self, event: &PoolEvent) {
@@ -711,11 +724,67 @@ mod tests {
         assert_eq!((work.tool_ms, work.model_ms, work.unknown_ms), (3000, 0, 0));
     }
 
+    fn approval(id: &str, state: ApprovalState) -> vapor_proto::ApprovalRecord {
+        use vapor_proto::{AccountId, ApprovalActionKind, ApprovalRecord, ProviderKind, SessionId};
+        ApprovalRecord {
+            approval_id: id.into(),
+            session_id: SessionId("s".into()),
+            provider: ProviderKind::Codex,
+            account_id: AccountId("c".into()),
+            kind: ApprovalActionKind::Command,
+            summary: String::new(),
+            client_reason: None,
+            cwd: String::new(),
+            state,
+            judge: None,
+            rationale: None,
+            requested_at_secs: 1,
+            decided_at_secs: None,
+        }
+    }
+
+    // spec[verify health.review.outcomes]
+    #[test]
+    fn auto_excludes_requests_opened_with_session_approval_off() {
+        use crate::autopilot::Pace;
+        use vapor_proto::SessionId;
+        use vapor_store::local_health::Development;
+
+        let directory = tempfile::tempdir().unwrap();
+        let store = Development::in_state(directory.path());
+        store.configure(true).unwrap();
+        let health = Health(Some(Arc::new(Mutex::new(observed_session(&store)))));
+        let report = |id, state, approver: &Approver| {
+            let record = approval(id, state);
+            health.approval_context(&record, approver);
+            health.event(&PoolEvent::ApprovalUpdated(record));
+        };
+        let mut approver =
+            Approver::new(ApprovalMode::Auto, SessionId("s".into()), Pace::default());
+        report("a", ApprovalState::Reviewing, &approver);
+        report("a", ApprovalState::Approved, &approver);
+        approver.apply_session_policy(false, true, 2);
+        report("b", ApprovalState::Reviewing, &approver);
+        report("b", ApprovalState::Escalated, &approver);
+        approver.apply_session_policy(true, false, 3);
+        report("b", ApprovalState::Answered, &approver);
+        report("c", ApprovalState::Reviewing, &approver);
+        report("c", ApprovalState::Approved, &approver);
+        drop(health);
+
+        let counts = store.report(Scope::default()).unwrap().current.approvals;
+        assert_eq!((counts.auto, counts.off, counts.answered), (2, 1, 1));
+        assert_eq!(
+            (counts.autonomy.numerator, counts.autonomy.denominator),
+            (2, 2)
+        );
+    }
+
     // spec[verify health.session.work]
     #[test]
     fn review_pauses_work_until_the_tracker_confirms_its_effective_status() {
         use crate::autopilot::{Pace, Status, StatusTracker};
-        use vapor_proto::{AccountId, ApprovalActionKind, ApprovalRecord, ProviderKind, SessionId};
+        use vapor_proto::{ProviderKind, SessionId};
         use vapor_store::local_health::Development;
         let start = Instant::now();
         let at = |secs| start + Duration::from_secs(secs);
@@ -724,23 +793,6 @@ mod tests {
                 ProviderKind::Codex,
                 &["• Running cargo test".chars().collect()],
             )
-        };
-        let approval = |state| {
-            PoolEvent::ApprovalUpdated(ApprovalRecord {
-                approval_id: "a".into(),
-                session_id: SessionId("s".into()),
-                provider: ProviderKind::Codex,
-                account_id: AccountId("c".into()),
-                kind: ApprovalActionKind::Command,
-                summary: String::new(),
-                client_reason: None,
-                cwd: String::new(),
-                state,
-                judge: None,
-                rationale: None,
-                requested_at_secs: 1,
-                decided_at_secs: None,
-            })
         };
         for (status_during_review, resume, expected_tool_ms) in [
             (None, command(), 9000),
@@ -756,12 +808,18 @@ mod tests {
                 tracker.set_base(command());
                 session.observe(&tracker.poll(start, 0, false).unwrap(), start);
             }
-            session.observe(&approval(ApprovalState::Reviewing), at(1));
+            session.observe(
+                &PoolEvent::ApprovalUpdated(approval("a", ApprovalState::Reviewing)),
+                at(1),
+            );
             if let Some(status) = status_during_review {
                 tracker.set_base(status);
                 session.observe(&tracker.poll(at(1), 1, true).unwrap(), at(1));
             }
-            session.observe(&approval(ApprovalState::Approved), at(2));
+            session.observe(
+                &PoolEvent::ApprovalUpdated(approval("a", ApprovalState::Approved)),
+                at(2),
+            );
             tracker.set_base(resume);
             if let Some(change) = tracker.poll(at(2), 2, false) {
                 session.observe(&change, at(2));

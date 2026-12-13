@@ -646,6 +646,8 @@
         {"path": "crates/vapor/src/command.rs", "range": {"start": "crate::client::dispatch_with_route(&request, json).await", "end": "Command::SessionResume { ids, all } => {"}},
         {"path": "crates/vapor-core/src/routing_config.rs", "range": {"start": "pub fn matches(", "end": "pub fn to_route_override(&self) -> RouteOverride {"}},
         {"path": "crates/vapor-core/src/routing_config.rs", "range": {"start": "\"default_provider\" => {", "end": "config.default_provider = Some(parse_provider(&s, &key, line)?);"}},
+        {"path": "crates/vapor-core/src/routing_config.rs", "range": {"start": "if name == \"rules\" {", "end": "section = Section::Rule;"}},
+        {"path": "crates/vapor-core/src/routing_config.rs", "range": {"start": "\"project\" => rule.project = Some(value.into_string(&key, line)?),", "end": "rule.cwd_prefix = Some(value.into_string(&key, line)?)"}},
         {"path": "crates/vapor-core/src/routing_config.rs", "range": {"start": "\"prompt_contains\" => {", "end": "rule.provider = Some(parse_provider(&s, &key, line)?);"}},
         {"path": "crates/vapor-core/src/routing_config.rs", "range": {"start": "\"set_provider\" => {", "end": "rule.set_provider = Some(parse_provider(&s, &key, line)?);"}},
         {"path": "crates/vapor-core/src/routing_config.rs", "line": "provider: self.set_provider,"},
@@ -695,9 +697,14 @@
         {"path": "crates/vapor-core/src/routing_config.rs", "range": {"start": "pub fn matches(", "end": "pub fn to_route_override(&self) -> RouteOverride {"}},
         {"path": "crates/vapor-core/src/routing_config.rs", "line": ".find(|rule| rule.matches(project, cwd, prompt, provider))"},
         {"path": "crates/vapor-core/src/routing_config.rs", "line": "window_label: self.set_window.clone(),"},
-        {"path": "crates/vapor-core/src/routing_config.rs", "line": "config.max_panes_per_window = Some(value.into_usize(&key, line)?);"},
-        {"path": "crates/vapor-core/src/routing_config.rs", "line": "config.buckets.insert(key, keywords);"},
+        {"path": "crates/vapor-core/src/routing_config.rs", "range": {"start": "Section::Root => match key.as_str() {", "end": "config.max_panes_per_window = Some(value.into_usize(&key, line)?);"}},
+        {"path": "crates/vapor-core/src/routing_config.rs", "range": {"start": "if name == \"buckets\" {", "end": "section = Section::Buckets;"}},
+        {"path": "crates/vapor-core/src/routing_config.rs", "range": {"start": "Section::Buckets => {", "end": "config.buckets.insert(key, keywords);"}},
+        {"path": "crates/vapor-core/src/routing_config.rs", "range": {"start": "if name == \"rules\" {", "end": "section = Section::Rule;"}},
+        {"path": "crates/vapor-core/src/routing_config.rs", "range": {"start": "\"project\" => rule.project = Some(value.into_string(&key, line)?),", "end": "rule.cwd_prefix = Some(value.into_string(&key, line)?)"}},
+        {"path": "crates/vapor-core/src/routing_config.rs", "range": {"start": "\"prompt_contains\" => {", "end": "rule.prompt_contains = value.into_string_array(&key, line)?;"}},
         {"path": "crates/vapor-core/src/routing_config.rs", "range": {"start": "\"set_window\" => {", "end": "rule.set_window = Some(value.into_string(&key, line)?)"}},
+        {"path": "crates/vapor-core/src/routing_config.rs", "contains": "\"max_panes_per_window\" => {\n                                    rule.max_panes_per_window ="},
         {"path": "crates/vapor-core/src/routing_config.rs", "line": "rule.max_panes_per_window = Some(value.into_usize(&key, line)?);"},
         {"path": "crates/vapord/src/state.rs", "line": "const MAX_REUSE_CHECKS: usize = 8;"},
         {"path": "crates/vapor-core/src/routing_config.rs", "line": "max_panes_per_window: self.max_panes_per_window,"},
@@ -709,13 +716,13 @@
       "targets": [
         {"path": "README.md", "quote": "Vapor fills free slots", "context": "line"},
         {"path": "README.md", "quote": "Vapor chooses a Rex tab", "context": "line"},
-        {"path": "README.md", "quote": "set_window = ", "context": "line"},
+        {"path": "README.md", "quote": "set_window = "},
         {"path": "docs/programmable-routing.md", "quote": "set_window = "},
         {"path": "README.md", "quote": "max_panes_per_window = ", "context": "line"},
         {"path": "docs/programmable-routing.md", "quote": "max_panes_per_window = 4", "context": "line"},
         {"path": "docs/programmable-routing.md", "quote": "A hook can also supply", "context": "line"},
         {"path": "docs/programmable-routing.md", "quote": "| `prompt_contains` |", "context": "line"},
-        {"path": "docs/programmable-routing.md", "quote": "release = [", "context": "line"},
+        {"path": "docs/programmable-routing.md", "quote": "release = ["},
         {"path": "docs/programmable-routing.md", "quote": "A rule can set `set_project`", "context": "line"},
         {"path": "docs/programmable-routing.md", "quote": "Vapor checks rules in file order", "context": "line"},
         {"path": "docs/programmable-routing.md", "quote": "| `project` |", "context": "line"},
@@ -868,7 +875,7 @@
     },
     "field.search": {
       "maxAgeDays": 365,
-      "statement": "Field checks up to sixteen exact pins. The default order reads two pin positions per page. Relevance requires text and ranks admitted matches before paging. A Mission pass needs a current grant for the purpose, each result, and its sources.",
+      "statement": "Field searches check up to sixteen exact revisions. Pin order examines two input positions per page. Relevance order requires text, ranks visible matches across the pins, preserves pin order for ties, and returns up to two rows per page. A Mission pass needs a current grant for the purpose, each result, and its sources. The guide index grants no access.",
       "sources": [
         {"path": "crates/vapor-proto/src/field_evidence.rs", "line": "pub const MAX_PINS: usize = 16;"},
         {"path": "crates/vapor-proto/src/field_evidence.rs", "line": "pub const PAGE_PINS: usize = 2;"},
@@ -911,7 +918,7 @@
         {"path": "docs/field-memory.md", "quote": "Add `\"order\": \"relevance\"`"},
         {"path": "docs/field-memory.md", "quote": "Ranked pages return"}
       ],
-      "review": "Run the in-memory example with the same filter in both orders. Check ties, offsets, literal text, direct links, and historical filters. Confirm an empty page can lead to a match. Verify the witness and denials for a protected premise, wrong purpose, revoked grant, and expired disclosure. Keep private text out of the guide index."
+      "review": "Compare the guide and command with the pin limit, offsets, literal text, direct links, and historical filters. Follow an empty page in pin order. Check the same match on the first ranked page and follow its continuation to an empty page. Run the in-memory replay. Check a tie, a stronger match in a later position, the wire spelling, the exact revision, witness count, and denial for a different purpose, a protected source, an expired disclosure, or a revoked grant. Keep private results out of the guide index."
     },
     "pool.ranking": {
       "maxAgeDays": 365,

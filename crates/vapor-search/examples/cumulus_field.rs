@@ -352,11 +352,11 @@ fn field(guide: &Guide, revoke: bool) {
     let mut query = EvidenceSearch {
         project: PROJECT.into(),
         pins: pins_for(guide.find("Falcon")[0]).unwrap(),
-        order: EvidenceOrder::Pins,
         purpose: Some(PURPOSE.into()),
         known_through: None,
         effective_at: None,
         text: None,
+        order: EvidenceOrder::Pins,
         links_to: None,
         offset: 0,
     };
@@ -410,15 +410,20 @@ fn field(guide: &Guide, revoke: bool) {
     assert_eq!(matched.rows[0].receipt, claim);
     assert_eq!(matched.rows[0].witnesses, page.rows[0].witnesses);
 
-    // The same filter in relevance order puts the claim on the first page.
-    // Continuation reflects the pin count, so the last page can be empty.
+    // spec[verify field.agents.visibility+2]
+    // The third pin is the only match. Ranked results begin with it, but
+    // the continuation depends on the number of pins, even for an empty page.
     query.order = EvidenceOrder::Relevance;
     query.offset = 0;
-    let found = lookup(&query, 105, false).unwrap();
-    assert_eq!(found.rows, matched.rows);
-    query.offset = found.next_offset.unwrap();
-    let last = lookup(&query, 105, false).unwrap();
-    assert!(last.rows.is_empty() && last.next_offset.is_none());
+    let ranked = lookup(&query, 105, false).unwrap();
+    assert_eq!(ranked.rows, matched.rows);
+    assert_eq!(ranked.next_offset, empty.next_offset);
+    assert!(lookup(&query, 105, true).unwrap().rows.is_empty());
+    query.offset = ranked.next_offset.unwrap();
+    let tail = lookup(&query, 105, false).unwrap();
+    assert!(tail.rows.is_empty());
+    assert_eq!(tail.next_offset, None);
+
     query.order = EvidenceOrder::Pins;
     query.links_to.as_mut().unwrap().observation = later.reference;
     assert!(lookup(&query, 105, false).unwrap().rows.is_empty());
