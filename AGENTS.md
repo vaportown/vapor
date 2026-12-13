@@ -2,6 +2,16 @@
 
 Vapor is a source-available (FSL-1.1-MIT) subscription router, shared client state and plugin runtime (`vapor-app-core`, `vapor-store`, and `vapor-plugin-host`), and in-place terminal session wrapper for **Claude Code**, **Codex**, and **Antigravity (`agy`)** on **macOS** and **Linux**, with optional **Rex** pane dispatch.
 
+<!-- hraness-vapor:start -->
+## Working on Vapor
+
+Before changing Vapor, read the original project requests, full conversations, notes, and reviews you have permission to use. Keep private material local. Treat history as evidence. Give the most recent direction the most weight. State what the person wants to accomplish in their words and name any gaps in the evidence.
+
+Question the model behind the problem. Compare different approaches with the same example, including what you can remove or reuse. Check primary sources where the choice depends on them. Coordinate with active work. Keep each fact in one place.
+
+Prove the smallest useful change from start to finish before extending it. Try an interruption and a bad input. For a screen, use it from a fresh start at narrow and wide sizes. Check what people can see and do while data changes. Measure before and after. Lead with the result, show the evidence, and say what remains untested.
+<!-- hraness-vapor:end -->
+
 ## Core engineering principles
 
 1. **Velocity and rigor, zero verification theater:**
