@@ -1329,8 +1329,18 @@ impl LivePty {
     /// continue sentence, a queued message), as [`Self::send_keys`] does. An Enter among
     /// them that is written counts as a submitted turn for the limit latch.
     fn send_turn(&self, bytes: &[u8], router: &InputRouter, observed: u64) -> io::Result<bool> {
+        self.send_turn_while(bytes, router, observed, || true)
+    }
+
+    fn send_turn_while(
+        &self,
+        bytes: &[u8],
+        router: &InputRouter,
+        observed: u64,
+        current: impl FnOnce() -> bool,
+    ) -> io::Result<bool> {
         let sent = self.send_turn_if(bytes, || {
-            router.input_generation() == observed && !router.has_draft()
+            router.input_generation() == observed && !router.has_draft() && current()
         })?;
         if sent {
             router.forget_draft_at(observed);
@@ -2128,6 +2138,7 @@ pub struct PtySessionRunner<T: PoolTransport> {
     on_spawn: Option<SpawnCallback>,
     session_token: Option<SessionTokenSource>,
     approval_control: SessionApproval,
+    checkpoint_reminder: Option<crate::checkpoint_reminder::Reminder>,
     size_source: Option<SizeSource>,
     /// Size every child PTY is created with and kept at; follows the host terminal.
     size: Cell<TermSize>,
@@ -2163,6 +2174,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             on_spawn: None,
             session_token: None,
             approval_control: SessionApproval::new(true),
+            checkpoint_reminder: None,
             size_source: None,
             size: Cell::new(size),
             limited: RefCell::new(BTreeMap::new()),
@@ -2264,6 +2276,16 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         F: Fn(&str) -> JudgeResult + Send + Sync + 'static,
     {
         self.judge = Some(Arc::new(f));
+        self
+    }
+
+    /// Attach the checkpoint reminder for this Mission pass.
+    #[must_use]
+    pub(crate) fn with_checkpoint_reminder(
+        mut self,
+        reminder: Option<crate::checkpoint_reminder::Reminder>,
+    ) -> Self {
+        self.checkpoint_reminder = reminder;
         self
     }
 
@@ -2436,7 +2458,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
     /// Runs the PTY session forwarding all host terminal output (including OSC 7501
     /// and swap banners) into `host_out`.
     pub fn run_with_writer<W: Write>(
-        self,
+        mut self,
         mut host_out: W,
         host_in: Option<mpsc::Receiver<Vec<u8>>>,
     ) -> Result<SessionOutcome, String> {
@@ -3497,7 +3519,68 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     && vapor_vt::prompt_echo(to_vt_provider(active.provider), &active.screen, text)
                         == Some(vapor_vt::PromptEcho::Complete)
             };
-            let next_action = if exit_requested || !policy.enabled {
+            // A message accepted for this wrapper always takes priority over a checkpoint reminder.
+            if let Some(link) = inbox_link {
+                while let Ok(message) = link.messages.try_recv() {
+                    inbox.offer(message);
+                }
+            }
+            let mut reminder_owns_frame = false;
+            if let Some(reminder) = self.checkpoint_reminder.as_mut() {
+                use crate::checkpoint_reminder::{Action, Frame, MESSAGE};
+                let input = input_at_detection;
+                let blocked = exit_requested
+                    || tracker.hold_kind().is_some()
+                    || rotation.phase() != RotationPhase::Running
+                    || view.approval.is_some()
+                    || view.account_copy.is_some()
+                    || view.folder_question.is_some()
+                    || inbox.holding()
+                    || continuation.typing()
+                    || active.blocked_handoff.is_some()
+                    || offers_paid_usage(&active.screen);
+                let complete = active.screen.drawn_since_resize() && active.screen.frame_complete();
+                let action = reminder.tick(Frame {
+                    seen,
+                    policy,
+                    input,
+                    blocked,
+                    epoch: active.screen.screen_epoch(),
+                    exact_draft: complete && reminder.holds_composer() && draft_shown(MESSAGE),
+                });
+                reminder_owns_frame = reminder.holds_composer() || action != Action::None;
+                if action != Action::None {
+                    let bytes = match action {
+                        Action::Paste => active.modes.typed_text(MESSAGE).ok(),
+                        Action::Enter => Some(vec![b'\r']),
+                        Action::None => None,
+                    };
+                    let wrote = complete
+                        && bytes.is_some_and(|bytes| {
+                            matches!(
+                                self.approval_control.if_current(policy, || {
+                                    active.send_turn_while(&bytes, &router, input, || {
+                                        reminder.request_current(
+                                            Instant::now(),
+                                            unix_ms(SystemTime::now()),
+                                        )
+                                    })
+                                }),
+                                Some(Ok(true))
+                            )
+                        });
+                    if !wrote {
+                        reminder.retire();
+                    }
+                    if wrote
+                        && action == Action::Enter
+                        && let Some(run) = self.config.mission_run_id.as_deref()
+                    {
+                        let _ = crate::mission_checkpoint::reminder_submitted(run);
+                    }
+                }
+            }
+            let next_action = if exit_requested || !policy.enabled || reminder_owns_frame {
                 ContinueAction::Nothing
             } else {
                 // A message being typed owns the composer until it is settled.
@@ -3539,9 +3622,6 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
 
             // Messages the daemon holds for this session, typed under the same rules.
             if let Some(link) = inbox_link {
-                while let Ok(message) = link.messages.try_recv() {
-                    inbox.offer(message);
-                }
                 if let Some(supports_btw) = &link.supports_btw {
                     let cap = active.provider.supports_btw();
                     if supports_btw.load(Ordering::Relaxed) != cap {
@@ -3555,6 +3635,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     && tracker.hold_kind().is_none()
                     && rotation.phase() == RotationPhase::Running
                     && !continuation.typing()
+                    && !reminder_owns_frame
                     && !exit_requested;
                 let (inbox_seen, _, _) = compute_inbox_readiness(
                     seen,
@@ -7365,6 +7446,33 @@ mod tests {
                 .unwrap()
         );
         assert_eq!(written.text(), "\r");
+    }
+
+    #[test]
+    fn a_delayed_writer_rechecks_the_reminder_before_both_paste_and_enter() {
+        let (pty, _reader, written, _) = idle_handoff_client();
+        let router = InputRouter::new(Arc::clone(&pty.writer));
+        let input = router.input_generation();
+        for bytes in [crate::checkpoint_reminder::MESSAGE.as_bytes(), b"\r"] {
+            let checked = std::cell::Cell::new(false);
+            let sent = pty
+                .send_turn_while(bytes, &router, input, || {
+                    assert!(matches!(
+                        pty.writer.try_lock(),
+                        Err(std::sync::TryLockError::WouldBlock)
+                    ));
+                    checked.set(true);
+                    false
+                })
+                .unwrap();
+            assert!(checked.get());
+            assert!(!sent);
+            assert!(written.text().is_empty());
+            assert_eq!(pty.enters_written.get(), 0);
+        }
+        assert!(pty.send_turn_while(b"\r", &router, input, || true).unwrap());
+        assert_eq!(written.text(), "\r");
+        assert_eq!(pty.enters_written.get(), 1);
     }
 
     #[test]

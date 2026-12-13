@@ -462,6 +462,8 @@ struct RuntimeNotes {
     auto_claim_reset: std::sync::atomic::AtomicBool,
     /// `forum.wake_by_event`, read from `VAPOR_FORUM_WAKE_BY_EVENT` at start.
     forum_wake_by_event: std::sync::atomic::AtomicBool,
+    /// An extra Mission turn requires an explicit host choice at startup.
+    mission_checkpoint_reminders: bool,
     /// When each account was last claimed for automatically.
     auto_claims: Mutex<BTreeMap<AccountId, u64>>,
     event_log: crate::events_v2::EventLogNotes,
@@ -540,6 +542,8 @@ impl Default for RuntimeNotes {
                 std::env::var("VAPOR_FORUM_WAKE_BY_EVENT").ok().as_deref(),
             )
             .into(),
+            mission_checkpoint_reminders: std::env::var_os("VAPOR_MISSION_CHECKPOINT_REMINDERS")
+                .is_some_and(|value| value == "1"),
             auto_claims: Mutex::default(),
             event_log: crate::events_v2::EventLogNotes::default(),
             triggers: crate::triggers_v2::TriggerNotes::default(),
@@ -4586,6 +4590,10 @@ impl DaemonState {
 
     pub(crate) fn approval_controls(&self) -> &crate::session_approval::Sessions {
         &self.inner.runtime.approval_controls
+    }
+
+    pub(crate) fn mission_checkpoint_reminders(&self) -> bool {
+        self.inner.runtime.mission_checkpoint_reminders
     }
 
     pub(crate) fn runtime_connections(&self) -> &crate::connections::ConnectionNotes {

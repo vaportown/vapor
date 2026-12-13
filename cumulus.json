@@ -213,6 +213,63 @@
       ],
       "review": "Check the grant validator and the per-pass write counter. Verify the zero-write case without editing anyone’s memory."
     },
+    "mission.checkpoint": {
+      "statement": "Checkpoint reminders start disabled. For an opted-in Mission pass, the wrapper needs Vapor Approve, automatic continuation, a fresh host response, and an idle prompt to send the reminder. A pass gets at most one claim.",
+      "review": "Compare vapor guide with the daemon setting, receipt store, and wrapper. Exercise an expired request, a changed draft, a revoked approval, and a repeated claim for one pass. Confirm a pending reminder blocks the automatic retry on that frame.",
+      "sources": [
+        {
+          "path": "crates/vapord/src/state.rs",
+          "range": {
+            "start": "mission_checkpoint_reminders: std::env::var_os(\"VAPOR_MISSION_CHECKPOINT_REMINDERS\")",
+            "end": ".is_some_and(|value| value == \"1\"),"
+          }
+        },
+        {
+          "path": "crates/vapord/src/session_approval/checkpoint.rs",
+          "range": {
+            "start": "pub(super) async fn claim(",
+            "end": "#[cfg(test)]"
+          }
+        },
+        {
+          "path": "crates/vapor-store/src/missions/checkpoint_reminder.rs"
+        },
+        {
+          "path": "crates/vapor/src/command.rs",
+          "line": "let reminder = config.mission_run_id.clone().filter(|_| config.auto_continue)"
+        },
+        {
+          "path": "crates/vapor/src/command.rs",
+          "line": ".with_checkpoint_reminder(reminder)"
+        },
+        {
+          "path": "crates/vapor/src/checkpoint_reminder.rs",
+          "range": {
+            "start": "pub(crate) fn request_current(&self, now: Instant, now_ms: u64) -> bool {",
+            "end": "#[cfg(test)]"
+          }
+        },
+        {
+          "path": "crates/vapor/src/swap.rs",
+          "range": {
+            "start": "let mut reminder_owns_frame = false;",
+            "end": "reminder.request_current("
+          }
+        }
+      ],
+      "targets": [
+        {
+          "path": "crates/vapor/src/guide.md",
+          "quote": "Finishing a Mission checkpoint.",
+          "context": "line"
+        }
+      ],
+      "terms": [
+        "VAPOR_MISSION_CHECKPOINT_REMINDERS",
+        "checkpoint reminders"
+      ],
+      "maxAgeDays": 180
+    },
     "mission.replay": {
       "maxAgeDays": 365,
       "statement": "The Mission lifecycle replay runs from the project root.",
@@ -826,7 +883,7 @@
       "statement": "Linux CI subtracts half the net link savings from each standalone size, rounding each share up to a byte. The CLI and daemon have separate limits.",
       "sources": [
         {"path": "budgets.json", "pointer": "/budgets/vapor_bin_mb/max", "equals": 6.5},
-        {"path": "budgets.json", "pointer": "/budgets/vapord_bin_mb/max", "equals": 10.25},
+        {"path": "budgets.json", "pointer": "/budgets/vapord_bin_mb/max", "equals": 10.5},
         {"path": "scripts/runtime-sizes.py", "range": {"start": "def measure(build, stage):", "end": "print(f\"PERF_METRIC {metric}={size / (1024 * 1024):.9f}\")"}},
         {"path": "scripts/check-budgets.sh", "line": "SIZES=\"$(python3 \"$ROOT_DIR/scripts/runtime-sizes.py\" \"$ROOT_DIR/target/release\" \"$release\")\""},
         {"path": "scripts/check-budgets.sh", "line": "ok = actual <= limit"},

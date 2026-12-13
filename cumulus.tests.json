@@ -1048,6 +1048,119 @@
       "expect": ["session.continuation"],
       "expectBroken": []
     },
+    "release.daemon-share": {
+      "path": "budgets.json",
+      "before": "\"vapord_bin_mb\": {\n      \"max\": 10.5",
+      "after": "\"vapord_bin_mb\": {\n      \"max\": 10.25",
+      "expect": [
+        "release.shares"
+      ],
+      "expectBroken": [
+        "release.shares"
+      ]
+    },
+    "checkpoint.guide": {
+      "path": "crates/vapor/src/guide.md",
+      "before": "Checkpoint reminders are off by default",
+      "after": "Checkpoint reminders are on by default",
+      "expect": [
+        "mission.checkpoint"
+      ],
+      "kind": "document"
+    },
+    "checkpoint.expiry": {
+      "path": "crates/vapor/src/guide.md",
+      "before": "the host request is less than ten seconds old",
+      "after": "the host request is less than a minute old",
+      "expect": [
+        "mission.checkpoint"
+      ],
+      "kind": "document"
+    },
+    "checkpoint.wall": {
+      "path": "crates/vapor/src/checkpoint_reminder.rs",
+      "before": "age < 10_000",
+      "after": "age <= 10_000",
+      "expect": [
+        "mission.checkpoint"
+      ],
+      "expectBroken": []
+    },
+    "checkpoint.clock": {
+      "path": "crates/vapor/src/checkpoint_reminder.rs",
+      "before": "age < Duration::from_secs(10)",
+      "after": "age <= Duration::from_secs(10)",
+      "expect": [
+        "mission.checkpoint"
+      ],
+      "expectBroken": []
+    },
+    "checkpoint.switch": {
+      "path": "crates/vapord/src/state.rs",
+      "before": "std::env::var_os(\"VAPOR_MISSION_CHECKPOINT_REMINDERS\")",
+      "after": "std::env::var_os(\"OTHER_SWITCH\")",
+      "expect": [
+        "mission.checkpoint"
+      ],
+      "expectBroken": [
+        "mission.checkpoint"
+      ]
+    },
+    "checkpoint.opt-in": {
+      "path": "crates/vapor/src/command.rs",
+      "before": "let reminder = config.mission_run_id.clone().filter(|_| config.auto_continue)",
+      "after": "let reminder = config.mission_run_id.clone()",
+      "expect": [
+        "mission.checkpoint"
+      ],
+      "expectBroken": [
+        "mission.checkpoint"
+      ]
+    },
+    "checkpoint.witness": {
+      "path": "crates/vapord/src/session_approval/checkpoint.rs",
+      "before": "if check.witness.as_ref().is_some_and(|v| v != &witness)",
+      "after": "if check.witness.as_ref().is_some_and(|v| v == &witness)",
+      "expect": [
+        "mission.checkpoint"
+      ],
+      "expectBroken": []
+    },
+    "checkpoint.consumed": {
+      "path": "crates/vapor-store/src/missions/checkpoint_reminder.rs",
+      "before": "|| run.checkpoint.is_some()",
+      "after": "|| run.checkpoint.is_none()",
+      "expect": [
+        "mission.checkpoint"
+      ],
+      "expectBroken": []
+    },
+    "checkpoint.ownership": {
+      "path": "crates/vapor/src/swap.rs",
+      "before": "reminder.holds_composer() || action != Action::None",
+      "after": "reminder.holds_composer() && action != Action::None",
+      "expect": [
+        "mission.checkpoint",
+        "session.continuation"
+      ],
+      "expectBroken": []
+    },
+    "checkpoint.frame": {
+      "path": "crates/vapor/src/swap.rs",
+      "before": "!policy.enabled || reminder_owns_frame",
+      "after": "!policy.enabled",
+      "expect": [
+        "session.continuation"
+      ],
+      "expectBroken": []
+    },
+    "checkpoint.test-control": {
+      "path": "crates/vapor/src/checkpoint_reminder.rs",
+      "before": "fn a_reminder_expires_between_the_frame_and_the_write()",
+      "after": "fn test_the_deadline()",
+      "expect": [],
+      "expectBroken": []
+    },
     "continue.ceiling": {
       "path": "crates/vapor-providers/src/interrupted.rs",
       "before": "const LONGEST_WAIT_MS: u64 = 30 * 60_000;",
@@ -1113,8 +1226,8 @@
     },
     "continue.pause": {
       "path": "crates/vapor/src/swap.rs",
-      "before": "let next_action = if exit_requested || !policy.enabled {",
-      "after": "let next_action = if exit_requested {",
+      "before": "let next_action = if exit_requested || !policy.enabled || reminder_owns_frame {",
+      "after": "let next_action = if exit_requested || reminder_owns_frame {",
       "expect": ["session.continuation"],
       "expectBroken": []
     },
@@ -2307,7 +2420,7 @@
     },
     "release.rewrite-share": {
       "path": "docs/mission-delivery.md",
-      "before": "10.25 MiB for the daemon share",
+      "before": "10.5 MiB for the daemon share",
       "after": "4 MiB for the daemon share",
       "expect": ["release.shares"],
       "kind": "document"

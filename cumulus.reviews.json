@@ -131,6 +131,12 @@
     "evidence": "Read can_deliver, the wrapper capability, and the inbox fallback to main_turn. The messaging tests passed for side questions, free prompts, and human activity. Compared both command help texts with the agent guide.",
     "fingerprint": "a306652c7f4555c77a5620d605cb53852bdd24d1782a1bf9438d5a2c05612a1f"
   },
+  "mission.checkpoint": {
+    "assessment": "supported",
+    "date": "2026-12-13",
+    "evidence": "At 3e70c6a the service checks the opt-in value and the wrapper requires automatic continuation and current approval. The store test claimed a pass once. The daemon refused an invalidated preview and a reused process ID. Wrapper tests required the exact draft and rechecked freshness before typing and pressing Enter. The deadline tests rejected ten seconds on either clock. The shared input loop defers a retry while a reminder holds the composer.",
+    "fingerprint": "9e6679276af6477585ea0c182815fc0295ce3e9535e577de65f097c31ebb4947"
+  },
   "mission.replay": {
     "assessment": "supported",
     "date": "2026-12-13",
@@ -164,8 +170,8 @@
   "release.shares": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "At b32b461 I traced Linux CI through check-budgets.sh to the 6.5 and 10.25 MiB maxima in budgets.json. Across 1,620 small standalone and shared size combinations, runtime-sizes.py matched the rounded shares for 366 valid cases and refused 1,254 inconsistent cases.",
-    "fingerprint": "99ae40385e8b3c7634ce99dd5fadb2032651785bffc5867521bda63c6608bacb"
+    "evidence": "The upstream budgets at 3e70c6a cap the CLI at 6.5 MiB and the daemon at 10.5 MiB. CI run 49109147753 measured 10.253231 MiB for the daemon. The same runtime-sizes.py and check-budgets.sh split the savings. The 366 valid and 1,254 inconsistent synthetic inputs covered rounding and refusal. Editing either maximum reopened review.",
+    "fingerprint": "87b289e5eb6e2e9ae64a1580b11061e5a24c8615e87845f2c2b9bbdc992a03cc"
   },
   "reset.background": {
     "assessment": "supported",
@@ -218,8 +224,8 @@
   "session.continuation": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "Compared the guide’s continuation text with CONTINUE_PROMPT. The retry policy starts at 15 seconds, doubles to a 30-minute ceiling, and rejects a thirteenth attempt within six hours. Three autopilot tests exercised one reply after the delay, refusal, and the matching echo required for Enter. A limit follows a different path. The launch options link leads to the opt-outs. Confirmed the retry delay and upper bound in both guides.",
-    "fingerprint": "86889a0d8a0ef4ef1f0b4a4900b44b0375c604d3fe9d240b6eb6806269d32f3c"
+    "evidence": "Compared the guide and CONTINUE_PROMPT after 3e70c6a. The retry starts at 15 seconds, doubles to a 30-minute ceiling, and rejects a thirteenth attempt in six hours. The wrapper tests covered one reply after the delay, refusal, and the exact echo before Enter. A checkpoint reminder holding the composer excludes the retry on that frame. Removing either the approval or the reminder guard reopened review.",
+    "fingerprint": "a2410161291c5c6dd6d02885306fbab48354604bd593f04b048a7a8ac77db5c3"
   },
   "sync.session-row": {
     "assessment": "supported",
