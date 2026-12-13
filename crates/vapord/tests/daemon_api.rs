@@ -4881,7 +4881,27 @@ async fn a_lost_session_needs_a_pane_or_an_attached_wrapper_to_resume() {
             let (status, _) = http_request(addr, "POST", &path, None).await;
             assert_eq!(status, 502);
             assert_eq!(state.list_tasks().len(), 2);
-            assert_eq!(state.get_task(&original.id), Some(retained));
+            // Dispatch can finish the original icon while the lookup is pending.
+            // Allow only that first publication, computed from the original id.
+            // Every other field, including any earlier icon, must be unchanged.
+            let current = state.get_task(&original.id).unwrap();
+            let mut expected = retained;
+            if !expected.facets.contains_key("session-art")
+                && current.facets.contains_key("session-art")
+            {
+                let icon =
+                    vapor_app_core::generate_procedural_icon_png(&original.id, None, 128).unwrap();
+                expected.facets.insert(
+                    "session-art".into(),
+                    serde_json::json!({
+                        "generator": "procedural",
+                        "icon_sha256": icon.sha256,
+                        "fallback_glyph": icon.fallback_glyph,
+                        "accent_hex": icon.accent_hex,
+                    }),
+                );
+            }
+            assert_eq!(current, expected);
             mock.inner.lock().unwrap().resume_lookup_unavailable = false;
         } else {
             assert_eq!(pending.state, TaskState::Failed);
@@ -4959,6 +4979,39 @@ async fn a_lost_session_needs_a_pane_or_an_attached_wrapper_to_resume() {
         server.abort();
         let _ = std::fs::remove_dir_all(dir);
     }
+}
+
+// spec[ref session.title.automatic]
+async fn assert_resume_saved(state: &DaemonState, resumed: &TaskRecord) {
+    // The response already commits the launch. Only the automatic title, its
+    // update time, and the icon can change while the two reads are in flight.
+    fn launch(mut task: TaskRecord) -> TaskRecord {
+        task.title.clear();
+        task.updated_at_secs = 0;
+        task.facets.remove("session-art");
+        task
+    }
+
+    let db = state.vapor_store().unwrap();
+    let expected = launch(resumed.clone());
+    let read = || {
+        let saved = db.get_task(&resumed.id).unwrap().unwrap();
+        let live = state.get_task(&resumed.id).unwrap();
+        assert_eq!(launch(saved.clone()), expected);
+        assert_eq!(launch(live.clone()), expected);
+        (saved, live)
+    };
+    let (mut saved, mut live) = read();
+    // Naming publishes to the session list before its SQLite write finishes.
+    // Let the writer finish on its own, then compare every field.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while saved != live {
+            tokio::task::yield_now().await;
+            (saved, live) = read();
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("resume did not persist: saved {saved:?}, live {live:?}"));
 }
 
 #[tokio::test]
@@ -5049,10 +5102,7 @@ async fn a_session_lost_to_a_reboot_resumes_its_conversation_in_a_new_pane() {
         conversation,
         "a resume that never starts can itself be resumed"
     );
-    assert_eq!(
-        state.vapor_store().unwrap().get_task(&resumed.id).unwrap(),
-        state.get_task(&resumed.id)
-    );
+    assert_resume_saved(&state, &resumed).await;
     let settled = state.get_task(&lost.id).unwrap();
     assert_eq!(settled.state, TaskState::Exited);
     assert_eq!(settled.headline, format!("Resumed as {}", resumed.id));
@@ -5236,10 +5286,7 @@ async fn a_conversation_started_outside_vapor_resumes_by_its_id_in_a_new_pane() 
         resumed.facets[vapor_proto::RESUME_FACET],
         serde_json::json!({"from": conversation, "id": conversation, "account_id": "claude:b"})
     );
-    assert_eq!(
-        state.vapor_store().unwrap().get_task(&resumed.id).unwrap(),
-        state.get_task(&resumed.id)
-    );
+    assert_resume_saved(&state, &resumed).await;
 
     // Asking again answers with the session already open for it.
     let (status, body) = http_request(addr, "POST", &path, None).await;

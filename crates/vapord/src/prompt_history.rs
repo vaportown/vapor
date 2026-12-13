@@ -513,32 +513,17 @@ mod tests {
             .issue("history-fixture", "wake")
             .unwrap()
             .unwrap();
+        let local = crate::http::router(state.clone());
         for (app, token, status) in [
-            (
-                crate::http::router(state.clone()),
-                "",
-                StatusCode::UNAUTHORIZED,
-            ),
-            (
-                crate::http::router(state.clone()),
-                wrapper.as_str(),
-                StatusCode::FORBIDDEN,
-            ),
-            (
-                crate::http::router(state.clone()),
-                session.as_str(),
-                StatusCode::FORBIDDEN,
-            ),
+            (local.clone(), "", StatusCode::UNAUTHORIZED),
+            (local.clone(), wrapper.as_str(), StatusCode::FORBIDDEN),
+            (local.clone(), session.as_str(), StatusCode::FORBIDDEN),
             (
                 crate::http::relay_router(state.clone()),
                 "local-test",
                 StatusCode::NOT_FOUND,
             ),
-            (
-                crate::http::router(state.clone()),
-                "local-test",
-                StatusCode::OK,
-            ),
+            (local, "local-test", StatusCode::OK),
         ] {
             let mut req = Request::builder().uri("/v1/history/prompts");
             if !token.is_empty() {
