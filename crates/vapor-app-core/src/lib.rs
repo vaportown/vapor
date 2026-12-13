@@ -423,7 +423,6 @@ mod tests {
             model: None,
             attention: None,
             origin: TaskOrigin::Dispatch,
-            title_pinned: false,
             facets: BTreeMap::new(),
         }
     }

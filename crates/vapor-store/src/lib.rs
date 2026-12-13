@@ -2294,8 +2294,8 @@ fn write_task_with(
     Ok(())
 }
 
-/// Fields a host keeps on a record it ran, whatever arrives from the relay: everything
-/// that leaves the host empty, and the title unless a person pinned another one.
+/// A host keeps its own text and title, even if an older client sends a pin.
+// spec[impl sync.own-record.kept+2]
 const OWN_FIELDS: &[&str] = &[
     "prompt",
     "cwd",
@@ -2306,11 +2306,10 @@ const OWN_FIELDS: &[&str] = &[
     "rex_window",
     "rex_block",
     "title",
-    "title_pinned",
 ];
 
 /// The version of the sent form whose rewrite of queued bytes has run on this store.
-const SENT_FORM_VERSION: &str = "1";
+const SENT_FORM_VERSION: &str = "2";
 
 /// Rewrites, once per sent form, the queued bytes an older build wrote readable: session
 /// record and session facet row envelopes in the outbox, and the queued copy of each
@@ -2438,7 +2437,7 @@ fn keep_own_landing_text(own: &Value, incoming: &mut Value) {
 
 /// This host ran the session. A legacy row without `host_id` is this host's when its `id`
 /// field clock carries this device (as `task_history_origins` decides).
-// spec[ref sync.own-record.kept]
+// spec[ref sync.own-record.kept+2]
 fn own_record(
     local: &serde_json::Map<String, Value>,
     field_hlcs: &BTreeMap<String, HlcStamp>,
@@ -2449,21 +2448,6 @@ fn own_record(
         None => field_hlcs
             .get("id")
             .is_some_and(|stamp| stamp.as_str().ends_with(&format!("-{device}"))),
-    }
-}
-
-/// Whether an own record keeps its value of `col` against the incoming record `remote`.
-/// A title is taken only when a person pinned one that is not the relay's neutral title;
-/// a pin comes with such a title, and an unpin is always taken.
-// spec[impl sync.own-record.kept]
-fn keeps_own_field(col: &str, remote: &serde_json::Map<String, Value>) -> bool {
-    let pinned = remote.get("title_pinned") == Some(&Value::Bool(true));
-    let typed_title =
-        pinned && remote.get("title").and_then(Value::as_str) != Some(scrub::UNKNOWN_HOST_TITLE);
-    match col {
-        "title" => !typed_title,
-        "title_pinned" => pinned && !typed_title,
-        _ => OWN_FIELDS.contains(&col),
     }
 }
 
@@ -2664,7 +2648,21 @@ fn apply_remote_core_task(
         return Ok(());
     }
 
-    let remote_obj = ch.envelope.as_object().ok_or("invalid remote task")?;
+    // A former client can send a title edit. Strip it before initial insert,
+    // field merges, and resurrection of a deleted record.
+    let mut legacy;
+    let envelope = if ch.envelope.get("title_pinned").is_some() {
+        legacy = ch.envelope.clone();
+        let fields = legacy.as_object_mut().ok_or("invalid remote task")?;
+        if let Some(title) = fields.get_mut("title") {
+            *title = Value::String(scrub::UNKNOWN_HOST_TITLE.into());
+        }
+        fields.remove("title_pinned");
+        &legacy
+    } else {
+        &ch.envelope
+    };
+    let remote_obj = envelope.as_object().ok_or("invalid remote task")?;
     if remote_obj.get("id").and_then(Value::as_str) != Some(&ch.pk) {
         return Err("remote task key mismatch".into());
     }
@@ -2693,13 +2691,13 @@ fn apply_remote_core_task(
 
         let mut any_applied = false;
         for col in candidate_cols {
-            if col == "pid" || col == "id" || col.starts_with('_') {
+            if col == "pid" || col == "id" || col == "title_pinned" || col.starts_with('_') {
                 continue;
             }
             // A synced wrapper identifier cannot prove that this host launched Rex.
             // Keep ordinary records' field clocks and cross-host updates intact.
             if own
-                && (keeps_own_field(&col, remote_obj)
+                && (OWN_FIELDS.contains(&col.as_str())
                     || (col == "session_id" && session_views::reserved_launch(conn, &ch.pk)?))
             {
                 report.skipped_stale_fields += 1;
@@ -2799,7 +2797,7 @@ fn apply_remote_core_task(
             return Ok(());
         }
         let mut remote_task =
-            serde_json::from_value::<TaskRecord>(ch.envelope.clone()).map_err(|e| e.to_string())?;
+            serde_json::from_value::<TaskRecord>(envelope.clone()).map_err(|e| e.to_string())?;
         if remote_task.id != ch.pk {
             return Err("remote task key mismatch".into());
         }
@@ -2808,7 +2806,7 @@ fn apply_remote_core_task(
         for k in remote_obj.keys() {
             field_hlcs.insert(k.clone(), ch.col_hlcs.get(k).unwrap_or(&ch.hlc).clone());
         }
-        let mut remote_record = ch.envelope.clone();
+        let mut remote_record = envelope.clone();
         if let Some(raw) = remote_record.as_object_mut() {
             raw.retain(|key, _| !key.starts_with('_'));
             raw.insert("pid".into(), Value::Null);
@@ -2823,9 +2821,6 @@ fn apply_remote_core_task(
                     raw.insert("facets".into(), facets);
                 }
                 for col in OWN_FIELDS.iter().chain(["id"].iter()) {
-                    if *col != "id" && !keeps_own_field(col, remote_obj) {
-                        continue;
-                    }
                     match local.get(*col) {
                         Some(value) => raw.insert((*col).to_owned(), value.clone()),
                         None => raw.remove(*col),
@@ -3668,7 +3663,6 @@ mod tests {
             model: None,
             attention: None,
             origin: TaskOrigin::Dispatch,
-            title_pinned: false,
             facets: BTreeMap::new(),
         }
     }
@@ -4150,8 +4144,7 @@ mod tests {
     #[test]
     fn field_level_hlc_lww_and_max_fence_resolve_concurrent_remote_changes() {
         let store_a = VaporStore::open_in_memory("aaaa0000aaaa0000").unwrap();
-        let mut base = sample_task("task-sync", "Initial title", 1000);
-        base.title_pinned = true;
+        let base = sample_task("task-sync", "Initial title", 1000);
         store_a.upsert_task_fenced(&base, 2, 1_000_000).unwrap();
         let initial_ops = store_a.pending_outbox_ops(10).unwrap();
         store_a.ack_pushed_ops(initial_ops[0].local_seq).unwrap();

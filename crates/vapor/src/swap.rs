@@ -45,7 +45,7 @@ use vapor_vt::{
     shows_draft,
 };
 
-use crate::approvals::{ApprovalSettings, Approver, LastScreen, SessionFacts};
+use crate::approvals::{ApprovalSettings, Approver, LastScreen, MenuInput, SessionFacts};
 use crate::autopilot::{
     AccountCopier, Continuation, ContinueAction, FolderAnswerer, INBOX_PERSON_QUIET_MS, Inbox,
     InboxAction, Observed, Pace, Status, StatusTracker, TermModes,
@@ -1231,6 +1231,35 @@ impl LivePty {
     }
 
     fn send_keys_if(&self, bytes: &[u8], allowed: impl FnOnce() -> bool) -> io::Result<bool> {
+        self.send_keys_or_defer(bytes, allowed, || {})
+    }
+
+    fn send_approval_key(
+        &self,
+        key: &[u8],
+        allowed: impl FnOnce() -> bool,
+        approver: &mut Approver,
+    ) {
+        // Retry only a key withheld for unread output. A failed write may
+        // already have sent Enter to the client.
+        let Some(deadline) = approver.key_deadline() else {
+            return;
+        };
+        if let Ok(true) = self.send_keys_or_defer(
+            key,
+            || allowed() && Instant::now() < deadline,
+            || approver.key_deferred_for_output(),
+        ) {
+            approver.key_written(Instant::now());
+        }
+    }
+
+    fn send_keys_or_defer(
+        &self,
+        bytes: &[u8],
+        allowed: impl FnOnce() -> bool,
+        unread_output: impl FnOnce(),
+    ) -> io::Result<bool> {
         #[cfg(test)]
         if let Some(failed) = key_hooks::KEYS_FAIL.with(|path| path.borrow().clone()) {
             let _ = std::fs::write(failed, b"");
@@ -1244,7 +1273,16 @@ impl LivePty {
         }
         // A completed read can precede its channel notification. Check it
         // under the writer lock, after the caller's input and policy guards.
-        if !self.write_bytes_if(bytes, || allowed() && self.output_current())? {
+        if !self.write_bytes_if(bytes, || {
+            if !allowed() || self.eof_seen {
+                return false;
+            }
+            if !self.output_current() {
+                unread_output();
+                return false;
+            }
+            true
+        })? {
             return Ok(false);
         }
         #[cfg(test)]
@@ -2567,9 +2605,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 },
                 Ok,
             );
+            let before_selection = router.selection();
             match output {
                 Ok(PtyEvent::Output(chunk)) => {
-                    let before_selection = router.selection();
                     let before_display = router.input_generation();
                     host_out
                         .write_all(&chunk)
@@ -3085,28 +3123,38 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 && active.screen.frame_complete()
                 && active.screen.drawn_since_resize()
             {
+                let stamp = now_secs();
+                // Attribute input at the boundary between frames. Rounding a
+                // timestamp to milliseconds can join two adjacent requests.
+                approver.input_before_display(now, before_selection.generation);
                 let mut step = approver.observe(
                     now,
-                    now_secs(),
+                    stamp,
                     view.approval.as_ref(),
                     view.at_empty_prompt,
                     now.duration_since(active.last_change),
-                    typed_ago,
+                    None,
                     active.provider,
                     &active.account.id,
                     &facts,
                     || active.screen.tail_text(40),
                     &active.modes,
                 );
-                if !selection.current() {
-                    approver.keep_selection(now, &mut step);
+                if view.approval.is_none() && at_work(view.classification) {
+                    approver.work_resumed();
                 }
-                // An Enter counts as pressed only once it is written whole: one the screen
-                // withheld or the write lost is not an answer the client could have taken.
-                if let Some(key) = step.keys
-                    && let Ok(true) = active.send_keys_if(key, || selection.current())
-                {
-                    approver.key_written(now);
+                approver.keep_selection(
+                    now,
+                    stamp,
+                    MenuInput {
+                        menu_start: selection.generation,
+                        before_display: before_selection.generation,
+                        current: router.selection().generation,
+                    },
+                    &mut step,
+                );
+                if let Some(key) = step.keys {
+                    active.send_approval_key(key, || selection.current(), &mut approver);
                 }
                 if let Some((approval_id, prompt)) = step.judge {
                     let transport = Arc::clone(&self.transport);
@@ -3172,6 +3220,12 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         emit_osc_force(&mut host_out, state, message, &mut last_osc_status)?;
                     }
                 }
+                let status = if active.screen.frame_complete() && active.screen.drawn_since_resize()
+                {
+                    status.with_working_frame(active.provider, active.screen.grid())
+                } else {
+                    status
+                };
                 tracker.set_base(status);
             }
             // A launch question nobody is going to answer waits on the person, whatever
@@ -6838,6 +6892,92 @@ mod tests {
         }
     }
 
+    struct FlushFails(BufWriter);
+
+    impl Write for FlushFails {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.write(bytes)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Err(io::Error::other("fixture failed to flush"))
+        }
+    }
+
+    #[test]
+    fn a_failed_approval_flush_never_writes_again_on_a_redrawn_menu() {
+        // spec[verify approval-request.reread]
+        use crate::approvals::ApprovalMode;
+        let (mut pty, _reader, written, _) = idle_handoff_client();
+        pty.writer = Arc::new(Mutex::new(Box::new(FlushFails(written.clone()))));
+        let mut approver = Approver::new(
+            ApprovalMode::Auto,
+            SessionId("fixture".into()),
+            Pace::default(),
+        );
+        let first = vapor_vt::samples::CLAUDE_COMMAND_APPROVAL;
+        let moved = first.replace("❯ 1.", "  1.").replace("  2.", "❯ 2.");
+        let start = Instant::now();
+        for (ms, frame, selected) in [
+            (0, first, 0),
+            (400, first, 0),
+            (420, moved.as_str(), 1),
+            (440, moved.as_str(), 1),
+            (460, first, 0),
+            (480, first, 0),
+            (3_400, first, 0),
+        ] {
+            pty.draw(frame.as_bytes());
+            let view = ScreenView::read(&pty);
+            let request = view.approval.as_ref().unwrap();
+            assert_eq!(request.selected, selected);
+            let now = start + Duration::from_millis(ms);
+            let step = sample_step(&mut approver, &pty, now);
+            if let Some((id, prompt)) = step.judge {
+                assert_eq!(ms, 0);
+                assert!(approver.judged(&id, approves(&prompt), 1_000).is_none());
+            }
+            if let Some(key) = step.keys {
+                pty.send_approval_key(key, || true, &mut approver);
+            }
+        }
+        assert_eq!(written.text(), "\r");
+        assert!(approver.waiting_on_person().is_some());
+        let done = approver.client_exited(1_005, LastScreen::Prompt).unwrap();
+        assert_eq!(done.state, ApprovalState::Withdrawn);
+    }
+
+    #[test]
+    fn only_unread_output_can_defer_an_approval_key_before_the_write() {
+        // spec[verify approval-request.reread]
+        let (mut pty, reader, written, _) = idle_handoff_client();
+        pty.draw(vapor_vt::samples::CLAUDE_COMMAND_APPROVAL.as_bytes());
+        let do_not_retry = || panic!("only a read before any write can defer the key");
+        pty.writer = Arc::new(Mutex::new(Box::new(FlushFails(written.clone()))));
+        assert!(
+            pty.send_keys_or_defer(b"\r", || true, do_not_retry)
+                .is_err()
+        );
+        assert_eq!(written.text(), "\r");
+        reader.reads.fetch_add(1, Ordering::Release);
+        assert!(
+            !pty.send_keys_or_defer(b"\r", || false, do_not_retry)
+                .unwrap()
+        );
+        let mut deferred = false;
+        assert!(
+            !pty.send_keys_or_defer(b"\r", || true, || deferred = true)
+                .unwrap()
+        );
+        assert!(deferred);
+        pty.eof_seen = true;
+        assert!(
+            !pty.send_keys_or_defer(b"\r", || true, do_not_retry)
+                .unwrap()
+        );
+        assert_eq!(written.text(), "\r");
+    }
+
     #[test]
     fn a_completed_read_before_enqueue_withholds_an_inbox_turn() {
         let (pty, reader, written, _) = idle_handoff_client();
@@ -6944,6 +7084,101 @@ mod tests {
                 assert_eq!(router.enters(), 0);
             }
         }
+    }
+
+    fn sample_step(
+        approver: &mut Approver,
+        pty: &LivePty,
+        when: Instant,
+    ) -> crate::approvals::ApproverStep {
+        let view = ScreenView::read(pty);
+        approver.observe(
+            when,
+            1_000,
+            view.approval.as_ref(),
+            view.at_empty_prompt,
+            Duration::from_millis(50),
+            None,
+            pty.provider,
+            &pty.account.id,
+            &SessionFacts::default(),
+            || pty.screen.tail_text(40),
+            &pty.modes,
+        )
+    }
+
+    fn approved_sample(pty: &mut LivePty, start: Instant, pace: Pace) -> Approver {
+        use crate::approvals::ApprovalMode;
+        pty.draw(vapor_vt::samples::CLAUDE_COMMAND_APPROVAL.as_bytes());
+        let mut approver = Approver::new(ApprovalMode::Auto, SessionId("fixture".into()), pace);
+        let (id, prompt) = sample_step(&mut approver, pty, start).judge.unwrap();
+        assert!(approver.judged(&id, approves(&prompt), 1_000).is_none());
+        approver
+    }
+
+    #[test]
+    fn an_expired_confirmation_never_reaches_the_writer() {
+        // spec[verify approval-request.reread]
+        for deferred in [false, true] {
+            let (mut pty, _reader, written, _) = idle_handoff_client();
+            let start = Instant::now() - Duration::from_secs(10);
+            let mut approver = approved_sample(&mut pty, start, Pace::default());
+            let offered = start + Duration::from_millis(400);
+            let first = sample_step(&mut approver, &pty, offered).keys.unwrap();
+            assert_eq!(first, b"\r");
+            let key = if deferred {
+                approver.key_deferred_for_output();
+                let selected = start + Duration::from_millis(3_399);
+                sample_step(&mut approver, &pty, selected).keys.unwrap()
+            } else {
+                first
+            };
+            // The frame was on time. The writer became available too late.
+            pty.send_approval_key(key, || true, &mut approver);
+            assert!(written.text().is_empty());
+            let expired = sample_step(&mut approver, &pty, Instant::now());
+            assert_eq!(expired.records[0].state, ApprovalState::Escalated);
+            assert!(expired.keys.is_none());
+        }
+    }
+
+    #[test]
+    fn an_empty_redraw_before_the_approval_write_keeps_one_answer() {
+        // spec[verify approval-request.reread]
+        let (mut pty, reader, written, _) = idle_handoff_client();
+        let start = Instant::now();
+        let mut approver = approved_sample(&mut pty, start, Pace::default().faster(5));
+        let request = ScreenView::read(&pty).approval.unwrap();
+        let router = InputRouter::new(Arc::clone(&pty.writer));
+        let selection = router.selection();
+        for frame in 1..=3 {
+            let when = start + Duration::from_millis(frame * 50);
+            assert_eq!(ScreenView::read(&pty).approval.as_ref(), Some(&request));
+            let step = sample_step(&mut approver, &pty, when);
+            assert!(step.records.is_empty() && step.judge.is_none());
+            if frame == 3 {
+                assert!(step.keys.is_none());
+                break;
+            }
+            assert_eq!(step.keys, Some(&b"\r"[..]));
+            pty.send_approval_key(
+                step.keys.unwrap(),
+                || {
+                    assert!(pty.writer.try_lock().is_err());
+                    if frame == 1 {
+                        reader
+                            .send(PtyEvent::Output(b"\x1b[?2026h\x1b[?2026l".to_vec()))
+                            .unwrap();
+                    }
+                    selection.current()
+                },
+                &mut approver,
+            );
+            assert_eq!(written.text(), if frame == 1 { "" } else { "\r" });
+            assert!(pty.drain_before_key(&mut io::sink(), false).unwrap());
+        }
+        let done = approver.client_exited(1_001, LastScreen::Prompt).unwrap();
+        assert_eq!(done.state, ApprovalState::Approved);
     }
 
     #[test]

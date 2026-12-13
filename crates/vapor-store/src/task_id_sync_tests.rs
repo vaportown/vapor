@@ -36,7 +36,7 @@ fn change(mut op: SyncOp) -> SyncChange {
     }
 }
 
-// spec[verify sync.compat.released-apps]
+// spec[verify sync.compat.released-apps+2]
 // spec[verify sync.never.prompt]
 #[test]
 fn a_replica_can_apply_each_launch_and_its_resume_under_the_original_keys() {
@@ -52,7 +52,6 @@ fn a_replica_can_apply_each_launch_and_its_resume_under_the_original_keys() {
     ];
     for (id, from) in cases {
         let mut task = sample_task(id, ID, 10);
-        task.title_pinned = true;
         task.host_id = Some(HostId("host-a".into()));
         task.state = TaskState::Launching;
         if let Some(from) = from {
@@ -87,7 +86,10 @@ fn a_replica_can_apply_each_launch_and_its_resume_under_the_original_keys() {
     for op in &ops {
         assert_eq!(op.envelope["id"], op.pk);
         assert_eq!(op.changed_cols["id"], op.pk);
-        assert_eq!(op.envelope["title"], masked);
+        // The same bytes are an identifier in the key and private text in the title.
+        assert_eq!(op.envelope["title"], super::scrub::UNKNOWN_HOST_TITLE);
+        assert_eq!(op.changed_cols["title"], super::scrub::UNKNOWN_HOST_TITLE);
+        assert_eq!(op.envelope["title_pinned"], false);
         assert_eq!(op.envelope["prompt"], "");
     }
     let changes: Vec<_> = ops.into_iter().map(change).collect();
@@ -106,14 +108,15 @@ fn replace_queued_id(db: &VaporStore, pk: &str, value: &str) {
     inner
         .conn
         .execute(
-            "UPDATE _vapor_outbox SET envelope_json=json_set(envelope_json,'$.id',?2)
+            "UPDATE _vapor_outbox SET envelope_json=json_set(envelope_json,'$.id',?2,
+                '$.title','Private title from an older client','$.title_pinned',json('true'))
              WHERE table_name='core_tasks' AND pk=?1",
             &[SqlVal::from(pk), SqlVal::from(value)],
         )
         .unwrap();
 }
 
-// spec[verify sync.compat.released-apps]
+// spec[verify sync.compat.released-apps+2]
 #[test]
 fn an_older_queued_record_recovers_only_its_own_masked_id() {
     let db = VaporStore::open_in_memory("host-a").unwrap();
@@ -133,6 +136,9 @@ fn an_older_queued_record_recovers_only_its_own_masked_id() {
     for op in ops {
         assert_eq!(op.envelope["id"], op.pk);
         assert_eq!(op.changed_cols["id"], op.pk);
+        assert_eq!(op.envelope["title"], super::scrub::UNKNOWN_HOST_TITLE);
+        assert_eq!(op.envelope["title_pinned"], false);
+        assert_eq!(op.changed_cols["title"], super::scrub::UNKNOWN_HOST_TITLE);
         if op.pk == RESUMED {
             assert_eq!(
                 op.envelope["facets"][RESUME_FACET]["from"],

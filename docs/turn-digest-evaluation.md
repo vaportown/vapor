@@ -12,8 +12,10 @@ Give the requests to the candidate under evaluation. Store its responses in a JS
 ```json
 {
   "starts_chapter": false,
+  "chapter_title": "Restore the guide preset",
   "turn_summary": "The guide check passed after the preset was restored.",
   "chapter_summary": "Traced the guide failure to a missing preset, restored it, and verified the first exercise.",
+  "finalized_chapter": null,
   "outcome": "done",
   "asks": []
 }
@@ -23,4 +25,6 @@ The command checks summary lengths, turn outcomes, chapter openings and outstand
 
 Passing these cases establishes behavior on this corpus. The scorer checks summary shape, not whether the prose faithfully captures meaning. Each case supplies an annotated predecessor summary. A separate sequential evaluation should feed back the helper's own previous output to measure error accumulation. For an evaluation on personal work, keep labels on the person's host, sample across kinds of work, include quiet turns, and compare a judge with independent outcomes such as test results where available. Report sample counts, judge Fuel and disagreements.
 
-See the [one-call turn and chapter contract](https://github.com/vaportown/vapor-spec/blob/8382eb37c8714f8ddce81dca676335f463e9344e/behaviour/turns-and-summaries.md).
+When the objective changes, open a chapter with a title and summary of its own. Return the previous chapter's final `title` and `summary` together in `finalized_chapter`. Set this field to `null` for the first turn and for turns that continue a chapter. Each chapter keeps one title and summary. The helper replaces them as work progresses.
+
+See the [one-call turn and chapter contract](https://github.com/vaportown/vapor-spec/blob/d424214fab169c1a7406677bc1036a18333ed745/behaviour/turns-and-summaries.md).

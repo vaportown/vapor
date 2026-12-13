@@ -60,7 +60,7 @@ pub const SESSION_NAMER_SCRIPT: &str = r#"#!/bin/sh
 # Names a session. Vapor runs this each time a session's name may need to change, from
 # this folder, with what it knows in the environment:
 #
-#   VAPOR_NAME_REASON     why now: created, terminal_title, idle or unpinned
+#   VAPOR_NAME_REASON     created, terminal_title, or idle
 #   VAPOR_TERMINAL_TITLE  the window title the client (Claude Code, Codex, ...) last set
 #   VAPOR_TASK_TITLE      the session's current name
 #   VAPOR_TASK_PROMPT     the prompt it was started with (empty when started by hand)
@@ -73,10 +73,9 @@ pub const SESSION_NAMER_SCRIPT: &str = r#"#!/bin/sh
 # The same facts arrive as one line of JSON on stdin, {"task": ..., "signals": ...}, for
 # programs that would rather parse that.
 #
-# Print the new name (or {"title": "..."}) to rename the session. Print nothing to keep
-# its current name. A name someone set by hand is never replaced: Vapor does not ask
-# while one is pinned. If this script fails, the built-in namer answers instead and
-# `vapor plugin ls` shows why.
+# Print a fallback topic (or {"title": "..."}) for sessions without a chapter.
+# Print nothing to keep the current topic. If this script fails, the built-in
+# namer answers instead and `vapor plugin ls` shows why.
 
 title=$VAPOR_TERMINAL_TITLE
 
@@ -302,14 +301,14 @@ printf '%s %s %s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$VAPOR_EVENT" \
 # Names a session. While this plugin is enabled Vapor asks it instead of the built-in
 # namer (`vapor plugin eject session-namer` writes a copy of that one to start from).
 #
-# Print the new name (or {{"title": "..."}}) to rename the session; print nothing to keep
-# its current name. A name someone set by hand is never replaced.
+# Print a fallback topic (or {{"title": "..."}}) for sessions without a chapter.
+# Print nothing to keep the current topic.
 #
 # The request is one line of JSON on stdin, {{"task": ..., "signals": ...}}. The same
 # facts are in the environment:
 #
 {ENV_NOTES}
-#   VAPOR_NAME_REASON     why now: created, terminal_title, idle or unpinned
+#   VAPOR_NAME_REASON     created, terminal_title, or idle
 #   VAPOR_TERMINAL_TITLE  the window title the client last set
 
 # Replace this with your own naming. As written it uses the client's window title.

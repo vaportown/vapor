@@ -57,6 +57,8 @@ pub struct ChapterBinding {
     pub provider: String,
     pub wrapper: Option<String>,
     pub native: Option<String>,
+    /// Compare the generated title to the local project without sending it to a helper.
+    pub project: String,
 }
 
 impl VaporStore {
@@ -75,7 +77,7 @@ impl VaporStore {
             "SELECT json_extract(t.record_json,'$.provider'),json_extract(t.record_json,'$.session_id'),
                     json_extract(t.facets_json,'$.\"vapor.native_session\".id'),
                     json_extract(t.facets_json,'$.\"vapor.native_session\".provider'),
-                    json_extract(t.record_json,'$.host_id')
+                    json_extract(t.record_json,'$.host_id'), json_extract(t.record_json,'$.project')
              FROM core_tasks t WHERE t.id=?1 AND t.deleted=0 AND EXISTS(
                SELECT 1 FROM task_history_origins o WHERE o.task_rowid=t.rowid AND o.origin IN (?2,?3))",
             &[task_id.into(),format!("h:{host}").into(),legacy.into()])?;
@@ -94,6 +96,7 @@ impl VaporStore {
             provider,
             wrapper: row.get_opt_string(1),
             native,
+            project: row.get_string(5),
         }))
     }
     pub fn task_history(
