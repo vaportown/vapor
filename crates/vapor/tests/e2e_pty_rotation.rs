@@ -1366,27 +1366,30 @@ mod unix_e2e {
         );
         let script_b = dir.join("mock_claude_b.sh");
         // Consume the first Enter before painting the draft. Only a later Enter on its
-        // own submits the late-painted draft.
+        // own submits the late-painted draft. Read and draw in one client
+        // process so each PTY read does not start a shell pipeline while
+        // the runner waits for the redraw.
         write_executable_script(
             &script_b,
             &format!(
                 "#!/bin/sh\n\
                  {WATCHDOG}\n\
                  stty raw -echo\n\
-                 cat '{idle}'\n\
-                 first=''\n\
-                 while :; do\n\
-                   c=$(dd bs=65536 count=1 2>/dev/null | od -An -tx1 | tr -d ' \\n')\n\
-                   [ -z \"$c\" ] && exit 3\n\
-                   [ -z \"$first\" ] && first=$(printf %.12s \"$c\")\n\
-                   case $c in *0d) break;; esac\n\
-                 done\n\
-                 cat '{draft}'\n\
-                 retry=$(dd bs=65536 count=1 2>/dev/null | od -An -tx1 | tr -d ' \\n')\n\
-                 [ \"$retry\" = 0d ] || exit 4\n\
-                 stty sane\n\
-                 printf \"\\033[2J\\033[HSENT_HANDOFF first=%s\\r\\n\" \"$first\"\n\
-                 cat '{working}'\n\
+                 perl -e '\n\
+                   $| = 1;\n\
+                   sub frame {{ open my $f, \"<\", shift or die; local $/; return scalar <$f> }}\n\
+                   my ($idle, $draft, $working) = map {{ frame($_) }} @ARGV;\n\
+                   print $idle;\n\
+                   my $text = \"\";\n\
+                   until ($text =~ /\\r\\z/) {{\n\
+                     sysread(STDIN, my $chunk, 65536) or exit 3;\n\
+                     $text .= $chunk;\n\
+                   }}\n\
+                   print $draft;\n\
+                   sysread(STDIN, my $retry, 65536) or exit 4;\n\
+                   exit 4 unless $retry eq \"\\r\";\n\
+                   print \"\\033[2J\\033[HSENT_HANDOFF first=\", unpack(\"H12\", $text), \"\\r\\n\", $working;\n\
+                 ' '{idle}' '{draft}' '{working}' || exit $?\n\
                  exit 0\n"
             ),
         );

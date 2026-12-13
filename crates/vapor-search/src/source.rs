@@ -454,14 +454,13 @@ impl SearchIndex {
     }
 
     /// What a search does before it reads: applies logged changes up to the head the
-    /// log had when the search began, until `deadline`, at most a few batches, and
+    /// log had when the search began, until time runs out, at most a few batches, and
     /// never seeds. `current` says whether it reached that head.
     pub(crate) fn catch_up(
         &mut self,
         store: &VaporStore,
-        deadline: std::time::Instant,
+        left: impl Fn() -> Duration,
     ) -> Result<SyncProgress, SearchError> {
-        let left = || deadline.saturating_duration_since(std::time::Instant::now());
         let head = store
             .search_log_bounds(Some(left()))
             .map_err(SearchError::Store)?
@@ -472,7 +471,7 @@ impl SearchIndex {
             crate::READ_STEPS
         };
         self.sync(store, Some(left()), steps, Some(head), false, &|| {
-            std::time::Instant::now() >= deadline
+            left().is_zero()
         })
     }
 
