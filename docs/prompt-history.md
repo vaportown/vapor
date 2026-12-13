@@ -45,6 +45,9 @@ A continued or changed source can be temporarily unavailable. Add `--refresh-cha
 Each page contains at most 64 exchanges. If the encoded JSON exceeds 5 MiB, the importer sends smaller requests in order. The host commits each request separately. If an import stops partway through, repeat it with the same time window. The host keeps completed changes and skips matching entries.
 
 <!-- watch[history.import] -->
+When Connections is on, the host also checks each prompt and project name for secrets. Each field must fit in 64 KiB as a JSON string, including quotes and escapes. A field over this limit stops the request with HTTP 503 before the host writes it. Splitting the page cannot shrink a single field.
+
+<!-- watch[history.import] -->
 If Python cannot open the temporary index in read-only mode, use a Python build with read-only SQLite WAL support. On Apple silicon, if you have Homebrew Python installed in its default location, prefix the preview command above with `PATH="/opt/homebrew/bin:$PATH"` and a space. Check the preview before applying changes.
 
 The source-checkout helper’s `--source-counts-only` option measures the native reader's coverage when a host is awaiting an upgrade. It does not create or update a search index. The source-checkout diagnostic and the installed import command print only counts.

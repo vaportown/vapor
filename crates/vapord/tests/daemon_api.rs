@@ -3212,21 +3212,30 @@ async fn route_dispatch_hook_plugin_overrides_routing_and_is_reported_by_routing
     std::fs::create_dir_all(project.join(".git")).unwrap();
     std::fs::create_dir_all(&alt_repo).unwrap();
 
-    let example = |fence: &str| {
-        include_str!("../../../docs/programmable-routing.md")
-            .split_once(fence)
-            .and_then(|(_, rest)| rest.split_once("```"))
-            .expect("routing guide example")
-            .0
+    let guide = include_str!("../../../docs/programmable-routing.md").replace("\r\n", "\n");
+    let example = |fence: &str, key: &str| {
+        let mut blocks = guide
+            .split(fence)
+            .skip(1)
+            .map(|rest| rest.split_once("```").expect("closed routing example").0)
+            .filter(|block| block.contains(key));
+        let body = blocks.next().expect("routing guide example");
+        assert!(blocks.next().is_none(), "ambiguous routing example {key}");
+        body
     };
     let config = home.join(".config/vapor");
     std::fs::create_dir_all(&config).unwrap();
-    std::fs::write(config.join("routing.toml"), example("```toml")).unwrap();
+    std::fs::write(
+        config.join("routing.toml"),
+        example("```toml\n", "set_provider = "),
+    )
+    .unwrap();
 
     let plugins_dir = dir.join("plugins");
     let plugin_dir = plugins_dir.join("smart-router");
     std::fs::create_dir_all(&plugin_dir).unwrap();
-    let mut reply: serde_json::Value = serde_json::from_str(example("```json")).unwrap();
+    let mut reply: serde_json::Value =
+        serde_json::from_str(example("```json\n", r#""window_label":"#)).unwrap();
     reply["session_label"] = "ops".into();
     reply["cwd"] = serde_json::json!(alt_repo);
     std::fs::write(plugin_dir.join("reply.json"), reply.to_string()).unwrap();

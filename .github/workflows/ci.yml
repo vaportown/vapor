@@ -101,7 +101,12 @@ jobs:
           grep -Eq '^(Cargo\.(toml|lock)$|crates/vapor-files/|crates/vapor-os/(src/(object_dir|import_file)\.rs|Cargo.toml)$|\.github/workflows/ci\.yml$)' <<< "$DIFF" && echo "local_files=true" >> "$GITHUB_OUTPUT" || echo "local_files=false" >> "$GITHUB_OUTPUT"
           grep -Eq '^(Cargo\.(toml|lock)$|crates/vapor-(app-core/|(store|os)/Cargo\.toml$)|scripts/(check-apple-sqlite-abi\.py|package-app-core-xcframework\.sh)$|\.github/workflows/release-build\.yml$)' <<< "$DIFF" && echo "apple_sdk=true" >> "$GITHUB_OUTPUT" || echo "apple_sdk=false" >> "$GITHUB_OUTPUT"
           grep -Eq '^specs/((GroupChain|GroupRecovery|Removal|ClockSkew)[^/]*|check\.sh|tla2tools\.py)$' <<< "$DIFF" && echo "tlaheavy=true" >> "$GITHUB_OUTPUT" || echo "tlaheavy=false" >> "$GITHUB_OUTPUT"
-          grep -Evq '^docs/|^$' <<< "$DIFF" && echo "code=true" >> "$GITHUB_OUTPUT" || echo "code=false" >> "$GITHUB_OUTPUT"
+          # The Unix dispatch test runs the routing guide's hook and rules.
+          if grep -Evq '^docs/|^$' <<< "$DIFF" || grep -Fxq 'docs/programmable-routing.md' <<< "$DIFF"; then
+            echo "code=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "code=false" >> "$GITHUB_OUTPUT"
+          fi
           grep -Eq '^(specs/|crates/vapor-core/|crates/vapor-store/src/missions|crates/vapord/src/missions|crates/vapor-proto/src/missions|\.github/workflows/ci\.yml)' <<< "$DIFF" && echo "tla=true" >> "$GITHUB_OUTPUT" || echo "tla=false" >> "$GITHUB_OUTPUT"
           grep -Eq '^(proofs/|crates/vapor-(core|proto)/|Cargo\.(toml|lock)$|\.github/workflows/ci\.yml)' <<< "$DIFF" && echo "lean=true" >> "$GITHUB_OUTPUT" || echo "lean=false" >> "$GITHUB_OUTPUT"
           grep -Eq '^(crates/vapor-vt/|\.github/workflows/ci\.yml)' <<< "$DIFF" && echo "kani=true" >> "$GITHUB_OUTPUT" || echo "kani=false" >> "$GITHUB_OUTPUT"

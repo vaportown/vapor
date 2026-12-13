@@ -369,6 +369,40 @@ mod tests {
     use vapor_core::RoutingPolicy;
 
     #[tokio::test]
+    async fn connections_can_refuse_one_field_in_a_small_history_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = DaemonState::new(
+            RoutingPolicy::default(),
+            Some(dir.path().join("pool.json")),
+            None,
+        );
+        let index = history::path(&state.database_path().unwrap());
+        for text in ["a".repeat(65_536), "\"".repeat(42_000)] {
+            let batch: history::Batch = serde_json::from_value(json!({
+                "session_id":"claude:000000000000000000000001",
+                "project":"fixture",
+                "changes":[{"action":"upsert","kind":"prompt",
+                    "exchange_id":"e_000000000000000000000002","started_at_secs":8,"text":text}]
+            }))
+            .unwrap();
+            state.set_connections(false);
+            assert_eq!(
+                process(&state, batch.clone(), false).await.status(),
+                StatusCode::OK
+            );
+            state.set_connections(true);
+            for persist in [false, true] {
+                assert_eq!(
+                    process(&state, batch.clone(), persist).await.status(),
+                    StatusCode::SERVICE_UNAVAILABLE
+                );
+            }
+            assert_eq!(state.connection_store_opened(), 0);
+            assert!(!index.exists());
+        }
+    }
+
+    #[tokio::test]
     async fn planning_and_writes_use_the_same_person_boundary_and_forget_survives_reimport() {
         let dir = tempfile::tempdir().unwrap();
         let state = DaemonState::new(

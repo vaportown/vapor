@@ -85,6 +85,20 @@
       "after": "Vapor ships with Trail 0.6.5",
       "expect": ["history.import", "trail.bundle", "trail.record"]
     },
+    "history.import-encoded-field": {
+      "path": "crates/vapord/src/connections.rs",
+      "before": "const MAX_BODY: usize = 64 * 1024;",
+      "after": "const MAX_BODY: usize = 32 * 1024;",
+      "expect": ["history.import"],
+      "expectBroken": ["history.import"]
+    },
+    "history.import-field-guide": {
+      "kind": "document",
+      "path": "docs/prompt-history.md",
+      "before": "including quotes and escapes",
+      "after": "excluding quotes and escapes",
+      "expect": ["history.import"]
+    },
     "history.import-control": {
       "kind": "document",
       "path": "docs/prompt-history.md",

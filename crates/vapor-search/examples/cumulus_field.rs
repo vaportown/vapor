@@ -121,7 +121,7 @@ impl Passage {
     }
 }
 
-// spec[verify search.index.local]
+// spec[ref search.index.local]
 // One approved checkout and embedding model. Replace every location and
 // review decision on each scan, even if all vectors have reusable keys.
 struct Guide {
