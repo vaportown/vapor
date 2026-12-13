@@ -2364,3 +2364,88 @@ fn read_complete_documents_and_recover_their_source() {
 }
 
 mod documents;
+
+// spec[verify app.share.definition]
+// spec[verify app.install.binding]
+#[test]
+fn native_apps_share_a_design_between_devices() {
+    use KeyCode::{Char, Enter, Right, Tab};
+
+    let folder = tempfile::tempdir_in(vapor_os::private_file::app_test_parent().unwrap()).unwrap();
+    let terminal = |name| {
+        TuiState::new(
+            PoolSnapshot::default(),
+            GraphicsMode::UnicodeTruecolor,
+            "Rex",
+            "Local",
+        )
+        .with_local_apps(folder.path().join(name))
+    };
+    let type_line = |state: &mut TuiState, text: &str| {
+        for key in text.chars().map(Char).chain([Enter]) {
+            assert!(state.handle_key(key).is_none());
+        }
+    };
+    let mut sender = terminal("sender");
+    sender.handle_key(Char('1'));
+    sender.set_terminal_width(30);
+    assert!(sender.handle_key(Char('6')).is_none());
+    let empty = checkpoint(&sender, 30, "apps-empty.svg");
+    assert!(
+        empty.contains("n New app") && empty.contains("o Open app") && empty.contains("Esc Back"),
+        "{empty}"
+    );
+    sender.handle_key(Char('n'));
+    type_line(&mut sender, "Books");
+    sender.handle_key(Char('n'));
+    type_line(&mut sender, "Private title");
+    let item = checkpoint(&sender, 30, "apps-item.svg");
+    assert!(
+        item.contains("Private title") && item.contains("a Edit app") && item.contains("s Share"),
+        "{item}"
+    );
+
+    sender.handle_key(Char('a'));
+    sender.handle_key(Tab);
+    sender.handle_key(Right);
+    let design = checkpoint(&sender, 30, "apps-design.svg");
+    assert!(
+        design.contains("Cards") && design.contains("Enter Save design"),
+        "{design}"
+    );
+    sender.handle_key(Enter);
+    sender.handle_key(Char('s'));
+    let share = checkpoint(&sender, 80, "apps-share.svg");
+    assert!(
+        share.contains("Cards")
+            && share.contains("Anyone can reuse")
+            && share.contains("Your items stay here"),
+        "{share}"
+    );
+    assert!(!share.contains("Private title"));
+    sender.handle_key(Enter);
+    let path = folder.path().join("books.vapor-app.json");
+    type_line(&mut sender, path.to_str().unwrap());
+    let file = std::fs::read_to_string(&path).unwrap();
+    assert!(file.contains(r#""layout":"cards""#) && !file.contains("Private title"));
+
+    let mut recipient = terminal("recipient");
+    recipient.handle_key(Char('6'));
+    recipient.handle_key(Char('o'));
+    type_line(&mut recipient, path.to_str().unwrap());
+    let review = checkpoint(&recipient, 30, "apps-review.svg");
+    assert!(
+        review.contains("Books") && review.contains("Cards") && review.contains("a Add app"),
+        "{review}"
+    );
+    assert!(!review.contains("Private title"));
+    recipient.handle_key(Char('a'));
+    let received = checkpoint(&recipient, 30, "apps-received.svg");
+    assert!(
+        received.contains("Books")
+            && received.contains("first item")
+            && received.contains("n Add item"),
+        "{received}"
+    );
+    assert!(!received.contains("Private title"));
+}

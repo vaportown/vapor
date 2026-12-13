@@ -8,6 +8,9 @@ use std::fs::{File, Metadata};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
+mod app_file;
+pub use app_file::read_app_file;
+
 #[derive(Debug)]
 pub struct ImportFile {
     file: File,

@@ -38,7 +38,9 @@ cat > "$out/Consumer.kt" <<'KOTLIN'
 import uniffi.vapor_app_core.SurfaceCore
 import uniffi.vapor_app_core.SurfaceException
 import uniffi.vapor_app_core.SurfaceReplica
+import uniffi.vapor_app_core.nativeApps
 
+fun apps(directory: String, request: String): String = nativeApps(directory, request)
 fun sessions(core: SurfaceCore): String = core.sessions(360f)
 fun forum(replica: SurfaceReplica): String = replica.forum("sample")
 fun detail(error: SurfaceException): String = when (error) {
@@ -52,6 +54,7 @@ test -s "$out/consumer.jar"
 "$bin/llvm-nm" --dynamic --defined-only "$out/libvapor_app_core.so" > "$out/exports"
 grep -F 'uniffi_vapor_app_core_fn_method_surfacecore_sessions' "$out/exports"
 grep -F 'uniffi_vapor_app_core_fn_method_surfacereplica_forum' "$out/exports"
+grep -F 'uniffi_vapor_app_core_fn_func_native_apps' "$out/exports"
 wc -c "$out/libvapor_app_core.so" "$out/consumer.jar"
 if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
   printf 'kotlin=%s\nlibrary=%s\n' "$out/kotlin" "$out/libvapor_app_core.so" >> "$GITHUB_OUTPUT"

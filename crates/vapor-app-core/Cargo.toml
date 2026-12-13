@@ -11,7 +11,7 @@ crate-type = ["rlib", "staticlib"]
 
 [features]
 # Existing desktop and Apple SDK builds include plugin execution. Mobile surfaces can
-# request only the session, projection and replica bindings.
+# request only the session, projection, replica, and local app bindings.
 default = ["plugins"]
 surface = ["uniffi/macro-scaffolding"]
 plugins = ["surface", "dep:rquickjs", "dep:wasmi", "dep:oxc_allocator", "dep:oxc_parser",

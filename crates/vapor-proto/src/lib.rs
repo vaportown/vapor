@@ -11,6 +11,7 @@ pub mod field_feedback;
 pub mod field_memory;
 pub mod forum_claim;
 pub mod fuel_views;
+pub mod local_apps;
 pub mod messaging_shepherd;
 pub mod missions;
 pub mod pool_governor;

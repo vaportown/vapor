@@ -119,6 +119,9 @@
     "app.definition.portable": {
       "applies": [
         "core",
+        "tui",
+        "mac",
+        "ios",
         "web"
       ],
       "critical": false,
@@ -128,7 +131,7 @@
       ],
       "file": "behaviour/apps-and-shared-spaces.md",
       "hash": "sha256:b8a0d7c2c5e8536e623f507e30b4aad3477990efbc8e6c753a17151e856ec6e0",
-      "line": 7,
+      "line": 18,
       "note": [],
       "replaced-by": null,
       "source": "decisions/1311-apps-and-shared-spaces.md",
@@ -140,6 +143,9 @@
     "app.install.binding": {
       "applies": [
         "core",
+        "tui",
+        "mac",
+        "ios",
         "web"
       ],
       "critical": true,
@@ -149,7 +155,7 @@
       ],
       "file": "behaviour/apps-and-shared-spaces.md",
       "hash": "sha256:3c53b14ef5ae5bcdbdd3e66cc380eae6d75846885ece77d5a3e20e95e2a34a75",
-      "line": 14,
+      "line": 25,
       "note": [],
       "replaced-by": null,
       "source": "decisions/1311-apps-and-shared-spaces.md",
@@ -158,9 +164,35 @@
       "version": 1,
       "was": []
     },
+    "app.native.local": {
+      "applies": [
+        "core",
+        "tui",
+        "mac",
+        "ios"
+      ],
+      "critical": false,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/apps-and-shared-spaces.md",
+      "hash": "sha256:63e5bc51431a522709707d015c2c5a8573033313b37bc86a140b70a3e0f1af86",
+      "line": 7,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/1312-native-apps.md",
+      "status": "proposed",
+      "text": "Creating an app by name or adding a reviewed design for the first time MUST start an empty app on the device. A native client MUST let the person add an item and reopen the app without choosing storage, opening a browser, signing in, or connecting a host.",
+      "version": 1,
+      "was": []
+    },
     "app.revision.proposal": {
       "applies": [
         "core",
+        "tui",
+        "mac",
+        "ios",
         "web"
       ],
       "critical": false,
@@ -170,7 +202,7 @@
       ],
       "file": "behaviour/apps-and-shared-spaces.md",
       "hash": "sha256:4fd761695fb9fa020f9bdb23510a97b577d911f1abeae38e507abd938f19be3b",
-      "line": 40,
+      "line": 51,
       "note": [],
       "replaced-by": null,
       "source": "decisions/1311-apps-and-shared-spaces.md",
@@ -182,6 +214,9 @@
     "app.revision.signed": {
       "applies": [
         "core",
+        "tui",
+        "mac",
+        "ios",
         "web"
       ],
       "critical": true,
@@ -191,7 +226,7 @@
       ],
       "file": "behaviour/apps-and-shared-spaces.md",
       "hash": "sha256:0ce4c0a18fcefecd2a3e632424d4bc964abb230b75217ffa4e80b4af232ff7c7",
-      "line": 32,
+      "line": 43,
       "note": [],
       "replaced-by": null,
       "source": "decisions/1311-apps-and-shared-spaces.md",
@@ -203,6 +238,9 @@
     "app.revision.update": {
       "applies": [
         "core",
+        "tui",
+        "mac",
+        "ios",
         "web"
       ],
       "critical": false,
@@ -212,7 +250,7 @@
       ],
       "file": "behaviour/apps-and-shared-spaces.md",
       "hash": "sha256:687f82e90572290accf2b11b6dd15b2c81624073f223710398abb4a8aebb8281",
-      "line": 47,
+      "line": 58,
       "note": [],
       "replaced-by": null,
       "source": "decisions/1311-apps-and-shared-spaces.md",
@@ -224,6 +262,9 @@
     "app.share.definition": {
       "applies": [
         "core",
+        "tui",
+        "mac",
+        "ios",
         "web"
       ],
       "critical": true,
@@ -233,7 +274,7 @@
       ],
       "file": "behaviour/apps-and-shared-spaces.md",
       "hash": "sha256:5ad35bda84ea0d408d228844f9520c225d784dfc8b4aaaa16692221a60a6caab",
-      "line": 22,
+      "line": 33,
       "note": [],
       "replaced-by": null,
       "source": "decisions/1311-apps-and-shared-spaces.md",
@@ -22944,7 +22985,7 @@
       ],
       "file": "behaviour/apps-and-shared-spaces.md",
       "hash": "sha256:e4190142fc0d78b91c3d211de461cb8271642faa38630f533c0f494008eb4242",
-      "line": 72,
+      "line": 83,
       "note": [],
       "replaced-by": null,
       "source": "decisions/1311-apps-and-shared-spaces.md",
@@ -22965,7 +23006,7 @@
       ],
       "file": "behaviour/apps-and-shared-spaces.md",
       "hash": "sha256:fb6e48912c214cde8468fc4f5e1c95a7182487bb1591f005f944c077a82f01a2",
-      "line": 80,
+      "line": 91,
       "note": [],
       "replaced-by": null,
       "source": "decisions/1311-apps-and-shared-spaces.md",
@@ -22986,7 +23027,7 @@
       ],
       "file": "behaviour/apps-and-shared-spaces.md",
       "hash": "sha256:3f223b59d18770d907ae3eda5fe92877f6534af5d312fbaeee60982f73302492",
-      "line": 64,
+      "line": 75,
       "note": [],
       "replaced-by": null,
       "source": "decisions/1311-apps-and-shared-spaces.md",
@@ -23007,7 +23048,7 @@
       ],
       "file": "behaviour/apps-and-shared-spaces.md",
       "hash": "sha256:e0476a427b0012c0dee9a6b11b0d7a471aa0f7cbe4413d803fb5c6054a28dba4",
-      "line": 89,
+      "line": 100,
       "note": [],
       "replaced-by": null,
       "source": "decisions/1311-apps-and-shared-spaces.md",
@@ -23028,7 +23069,7 @@
       ],
       "file": "behaviour/apps-and-shared-spaces.md",
       "hash": "sha256:5001bff4da8d4501b68669d7fce1a33d144ab55525e2b33722b52606dad71f94",
-      "line": 103,
+      "line": 114,
       "note": [],
       "replaced-by": null,
       "source": "decisions/1311-apps-and-shared-spaces.md",
@@ -23049,7 +23090,7 @@
       ],
       "file": "behaviour/apps-and-shared-spaces.md",
       "hash": "sha256:8639f6795ec8d47568533c1efa66021f4c1bdcdc98fef94497cb0fd27e85a412",
-      "line": 111,
+      "line": 122,
       "note": [],
       "replaced-by": null,
       "source": "decisions/1311-apps-and-shared-spaces.md",
@@ -23070,7 +23111,7 @@
       ],
       "file": "behaviour/apps-and-shared-spaces.md",
       "hash": "sha256:c57ce2bd0e481c6017f4600c44f4f89605b1fcd14c851a6430438877afaee1ca",
-      "line": 96,
+      "line": 107,
       "note": [],
       "replaced-by": null,
       "source": "decisions/1311-apps-and-shared-spaces.md",
@@ -23091,7 +23132,7 @@
       ],
       "file": "behaviour/apps-and-shared-spaces.md",
       "hash": "sha256:7f5b19a4dc947977fd58efa2512fc231bedba29da49196129adda4836d9168d4",
-      "line": 56,
+      "line": 67,
       "note": [],
       "replaced-by": null,
       "source": "decisions/1311-apps-and-shared-spaces.md",

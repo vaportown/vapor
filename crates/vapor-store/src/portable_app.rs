@@ -1,7 +1,7 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-//! Verify a portable app release without opening a collection or granting access.
+//! Verify a portable app release without opening private records or granting access.
 
 use ring::signature::{ED25519, UnparsedPublicKey};
 use serde::Serialize;
@@ -20,7 +20,7 @@ impl VerifiedApp {
     }
 }
 
-fn label(text: &str, limit: usize) -> bool {
+pub(super) fn label(text: &str, limit: usize) -> bool {
     !text.is_empty()
         && text.chars().count() <= limit
         && text.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}') == text
@@ -35,7 +35,7 @@ fn label(text: &str, limit: usize) -> bool {
 }
 
 // spec[impl app.definition.portable]
-fn supported(app: &AppDefinition) -> bool {
+pub(super) fn supported(app: &AppDefinition) -> bool {
     app.format == "vapor-app-v1"
         && app.id.len() <= 64
         && app
@@ -59,7 +59,7 @@ fn supported(app: &AppDefinition) -> bool {
             .all(|(i, field)| !app.fields[..i].contains(field))
 }
 
-fn lowercase_hex(text: &str, bytes: usize) -> Result<Vec<u8>, &'static str> {
+pub(super) fn lowercase_hex(text: &str, bytes: usize) -> Result<Vec<u8>, &'static str> {
     if text.len() != 2 * bytes
         || !text
             .bytes()
@@ -70,7 +70,7 @@ fn lowercase_hex(text: &str, bytes: usize) -> Result<Vec<u8>, &'static str> {
     crate::hex_decode(text).map_err(|_| "Invalid app key or signature encoding.")
 }
 
-fn signing_input(release: &AppRelease) -> Result<Vec<u8>, &'static str> {
+pub(super) fn signing_input(release: &AppRelease) -> Result<Vec<u8>, &'static str> {
     // A struct preserves the signed key order independently of JSON map ordering.
     #[derive(Serialize)]
     struct Body<'a> {

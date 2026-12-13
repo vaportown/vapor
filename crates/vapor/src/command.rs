@@ -367,6 +367,14 @@ where
     }
 }
 
+// spec[impl app.native.local]
+fn tui_apps_path(daemon: &str, personal: bool, data: Option<PathBuf>) -> Option<PathBuf> {
+    if !personal || daemon.trim_end_matches('/') != DEFAULT_DAEMON_URL {
+        return None;
+    }
+    data.map(|root| root.join("apps"))
+}
+
 fn parse_tui_args<I>(iter: I) -> Result<Command, String>
 where
     I: Iterator<Item = String>,
@@ -1513,7 +1521,13 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                 "rex: standalone".to_string()
             };
 
+            // Do not open this person's app library from a paired host or a session.
+            let personal = crate::client::require_person_context("Apps").is_ok()
+                && env::var_os("VAPOR_HOST_ID").is_none()
+                && env::var_os(crate::client::AUTH_TOKEN_ENV).is_none()
+                && env::var_os(crate::client::CLOUD_TOKEN_ENV).is_none();
             let config = TuiConfig {
+                local_apps: tui_apps_path(&daemon_label, personal, vapor_os::paths::data_dir()),
                 initial_snapshot,
                 override_graphics,
                 rex_summary,
@@ -3552,6 +3566,24 @@ mod tests {
 
     fn vec_s(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn only_the_personal_default_terminal_uses_the_local_apps_directory() {
+        let data = Some(PathBuf::from("fixture"));
+        assert_eq!(
+            tui_apps_path(DEFAULT_DAEMON_URL, true, data.clone()),
+            Some(Path::new("fixture").join("apps"))
+        );
+        assert_eq!(tui_apps_path(DEFAULT_DAEMON_URL, false, data.clone()), None);
+        assert_eq!(tui_apps_path(DEFAULT_DAEMON_URL, true, None), None);
+        for other in [
+            "unix:///other",
+            "https://example.org",
+            "http://127.0.0.1:1932",
+        ] {
+            assert_eq!(tui_apps_path(other, true, data.clone()), None);
+        }
     }
 
     #[test]

@@ -57,6 +57,8 @@ pub enum TuiAction {
 /// Complete state for the interactive Vapor TUI.
 #[derive(Debug, Clone)]
 pub struct TuiState {
+    pub(crate) apps_directory: Option<std::path::PathBuf>,
+    pub(crate) apps: Option<crate::local_apps::AppsPage>,
     pub snapshot: PoolSnapshot,
     pub(crate) keep_awake: Option<crate::keep_awake::Status>,
     pub(crate) keep_awake_request: Option<bool>,
@@ -206,6 +208,8 @@ impl TuiState {
         daemon_label: impl Into<String>,
     ) -> Self {
         Self {
+            apps_directory: None,
+            apps: None,
             snapshot,
             keep_awake: None,
             keep_awake_request: None,
@@ -434,7 +438,16 @@ impl TuiState {
 
     /// Only a visible Sessions surface may retain the local chapter projection.
     pub fn showing_sessions(&self) -> bool {
-        self.workspace == WorkspaceTab::Sessions && self.editor != InputMode::Composer
+        self.apps.is_none()
+            && self.workspace == WorkspaceTab::Sessions
+            && self.editor != InputMode::Composer
+    }
+
+    /// Opt into Apps with a host-supplied directory. Opening the page loads it.
+    #[must_use]
+    pub fn with_local_apps(mut self, directory: std::path::PathBuf) -> Self {
+        self.apps_directory = Some(directory);
+        self
     }
 
     /// Fetch visuals for the rows on screen, including compact detail.
@@ -968,6 +981,24 @@ impl TuiState {
             if open.key(key) {
                 self.workflows = None;
             }
+            return None;
+        }
+        if let Some(page) = &mut self.apps {
+            if key == KeyCode::Char('q') && modifiers.is_empty() && !page.editing() {
+                self.should_quit = true;
+            } else if page.key(key, modifiers) {
+                self.apps = None;
+            }
+            self.frame.borrow_mut().clear();
+            return None;
+        }
+        if self.editor == InputMode::Normal
+            && modifiers.is_empty()
+            && key == KeyCode::Char('6')
+            && let Some(directory) = &self.apps_directory
+        {
+            self.apps = Some(crate::local_apps::AppsPage::open(directory.clone()));
+            self.frame.borrow_mut().clear();
             return None;
         }
         if self.workspace == WorkspaceTab::Sessions

@@ -2259,6 +2259,31 @@
       "after": "\n\n## Replay a review with Field",
       "expect": []
     },
+    "apps.terminal-private": {
+      "path": "crates/vapor/src/command.rs",
+      "before": "let personal = crate::client::require_person_context(\"Apps\").is_ok()",
+      "after": "let personal = true",
+      "expect": ["apps.terminal"]
+    },
+    "apps.terminal-key": {
+      "path": "crates/vapor-tui/src/local_apps/view.rs",
+      "before": "(\"s Share\", Key::Char('s'))",
+      "after": "(\"g Share\", Key::Char('g'))",
+      "expect": ["apps.terminal"]
+    },
+    "apps.terminal-doc": {
+      "kind": "document",
+      "path": "docs/field-memory.md",
+      "before": "Your items and favorites stay on your device.",
+      "after": "Your items and favorites travel with your app.",
+      "expect": ["apps.terminal"]
+    },
+    "apps.terminal-control": {
+      "path": "crates/vapor-tui/src/local_apps/files.rs",
+      "before": "The person types a local JSON path.",
+      "after": "The person enters a local JSON path.",
+      "expect": []
+    },
     "field.app-digest": {
       "path": "crates/vapor/src/field_cli.rs",
       "before": "if app.release().digest != digest {",
