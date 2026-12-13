@@ -212,7 +212,9 @@
         {"path": "crates/vapor-store/src/field_memory/write.rs", "range": {"start": "if let Some(g) = &self.grant {", "end": "let row = self.db.query_cached("}}
       ],
       "targets": [
-        {"path": "docs/field-memory.md", "quote": "sets a maximum of"}
+        {"path": "docs/field-memory.md", "quote": "A grant allows"},
+        {"path": "docs/field-memory.md", "quote": "The local person grants one active pass", "context": "line"},
+        {"path": "docs/field-memory.md", "quote": "\"max_writes\":", "context": "line"}
       ],
       "review": "Check the grant validator and the per-pass write counter. Verify the zero-write case without editing anyone’s memory."
     },
@@ -350,54 +352,23 @@
     },
     "update.rollout": {
       "maxAgeDays": 180,
-      "statement": "A successful first background check retains its rollout seed in writable update state. Critical updates and installs below the supported minimum skip the staged wait.",
+      "statement": "A successful first background check retains its rollout seed in writable update state. The same seed selects the same bucket and stays out of the request. Critical updates and installs below the supported minimum skip the staged wait.",
       "sources": [
-        {
-          "path": "crates/vapor-update/src/lib.rs",
-          "range": {
-            "start": "pub fn rollout_bucket(&self) -> u8 {",
-            "end": "check::rollout_bucket(&seed)"
-          }
-        },
-        {
-          "path": "crates/vapor-update/src/check.rs",
-          "range": {
-            "start": "pub fn decide(installed: &Version, answer: &CheckResponse, bucket: u8) -> Decision {",
-            "end": "manifest_url: latest.manifest_url.clone(),"
-          }
-        },
-        {
-          "path": "crates/vapor-update/src/lib.rs",
-          "range": {
-            "start": "let result = updater.check(ctx.settings.channel);",
-            "end": "let mut out = Background {"
-          }
-        },
-        {
-          "path": "crates/vapor-update/src/lib.rs",
-          "line": "let _ = state.save(&ctx.state_dir);"
-        },
-        {
-          "path": "crates/vapor-update/src/state.rs",
-          "range": {
-            "start": "/// 32 random bytes, hex, that place this install in a rollout bucket. Never sent.",
-            "end": "pub rollout_seed: Option<String>,"
-          }
-        }
+        {"path": "crates/vapor-update/src/lib.rs", "range": {"start": "pub fn rollout_bucket(&self) -> u8 {", "end": "check::rollout_bucket(&seed)"}},
+        {"path": "crates/vapor-update/src/check.rs", "range": {"start": "pub fn decide(installed: &Version, answer: &CheckResponse, bucket: u8) -> Decision {", "end": "manifest_url: latest.manifest_url.clone(),"}},
+        {"path": "crates/vapor-update/src/lib.rs", "range": {"start": "let result = updater.check(ctx.settings.channel);", "end": "let mut out = Background {"}},
+        {"path": "crates/vapor-update/src/lib.rs", "line": "let _ = state.save(&ctx.state_dir);"},
+        {"path": "crates/vapor-update/src/state.rs", "range": {"start": "/// 32 random bytes, hex, that place this install in a rollout bucket. Never sent.", "end": "pub rollout_seed: Option<String>,"}},
+        {"path": "crates/vapor-update/src/check.rs", "range": {"start": "pub fn rollout_bucket(seed: &[u8]) -> u8 {", "end": "hasher.finalize()[0] % 100"}},
+        {"path": "crates/vapor-update/src/check.rs", "range": {"start": "pub fn check_url(base: &str, q: &Query<'_>) -> String {", "end": "q.install"}},
+        {"path": "crates/vapor-update/src/lib.rs", "range": {"start": "pub fn check(&self, channel: Channel) -> Result<Checked, UpdateError> {", "end": "let answer = self.fetch.get(&url, CHECK_LIMIT).and_then(|body| {"}}
       ],
       "targets": [
-        {
-          "path": "README.md",
-          "quote": "For staged releases, Vapor stores",
-          "context": "line"
-        },
-        {
-          "path": "crates/vapor-update/src/lib.rs",
-          "quote": "This install's rollout bucket, from a random",
-          "context": "line"
-        }
+        {"path": "README.md", "quote": "For staged releases, Vapor stores", "context": "line"},
+        {"path": "crates/vapor-update/src/lib.rs", "quote": "This install's rollout bucket, from a random", "context": "line"},
+        {"path": "crates/vapor-update/src/lib.rs", "quote": "state. The seed", "context": "line"}
       ],
-      "review": "Start with an empty update state. Run two background checks on a zero-percent release and compare the stored seeds. Test the rollout boundary, a critical update, an unsupported release, and a withdrawn install. The query must omit the seed."
+      "review": "Start with an empty update state. Run two background checks on a zero-percent release and compare the stored seeds. Check the rollout hash against the fixed seed examples and inspect the request URL for the seed. Test the rollout boundary, a critical update, an unsupported release, and a withdrawn install."
     },
     "update.rollback": {
       "maxAgeDays": 180,
@@ -693,14 +664,18 @@
       "targets": [
         {"path": "README.md", "quote": "`vapor dispatch [--project", "context": "line"},
         {"path": "docs/programmable-routing.md", "quote": "| `provider` |", "context": "line"},
-        {"path": "docs/programmable-routing.md", "quote": "For `route_dispatch`, the request", "context": "line"},
+        {"path": "docs/programmable-routing.md", "quote": "The [`route_dispatch` request]", "context": "line"},
         {"path": "docs/programmable-routing.md", "quote": "{\"window_label\":", "context": "line"},
         {"path": "docs/programmable-routing.md", "quote": "vapor dispatch --project my-app", "context": "line"},
         {"path": "README.md", "quote": "set_provider = "},
         {"path": "docs/programmable-routing.md", "quote": "set_provider = "},
         {"path": "docs/programmable-routing.md", "quote": "A rule can set `set_project`", "context": "line"},
         {"path": "README.md", "quote": "default_provider = ", "context": "line"},
-        {"path": "docs/programmable-routing.md", "quote": "default_provider = ", "context": "line"}
+        {"path": "docs/programmable-routing.md", "quote": "default_provider = ", "context": "line"},
+        {"path": "docs/programmable-routing.md", "quote": "A `route_dispatch` hook can change", "context": "line"},
+        {"path": "docs/programmable-routing.md", "quote": "look for `\"route_dispatch_plugin\"", "context": "line"},
+        {"path": "docs/programmable-routing.md", "quote": "| Prompt | Client flag | First client | Rex window | Why |"},
+        {"path": "docs/programmable-routing.md", "quote": "| Prompt | Client flag | First client | Rex window |\n"}
       ],
       "terms": ["`--provider` selects", "`set_provider`", "`route_dispatch` hook"],
       "review": "Run the dispatch hook test with and without the provider flag. Compare the request, the launch, and the selected window. Check model admission and the first lease separately from later switches."
@@ -738,10 +713,15 @@
         {"path": "docs/programmable-routing.md", "quote": "set_window = "},
         {"path": "README.md", "quote": "max_panes_per_window = ", "context": "line"},
         {"path": "docs/programmable-routing.md", "quote": "max_panes_per_window = 4", "context": "line"},
-        {"path": "docs/programmable-routing.md", "quote": "Other fields are `project`", "context": "line"},
+        {"path": "docs/programmable-routing.md", "quote": "A hook can also supply", "context": "line"},
         {"path": "docs/programmable-routing.md", "quote": "| `prompt_contains` |", "context": "line"},
         {"path": "docs/programmable-routing.md", "quote": "release = [", "context": "line"},
-        {"path": "docs/programmable-routing.md", "quote": "A rule can set `set_project`", "context": "line"}
+        {"path": "docs/programmable-routing.md", "quote": "A rule can set `set_project`", "context": "line"},
+        {"path": "docs/programmable-routing.md", "quote": "Vapor checks rules in file order", "context": "line"},
+        {"path": "docs/programmable-routing.md", "quote": "| `project` |", "context": "line"},
+        {"path": "docs/programmable-routing.md", "quote": "| `cwd_prefix` |", "context": "line"},
+        {"path": "docs/programmable-routing.md", "quote": "| Prompt | Client flag | First client | Rex window | Why |"},
+        {"path": "docs/programmable-routing.md", "quote": "| Prompt | Client flag | First client | Rex window |\n"}
       ],
       "terms": ["`max_panes_per_window`", "2×2 grid", "reusable pane"],
       "review": "Run the seeded dispatch tests and grid, window, and pane reuse cases. Check the configured limit, Rex exit confirmation, and bucket name against the examples."
@@ -874,7 +854,7 @@
         {"path": "crates/vapor-search/examples/cumulus_field.rs", "range": {"start": "let moved = guide.citations(\"Falcon\")[0].clone();", "end": "assert_eq!(first.fingerprint, moved.fingerprint);"}},
         {"path": "crates/vapor-search/examples/cumulus_field.rs", "range": {"start": "fs::write(&source, DEFAULTS.replace(\"60\", \"90\")).unwrap();", "end": "field(&guide, false);"}},
         {"path": "crates/vapor-search/examples/cumulus_field.rs", "range": {"start": "let mut expired = reviews.clone();", "end": "assert!(!unreviewed.current());"}},
-        {"path": "scripts/test-cumulus-field.sh", "range": {"start": "collect_chunks() {", "end": "$a.key == $b.key and $a.text == $b.text)"}}
+        {"path": "scripts/test-cumulus-field.sh", "range": {"start": "collect_chunks() {", "end": "' moved.json changed.json > /dev/null"}}
       ],
       "targets": [
         {"path": "docs/field-memory.md", "quote": "To cite a passage as reviewed"},
@@ -915,12 +895,16 @@
       ],
       "targets": [
         {"path": "docs/field-memory.md", "quote": "The host maps the guide claim"},
-        {"path": "docs/field-memory.md", "quote": "the person supplies an exact purpose"},
-        {"path": "docs/field-memory.md", "quote": "\"records\": ["},
-        {"path": "docs/field-memory.md", "quote": "Use `vapor field memory search --stdin`"},
+        {"path": "docs/field-memory.md", "quote": "The purpose must match"},
+        {"path": "docs/field-memory.md", "quote": "\"records\":["},
+        {"path": "docs/field-memory.md", "quote": "vapor field memory search --stdin"},
         {"path": "docs/field-memory.md", "quote": "\"pins\": ["},
-        {"path": "docs/field-memory.md", "quote": "`text` matches a literal case-insensitive substring"},
-        {"path": "crates/vapor/src/guide.md", "quote": "Use `vapor field memory search --stdin`"}
+        {"path": "docs/field-memory.md", "quote": "`text` matches a literal substring"},
+        {"path": "crates/vapor/src/guide.md", "quote": "Use `vapor field memory search --stdin`"},
+        {"path": "docs/field-memory.md", "quote": "You can give the host", "context": "line"},
+        {"path": "docs/field-memory.md", "quote": "Expect one row for `claim/", "context": "line"},
+        {"path": "docs/field-memory.md", "quote": "\"links_to\": {", "context": "line"},
+        {"path": "docs/field-memory.md", "quote": "Supply the exact revisions", "context": "line"}
       ],
       "review": "Compare the guide and command with the pin limit, offsets, literal text, direct links, and historical filters. Follow an empty page to the next match. Run the in-memory replay. Check the exact revision, witness count, and denial for a different purpose, a protected source, an expired disclosure, or a revoked grant. Keep private results out of the guide index."
     },
@@ -946,12 +930,13 @@
       "targets": [
         {"path": "README.md", "quote": "| `vapor claude` ·", "context": "line"},
         {"path": "docs/programmable-routing.md", "quote": "Run `vapor pool status`", "context": "line"},
-        {"path": "docs/programmable-routing.md", "quote": "The suggestion prefers an eligible harness", "context": "line"},
+        {"path": "docs/programmable-routing.md", "quote": "Vapor considers the suggestion", "context": "line"},
         {"path": "README.md", "quote": "two Claude Code subscriptions", "context": "line"},
         {"path": "README.md", "quote": "Suppose both harnesses", "context": "line"},
         {"path": "README.md", "quote": "Vapor looks for another eligible", "context": "line"},
         {"path": "README.md", "quote": "`vapor harness import` finds local", "context": "line"},
-        {"path": "README.md", "quote": "Extra arguments go to the client", "context": "line"}
+        {"path": "README.md", "quote": "Extra arguments go to the client", "context": "line"},
+        {"path": "docs/programmable-routing.md", "quote": "Starting `vapor claude`", "context": "line"}
       ],
       "review": "Try two eligible Claude harnesses in both orders. Compare the default with spread below and at the 90% mark. Check reset timing, active sessions, and an unavailable reading. Verify a hook cannot select a held harness or change the initial provider.",
       "terms": ["most headroom", "most 5-hour", "VAPOR_DRAIN_STRATEGY", "time until reset"]
@@ -1028,7 +1013,8 @@
         {"path": ".github/workflows/release-build.yml", "line": "python3 scripts/test-release-archive.py \"$TARGET\""}
       ],
       "targets": [
-        {"path": "docs/mission-delivery.md", "quote": "Runtime and plugin host (MiB)"}
+        {"path": "docs/mission-delivery.md", "quote": "Runtime and plugin host (MiB)"},
+        {"path": "docs/mission-delivery.md", "quote": ".releaseTargets | to_entries[]", "context": "line"}
       ],
       "terms": ["runtime has a", "native executables together", "MiB limit"],
       "review": "Compare every table row with releaseTargets and the separate Trail limit. Trace both archive test modes. Use hard links for the command names and a distinct host. Test each cap exactly and one byte over. Preserve measurements for named releases."

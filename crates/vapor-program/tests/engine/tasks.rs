@@ -62,8 +62,12 @@ fn t01_count_entries() {
 
 #[test]
 fn t02_notify_on_a_session_end() {
-    scenario(
-        include_str!("../programs/tasks/t02_notify_on_end.js"),
+    check_exit_notifications(include_str!("../programs/tasks/t02_notify_on_end.js"));
+}
+
+fn check_exit_notifications(source: &str) {
+    let state = scenario(
+        source,
         &[
             (
                 entry("session.started", "session/a", 1, json!({})),
@@ -79,6 +83,7 @@ fn t02_notify_on_a_session_end() {
             ),
         ],
     );
+    assert_eq!(state, json!({}));
 }
 
 #[test]
@@ -442,13 +447,31 @@ fn t12_dependency_scheduler_with_cap_skips_and_cycles() {
     );
 }
 
+fn documented_example(heading: &str) -> String {
+    let doc = include_str!("../../../../docs/programs.md").replace("\r\n", "\n");
+    let section = doc
+        .split_once(&format!("### {heading}\n"))
+        .unwrap_or_else(|| panic!("missing example: {heading}"))
+        .1
+        .split("\n#")
+        .next()
+        .unwrap();
+    let (_, body) = section.split_once("```js\n").expect("JavaScript example");
+    body.split_once("\n```")
+        .expect("end of example")
+        .0
+        .to_owned()
+}
+
+#[test]
+fn the_documented_exit_status_example_runs_as_written() {
+    check_exit_notifications(&documented_example("Report the exit status"));
+}
+
 #[test]
 fn the_documented_example_runs_as_written() {
-    let doc = include_str!("../../../../docs/programs.md");
-    let start = doc.find("```js\n").unwrap() + "```js\n".len();
-    let source = &doc[start..start + doc[start..].find("```").unwrap()];
-    scenario(
-        source,
+    let state = scenario(
+        &documented_example("Count completed sessions"),
         &[
             (
                 entry("session.started", "session/a", 1, json!({})),
@@ -458,6 +481,11 @@ fn the_documented_example_runs_as_written() {
                 entry("session.ended", "session/a", 2, json!({"exit_code": 0})),
                 json!([notify("Sessions ended so far: 1.")]),
             ),
+            (
+                entry("session.ended", "session/b", 3, json!({"exit_code": 2})),
+                json!([notify("Sessions ended so far: 2.")]),
+            ),
         ],
     );
+    assert_eq!(state, json!({"ended": 2}));
 }

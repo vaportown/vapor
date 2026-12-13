@@ -25,8 +25,8 @@
     "architecture.alt": {
       "kind": "document",
       "path": "README.md",
-      "before": "local CLI sign-in folders, and plugins.",
-      "after": "remote installations.",
+      "before": "which selects a harness and consults plugins.",
+      "after": "which selects a harness without plugins.",
       "expect": ["development.diagram"]
     },
     "architecture.dark": {
@@ -342,8 +342,8 @@
     "field.zero-guide": {
       "kind": "document",
       "path": "docs/field-memory.md",
-      "before": "Set zero for a read-only pass",
-      "after": "Set one for a read-only pass",
+      "before": "Set `max_writes` to zero for read-only access",
+      "after": "Set `max_writes` to one for read-only access",
       "expect": ["field.grants"]
     },
     "field.grant-guide": {
@@ -632,6 +632,76 @@
       "expect": [
         "update.rollout"
       ]
+    },
+    "update.bucket-tag": {
+      "path": "crates/vapor-update/src/check.rs",
+      "before": "hasher.update(b\"rollout\");",
+      "after": "hasher.update(b\"rollout-v2\");",
+      "expect": ["update.rollout"],
+      "expectBroken": []
+    },
+    "update.bucket-byte": {
+      "path": "crates/vapor-update/src/check.rs",
+      "before": "hasher.finalize()[0] % 100",
+      "after": "hasher.finalize()[1] % 100",
+      "expect": ["update.rollout"],
+      "expectBroken": ["update.rollout"]
+    },
+    "update.bucket-control": {
+      "path": "crates/vapor-update/src/check.rs",
+      "before": "/// What to do after a check.",
+      "after": "/// The result of an update check.",
+      "expect": [],
+      "expectBroken": []
+    },
+    "update.query-format": {
+      "path": "crates/vapor-update/src/check.rs",
+      "before": "&arch={}&install={}",
+      "after": "&arch={}&install={}&seed=sample",
+      "expect": ["update.rollout"],
+      "expectBroken": []
+    },
+    "update.query-install": {
+      "path": "crates/vapor-update/src/check.rs",
+      "before": "        q.install\n",
+      "after": "        q.arch\n",
+      "expect": ["update.rollout"],
+      "expectBroken": ["update.rollout"]
+    },
+    "update.query-fetch": {
+      "path": "crates/vapor-update/src/lib.rs",
+      "before": "let answer = self.fetch.get(&url, CHECK_LIMIT).and_then(|body| {",
+      "after": "let answer = self.fetch.get(&format!(\"{url}&seed=sample\"), CHECK_LIMIT).and_then(|body| {",
+      "expect": ["update.rollout"],
+      "expectBroken": ["update.rollout"]
+    },
+    "update.query-control": {
+      "path": "crates/vapor-update/src/lib.rs",
+      "before": "update check answer: {e}",
+      "after": "update check response: {e}",
+      "expect": [],
+      "expectBroken": []
+    },
+    "update.bucket-copy": {
+      "path": "crates/vapor-update/src/lib.rs",
+      "kind": "document",
+      "before": "`rollout_seed` kept in the update",
+      "after": "`rollout_seed` replaced on each update",
+      "expect": ["update.rollout"]
+    },
+    "update.seed-private": {
+      "path": "crates/vapor-update/src/lib.rs",
+      "kind": "document",
+      "before": "never leaves the machine and is separate from telemetry.",
+      "after": "is sent with every check.",
+      "expect": ["update.rollout"]
+    },
+    "update.bucket-copy-control": {
+      "path": "crates/vapor-update/src/lib.rs",
+      "kind": "document",
+      "before": "/// The installed release: the one",
+      "after": "/// The installed version: the one",
+      "expect": []
     },
     "update.rollout": {
       "path": "crates/vapor-update/src/check.rs",
@@ -1845,8 +1915,8 @@
     "field.incomplete-lineage": {
       "kind": "document",
       "path": "docs/field-memory.md",
-      "before": "including every source revision",
-      "after": "excluding every source revision",
+      "before": "include every revision and original quote it reaches",
+      "after": "include only the most recent revision",
       "expect": ["field.search"]
     },
     "field.guide-protection": {
@@ -1859,15 +1929,15 @@
     "field.guide-filter": {
       "kind": "document",
       "path": "docs/field-memory.md",
-      "before": "selects claims with a direct edge",
-      "after": "selects claims with an indirect edge",
+      "before": "Only the claim has a direct supporting link",
+      "after": "Only the claim has an indirect supporting link",
       "expect": ["field.search"]
     },
     "field.guide-unpinned": {
       "kind": "document",
       "path": "docs/field-memory.md",
-      "before": "\"claim/setup#r2\"",
-      "after": "\"claim/setup\"",
+      "before": "\"pins\": [\"observation/linux-check#r1\",\"claim/first-exercise#r1\"]",
+      "after": "\"pins\": [\"observation/linux-check#r1\",\"claim/first-exercise\"]",
       "expect": ["field.search"]
     },
     "field.guide-offset": {
@@ -2174,8 +2244,8 @@
     "pool.hook-doc": {
       "kind": "document",
       "path": "docs/programmable-routing.md",
-      "before": "at most **1000 ms**",
-      "after": "at most **2000 ms**",
+      "before": "at most **1,000 ms**",
+      "after": "at most **2,000 ms**",
       "expect": ["pool.ranking"]
     },
     "pool.section-title": {
@@ -2391,22 +2461,22 @@
     "docs.dispatch-cap": {
       "kind": "document",
       "path": "docs/programmable-routing.md",
-      "before": "defaults to four panes",
-      "after": "defaults to eight panes",
+      "before": "default limit of four",
+      "after": "default limit of eight",
       "expect": ["dispatch.placement"]
     },
     "docs.dispatch-reuse": {
       "kind": "document",
       "path": "docs/programmable-routing.md",
-      "before": "after Rex confirms that the process exited",
-      "after": "before Rex confirms that the process exited",
+      "before": "once Rex confirms its process has exited",
+      "after": "before Rex confirms its process has exited",
       "expect": ["dispatch.placement"]
     },
     "docs.dispatch-label": {
       "kind": "document",
       "path": "docs/programmable-routing.md",
-      "before": "pane labels are capped at 28 characters",
-      "after": "pane labels are capped at 40 characters",
+      "before": "limits pane labels to 28 characters",
+      "after": "limits pane labels to 40 characters",
       "expect": ["dispatch.placement", "dispatch.provider"]
     },
     "docs.replay-walk": {
@@ -2475,8 +2545,8 @@
     "docs.control-navigation": {
       "kind": "document",
       "path": "README.md",
-      "before": "Run actions when events are recorded",
-      "after": "Run actions when an event arrives",
+      "before": "Act on a reply",
+      "after": "Respond to a reply",
       "expect": []
     },
     "docs.control-forge": {
@@ -3726,6 +3796,118 @@
       "before": "watches checks from a Vapor session",
       "after": "queues a merge from a Vapor session",
       "expect": ["land.watch", "land.forges"]
+    },
+    "dispatch.table-rule": {
+      "kind": "document",
+      "path": "docs/programmable-routing.md",
+      "before": "| Review the migration | Omitted | Codex | `database` |",
+      "after": "| Review the migration | Omitted | Another client | `database` |",
+      "expect": ["dispatch.placement", "dispatch.provider"]
+    },
+    "dispatch.table-hook": {
+      "kind": "document",
+      "path": "docs/programmable-routing.md",
+      "before": "| Review the migration | Omitted | Antigravity | `release` |",
+      "after": "| Review the migration | Omitted | Another client | `release` |",
+      "expect": ["dispatch.placement", "dispatch.provider"]
+    },
+    "dispatch.table-flag": {
+      "kind": "document",
+      "path": "docs/programmable-routing.md",
+      "before": "| Review the migration | `--provider claude` | Claude Code | `database` |",
+      "after": "| Review the migration | `--provider claude` | Another client | `database` |",
+      "expect": ["dispatch.placement", "dispatch.provider"]
+    },
+    "dispatch.table-pinned": {
+      "kind": "document",
+      "path": "docs/programmable-routing.md",
+      "before": "| Review the migration | `--provider claude` | Claude Code | `release` |",
+      "after": "| Review the migration | `--provider claude` | Another client | `release` |",
+      "expect": ["dispatch.placement", "dispatch.provider"]
+    },
+    "field.search-size": {
+      "kind": "document",
+      "path": "docs/field-memory.md",
+      "before": "up to 16 pins",
+      "after": "up to 32 pins",
+      "expect": ["field.search"]
+    },
+    "field.search-batch": {
+      "kind": "document",
+      "path": "docs/field-memory.md",
+      "before": "two positions per page",
+      "after": "two matches per page",
+      "expect": ["field.search"]
+    },
+    "field.search-type": {
+      "kind": "document",
+      "path": "docs/field-memory.md",
+      "before": "\"relation\":\"supports\"",
+      "after": "\"relation\":\"challenges\"",
+      "expect": ["field.search"]
+    },
+    "field.search-empty": {
+      "kind": "document",
+      "path": "docs/field-memory.md",
+      "before": "even if this page was empty",
+      "after": "unless this page was empty",
+      "expect": ["field.search"]
+    },
+    "dispatch.rule-order": {
+      "kind": "document",
+      "path": "docs/programmable-routing.md",
+      "before": "stops at the first one whose conditions all match",
+      "after": "stops at the last match",
+      "expect": ["dispatch.placement"]
+    },
+    "dispatch.example-heading": {
+      "kind": "document",
+      "path": "docs/programmable-routing.md",
+      "before": "### Move the review to a release window",
+      "after": "### Delegate the review",
+      "expect": []
+    },
+    "archive.jq": {
+      "kind": "document",
+      "path": "docs/mission-delivery.md",
+      "before": ".value.imageMiB, .value.executablesMiB",
+      "after": ".value.executablesMiB, .value.imageMiB",
+      "expect": ["release.archive"]
+    },
+    "archive.trail-size": {
+      "kind": "document",
+      "path": "docs/mission-delivery.md",
+      "before": "Trail's separate 6 MiB limit",
+      "after": "Trail's separate 12 MiB limit",
+      "expect": ["release.archive"]
+    },
+    "field.control-citations": {
+      "path": "scripts/test-cumulus-field.sh",
+      "before": "($before | length) == ($after | length)",
+      "after": "($before | length) >= ($after | length)",
+      "expect": ["field.replay"],
+      "expectBroken": []
+    },
+    "field.control-coverage": {
+      "path": "scripts/test-cumulus-field.sh",
+      "before": "| unique | length) < 3 then",
+      "after": "| unique | length) < 1 then",
+      "expect": ["field.replay"],
+      "expectBroken": []
+    },
+    "field.control-anchor": {
+      "path": "scripts/test-cumulus-field.sh",
+      "before": "' moved.json changed.json > /dev/null",
+      "after": "' moved.json moved.json > /dev/null",
+      "expect": ["field.replay"],
+      "expectBroken": ["field.replay"]
+    },
+    "field.control-logging": {
+      "path": "scripts/test-cumulus-field.sh",
+      "before": "Verified Field citations, reusable text keys",
+      "after": "Verified citation offsets, reusable text keys",
+      "expect": [],
+      "expectBroken": []
     }
   }
 }

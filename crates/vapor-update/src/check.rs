@@ -278,8 +278,13 @@ mod tests {
 
     #[test]
     fn the_rollout_bucket_is_stable_and_in_range() {
-        let salt = [7u8; 32];
-        assert_eq!(rollout_bucket(&salt), rollout_bucket(&salt));
+        // Independent SHA-256 vectors pin each seed's bucket across releases.
+        let ascending: [u8; 32] = std::array::from_fn(|i| i as u8);
+        assert_eq!(rollout_bucket(&[0; 32]), 0);
+        assert_eq!(rollout_bucket(&[7; 32]), 34);
+        assert_eq!(rollout_bucket(&[42; 32]), 31);
+        assert_eq!(rollout_bucket(&ascending), 54);
+        assert!((0..=255u8).all(|s| rollout_bucket(&[s; 32]) < 100));
         assert!((0..=255u8).all(|s| rollout_bucket(&[s]) < 100));
     }
 }

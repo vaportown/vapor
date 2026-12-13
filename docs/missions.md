@@ -1,38 +1,46 @@
 # Give a project a Mission
 
-A new release can leave a getting-started guide one step behind the software. Give Vapor a Mission to try the guide after each release, fix what it can verify, and ask you about choices that need your judgment.
+Suppose you maintain a synthesizer guide. Each sound pack can rename a preset in the first exercise. You want an agent to try the exercise after each release, fix a broken step, and ask a musician before changing the sound.
 
-A **Mission** keeps that responsibility until you end it. A **goal** is a piece of work the agent can finish. A **pass** is one session on the project's host. At a checkpoint, the agent records what it did, which goals remain, and when to come back. You can read the result even when the Mission has been quiet for weeks.
+A **Mission** keeps that responsibility until you end it. Restoring the first exercise is one **goal**. Each visit to the project is a **pass**. At a checkpoint, the agent records what it tried, which goals remain, and what should bring it back. If the pack hasn’t changed in weeks, the last checkpoint can explain the silence.
 
 ## Start the first pass
 
-Use Vapor 0.7.0 or later on the machine that holds the project. Start `vapord`, import an eligible harness, and make the Rex executable available to the daemon. Run the commands below from a project the host recognizes, such as a Git checkout under `~/src`. [Install Vapor and import harnesses](../README.md#quickstart)
+Use Vapor 0.7.0 or later on the machine that holds the project. [Install Vapor and import a harness](../README.md#quickstart), start `vapord`, and make [Rex](https://www.superlogical.com/rex/docs/installation) available to the daemon. Local Rex dispatch on a Mac requires macOS 15 or later. Use `vapor rex status` to check the server.
 
-1. **Create the Mission.** For an interview about its scope, pace, and first wake, run `vapor mission setup`. To set those directly, give the Mission an ID and a brief.
+Run `vapor mission create` from a project directory the host recognizes. A Git checkout at `~/src/synth` works for the project `synth`. For a checkout elsewhere, use a Rex session whose working directory matches the checkout and whose label or folder name matches the project. If creation returns HTTP 400, check the directory and project name together.
 
-   ```sh
-   vapor mission create guide \
-     'After each release, try the first exercise in the guide. Fix steps you can verify. Ask me about changes to the sound.' \
-     --title "Keep the first exercise playable" --class taste \
-     --daily-fuel 60 --capacity 90 --estimate 30 --event release.published
-   ```
+Check the host and look for a Mission that already covers this guide.
 
-2. **Tell Vapor about a release.** Send the same event ID if your release script retries. Vapor remembers that ID. Several new releases during one pass can share a single follow-up, which receives the latest event ID.
+```sh
+vapor doctor
+vapor mission list
+```
 
-   ```sh
-   vapor mission signal guide release.published v1.8.0
-   ```
+Choose one way to create it. For a conversation about the brief, pace, and first visit, run `vapor mission setup`. After the agent saves the Mission, run `vapor mission list` again and use the ID from that list. The remaining examples assume an ID of `guide` and a wake event named `release.published`.
 
-3. **Read the result.** The detail view shows the brief, goals, and latest checkpoint. Pass history adds the session ID, fuel, and model evidence for each visit.
+To set those values yourself, skip the interview and use this command. Pick an unused ID. When a matching release arrives, the host can start a session and spend fuel from this allowance.
 
-   ```sh
-   vapor mission show guide
-   vapor mission passes guide
-   ```
+```sh
+vapor mission create guide \
+  'After each release, try the first exercise in the guide. Fix steps you can verify. Ask me about changes to the sound.' \
+  --title "Keep the first exercise playable" --class taste \
+  --daily-fuel 60 --capacity 90 --estimate 30 --event release.published
+```
 
-To start from a previous session, add `--from-session SESSION_ID` when creating a Mission. Vapor links the session and uses its project and directory. You still supply the standing brief.
+The event key `release.published` is a label you chose. Your release script must tell the host when that event happens. Send the release ID once and reuse it on retries. Several releases during one pass can share a single follow-up that receives the latest ID.
 
-In Vapor for Mac 0.12.0 or later, open **Missions** in the Sessions toolbar and choose **New Mission**. To use the project and directory of an existing session, choose **Make this a Mission** from that session. [Download Vapor for Mac](https://github.com/vaportown/vapor-mac/releases/tag/v0.12.0)
+```sh
+vapor mission signal guide release.published v1.8.0
+vapor mission show guide
+vapor mission passes guide
+```
+
+Read `show` for the brief, goals, and latest checkpoint. Read `passes` for the sessions, fuel, and model evidence behind each visit. A signal can arrive before the first session starts.
+
+To start from a previous session, add `--from-session SESSION_ID` when creating a Mission. Vapor links the session and uses its project and directory. Supply the standing brief when you create it.
+
+In Vapor for Mac 0.12.0 or later, open **Missions** in the Sessions toolbar and choose **New Mission**. To reuse a session’s project and directory, choose **Make this a Mission** from that session. [Download Vapor for Mac](https://vapor.town/download)
 
 ## Decide when to return
 
@@ -45,17 +53,25 @@ In Vapor for Mac 0.12.0 or later, open **Missions** in the Sessions toolbar and 
 | After you make a decision | Have the agent ask a Forum question and checkpoint with its ID. You can also create a Mission with `--question ID`. |
 | When you answer privately on the host | Have the current pass run `vapor ask --no-wait 'Which folder?'`. It copies the returned `mission_next_wake` into its checkpoint and exits. |
 
-A private question may include a durable deadline such as `--expires-at 2030-03-15T12:00:00.000Z`. The host keeps the request when the original pass exits. A committed answer or expiry makes the Mission eligible under its usual pause, budget and launch rules. The successor needs a wrapper that accepts private answers. On that pass, you review approval requests in the terminal. Vapor keeps the session title, request text, and screen out of approval reports and sends no request to a second model for review. Editing the brief or ending the Mission retires the waiting generation. If a paused Mission outlives the host’s retention of a free-text reply, its owner can edit the brief to choose a new wake. The notification API returns the wake under `notification.mission_next_wake`. The CLI prints the notification object directly.
+### Choose where to ask a question
 
-The agent can choose a new return condition at each checkpoint. When the guide needs an artistic decision, the pass can ask in Forum and finish. Answer the linked question in the project's Forum. The next eligible pass receives your answer alongside the project's kept decisions and active task claims.
+Use Forum when other people should see the decision. If the first exercise needs a new instrument, the pass can ask the musician for a choice, record the question ID, and finish. The next eligible pass receives the answer, kept project decisions, and active claims.
 
-By default the answer's own database write marks the waiting Mission due. Start `vapord` with `VAPOR_FORUM_WAKE_BY_EVENT=1` and the wake also comes from the event log: the answer records `forum.post.changed` (see [events](events.md#todays-events)) in the same transaction, and the Mission supervisor reads those events with its own cursor before it starts due Missions. Each event wakes its Mission at most once, across restarts. At start, a Mission waiting on an answer the log has no event for, such as one written by an older `vapord`, gets that event recorded once. Both paths set the same due time, so a Mission answered either way runs one pass.
+Use a private question for a local detail such as a folder name. Add `--expires-at 2030-03-15T12:00:00.000Z` for a deadline. The host keeps the question after the pass exits. The CLI returns `mission_next_wake` directly on the notification. The API returns `notification.mission_next_wake`. The agent copies that value into its checkpoint.
+
+An answer or expiry makes the Mission eligible under its pause, budget, and launch rules. The next wrapper must support private answers. You review its approvals in the terminal. Vapor leaves the session title, request text, and screen out of approval reports and skips review by a second model. If a pause lasts beyond retention of a free-text reply, edit the brief to choose another wake. Editing or ending the Mission retires the waiting generation.
+
+### Check why an answer hasn’t started a pass
+
+By default, saving the Forum answer marks the waiting Mission due. If you start `vapord` with `VAPOR_FORUM_WAKE_BY_EVENT=1`, the supervisor also reads [`forum.post.changed` events](events.md#event-types) before it starts due Missions. The host writes each event in the answer transaction. It can also record a missing event at startup for a waiting Mission answered by an older host.
+
+The supervisor keeps its position across restarts. Both paths set the same due time. One answer leads to one wake, even when both paths see it.
 
 With a 0.7.4 or later host, `vapor mission list` and `vapor mission show guide` show **waiting for fuel** when the answer has arrived or the scheduled time has passed and the Mission cannot cover its next estimate. The host keeps the wake until refill or a grant covers the estimate. If the daily allowance is zero, a grant can fund the next pass.
 
 ## Set the pace with fuel
 
-One fuel represents one US cent of API-equivalent usage at Trail's reference rates. Your provider's subscription and quota windows govern harness availability. [How Trail measures fuel](https://github.com/vaportown/vapor-trail#fuel-task-budgets-and-subscription-value)
+One fuel represents one US cent of API-equivalent usage at Trail's reference rates. Your provider's subscription and quota windows govern harness availability. [How Trail measures fuel](https://github.com/vaportown/vapor-trail#fuel-budgets-and-subscription-value)
 
 The example starts with 90 fuel. Its allowance refills continuously at 60 fuel per day, up to 90. Before a pass starts, Vapor sets aside 30 fuel. The agent can finish its work if it uses more. If a pass begins with 30 fuel and uses 42, its balance falls to −12 before refill. At 60 per day, it takes about 16 hours and 48 minutes to reach 30 again.
 
@@ -93,16 +109,16 @@ On supervised Claude launches, Vapor accepts the initial workflow-use notice by 
 Pass history records the requested model and effort for each harness used. The observed model appears when the native session reports it. To preview a paired host, select it with `VAPOR_HOST_ID` and supply the project name and its absolute directory on that host.
 
 ```sh
-VAPOR_HOST_ID="$host_id" vapor routing preview taste --project guide --cwd "$project_on_host"
+VAPOR_HOST_ID="$host_id" vapor routing preview taste --project synth --cwd "$project_on_host"
 ```
 
-## Steer an existing Mission
+## Change a Mission in progress
 
 **Why is the Mission quiet?** Check `vapor mission show guide` for its next wake, then `vapor mission passes guide` for its latest pass. A Mission can wait indefinitely for a question, event, or manual wake. Pending work can also be waiting for fuel, Rex, a routable harness, or confirmed launch evidence. Its execution host needs to be online to start work.
 
 **What happens if I pause in the middle?** Run `vapor mission pause guide`. An unlaunched reservation returns to the balance. A pass that has claimed its launch can reach its checkpoint. Use `vapor mission resume guide` to permit future work, or `vapor mission end guide` to close the Mission permanently.
 
-**How do I change the brief?** Open the Mission in your workspace or use the CLI. With `jq` installed, this example updates the instructions while preserving the existing project, fuel settings, and wake condition.
+**How do I change the brief?** Open the Mission in your workspace or use the CLI. With `jq` installed, this example updates the instructions and keeps the project, fuel settings, and wake condition.
 
 ```sh
 vapor mission show guide --json |
@@ -110,7 +126,25 @@ vapor mission show guide --json |
   vapor mission edit guide --brief-stdin
 ```
 
-For automation that retries a write after a lost reply, save the complete command with its request ID, host, and expected revision. Resend those same bytes with `vapor mission command --json-stdin`. The host returns the recorded result for a request it already applied.
+### Recover a lost reply
+
+Keep the command, request ID, host, and expected revision together. If a write to this Mission loses its reply, send those same bytes with `vapor mission command --json-stdin`. The host returns the result it recorded for that request.
+
+If the command you sent included a Mission ID **before** `--json-stdin`, you’re using the [local actor API](mission-actor.md#read-a-request-on-its-host). That API returns the original admission on replay. Look up the effect to see how it ended.
+
+### Check whether the agent recorded a checkpoint
+
+Suppose the agent fixed the first exercise and returned to an empty prompt. The host needs a checkpoint to learn what should happen next. Read `vapor mission passes guide` before starting another pass. You can check whether the installed wrapper describes [checkpoint reminders](../crates/vapor/src/checkpoint_reminder.rs) with this command.
+
+```sh
+vapor guide | grep VAPOR_MISSION_CHECKPOINT_REMINDERS
+```
+
+On builds with that option, reminders are off by default. A person can start `vapord` with `VAPOR_MISSION_CHECKPOINT_REMINDERS=1` to allow one extra turn per pass. With Vapor Approve and automatic continuation enabled, a successful turn that leaves an empty editor can prompt the same session for the missing checkpoint.
+
+Pausing or editing the Mission or asking a person cancels the reminder up to the host’s final approval. A later pause cannot recall that approval. The wrapper checks for human input, Vapor Approve, and a host request less than ten seconds old before typing and before submitting.
+
+A `checkpoint_reminder` value of `submitted` confirms submission of the reminder. With `delivery_unconfirmed`, inspect the session before sending anything. In both cases, use the checkpoint itself to learn what the agent decided.
 
 ### Coordinate a work item in Vapor Forum
 
@@ -126,10 +160,29 @@ Keep the receipt's fence and event sequence. Retry the same request ID and body 
 vapor mission forum-claim-show demo claim.0123456789abcdef.review
 ```
 
-Use a new request ID and the latest fence for `renew`, `release`, `complete`, or `take_over`. Renewal and takeover specify `lease_secs` from one second to one day. The host checks its clock when it applies the change. At the deadline, the claim leaves the Mission brief. The host displays it as expired and keeps the last holder and fence until someone takes over or sends `expire`. A synced copy labels the claim as unconfirmed.
+The fence is the host’s version number for this work item. Use the latest fence and a fresh request ID for each new `renew`, `release`, `complete`, or `take_over` request.
 
-Overlapping paths are advisory. The receipt returns up to 32 other work item IDs in the same project. A claim grants no permission to launch a Mission, spend fuel, read private evidence, or approve an effect.
+### Renew a claim
 
-## Standing editorial Missions
+A duration runs from the host’s time **when it applies the request**. A renewal must move the deadline later. For example, suppose the host accepts a five-minute claim at 10:00:00.
 
-Vapor uses its own Mission substrate to maintain two public chronicles on `vapor.town`: `vaportown-buildlog` (`event:buildlog.refresh`, publishing [vapor.town/buildlog](https://vapor.town/buildlog)) and `vaportown-vision` (`event:vision.refresh`, publishing [vapor.town/vision](https://vapor.town/vision) and [vapor.town/vision.md](https://vapor.town/vision.md)). Both run under the `taste` work class with fuel caps and deterministic schema checks documented at [vapor.town/systems/editorial-missions](https://vapor.town/systems/editorial-missions).
+| Request at 10:00:05 | Proposed deadline | Result |
+| --- | --- | --- |
+| Renew for 60 seconds | 10:01:05 | Refused. The claim already lasts until 10:05:00. |
+| Renew for 300 seconds | 10:05:05 | The current holder gains five seconds. |
+
+A renewal or takeover accepts one second to one day. At the deadline the item leaves the Mission brief. The host displays it as expired and preserves the last holder and fence until someone takes over or sends `expire`. A synced copy marks the claim as unconfirmed. Send changes to the host that issued the claim.
+
+### Read an overlap warning
+
+If one session claims `db/` and another claims `db/rollback.sql`, the second receipt can list the first work item’s ID. A nearby path such as `db-old/rollback.sql` is outside that directory. The host returns up to 32 overlapping IDs in the same project.
+
+Either session can edit the file. Agree on who will write it before proceeding. A claim grants no permission to launch a Mission, spend fuel, read private evidence, or approve an effect.
+
+## Check whether a release reached the guide
+
+For a walkthrough that spends no fuel, [open the bundled workflow](public-workflows.md) and inspect **Release arrives**. Then compare it with the host’s record.
+
+1. Match the release ID in your publisher’s output with the signal you sent. Retry a lost reply with the same ID.
+2. Read `vapor mission show guide`. An answer, a grant, or a different wake condition can be the next thing the Mission needs.
+3. Run `vapor mission passes guide` and open the session for the relevant pass. Check the edited exercise against the released sound pack. A completed pass proves that the agent reached a checkpoint. The exercise itself tells you whether the musician can play the intended sound.

@@ -8,50 +8,50 @@
   "development.checks": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "The spec lookup returned the accepted one-to-one session rule. Cumulus 0.7.1 located the eight-observation limit and its Rust validator. The Field example withheld a changed citation. The pinned vlint 0.9.2 walk saved all four find-session grids.",
-    "fingerprint": "b857762babf7120f3c10d073cde50e9d2a9ba9afc6f6d22d8ae3e53038c666af"
+    "evidence": "The spec lookup returned the accepted one-to-one session rule. Cumulus 0.7.1 located the eight-observation limit and its Rust validator. The Field example withheld a changed citation. The pinned vlint 0.9.2 walk saved all four find-session grids. After the guide rewrite at 0528ec5, the three commands and targets agree. The guide includes the Field evidence count and the review replay.",
+    "fingerprint": "cb1fd2354ede854ff9d539a066c67640edb476fe8c92dc6cca482027b3de90f0"
   },
   "development.diagram": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "Compared both README SVG files byte for byte with the render from vapor-diagrams 3c1dcfa. The light and dark versions contain the doctor and sessions commands, the three plugin actions in state.rs, and the same card IDs. Changing a visible label to a retired term failed the language check.",
-    "fingerprint": "2fb48ba460269aed12cf313cf16142e43c6ee3ad130cd4f4f7f4324261a58617"
+    "evidence": "Compared both README SVG files byte for byte with the render from vapor-diagrams 3c1dcfa. The light and dark versions contain the doctor and sessions commands, the three plugin actions in state.rs, and the same card IDs. Changing a visible label to a retired term failed the language check. The revised caption describes the same lease, harness selection, and plugin paths in both diagrams.",
+    "fingerprint": "8b2d371d1607e10e5a75d991d31ec4a21ab5474b7bb4760ed52ae924b63924b3"
   },
   "dispatch.placement": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "At 1795959 the core dispatch and rule suite passed 28 tests including the 200-seed placement simulation. Verified the four-pane grid, numeric spill labels, and open slots before reuse. The daemon tests verified Rex exit checks after a plugin redirect and opened release then release-2 with the guide’s one-pane cap. The README’s api rule sets ci and Codex. An explicit Claude choice keeps that bucket.",
-    "fingerprint": "51460c126279c320992012934c3182df4854b527dce2907d2c5ca6003a221f3d"
+    "evidence": "At 1795959 the core dispatch and rule suite passed 28 tests including the 200-seed placement simulation. Verified the four-pane grid, numeric spill labels, and open slots before reuse. The daemon tests verified Rex exit checks after a plugin redirect and opened release then release-2 with the guide’s one-pane cap. The README’s api rule sets ci and Codex. An explicit Claude choice keeps that bucket. Compared both tables at 0528ec5 with the Rex dispatch fixtures. The custom release bucket takes precedence, the migration rule caps each window at one, and the hook moves the request to release.",
+    "fingerprint": "a3c665bfd4ebc2081a44a86829c1e17722bae68b68503a1ad5e495ab4b7f193e"
   },
   "dispatch.provider": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "The routing fixture reads the guide’s TOML and JSON. With Claude pinned the hook saw Claude and the launch kept Claude. Without the flag it saw the Codex rule and launched Antigravity. Both launches applied the window override. Deleting either precedence guard broke the test. Parser, provider receipt, first lease, enrollment, and later switch tests passed at 1795959.",
-    "fingerprint": "95babbb6a47176fbe5dd85a34c4f04f6ac846edb0ebd1e02b6e8af664534476f"
+    "evidence": "The routing fixture reads the guide’s TOML and JSON. With Claude pinned the hook saw Claude and the launch kept Claude. Without the flag it saw the Codex rule and launched Antigravity. Both launches applied the window override. Deleting either precedence guard broke the test. Parser, provider receipt, first lease, enrollment, and later switch tests passed at 1795959. Checked the six table rows against the guide TOML, hook reply, caller override, and rule fallback. Mutating the first client in either table invalidated both affected claims.",
+    "fingerprint": "ec1c9e556446c6ddbf0af312c13a43485c3af95e971e13e72a4e20373fe06be4"
   },
   "field.evidence": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "The Field store accepts one through eight supporting or challenging observations. The isolated grant and evidence test passed. In the isolated replay a literal change to the ceiling selected field.evidence alone. An unrelated edit stayed quiet.",
-    "fingerprint": "20e23dc6ba265779e4555e3a309e4e9290a3f59b3c6309f5f0e00d6bf1934372"
+    "evidence": "Compared valid_body with the 0.7.26 storage contract. It accepts one through eight observations in a single list covering support and challenge. A disposable store accepted the guide’s request with one and eight observations, rejected zero and nine, and found one claim on the support filter and none on the challenge filter. The merged example ties a synthesis claim to a saved observation. The one-to-eight bound in the store applies to both types of link combined.",
+    "fingerprint": "2b063b7cf9dbccacd212484d7777417dfdeee2c2fcd2d7699b29e773d650d613"
   },
   "field.grants": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "The grant validator rejects more than 32 writes. The per-pass counter in field_memory/write.rs admits a write only below max_writes. A zero grant cannot increment it. The isolated Field store test rechecked attribution, limits, and the active pass.",
-    "fingerprint": "cbadce9dcbbe7d88ba865eda3956b8283a365f7f1867445a7cfb544cb07056e8"
+    "evidence": "Reviewed grant_field_memory and the conditional write counter. The validator refuses max_writes above 32. A write consumes a place only while used is below the grant limit, so zero grants no writes. The isolated Field pass test exercised the read-only grant and the limit without using a personal store. Checked the example JSON with zero writes, one explicit run, two readable revisions, and a disclosure covering both records. Neither write permission is enabled.",
+    "fingerprint": "aa9fa806ef006d2f5b756a07ad23fedc7930ecf1f2701c2285076552035f1a05"
   },
   "field.replay": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "Vapor f8a262e and the candidate example. Cumulus 0.7.0, the shell replay, and cargo run --locked -p vapor-search --example cumulus_field reproduced the move, source change, stale text, duplicate locations, and missing and expired assessments. Citations stopped on failed checks.",
-    "fingerprint": "902f3e20118c48f893440dc729d254a03fd3cfc2647003f4a14bd4f29b7e6086"
+    "evidence": "The Rust search example on Vapor 081af79 withheld stale, missing, or expired assessments and kept duplicate locations. With the 0528ec5 guide the shell replay followed all four citations across a move, replaced one text key after editing its meaning, and withheld support after the Rust evidence limit changed. All three grant citations were unchanged by both edits.",
+    "fingerprint": "36db3cc758d588ad1dd69ed0c9003663d0ba8cbf5d4caa1881df5e70de320cc9"
   },
   "field.search": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "Vapor f8a262e and the candidate example. Compared the CLI, daemon, pin filters, disclosure checks, and guide. The in-memory Mission replay followed an empty page to the claim with one witness. A later revision, a protected source, a different purpose, revocation, and disclosure expiry prevented access.",
-    "fingerprint": "5961bcf7f7843cf3336724622b06d271259b434ed90d9d32530816249bd7dbc8"
+    "evidence": "Vapor f8a262e and the candidate example. Compared the CLI, daemon, pin filters, disclosure checks, and guide. The in-memory Mission replay followed an empty page to the claim with one witness. A later revision, a protected source, a different purpose, revocation, and disclosure expiry prevented access. The 0528ec5 guide pins two revisions. Direct support yields the claim and filtering for challenge yields no row. The Rust code pages by two input positions, caps pins at sixteen, and continues across an empty page.",
+    "fingerprint": "2fae787a37217a7ec0fb6ee95686141de4753a71c02063183831cf64fbc8e9bf"
   },
   "forum.navigation": {
     "assessment": "supported",
@@ -62,8 +62,8 @@
   "history.import": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "Trail 0.6.7 on Apple silicon returned 65 synthetic human prompts in pages of 64 and one. The fake client received no assistant replies. A forced interruption left 64 saved, retry added one, and the next run added zero. JSON escaping pushed one page to 6,025,493 bytes. The importer sent 32, 32, and one prompt, preserving all 65. A refresh retried the original IDs and updated one rewrite. New IDs required sync. Source counts made no host request. The ledger digest stayed identical. Wrong versions, checksums, and session clients failed. Apple Python 3.9.6 diagnosed the missing read-only WAL support on a fresh ledger, and Homebrew Python 3.15.2 read it. With Connections on, a 65,536-byte prompt and a string with 42,000 quotes each returned 503 in plan and apply. Neither request opened the protected store or created an index. Both plans passed with the switch off. The CLI decoded all 15,960 helper bytes exactly and rejected truncated, invalid UTF-8, overlong, and short test resources. Changing the build input or asset name broke the review, and changing compression level left it current.",
-    "fingerprint": "85d073c7afa90c760f7b4f1e8cb2efdf048855bca4e6b22d5adfa7a00bf218d2"
+    "evidence": "Trail 0.6.7 on Apple silicon returned 65 synthetic human prompts in pages of 64 and one. The fake client received no assistant replies. A forced interruption left 64 saved, retry added one, and the next run added zero. JSON escaping pushed one page to 6,025,493 bytes. The importer sent 32, 32, and one prompt, preserving all 65. A refresh retried the original IDs and updated one rewrite. New IDs required sync. Source counts made no host request. The ledger digest stayed identical. Wrong versions, checksums, and session clients failed. Apple Python 3.9.6 diagnosed the missing read-only WAL support on a fresh ledger, and Homebrew Python 3.15.2 read it. With Connections on, a 65,536-byte prompt and a string with 42,000 quotes each returned 503 in plan and apply. Neither request opened the protected store or created an index. Both plans passed with the switch off. The CLI decoded all 15,960 helper bytes exactly and rejected truncated, invalid UTF-8, overlong, and short test resources. Changing the build input or asset name broke the review, and changing compression level left it current. Compared the revised consent passage with the preview and apply flags. The import and encoding paths match the tested reader and host.",
+    "fingerprint": "5acd600fe7acafa6ca1020ee9611f952a7edf355f76d606f2e4dff7e8d186ec8"
   },
   "install.directory": {
     "assessment": "supported",
@@ -152,8 +152,8 @@
   "pool.ranking": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "At f8a262e the Rust pool selected the started Claude harness from 1% through 89% and its untouched peer at 90% through 100%. Spread chose the reserve throughout. Both enrollment orders agreed across 400 assignments. A nearer weekly reset or lower session load could outweigh more remaining quota. A hook suggestion could not override a hold or the provider. A ready harness with no usage reading qualified. The README launch test at 3b2c027 confirmed both strategies around the five-hour cutoff. The local pool uses saved readings, while the example assumes daemon routing.",
-    "fingerprint": "d26c0d776ac127debd3f0f507870dc56a469c93c0bf680fe42e1a8bc191492b1"
+    "evidence": "At f8a262e the Rust pool selected the started Claude harness from 1% through 89% and its untouched peer at 90% through 100%. Spread chose the reserve throughout. Both enrollment orders agreed across 400 assignments. A nearer weekly reset or lower session load could outweigh more remaining quota. A hook suggestion could not override a hold or the provider. A ready harness with no usage reading qualified. The README launch test at 3b2c027 confirmed both strategies around the five-hour cutoff. The local pool uses saved readings, while the example assumes daemon routing. The expanded guide names the direct commands, shows the same 5-hour threshold, and links to the hook. The rule and hook apply within eligible providers and tiers.",
+    "fingerprint": "08c629d934fb4a4abd75a672d8d152f332b9ced5a08fe6a0f1e3d36ffdb0b4e8"
   },
   "pro.monthly": {
     "assessment": "supported",
@@ -164,14 +164,14 @@
   "release.archive": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "The release check counts the CLI and daemon once and the separate plugin host once. Commit 7d3dd48 set the combined Linux ARM64 limit to 21.25 MiB. The image limit stayed at 14.75 MiB. All four synthetic archives passed at their exact image, combined, and Trail limits. All twelve one-byte overruns and both invalid link layouts failed.",
-    "fingerprint": "940346c6783799cb6558da00aa5c0c22a6e5a7f8b75d056ddb3859284eedde27"
+    "evidence": "The release check counts the CLI and daemon once and the separate plugin host once. Commit 7d3dd48 set the combined Linux ARM64 limit to 21.25 MiB. The image limit stayed at 14.75 MiB. All four synthetic archives passed at their exact image, combined, and Trail limits. All twelve one-byte overruns and both invalid link layouts failed. Ran the updated guide query on budgets.json. Each of its four image and combined limits matches the table. The packaging check enforces 6 MiB for Trail.",
+    "fingerprint": "7229af2dc0b9e9c98db758e877ef9576186024e797294bb5098e63a737456812"
   },
   "release.shares": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "The upstream budgets at 3e70c6a cap the CLI at 6.5 MiB and the daemon at 10.5 MiB. CI run 49109147753 measured 10.253231 MiB for the daemon. The same runtime-sizes.py and check-budgets.sh split the savings. The 366 valid and 1,254 inconsistent synthetic inputs covered rounding and refusal. Editing either maximum reopened review.",
-    "fingerprint": "87b289e5eb6e2e9ae64a1580b11061e5a24c8615e87845f2c2b9bbdc992a03cc"
+    "evidence": "The upstream budgets at 3e70c6a cap the CLI at 6.5 MiB and the daemon at 10.5 MiB. CI run 49109147753 measured 10.253231 MiB for the daemon. The same runtime-sizes.py and check-budgets.sh split the savings. The 366 valid and 1,254 inconsistent synthetic inputs covered rounding and refusal. Editing either maximum reopened review. Compared the names in the amended guide with both budget entries and reviewed the byte rounding in runtime-sizes.py.",
+    "fingerprint": "2b45e76f4563c4a7897fee5f53e4fd40a33df6c318fd524758960e0937fa87d7"
   },
   "reset.background": {
     "assessment": "supported",
@@ -290,7 +290,7 @@
   "update.rollout": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "A fresh background check lost its seed when the result overwrote the newer state. The regression failed before the repair. Two later checks retained the same 64 hex digits. The ordinary rollout test checked all 100 buckets at 101 rollout percentages. The decision matrix covered 323,200 results including withdrawals, unsupported installs, and critical updates. The fixture accepted no seed in the request URL.",
-    "fingerprint": "2cebcd08bab7663fc0730f81b2018b9ac2c64fe2788ddd4269a05a5cbc994322"
+    "evidence": "A fresh background check lost its seed when the result overwrote the newer state. The regression failed before the repair. Two later checks retained the same 64 hex digits. The ordinary rollout test checked all 100 buckets at 101 rollout percentages. The decision matrix covered 323,200 results including withdrawals, unsupported installs, and critical updates. The fixture accepted no seed in the request URL. OpenSSL SHA-256 agreed for 4,353 synthetic seeds across 100 buckets. Using the next digest byte moved 4,287 assignments and passed the old suite. Four independent vectors and the body selector catch it. All ten on-disk edits matched, including three controls.",
+    "fingerprint": "87fb52b67edc2cbb5d3eed22b90f05cc8a116001d370e415ea56d991d41a869d"
   }
 }
