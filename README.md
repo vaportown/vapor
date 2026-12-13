@@ -120,7 +120,10 @@ For an installation managed by Vapor, start with `vapor update --check`. It repo
 <!-- claim[update.rollback] -->
 Run `vapor update --rollback` to switch to the newest older release on disk that the update service hasn’t withdrawn. If Vapor can’t read the withdrawal list, it warns you and can select a withdrawn version. Automatic rollback requires a script installation with version folders and automatic updates turned on.
 
-The daemon checks for updates every 12 to 24 hours after the initial check. The default installer setting, `auto`, lets it install a newer release in the background. It waits for a minute without sessions, trigger runs, or landings before restarting. Use `vapor daemon status` to see which version is running.
+The daemon checks for updates every 12 to 24 hours after the initial check when background checks are enabled. A script installation with version folders defaults to `auto`, which lets it install a newer release in the background.
+
+<!-- claim[update.restart] -->
+When a release is pending, the daemon waits for a minute of idle checks before restarting. If a check finds a live session, a running trigger, or a landing that Vapor is advancing or cancelling, the wait starts over. Use `vapor daemon status` to see which version is running.
 
 In `~/.config/vapor/config.toml`, choose one mode under `[update]`. Add that section once if the file lacks it.
 
@@ -300,7 +303,7 @@ This table describes the main branch. Run `vapor --help` to see the commands in 
 | `vapor update [--check] [--rollback]` | Install the newest signed release beside the current one and switch to it, or go back to a kept release. See [Update](#update). |
 | `vapor login` · `vapor cloud status` | Pair this host with Cloud Relay, check your devices, and follow the link to [start or manage Vapor Pro](https://vapor.town/account). |
 | `vapor trail --help` | Inspect local session costs, token fuel, and runway forecasts per provider login with the bundled [Vapor Trail](https://github.com/vaportown/vapor-trail) binary. |
-| `vapor trail session-waits --session ID` | Measure observed person-wait time from the stored approval history for one wrapper session. An unresolved request has unknown duration. |
+| `vapor trail session-waits --session ID` | Measure time spent waiting for a person from the stored approval history of one wrapper session. An escalation without a recorded answer or withdrawal has unknown duration. |
 | `vapor trail advise --provider codex --fuel 100 [--model ID]` | Compare a proposed fuel budget with eligible local harnesses in Vapor rank order. Returns a read-only recommendation and the supporting quota windows. |
 | `vapor facts [--json]` | Find Claude Code, Codex, Antigravity, Rex, and Vapor Browser command files on this process’s search path. |
 | `vapor describe fact [--json]` | Inspect the fields, search limits, freshness, and disclosure of local setup facts. |
@@ -314,6 +317,9 @@ This table describes the main branch. Run `vapor --help` to see the commands in 
 ### Session costs and time left
 
 Run `vapor harness status` to see how long your quota may last. `vapord` saves usage readings to [Vapor Trail](https://github.com/vaportown/vapor-trail)'s local SQLite database. `vapor trail advise` compares your proposed fuel budget with the live quota windows in routing order. [Compare Trail with other tracing tools](https://vapor.town/blog/agent-tracing-tools).
+
+<!-- claim[trail.approvals] -->
+Treat local approval history as private. When `vapord` records an approval in Trail, it runs `trail record-approvals --include-text`. The database can contain the action summary, the client’s reason, the working folder, and the reason for the decision.
 
 To interpret a cost estimate, first check which login supplied the usage reading. Codex reports its login ID. Claude reports a login and organization. Antigravity needs a login ID and a single local harness.
 

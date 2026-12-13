@@ -151,14 +151,20 @@ Claude Code, Codex, and Antigravity follow the same delivery workflow for change
 
 ## Review documentation with Cumulus
 
-Run [Cumulus](https://github.com/vaportown/cumulus) 0.7 or later from this directory to trace source changes to the README, manuals, and agent guide. Install the native CLI with `brew install vaportown/tap/cumulus`. Use the same revision as the pull request base when it differs from `origin/main`.
+Use [Cumulus](https://github.com/vaportown/cumulus) 0.7 or later to find passages that need review in the README, manuals, and agent guide. Install the native CLI with `brew install vaportown/tap/cumulus`. Run these commands from this directory, replacing `origin/main` with the pull request base if it differs.
 
 ```sh
-cumulus affected --since origin/main --changes-only --selectors
+cumulus affected --since origin/main --selectors
 cumulus test
-cumulus candidates
-cumulus check --require-reviews --since origin/main
+cumulus candidates --uncovered
+cumulus check --require-reviews --since origin/main --summary
 ```
+
+<!-- claim[review.passages] -->
+Start with `affected` to include edited passages and reviews that have come due. Add `--changes-only` to isolate changed sources and their dependents. A review can have no source findings when only the wording changes. The required check can fail on a missing or expired review outside your diff.
+
+<!-- watch[review.passages] -->
+In a disposable checkout, add “for a beta release” after “can’t read the withdrawal list” in the README. The edit narrows the warning. Expect `affected` to list `update.rollback` and the required check to fail. The source filter skips this edit, and `cumulus test` passes because it replays separate edits.
 
 Read each `cumulus explain ID` result and open the named sources. Use `cumulus chunks ID --jsonl` for the surrounding text and line ranges. A changed source can leave every passage accurate. A dated example can remain accurate when the current default changes.
 

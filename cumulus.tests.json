@@ -47,8 +47,50 @@
       "path": ".github/workflows/ci.yml",
       "before": "run: cumulus check --require-reviews --summary",
       "after": "run: cumulus check --summary",
-      "expect": ["development.checks"],
+      "expect": ["development.checks", "review.passages"],
       "expectBroken": []
+    },
+    "review.source-filter": {
+      "kind": "document",
+      "path": "AGENTS.md",
+      "before": "cumulus affected --since origin/main --selectors",
+      "after": "cumulus affected --since origin/main --changes-only --selectors",
+      "expect": ["review.passages"]
+    },
+    "review.gate": {
+      "kind": "document",
+      "path": "AGENTS.md",
+      "before": "cumulus check --require-reviews --since origin/main --summary",
+      "after": "cumulus check --since origin/main --summary",
+      "expect": ["review.passages"]
+    },
+    "review.scope": {
+      "kind": "document",
+      "path": "AGENTS.md",
+      "before": "include edited passages and reviews that have come due",
+      "after": "include only source edits",
+      "expect": ["review.passages"]
+    },
+    "review.example": {
+      "kind": "document",
+      "path": "AGENTS.md",
+      "before": "The source filter skips this edit",
+      "after": "The source filter catches this edit",
+      "expect": ["review.passages"]
+    },
+    "review.example-anchor": {
+      "path": "README.md",
+      "before": "can’t read the withdrawal list",
+      "after": "cannot see withdrawn versions",
+      "expect": ["review.passages"],
+      "expectBroken": ["review.passages"]
+    },
+    "review.heading-control": {
+      "kind": "document",
+      "path": "README.md",
+      "before": "### Update\n",
+      "after": "### Update Vapor\n",
+      "expect": []
     },
     "development.walk": {
       "kind": "document",
@@ -83,7 +125,7 @@
       "path": "docs/prompt-history.md",
       "before": "Vapor ships with Trail 0.6.7",
       "after": "Vapor ships with Trail 0.6.5",
-      "expect": ["history.import", "trail.bundle", "trail.record"]
+      "expect": ["history.import", "trail.approvals", "trail.bundle", "trail.record"]
     },
     "history.import-encoded-field": {
       "path": "crates/vapord/src/connections.rs",
@@ -217,14 +259,14 @@
       "path": "scripts/stage-trail.sh",
       "before": "name=vapor-trail-$version",
       "after": "name=trail",
-      "expect": ["history.import", "trail.bundle", "trail.record"],
+      "expect": ["history.import", "trail.approvals", "trail.bundle", "trail.record"],
       "expectBroken": ["trail.bundle"]
     },
     "trail.stage-guard": {
       "path": "scripts/stage-trail.sh",
       "before": "[ \"$actual\" = \"$expected\" ]",
       "after": "[ \"$actual\" != \"$expected\" ]",
-      "expect": ["history.import", "trail.bundle", "trail.record"],
+      "expect": ["history.import", "trail.approvals", "trail.bundle", "trail.record"],
       "expectBroken": []
     },
     "telemetry.comment-notice": {
@@ -735,9 +777,11 @@
       "before": "let auto = ctx.settings.mode == settings::Mode::Auto && ctx.method == InstallMethod::Script;",
       "after": "let auto = ctx.settings.mode == settings::Mode::Auto;",
       "expect": [
+        "update.interval",
         "update.rollback"
       ],
       "expectBroken": [
+        "update.interval",
         "update.rollback"
       ]
     },
@@ -746,9 +790,11 @@
       "before": "ctx.settings.mode == settings::Mode::Auto && ctx.method",
       "after": "ctx.settings.mode != settings::Mode::Off && ctx.method",
       "expect": [
+        "update.interval",
         "update.rollback"
       ],
       "expectBroken": [
+        "update.interval",
         "update.rollback"
       ]
     },
@@ -933,6 +979,90 @@
       "before": "mixed % range_secs.max(1)",
       "after": "mixed % range_secs.max(1) * 2",
       "expect": ["update.interval"]
+    },
+    "update.script-default": {
+      "path": "crates/vapor-update/src/settings.rs",
+      "before": "Mode::Notify\n        } else {\n            Mode::Auto",
+      "after": "Mode::Notify\n        } else {\n            Mode::Notify",
+      "expect": ["update.interval"],
+      "expectBroken": []
+    },
+    "update.opt-out": {
+      "path": "crates/vapor-update/src/settings.rs",
+      "before": "!self.updates_disabled && !self.background_disabled && self.mode != Mode::Off",
+      "after": "self.mode != Mode::Off",
+      "expect": ["update.interval"],
+      "expectBroken": ["update.interval"]
+    },
+    "update.layout-install": {
+      "path": "crates/vapor-update/src/lib.rs",
+      "before": "let attempt = (auto && !ctx.plain).then(|| {",
+      "after": "let attempt = auto.then(|| {",
+      "expect": ["update.interval"],
+      "expectBroken": ["update.interval"]
+    },
+    "update.default-copy": {
+      "kind": "document",
+      "path": "README.md",
+      "before": "defaults to `auto`, which lets it install",
+      "after": "defaults to `notify`, which lets it install",
+      "expect": ["update.interval"]
+    },
+    "update.idle-threshold": {
+      "path": "crates/vapord/src/update.rs",
+      "before": "const IDLE_BEFORE_RESTART: Duration = Duration::from_secs(60);",
+      "after": "const IDLE_BEFORE_RESTART: Duration = Duration::from_secs(1);",
+      "expect": ["update.restart"],
+      "expectBroken": ["update.restart"]
+    },
+    "update.pending": {
+      "path": "crates/vapord/src/update.rs",
+      "before": "if found.is_none() {",
+      "after": "if found.is_some() {",
+      "expect": ["update.restart"],
+      "expectBroken": []
+    },
+    "update.jobs": {
+      "path": "crates/vapord/src/update.rs",
+      "before": "if live_sessions(&state).await > 0 || running_jobs(&state) > 0 {",
+      "after": "if live_sessions(&state).await > 0 {",
+      "expect": ["update.restart"],
+      "expectBroken": []
+    },
+    "update.lease": {
+      "path": "crates/vapord/src/update.rs",
+      "before": "u32::try_from(tasks.max(leases))",
+      "after": "u32::try_from(tasks)",
+      "expect": ["update.manual", "update.restart"],
+      "expectBroken": []
+    },
+    "update.landing": {
+      "path": "crates/vapord/src/landing.rs",
+      "before": "self.busy().len()",
+      "after": "0",
+      "expect": ["update.restart"],
+      "expectBroken": []
+    },
+    "update.restart-copy": {
+      "kind": "document",
+      "path": "README.md",
+      "before": "waits for a minute of idle checks",
+      "after": "waits for an hour of idle checks",
+      "expect": ["update.restart"]
+    },
+    "update.manual-unknown": {
+      "path": "crates/vapor/src/daemon/restart.rs",
+      "before": "None => reasons.push(\"the running job count is unknown\".into()),",
+      "after": "None => (),",
+      "expect": ["update.manual"],
+      "expectBroken": []
+    },
+    "update.manual-copy": {
+      "kind": "document",
+      "path": "README.md",
+      "before": "or cannot confirm it is idle.",
+      "after": "or returns a zero job count.",
+      "expect": ["update.manual"]
     },
     "update.initial-delay": {
       "path": "crates/vapord/src/update.rs",
@@ -1752,25 +1882,67 @@
       "expect": ["land.duration"],
       "expectBroken": []
     },
+    "trail.approval-fields": {
+      "path": "crates/vapor/src/approvals.rs",
+      "before": "client_reason: request.reason.as_deref().map(redact_secrets),",
+      "after": "client_reason: None,",
+      "expect": ["trail.approvals"],
+      "expectBroken": []
+    },
+    "trail.approval-text": {
+      "path": "crates/vapord/src/approvals.rs",
+      "before": ".args([\"record-approvals\", \"--include-text\"])",
+      "after": ".args([\"record-approvals\"])",
+      "expect": ["trail.approvals"],
+      "expectBroken": []
+    },
+    "trail.approval-queue": {
+      "path": "crates/vapord/src/approvals.rs",
+      "before": "write(record).await;",
+      "after": "drop(record);",
+      "expect": ["trail.approvals"],
+      "expectBroken": []
+    },
+    "trail.approval-copy": {
+      "kind": "document",
+      "path": "README.md",
+      "before": "The database can contain the action summary",
+      "after": "The database omits the action summary",
+      "expect": ["trail.approvals"]
+    },
+    "trail.wait-copy": {
+      "kind": "document",
+      "path": "README.md",
+      "before": "withdrawal has unknown duration.",
+      "after": "withdrawal has zero duration.",
+      "expect": ["trail.approvals"]
+    },
+    "trail.approval-control": {
+      "path": "crates/vapord/src/approvals.rs",
+      "before": "const PER_SESSION: usize = 200;",
+      "after": "const PER_SESSION: usize = 250;",
+      "expect": [],
+      "expectBroken": []
+    },
     "trail.stage": {
       "path": "scripts/stage-trail.sh",
       "before": "version=0.6.7",
       "after": "version=0.6.6",
-      "expect": ["history.import", "trail.bundle", "trail.record"],
+      "expect": ["history.import", "trail.approvals", "trail.bundle", "trail.record"],
       "expectBroken": ["trail.bundle"]
     },
     "trail.digest": {
       "path": "scripts/trail-release.sha256",
       "before": "214133a30b7d4283",
       "after": "014133a30b7d4283",
-      "expect": ["history.import", "trail.bundle", "trail.record"],
+      "expect": ["history.import", "trail.approvals", "trail.bundle", "trail.record"],
       "expectBroken": []
     },
     "trail.path": {
       "path": "crates/vapor-providers/src/trail.rs",
       "before": "pub const EXECUTABLE: &str = \"vapor-trail-0.6.7\";",
       "after": "pub const EXECUTABLE: &str = \"vapor-trail-0.6.6\";",
-      "expect": ["history.import", "trail.bundle", "trail.record"],
+      "expect": ["history.import", "trail.approvals", "trail.bundle", "trail.record"],
       "expectBroken": []
     },
     "trail.control": {
