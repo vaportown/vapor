@@ -10,7 +10,9 @@ pub(crate) use native::NativeTiming;
 use serde::Serialize;
 use std::fmt::Write;
 use vapor_os::host_health::HostHealth;
-use vapor_store::local_health::{Development, Distribution, Fraction, Report, Scope};
+use vapor_store::local_health::{
+    Comparison, Development, Distribution, Fraction, Metric, Report, ReviewCause, Scope, Signal,
+};
 
 const USAGE: &str = "usage: vapor health [--json] [--session ID] [--mission ID] [--harness ID] [--model ID] [--client VERSION] | development on|off";
 
@@ -128,11 +130,13 @@ impl Request {
         match self {
             Self::Development(enabled) => {
                 // spec[impl health.development.local]
-                crate::client::require_person_context("Changing Health capture")?;
+                crate::client::require_person_context("Changing Health capture").map_err(|reason| {
+                    format!("{reason}. In Vapor for Mac, open Settings > General > Health. You can also use a terminal outside a Vapor session.")
+                })?;
                 health.configure(enabled)?;
                 if enabled {
                     println!(
-                        "Development measurements are on for this installation. Vapor keeps up to 8,192 observations for seven days on this machine."
+                        "Development measurements are on. Vapor measures approvals in new sessions and keeps up to 8,192 observations on this machine for seven days."
                     );
                 } else {
                     println!(
@@ -178,7 +182,12 @@ fn percent(value: &Fraction) -> String {
 fn latency(value: &Distribution) -> String {
     match (value.p50, value.p95) {
         (Some(p50), Some(p95)) => {
-            format!("{p50} ms median, {p95} ms p95 ({} samples)", value.count)
+            let unit = if value.count == 1 {
+                "sample"
+            } else {
+                "samples"
+            };
+            format!("{p50} ms median, {p95} ms p95 ({} {unit})", value.count)
         }
         _ => "unavailable".to_owned(),
     }
@@ -194,6 +203,27 @@ fn bounded_latency(lower: &Distribution, upper: &Distribution) -> String {
     }
 }
 
+// spec[impl health.development.revisions]
+fn approval_change(change: &Comparison) -> Option<String> {
+    let (name, suffix) = match change.metric {
+        Metric::AutoReviewIntervention => ("Handoffs in Auto", "%"),
+        Metric::AutoReviewFailure => ("Review errors in Auto", "%"),
+        Metric::AutoReviewLatency => ("Median approval time in Auto", " ms"),
+        _ => return None,
+    };
+    let n = change.per_build;
+    let signal = match change.signal {
+        Signal::TooFew => return Some(format!("{name}  Too few matched samples ({n} per build)")),
+        Signal::Overlap => "ranges overlap",
+        Signal::Review => "review",
+        Signal::Improved => "improved",
+    };
+    Some(format!(
+        "{name}  {:.1}{suffix} to {:.1}{suffix} ({n} matched per build, {signal})",
+        change.previous, change.current
+    ))
+}
+
 impl Snapshot {
     fn text(&self) -> String {
         let mut text = String::new();
@@ -202,12 +232,25 @@ impl Snapshot {
         let switches = &current.switches;
         let dispatches = &current.dispatches;
         let _ = writeln!(text, "Health  {}", current.build);
-        if approvals.waiting > 0 {
-            let _ = writeln!(
-                text,
-                "Last seen waiting for a person  {} requests",
-                approvals.waiting
-            );
+        for (label, count, age) in [
+            (
+                "Last seen in review",
+                approvals.reviewing,
+                approvals.oldest_review_age_secs,
+            ),
+            (
+                "Last seen waiting for a person",
+                approvals.waiting,
+                approvals.oldest_wait_age_secs,
+            ),
+        ] {
+            if let Some(age) = age {
+                let unit = if count == 1 { "request" } else { "requests" };
+                let _ = writeln!(
+                    text,
+                    "{label}  {count} {unit}, oldest observation {age} s ago"
+                );
+            }
         }
         let failed = switches.failed + dispatches.failed + approvals.failed;
         if failed > 0 {
@@ -243,7 +286,7 @@ impl Snapshot {
         if !self.development.enabled {
             let _ = writeln!(
                 text,
-                "Local development measurements are off. Run `vapor health development on` outside a Vapor session to record timings and outcomes."
+                "Local development measurements are off. In Vapor for Mac, open Settings > General > Health. You can also run `vapor health development on` in a terminal outside a Vapor session."
             );
             return text;
         }
@@ -276,7 +319,71 @@ impl Snapshot {
             "Approvals  {} reached a person, {} answered, {} withdrawn",
             approvals.reached_person, approvals.answered, approvals.withdrawn
         );
+        let _ = writeln!(
+            text,
+            "Intervention in Auto  {}",
+            percent(&approvals.intervention)
+        );
+        for row in self
+            .development
+            .comparisons
+            .iter()
+            .filter_map(approval_change)
+        {
+            let _ = writeln!(text, "  {row}");
+        }
+        let _ = writeln!(
+            text,
+            "Review failures  {}",
+            percent(&approvals.technical_failure)
+        );
+        for (cause, count) in &approvals.causes {
+            let reason = match cause {
+                ReviewCause::Disabled => "Approval off",
+                ReviewCause::ReviewOnly => "Review mode",
+                ReviewCause::FixedRule => "Fixed rule",
+                ReviewCause::Unreadable => "Unreadable choice",
+                ReviewCause::JudgeAsked => "Judge asked you",
+                ReviewCause::JudgeUnavailable => "Judge unavailable",
+                ReviewCause::JudgeTimeout => "Review deadline reached",
+                ReviewCause::DeliveryFailed => "Answer delivery failed",
+                ReviewCause::ClientIgnored => "Client did not accept the answer",
+                ReviewCause::RepeatedRequest => "Repeated request",
+                ReviewCause::PersonTookOver => "You took over",
+            };
+            let _ = writeln!(text, "  {reason}  {count}");
+        }
+        if approvals.answer_expired > 0 {
+            let _ = writeln!(
+                text,
+                "Answer deadline reached before writing  {}",
+                approvals.answer_expired
+            );
+        }
+        if approvals.untimed > 0 {
+            let _ = writeln!(
+                text,
+                "Requests without a review time  {}",
+                approvals.untimed
+            );
+        }
         let _ = writeln!(text, "Review time  {}", latency(&approvals.review_ms));
+        for (name, stage) in [
+            ("Time to automatic approval", &approvals.auto_review_ms),
+            ("Wait for lookup", &approvals.queue_ms),
+            ("Harness lookup", &approvals.lookup_ms),
+            ("Judge", &approvals.judge_ms),
+            ("Verdict delivery", &approvals.verdict_delivery_ms),
+            ("Verdict to Enter", &approvals.verdict_to_write_ms),
+            ("Request to Enter", &approvals.request_to_write_ms),
+            ("Enter to acceptance", &approvals.acceptance_ms),
+            ("Time before withdrawal", &approvals.withdrawn_ms),
+            ("Wait for an answer", &approvals.person_ms),
+        ] {
+            if stage.count > 0 {
+                let _ = writeln!(text, "  {name}  {}", latency(stage));
+            }
+        }
         let _ = writeln!(
             text,
             "Working time  {} tools, {} model, {} ms unclassified",
@@ -339,6 +446,59 @@ impl Snapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // spec[verify health.development.revisions]
+    #[test]
+    fn auto_comparisons_keep_handoffs_separate_from_errors_and_omit_sparse_rates() {
+        use vapor_store::local_health::Unit;
+        let mut change = Comparison {
+            metric: Metric::AutoReviewIntervention,
+            unit: Unit::InterventionPercent,
+            signal: Signal::TooFew,
+            groups: 1,
+            per_build: 19,
+            previous: 50.0,
+            current: 5.0,
+        };
+        assert_eq!(
+            approval_change(&change).unwrap(),
+            "Handoffs in Auto  Too few matched samples (19 per build)"
+        );
+        change.per_build = 20;
+        change.signal = Signal::Improved;
+        assert_eq!(
+            approval_change(&change).unwrap(),
+            "Handoffs in Auto  50.0% to 5.0% (20 matched per build, improved)"
+        );
+        change.metric = Metric::AutoReviewFailure;
+        change.unit = Unit::FailurePercent;
+        assert!(
+            approval_change(&change)
+                .unwrap()
+                .starts_with("Review errors in Auto  50.0%")
+        );
+        change.metric = Metric::AutoReviewLatency;
+        change.unit = Unit::MedianMs;
+        assert!(
+            approval_change(&change)
+                .unwrap()
+                .contains("50.0 ms to 5.0 ms")
+        );
+        change.metric = Metric::SwitchLatency;
+        assert_eq!(approval_change(&change), None);
+    }
+
+    #[test]
+    fn one_measured_review_can_take_less_than_a_millisecond() {
+        let d = Distribution {
+            count: 1,
+            p50: Some(0),
+            p95: Some(0),
+            ..Distribution::default()
+        };
+        assert_eq!(latency(&d).matches("0 ms").count(), 2);
+        assert!(latency(&d).ends_with("(1 sample)"));
+    }
 
     #[test]
     fn missing_evidence_does_not_look_like_a_zero_rate() {

@@ -393,6 +393,7 @@ struct Pending {
     checking: Option<readings::Flight>,
     deferred: Option<DeferredPrompt>,
     confirmation: Confirmation,
+    answer_expired: bool,
 }
 
 /// The client cleared a menu without showing work or a fresh prompt.
@@ -576,6 +577,34 @@ impl Approver {
     #[must_use]
     pub const fn mode(&self) -> ApprovalMode {
         self.mode
+    }
+
+    pub(crate) const fn effective_mode(&self) -> ApprovalMode {
+        if self.session_enabled {
+            self.mode
+        } else {
+            ApprovalMode::Off
+        }
+    }
+
+    pub(crate) fn awaiting_verdict(&self, id: &str) -> bool {
+        self.current.as_ref().is_some_and(|pending| {
+            pending.phase == Phase::Judging && pending.record.approval_id == id
+        })
+    }
+
+    pub(crate) fn written_answer(&self) -> Option<(&str, Instant)> {
+        let pending = self.current.as_ref()?;
+        let Phase::Pressed(at) = pending.phase else {
+            return None;
+        };
+        Some((&pending.record.approval_id, at))
+    }
+
+    pub(crate) fn answer_expired(&self, id: &str) -> bool {
+        self.current
+            .as_ref()
+            .is_some_and(|pending| pending.record.approval_id == id && pending.answer_expired)
     }
 
     /// Apply the person's current master switch without widening the launch policy.
@@ -1039,6 +1068,7 @@ impl Approver {
             _ => false,
         };
         if stalled {
+            pending.answer_expired = pending.phase == Phase::Approving;
             pending.cause = Some(match pending.phase {
                 Phase::Checking | Phase::Judging => ReviewCause::JudgeTimeout,
                 Phase::PersonTook(_) => ReviewCause::PersonTookOver,
@@ -1070,6 +1100,7 @@ impl Approver {
                 // The Enter was handed out but never written: the screen withheld it or the
                 // write failed. The request needs the person, as an Enter the client
                 // ignored would.
+                pending.answer_expired = true;
                 pending.cause = Some(ReviewCause::DeliveryFailed);
                 pending.phase = Phase::Escalated;
                 pending.record = settled(
@@ -1253,11 +1284,7 @@ impl Approver {
             record.summary = "Review this request in the Mission terminal.".into();
             record.client_reason = None;
         }
-        let mode = if self.session_enabled {
-            self.mode
-        } else {
-            ApprovalMode::Off
-        };
+        let mode = self.effective_mode();
         // A clipped reading cannot consume a hidden menu. Wait for a full reading.
         let held = request.unclear.is_none()
             && self.cleared.take().is_some_and(|cleared| {
@@ -1311,6 +1338,7 @@ impl Approver {
             checking: None,
             deferred: None,
             confirmation: Confirmation::NotOffered,
+            answer_expired: false,
         };
         let mut judge = None;
         if phase == Phase::Checking && !readings::large(request) {
@@ -2717,7 +2745,11 @@ mod tests {
         assert!(rig.approver.engaged());
         assert!(rig.at(3_000, Some(&r), None).records.is_empty());
         // Past the grace it is left to the person, as an Enter the client ignored would be.
+        // spec[verify health.review.outcomes]
+        assert!(rig.approver.written_answer().is_none());
         let escalated = rig.at(3_400, Some(&r), None).records;
+        assert!(rig.approver.answer_expired(&escalated[0].approval_id));
+        assert!(!rig.approver.answer_expired("different"));
         assert_eq!(escalated.len(), 1);
         assert_eq!(escalated[0].state, ApprovalState::Escalated);
         assert_eq!(
@@ -3437,7 +3469,11 @@ mod tests {
             1_001,
         );
         assert!(rig.at(400, Some(&r), None).keys.is_some());
+        // spec[verify health.review.outcomes]
+        let (written_id, _) = rig.approver.written_answer().unwrap();
+        assert_eq!(written_id, id);
         let stuck = rig.at(400 + 3_500, Some(&r), None);
+        assert!(!rig.approver.answer_expired(&id));
         assert_eq!(stuck.records[0].state, ApprovalState::Escalated);
         assert_eq!(
             rig.approver.review_cause(&id),

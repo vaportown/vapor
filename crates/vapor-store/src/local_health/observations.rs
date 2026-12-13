@@ -73,7 +73,36 @@ pub enum ReviewCause {
     PersonTookOver,
 }
 
+/// Keep only measured intervals. A stage that never ran has no duration.
+// spec[impl health.sample.evidence]
+#[derive(Default, Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewTiming {
+    pub queue_ms: Option<u64>,
+    pub lookup_ms: Option<u64>,
+    pub judge_ms: Option<u64>,
+    pub verdict_delivery_ms: Option<u64>,
+    pub verdict_to_write_ms: Option<u64>,
+    pub request_to_write_ms: Option<u64>,
+    pub acceptance_ms: Option<u64>,
+    pub withdrawn_ms: Option<u64>,
+    pub answer_expired: bool,
+}
+
 impl ReviewOutcome {
+    // spec[impl health.review.outcomes]
+    /// In Auto, count a handoff once, even if a later update records approval.
+    /// A request that disappeared before either event has no decision.
+    pub(super) fn intervention(self, reached_person: bool) -> Option<bool> {
+        if reached_person {
+            Some(true)
+        } else if self == Self::Approved {
+            Some(false)
+        } else {
+            None
+        }
+    }
+
     /// An escalation can be correct. A failed attempt stays a failure even
     /// after someone else answers the request. An unattempted review cannot
     /// contribute a success to the denominator.
@@ -91,7 +120,7 @@ impl ReviewOutcome {
         }
         match cause {
             Some(JudgeUnavailable | JudgeTimeout | DeliveryFailed | ClientIgnored) => Some(true),
-            Some(JudgeAsked | ReviewOnly) => Some(false),
+            Some(JudgeAsked | ReviewOnly) if self != Self::Withdrawn => Some(false),
             Some(Disabled | FixedRule | Unreadable | RepeatedRequest | PersonTookOver) => None,
             None if matches!(self, Self::Approved | Self::Declined) => Some(false),
             _ => None,
@@ -160,6 +189,9 @@ pub enum Sample {
         cause: Option<ReviewCause>,
         review_ms: Option<u64>,
         person_ms: Option<u64>,
+        // Stored beside the v1 payload because older readers reject unknown fields.
+        #[serde(skip)]
+        timing: Option<ReviewTiming>,
     },
     Dispatch {
         outcome: DispatchOutcome,

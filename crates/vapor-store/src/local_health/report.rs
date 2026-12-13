@@ -97,8 +97,22 @@ pub struct Approvals {
     pub reached_person: u64,
     pub causes: std::collections::BTreeMap<ReviewCause, u64>,
     pub autonomy: Fraction,
+    pub intervention: Fraction,
+    pub oldest_review_age_secs: Option<u64>,
+    pub oldest_wait_age_secs: Option<u64>,
+    pub untimed: u64,
+    pub answer_expired: u64,
+    pub queue_ms: Distribution,
+    pub lookup_ms: Distribution,
+    pub judge_ms: Distribution,
+    pub verdict_delivery_ms: Distribution,
+    pub verdict_to_write_ms: Distribution,
+    pub request_to_write_ms: Distribution,
+    pub acceptance_ms: Distribution,
+    pub withdrawn_ms: Distribution,
     pub technical_failure: Fraction,
     pub review_ms: Distribution,
+    pub auto_review_ms: Distribution,
     pub person_ms: Distribution,
 }
 
@@ -179,6 +193,15 @@ struct Series {
     admission: Vec<u64>,
     attempts: Vec<u64>,
     review: Vec<u64>,
+    automatic_review: Vec<u64>,
+    queue_ms: Vec<u64>,
+    lookup_ms: Vec<u64>,
+    judge_ms: Vec<u64>,
+    verdict_delivery_ms: Vec<u64>,
+    verdict_to_write_ms: Vec<u64>,
+    request_to_write_ms: Vec<u64>,
+    acceptance_ms: Vec<u64>,
+    withdrawn_ms: Vec<u64>,
     person: Vec<u64>,
     admission_dispatch: Vec<u64>,
     pane: Vec<u64>,
@@ -204,6 +227,10 @@ fn rate(tokens: u64, time_ms: u64) -> Option<u64> {
 
 impl Window {
     pub(super) fn from_rows(build: &str, rows: impl Iterator<Item = (u64, Sample)>) -> Self {
+        Self::at(build, rows, 0)
+    }
+
+    pub(super) fn at(build: &str, rows: impl Iterator<Item = (u64, Sample)>, at_secs: u64) -> Self {
         let mut window = Self {
             build: build.into(),
             ..Self::default()
@@ -213,13 +240,13 @@ impl Window {
             window.oldest_at_secs = Some(window.oldest_at_secs.unwrap_or(time).min(time));
             window.newest_at_secs = Some(window.newest_at_secs.unwrap_or(time).max(time));
             window.observations += 1;
-            window.observe(sample, &mut series);
+            window.observe(sample, &mut series, at_secs.saturating_sub(time));
         }
         window.finish(series);
         window
     }
 
-    fn observe(&mut self, sample: Sample, series: &mut Series) {
+    fn observe(&mut self, sample: Sample, series: &mut Series, age_secs: u64) {
         match sample {
             Sample::AccountChange {
                 outcome,
@@ -297,13 +324,20 @@ impl Window {
                 cause,
                 review_ms,
                 person_ms,
+                timing,
             } => {
                 let approvals = &mut self.approvals;
                 match mode {
                     ReviewMode::Auto => {
                         approvals.auto += 1;
-                        series.automatic += u64::from(outcome == ReviewOutcome::Approved);
-                        series.interrupted += u64::from(reached_person);
+                        match outcome.intervention(reached_person) {
+                            Some(true) => series.interrupted += 1,
+                            Some(false) => {
+                                series.automatic += 1;
+                                series.automatic_review.extend(review_ms);
+                            }
+                            None => {}
+                        }
                     }
                     ReviewMode::Review => approvals.review += 1,
                     ReviewMode::Off => approvals.off += 1,
@@ -324,6 +358,34 @@ impl Window {
                     ReviewOutcome::Declined => approvals.declined += 1,
                     ReviewOutcome::Withdrawn => approvals.withdrawn += 1,
                     ReviewOutcome::Failed => {}
+                }
+                // The row time advances on escalation, so each open clock
+                // measures the age of the last observed state.
+                let oldest = match outcome {
+                    ReviewOutcome::Reviewing => Some(&mut approvals.oldest_review_age_secs),
+                    ReviewOutcome::Escalated => Some(&mut approvals.oldest_wait_age_secs),
+                    _ => None,
+                };
+                if let Some(age) = oldest {
+                    *age = Some(age.unwrap_or_default().max(age_secs));
+                }
+                approvals.untimed += u64::from(review_ms.is_none());
+                if let Some(timing) = timing {
+                    approvals.answer_expired += u64::from(timing.answer_expired);
+                    series.queue_ms.extend(timing.queue_ms);
+                    series.lookup_ms.extend(timing.lookup_ms);
+                    series.judge_ms.extend(timing.judge_ms);
+                    series
+                        .verdict_delivery_ms
+                        .extend(timing.verdict_delivery_ms);
+                    series
+                        .verdict_to_write_ms
+                        .extend(timing.verdict_to_write_ms);
+                    series
+                        .request_to_write_ms
+                        .extend(timing.request_to_write_ms);
+                    series.acceptance_ms.extend(timing.acceptance_ms);
+                    series.withdrawn_ms.extend(timing.withdrawn_ms);
                 }
                 series.review.extend(review_ms);
                 series.person.extend(person_ms);
@@ -415,9 +477,20 @@ impl Window {
         s.admission_ms = Distribution::summarize(series.admission);
         s.attempts = Distribution::summarize(series.attempts);
         let a = &mut self.approvals;
-        a.autonomy = Fraction::of(series.automatic, series.automatic + series.interrupted);
+        let decided = series.automatic + series.interrupted;
+        a.autonomy = Fraction::of(series.automatic, decided);
+        a.intervention = Fraction::of(series.interrupted, decided);
+        a.queue_ms = Distribution::summarize(series.queue_ms);
+        a.lookup_ms = Distribution::summarize(series.lookup_ms);
+        a.judge_ms = Distribution::summarize(series.judge_ms);
+        a.verdict_delivery_ms = Distribution::summarize(series.verdict_delivery_ms);
+        a.verdict_to_write_ms = Distribution::summarize(series.verdict_to_write_ms);
+        a.request_to_write_ms = Distribution::summarize(series.request_to_write_ms);
+        a.acceptance_ms = Distribution::summarize(series.acceptance_ms);
+        a.withdrawn_ms = Distribution::summarize(series.withdrawn_ms);
         a.technical_failure = Fraction::of(a.failed, series.attempted);
         a.review_ms = Distribution::summarize(series.review);
+        a.auto_review_ms = Distribution::summarize(series.automatic_review);
         a.person_ms = Distribution::summarize(series.person);
         let d = &mut self.dispatches;
         d.failure = Fraction::of(d.failed, d.attached + d.output + d.failed);

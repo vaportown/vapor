@@ -40,6 +40,7 @@ CREATE TABLE IF NOT EXISTS samples (
     submitted INTEGER,
     stage INTEGER NOT NULL,
     data TEXT NOT NULL,
+    review_timing TEXT,
     UNIQUE (build, operation)
 );
 CREATE INDEX IF NOT EXISTS expiry ON samples(at_secs);
@@ -61,6 +62,22 @@ WHEN NOT EXISTS (SELECT 1 FROM samples WHERE build=OLD.build)
 BEGIN
     DELETE FROM build_order WHERE build=OLD.build;
 END;";
+
+// The wrapper and daemon may span an update. Old samples and writers
+// continue to use the original strict JSON schema, including on rollback.
+fn ensure_schema(db: &SqliteConn) -> Result<(), String> {
+    db.exec_batch(SCHEMA)?;
+    if db
+        .query(
+            "SELECT 1 FROM pragma_table_info('samples') WHERE name='review_timing'",
+            &[],
+        )?
+        .is_empty()
+    {
+        db.exec_batch("ALTER TABLE samples ADD COLUMN review_timing TEXT;")?;
+    }
+    Ok(())
+}
 
 /// A development window belongs to the process that emitted the observation.
 /// A new CLI can coexist with an older daemon while the daemon drains sessions.
@@ -135,7 +152,7 @@ impl Development {
         let db = SqliteConn::open_file(&self.path())?;
         db.exec_batch("PRAGMA trusted_schema=OFF; PRAGMA secure_delete=ON;")?;
         db.with_tx(|db| {
-            db.exec_batch(SCHEMA)?;
+            ensure_schema(db)?;
             db.execute(
                 "INSERT INTO development VALUES(1,?,randomblob(32))
                  ON CONFLICT(id) DO UPDATE SET enabled=excluded.enabled, generation=excluded.generation
@@ -164,6 +181,7 @@ impl Development {
         let rows = db.query(
             "SELECT generation, EXISTS(SELECT 1 FROM sqlite_schema
                 WHERE type='table' AND name='build_order')
+                AND EXISTS(SELECT 1 FROM pragma_table_info('samples') WHERE name='review_timing')
              FROM development WHERE id=1 AND enabled=1",
             &[],
         )?;
@@ -171,7 +189,7 @@ impl Development {
             return Ok(None);
         };
         if row.get_u64(1) == 0 {
-            db.with_tx(|db| db.exec_batch(SCHEMA))?;
+            db.with_tx(ensure_schema)?;
         }
         Ok(Some(Writer {
             db,
@@ -247,7 +265,7 @@ impl Development {
              ), measured AS (
                  SELECT s.seq, s.at_secs, s.build, s.data, s.session, s.mission, s.harness, s.submitted,
                         COALESCE(s.model,t.model) AS model, COALESCE(s.client,t.client) AS client,
-                        t.data AS timing
+                        t.data AS timing, s.review_timing
                  FROM samples s LEFT JOIN launches l
                    ON s.stage=2 AND s.operation=l.origin AND s.build=l.build
                  LEFT JOIN samples t ON t.seq=l.native_seq AND t.session=s.session AND t.harness=s.harness
@@ -255,7 +273,7 @@ impl Development {
                    AND (s.client IS NULL OR s.client=t.client)
              )
              SELECT at_secs, build, data, ordinal, harness, model, client,
-                    COALESCE((SELECT ordinal FROM build_order WHERE build=?10),9223372036854775807), timing, COALESCE(submitted,0)
+                    COALESCE((SELECT ordinal FROM build_order WHERE build=?10),9223372036854775807), timing, COALESCE(submitted,0), review_timing
              FROM measured JOIN build_order USING(build)
              WHERE at_secs BETWEEN ?1 AND ?2 AND (?3 IS NULL OR ?3=session)
              AND (?4 IS NULL OR ?4=mission) AND (?5 IS NULL OR ?5=harness)
@@ -293,6 +311,14 @@ impl Development {
             let mut sample: Sample = row
                 .json(2)
                 .map_err(|_| "Health could not read an observation".to_owned())?;
+            if let Sample::Approval { timing, .. } = &mut sample
+                && let Some(data) = row.get_opt_string(10)
+            {
+                *timing = Some(
+                    serde_json::from_str(&data)
+                        .map_err(|_| "Health could not read review timing".to_owned())?,
+                );
+            }
             if let Sample::Dispatch {
                 received_at_ms: Some(received),
                 client_to_host_ms,
@@ -322,9 +348,9 @@ impl Development {
             };
             entries.push((row.get_u64(0), sample));
         }
-        report.current = Window::from_rows(version, current.into_iter());
+        report.current = Window::at(version, current.into_iter(), time);
         report.comparisons = comparison.finish(scope);
-        report.previous = prior.map(|build| Window::from_rows(&build, previous.into_iter()));
+        report.previous = prior.map(|build| Window::at(&build, previous.into_iter(), time));
         Ok(report)
     }
 }
@@ -465,18 +491,24 @@ impl Writer {
         let [session, mission, harness, model, client] = self.dimensions(scope);
         let key = self.digest(kind, operation);
         let data = serde_json::to_string(sample).map_err(|e| e.to_string())?;
+        let timing = match sample {
+            Sample::Approval {
+                timing: Some(t), ..
+            } => SqlVal::from(serde_json::to_string(t).map_err(|e| e.to_string())?),
+            _ => SqlVal::Null,
+        };
         self.db.with_tx(|db| {
             self.expire(db, time)?;
             let written = db.execute(
-                "INSERT INTO samples(at_secs,build,session,mission,harness,model,client,operation,stage,data,origin)
-                 SELECT ?1,?2,?3,COALESCE(?4,(SELECT mission FROM membership WHERE session=?3 AND joined<=?1)),?5,?6,?7,?8,?9,?10,?12
+                "INSERT INTO samples(at_secs,build,session,mission,harness,model,client,operation,stage,data,origin,review_timing)
+                 SELECT ?1,?2,?3,COALESCE(?4,(SELECT mission FROM membership WHERE session=?3 AND joined<=?1)),?5,?6,?7,?8,?9,?10,?12,?13
                  FROM development WHERE enabled=1 AND generation=?11
-                 ON CONFLICT(build,operation) DO UPDATE SET at_secs=excluded.at_secs, stage=excluded.stage, data=excluded.data,
+                 ON CONFLICT(build,operation) DO UPDATE SET at_secs=excluded.at_secs, stage=excluded.stage, data=excluded.data, review_timing=excluded.review_timing,
                  session=COALESCE(samples.session,excluded.session), mission=COALESCE(samples.mission,excluded.mission),
                  harness=COALESCE(samples.harness,excluded.harness), model=COALESCE(samples.model,excluded.model),
                  client=COALESCE(samples.client,excluded.client)
                  WHERE samples.stage < excluded.stage",
-                &[time.into(), version.into(), session,mission,harness,model,client,key,stage.into(),data.into(),self.generation.clone().into(),self.digest("dispatch",origin)])?;
+                &[time.into(), version.into(), session,mission,harness,model,client,key,stage.into(),data.into(),self.generation.clone().into(),self.digest("dispatch",origin),timing])?;
             if written == 0 {
                 return Ok(false);
             }

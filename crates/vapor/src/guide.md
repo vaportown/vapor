@@ -69,7 +69,7 @@ Vapor names each session automatically. The title follows the latest chapter. Th
 
 Run `vapor health` for this machine's readings and the current build's observed outcomes. Add `--json` for distributions and a separate comparison window. Restrict measurements with `--session ID`, `--mission ID`, `--harness ID`, `--model ID`, or `--client VERSION`. A missing observation means the client or build supplied no evidence.
 
-Development measurements stay on this machine. Only the person can change capture from a terminal outside a Vapor session. `vapor health development on` enables capture for new sessions. `vapor health development off` stops capture and clears the local measurements.
+Development measurements stay on this machine. Only the person can turn them on or off. In Vapor for Mac, open Settings > General > Health. In a terminal outside a Vapor session, run `vapor health development on`. Vapor measures approvals in new sessions. `vapor health development off` stops capture and clears the local measurements.
 
 ## Trails and fuel
 
