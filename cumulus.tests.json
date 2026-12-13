@@ -4258,6 +4258,62 @@
       "expect": ["telemetry.events"],
       "expectBroken": []
     },
+    "telemetry.begin-name": {
+      "path": "crates/vapor/src/telemetry.rs",
+      "before": "let command = command_name(args);",
+      "after": "let command = \"unknown\";",
+      "expect": ["telemetry.events"],
+      "expectBroken": []
+    },
+    "telemetry.panic-install": {
+      "path": "crates/vapor/src/telemetry.rs",
+      "before": "telemetry::install_panic_hook(crate::host_tty::restore_terminal);",
+      "after": "",
+      "expect": ["telemetry.events"],
+      "expectBroken": []
+    },
+    "telemetry.panic-name": {
+      "path": "crates/vapor/src/telemetry.rs",
+      "before": "recorder.set_command(command);",
+      "after": "recorder.set_command(\"unknown\");",
+      "expect": ["telemetry.events"],
+      "expectBroken": []
+    },
+    "telemetry.panic-store": {
+      "path": "crates/vapor-telemetry/src/lib.rs",
+      "before": "self.lock().command = Some((command, Instant::now()));",
+      "after": "self.lock().command = None;",
+      "expect": ["telemetry.events"],
+      "expectBroken": []
+    },
+    "telemetry.panic-hook": {
+      "path": "crates/vapor-telemetry/src/lib.rs",
+      "before": "recorder.record_panic(info);",
+      "after": "",
+      "expect": ["telemetry.events"],
+      "expectBroken": []
+    },
+    "telemetry.panic-flag": {
+      "path": "crates/vapor-telemetry/src/lib.rs",
+      "before": "self.panicked.load(Ordering::SeqCst)",
+      "after": "false",
+      "expect": ["telemetry.events"],
+      "expectBroken": ["telemetry.events"]
+    },
+    "telemetry.panic-worker": {
+      "path": "crates/vapor-telemetry/src/lib.rs",
+      "before": "std::thread::current().name() == Some(\"main\")",
+      "after": "true",
+      "expect": ["telemetry.events"],
+      "expectBroken": []
+    },
+    "telemetry.panic-handler": {
+      "path": "crates/vapor-telemetry/src/lib.rs",
+      "before": "std::panic::set_hook(Box::new(move |info| {",
+      "after": "std::panic::set_hook(Box::new(move |info| { if std::thread::panicking() { return; }",
+      "expect": ["telemetry.events"],
+      "expectBroken": []
+    },
     "telemetry.agent-command": {
       "path": "crates/vapor/src/telemetry.rs",
       "before": "\"ask\", \"land\"]",

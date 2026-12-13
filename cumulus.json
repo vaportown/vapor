@@ -1337,7 +1337,7 @@
       "statement": "The CLI skips usage recording for passive commands and omits the normal completion event for agent commands. A crash report can include a relative source path or file name and a line number.",
       "sources": [
         {"path": "crates/vapor/src/telemetry.rs", "range": {"start": "const TRAIL_WAIT_REPORT: &str = \"trail session-waits\";", "end": "| TRAIL_WAIT_REPORT"}},
-        {"path": "crates/vapor/src/telemetry.rs", "line": "if passive(command) {"},
+        {"path": "crates/vapor/src/telemetry.rs", "range": {"start": "pub(crate) fn begin(args: &[String]) -> Run {", "end": "run.signed_in_before = recorder.paths().cloud.exists();"}},
         {"path": "crates/vapor/src/telemetry.rs", "range": {"start": "if passive(self.command) {", "end": "recorder.daily_active();"}},
         {"path": "crates/vapor/src/telemetry.rs", "line": "const AGENT_COMMANDS: &[&str] = &[\"event\", \"report\", \"notification\", \"ask\", \"land\"];"},
         {"path": "crates/vapor/src/telemetry.rs", "range": {"start": "pub(crate) fn command_name(args: &[String]) -> &'static str {", "end": "_ => \"unknown\","}},
@@ -1346,7 +1346,9 @@
         {"path": "crates/vapor-telemetry/src/event.rs", "range": {"start": "pub fn duration_bucket(duration: Duration) -> &'static str {", "end": "Self::Exception(props) => return props.clone(),"}},
         {"path": "crates/vapor-telemetry/src/event.rs", "range": {"start": "pub fn envelope(", "end": "\"properties\": properties,"}},
         {"path": "crates/vapor-telemetry/src/lib.rs", "range": {"start": "pub fn mark_notice_shown(&self) -> std::io::Result<()> {", "end": "self.emit_as_current(&inner, &Event::AppDailyActive);"}},
-        {"path": "crates/vapor-telemetry/src/lib.rs", "range": {"start": "pub fn record_panic(&self, info: &std::panic::PanicHookInfo<'_>) {", "end": "duration: started.elapsed(),"}},
+        {"path": "crates/vapor-telemetry/src/lib.rs", "range": {"start": "pub fn command_panicked(&self) -> bool {", "end": "self.panicked.load(Ordering::SeqCst)"}},
+        {"path": "crates/vapor-telemetry/src/lib.rs", "range": {"start": "pub fn set_command(&self, command: &'static str) {", "end": "duration: started.elapsed(),"}},
+        {"path": "crates/vapor-telemetry/src/lib.rs", "range": {"start": "pub fn install_panic_hook(before: fn()) {", "end": "previous(info);"}},
         {"path": "crates/vapord/src/telemetry.rs", "range": {"start": "fn event_for(event: &PoolEvent) -> Option<(String, Event)> {", "end": "/// Records `session_started` and `rotation_performed` from the daemon's pool events."}},
         {"path": "crates/vapor-telemetry/src/panic.rs", "range": {"start": "pub const WITHHELD: &str = \"panic (message withheld)\";", "end": ".unwrap_or(WITHHELD)"}},
         {"path": "crates/vapor-telemetry/src/panic.rs", "range": {"start": "let site = location.map(|(file, line)| {", "end": "let value = scrub(message);"}},
@@ -1379,7 +1381,7 @@
         {"path": "crates/vapor-telemetry/src/lib.rs", "quote": "Vapor filters absolute paths", "context": "line"}
       ],
       "terms": ["normal `command_run`", "relative source path or file name"],
-      "review": "Compare the first-run disclosure and README event table with the CLI classifier, event envelope, and crash filter. Check a synthetic panic with an absolute prefix and a relative source path. Inspect the serialized filename, line number, and filtered message. Try synthetic paths, email addresses, and credentials. Verify skipped commands and the message limit."
+      "review": "Compare the first-run disclosure and README event table with the CLI classifier, event envelope, and crash filter. Check a synthetic panic with an absolute prefix and a relative source path. Inspect the serialized filename, line number, and filtered message. Try synthetic paths, email addresses, and credentials. Verify skipped commands and the message limit. In an isolated process, compare worker and main thread panics. Trace the command name from startup to the first main thread failure."
     },
     "reset.window": {
       "maxAgeDays": 365,

@@ -260,8 +260,8 @@
   "telemetry.events": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "All 55 vapor-telemetry tests passed on a copy of f7da852. Synthetic crashes kept a relative source path or file name and line 37 without the absolute prefix. Disabling the path, email, URL, or credential filter separately failed the scrubber test. Removing the 1,024-byte limit failed its test. The CLI classifier replay covered 27 command forms. Each omitted finish call reopened the event and consent reviews.",
-    "fingerprint": "0eac59e1bc39e25a16824ca59fbfacab88f24314247ef4aebfe0cd45c1d2b988"
+    "evidence": "All 55 vapor-telemetry tests passed on a copy of f7da852. Synthetic crashes kept a relative source path or file name and line 37 without the absolute prefix. Disabling the path, email, URL, or credential filter separately failed the scrubber test. Removing the 1,024-byte limit failed its test. The CLI classifier replay covered 27 command forms. Each omitted finish call reopened the event and consent reviews. A fixture passed one worker and two main thread panics through the recorder. It wrote three exceptions and one command_run for doctor with exit class panic. The pending, opt-out, and development cases wrote no events. The startup code passes the classified name to the recorder before the command runs.",
+    "fingerprint": "fc4393cf2130ebb99bb62f7dc530ecb2b40e315425520cee0c462c87ca8f3c3d"
   },
   "telemetry.identity": {
     "assessment": "supported",
