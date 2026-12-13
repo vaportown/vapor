@@ -16,6 +16,8 @@ enum Decision<'a> {
     Local { allow_new: bool },
     Reviewed { token: &'a str },
 }
+type Artifact = (Vec<u8>, String, SignedPackage);
+
 impl VaporStore {
     pub fn stage_signed_package(&self, raw: &[u8], publisher: &str) -> Result<Value, String> {
         let pkg = read_package(raw, publisher)?;
@@ -29,39 +31,55 @@ impl VaporStore {
     }
 
     pub fn local_registry_index(&self) -> Result<Vec<Value>, String> {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let rows=guard.conn.query("SELECT id,sha256,publisher,length(bundle),json_extract(CAST(bundle AS TEXT),'$.version')
-             FROM _vapor_staged_packages UNION SELECT o.id,o.sha256,o.publisher,length(o.bundle),json_extract(CAST(o.bundle AS TEXT),'$.version')
-             FROM _vapor_plugin_offers o LEFT JOIN _vapor_plugins p ON p.plugin_id=o.id
-             WHERE o.bundle IS NOT NULL AND (p.plugin_id IS NULL OR (p.signer_pubkey_hex=o.publisher AND p.signature_hex!=o.signature))
-             ORDER BY 1,2", &[])?;
-        Ok(rows.iter().map(|r|json!({"id":r.get_string(0),"sha256":r.get_string(1),"publisher":r.get_string(2),"bytes":r.get_u64(3),"version":r.get_string(4)})).collect())
+        self.registry_index(false)
     }
 
-    /// Advertise only artifacts admitted to account sync; private, merely staged source stays local.
+    /// Advertise only artifacts admitted to account sync. Staged source stays local.
     pub fn shareable_registry_index(&self) -> Result<Vec<Value>, String> {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let rows=guard.conn.query("SELECT id,sha256,publisher,length(bundle),json_extract(CAST(bundle AS TEXT),'$.version')
-            FROM _vapor_plugin_offers WHERE bundle IS NOT NULL ORDER BY id",&[])?;
-        Ok(rows.iter().map(|r|json!({"id":r.get_string(0),"sha256":r.get_string(1),"publisher":r.get_string(2),"bytes":r.get_u64(3),"version":r.get_string(4)})).collect())
+        self.registry_index(true)
+    }
+
+    fn registry_index(&self, shareable: bool) -> Result<Vec<Value>, String> {
+        let sql = if shareable {
+            "SELECT id,sha256,publisher FROM _vapor_plugin_offers WHERE bundle IS NOT NULL ORDER BY id"
+        } else {
+            "SELECT id,sha256,publisher FROM _vapor_staged_packages
+             UNION SELECT o.id,o.sha256,o.publisher
+             FROM _vapor_plugin_offers o LEFT JOIN _vapor_plugins p ON p.plugin_id=o.id
+             WHERE o.bundle IS NOT NULL AND (p.plugin_id IS NULL OR (p.signer_pubkey_hex=o.publisher AND p.signature_hex!=o.signature))
+             ORDER BY 1,2"
+        };
+        let rows = self
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .conn
+            .query(sql, &[])?;
+        let mut items = Vec::with_capacity(rows.len());
+        // Keep at most one artifact in memory. A stale or invalid entry cannot
+        // hide an unrelated package or turn a staged package into a shared one.
+        for row in rows {
+            let (id, sha, publisher) = (row.get_string(0), row.get_string(1), row.get_string(2));
+            let Some((raw, verified_publisher, package)) =
+                self.verified_artifact(&id, &sha, shareable)?
+            else {
+                continue;
+            };
+            if publisher == verified_publisher {
+                items.push(json!({"id":id,"sha256":sha,"publisher":publisher,"bytes":raw.len(),"version":package.version}));
+            }
+        }
+        Ok(items)
     }
 
     pub fn shareable_registry_blob(&self, sha: &str) -> Result<Option<(Vec<u8>, String)>, String> {
-        let row = {
-            let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            guard.conn.query("SELECT bundle,publisher FROM _vapor_plugin_offers WHERE sha256=?1 AND bundle IS NOT NULL LIMIT 1",&[SqlVal::from(sha)])?
-        };
-        let Some(row) = row.first() else {
+        let rows=self.inner.lock().unwrap_or_else(|e| e.into_inner()).conn.query(
+            "SELECT id FROM _vapor_plugin_offers WHERE sha256=?1 AND bundle IS NOT NULL LIMIT 1",&[sha.into()])?;
+        let Some(row) = rows.first() else {
             return Ok(None);
         };
-        let raw = row.get_blob(0);
-        let publisher = row.get_string(1);
-        let _package = read_package(&raw, &publisher)?;
-        let mut contents: Value = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
-        if scrub_secrets(&mut contents) > 0 || hex_encode(&Sha256::digest(&raw)) != sha {
-            return Ok(None);
-        }
-        Ok(Some((raw, publisher)))
+        self.verified_artifact(&row.get_string(0), sha, true)
+            .map(|o| o.map(|(raw, publisher, _)| (raw, publisher)))
     }
 
     pub fn staged_package(
@@ -69,10 +87,31 @@ impl VaporStore {
         id: &str,
         sha256: &str,
     ) -> Result<Option<(Vec<u8>, String)>, String> {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        Ok(guard.conn.query("SELECT bundle,publisher FROM _vapor_staged_packages WHERE id=?1 AND sha256=?2 UNION ALL SELECT bundle,publisher
-            FROM _vapor_plugin_offers WHERE id=?1 AND sha256=?2 AND bundle IS NOT NULL LIMIT 1",&[SqlVal::from(id),SqlVal::from(sha256)])?.first()
-            .map(|r|(r.get_blob(0),r.get_string(1))))
+        self.verified_artifact(id, sha256, false)
+            .map(|o| o.map(|(raw, publisher, _)| (raw, publisher)))
+    }
+
+    fn verified_artifact(
+        &self,
+        id: &str,
+        sha: &str,
+        shareable: bool,
+    ) -> Result<Option<Artifact>, String> {
+        let rows=self.inner.lock().unwrap_or_else(|e| e.into_inner()).conn.query(
+            "SELECT bundle,publisher FROM _vapor_staged_packages WHERE ?3=0 AND id=?1 AND sha256=?2 AND length(bundle)<=?4
+             UNION ALL SELECT bundle,publisher FROM _vapor_plugin_offers WHERE id=?1 AND sha256=?2 AND length(bundle)<=?4 LIMIT 1",
+             &[id.into(),sha.into(),shareable.into(),(MAX_PACKAGE_BYTES as u64).into()])?;
+        let Some(row) = rows.first() else {
+            return Ok(None);
+        };
+        let (raw, publisher) = (row.get_blob(0), row.get_string(1));
+        let Some(package) = stored_package(id, sha, &publisher, &raw) else {
+            return Ok(None);
+        };
+        if shareable && !offers::shareable_contents(&raw) {
+            return Ok(None);
+        }
+        Ok(Some((raw, publisher, package)))
     }
 
     pub fn registry_package(
@@ -167,6 +206,21 @@ impl VaporStore {
         })
     }
 }
+/// An upgrade may encounter a previously verified, differently decoded package.
+/// Recheck the original bytes and their identity without rewriting the artifact.
+pub(super) fn stored_package(
+    id: &str,
+    digest: &str,
+    publisher: &str,
+    raw: &[u8],
+) -> Option<SignedPackage> {
+    if raw.len() > MAX_PACKAGE_BYTES || hex_encode(&Sha256::digest(raw)) != digest {
+        return None;
+    }
+    let package = read_package(raw, publisher).ok()?;
+    (package.id == id).then_some(package)
+}
+
 fn read_package(raw: &[u8], publisher: &str) -> Result<SignedPackage, String> {
     if raw.len() > MAX_PACKAGE_BYTES {
         return Err("bundle too large".into());

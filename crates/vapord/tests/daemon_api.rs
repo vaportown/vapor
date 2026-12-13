@@ -4885,6 +4885,139 @@ fn dead_pid() -> u32 {
 }
 
 #[tokio::test]
+async fn a_lost_session_needs_a_pane_or_an_attached_wrapper_to_resume() {
+    // spec[ref writing.send.once-per-request]
+    for opened in [None, Some(false), Some(true)] {
+        let mock = Arc::new(MockRexClient::new());
+        let (state, dir) = state_with_project("resume-lost-receipt", &mock);
+        let id = "0f8e6c1a-1111-4222-8333-444455556666";
+        let original = state
+            .dispatch_task(dispatch_req("resume me"))
+            .await
+            .unwrap()
+            .task;
+        state
+            .attach_task(
+                &original.id,
+                AttachTaskRequest {
+                    native_session_id: Some(id.into()),
+                    pid: dead_pid(),
+                    host_id: Some(state.host_id().clone()),
+                    session_id: SessionId("original".into()),
+                    account_id: AccountId("claude:work".into()),
+                    rex_block: None,
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(state.reap_dead_tasks().await.unwrap(), 1);
+        {
+            let mut rex = mock.inner.lock().unwrap();
+            rex.sessions.clear();
+            rex.reject_new_session = opened.is_none();
+            rex.lose_resume_reply = opened;
+        }
+        let (addr, server) = spawn_test_server(state.clone()).await;
+        let path = format!("/v1/tasks/{}/resume", original.id);
+        let (status, body) = http_request(addr, "POST", &path, None).await;
+        assert_eq!(status, 502, "opened={opened:?}: {body}");
+        let retained = state.get_task(&original.id).unwrap();
+        assert_eq!(retained.resumable_conversation(), Some(id));
+        let pending = state
+            .list_tasks()
+            .into_iter()
+            .find(|t| t.id != original.id)
+            .unwrap();
+        assert!(!pending.has_launch_evidence());
+        assert_eq!(pending.resumable_conversation(), None);
+        if opened.is_some() {
+            assert_eq!(pending.state, TaskState::Launching);
+            mock.inner.lock().unwrap().resume_lookup_unavailable = true;
+            let (status, _) = http_request(addr, "POST", &path, None).await;
+            assert_eq!(status, 502);
+            assert_eq!(state.list_tasks().len(), 2);
+            assert_eq!(state.get_task(&original.id), Some(retained));
+            mock.inner.lock().unwrap().resume_lookup_unavailable = false;
+        } else {
+            assert_eq!(pending.state, TaskState::Failed);
+            mock.inner.lock().unwrap().reject_new_session = false;
+        }
+        // Either entry point can retry. An uncertain attempt must not open
+        // a second pane when the first one is present.
+        let native = format!("/v1/tasks/{id}/resume");
+        let (first, second) = tokio::join!(
+            http_request(addr, "POST", &native, None),
+            http_request(addr, "POST", &path, None),
+        );
+        for (status, body) in [&first, &second] {
+            assert_eq!(*status, 200, "{body}");
+        }
+        let response = |body: &str| {
+            serde_json::from_str::<vapor_proto::ResumeTaskResponse>(body)
+                .unwrap()
+                .task
+        };
+        let resumed = response(&first.1);
+        assert!(resumed.has_launch_evidence());
+        assert_eq!(resumed.id, response(&second.1).id);
+        assert_eq!(pending.id == resumed.id, opened == Some(true));
+        assert_eq!(mock.inner.lock().unwrap().sessions.len(), 1);
+        assert_eq!(
+            state.get_task(&original.id).unwrap().state,
+            TaskState::Exited
+        );
+        if opened != Some(true) {
+            let retired = state.get_task(&pending.id).unwrap();
+            assert_eq!(retired.state, TaskState::Failed);
+            assert_eq!(retired.resumable_conversation(), None);
+            let late = state
+                .attach_task(
+                    &retired.id,
+                    AttachTaskRequest {
+                        native_session_id: Some(id.into()),
+                        pid: std::process::id(),
+                        host_id: Some(state.host_id().clone()),
+                        session_id: SessionId("too-late".into()),
+                        account_id: AccountId("claude:work".into()),
+                        rex_block: Some("delayed".into()),
+                    },
+                )
+                .await
+                .unwrap();
+            assert!(
+                late.is_none(),
+                "a delayed wrapper cannot start a second conversation"
+            );
+        }
+        // An acknowledged pane can exit before the wrapper registers.
+        // Asking through either name must then reach one live replacement.
+        mock.inner
+            .lock()
+            .unwrap()
+            .exited
+            .push(resumed.rex_block.clone().unwrap());
+        let (status, body) = http_request(addr, "POST", &path, None).await;
+        assert_eq!(status, 200, "{body}");
+        let fresh = response(&body);
+        assert_ne!(fresh.id, resumed.id);
+        assert!(fresh.has_launch_evidence());
+        assert_eq!(
+            state.get_task(&resumed.id).unwrap().state,
+            TaskState::Exited
+        );
+        for retry in [&native, &path] {
+            let (status, body) = http_request(addr, "POST", retry, None).await;
+            assert_eq!(status, 200, "{body}");
+            assert_eq!(response(&body).id, fresh.id);
+        }
+        assert_eq!(mock.inner.lock().unwrap().sessions.len(), 2);
+        server.abort();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[tokio::test]
 async fn a_session_lost_to_a_reboot_resumes_its_conversation_in_a_new_pane() {
     let (state, dir) = state_with_project("resume-lost", &Arc::new(MockRexClient::new()));
     // A rule that would move or switch any session mentioning "Resume" cannot move one.
@@ -4948,9 +5081,24 @@ async fn a_session_lost_to_a_reboot_resumes_its_conversation_in_a_new_pane() {
     );
     assert_eq!(resumed.provider, ProviderKind::Claude);
     assert_eq!(resumed.cwd, failed.cwd);
+    // Only a host-issued attempt can rely on registration before launch.
+    assert!(resumed.resumes_native_conversation());
+    for suffix in ["+1", "01", "1-resume-1", "18446744073709551616", ""] {
+        let mut malformed = resumed.clone();
+        malformed.id = format!("{}-resume-{suffix}", lost.id);
+        assert!(!malformed.resumes_native_conversation(), "{suffix:?}");
+    }
+    let mut old = resumed.clone();
+    old.facets
+        .get_mut(vapor_proto::RESUME_FACET)
+        .unwrap()
+        .as_object_mut()
+        .unwrap()
+        .remove("register_before_start");
+    assert!(!old.resumes_native_conversation());
     assert_eq!(
         resumed.facets[vapor_proto::RESUME_FACET],
-        serde_json::json!({"from": lost.id, "id": conversation, "account_id": "claude:work"})
+        serde_json::json!({"from": lost.id, "id": conversation, "account_id": "claude:work", "register_before_start": true})
     );
     assert_eq!(
         resumed.facets[vapor_proto::NATIVE_SESSION_FACET]["id"],
@@ -5012,21 +5160,43 @@ async fn a_session_lost_to_a_reboot_resumes_its_conversation_in_a_new_pane() {
         "{}",
         stalled.headline
     );
-    let (status, body) = http_request(
-        addr,
-        "POST",
-        &format!("/v1/tasks/{}/resume", resumed.id),
-        None,
-    )
-    .await;
+    let retry = format!("/v1/tasks/{}/resume", resumed.id);
+    let ((status, body), (other_status, other_body)) = tokio::join!(
+        http_request(addr, "POST", &retry, None),
+        http_request(addr, "POST", &retry, None),
+    );
     assert_eq!(status, 200, "{body}");
+    assert_eq!(other_status, 200, "{other_body}");
     let retried = serde_json::from_str::<vapor_proto::ResumeTaskResponse>(&body)
         .unwrap()
         .task;
+    let other = serde_json::from_str::<vapor_proto::ResumeTaskResponse>(&other_body)
+        .unwrap()
+        .task;
+    assert_eq!(other.id, retried.id);
     assert_eq!(
-        retried.id,
-        format!("{}-resume-{}", lost.id, stalled.updated_at_secs)
+        state
+            .list_tasks()
+            .iter()
+            .filter(|task| task.id.contains("-resume-"))
+            .count(),
+        2,
+        "one replacement for each of the two failed wrappers"
     );
+    assert_ne!(
+        retried.id, stalled.id,
+        "a failed wrapper cannot resume itself"
+    );
+    assert_eq!(retried.state, TaskState::Launching);
+    assert_eq!(
+        retried.facets[vapor_proto::RESUME_FACET]["from"],
+        stalled.id
+    );
+    let mut suffix = stalled.updated_at_secs;
+    if format!("{}-resume-{suffix}", lost.id) == stalled.id {
+        suffix = suffix.wrapping_add(1);
+    }
+    assert_eq!(retried.id, format!("{}-resume-{suffix}", lost.id));
 
     // A session that ended on its own with an error was not lost.
     let ended = state

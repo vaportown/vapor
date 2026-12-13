@@ -4,10 +4,10 @@
 //! Vapor's usage telemetry for the CLI and the daemon.
 //!
 //! Telemetry is on by default in official release builds and sends nothing until the
-//! first-run notice has been shown. The consent file (C1) is shared with every Vapor
-//! app; any one override in [`policy::Override`] turns it off. Events (C2) are recorded
-//! to a local spool ([`spool`]) and vapord sends them to `https://vapor.town/t/batch`;
-//! the CLI never waits on the network.
+//! first-run notice has been shown. The CLI and daemon share consent (C1) when they
+//! read the same file. Any [`policy::Override`] turns telemetry off for the process.
+//! Events (C2) go to a local [`spool`]. The daemon sends them to `https://vapor.town/t/batch`.
+//! The CLI never waits on the network.
 //!
 //! Hooks for other features:
 //! - [`update_checked`] and [`update_applied`] record the self-update events.
@@ -45,13 +45,14 @@ pub const DEBUG_ENV: &str = "VAPOR_TELEMETRY_DEBUG";
 /// The first-run notice, shown once on the first interactive run.
 pub fn notice_text() -> String {
     format!(
-        "Turn off usage data for every Vapor app on this machine: vapor telemetry disable\n\
+        "Run `vapor telemetry disable` to turn off usage data for the CLI. \
+This also applies to `vapord` if it reads the same consent file.\n\
 Vapor collects usage data to fix bugs and decide what to build: the commands you run \
 and how they end, the app version, your OS, and crash reports with paths, emails, and \
 tokens removed. It never collects prompts, terminal output, file or project names. \
 Events carry a random install id, or your vapor.town user id when you are signed in.\n\
-DO_NOT_TRACK=1 and VAPOR_TELEMETRY_DISABLED=1 only affect processes that inherit them, \
-not a daemon already running.\nDetails: {PRIVACY_URL}"
+DO_NOT_TRACK=1 and VAPOR_TELEMETRY_DISABLED=1 affect only processes that inherit them.\n\
+Details: {PRIVACY_URL}"
     )
 }
 
@@ -676,6 +677,15 @@ mod tests {
 
     fn queued(dir: &Path) -> Vec<serde_json::Value> {
         spool::take(&dir.join("state"))
+    }
+
+    #[test]
+    fn telemetry_scope_in_the_notice_distinguishes_the_file_from_process_overrides() {
+        let text = notice_text();
+        assert!(text.contains("vapor telemetry disable"));
+        assert!(text.contains("vapord") && text.contains("consent file"));
+        assert!(text.contains("DO_NOT_TRACK=1") && text.contains("VAPOR_TELEMETRY_DISABLED=1"));
+        assert!(!text.contains("every Vapor app"));
     }
 
     #[test]

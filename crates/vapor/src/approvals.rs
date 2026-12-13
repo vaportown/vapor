@@ -93,25 +93,37 @@ pub(crate) fn default_codex_permissions(args: &mut Vec<String>) {
     let explicit = args
         .iter()
         .take_while(|arg| arg.as_str() != "--")
-        .any(|arg| {
+        .enumerate()
+        .any(|(index, arg)| {
             let (name, value) = arg.split_once('=').unwrap_or((arg, ""));
-            let key = match name {
-                "-c" | "--config" => value.split('=').next().unwrap_or_default(),
-                _ => name.strip_prefix("-c").unwrap_or(name),
-            };
-            matches!(
-                key,
-                "approval_policy" | "sandbox_mode" | "approvals_reviewer"
-            ) || matches!(
+            if matches!(
                 name,
                 "--sandbox"
                     | "--ask-for-approval"
                     | "--profile"
                     | "--approve-for-me"
+                    | "--not-so-yolo"
                     | "--full-auto"
                     | "--dangerously-bypass-approvals-and-sandbox"
-            ) || (!name.starts_with("--")
-                && ["-s", "-a", "-p"].iter().any(|flag| name.starts_with(flag)))
+            ) || ["-s", "-a", "-p"].iter().any(|flag| name.starts_with(flag))
+            {
+                return true;
+            }
+            // Only an override following a config flag has policy meaning.
+            // A bare prompt can itself start with "sandbox_mode=".
+            let setting = match name {
+                "-c" | "--config" if arg == name => args.get(index + 1).map(String::as_str),
+                "-c" | "--config" => Some(value),
+                _ => arg.strip_prefix("-c"),
+            };
+            setting
+                .and_then(|override_| override_.split_once('='))
+                .is_some_and(|(key, _)| {
+                    matches!(
+                        key.trim().trim_matches(['"', '\'']),
+                        "approval_policy" | "sandbox_mode" | "approvals_reviewer"
+                    )
+                })
         });
     if !explicit {
         args.splice(0..0, CODEX_AUTO_REVIEW_ARGS.map(str::to_owned));
@@ -530,6 +542,16 @@ impl Approver {
         }
     }
 
+    /// The person can move the pointer between display and the first
+    /// observation. Neither the decision nor a late verdict owns that choice.
+    pub(crate) fn keep_selection(&mut self, now: Instant, step: &mut ApproverStep) {
+        step.keys = None;
+        step.judge = None;
+        if let Some(pending) = self.current.as_mut() {
+            pending.person_took_over(now);
+        }
+    }
+
     /// Settles the request on screen when the client exits. It is settled as its leaving
     /// the screen would settle it only when `last` shows the client moved on: another
     /// request, or the client's prompt. So it is approved only if Vapor's Enter was
@@ -607,14 +629,7 @@ impl Approver {
                 .and_then(|ago| now.checked_sub(ago))
                 .is_some_and(|at| at >= pending.first_seen)
         {
-            pending.record.rationale = Some(
-                match pending.phase {
-                    Phase::Judging => "You took over while Vapor was reviewing the request.",
-                    _ => "You took over before Vapor submitted the approved choice.",
-                }
-                .into(),
-            );
-            pending.phase = Phase::PersonTook(now);
+            pending.person_took_over(now);
         }
 
         // The request on screen is no longer the one being handled: settle the old one.
@@ -933,6 +948,19 @@ impl Approver {
             },
             judge,
         )
+    }
+}
+
+impl Pending {
+    fn person_took_over(&mut self, now: Instant) {
+        let why = match self.phase {
+            Phase::Judging => "You took over while Vapor was reviewing the request.",
+            Phase::Approving => "You took over before Vapor submitted the approved choice.",
+            _ => return,
+        };
+        self.enter_handed = None;
+        self.record.rationale = Some(why.into());
+        self.phase = Phase::PersonTook(now);
     }
 }
 
@@ -1511,6 +1539,37 @@ mod tests {
         assert_eq!(rig.at(500, Some(&moved), None).keys, None);
         assert_eq!(rig.at(510, Some(&moved), None).keys, None);
         assert_eq!(rig.at(515, Some(&moved), None).keys, Some(&b"\r"[..]));
+    }
+
+    #[test]
+    fn menu_input_before_the_first_observation_keeps_the_selected_choice() {
+        // spec[verify approval-request.reread]
+        for selected in [0, 1] {
+            let mut rig = Rig::new(ApprovalMode::Auto);
+            let r = request("cargo test", 0);
+            let mut first = rig.unwritten_at(50, Some(&r), Some(5));
+            let id = first.judge.as_ref().unwrap().0.clone();
+            rig.approver
+                .keep_selection(rig.start + Duration::from_millis(50), &mut first);
+            assert!(first.keys.is_none() && first.judge.is_none());
+            rig.approver.judged(
+                &id,
+                Ok((
+                    Verdict::Approve {
+                        rationale: "fixture".into(),
+                    },
+                    judge(),
+                )),
+                1001,
+            );
+            let moved = request("cargo test", selected);
+            for tick in [200, 800, 1_600] {
+                let step = rig.at(tick, Some(&moved), Some(tick - 45));
+                assert!(step.judge.is_none() && step.keys.is_none());
+            }
+            let done = rig.at(1_700, None, Some(1_655));
+            assert_eq!(done.records[0].state, ApprovalState::Answered);
+        }
     }
 
     #[test]

@@ -123,31 +123,74 @@ impl VaporStore {
     pub fn pending_plugin_offers(&self) -> Result<Vec<SignedPluginOffer>, String> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let rows=guard.conn.query(
-            "SELECT o.publisher,o.sha256,o.bundle FROM _vapor_plugin_offers o
+            "SELECT o.publisher,o.sha256,o.bundle,o.id FROM _vapor_plugin_offers o
              LEFT JOIN _vapor_plugins p ON p.plugin_id = o.id
              WHERE o.bundle IS NOT NULL AND o.publisher != COALESCE((SELECT value FROM _vapor_meta WHERE key='plugin_author'),'') AND (p.signature_hex IS NULL OR (p.signer_pubkey_hex = o.publisher AND p.signature_hex != o.signature))
              ORDER BY o.id", &[])?;
-        rows.into_iter()
-            .map(|row| {
-                let bytes = row.get_blob(2);
-                let package = serde_json::from_slice(&bytes)
-                    .map_err(|e| format!("invalid stored plugin offer: {e}"))?;
-                Ok(SignedPluginOffer {
+        drop(guard);
+        Ok(rows
+            .into_iter()
+            .filter_map(|row| {
+                let (publisher, sha256, bytes, id) = (
+                    row.get_string(0),
+                    row.get_string(1),
+                    row.get_blob(2),
+                    row.get_string(3),
+                );
+                let package = registry_store::stored_package(&id, &sha256, &publisher, &bytes)?;
+                Some(SignedPluginOffer {
                     package,
-                    publisher: row.get_string(0),
-                    sha256: row.get_string(1),
+                    publisher,
+                    sha256,
                     bytes: bytes.len(),
                 })
             })
-            .collect()
+            .collect())
     }
 
     /// Preview/approval callers bind the digest to the reviewed package on this device.
     pub fn plugin_offer_bytes(&self, id: &str, sha256: &str) -> Result<Option<Vec<u8>>, String> {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        Ok(guard.conn.query("SELECT bundle FROM _vapor_plugin_offers WHERE id=?1 AND sha256=?2 AND bundle IS NOT NULL",
-            &[SqlVal::from(id),SqlVal::from(sha256)])?.first().map(|r|r.get_blob(0)))
+        let rows=self.inner.lock().unwrap_or_else(|e| e.into_inner()).conn.query(
+            "SELECT bundle,publisher FROM _vapor_plugin_offers WHERE id=?1 AND sha256=?2 AND length(bundle)<=?3",
+            &[id.into(),sha256.into(),(MAX_PACKAGE_BYTES as u64).into()])?;
+        Ok(rows.first().and_then(|row| {
+            let raw = row.get_blob(0);
+            registry_store::stored_package(id, sha256, &row.get_string(1), &raw)?;
+            Some(raw)
+        }))
     }
+}
+
+pub(super) fn shareable_contents(raw: &[u8]) -> bool {
+    let Ok(mut contents) = serde_json::from_slice::<Value>(raw) else {
+        return false;
+    };
+    scrub_secrets(&mut contents) == 0
+}
+
+/// The sync envelope contains exactly one package column. Only that original
+/// byte sequence and its verified metadata may leave this host.
+pub(super) fn sendable(id: &str, envelope: &Value) -> bool {
+    let Some(offer) = envelope
+        .as_object()
+        .filter(|v| v.len() == 1)
+        .and_then(|v| v.get("package"))
+        .and_then(Value::as_object)
+        .filter(|v| v.len() == 4)
+    else {
+        return false;
+    };
+    let (Some(publisher), Some(sha), Some(len), Some(raw)) = (
+        offer.get("publisher").and_then(Value::as_str),
+        offer.get("sha256").and_then(Value::as_str),
+        offer.get("bytes").and_then(Value::as_u64),
+        offer.get("json").and_then(Value::as_str),
+    ) else {
+        return false;
+    };
+    raw.len() as u64 == len
+        && registry_store::stored_package(id, sha, publisher, raw.as_bytes()).is_some()
+        && shareable_contents(raw.as_bytes())
 }
 
 pub(super) fn queue(
@@ -267,15 +310,18 @@ mod tests {
     use super::*;
 
     fn signed(source: &str, key: &[u8]) -> Vec<u8> {
+        signed_id("local/lens", source, key)
+    }
+
+    fn signed_id(id: &str, source: &str, key: &[u8]) -> Vec<u8> {
         let permissions = PluginPermissions {
             ui_slots: vec!["session.row.badges".into()],
             ..Default::default()
         };
         let signature =
-            sign_plugin_bundle(key, "local/lens", "1.2.3", source.as_bytes(), &permissions)
-                .unwrap();
+            sign_plugin_bundle(key, id, "1.2.3", source.as_bytes(), &permissions).unwrap();
         serde_json::to_vec_pretty(&SignedPackage {
-            id: "local/lens".into(),
+            id: id.into(),
             version: "1.2.3".into(),
             permissions,
             source: source.into(),
@@ -298,6 +344,152 @@ mod tests {
             envelope: op.envelope,
             device_id: None,
         }
+    }
+
+    #[test]
+    fn package_review_and_sync_refuse_unrecognized_installation_data() {
+        let (key, publisher) = generate_ed25519_keypair().unwrap();
+        let package: serde_json::Value =
+            serde_json::from_slice(&signed("export default {}", &key)).unwrap();
+        let store = VaporStore::open_in_memory("left").unwrap();
+        for pointer in ["/permissions", ""] {
+            let mut input = package.clone();
+            input.pointer_mut(pointer).unwrap()["local_state"] =
+                serde_json::json!({"project":"private fixture"});
+            let bytes = serde_json::to_vec(&input).unwrap();
+            assert!(
+                store.stage_signed_package(&bytes, &publisher).is_err(),
+                "staged data at {pointer}"
+            );
+            assert!(
+                store
+                    .install_signed_package(&bytes, &publisher, true, 1)
+                    .is_err()
+            );
+            assert!(store.shareable_registry_index().unwrap().is_empty());
+            assert!(store.local_registry_index().unwrap().is_empty());
+            assert!(store.list_registered_plugins().unwrap().is_empty());
+            assert_eq!(store.outbox_len().unwrap(), 0);
+        }
+    }
+
+    // An older reader ignored a permission field during verification and kept
+    // every byte of the artifact. Simulate its disk state without going through
+    // the decoder under test.
+    fn legacy_offers() -> (VaporStore, Vec<u8>) {
+        let store = VaporStore::open_in_memory("upgrade").unwrap();
+        let (key, publisher) = generate_ed25519_keypair().unwrap();
+        let valid = signed("return []", &key);
+        {
+            let guard = store.inner.lock().unwrap();
+            for (id, index) in [("local/legacy", 1), ("local/lens", 2)] {
+                let mut raw = signed_id(id, "return []", &key);
+                let signed: SignedPackage = serde_json::from_slice(&raw).unwrap();
+                if index == 1 {
+                    let mut old: Value = serde_json::from_slice(&raw).unwrap();
+                    old["permissions"]["private"] = json!("installation fixture");
+                    raw = serde_json::to_vec(&old).unwrap();
+                }
+                let sha = hex_encode(&Sha256::digest(&raw));
+                let envelope = json!({"package":{"publisher":publisher,"sha256":sha,"bytes":raw.len(),"json":std::str::from_utf8(&raw).unwrap()}});
+                let hlc = guard.stamp(index).unwrap();
+                guard.conn.execute("INSERT INTO _vapor_outbox(namespace,table_name,pk,op,hlc,fence,changed_cols_json,envelope_json)
+                    VALUES('core','core_plugins',?1,'upsert',?2,0,'[\"package\"]',?3)",
+                    &[id.into(),hlc.as_str().into(),envelope.to_string().into()]).unwrap();
+                save(
+                    &guard.conn,
+                    id,
+                    hlc.as_str(),
+                    &publisher,
+                    &sha,
+                    &signed.signature,
+                    Some(&raw),
+                )
+                .unwrap();
+            }
+        }
+        (store, valid)
+    }
+
+    #[test]
+    fn old_queued_package_cannot_leave_after_an_upgrade_or_starve_the_next_offer() {
+        let (db, valid) = legacy_offers();
+        let (batch, _) = legacy_offers();
+        assert_eq!(batch.pending_outbox_ops(3).unwrap().len(), 1);
+        let ops = db.pending_outbox_ops(1).unwrap();
+        assert_eq!(ops.len(), 1);
+        assert_eq!(ops[0].pk, "local/lens");
+        assert_eq!(
+            ops[0].envelope["package"]["json"]
+                .as_str()
+                .unwrap()
+                .as_bytes(),
+            valid
+        );
+        assert_eq!(db.outbox_len().unwrap(), 2);
+        assert_eq!(db.pending_outbox_ops(3).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn neither_registry_advertises_an_old_package_with_undeclared_fields() {
+        let (db, valid) = legacy_offers();
+        for index in [
+            db.local_registry_index().unwrap(),
+            db.shareable_registry_index().unwrap(),
+        ] {
+            assert_eq!(index.len(), 1);
+            assert_eq!(index[0]["id"], "local/lens");
+        }
+        let old_sha = db
+            .inner
+            .lock()
+            .unwrap()
+            .conn
+            .query(
+                "SELECT sha256 FROM _vapor_plugin_offers WHERE id='local/legacy'",
+                &[],
+            )
+            .unwrap()[0]
+            .get_string(0);
+        assert!(
+            db.staged_package("local/legacy", &old_sha)
+                .unwrap()
+                .is_none()
+        );
+        assert!(db.shareable_registry_blob(&old_sha).unwrap().is_none());
+        let sha = hex_encode(&Sha256::digest(&valid));
+        assert_eq!(db.shareable_registry_blob(&sha).unwrap().unwrap().0, valid);
+    }
+
+    #[test]
+    fn one_invalid_stored_offer_leaves_other_reviewable_packages_visible() {
+        let (db, valid) = legacy_offers();
+        let offers = db.pending_plugin_offers().unwrap();
+        assert_eq!(offers.len(), 1);
+        let offer = &offers[0];
+        assert_eq!(offer.package.id, "local/lens");
+        assert_eq!(
+            db.plugin_offer_bytes("local/lens", &offer.sha256)
+                .unwrap()
+                .unwrap(),
+            valid
+        );
+        let old_sha = db
+            .inner
+            .lock()
+            .unwrap()
+            .conn
+            .query(
+                "SELECT sha256 FROM _vapor_plugin_offers WHERE id='local/legacy'",
+                &[],
+            )
+            .unwrap()[0]
+            .get_string(0);
+        assert!(
+            db.plugin_offer_bytes("local/legacy", &old_sha)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
