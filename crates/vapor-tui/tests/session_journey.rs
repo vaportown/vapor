@@ -53,7 +53,9 @@ fn checkpoint(state: &TuiState, cols: u16, name: &str) -> String {
         }
         text.push('\n');
     }
-    if let Some(dir) = std::env::var_os("RA_WALK_DIR") {
+    if let Some(dir) =
+        std::env::var_os("VLINT_WALK_DIR").or_else(|| std::env::var_os("RA_WALK_DIR"))
+    {
         svg.push_str("</g></svg>");
         std::fs::write(std::path::Path::new(&dir).join(name), svg).unwrap();
     }

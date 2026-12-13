@@ -4738,7 +4738,33 @@ fn child_open_conversation(
     cwd: &str,
     profile: Option<&Path>,
 ) -> Option<PathBuf> {
-    let path = owned_conversation(vapor_os::process::tree_writable_files(pid)?, provider, cwd)?;
+    let started = Instant::now();
+    let files = vapor_os::process::tree_writable_files(pid);
+    conversation_from_scan(provider, cwd, profile, files, || {
+        // Do not repeat a slow process query on the terminal thread.
+        if started.elapsed() >= Duration::from_millis(250) {
+            return None;
+        }
+        vapor_os::process::tree_writable_files(pid)
+    })
+}
+
+fn conversation_from_scan(
+    provider: ProviderKind,
+    cwd: &str,
+    profile: Option<&Path>,
+    files: Option<Vec<PathBuf>>,
+    retry: impl FnOnce() -> Option<Vec<PathBuf>>,
+) -> Option<PathBuf> {
+    // A helper can exit between enumerating descendants and reading their
+    // descriptors. Retry that incomplete sample once. An empty or ambiguous
+    // complete sample is conclusive, even if a later scan would differ.
+    let files = match files {
+        Some(files) => files,
+        None if provider == ProviderKind::Codex => retry()?,
+        None => return None,
+    };
+    let path = owned_conversation(files, provider, cwd)?;
     if provider == ProviderKind::Codex
         && let Some(profile) = profile
         && !path.starts_with(profile.join("sessions").canonicalize().ok()?)
@@ -7811,9 +7837,25 @@ mod tests {
             &["--sandbox=read-only"][..],
             &["-a", "never"][..],
             &["--approve-for-me"][..],
+            &["--not-so-yolo"][..],
             &["-c", "approvals_reviewer=user"][..],
+            &["-c", " approval_policy = 'untrusted'"][..],
+            &["--config", r#""sandbox_mode" = "read-only""#][..],
+            &["--config='approvals_reviewer' = 'user'"][..],
+            &["-capproval_policy=on-request"][..],
+            &["-c=sandbox_mode=read-only"][..],
         ] {
             assert_eq!(launch(explicit, ApprovalMode::Auto, true), explicit);
+        }
+        for prompt in [
+            &["--", "--not-so-yolo"][..],
+            &["--", "sandbox_mode=read-only"][..],
+            &["approval_policy=untrusted"][..],
+        ] {
+            assert_eq!(
+                launch(prompt, ApprovalMode::Auto, true),
+                [permissions.as_slice(), prompt].concat()
+            );
         }
         assert_eq!(launch(&model_args, ApprovalMode::Review, true), model_args);
         assert_eq!(launch(&model_args, ApprovalMode::Auto, false), model_args);
@@ -8272,6 +8314,47 @@ fi
     }
 
     #[test]
+    fn codex_writer_rechecks_an_interrupted_tree_once_and_respects_a_complete_scan() {
+        // spec[verify session.rotation.at-limit]
+        let dir = unique_temp_dir("codex-writer");
+        let sessions = dir.join("sessions");
+        fs::create_dir_all(&sessions).unwrap();
+        let cwd = dir.to_str().unwrap();
+        let first = sessions.join("rollout-1.jsonl");
+        let second = sessions.join("rollout-2.jsonl");
+        for (file, id) in [(&first, "client"), (&second, "sibling")] {
+            let meta = serde_json::json!({"type":"session_meta","payload":{
+                "id":id, "cwd":cwd, "source":"cli", "thread_source":"user"
+            }});
+            fs::write(file, format!("{meta}\n")).unwrap();
+        }
+        let owned = Some(vec![first.clone()]);
+        let both = Some(vec![first.clone(), second]);
+        for (scans, expected) in [
+            (
+                vec![None, owned.clone()],
+                Some(first.canonicalize().unwrap()),
+            ),
+            (vec![None, None], None),
+            (vec![None, both.clone()], None),
+            (vec![both], None),
+            (vec![Some(Vec::new())], None),
+        ] {
+            let mut scans = scans.into_iter();
+            let first = scans.next().unwrap();
+            let result =
+                conversation_from_scan(ProviderKind::Codex, cwd, Some(&dir), first, || {
+                    scans
+                        .next()
+                        .expect("must accept the result of a complete scan")
+                });
+            assert_eq!(result, expected);
+            assert_eq!(scans.len(), 0);
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn codex_inline_earned_reset_skips_rotation_and_emits_lifecycle_events() {
         assert_codex_inline_earned_reset(true, false);
     }
@@ -8325,13 +8408,15 @@ fi
         } else {
             String::new()
         };
+        // Let the shell display the limit itself. A short-lived helper here
+        // would race the ownership check that this test expects to succeed.
         let script = dir.join("mock_codex.sh");
         write_script(
             &script,
             &format!(
                 "#!/bin/bash\n\
                  {descriptor}\n\
-                 cat '{limit}'\n\
+                 printf '%s' \"$(< '{limit}')\"\n\
                  read -r -t 8 < '{fifo}' || exit 8\n\
                  printf \"\\033[2J\\033[HContinuing after reset\\r\\n\"\n\
                  exit 0\n",

@@ -1013,58 +1013,80 @@ impl VaporStore {
     /// Reads up to `limit` pending deduplicated [`SyncOp`]s from `_vapor_outbox` ordered by `local_seq ASC`.
     pub fn pending_outbox_ops(&self, limit: usize) -> Result<Vec<SyncOp>, String> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let rows = guard.conn.query(
-            "SELECT local_seq, namespace, table_name, pk, op, hlc, fence, changed_cols_json, envelope_json
-             FROM _vapor_outbox WHERE local_seq NOT IN (SELECT local_seq FROM _vapor_sync_deferred)
-             ORDER BY local_seq ASC
-             LIMIT ?1",
-            &[SqlVal::from(limit as i64)],
-        )?;
-        let mut ops = Vec::with_capacity(rows.len());
-        for row in rows {
-            let changed_cols: Vec<String> = row.json(7).unwrap_or_default();
-            let mut envelope: Value = row.json(8).unwrap_or(Value::Object(Default::default()));
-            let namespace = row.get_string(1);
-            let op = row.get_string(4);
-            // Older Forum triggers on newer SQLite stored the per-field clock object
-            // as JSON text. Preserve already queued edits without rewriting the outbox.
-            if namespace == "plugin:forum"
-                && op == "upsert"
-                && let Some(clocks) = envelope.get_mut("_col_hlcs")
-                && let Some(raw) = clocks.as_str()
-                && let Ok(Value::Object(fields)) = serde_json::from_str(raw)
-                && fields.values().all(Value::is_string)
-            {
-                *clocks = Value::Object(fields);
+        let mut ops = Vec::new();
+        let mut after = 0_i64;
+        while ops.len() < limit {
+            let remaining = i64::try_from(limit - ops.len()).unwrap_or(i64::MAX);
+            let rows = guard.conn.query(
+                "SELECT local_seq, namespace, table_name, pk, op, hlc, fence, changed_cols_json, envelope_json
+                 FROM _vapor_outbox WHERE local_seq > ?2 AND local_seq NOT IN (SELECT local_seq FROM _vapor_sync_deferred)
+                 ORDER BY local_seq ASC LIMIT ?1",
+                &[remaining.into(), after.into()],
+            )?;
+            let Some(last) = rows.last() else { break };
+            after = last.get_i64(0);
+            let mut deferred = false;
+            for row in rows {
+                let changed_cols: Vec<String> = row.json(7).unwrap_or_default();
+                let mut envelope: Value = row.json(8).unwrap_or(Value::Object(Default::default()));
+                let namespace = row.get_string(1);
+                let table = row.get_string(2);
+                let pk = row.get_string(3);
+                let op = row.get_string(4);
+                // Older Forum triggers on newer SQLite stored the per-field clock object
+                // as JSON text. Preserve already queued edits without rewriting the outbox.
+                if namespace == "plugin:forum"
+                    && op == "upsert"
+                    && let Some(clocks) = envelope.get_mut("_col_hlcs")
+                    && let Some(raw) = clocks.as_str()
+                    && let Ok(Value::Object(fields)) = serde_json::from_str(raw)
+                    && fields.values().all(Value::is_string)
+                {
+                    *clocks = Value::Object(fields);
+                }
+                if namespace == "core" && table == "core_tasks" && op == "upsert" {
+                    scrub::scrub_task_envelope(&pk, &mut envelope);
+                } else {
+                    scrub_secrets(&mut envelope);
+                }
+                // Every push reads its ops here, so this is where a session record and a
+                // session facet row take their sent form. It also covers rows queued by a
+                // build that sent them readable.
+                blank_sent_envelope(&namespace, &table, &pk, &mut envelope);
+                if namespace == "core"
+                    && table == "core_plugins"
+                    && op == "upsert"
+                    && (changed_cols != ["package"] || !offers::sendable(&pk, &envelope))
+                {
+                    // Keep older unreviewable bytes local. A newly queued replacement
+                    // gets its own sequence and can sync normally.
+                    guard.conn.execute("INSERT OR IGNORE INTO _vapor_sync_deferred SELECT local_seq,'package needs review' FROM _vapor_outbox WHERE local_seq=?1",
+                    &[row.get_i64(0).into()])?;
+                    deferred = true;
+                    continue;
+                }
+                ops.push(SyncOp {
+                    local_seq: row.get_i64(0),
+                    namespace,
+                    table,
+                    pk,
+                    op,
+                    hlc: HlcStamp(row.get_string(5)),
+                    fence: row.get_i64(6),
+                    changed_cols: changed_cols
+                        .into_iter()
+                        .filter(|k| k != "pid")
+                        .map(|k| {
+                            let v = envelope.get(&k).cloned().unwrap_or(Value::Null);
+                            (k, v)
+                        })
+                        .collect(),
+                    envelope,
+                });
             }
-            scrub_secrets(&mut envelope);
-            // Every push reads its ops here, so this is where a session record and a
-            // session facet row take their sent form. It also covers rows queued by a
-            // build that sent them readable.
-            blank_sent_envelope(
-                &namespace,
-                &row.get_string(2),
-                &row.get_string(3),
-                &mut envelope,
-            );
-            ops.push(SyncOp {
-                local_seq: row.get_i64(0),
-                namespace,
-                table: row.get_string(2),
-                pk: row.get_string(3),
-                op,
-                hlc: HlcStamp(row.get_string(5)),
-                fence: row.get_i64(6),
-                changed_cols: changed_cols
-                    .into_iter()
-                    .filter(|k| k != "pid")
-                    .map(|k| {
-                        let v = envelope.get(&k).cloned().unwrap_or(Value::Null);
-                        (k, v)
-                    })
-                    .collect(),
-                envelope,
-            });
+            if !deferred {
+                break;
+            }
         }
         Ok(ops)
     }
@@ -2211,7 +2233,7 @@ fn write_task_with(
     let changed_cols_json = serde_json::to_string(&changed_cols).map_err(|e| e.to_string())?;
 
     // Outbound envelope is scrubbed before entering SQLite triggers / _vapor_outbox.
-    scrub_secrets(&mut new_val);
+    scrub::scrub_task_envelope(&task.id, &mut new_val);
     let envelope_json = {
         if let Some(object) = new_val.as_object_mut() {
             object.remove("pid");
@@ -3365,6 +3387,9 @@ fn paths_overlap(a: &[String], b: &[String]) -> bool {
 
 #[cfg(test)]
 mod sent_text_tests;
+
+#[cfg(test)]
+mod task_id_sync_tests;
 
 #[cfg(test)]
 mod session_facet_tests;

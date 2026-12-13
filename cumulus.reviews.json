@@ -1,0 +1,92 @@
+{
+  "field.evidence": {
+    "assessment": "supported",
+    "date": "2026-12-13",
+    "evidence": "At eb003b0, valid_body accepts one to eight supporting or challenging observations. Raising the upper bound to nine in a disposable copy flagged only the evidence passage, even with the previous expression in a comment.",
+    "fingerprint": "6fdec9254bb3f35ded68397ef354b931e58b3df31878b64b24b2f21c1e568227"
+  },
+  "field.grants": {
+    "assessment": "supported",
+    "date": "2026-12-13",
+    "evidence": "At eb003b0, the grant validator rejects more than 32 writes. The conditional update in field_memory/write.rs requires used below max_writes, so a zero grant cannot add a revision. The local Field capability and grant test passed.",
+    "fingerprint": "f21ef8bfd9c568b8d14c80558d3fdf7cc787e1d5ec205490f4e44b267ae0ec4d"
+  },
+  "forum.navigation": {
+    "assessment": "supported",
+    "date": "2026-12-13",
+    "evidence": "Four Forum session journey tests passed. In workspace_keys.rs and app.rs, 3 loads Forum, Enter selects the thread, brackets change page, and Esc clears the thread. command.rs sends the project, thread, and cursor to forum_page_at. Vapor for Mac and iOS 0.14.27 call answerForumQuestion in MainWindowView.swift and IOSForumPage.swift.",
+    "fingerprint": "7cecf5e79d286b8799e4b1d13f2cbb94be91fe63dadd6fb4bb79802faef3fb38"
+  },
+  "install.directory": {
+    "assessment": "supported",
+    "date": "2026-12-13",
+    "evidence": "The 0.7.24 installer defaults to ~/.local/bin. test-install.py at eb003b0 used VAPOR_INSTALL_DIR and a temporary home. Repeat installation and failed staging preserved the running daemon and its lease.",
+    "fingerprint": "77156079f83617cb9144581d65c64dcca724d5c51ab1495bd012515579828047"
+  },
+  "install.glibc": {
+    "assessment": "supported",
+    "date": "2026-12-13",
+    "evidence": "The installer and check-linux-gnu-abi.py agree on glibc 2.39 at eb003b0. The recorded libc outputs in test-install-target.py selected the GNU or musl archive as expected.",
+    "fingerprint": "1e2edca0aeff0feb98b3bdb17627fefd6463617926e12ca43c6968c5e68269da"
+  },
+  "install.platforms": {
+    "assessment": "supported",
+    "date": "2026-12-13",
+    "evidence": "At eb003b0, scripts/install.sh names Apple silicon, ARM64 Linux, and the GNU and musl targets for x86-64 Linux. The 0.7.24 release and test-install-target.py cover those targets.",
+    "fingerprint": "81f50fe9a68dfa78c137fcc7976efc5f89a01d076711142be6e01c8ae5a8b798"
+  },
+  "land.cancel": {
+    "assessment": "supported",
+    "date": "2026-12-13",
+    "evidence": "At eb003b0, ended sets its client deadline from CANCEL_WAIT (45 seconds). The daemon handles recall separately. The landing cancellation and queued-merge outcome tests passed.",
+    "fingerprint": "300429361ee79eb03576794e9080f8300f84e167949ec4a195087465b4d138c1"
+  },
+  "land.forges": {
+    "assessment": "supported",
+    "date": "2026-12-13",
+    "evidence": "At eb003b0, vapor land --forges --json returned ten families. The matrix, command table, landing guide, and agent guide distinguish merge and recall support from watch-only support. Editing a matrix capability reopened review. A nearby helper comment did not.",
+    "fingerprint": "ea630cbefd6880ca386e13394278934d46e2477ce20887e9182c87f09aa65932"
+  },
+  "mission.replay": {
+    "assessment": "supported",
+    "date": "2026-12-13",
+    "evidence": "The pinned vlint 0.8.0 walk ran the documented mission-lifecycle command at eb003b0 against the debug binaries and staged Trail. The isolated run verified restart, pause, a Forum answer, and recovery from an overrun.",
+    "fingerprint": "21a3822685cfe8f473b790cb6bf9977f4785c5bace39a1efc6a9d239b92ff6eb"
+  },
+  "pro.monthly": {
+    "assessment": "supported",
+    "date": "2026-12-12",
+    "evidence": "On 2026-12-12 the public https://vapor.town/api/billing/plans monthly plan had amountCents 1000, currency usd, and interval month. The Monthly option at https://vapor.town/pricing displayed $10/month.",
+    "fingerprint": "1a20a6248674fd016c4f5f0f800dcb4482d2aa06aeaa3e5493139e0fc1e0362f"
+  },
+  "rotation.handoff": {
+    "assessment": "supported",
+    "date": "2026-12-13",
+    "evidence": "At 22578c7 both providers filter for user and assistant turns. Claude Code drops the oldest turns above 20. Codex evicts the oldest before appending. Five handoff and rollout tests passed, including a two-turn Codex to Claude Code JSON handoff without a staged transcript. The watermark can contain the original path, and the bundle includes the terminal tail.",
+    "fingerprint": "94fcac969b66cd1dfd59f6f864fc97b3210090f8f697ca611f4bd05ab5100529"
+  },
+  "rotation.order": {
+    "assessment": "supported",
+    "date": "2026-12-13",
+    "evidence": "At eb003b0, ReplacementAdmitted requests CheckOriginalBeforeStop. Progress, renewed quota, or leaving the limit screen cancels the switch. The PTY test real_pty_original_progress_during_admission_cancels_the_rotation and the rotation tests passed.",
+    "fingerprint": "c0eb6ec3f8474daf1e7d12bfed86a32f9842a26bc2f7bd9b275b2a0ccea6a9b0"
+  },
+  "telemetry.consent": {
+    "assessment": "supported",
+    "date": "2026-12-13",
+    "evidence": "At 22578c7 consent::path uses XDG_CONFIG_HOME only for an absolute path on Linux. The macOS path test used synthetic homes. Override, queue, and LaunchAgent tests passed. The README, first-run notice, and disable confirmation limit the daemon setting to the same consent file.",
+    "fingerprint": "ce0c34bccb3083cb7ed1664b23537171315c8aebdda75695461d0ea2bf56bb37"
+  },
+  "terminal.replay": {
+    "assessment": "supported",
+    "date": "2026-12-13",
+    "evidence": "vlint 0.8.0 replayed find-session with the documented test and produced the regular, compact, empty-search, and recovery SVGs. The full headless journey suite passed 18 tests and wrote 63 matching SVGs under the current and legacy output variables.",
+    "fingerprint": "c16f4ace6540176cacac6c9269abb6f1616a7410c2402159b0d9221fa1212fb2"
+  },
+  "update.interval": {
+    "assessment": "supported",
+    "date": "2026-12-13",
+    "evidence": "At eb003b0, update.rs sets the next check to 12 hours plus a delay below 12 hours. The jitter_stays_in_range test passed. The two-minute initial delay has a separate spread.",
+    "fingerprint": "85ecc2e8aed9f57343e3db6e0f878bbb996c1749c862868fc871c048cf4c5971"
+  }
+}

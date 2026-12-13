@@ -662,11 +662,21 @@ fn is_false(value: &bool) -> bool {
 }
 
 impl TaskRecord {
-    /// Identifies a resume initiated by a native Claude conversation ID.
+    /// Whether the wrapper must register this resume before starting Claude.
+    /// Earlier session-ID resumes used an ordinary wrapper without that step.
     pub fn resumes_native_conversation(&self) -> bool {
         self.provider == ProviderKind::Claude
             && self.facets.get(RESUME_FACET).is_some_and(|resume| {
                 resume["from"].as_str().is_some_and(|original| {
+                    if resume["register_before_start"] == true {
+                        return !original.is_empty()
+                            && original != self.id
+                            && resume["id"].as_str().is_some_and(is_conversation_id)
+                            && self.id.rsplit_once("-resume-").is_some_and(|(base, at)| {
+                                original.split("-resume-").next() == Some(base)
+                                    && at.parse::<u64>().is_ok_and(|n| n.to_string() == at)
+                            });
+                    }
                     is_conversation_id(original)
                         && self
                             .id
@@ -1864,7 +1874,10 @@ pub struct MlIconResponse {
 }
 
 /// Capability permission scopes declared by a `.vpkg` or local Vapor plugin.
+/// Every accepted field must participate in the signed permission review.
+// spec[ref plugin.permission.scopes]
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PluginPermissions {
     #[serde(default)]
     pub storage: bool,

@@ -216,6 +216,13 @@ pub(crate) fn command_name(args: &[String]) -> &'static str {
 
 const USAGE: &str = "usage: vapor telemetry [status|enable|disable|reset [--force]]";
 
+fn disabled_text(consent: &std::path::Path) -> String {
+    format!(
+        "Telemetry is off in {consent:?}.\n\
+A running `vapord` applies the change when it next reads the same file."
+    )
+}
+
 /// `vapor telemetry status|enable|disable|reset`.
 pub(crate) fn run(args: &[String]) -> Result<i32, String> {
     let paths = Paths::current().ok_or("HOME must name an absolute folder")?;
@@ -253,9 +260,7 @@ pub(crate) fn run(args: &[String]) -> Result<i32, String> {
         "disable" => {
             consent::disable(&paths.consent).map_err(failed)?;
             spool::clear(&paths.state_dir);
-            println!(
-                "Telemetry is off for every Vapor app on this machine. Events not yet sent were deleted."
-            );
+            println!("{}", disabled_text(&paths.consent));
             Ok(0)
         }
         "reset" => {
@@ -325,6 +330,15 @@ fn status_text(paths: &Paths) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn telemetry_scope_names_the_consent_file_in_the_disable_message() {
+        let path = std::path::Path::new("/custom/vapor/telemetry.json");
+        let text = disabled_text(path);
+        assert!(text.contains("/custom/vapor/telemetry.json"));
+        assert!(text.contains("vapord"));
+        assert!(!text.contains("every Vapor app"));
+    }
 
     fn name(args: &[&str]) -> &'static str {
         command_name(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>())

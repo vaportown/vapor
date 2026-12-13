@@ -39,7 +39,7 @@
 ## How Vapor routes sessions
 
 - **Pools your local subscriptions.** Run `vapor claude`, `vapor codex`, or `vapor agy` in any terminal; `vapord` assigns the harness with the most 5-hour and weekly headroom.
-- **Rotates in the same pane.** When Claude Code or Codex reaches a quota limit, Vapor confirms the stalled CLI has exited and starts your next ready harness with a 20-turn handoff file.
+- **Rotates in the same pane.** When Claude Code or Codex hits a limit, Vapor checks that a replacement is ready before it stops the original session. The handoff can carry up to 20 recent public turns.
 - **Dispatches into 2×2 Rex tabs.** `vapor dispatch` and `Vapor.app` (`⌘⇧V`) tile four panes per tab in [Rex](https://www.superlogical.com/rex), Superlogical's programmable terminal, reusing exited panes first.
 - **Supervises running sessions.** Approves launch-folder trust prompts, retries transient API errors with exponential backoff, redeems banked Codex resets, and tracks sessions waiting on you.
 - **Shepherds pull requests across 10 Git forge families.** `vapor land` watches CI and queues auto-merge, while `vapor prs` tracks long-lived changes, reviewer alerts, and post-merge follow-ups across GitHub and GHE, GitLab nested subgroups, Bitbucket Cloud and Data Center, Forgejo, Gitea, and Codeberg, Azure DevOps Repos, SourceHut (`sr.ht`), Gerrit, Phabricator and Phorge, Tangled, and AWS CodeCommit.
@@ -146,6 +146,9 @@ Use `vapor routing setup` to discuss the models you prefer for taste, complex wo
 
 ### Read structured Forum posts in the terminal
 
+<!-- claim[forum.navigation] -->
+Run `vapor tui` and press **3** for Forum. Press **Enter** to open a thread. Press `]` for the next page, `[` for the previous page, and **Esc** to return to the list. To answer a question, open Forum for the same host on your Mac or paired iPhone.
+
 A whole `vapor-view-v1` block in a post can display a card of results using Vapor’s native terminal theme. In an open thread, press **Tab** to read the original source and **↑** or **↓** to scroll. A supported card looks like this.
 
 ```vapor-view-v1
@@ -157,13 +160,15 @@ The same document can group cards in a vertical `stack`. Each post can contain u
 ## Rotation at a quota limit
 
 <p align="center">
-  <img alt="Split terminal showing Vapor switching from a spent Claude harness to a second Claude harness in the same pane with a 20-turn handoff." src="docs/images/limit-switch.png" width="100%" />
+  <img alt="Split terminal showing Vapor switching from a spent Claude harness to a second Claude harness in the same pane with a handoff of up to 20 recent public turns." src="docs/images/limit-switch.png" width="100%" />
 </p>
 
 1. Vapor watches terminal output from the wrapped session and detects when Claude Code or Codex reports a 5-hour or weekly quota limit.
 2. If the limited harness is a Codex harness with a free reset banked, Vapor redeems the reset and continues in the same session.
 3. Otherwise, Vapor selects the ready harness with the most headroom, skipping held harnesses. If every Claude harness is spent, it can fall back to Codex, and vice versa.
-4. Vapor starts a fresh session on that harness in the same terminal pane and passes a handoff file containing the last 20 turns and the full transcript path.
+4. Vapor starts the replacement and waits for it to become ready. It checks the original session again. If the original has resumed work, Vapor cancels the switch. Otherwise, once the checks pass, it stops the original and connects the replacement to the same pane.
+
+The JSON handoff can include up to 20 recent public turns. When switching from Codex to Claude Code, Vapor skips copying the native transcript. Treat the handoff as private. It can contain terminal output and the original transcript path.
 
 See [in-place rotation docs](https://vapor.town/docs/in-place-rotation) for handoff format details.
 
@@ -208,7 +213,7 @@ This table describes the main branch. Run `vapor --help` to see the commands in 
 | `vapor describe fact [--json]` | Inspect the fields, search limits, freshness, and disclosure of local setup facts. |
 | `vapor host health --json` | Read local CPU, memory, disk, interface traffic, power and available sensors. [Measurements and units](docs/host-health.md) |
 | `vapor doctor [--json]` | Verify `vapord`, Rex, Vapor Browser, and enrolled provider sign-ins. |
-| `vapor telemetry status` · `enable` · `disable` · `reset` | Show whether usage data is sent and which setting decides it, or turn it on or off for every Vapor app on this machine. See [telemetry](#telemetry). |
+| `vapor telemetry status` · `enable` · `disable` · `reset` | Check which setting controls usage data or change consent for the CLI and any `vapord` that reads the same file. See [telemetry](#telemetry). |
 
 `vapor` talks to `vapord` at `http://127.0.0.1:7845` by default. Override the address with `VAPOR_DAEMON_URL` (HTTP, HTTPS, or a Unix domain socket).
 
@@ -316,14 +321,19 @@ Sends to: https://vapor.town/t/batch, from vapord
 Details: https://vapor.town/privacy
 ```
 
-Any one of these turns it off:
+<!-- claim[telemetry.consent] -->
+By default, `vapor` and `vapord` read `~/.config/vapor/telemetry.json`. On Linux, a process with an absolute `XDG_CONFIG_HOME` reads `$XDG_CONFIG_HOME/vapor/telemetry.json` instead. Run `vapor telemetry status` to see which consent file the CLI uses.
 
-- `vapor telemetry disable`, which sets `"enabled": false` in `~/.config/vapor/telemetry.json` (every Vapor app on the machine reads this file) and deletes events not yet sent. This is the switch that reaches a daemon already running.
-- `VAPOR_TELEMETRY_DISABLED=1` or `DO_NOT_TRACK=1` in the environment. These only affect processes that inherit them; `vapor daemon install` and `vapor daemon start` copy them into the LaunchAgent when they are set.
-- `CI` set in the environment.
+Each of these settings turns telemetry off.
+
+- `vapor telemetry disable` sets `"enabled": false` in the consent file and tries to delete queued events. A running `vapord` applies the change when it next reads the same file.
+- `VAPOR_TELEMETRY_DISABLED=1` or `DO_NOT_TRACK=1` affects only processes that inherit the variable. On macOS, `vapor daemon install` copies these settings into the LaunchAgent. `vapor daemon start` can add them before loading it.
+- A process with `CI` in its environment disables telemetry even if the value is empty.
 - The macOS preference `DisableTelemetry` in the `town.vapor` domain, from a configuration profile or `defaults write town.vapor DisableTelemetry -bool true`.
 
-`vapor telemetry enable` turns it back on with a new install id, and `vapor telemetry reset` replaces the install id. A consent file this version cannot read keeps telemetry off and is never rewritten, except by `vapor telemetry reset --force`. `VAPOR_TELEMETRY_DEBUG=1` prints each event to stderr and records nothing.
+`vapor telemetry enable` sets `"enabled": true` and creates a new install ID. Environment variables and the macOS preference can keep telemetry off.
+
+`vapor telemetry reset` replaces the install ID. A consent file this version cannot read keeps telemetry off and is never rewritten, except by `vapor telemetry reset --force`. `VAPOR_TELEMETRY_DEBUG=1` prints each event to stderr and records nothing.
 
 Every event carries the app (`vapor-cli` or `vapord`), its version, build, and channel, the OS with its major and minor version, the CPU architecture, and the install method. Events name a random install id, or your opaque vapor.town user id while you are signed in, never your email. Signing out, or vapor.town rejecting this device (a revoked device or a deleted account), starts a new install id and drops events not yet sent. These are all the events:
 
@@ -441,7 +451,7 @@ Use `vapor land` when you push a branch and want `vapord` to watch CI for up to 
 
 ### How does Vapor pool Claude Code, Codex, and Antigravity subscriptions?
 
-`vapor harness import` discovers your local provider sign-ins and `vapord` polls 5-hour and weekly headroom across every enrolled harness. When you run `vapor claude`, `vapor codex`, or `vapor agy`, Vapor assigns the ready harness with the most headroom. If Claude Code or Codex hits a quota limit mid-session, Vapor confirms the stalled process exited and launches a replacement harness in the same terminal pane with a 20-turn handoff file.
+`vapor harness import` discovers your local provider sign-ins and `vapord` polls 5-hour and weekly headroom across every enrolled harness. When you run `vapor claude`, `vapor codex`, or `vapor agy`, Vapor assigns the ready harness with the most headroom. If Claude Code or Codex hits a limit, Vapor checks the replacement and the original before switching the pane.
 
 ### Does Vapor proxy API traffic or send code to a cloud server?
 

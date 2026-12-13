@@ -4198,6 +4198,14 @@ mod unix_e2e {
     /// When no Claude harness has room, a Codex harness takes the session: its client gets
     /// the handoff, and none of the Claude client's options or model.
     fn real_pty_hands_a_claude_session_to_codex_when_no_claude_harness_has_room() {
+        check_cross_provider_rotation(false);
+    }
+
+    fn real_pty_a_provider_pin_applies_only_to_the_first_launch() {
+        check_cross_provider_rotation(true);
+    }
+
+    fn check_cross_provider_rotation(pin_initial_provider: bool) {
         let dir = unique_temp_dir("cross-provider");
         let store = LocalPoolStore::in_memory();
         let cfg_a = dir.join("cfg-a");
@@ -4226,6 +4234,7 @@ mod unix_e2e {
             ),
         );
         let mut config = RunnerConfig::new(ProviderKind::Claude, dir.to_string_lossy().as_ref());
+        config.pin_initial_provider = pin_initial_provider;
         config.session_id = SessionId("e2e-cross-provider-1".to_string());
         config.pace = fast_pace();
         config.handoff_dir = dir.join("handoffs");
@@ -4511,6 +4520,7 @@ mod unix_e2e {
     /// same required CI jobs, slowest first. A test listed here is a test this file has,
     /// like any other.
     pub(crate) const LONG_RUN: &[crate::harness::Trial] = trials![
+        real_pty_a_provider_pin_applies_only_to_the_first_launch,
         real_pty_rotation_copies_a_conversation_another_account_started,
         real_pty_answers_the_launch_copy_question_only_for_the_signed_in_account,
         real_pty_rotation_takes_back_what_it_left_on_a_harness_it_passed_over,
