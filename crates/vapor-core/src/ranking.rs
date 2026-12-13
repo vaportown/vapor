@@ -241,8 +241,9 @@ pub fn lifts_at(readiness: &AccountReadiness) -> Option<u64> {
 
 /// Until when a harness whose session showed a usage limit is kept out of routing: the
 /// latest reset among its full meters (whole-harness or per model), else the earliest reset
-/// any meter names, else an hour. A limit the client showed outranks a meter that says
-/// there is room.
+/// any meter names capped at an hour (`LIMIT_SEEN_SECS`), else an hour. A limit the client
+/// showed outranks a meter that says there is room without locking a harness out for days
+/// when no meter is full.
 pub fn limit_seen_until(account: &AccountRecord, now_secs: u64) -> u64 {
     let windows: Vec<&QuotaWindow> = account
         .usage
@@ -258,13 +259,19 @@ pub fn limit_seen_until(account: &AccountRecord, now_secs: u64) -> u64 {
         .filter(|window| window.resets_at_secs.is_some_and(|at| at > now_secs))
         .collect();
     let reset = |w: &&QuotaWindow| w.resets_at_secs.unwrap_or_default();
+    let fallback = now_secs.saturating_add(LIMIT_SEEN_SECS);
     windows
         .iter()
         .filter(|w| w.used >= BasisPoints::FULL)
         .map(reset)
         .max()
-        .or_else(|| windows.iter().map(reset).min())
-        .unwrap_or(now_secs.saturating_add(LIMIT_SEEN_SECS))
+        .unwrap_or_else(|| {
+            windows
+                .iter()
+                .map(reset)
+                .min()
+                .map_or(fallback, |earliest| earliest.min(fallback))
+        })
 }
 
 /// Returns `true` if `account` satisfies basic eligibility constraints for a request.
@@ -468,9 +475,12 @@ mod tests {
             earned_reset_available: false,
         });
         assert_eq!(limit_seen_until(&account, 100), 80_000);
-        // No meter is full: the earliest reset any meter names, when Vapor looks again.
+        // No meter is full: earliest reset if within an hour, otherwise capped at an hour.
         account.usage.as_mut().unwrap().groups.clear();
         assert_eq!(limit_seen_until(&account, 100), 1_000);
+        // Only a multi-day weekly meter with headroom: cap cooldown at an hour, not days.
+        account.usage.as_mut().unwrap().five_hour = None;
+        assert_eq!(limit_seen_until(&account, 100), 3_700);
         assert!(!account_limit(&account, 100));
         account.usage.as_mut().unwrap().weekly = Some(window(10_000, Some(90_000)));
         assert!(account_limit(&account, 100));

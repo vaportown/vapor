@@ -86,8 +86,8 @@
   "routing.threshold": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "Ran cargo test -p vapor --lib readme_claude_launch and the ranking and lease properties. Both strategies selected B at 90% and A at 89% when B used 60% weekly. At 80% weekly B ranked first but took only a Standard session with the default reserve. With a 10 fuel reserve, B took Frontier at 79% and A at 80%.",
-    "fingerprint": "a91652b31a2d2de4ebacc97e20316eb3837ba6fdb0b9baf0265ec364f96722a5"
+    "evidence": "crates/vapor-core/src/ranking.rs at a8697012 only caps limit_seen_until fallback cooldown; five-hour 90% ranking threshold, 80% weekly Frontier eligibility, and reserve tier selection are unchanged; cargo test -p vapor-core (317 passed).",
+    "fingerprint": "4f2d5cae6fe6da5c38106e891eccf799418e80c4ca37e185c359759247aa747c"
   },
   "sync.session-row": {
     "assessment": "supported",
