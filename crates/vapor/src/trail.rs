@@ -880,6 +880,31 @@ mod tests {
         std::fs::remove_dir(&profile).unwrap();
     }
 
+    // Other tests open and close files on the same test runner. A changing
+    // writer set must fail closed, so observe an isolated client process.
+    // Each acknowledgement follows the corresponding descriptor change.
+    fn open_rollout(path: &std::path::Path) -> std::process::Child {
+        use std::io::Read;
+        use std::process::{Command, Stdio};
+
+        let mut child = Command::new("/bin/sh")
+            .env_clear()
+            .args([
+                "-ec",
+                r#"exec 3>>"$1"; printf .; read -r line || exit 0
+                   exec 3>&-; printf .; read -r line || exit 0"#,
+                "fixture",
+            ])
+            .arg(path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        child.stdout.as_mut().unwrap().read_exact(&mut [0]).unwrap();
+        child
+    }
+
     // spec[verify health.measurement.content]
     #[test]
     fn a_health_only_reader_cannot_link_tasks_and_stops_at_opt_out() {
@@ -923,9 +948,9 @@ mod tests {
         let id = vapor_providers::trail::new_claude_id(&[]).unwrap();
         std::fs::create_dir(profile.join("sessions")).unwrap();
         use std::io::Write;
-        let mut writer =
-            std::fs::File::create(profile.join(format!("sessions/rollout-example-{id}.jsonl")))
-                .unwrap();
+        let path = profile.join(format!("sessions/rollout-example-{id}.jsonl"));
+        let mut writer = std::fs::File::create(&path).unwrap();
+        let mut client = open_rollout(&path);
         writeln!(writer, "{}", serde_json::json!({"type":"session_meta","payload":{"id":id,"model_provider":"openai","cwd":"/"}})).unwrap();
         let source = NativeSource {
             harness: "test".into(),
@@ -934,7 +959,7 @@ mod tests {
             bin: "mock".into(),
             cwd: "/".into(),
             explicit_id: None,
-            pid: std::process::id(),
+            pid: client.id(),
             profile_key: vapor_providers::trail::profile_key(&profile).unwrap(),
             profile,
         };
@@ -997,12 +1022,13 @@ mod tests {
         health.configure(false).unwrap();
         tracker.sample_completed_turn(&transport, LeaseToken(1), &session, &source);
         tracker.sample(&transport, LeaseToken(1), &session, &source);
+        assert!(client.wait().unwrap().success());
         assert_eq!(transport.1.load(Ordering::Relaxed), 3);
     }
 
     #[test]
     fn uniquely_open_native_writer_identifies_the_wrapped_codex_session() {
-        use std::io::Write;
+        use std::io::{Read, Write};
         let id = vapor_providers::trail::new_claude_id(&[]).unwrap();
         let profile = std::env::temp_dir().join(format!("vapor-trail-writer-{id}"));
         let sessions = profile.join("sessions");
@@ -1015,6 +1041,8 @@ mod tests {
             serde_json::json!({"type":"session_meta","payload":{"id":id,"model_provider":"openai"}})
         )
         .unwrap();
+        drop(writer);
+        let mut client = open_rollout(&path);
         let source = NativeSource {
             harness: "test".into(),
             mission_run_id: None,
@@ -1022,7 +1050,7 @@ mod tests {
             bin: "codex".into(),
             cwd: "/".into(),
             explicit_id: None,
-            pid: std::process::id(),
+            pid: client.id(),
             profile_key: vapor_providers::trail::profile_key(&profile).unwrap(),
             profile: profile.clone(),
         };
@@ -1030,8 +1058,20 @@ mod tests {
             source.receipt_source(),
             Some((id, path.canonicalize().unwrap()))
         );
-        drop(writer);
+        client
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(b"close\n")
+            .unwrap();
+        client
+            .stdout
+            .as_mut()
+            .unwrap()
+            .read_exact(&mut [0])
+            .unwrap();
         assert!(source.receipt_source().is_none());
+        assert!(client.wait().unwrap().success());
         std::fs::remove_dir_all(profile).unwrap();
     }
 
@@ -1044,6 +1084,7 @@ mod tests {
         let sessions = profile.join("sessions");
         std::fs::create_dir_all(&sessions).unwrap();
         let path = sessions.join(format!("rollout-fixture-{id}.jsonl"));
+        let mut client = open_rollout(&path);
         let source = NativeSource {
             harness: "test".into(),
             mission_run_id: None,
@@ -1051,11 +1092,10 @@ mod tests {
             bin: "codex".into(),
             cwd: "/repo".into(),
             explicit_id: None,
-            pid: std::process::id(),
+            pid: client.id(),
             profile_key: vapor_providers::trail::profile_key(&profile).unwrap(),
             profile: profile.clone(),
         };
-        let writer = std::fs::File::create(&path).unwrap();
         let mut observations = Vec::new();
         for (thread, cwd) in [
             ("subagent", "/repo"),
@@ -1073,7 +1113,7 @@ mod tests {
             .unwrap();
             observations.push(source.receipt_source().is_some());
         }
-        drop(writer);
+        assert!(client.wait().unwrap().success());
         std::fs::remove_dir_all(profile).unwrap();
         assert_eq!(observations, [false, false, false, true]);
     }

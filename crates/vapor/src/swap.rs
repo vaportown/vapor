@@ -22,6 +22,7 @@ use vapor_core::contracts::{
 };
 use vapor_core::rotation::InPlaceRotation;
 use vapor_core::typed_input::{self, TypedTextRefused};
+use vapor_os::process::{WriterScan, tree_writer_scan};
 use vapor_proto::missions::WorkClass;
 use vapor_proto::{
     AccountId, AccountReadiness, AccountRecord, AcquireLeaseRequest, ApprovalState, AttentionKind,
@@ -4984,14 +4985,11 @@ fn child_open_conversation(
     cwd: &str,
     profile: Option<&Path>,
 ) -> Option<PathBuf> {
-    let started = Instant::now();
-    let files = vapor_os::process::tree_writable_files(pid);
+    // A retry shares the first query's budget on the terminal thread.
+    let deadline = Instant::now() + Duration::from_millis(250);
+    let files = tree_writer_scan(pid, deadline);
     conversation_from_scan(provider, cwd, profile, files, || {
-        // Do not repeat a slow process query on the terminal thread.
-        if started.elapsed() >= Duration::from_millis(250) {
-            return None;
-        }
-        vapor_os::process::tree_writable_files(pid)
+        tree_writer_scan(pid, deadline).into_files()
     })
 }
 
@@ -4999,16 +4997,16 @@ fn conversation_from_scan(
     provider: ProviderKind,
     cwd: &str,
     profile: Option<&Path>,
-    files: Option<Vec<PathBuf>>,
+    files: WriterScan,
     retry: impl FnOnce() -> Option<Vec<PathBuf>>,
 ) -> Option<PathBuf> {
     // A helper can exit between enumerating descendants and reading their
-    // descriptors. Retry that incomplete sample once. An empty or ambiguous
-    // complete sample is conclusive, even if a later scan would differ.
+    // descriptors. Retry that incomplete sample once. Never retry conflicting
+    // observations or a complete sample, even if a later scan would differ.
     let files = match files {
-        Some(files) => files,
-        None if provider == ProviderKind::Codex => retry()?,
-        None => return None,
+        WriterScan::Complete(files) => files,
+        WriterScan::Incomplete if provider == ProviderKind::Codex => retry()?,
+        WriterScan::Incomplete | WriterScan::Changed => return None,
     };
     let path = owned_conversation(files, provider, cwd)?;
     if provider == ProviderKind::Codex
@@ -8908,6 +8906,18 @@ fi
         }
         let owned = Some(vec![first.clone()]);
         let both = Some(vec![first.clone(), second]);
+        // A second stable read of one writer cannot settle a conflict
+        // between two observations of the original tree.
+        assert_eq!(
+            conversation_from_scan(
+                ProviderKind::Codex,
+                cwd,
+                Some(&dir),
+                WriterScan::Changed,
+                || panic!("conflicting observations must end this probe"),
+            ),
+            None
+        );
         for (scans, expected) in [
             (
                 vec![None, owned.clone()],
@@ -8919,7 +8929,10 @@ fi
             (vec![Some(Vec::new())], None),
         ] {
             let mut scans = scans.into_iter();
-            let first = scans.next().unwrap();
+            let first = scans
+                .next()
+                .unwrap()
+                .map_or(WriterScan::Incomplete, WriterScan::Complete);
             let result =
                 conversation_from_scan(ProviderKind::Codex, cwd, Some(&dir), first, || {
                     scans
