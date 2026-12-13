@@ -162,6 +162,50 @@
       "expect": ["history.import"],
       "expectBroken": []
     },
+    "history.packed-input": {
+      "path": "crates/vapor/build.rs",
+      "before": "(\"../../scripts/backfill-prompt-history.py\", \"import.z\"),",
+      "after": "(\"../../scripts/test-install.py\", \"import.z\"),",
+      "expect": [
+        "history.import"
+      ],
+      "expectBroken": [
+        "history.import"
+      ]
+    },
+    "history.packed-output": {
+      "path": "crates/vapor/src/embedded_text.rs",
+      "before": "\"/import.z\")), SIZE)",
+      "after": "\"/guide.z\")), SIZE)",
+      "expect": [
+        "history.import"
+      ],
+      "expectBroken": [
+        "history.import"
+      ]
+    },
+    "history.packed-maximum": {
+      "path": "crates/vapor/src/embedded_text.rs",
+      "before": "const SIZE: usize = include_bytes!(\"../../../scripts/backfill-prompt-history.py\").len();",
+      "after": "const SIZE: usize = 4096;",
+      "expect": [
+        "history.import"
+      ]
+    },
+    "history.packed-launch": {
+      "path": "crates/vapor/src/history_cli.rs",
+      "before": "&crate::embedded_text::importer()?",
+      "after": "&crate::embedded_text::guide()?",
+      "expect": [
+        "history.import"
+      ]
+    },
+    "history.packed-control": {
+      "path": "crates/vapor/build.rs",
+      "before": "text.as_bytes(), 9",
+      "after": "text.as_bytes(), 8",
+      "expect": []
+    },
     "history.import-flag": {
       "path": "crates/vapor/src/history_cli.rs",
       "before": "\"--apply\" if !apply => apply = true",

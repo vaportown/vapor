@@ -79,6 +79,8 @@
         {"path": "crates/vapor/src/history_cli.rs", "line": "let body = input(5 * 1024 * 1024)?;"},
         {"path": "crates/vapord/src/prompt_history.rs", "line": ".layer(DefaultBodyLimit::max(5 * 1024 * 1024))"},
         {"path": "scripts/backfill-prompt-history.py"},
+        {"path": "crates/vapor/build.rs", "contains": "(\"../../scripts/backfill-prompt-history.py\", \"import.z\"),"},
+        {"path": "crates/vapor/src/embedded_text.rs", "range": {"start": "pub(crate) fn importer() -> Result<String, String> {", "end": "decode(include_bytes!(concat!(env!(\"OUT_DIR\"), \"/import.z\")), SIZE)"}},
         {"path": "crates/vapor-search/src/history.rs", "line": "pub const MAX_TEXT: usize = 64 * 1024;"},
         {"path": "crates/vapord/src/connections.rs", "line": "const MAX_BODY: usize = 64 * 1024;"},
         {"path": "crates/vapord/src/connections/redaction.rs", "range": {"start": "pub(crate) async fn checked_name_text(&self, text: String) -> std::io::Result<String> {", "end": "serde_json::to_writer(std::io::Cursor::new(&mut bytes[..]), &data)"}}
