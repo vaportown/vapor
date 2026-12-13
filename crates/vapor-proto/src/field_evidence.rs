@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 //! Read-only searches within explicit, exact Field revisions. No input can name a file or SQL.
-use crate::field_memory::{MemoryBody, MemoryEntry, MemoryRead, Relation, exact_reference};
+use crate::field_memory::{
+    MemoryBody, MemoryEntry, MemoryRead, MemoryWrite, Relation, exact_reference,
+};
 use serde::{Deserialize, Serialize};
 
 pub const MAX_PINS: usize = 16;
@@ -36,6 +38,29 @@ pub struct EvidencePage {
     pub rows: Vec<MemoryEntry>,
     /// Position in the caller's own pin list. Independent of matches, their size or visibility.
     pub next_offset: Option<usize>,
+}
+
+/// A typed operation available to the person and to a Mission pass.
+/// Grant management stays separate from the operations a pass can request.
+pub enum MemoryAction {
+    Read(MemoryRead),
+    Write(MemoryWrite),
+    Search(EvidenceSearch),
+}
+
+impl MemoryAction {
+    /// Decode the source bytes directly, so a duplicate key cannot hide a selection.
+    pub fn decode(operation: &str, bytes: &[u8]) -> Option<Self> {
+        match operation {
+            "search" => serde_json::from_slice(bytes)
+                .ok()
+                .filter(EvidenceSearch::valid)
+                .map(Self::Search),
+            "read" => serde_json::from_slice(bytes).ok().map(Self::Read),
+            "write" => serde_json::from_slice(bytes).ok().map(Self::Write),
+            _ => None,
+        }
+    }
 }
 
 /// This checks the identity and time fences in a host reply before printing its content.
@@ -141,6 +166,22 @@ impl EvidenceSearch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn memory_actions_require_one_complete_request_and_exclude_grants() {
+        let read: &[u8] = br#"{"project":"books","reference":"claim/p#r1"}"#;
+        assert!(matches!(
+            MemoryAction::decode("read", read),
+            Some(MemoryAction::Read(_))
+        ));
+        for op in ["grant", "revoke", "search", "write", "unknown"] {
+            assert!(MemoryAction::decode(op, read).is_none());
+        }
+        assert!(MemoryAction::decode("read", &read[..read.len() - 1]).is_none());
+        for suffix in [b"{}".as_slice(), b"\xff"] {
+            assert!(MemoryAction::decode("read", &[read, suffix].concat()).is_none());
+        }
+    }
 
     #[test]
     fn bounded_pins_and_offsets_are_independent_of_matches() {

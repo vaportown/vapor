@@ -14,8 +14,8 @@
   "forum.navigation": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "The headless Forum navigation and card tests passed. In the terminal, 3, Enter, the bracket keys, and Esc dispatch LoadForum. Vapor for Mac v0.14.27 (cec2233) calls answerForumQuestion from MainWindowView and IOSForumPage. No reply was sent.",
-    "fingerprint": "492c1a66e404d570f4253debc7bbc8aa363050f67f2f722c44522de3778927dd"
+    "evidence": "In workspace_keys.rs and app.rs, 5 opens Missions, 3 loads Forum, Enter selects a thread, brackets fetch thread pages, and Esc returns. The Forum claims journey pages through deadlines and returns to the selected thread. The complete documents journey uses Tab on a whole post and restores the table at 17 columns. The compact Mission source journey switches both ways. All three passed. MainWindowView.swift and IOSForumPage.swift call answerForumQuestion. The terminal sends no answer.",
+    "fingerprint": "31b00968a14dd60932cc42ebc191520ac0ff4c72a13ed5e81b9f5fe9f5e965f7"
   },
   "install.directory": {
     "assessment": "supported",
@@ -50,8 +50,8 @@
   "mission.replay": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "The pinned vlint 0.8.0 walk ran the documented mission-lifecycle command at eb003b0 against the debug binaries and staged Trail. The isolated run verified restart, pause, a Forum answer, and recovery from an overrun.",
-    "fingerprint": "21a3822685cfe8f473b790cb6bf9977f4785c5bace39a1efc6a9d239b92ff6eb"
+    "evidence": "The pinned vlint 0.9.0 walk ran scripts/test-mission-lifecycle.py target/debug with an isolated daemon, synthetic provider, and staged Trail. It verified restart, pause, a Forum answer, measured settlement, and recovery after an overrun.",
+    "fingerprint": "7a869e9c01f8929cc7828dfd6d47bc2cccb6e36cf5399ac29c123711d7c2f6f8"
   },
   "pro.monthly": {
     "assessment": "supported",
@@ -80,8 +80,8 @@
   "terminal.replay": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "vlint 0.8.0 replayed find-session with the documented test and produced the regular, compact, empty-search, and recovery SVGs. The full headless journey suite passed 18 tests and wrote 63 matching SVGs under the current and legacy output variables.",
-    "fingerprint": "c16f4ace6540176cacac6c9269abb6f1616a7410c2402159b0d9221fa1212fb2"
+    "evidence": "vlint 0.9.0 ran both terminal targets together across 17 journeys. The 110-column session list, 54-column detail, empty search, recovery, revised Mission brief, Forum source and reading views, and claim deadline pages passed. All 120 SVGs matched a separate RA_WALK_DIR run byte for byte.",
+    "fingerprint": "55ce8594daa52a5d6eb4a3212187453a3a4ab508dde93021b47a2c2286f34d48"
   },
   "update.interval": {
     "assessment": "supported",

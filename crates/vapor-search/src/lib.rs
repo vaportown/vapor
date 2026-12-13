@@ -426,18 +426,31 @@ impl SearchHandle {
         read: impl Fn(&SearchIndex) -> Result<T, SearchError>,
     ) -> Result<(T, bool), SearchError> {
         let deadline = std::time::Instant::now() + budget;
+        self.read_with_time(
+            store,
+            || deadline.saturating_duration_since(std::time::Instant::now()),
+            read,
+        )
+    }
+
+    fn read_with_time<T>(
+        &self,
+        store: &VaporStore,
+        left: impl Fn() -> Duration,
+        read: impl Fn(&SearchIndex) -> Result<T, SearchError>,
+    ) -> Result<(T, bool), SearchError> {
         let mut slot = self.index.lock().unwrap_or_else(|e| e.into_inner());
         let index = self.opened(&mut slot)?;
-        let caught_up = Self::catch_up(index, store, deadline)?;
+        let caught_up = Self::catch_up(index, store, left)?;
         Self::run(index, caught_up, &read)
     }
 
     fn catch_up(
         index: &mut SearchIndex,
         store: &VaporStore,
-        deadline: std::time::Instant,
+        left: impl Fn() -> Duration,
     ) -> Result<bool, SearchError> {
-        match index.catch_up(store, deadline) {
+        match index.catch_up(store, left) {
             Ok(progress) => Ok(progress.current),
             Err(SearchError::Corrupt(err)) => {
                 eprintln!("vapord: search.db is reset after an error: {err}");
@@ -517,7 +530,9 @@ impl SearchHandle {
         let from_index = {
             let mut slot = self.index.lock().unwrap_or_else(|e| e.into_inner());
             match self.opened(&mut slot) {
-                Ok(index) => match Self::catch_up(index, store, deadline) {
+                Ok(index) => match Self::catch_up(index, store, || {
+                    deadline.saturating_duration_since(std::time::Instant::now())
+                }) {
                     Ok(true) => Self::run(index, true, &|index: &SearchIndex| {
                         index.forum_search(project, query, embedding, limit)
                     })

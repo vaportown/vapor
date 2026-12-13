@@ -1,7 +1,9 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
+mod support;
 use std::collections::BTreeMap;
+use support::checkpoint;
 
 use base64::Engine;
 use crossterm::event::KeyCode;
@@ -240,6 +242,281 @@ fn key_navigation_pane_switching_and_actions() {
     assert!(!state.should_quit);
     assert_eq!(state.handle_key(KeyCode::Char('q')), None);
     assert!(state.should_quit);
+}
+
+#[test]
+fn reset_targets_only_the_focused_harness() {
+    let mut state = TuiState::new(
+        sample_snapshot(),
+        GraphicsMode::UnicodeTruecolor,
+        "Rex",
+        "Local",
+    );
+    state.handle_key(KeyCode::Down);
+    state.handle_key(KeyCode::Tab);
+    assert_eq!(state.active_pane, ActivePane::Sessions);
+    assert_eq!(state.handle_key(KeyCode::Char('r')), None);
+    state.handle_key(KeyCode::Tab);
+    assert!(matches!(
+        state.handle_key(KeyCode::Char('r')),
+        Some(TuiAction::OpenResetUrl(_))
+    ));
+}
+
+// spec[verify ui.action.gesture]
+#[test]
+fn a_pool_refresh_keeps_the_focused_harness_and_lease() {
+    let mut state = TuiState::new(
+        sample_snapshot(),
+        GraphicsMode::UnicodeTruecolor,
+        "Rex",
+        "Local",
+    );
+    state.handle_key(KeyCode::Down);
+    assert_eq!(state.selected_account_record().unwrap().label, "codex-beta");
+    let mut refresh = sample_snapshot();
+    for (row, used) in refresh.accounts.iter_mut().zip([10, 95]) {
+        row.usage.as_mut().unwrap().five_hour.as_mut().unwrap().used =
+            BasisPoints::from_percent(used);
+    }
+    let mut first = refresh.leases[0].clone();
+    first.session_id = SessionId("sess-02".into());
+    first.token = LeaseToken(8);
+    refresh.leases.insert(0, first);
+    state.update_snapshot(refresh);
+    assert_eq!(state.selected_account, 0);
+    assert_eq!(state.selected_account_record().unwrap().label, "codex-beta");
+    assert_eq!(
+        state.snapshot.leases[state.selected_session].session_id.0,
+        "sess-01"
+    );
+    assert!(matches!(
+        state.handle_key(KeyCode::Char('r')),
+        Some(TuiAction::OpenResetUrl(_))
+    ));
+}
+
+// spec[verify ui.action.gesture]
+#[test]
+fn live_quota_and_lease_changes_keep_the_selected_rows() {
+    use vapor_proto::PoolEvent;
+    use vapor_tui::surface_feed::SurfaceProjection;
+
+    let mut snapshot = sample_snapshot();
+    for token in [8, 9] {
+        let mut lease = snapshot.leases[0].clone();
+        lease.token = LeaseToken(token);
+        lease.session_id = SessionId(format!("sess-{token}"));
+        snapshot.leases.push(lease);
+    }
+    let mut state = TuiState::new(snapshot, GraphicsMode::UnicodeTruecolor, "Rex", "Local");
+    state.handle_key(KeyCode::Down);
+    state.handle_key(KeyCode::Tab);
+    state.handle_key(KeyCode::Down);
+    let mut feed = SurfaceProjection::default();
+    let mut deliver = |event: PoolEvent| {
+        let frame = serde_json::json!({"kind":"event", "body":event});
+        feed.receive(&mut state, &serde_json::to_vec(&frame).unwrap())
+            .unwrap();
+    };
+    for (row, used) in sample_snapshot().accounts.into_iter().zip([10, 95]) {
+        let mut usage = row.usage.unwrap();
+        usage.five_hour.as_mut().unwrap().used = BasisPoints::from_percent(used);
+        deliver(PoolEvent::UsageObserved {
+            account_id: row.id,
+            provider: row.provider,
+            usage,
+        });
+    }
+    deliver(PoolEvent::LeaseReleased {
+        token: LeaseToken(7),
+        session_id: SessionId("sess-01".into()),
+    });
+    assert_eq!(state.selected_account_record().unwrap().label, "codex-beta");
+    assert_eq!(
+        state.snapshot.leases[state.selected_session].token,
+        LeaseToken(8)
+    );
+    state.handle_key(KeyCode::Tab);
+    assert!(matches!(
+        state.handle_key(KeyCode::Char('r')),
+        Some(TuiAction::OpenResetUrl(_))
+    ));
+}
+
+// spec[verify ui.action.gesture]
+#[test]
+fn pool_matches_visible_controls_to_the_focused_pane() {
+    use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+    let mut state = TuiState::new(
+        sample_snapshot(),
+        GraphicsMode::UnicodeTruecolor,
+        "Rex",
+        "Local",
+    );
+    let ready = checkpoint(&state, 100, "pool-wide.svg");
+    assert!(
+        ready.contains("1/2 ready") && !ready.contains("r reset"),
+        "{ready}"
+    );
+    state.status_message = Some("Probe complete".into());
+    state.handle_key(KeyCode::Down);
+    let pool = checkpoint(&state, 54, "pool-reset.svg");
+    assert!(!pool.contains("Probe complete"));
+    for label in [
+        "claude-alpha",
+        "codex-beta",
+        "LIMITED",
+        "RESET",
+        "95%",
+        "r reset",
+        "sess-01",
+        "5m05s",
+        "q Quit",
+    ] {
+        assert!(pool.contains(label), "Missing {label} in {pool}");
+    }
+    state.handle_key(KeyCode::Tab);
+    let leases = checkpoint(&state, 30, "pool-active.svg");
+    for label in [
+        "claude-alpha",
+        "codex-beta",
+        "LIMITED",
+        "sess-01",
+        "5m05s",
+        "1 Sessions",
+        "2 Pool",
+        "3 Forum",
+        "4 Plugins",
+        "5 Missions",
+        "q Quit",
+    ] {
+        assert!(leases.contains(label), "Missing {label} in {leases}");
+    }
+    assert!(!leases.contains("r reset"));
+    let tabs = leases.lines().last().unwrap();
+    let event = MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: tabs.find('5').unwrap() as u16,
+        row: 21,
+        modifiers: KeyModifiers::NONE,
+    };
+    assert_eq!(state.handle_mouse(event), Some(TuiAction::LoadMissions));
+}
+
+#[test]
+fn empty_pool_points_to_provider_discovery() {
+    let state = TuiState::new(
+        PoolSnapshot::default(),
+        GraphicsMode::UnicodeTruecolor,
+        "Rex",
+        "Local",
+    );
+    let empty = checkpoint(&state, 30, "pool-empty.svg");
+    assert!(
+        empty.contains("vapor harness import") && empty.contains("No active sessions."),
+        "{empty}"
+    );
+    assert!(!empty.contains("r reset"));
+}
+
+#[test]
+fn reviewed_sessions_do_not_offer_unavailable_commands() {
+    use vapor_tui::sessions_view::{SessionsNavigation, SessionsPanel, SessionsTable};
+    let layout = SessionsTable::shipped();
+    let mut view = SessionsPanel::default();
+    view.update(r#"{"kind":"offline"}"#);
+    let offline = support::surface(30, "reviewed-offline.svg", |f| view.draw(f, &layout));
+    assert!(!offline.contains("Status"), "{offline}");
+    assert!(
+        offline.contains("Reconnecting") && offline.contains("q Close"),
+        "{offline}"
+    );
+    assert!(!offline.contains("Save") && !offline.contains("Reopen"));
+
+    let page = serde_json::json!({"kind":"snapshot","cursor":"fixture","offset":0,"total":1,"reset":false,
+        "rows":[{"id":"one","revision":"r1","name":"Review the docs","project":"Guide","status":"working","mode":"live"}]});
+    view.update(&page.to_string());
+    let ready = support::surface(54, "reviewed-sessions.svg", |f| view.draw(f, &layout));
+    assert!(
+        ready.contains("Review the docs")
+            && ready.contains("Select")
+            && !ready.contains("Reopen")
+            && !ready.contains("Save"),
+        "{ready}"
+    );
+    assert!(!view.key(KeyCode::Down, |_| panic!("select stays local")));
+    assert!(!view.key(KeyCode::Char('s'), |_| panic!("save stays local")));
+    let saved = support::surface(30, "reviewed-saved.svg", |f| view.draw(f, &layout));
+    assert!(
+        saved.contains("Row saved") && saved.contains("r Reopen") && saved.contains("q Close"),
+        "{saved}"
+    );
+    assert!(!view.key(KeyCode::Char('r'), |request| {
+        assert!(matches!(request, SessionsNavigation::Locate(target) if target.id == "one" && target.revision == "r1"));
+        true
+    }));
+    let waiting = support::surface(30, "reviewed-loading.svg", |f| view.draw(f, &layout));
+    assert!(
+        !waiting.contains("Review the docs")
+            && waiting.contains("Loading")
+            && !waiting.contains("Reopen"),
+        "{waiting}"
+    );
+    view.update(&page.to_string());
+    let restored = support::surface(54, "reviewed-restored.svg", |f| view.draw(f, &layout));
+    assert!(restored.contains("Saved row selected.") && restored.contains("Review the docs"));
+    view.update(r#"{"kind":"unavailable"}"#);
+    let withdrawn = support::surface(30, "reviewed-withdrawn.svg", |f| view.draw(f, &layout));
+    assert!(
+        !withdrawn.contains("Review the docs")
+            && withdrawn.contains("unavailable")
+            && withdrawn.contains("q Close")
+    );
+    view.update(&page.to_string());
+    assert!(!view.key(KeyCode::Char('r'), |_| panic!(
+        "a withdrawn reference cannot reopen"
+    )));
+    assert!(view.key(KeyCode::Char('q'), |_| false));
+}
+
+#[test]
+fn reviewed_sessions_page_only_within_the_authorized_list() {
+    use vapor_proto::session_views::PAGE_SIZE;
+    use vapor_tui::sessions_view::{SessionsNavigation, SessionsPanel, SessionsTable};
+    let layout = SessionsTable::shipped();
+    let mut view = SessionsPanel::default();
+    let page = |offset| {
+        let rows = (offset..=PAGE_SIZE).take(PAGE_SIZE).map(|i| serde_json::json!({
+            "id": format!("row-{i}"), "revision":"r1", "name":format!("Review {i}"), "status":"working","mode":"live"
+        })).collect::<Vec<_>>();
+        serde_json::json!({"kind":"snapshot","cursor":"fixture","offset":offset,"total":PAGE_SIZE+1,"reset":false,"rows":rows}).to_string()
+    };
+    view.update(&page(0));
+    assert!(!view.key(KeyCode::PageUp, |_| panic!("before the first page")));
+    assert!(!view.key(KeyCode::PageDown, |request| {
+        assert!(
+            matches!(request, SessionsNavigation::Page(offset) if usize::from(offset) == PAGE_SIZE)
+        );
+        false
+    }));
+    let retry = support::surface(54, "reviewed-retry.svg", |f| view.draw(f, &layout));
+    assert!(
+        retry.contains("Try again") && retry.contains("Review 0") && retry.contains("PgDn next"),
+        "{retry}"
+    );
+    assert!(!view.key(KeyCode::PageDown, |_| true));
+    view.update(&page(PAGE_SIZE));
+    let last = support::surface(54, "reviewed-last.svg", |f| view.draw(f, &layout));
+    assert!(
+        last.contains("PgUp previous") && !last.contains("PgDn next"),
+        "{last}"
+    );
+    assert!(!view.key(KeyCode::PageDown, |_| panic!("after the last page")));
+    assert!(!view.key(KeyCode::PageUp, |request| {
+        assert!(matches!(request, SessionsNavigation::Page(0)));
+        true
+    }));
 }
 
 #[test]

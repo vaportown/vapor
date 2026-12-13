@@ -13,8 +13,8 @@ use axum::{
 };
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::value::RawValue;
-use vapor_proto::field_evidence::EvidenceSearch;
-use vapor_proto::field_memory::{MemoryGrant, MemoryRead, MemoryWrite};
+use vapor_proto::field_evidence::MemoryAction;
+use vapor_proto::field_memory::MemoryGrant;
 
 pub(crate) fn person_routes() -> Router<DaemonState> {
     Router::new()
@@ -64,9 +64,7 @@ enum Operation {
 // Every operation that can carry person or Mission text takes the current matcher.
 enum CheckedOperation {
     Grant(MemoryGrant),
-    Write(MemoryWrite),
-    Read(MemoryRead),
-    Search(EvidenceSearch),
+    Entry(MemoryAction),
 }
 
 fn decode<T: DeserializeOwned>(body: &RawValue) -> Result<T, StatusCode> {
@@ -74,18 +72,12 @@ fn decode<T: DeserializeOwned>(body: &RawValue) -> Result<T, StatusCode> {
 }
 
 fn entry(op: &str, body: &RawValue) -> Result<CheckedOperation, StatusCode> {
-    match op {
-        "search" => {
-            let query: EvidenceSearch = decode(body)?;
-            if !query.valid() {
-                return Err(StatusCode::BAD_REQUEST);
-            }
-            Ok(CheckedOperation::Search(query))
-        }
-        "read" => decode(body).map(CheckedOperation::Read),
-        "write" => decode(body).map(CheckedOperation::Write),
-        _ => Err(StatusCode::NOT_FOUND),
+    if !matches!(op, "search" | "read" | "write") {
+        return Err(StatusCode::NOT_FOUND);
     }
+    MemoryAction::decode(op, body.get().as_bytes())
+        .map(CheckedOperation::Entry)
+        .ok_or(StatusCode::BAD_REQUEST)
 }
 
 async fn person(
@@ -140,15 +132,11 @@ async fn execute(
                     CheckedOperation::Grant(g) => {
                         applied(db.grant_field_memory(host, &g, DaemonState::now_secs, check)?)
                     }
-                    CheckedOperation::Write(w) => Json(db.write_field_memory(
-                        host,
-                        actor,
-                        &w,
-                        DaemonState::now_secs,
-                        check,
-                    )?)
+                    CheckedOperation::Entry(MemoryAction::Write(w)) => Json(
+                        db.write_field_memory(host, actor, &w, DaemonState::now_secs, check)?,
+                    )
                     .into_response(),
-                    CheckedOperation::Search(q) => {
+                    CheckedOperation::Entry(MemoryAction::Search(q)) => {
                         match db.search_field_memory(
                             host,
                             actor,
@@ -160,7 +148,7 @@ async fn execute(
                             None => StatusCode::NOT_FOUND.into_response(),
                         }
                     }
-                    CheckedOperation::Read(r) => {
+                    CheckedOperation::Entry(MemoryAction::Read(r)) => {
                         match db.read_field_memory(host, actor, &r, DaemonState::now_secs, check)? {
                             Some(row) => Json(row).into_response(),
                             None => StatusCode::NOT_FOUND.into_response(),
@@ -190,6 +178,31 @@ mod tests {
     use serde_json::{Value, json};
     use tower::ServiceExt;
     use vapor_providers::mission_receipts;
+
+    // spec[ref field.memory.access] spec[ref field.memory.record]
+    #[test]
+    fn memory_actions_match_the_cli_for_person_and_pass_requests() {
+        for case in include_str!("../../vapor-proto/fixtures/field-memory-actions.txt").lines() {
+            let (op, rest) = case.split_once(' ').unwrap();
+            let (expected, body) = rest.split_once(' ').unwrap();
+            let person: &RawValue = serde_json::from_str(body).unwrap();
+            let pass: PassRequest =
+                serde_json::from_str(&format!(r#"{{"capability":"fixture","request":{body}}}"#))
+                    .unwrap();
+            for request in [person, pass.request.as_ref()] {
+                let result = entry(op, request);
+                match expected {
+                    "ok" => assert!(result.is_ok(), "{case}"),
+                    "reject" => assert_eq!(result.err(), Some(StatusCode::BAD_REQUEST), "{case}"),
+                    _ => panic!("Unknown case {case}"),
+                }
+            }
+        }
+        for op in ["grant", "revoke", "unknown"] {
+            let body: &RawValue = serde_json::from_str("{}").unwrap();
+            assert_eq!(entry(op, body).err(), Some(StatusCode::NOT_FOUND));
+        }
+    }
 
     async fn post(
         router: &Router,

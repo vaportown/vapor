@@ -341,9 +341,19 @@ fn find_trigger(conn: &SqliteConn, target: &str) -> Result<Option<TriggerRow>, S
     rows.first().map(decode_trigger).transpose()
 }
 
+fn read_cursor(conn: &SqliteConn, consumer: &str) -> Result<Option<u64>, String> {
+    Ok(conn
+        .query_cached(
+            "SELECT seq FROM event_cursors WHERE consumer = ?1",
+            &[consumer.into()],
+        )?
+        .first()
+        .map(|row| row.get_u64(0)))
+}
+
 fn generation(conn: &SqliteConn) -> Result<u64, String> {
     Ok(conn
-        .query(
+        .query_cached(
             "SELECT value FROM _vapor_meta WHERE key = ?1",
             &[GENERATION_KEY.into()],
         )?
@@ -470,14 +480,28 @@ impl VaporStore {
 
     /// Every stored trigger, by name, and the generation they were read at.
     pub fn triggers(&self) -> Result<(u64, Vec<TriggerRow>), String> {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let conn = &guard.conn;
-        let rows = conn.query(
-            &format!("SELECT {TRIGGER_COLUMNS} FROM trigger_records ORDER BY name"),
-            &[],
-        )?;
+        self.trigger_snapshot(|| {})
+    }
+
+    fn trigger_snapshot(
+        &self,
+        after_rows: impl FnOnce(),
+    ) -> Result<(u64, Vec<TriggerRow>), String> {
+        // Another connection can commit a new definition between these reads.
+        // Never let an older list pass the generation check in record_firings.
+        let (version, rows) = {
+            let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let conn = &guard.conn;
+            let _snapshot = conn.read_snapshot()?;
+            let rows = conn.query(
+                &format!("SELECT {TRIGGER_COLUMNS} FROM trigger_records ORDER BY name"),
+                &[],
+            )?;
+            after_rows();
+            (generation(conn)?, rows)
+        };
         Ok((
-            generation(conn)?,
+            version,
             rows.iter().map(decode_trigger).collect::<Result<_, _>>()?,
         ))
     }
@@ -498,19 +522,20 @@ impl VaporStore {
     /// starts at the latest position, so a new evaluator does not fire on history.
     pub fn event_cursor(&self, consumer: &str, now: Timestamp) -> Result<u64, String> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        // A committed cursor is readable while another connection writes.
+        // record_firings checks it again when advancing it.
+        if let Some(seq) = read_cursor(&guard.conn, consumer)? {
+            return Ok(seq);
+        }
+        // Another evaluator can register this reader before we get the write
+        // lock. Read back the winning position in the same transaction.
         guard.conn.with_tx(|conn| {
             let head = head(conn)?;
             conn.execute(
                 "INSERT OR IGNORE INTO event_cursors(consumer, seq, updated) VALUES (?1, ?2, ?3)",
                 &[consumer.into(), int(head), int(now.millis())],
             )?;
-            Ok(conn
-                .query(
-                    "SELECT seq FROM event_cursors WHERE consumer = ?1",
-                    &[consumer.into()],
-                )?
-                .first()
-                .map_or(head, |row| row.get_u64(0)))
+            Ok(read_cursor(conn, consumer)?.unwrap_or(head))
         })
     }
 
@@ -556,12 +581,8 @@ impl VaporStore {
                     continue;
                 }
                 last = seq.or(last);
-                let row = conn.query(
-                    &format!("SELECT {FIRING_COLUMNS} FROM trigger_firings WHERE id = ?1"),
-                    &[firing.id.as_str().into()],
-                )?;
-                if let Some(row) = row.first() {
-                    recorded.push(decode_firing(row)?);
+                if let Some(row) = read_firing(conn, &firing.id)? {
+                    recorded.push(row);
                 }
             }
             Ok(Ok((recorded, last)))
@@ -578,7 +599,7 @@ impl VaporStore {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard
             .conn
-            .query(
+            .query_cached(
                 &format!(
                     "SELECT {FIRING_COLUMNS} FROM trigger_firings \
                      WHERE state = 'starting' ORDER BY recorded"
@@ -593,15 +614,7 @@ impl VaporStore {
     /// One firing by id.
     pub fn firing(&self, id: &str) -> Result<Option<FiringRow>, String> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard
-            .conn
-            .query(
-                &format!("SELECT {FIRING_COLUMNS} FROM trigger_firings WHERE id = ?1"),
-                &[id.into()],
-            )?
-            .first()
-            .map(decode_firing)
-            .transpose()
+        read_firing(&guard.conn, id)
     }
 
     /// A trigger's firings, newest first, at most `limit`.
@@ -628,7 +641,7 @@ impl VaporStore {
     pub fn claim_firing(&self, id: &str, now: Timestamp) -> Result<Claim, String> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.conn.with_tx(|conn| {
-            let claimed = conn.execute(
+            let claimed = conn.execute_cached(
                 "UPDATE trigger_firings SET phase = ?1, updated = ?2 \
                  WHERE id = ?3 AND state = 'starting' AND phase IS NULL AND revision = \
                    (SELECT revision FROM trigger_records t WHERE t.id = trigger_firings.trigger_id)",
@@ -907,7 +920,7 @@ impl VaporStore {
     ) -> Result<Option<(FiringRow, Option<u64>)>, String> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.conn.with_tx(|conn| {
-            let open = conn.query(
+            let open = conn.query_cached(
                 "SELECT result FROM trigger_firings WHERE id = ?1 AND state = 'starting'",
                 &[id.into()],
             )?;
@@ -923,7 +936,7 @@ impl VaporStore {
             // A change to the trigger after its firing was recorded (an update, an
             // enable or disable) commits before this or waits for it: either way the
             // replaced actions never run. A command that already ran keeps its result.
-            let current = conn.query(
+            let current = conn.query_cached(
                 "SELECT 1 FROM trigger_firings f JOIN trigger_records t ON t.id = f.trigger_id \
                  WHERE f.id = ?1 AND t.revision = f.revision",
                 &[id.into()],
@@ -942,7 +955,7 @@ impl VaporStore {
                 )
             };
             let last = append_effects(conn, effects)?;
-            conn.execute(
+            conn.execute_cached(
                 "UPDATE trigger_firings SET state = ?1, reason = ?2, result = ?3, updated = ?4, \
                  phase = ?5 WHERE id = ?6",
                 &[
@@ -1088,7 +1101,7 @@ fn append_effects(conn: &SqliteConn, effects: &[Append]) -> Result<Option<u64>, 
 }
 
 fn read_firing(conn: &SqliteConn, id: &str) -> Result<Option<FiringRow>, String> {
-    conn.query(
+    conn.query_cached(
         &format!("SELECT {FIRING_COLUMNS} FROM trigger_firings WHERE id = ?1"),
         &[id.into()],
     )?
@@ -1138,13 +1151,7 @@ fn prune_firings(
     settled: u64,
 ) -> Result<u64, String> {
     // Without a cursor the evaluator has decided nothing, so no event firing goes.
-    let cursor = conn
-        .query(
-            "SELECT seq FROM event_cursors WHERE consumer = ?1",
-            &[EVALUATOR.into()],
-        )?
-        .first()
-        .map_or(0, |row| row.get_u64(0));
+    let cursor = read_cursor(conn, EVALUATOR)?.unwrap_or(0);
     // The newest firing past the count, by the order `firings` lists them.
     let cut = conn.query(
         "SELECT created, rowid FROM trigger_firings WHERE trigger_id = ?1 \
@@ -1183,7 +1190,7 @@ fn insert_firing(
     firing: &NewFiring,
     now: Timestamp,
 ) -> Result<(bool, Option<u64>), String> {
-    let exists = conn.query(
+    let exists = conn.query_cached(
         "SELECT 1 FROM trigger_records WHERE id = ?1",
         &[firing.trigger.as_str().into()],
     )?;
@@ -1255,7 +1262,7 @@ fn insert_firing(
     }
     if let Some(root) = firing.root {
         let caused = conn
-            .query(
+            .query_cached(
                 "SELECT count(*) FROM trigger_firings WHERE root = ?1",
                 &[int(root)],
             )?
@@ -1275,7 +1282,7 @@ fn insert_firing(
     } else {
         "starting"
     };
-    let fresh = conn.execute(
+    let fresh = conn.execute_cached(
         "INSERT OR IGNORE INTO trigger_firings(id, trigger_id, firing_key, source, revision, state, \
          reason, count, first_event, last_event, first_at, last_at, trust, depth, root, created, updated) \
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?16, ?15, ?15)",
@@ -1334,7 +1341,7 @@ fn insert_firing(
         None => Origin::INTERNAL,
     };
     let seq = record(conn, host, draft, origin, None, None, now)?;
-    conn.execute(
+    conn.execute_cached(
         "UPDATE trigger_firings SET recorded = ?1 WHERE id = ?2",
         &[opt_int(seq), firing.id.as_str().into()],
     )?;
@@ -1757,6 +1764,87 @@ mod tests {
         store.trigger_command(HOST, &disable, now(13)).unwrap();
         let row = store.trigger(&row.id).unwrap().unwrap();
         assert_eq!((row.enabled, row.revision), (false, 2));
+    }
+
+    // spec[verify trigger.fire.once]
+    #[test]
+    fn a_definition_change_during_reload_cannot_stamp_old_triggers_as_current() {
+        let dir = std::env::temp_dir().join(format!(
+            "vapor-store-definition-{}",
+            crate::mission_shadow::mint_id(1).unwrap()
+        ));
+        let path = dir.join("vapor.db");
+        let reader = VaporStore::open(&path, HOST).unwrap();
+        let writer = VaporStore::open(&path, HOST).unwrap();
+        create(&writer, "r1", "first");
+        let before = reader.trigger_generation().unwrap();
+        let cursor = reader.event_cursor(EVALUATOR, now(11)).unwrap();
+
+        // The other connection commits a trigger after the evaluator fetched
+        // the definitions and before it labels the cache with their generation.
+        let (seen, definitions) = reader
+            .trigger_snapshot(|| {
+                create(&writer, "r2", "second");
+            })
+            .unwrap();
+        assert_eq!(definitions.len(), 1);
+        assert_eq!(
+            reader.record_firings(HOST, Some(seen), Some((cursor, cursor + 1)), &[], now(12)),
+            Err(RecordError::Stale)
+        );
+        assert_eq!(seen, before);
+        assert_eq!(reader.event_cursor(EVALUATOR, now(13)).unwrap(), cursor);
+        let (next, definitions) = reader.triggers().unwrap();
+        assert_eq!(next, before + 1);
+        assert_eq!(definitions.len(), 2);
+        drop(writer);
+        drop(reader);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // spec[verify trigger.fire.once]
+    #[test]
+    fn a_cursor_read_during_a_write_sees_the_committed_position() {
+        let dir = std::env::temp_dir().join(format!(
+            "vapor-store-cursor-{}",
+            crate::mission_shadow::mint_id(1).unwrap()
+        ));
+        let path = dir.join("vapor.db");
+        let store = VaporStore::open(&path, HOST).unwrap();
+        create(&store, "r1", "first");
+        assert_eq!(store.event_cursor(EVALUATOR, now(11)).unwrap(), 1);
+        create(&store, "r2", "second");
+        store
+            .inner
+            .lock()
+            .unwrap()
+            .conn
+            .set_busy_timeout(std::time::Duration::ZERO)
+            .unwrap();
+
+        let writer = crate::sqlite_ffi::open_raw_for_tests(&path).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        assert_eq!(
+            writer
+                .execute(
+                    "UPDATE event_cursors SET seq = 2 WHERE consumer = ?1",
+                    [EVALUATOR]
+                )
+                .unwrap(),
+            1
+        );
+        assert_eq!(store.event_cursor(EVALUATOR, now(12)).unwrap(), 1);
+        assert!(store.event_cursor("new", now(12)).is_err());
+        writer.execute_batch("COMMIT").unwrap();
+        assert_eq!(
+            store.record_firings(HOST, None, Some((1, 2)), &[], now(13)),
+            Err(RecordError::CursorMoved)
+        );
+        assert_eq!(store.event_cursor(EVALUATOR, now(14)).unwrap(), 2);
+        assert_eq!(store.event_cursor("new", now(14)).unwrap(), 2);
+        drop(writer);
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     // spec[verify trigger.fire.once]

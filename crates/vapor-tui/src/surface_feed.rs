@@ -104,10 +104,11 @@ impl SurfaceProjection {
                 };
                 if pool_projection::is_task_event(&event) {
                     pool_projection::apply_tasks(&mut state.tasks, event.clone(), host.as_ref())?;
-                    state.present();
+                    state.tasks_changed();
                 } else {
-                    pool_projection::apply(&mut state.snapshot, event.clone(), host.as_ref())?;
-                    state.clamp_selections();
+                    state.change_pool(|pool| {
+                        pool_projection::apply(pool, event.clone(), host.as_ref())
+                    })?;
                 }
                 self.bytes += bytes.len();
                 self.changes.push_back(Change {

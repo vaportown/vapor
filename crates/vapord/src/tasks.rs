@@ -248,7 +248,11 @@ impl TaskStore {
 
     /// Looks up a task by ID.
     pub fn get(&self, id: &str) -> Option<TaskRecord> {
-        self.tasks.get(id).cloned()
+        self.by_id(id).cloned()
+    }
+
+    pub(crate) fn by_id(&self, id: &str) -> Option<&TaskRecord> {
+        self.tasks.get(id)
     }
 
     /// The record ID is also the Rex request key. Skip every occupied ID,
@@ -390,7 +394,7 @@ impl TaskStore {
         Some(task.clone())
     }
 
-    /// The name that adoption would publish, including a retained or pinned title.
+    /// Adoption keeps the automatic topic of the same wrapper.
     pub(crate) fn adoption_title(&self, req: &AdoptSessionRequest) -> String {
         self.tasks
             .values()
@@ -481,7 +485,6 @@ impl TaskStore {
             model: None,
             attention: None,
             origin: TaskOrigin::Terminal,
-            title_pinned: false,
             facets: BTreeMap::new(),
         };
         let mut task = task;
@@ -806,7 +809,6 @@ mod tests {
             model: None,
             attention: None,
             origin: TaskOrigin::Dispatch,
-            title_pinned: false,
             facets: BTreeMap::new(),
         }
     }

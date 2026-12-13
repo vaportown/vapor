@@ -5,7 +5,7 @@ use crate::client::{DEFAULT_DAEMON_URL, VaporClient};
 use serde::Deserialize;
 use std::io::Read;
 mod evidence;
-use vapor_proto::field_evidence::{EvidenceSearch, matches_read};
+use vapor_proto::field_evidence::{EvidenceSearch, MemoryAction, matches_read};
 use vapor_proto::field_memory::{
     MemoryEntry, MemoryRead, MemoryWrite, MemoryWriteResult, exact_reference,
 };
@@ -21,25 +21,18 @@ enum MemoryRequest {
 
 impl MemoryRequest {
     fn parse(op: &str, bytes: &[u8]) -> Result<Self, &'static str> {
-        match op {
-            "search" => {
-                let search: EvidenceSearch =
-                    serde_json::from_slice(bytes).map_err(|_| "Invalid Field search")?;
-                if search.valid() {
-                    Ok(Self::Search(search))
-                } else {
-                    Err("Invalid Field search")
-                }
-            }
-            "read" => serde_json::from_slice(bytes)
-                .map(Self::Read)
-                .map_err(|_| "Invalid Field read"),
-            "write" => serde_json::from_slice(bytes)
-                .map(Self::Write)
-                .map_err(|_| "Invalid Field write"),
-            "grant" | "revoke" => Ok(Self::Management),
-            _ => Err("Invalid Field operation"),
-        }
+        let invalid = match op {
+            "search" => "Invalid Field search",
+            "read" => "Invalid Field read",
+            "write" => "Invalid Field write",
+            "grant" | "revoke" => return Ok(Self::Management),
+            _ => return Err("Invalid Field operation"),
+        };
+        Ok(match MemoryAction::decode(op, bytes).ok_or(invalid)? {
+            MemoryAction::Read(read) => Self::Read(read),
+            MemoryAction::Search(search) => Self::Search(search),
+            MemoryAction::Write(write) => Self::Write(write),
+        })
     }
 
     fn pass_request(
@@ -202,6 +195,41 @@ mod tests {
     fn check(op: &str, req: &Value, reply: &Value) -> Result<String, &'static str> {
         MemoryRequest::parse(op, &serde_json::to_vec(req).unwrap())?
             .checked_reply(&serde_json::to_vec(reply).unwrap(), false)
+    }
+
+    // Keep the original bytes so duplicate fields reach the same parser as in the host.
+    #[test]
+    fn memory_actions_match_the_host_before_forwarding_a_pass_request() {
+        for case in include_str!("../../vapor-proto/fixtures/field-memory-actions.txt").lines() {
+            let (op, rest) = case.split_once(' ').unwrap();
+            let (expected, body) = rest.split_once(' ').unwrap();
+            let result = MemoryRequest::parse(op, body.as_bytes());
+            match expected {
+                "ok" => {
+                    let request = serde_json::from_str(body).unwrap();
+                    let (route, _) = result.unwrap().pass_request(request).unwrap();
+                    assert_eq!(route, format!("field/{op}"), "{case}");
+                }
+                "reject" => assert_eq!(
+                    result.err(),
+                    Some(format!("Invalid Field {op}").as_str()),
+                    "{case}"
+                ),
+                _ => panic!("Unknown case {case}"),
+            }
+        }
+        assert_eq!(
+            MemoryRequest::parse("unknown", b"{}").err(),
+            Some("Invalid Field operation")
+        );
+        for op in ["grant", "revoke"] {
+            let request = MemoryRequest::parse(op, b"{}").unwrap();
+            assert!(matches!(&request, MemoryRequest::Management));
+            assert_eq!(
+                request.pass_request(json!({})),
+                Err("Only the person manages Field memory grants")
+            );
+        }
     }
 
     #[test]

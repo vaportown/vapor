@@ -24,7 +24,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 use vapor_core::typed_input::{self, TypedTextRefused};
 use vapor_proto::{
-    AttentionKind, InboxMessage, InboxSettle, PoolEvent, SessionActivity, SessionId, TaskAttention,
+    AttentionKind, InboxMessage, InboxSettle, LiveActivity, PoolEvent, SessionActivity, SessionId,
+    TaskAttention,
 };
 use vapor_providers::interrupted::{
     CONTINUE_PROMPT, ContinuationDecision, ContinuationPolicy, TOO_MANY, TurnFailure,
@@ -243,6 +244,8 @@ const MAX_MOVES: u32 = 4;
 pub enum LeftToPerson {
     /// A person typed in this terminal: the session is theirs.
     Typed,
+    /// The person turned off automatic answers while this question stood.
+    Disabled,
     /// The question names a folder other than the one the session was started in, or an
     /// account other than the one the profile is signed in to.
     OtherFolder,
@@ -357,6 +360,13 @@ impl<Q: LaunchQuestion> LaunchAnswerer<Q> {
     #[must_use]
     pub fn left_to_person(&self) -> Option<LeftToPerson> {
         self.left
+    }
+
+    /// Preserve a question already being answered for the person after a policy change.
+    pub(crate) fn yield_current(&mut self) {
+        if self.first_seen.is_some() && !self.answered && self.left.is_none() {
+            self.left = Some(LeftToPerson::Disabled);
+        }
     }
 
     /// Whether Enter went to the accepting choice.
@@ -564,6 +574,15 @@ impl AccountCopier {
             .or(self.other.left_to_person())
     }
 
+    pub(crate) fn yield_current(&mut self) {
+        self.other.yield_current();
+        self.confirm.yield_current();
+        if self.other.answered() && !self.confirm.answered() {
+            self.confirm.left = Some(LeftToPerson::Disabled);
+        }
+        self.login_pending = false;
+    }
+
     /// Whether this copier answers at all.
     #[must_use]
     pub fn enabled(&self) -> bool {
@@ -585,6 +604,7 @@ impl AccountCopier {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Status {
     pub activity: SessionActivity,
+    detail: Option<LiveActivity>,
     /// Present exactly when `activity` is `NeedsYou`.
     pub attention: Option<(AttentionKind, String)>,
 }
@@ -594,6 +614,7 @@ impl Status {
     pub const fn working() -> Self {
         Self {
             activity: SessionActivity::Working,
+            detail: Some(LiveActivity::Working),
             attention: None,
         }
     }
@@ -602,6 +623,7 @@ impl Status {
     pub const fn idle() -> Self {
         Self {
             activity: SessionActivity::Idle,
+            detail: None,
             attention: None,
         }
     }
@@ -610,8 +632,23 @@ impl Status {
     pub fn needs_you(kind: AttentionKind, message: impl Into<String>) -> Self {
         Self {
             activity: SessionActivity::NeedsYou,
+            detail: None,
             attention: Some((kind, message.into())),
         }
+    }
+
+    // The terminal classifier has already established that work is underway.
+    // Only a bounded public status prefix may refine it. Preserve no screen text.
+    // spec[impl session.activity.no-model] spec[impl session.activity.no-arguments]
+    pub(crate) fn with_working_frame(
+        mut self,
+        provider: vapor_proto::ProviderKind,
+        grid: &[Vec<char>],
+    ) -> Self {
+        if self.activity == SessionActivity::Working {
+            self.detail = Some(working_label(provider, grid));
+        }
+        self
     }
 
     /// The status a client's own report describes.
@@ -640,6 +677,68 @@ impl Status {
             }
         }
     }
+}
+
+fn working_label(provider: vapor_proto::ProviderKind, grid: &[Vec<char>]) -> LiveActivity {
+    use vapor_core::activity::{Client, ToolKind, kind_of};
+    use vapor_proto::ProviderKind;
+    let client = match provider {
+        ProviderKind::Claude => Client::ClaudeCode,
+        ProviderKind::Codex => Client::Codex,
+        ProviderKind::Antigravity => Client::Antigravity,
+    };
+    for row in grid.iter().rev().take(12) {
+        let label: String = row.iter().take(96).collect();
+        let mut label = label.trim();
+        let Some(marker) = label.chars().next() else {
+            continue;
+        };
+        if !matches!(
+            marker,
+            '⏺' | '•' | '●' | '✽' | '✻' | '✶' | '✳' | '✢' | '✷' | '✦' | '⠁'..='⣿'
+        ) {
+            continue;
+        }
+        label = label[marker.len_utf8()..].trim_start();
+        if label.starts_with("Thinking…")
+            || label.starts_with("Thinking...")
+            || label.starts_with("Thinking (")
+            || label == "Thinking"
+        {
+            return LiveActivity::Thinking;
+        }
+        if label.starts_with("Running ") || label.starts_with("Running…") {
+            return LiveActivity::RunningCommands;
+        }
+        if label.starts_with("Reading ") || label.starts_with("Reading…") {
+            return LiveActivity::ReadingFiles;
+        }
+        if label.starts_with("Editing ") || label.starts_with("Editing…") {
+            return LiveActivity::EditingFiles;
+        }
+        if label.starts_with("Searching ") || label.starts_with("Searching…") {
+            return LiveActivity::Searching;
+        }
+        if label.starts_with("Calling ") {
+            return LiveActivity::CallingTools;
+        }
+        if let Some((name, _)) = label.split_once('(') {
+            return match kind_of(client, name.trim_end()) {
+                Some(ToolKind::Read) => LiveActivity::ReadingFiles,
+                Some(ToolKind::Edit | ToolKind::Move | ToolKind::Delete) => {
+                    LiveActivity::EditingFiles
+                }
+                Some(ToolKind::Execute) => LiveActivity::RunningCommands,
+                Some(ToolKind::Search | ToolKind::Fetch) => LiveActivity::Searching,
+                Some(_) => LiveActivity::CallingTools,
+                None if name.starts_with("mcp__") => LiveActivity::CallingTools,
+                None => LiveActivity::Working,
+            };
+        }
+        // A newer unrecognized activity overrides old tool labels above it.
+        return LiveActivity::Working;
+    }
+    LiveActivity::Working
 }
 
 /// Decides when a change of status is worth telling the daemon.
@@ -724,6 +823,14 @@ impl StatusTracker {
             .is_some_and(|status| status.activity == SessionActivity::Working)
     }
 
+    /// The client can return to the same activity after an automatic
+    /// approval. No public status change is required in that case.
+    pub(crate) fn working_detail(&self) -> Option<LiveActivity> {
+        let status = self.hold.as_ref().or(self.base.as_ref())?;
+        (status.activity == SessionActivity::Working)
+            .then_some(status.detail.unwrap_or(LiveActivity::Working))
+    }
+
     /// The event to send now, if the status changed. `answering` is true while the
     /// wrapper is itself answering what is on screen.
     pub fn poll(&mut self, now: Instant, now_secs: u64, answering: bool) -> Option<PoolEvent> {
@@ -756,7 +863,7 @@ impl StatusTracker {
                 message,
                 since_secs: self.desired_since_secs,
             }),
-            detail: None,
+            detail: desired.detail.map(|activity| activity.label().to_owned()),
         })
     }
 }
@@ -1877,6 +1984,57 @@ mod tests {
     }
 
     #[test]
+    fn visible_activity_uses_only_fixed_labels_and_tracks_changes_without_repeating_them() {
+        use vapor_proto::ProviderKind::{Antigravity, Claude, Codex};
+        let start = Instant::now();
+        let mut tracker = StatusTracker::new(SessionId("s1".into()), start, Pace::default());
+        for (provider, rows, expected) in [
+            (Claude, "✽ Thinking… (12s · ↓ 1.2k tokens)", "Thinking"),
+            (Claude, "⏺ Read(/private/folder/example)", "Reading files"),
+            (
+                Codex,
+                "• Running cargo test --workspace",
+                "Running commands",
+            ),
+            (Codex, "• apply_patch(omitted)", "Editing files"),
+            (Antigravity, "✦ Searching for example", "Searching"),
+            (
+                Claude,
+                "⏺ mcp__server__action(private argument)",
+                "Calling tools",
+            ),
+            (
+                Codex,
+                "• Running old\n• Working (1m · esc to interrupt)\n› Thinking…",
+                "Working",
+            ),
+        ] {
+            let grid: Vec<Vec<_>> = rows.lines().map(|line| line.chars().collect()).collect();
+            let status = Status::working().with_working_frame(provider, &grid);
+            tracker.set_base(status.clone());
+            assert!(
+                matches!(tracker.poll(start, 100, false), Some(PoolEvent::SessionStatus {
+                detail: Some(label), ..}) if label == expected && LiveActivity::from_label(&label).is_some())
+            );
+            tracker.set_base(status);
+            assert!(tracker.poll(start, 100, false).is_none());
+            assert_eq!(
+                Status::idle().with_working_frame(provider, &grid),
+                Status::idle()
+            );
+        }
+    }
+
+    #[test]
+    fn undifferentiated_working_activity_is_explicit_and_does_not_claim_thinking() {
+        let start = Instant::now();
+        let mut tracker = StatusTracker::new(SessionId("s1".to_string()), start, Pace::default());
+        tracker.set_base(Status::working());
+        assert!(matches!(tracker.poll(start, 100, false),
+            Some(PoolEvent::SessionStatus {detail: Some(label), ..}) if label == "Working"));
+    }
+
+    #[test]
     fn a_request_is_reported_once_it_has_stood_and_not_while_being_answered() {
         let start = Instant::now();
         let mut tracker = StatusTracker::new(SessionId("s1".to_string()), start, Pace::default());
@@ -2081,6 +2239,28 @@ mod tests {
             ContinueAction::Type(CONTINUE_PROMPT.as_bytes().to_vec())
         );
         (c, typed_at, typed_ms)
+    }
+
+    #[test]
+    fn disabling_vapor_approve_after_typing_never_sends_the_unfinished_enter() {
+        let (mut continuation, at, millis) = typed_and_awaiting_enter();
+        assert!(continuation.typing());
+        continuation.client_replaced(millis + 1);
+        let seen = Observed {
+            now: at + ENTER_DELAY,
+            now_ms: millis + 150,
+            at_empty_prompt: true,
+            working: false,
+            last_typed_ms: None,
+            clear_to_submit: true,
+        };
+        assert!(!continuation.typing());
+        assert_eq!(
+            continuation.tick(seen, &TermModes::default(), &mut || panic!(
+                "retired failure was polled"
+            )),
+            ContinueAction::Nothing
+        );
     }
 
     #[test]

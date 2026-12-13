@@ -10,7 +10,7 @@ repository.workspace = true
 [features]
 # On-demand desktop host measurements, linked only by clients that read them.
 host-health = [
-    "dep:serde", "dep:cc",
+    "dep:serde",
     "windows-sys/Win32_NetworkManagement_IpHelper",
     "windows-sys/Win32_NetworkManagement_Ndis",
     "windows-sys/Win32_Networking_WinSock",
@@ -62,4 +62,4 @@ sha2 = { workspace = true }
 zeroize = { workspace = true }
 
 [build-dependencies]
-cc = { version = "1.13", optional = true }
+cc = "1.13"

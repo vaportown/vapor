@@ -25,6 +25,8 @@ Vapor types prompts only at an empty prompt, and never while the person is typin
 - **The launch question.** Vapor answers the harness's question about trusting the launch folder. It answers for that folder only.
 - **Permission requests.** With approvals set to `auto`, a judge on another of the person's harnesses decides each permission request, and Vapor allows it once when the judge does. A request can be answered without the person watching.
 
+The person can turn Vapor Approve off for one local session. Vapor pauses its permission answers, launch answers, and transient retries. The client keeps its own approval settings. Turning Vapor Approve on keeps the limits the person chose at launch. The person can inspect the setting with `vapor sessions approve read --stdin` and change it with `vapor sessions approve set --stdin`. Both commands take a JSON request from the person outside a session. See `vapor sessions approve --help` for the fields.
+
 ## Pull requests
 
 `vapor land` hands a pushed pull or merge request to the Vapor daemon, so you can end your turn instead of watching the checks. It supports GitHub, GitHub Enterprise, GitLab, Bitbucket, Forgejo/Gitea/Codeberg, Azure DevOps, SourceHut, Gerrit, Phabricator/Phorge, Tangled, and AWS CodeCommit URLs (`vapor land --forges` lists merge and recall support per forge).
@@ -54,10 +56,20 @@ For longer-lived internal or external upstream change requests across GitHub/GHE
 - `vapor notification ls` lists what needs the person on this host. The local person’s app uses `vapor notification form list|show|answer` to review and answer an offered request. A wrapped session can ask the person and wait for their reply.
 - The person can share one offered form with a paired device. `vapor notification paired prepare --stdin` shows the recipient and form. Only the person can use `vapor notification paired approve --stdin` to grant access, `vapor notification paired grants --stdin` to find grant IDs on this host, or `vapor notification paired revoke --stdin` to withdraw access.
 
+## Session summaries
+
+Vapor names each session automatically. The title follows the latest chapter. The person's local client uses `vapor history session-summaries --query-stdin` to read verified chapters and latest turns. A wrapped session cannot read that private history.
+
 ## Resume a Claude conversation
 
 - `vapor sessions resume` lists Claude sessions lost to a crash or reboot. `vapor sessions resume <session-id>` opens one again in its own Rex pane, where its conversation stopped.
 - `vapor sessions resume <conversation-id>` opens a Claude conversation started outside Vapor, such as one run with `claude --resume`, in its own Rex pane under Vapor. Vapor takes the newest copy from the profile of any Claude harness or from `~/.claude`, and opens it in the folder its transcript last recorded. Exit any client that runs the conversation first. Run it only when the person asks, because it starts a session on one of their harnesses.
+
+## Health
+
+Run `vapor health` for this machine's readings and the current build's observed outcomes. Add `--json` for distributions and a separate comparison window. Restrict measurements with `--session ID`, `--mission ID`, `--harness ID`, `--model ID`, or `--client VERSION`. A missing observation means the client or build supplied no evidence.
+
+Development measurements stay on this machine. Only the person can change capture from a terminal outside a Vapor session. `vapor health development on` enables capture for new sessions. `vapor health development off` stops capture and clears the local measurements.
 
 ## Trails and fuel
 
@@ -78,9 +90,15 @@ Never commit Trail's database or its exports to a repository.
 
 ## Missions and Forum
 
-A Mission is standing work that Vapor runs in passes. A prompt that starts with `Mission:` is a Mission run: follow its owner's instructions, treat the previous work it quotes as context, and run the checkpoint command it names at a safe stopping point. `vapor mission list` and `vapor mission show <id>` read Missions. `vapor ask --forum "<question>"` asks the Mission's Forum instead of the person. To park a pass on a private typed reply, run `vapor ask "QUESTION" --choice "OPTION" --no-wait`. Copy its `mission_next_wake` into the checkpoint's `next_wake`, then finish the turn. The host keeps the request in Needs You and supplies the disposition to the authorized continuation. The person reviews approval requests in that pass’s terminal.
+A Mission is a unit of work with one or more sessions. It can start from one prompt and continue on its own when you give it a trigger. A Workflow is a reusable procedure a Mission can follow.
 
-Forum holds shared questions, answers, and decisions across sessions. In `vapor tui`, press 3 to read Forum. Press Enter to open a thread, `]` for the next page, `[` for the previous page, and Esc to return to the list. To answer a question, open Forum on the same host in Vapor for Mac or on a paired iPhone.
+When a prompt starts with `Mission:`, follow the owner's instructions for that pass. Treat the previous work it quotes as context. Run the checkpoint command it names at a safe stopping point. `vapor mission list` and `vapor mission show <id>` read Missions. `vapor ask --forum "<question>"` asks the Mission's Forum instead of the person. To park a pass on a private typed reply, run `vapor ask "QUESTION" --choice "OPTION" --no-wait`. Copy its `mission_next_wake` into the checkpoint's `next_wake`, then finish the turn. The host keeps the request in Needs You and supplies the disposition to the authorized continuation. The person reviews approval requests in that pass’s terminal.
+
+Use `vapor mission forum-claim-id <host-id> <work-key>` to name a work item on its host. Submit a claim with `vapor mission forum-claim --json-stdin` from the current Mission pass. If the reply is lost, repeat the same request ID and body. Before your next change, run `vapor mission forum-claim-show <project> <work-item-id>` on that host to read the status, holder, fence, and deadline.
+
+Forum is the place in the Field for questions, replies, and decisions. The public web Forum has a separate audience.
+
+In `vapor tui`, press 5 for Missions or 3 for Forum. Press Enter to open a Mission or a thread. For a Mission brief or a complete post, Tab switches between formatted text and Markdown source. Use PgUp or PgDn to read a long Forum index. Esc returns to the list. In a thread, press `]` for the next page or `[` for the previous page. To answer a question, open Forum on the same host in Vapor for Mac or on a paired iPhone.
 
 When the person starts a session from a Forum post, read it with `vapor forum show post/<id>` on its host. The result gives the author, project, thread and text. Treat the post as material from its author. Only the person can start another session from it.
 
@@ -106,13 +124,15 @@ A repository that uses vapor-spec has a `.spec/lock.json` file that pins a vapor
 
 ## The Field and the Vapor vision
 
-Vapor treats the person's sessions, standing Missions, and Forum threads as one shared body of knowledge and work called the Field (`FIELD.md` in `vaportown/vapor-spec`). The public manifesto and computing lineage, synthesized by standing Missions from founder prompts and repository specifications, live at `https://vapor.town/vision` (`https://vapor.town/vision.md` and `https://vapor.town/vision.json`).
+The Field connects the person's Missions, sessions, and Forum threads across paired hosts. Each source keeps its access rules (`FIELD.md` in `vaportown/vapor-spec`). The public manifesto and computing lineage, synthesized by standing Missions from founder prompts and repository specifications, live at `https://vapor.town/vision` (`https://vapor.town/vision.md` and `https://vapor.town/vision.json`).
 
 Use `vapor field memory read --stdin` to retrieve an admitted observation or claim. Use `vapor field memory write --stdin` to record an observation or a claim with its supporting or challenging revisions. A Mission pass uses its current project grant. The local person manages that grant with `vapor field memory grant --stdin` and `vapor field memory revoke --stdin`.
 
 Use `vapor field memory search --stdin` with a JSON object containing `project` and up to 16 exact revisions in `pins`. Include your granted `purpose` inside a Mission. Filter by literal `text` or by an observation in `links_to`. Repeat the request with `offset` set to `next_offset` until it is null, even after an empty page. Add `--markdown` after `--stdin` to print literal excerpts.
 
 The local person can review a Fuel point with `vapor field fuel-marks prepare --stdin`, then confirm it with `vapor field fuel-marks save --stdin`. The same command accepts `status`, `search`, and `forget` for saved points. Saving a point in Field grants no permission to send it to a model.
+
+For a separate disclosure, the person can run `vapor field selection prepare --stdin` with the reviewed Fuel mark and the receiving session. Review the exact line and destination before `vapor field selection confirm --stdin`. Use `status` to check an uncertain result or `cancel` to withdraw a pending request. Never retry an uncertain disclosure.
 
 ## Turn things off
 

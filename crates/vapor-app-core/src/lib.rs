@@ -15,6 +15,7 @@ pub mod ffi;
 #[cfg(feature = "plugins")]
 pub mod forum_page;
 pub mod icons;
+pub mod markdown;
 #[cfg(feature = "native-session")]
 pub mod network_session;
 pub mod sessions_table;
@@ -423,7 +424,6 @@ mod tests {
             model: None,
             attention: None,
             origin: TaskOrigin::Dispatch,
-            title_pinned: false,
             facets: BTreeMap::new(),
         }
     }
@@ -555,11 +555,34 @@ mod tests {
             )
             .unwrap();
 
+        let claim = vapor_proto::forum_claim::ClaimCommand {
+            project: "vapor".into(),
+            work_item_id: format!("claim.{}.review", core.store().device_id()),
+            request_id: "first".into(),
+            expected_fence: 0,
+            operation: vapor_proto::forum_claim::ClaimOperation::Claim {
+                title: "Review import support".into(),
+                advisory_paths: vec![],
+                depends_on: vec![],
+                lease_secs: 60,
+            },
+        };
+        core.store()
+            .person_forum_claim("test-dev", &claim, || 200)
+            .unwrap();
         let (_snap, page_node, badge) = core.present_forum_page("vapor", None).unwrap();
         assert_eq!(badge, 1);
         match page_node {
             ViewNode::SectionList { sections } => {
-                assert_eq!(sections.len(), 4);
+                assert_eq!(sections.len(), 5);
+                assert_eq!(sections[2].id, "fenced_tasks");
+                assert!(sections[2].items.is_empty());
+                assert_eq!(sections[3].id, "expired_claims");
+                assert_eq!(sections[3].items[0].badge.as_deref(), Some("EXPIRED"));
+                assert_eq!(
+                    sections[3].items[0].subtitle.as_deref(),
+                    Some("person · fence 1 · due 1970-01-01 00:04:20 UTC")
+                );
                 assert_eq!(sections[0].items.len(), 1);
                 assert_eq!(sections[1].items[0].badge.as_deref(), Some("NEEDS OWNER"));
             }
@@ -651,6 +674,34 @@ mod tests {
             0x02, 0x07, 0x01, 0x01, b'w', 0x01, b'f', 0x00, 0x00, // 1 import -> forbidden!
         ];
         assert!(WasmComputeInstance::instantiate(&wasm_with_import).is_err());
+    }
+
+    #[test]
+    fn navigation_refresh_selects_one_session_even_if_hosts_reuse_an_id() {
+        let mut a = mk_task("same", "First", TaskState::Working, 110);
+        let mut b = mk_task("same", "Second", TaskState::Working, 100);
+        a.host_id = Some(vapor_proto::HostId("studio".into()));
+        b.host_id = Some(vapor_proto::HostId("laptop".into()));
+        let mut browser = SessionBrowser::new();
+        let initial = browser.present(&[a.clone(), b.clone()], ViewportClass::Compact);
+        assert_eq!(
+            initial.sections[0]
+                .rows
+                .iter()
+                .filter(|r| r.selected)
+                .count(),
+            1
+        );
+        assert!(initial.sections[0].rows[0].selected);
+        browser.move_in_view(&initial, 1);
+        let moved = browser.present(&[a.clone(), b.clone()], ViewportClass::Compact);
+        assert!(!moved.sections[0].rows[0].selected);
+        assert!(moved.sections[0].rows[1].selected);
+        b.updated_at_secs = 120;
+        let refreshed = browser.present(&[a, b.clone()], ViewportClass::Compact);
+        assert!(refreshed.sections[0].rows[0].selected);
+        assert_eq!(refreshed.sections[0].rows[0].task, b);
+        assert!(!refreshed.sections[0].rows[1].selected);
     }
 
     #[test]
