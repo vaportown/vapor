@@ -26,6 +26,47 @@ use vapor_proto::{ForgeKind, TrackedPrKind};
 pub(crate) const FORGE_HTTP_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_HTTP_BODY: usize = 1024 * 1024;
 
+#[cfg(test)]
+mod vcr_hook {
+    use std::sync::{Arc, Mutex};
+    use vapor_test_support::vcr::CassettePlayer;
+
+    tokio::task_local! {
+        pub(super) static PLAYER: Arc<Mutex<CassettePlayer>>;
+    }
+
+    pub(super) fn is_active() -> bool {
+        PLAYER.try_with(|_| ()).is_ok()
+    }
+
+    pub(super) fn try_replay(
+        host_and_port: &str,
+        method: &str,
+        path_and_query: &str,
+    ) -> Option<Result<(u16, String), String>> {
+        PLAYER
+            .try_with(|player| {
+                let mut guard = player.lock().unwrap_or_else(|p| p.into_inner());
+                guard
+                    .replay(method, host_and_port, path_and_query)
+                    .map(|resp| (resp.status, resp.body))
+                    .map_err(|e| e.to_string())
+            })
+            .ok()
+    }
+}
+
+fn vcr_replay_active() -> bool {
+    #[cfg(test)]
+    {
+        vcr_hook::is_active()
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
+}
+
 /// A pull or merge request found by forge discovery.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiscoveredPr {
@@ -166,6 +207,10 @@ pub(crate) async fn https_request(
             .any(|c| c.is_control() || c.is_whitespace())
     {
         return Err("invalid forge request path".to_owned());
+    }
+    #[cfg(test)]
+    if let Some(replayed) = vcr_hook::try_replay(host_and_port, method, path_and_query) {
+        return replayed;
     }
     let (hostname, port) = match host_and_port.rsplit_once(':') {
         Some((h, p)) => (
@@ -389,7 +434,7 @@ pub(crate) fn host_allows_ambient_token(forge: ForgeKind, target_host: &str) -> 
 }
 
 fn gitlab_headers(target_host: &str) -> Vec<(&'static str, String)> {
-    if !host_allows_ambient_token(ForgeKind::GitLab, target_host) {
+    if vcr_replay_active() || !host_allows_ambient_token(ForgeKind::GitLab, target_host) {
         return Vec::new();
     }
     let token = std::env::var("GITLAB_TOKEN")
@@ -407,7 +452,7 @@ fn gitlab_headers(target_host: &str) -> Vec<(&'static str, String)> {
 }
 
 fn bitbucket_headers(target_host: &str) -> Vec<(&'static str, String)> {
-    if !host_allows_ambient_token(ForgeKind::Bitbucket, target_host) {
+    if vcr_replay_active() || !host_allows_ambient_token(ForgeKind::Bitbucket, target_host) {
         return Vec::new();
     }
     if let Ok(token) = std::env::var("BITBUCKET_TOKEN")
@@ -429,7 +474,7 @@ fn bitbucket_headers(target_host: &str) -> Vec<(&'static str, String)> {
 }
 
 fn forgejo_headers(target_host: &str) -> Vec<(&'static str, String)> {
-    if !host_allows_ambient_token(ForgeKind::Forgejo, target_host) {
+    if vcr_replay_active() || !host_allows_ambient_token(ForgeKind::Forgejo, target_host) {
         return Vec::new();
     }
     let token = std::env::var("FORGEJO_TOKEN")
@@ -447,7 +492,7 @@ fn forgejo_headers(target_host: &str) -> Vec<(&'static str, String)> {
 }
 
 fn azure_headers(target_host: &str) -> Vec<(&'static str, String)> {
-    if !host_allows_ambient_token(ForgeKind::AzureDevOps, target_host) {
+    if vcr_replay_active() || !host_allows_ambient_token(ForgeKind::AzureDevOps, target_host) {
         return Vec::new();
     }
     let pat = std::env::var("AZURE_DEVOPS_EXT_PAT")
@@ -469,7 +514,7 @@ fn azure_headers(target_host: &str) -> Vec<(&'static str, String)> {
 }
 
 fn sourcehut_headers(target_host: &str) -> Vec<(&'static str, String)> {
-    if !host_allows_ambient_token(ForgeKind::SourceHut, target_host) {
+    if vcr_replay_active() || !host_allows_ambient_token(ForgeKind::SourceHut, target_host) {
         return Vec::new();
     }
     let token = std::env::var("SRHT_TOKEN")
@@ -487,7 +532,7 @@ fn sourcehut_headers(target_host: &str) -> Vec<(&'static str, String)> {
 }
 
 fn gerrit_headers(target_host: &str) -> Vec<(&'static str, String)> {
-    if !host_allows_ambient_token(ForgeKind::Gerrit, target_host) {
+    if vcr_replay_active() || !host_allows_ambient_token(ForgeKind::Gerrit, target_host) {
         return Vec::new();
     }
     if let Ok(token) = std::env::var("GERRIT_TOKEN")
@@ -509,6 +554,9 @@ fn gerrit_headers(target_host: &str) -> Vec<(&'static str, String)> {
 }
 
 fn phabricator_token(target_host: &str) -> Option<String> {
+    if vcr_replay_active() {
+        return Some("vcr-replay-token".to_owned());
+    }
     if !host_allows_ambient_token(ForgeKind::Phabricator, target_host) {
         return None;
     }
@@ -524,7 +572,7 @@ fn phabricator_token(target_host: &str) -> Option<String> {
 }
 
 fn tangled_headers(target_host: &str) -> Vec<(&'static str, String)> {
-    if !host_allows_ambient_token(ForgeKind::Tangled, target_host) {
+    if vcr_replay_active() || !host_allows_ambient_token(ForgeKind::Tangled, target_host) {
         return Vec::new();
     }
     std::env::var("TANGLED_TOKEN")
@@ -702,7 +750,7 @@ pub(crate) fn parse_gitlab_search_results(
 pub(crate) async fn gitlab_get(host: &str, api_path: &str) -> Result<String, String> {
     let eff = effective_host(ForgeKind::GitLab, host);
     let headers = gitlab_headers(&eff);
-    if headers.is_empty() && find_cli("glab").is_some() {
+    if !vcr_replay_active() && headers.is_empty() && find_cli("glab").is_some() {
         let env = [("GITLAB_HOST", eff.as_str())];
         let trimmed = api_path.strip_prefix("/api/v4/").unwrap_or(api_path);
         if !trimmed.starts_with('-')
@@ -1305,7 +1353,7 @@ pub(crate) async fn azure_devops_inspect(
         .next()
         .ok_or("Azure DevOps repo requires org/project/repo")?;
     let headers = azure_headers(&eff);
-    if headers.is_empty() && find_cli("az").is_some() {
+    if !vcr_replay_active() && headers.is_empty() && find_cli("az").is_some() {
         let org_url = format!("https://{eff}/{org}");
         let id_str = pr.to_string();
         if let Ok(pr_json) = run_cli(
@@ -3217,5 +3265,249 @@ mod tests {
             codecommit_merge_subcommand(MergeMethod::Rebase),
             "merge-pull-request-by-fast-forward"
         );
+    }
+
+    async fn run_with_vcr<F, T>(cassette_json: &str, f: F) -> T
+    where
+        F: std::future::Future<Output = T>,
+    {
+        use std::sync::{Arc, Mutex};
+        use vapor_test_support::vcr::CassettePlayer;
+
+        let player = Arc::new(Mutex::new(
+            CassettePlayer::from_json_str(cassette_json).expect("valid VCR cassette"),
+        ));
+        let out = vcr_hook::PLAYER.scope(Arc::clone(&player), f).await;
+        player
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .assert_exhausted()
+            .expect("every recorded cassette interaction must be replayed");
+        out
+    }
+
+    #[tokio::test]
+    async fn vcr_replays_all_ten_forge_families_offline() {
+        // 1. GitHub
+        {
+            use vapor_test_support::vcr::CassettePlayer;
+            let mut player = CassettePlayer::from_json_str(include_str!(
+                "../tests/fixtures/vcr/github_pr_inspect.json"
+            ))
+            .unwrap();
+            let resp = player.replay("POST", "api.github.com", "/graphql").unwrap();
+            assert_eq!(resp.status, 200);
+            let obs = crate::shepherd::parse_pr_observation(&resp.body).unwrap();
+            assert_eq!(obs.state, PrState::Open);
+            assert_eq!(obs.head_sha, "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b");
+            assert_eq!(obs.failed_check.as_deref(), Some("clippy"));
+            assert_eq!(obs.latest_external_author.as_deref(), Some("carol"));
+            player.assert_exhausted().unwrap();
+        }
+
+        // 2. GitLab (inspect + group discovery)
+        run_with_vcr(
+            include_str!("../tests/fixtures/vcr/gitlab_mr_inspect.json"),
+            async {
+                let obs = gitlab_inspect("gitlab.com", "acme/platform/api", 42)
+                    .await
+                    .unwrap();
+                assert_eq!(obs.state, PrState::Open);
+                assert_eq!(obs.head_sha, "abc1234deadbeef");
+                assert_eq!(obs.failed_check.as_deref(), Some("integration"));
+                assert_eq!(obs.latest_external_author.as_deref(), Some("carol"));
+
+                let discovered = gitlab_discover("gitlab.com", Some("acme"), None)
+                    .await
+                    .unwrap();
+                assert_eq!(discovered.len(), 1);
+                assert_eq!(discovered[0].repo, "acme/platform/api");
+                assert_eq!(discovered[0].pr, 42);
+            },
+        )
+        .await;
+
+        // 3. Bitbucket Cloud
+        run_with_vcr(
+            include_str!("../tests/fixtures/vcr/bitbucket_pr_inspect.json"),
+            async {
+                let obs = bitbucket_inspect("bitbucket.org", "myteam/backend", 19)
+                    .await
+                    .unwrap();
+                assert_eq!(obs.state, PrState::Open);
+                assert_eq!(obs.head_sha, "11223344aabb");
+                assert_eq!(obs.failed_check.as_deref(), Some("pipelines"));
+                assert_eq!(obs.latest_external_author.as_deref(), Some("dave"));
+            },
+        )
+        .await;
+
+        // 4. Forgejo / Gitea / Codeberg
+        run_with_vcr(
+            include_str!("../tests/fixtures/vcr/forgejo_pr_inspect.json"),
+            async {
+                let obs = forgejo_inspect("codeberg.org", "alice/crate", 5)
+                    .await
+                    .unwrap();
+                assert_eq!(obs.state, PrState::Open);
+                assert!(obs.conflicting);
+                assert_eq!(obs.head_sha, "deadbeef1234");
+                assert_eq!(obs.failed_check.as_deref(), Some("woodpecker/ci"));
+                assert_eq!(obs.latest_external_author.as_deref(), Some("erin"));
+            },
+        )
+        .await;
+
+        // 5. Azure DevOps
+        run_with_vcr(
+            include_str!("../tests/fixtures/vcr/azure_devops_pr_inspect.json"),
+            async {
+                let obs = azure_devops_inspect("dev.azure.com", "contoso/webapp/frontend", 301)
+                    .await
+                    .unwrap();
+                assert_eq!(obs.state, PrState::Open);
+                assert!(obs.conflicting);
+                assert_eq!(obs.head_sha, "cafe0123");
+                assert_eq!(obs.failed_check.as_deref(), Some("azure-pipelines"));
+                assert_eq!(
+                    obs.latest_external_author.as_deref(),
+                    Some("frank@example.com")
+                );
+            },
+        )
+        .await;
+
+        // 6. SourceHut
+        run_with_vcr(
+            include_str!("../tests/fixtures/vcr/sourcehut_patchset_inspect.json"),
+            async {
+                let obs = sourcehut_inspect("lists.sr.ht", "~alice/dev", 54321)
+                    .await
+                    .unwrap();
+                assert_eq!(obs.state, PrState::Open);
+                assert_eq!(obs.head_sha, "deadbeef01");
+                assert_eq!(obs.latest_external_author.as_deref(), Some("maintainer"));
+            },
+        )
+        .await;
+
+        // 7. Gerrit (inspect + discovery with XSSI guard)
+        run_with_vcr(
+            include_str!("../tests/fixtures/vcr/gerrit_change_inspect.json"),
+            async {
+                let obs = gerrit_inspect("review.example", "team/api", 32)
+                    .await
+                    .unwrap();
+                assert_eq!(obs.state, PrState::Open);
+                assert!(obs.conflicting);
+                assert_eq!(obs.head_sha, "aabbccdd");
+                assert_eq!(obs.failed_check.as_deref(), Some("presubmit"));
+                assert_eq!(obs.latest_external_author.as_deref(), Some("bob"));
+
+                let discovered = gerrit_discover("review.example", Some("team/api"), None)
+                    .await
+                    .unwrap();
+                assert_eq!(discovered.len(), 1);
+                assert_eq!(discovered[0].repo, "team/api");
+                assert_eq!(discovered[0].pr, 32);
+            },
+        )
+        .await;
+
+        // 8. Phabricator / Phorge (Conduit POST with scrubbed api.token)
+        run_with_vcr(
+            include_str!("../tests/fixtures/vcr/phabricator_revision_inspect.json"),
+            async {
+                let obs = phabricator_inspect("reviews.example", "D", 48210)
+                    .await
+                    .unwrap();
+                assert_eq!(obs.state, PrState::Open);
+                assert_eq!(obs.head_sha, "PHID-DIFF-1234");
+                assert_eq!(obs.failed_check.as_deref(), Some("ci-linux"));
+                assert_eq!(obs.latest_external_author.as_deref(), Some("PHID-USER-9"));
+            },
+        )
+        .await;
+
+        // 9. Tangled (ATProto XRPC)
+        run_with_vcr(
+            include_str!("../tests/fixtures/vcr/tangled_pull_inspect.json"),
+            async {
+                let obs = tangled_inspect("tangled.org", "@alice.bsky.social/vapor", 17)
+                    .await
+                    .unwrap();
+                assert_eq!(obs.state, PrState::Open);
+                assert_eq!(obs.head_sha, "feed1234");
+                assert_eq!(obs.failed_check.as_deref(), Some("spindle-ci"));
+                assert_eq!(
+                    obs.latest_external_author.as_deref(),
+                    Some("bob.bsky.social")
+                );
+            },
+        )
+        .await;
+
+        // 10. AWS CodeCommit
+        {
+            use vapor_test_support::vcr::CassettePlayer;
+            let mut player = CassettePlayer::from_json_str(include_str!(
+                "../tests/fixtures/vcr/codecommit_pr_inspect.json"
+            ))
+            .unwrap();
+            let resp = player
+                .replay("POST", "codecommit.us-east-1.amazonaws.com", "/")
+                .unwrap();
+            assert_eq!(resp.status, 200);
+            let obs = parse_codecommit_pr_observation(&resp.body, None).unwrap();
+            assert_eq!(obs.state, PrState::Merged);
+            assert_eq!(obs.head_sha, "1234abcd");
+            player.assert_exhausted().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn vcr_rejects_unmatched_request_without_network_io() {
+        use std::sync::{Arc, Mutex};
+        use vapor_test_support::vcr::{Cassette, CassettePlayer};
+
+        let player = Arc::new(Mutex::new(CassettePlayer::new(Cassette::new("empty"))));
+        let err = vcr_hook::PLAYER
+            .scope(player, async {
+                https_request("gitlab.com", "GET", "/api/v4/projects/missing", &[], None).await
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("no matching interaction in cassette `empty`"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn checked_in_vcr_cassettes_contain_no_unscrubbed_secrets() {
+        use vapor_test_support::vcr::{Cassette, ScrubConfig};
+
+        let cassettes = [
+            include_str!("../tests/fixtures/vcr/github_pr_inspect.json"),
+            include_str!("../tests/fixtures/vcr/gitlab_mr_inspect.json"),
+            include_str!("../tests/fixtures/vcr/bitbucket_pr_inspect.json"),
+            include_str!("../tests/fixtures/vcr/forgejo_pr_inspect.json"),
+            include_str!("../tests/fixtures/vcr/azure_devops_pr_inspect.json"),
+            include_str!("../tests/fixtures/vcr/sourcehut_patchset_inspect.json"),
+            include_str!("../tests/fixtures/vcr/gerrit_change_inspect.json"),
+            include_str!("../tests/fixtures/vcr/phabricator_revision_inspect.json"),
+            include_str!("../tests/fixtures/vcr/tangled_pull_inspect.json"),
+            include_str!("../tests/fixtures/vcr/codecommit_pr_inspect.json"),
+        ];
+        let scrubber = ScrubConfig::default();
+        for raw in cassettes {
+            let parsed = Cassette::from_json_str(raw).expect("valid cassette");
+            assert_eq!(
+                parsed,
+                parsed.scrubbed(&scrubber),
+                "cassette `{}` contains unscrubbed credentials",
+                parsed.name
+            );
+        }
     }
 }

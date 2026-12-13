@@ -50,8 +50,8 @@
   "land.forges": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "Compared the 0.7.25 CLI keys and ten forge identifiers with both local tables, JSON, and adapter calls. Three families require manual landing and three support withdrawal. Checked GitLab allow_failure, Actions log retrieval, and the watch key in landing_join and pick. Ran the URL, merge method, recall, and receipt tests, including repeated watches on three forges, without live writes.",
-    "fingerprint": "db13c58cde5958bc28be437b7d730928438dc2a1a6c6c6205eefb5a9ec54ceea"
+    "evidence": "crates/vapord/src/forge_client.rs and docs/forge-coverage.md, added test-only HTTP VCR replay hook and offline cassettes for all 10 forge families without changing production forge capabilities or merge/recall behavior; cargo test -p vapord --lib forge_client passed (9/9 in 0.01s)",
+    "fingerprint": "1cb0dd9054f2e82a7c3053700a356352c4afcb6db26ead30b297d90ee70f1ae6"
   },
   "messaging.fallback": {
     "assessment": "supported",

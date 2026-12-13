@@ -4572,6 +4572,8 @@ name = "vapor-test-support"
 version = "0.7.26"
 dependencies = [
  "libc",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
