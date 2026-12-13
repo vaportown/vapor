@@ -8,7 +8,6 @@ use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, RawQuery, Request, State};
 use axum::http::StatusCode;
@@ -24,9 +23,9 @@ pub use vapor_proto::HealthResponse;
 use vapor_proto::{
     AccountId, AccountRecord, AcquireLeaseRequest, AdoptSessionRequest, AttachTaskRequest,
     ClaimResetResponse, DismissTaskResponse, DispatchRequest, DispatchResponse, EmitEventRequest,
-    FocusTaskResponse, HandoffReceipt, HoldAccountRequest, HostSummary, ImportAccountsResponse,
-    Lease, LeaseToken, PluginInfo, PoolEvent, PoolSnapshot, ProjectInfo, RemoveAccountConflict,
-    RemoveAccountResponse, TaskRecord, TaskState,
+    FocusTaskResponse, HandoffReceipt, HostSummary, ImportAccountsResponse, Lease, LeaseToken,
+    PluginInfo, PoolEvent, PoolSnapshot, ProjectInfo, RemoveAccountConflict, RemoveAccountResponse,
+    TaskRecord, TaskState,
 };
 use vapor_providers::codex_rpc::ClaimRequester;
 
@@ -566,24 +565,82 @@ async fn import_accounts(
         .map_err(internal_error)
 }
 
+/// Direct clients and relays may name the installation in the query or
+/// the body. Validate both before allowing a harness mutation.
+#[derive(Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AccountCommand {
+    #[serde(default, alias = "hostId", deserialize_with = "provided")]
+    host_id: Option<String>,
+    #[serde(default, deserialize_with = "provided")]
+    reason: Option<Option<String>>,
+    #[serde(default, deserialize_with = "provided")]
+    until_secs: Option<Option<u64>>,
+}
+
+// The outer Option tracks key presence. A hold accepts null for its optional
+// fields. Other commands must omit them. A host, if supplied, must be a string.
+fn provided<'de, T: serde::Deserialize<'de>, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
+}
+
+impl axum::extract::FromRequest<DaemonState> for AccountCommand {
+    type Rejection = StatusCode;
+
+    async fn from_request(req: Request, state: &DaemonState) -> Result<Self, StatusCode> {
+        let remove = req.method() == axum::http::Method::DELETE;
+        let claim = !remove && req.uri().path().ends_with("/claim-reset");
+        let hold = !remove && req.uri().path().ends_with("/hold");
+        // A vector preserves repeated keys, including percent-encoded aliases.
+        let pairs = axum::extract::Query::<Vec<(String, String)>>::try_from_uri(req.uri())
+            .map_err(|_| StatusCode::BAD_REQUEST)?;
+        let bytes = axum::body::to_bytes(req.into_body(), 8192)
+            .await
+            .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?;
+        let mut command: Self = match bytes.trim_ascii().first() {
+            None => Self::default(),
+            Some(b'{') => serde_json::from_slice(&bytes).map_err(|_| StatusCode::BAD_REQUEST)?,
+            _ => return Err(StatusCode::BAD_REQUEST),
+        };
+        if !hold && (command.reason.is_some() || command.until_secs.is_some()) {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        let mut saw_force = false;
+        for (key, value) in pairs.0 {
+            match key.as_str() {
+                "host_id" | "hostId" if command.host_id.is_none() => command.host_id = Some(value),
+                // Keep force parsing and requester identity in their respective handlers.
+                "force" if remove && !saw_force => saw_force = true,
+                "by" | "session" if claim => {}
+                _ => return Err(StatusCode::BAD_REQUEST),
+            }
+        }
+        if let Some(host) = &command.host_id {
+            if !vapor_providers::host_identity::valid_id(host) {
+                return Err(StatusCode::BAD_REQUEST);
+            }
+            if *host != state.host_id().0 {
+                return Err(StatusCode::PRECONDITION_FAILED);
+            }
+        }
+        Ok(command)
+    }
+}
+
 async fn hold_account(
     State(state): State<DaemonState>,
     Path(id): Path<String>,
-    body: Bytes,
+    command: AccountCommand,
 ) -> Result<Json<AccountRecord>, (StatusCode, String)> {
-    let (reason, until) = if body.trim_ascii().is_empty() {
-        (DEFAULT_HOLD_REASON.to_string(), None)
-    } else {
-        let req: HoldAccountRequest = serde_json::from_slice(&body)
-            .map_err(|err| (StatusCode::BAD_REQUEST, format!("invalid JSON body: {err}")))?;
-        (
-            req.reason
-                .map(|r| r.trim().to_string())
-                .filter(|r| !r.is_empty())
-                .unwrap_or_else(|| DEFAULT_HOLD_REASON.to_string()),
-            req.until_secs,
-        )
-    };
+    let reason = command
+        .reason
+        .flatten()
+        .map(|r| r.trim().to_string())
+        .filter(|r| !r.is_empty())
+        .unwrap_or_else(|| DEFAULT_HOLD_REASON.to_string());
+    let until = command.until_secs.flatten();
 
     match state
         .hold_account_until(&AccountId(id.clone()), reason, until)
@@ -598,6 +655,7 @@ async fn hold_account(
 async fn unhold_account(
     State(state): State<DaemonState>,
     Path(id): Path<String>,
+    _command: AccountCommand,
 ) -> Result<Json<AccountRecord>, (StatusCode, String)> {
     match state
         .unhold_account(&AccountId(id.clone()))
@@ -613,6 +671,7 @@ async fn remove_account(
     State(state): State<DaemonState>,
     Path(id): Path<String>,
     RawQuery(raw_query): RawQuery,
+    _command: AccountCommand,
 ) -> Response {
     let force = parse_force_query(raw_query.as_deref());
     match state.remove_account(&AccountId(id.clone()), force).await {
@@ -747,6 +806,7 @@ async fn claim_reset(
     Path(id): Path<String>,
     axum::extract::Query(query): axum::extract::Query<ClaimResetQuery>,
     headers: axum::http::HeaderMap,
+    _command: AccountCommand,
 ) -> Result<Json<ClaimResetResponse>, (StatusCode, String)> {
     let requester = claim_requester(
         query.by.as_deref(),

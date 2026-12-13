@@ -215,6 +215,7 @@ mod template {
                 // Paired-view tables live in the primary database. Each restored copy
                 // still opens its own witness and initializes a distinct authority.
                 empty.exec_batch(super::session_views::PAIRED_SCHEMA)?;
+                empty.exec_batch(include_str!("notifications/paired/schema.sql"))?;
                 Ok(Mutex::new((empty, fts5_enabled)))
             })
             .as_ref()
@@ -235,6 +236,21 @@ mod template {
             return Err("New store template is missing its event log identity".into());
         }
         Ok(VaporStore::with_conn(conn, device_id, fts5_enabled))
+    }
+
+    #[test]
+    fn opening_a_fresh_witness_needs_no_primary_schema_writes() {
+        drop(VaporStore::open_in_memory("seed").unwrap());
+        let template = TEMPLATE.get().unwrap().as_ref().unwrap().lock().unwrap();
+        let copy = SqliteConn::open_in_memory()
+            .unwrap()
+            .copy_from(&template.0)
+            .unwrap();
+        drop(template);
+        let version = || copy.query("PRAGMA main.schema_version", &[]).unwrap()[0].get_i64(0);
+        let before = version();
+        super::session_views::open_authority(&copy).unwrap();
+        assert_eq!(version(), before);
     }
 
     /// Migrates an empty database without the template, for the test that compares them.
