@@ -2,7 +2,10 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 //! Explore a pinned public workflow offline and scrub its published examples.
-use crate::{TerminalGuard, ui::color};
+use crate::{
+    TerminalGuard,
+    ui::{color, shortcut_rows},
+};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind};
 use ratatui::{
     Frame, Terminal,
@@ -13,8 +16,6 @@ use ratatui::{
     widgets::{Paragraph, Wrap},
 };
 use std::{cell::Cell, io};
-use unicode_segmentation::UnicodeSegmentation;
-use unicode_width::UnicodeWidthStr;
 pub use vapor_app_core::workflow_preview::catalog;
 use vapor_app_core::workflow_preview::{Example, Selection, Workflow};
 use vapor_proto::surface;
@@ -128,10 +129,33 @@ impl WorkflowPanel {
 
     pub fn draw(&self, frame: &mut Frame<'_>) {
         let area = frame.area();
+        let [side, details] = if area.width >= 64 {
+            Layout::horizontal([Constraint::Percentage(32), Constraint::Fill(1)]).areas(area)
+        } else {
+            [Rect::default(), area]
+        };
+        let mut items = self.lines();
+        items[0].clone_from(&self.workflow.steps[self.focus].label);
+        let detail = Paragraph::new(items.into_iter().map(Line::from).collect::<Vec<_>>())
+            .wrap(Wrap { trim: true });
+        let content_height = detail.line_count(details.width);
+        let mut actions = vec!["q Close", "↑↓ step"];
+        if !self.workflow.examples.is_empty() {
+            actions.push("Tab example");
+        }
+        if self.example.is_some() {
+            actions.push("←→ scrub");
+        }
+        actions.push("Esc back");
+        let mut hints = shortcut_rows(area, &actions);
+        if content_height + hints.len() + 1 > usize::from(area.height) {
+            actions.push("PgUp/PgDn scroll");
+            hints = shortcut_rows(area, &actions);
+        }
         let [heading, body, controls] = Layout::vertical([
             Constraint::Length(1),
             Constraint::Min(1),
-            Constraint::Length(1),
+            Constraint::Length(hints.len() as u16),
         ])
         .areas(area);
         let ink = Style::new().fg(color(surface::PAPER));
@@ -139,9 +163,8 @@ impl WorkflowPanel {
             Paragraph::new(self.workflow.title.as_str()).style(ink.add_modifier(Modifier::BOLD)),
             heading,
         );
-        let details = if area.width >= 64 {
-            let [side, details] =
-                Layout::horizontal([Constraint::Percentage(32), Constraint::Fill(1)]).areas(body);
+        if !side.is_empty() {
+            let side = side.intersection(body);
             let rows: Vec<_> = self
                 .workflow
                 .steps
@@ -157,46 +180,15 @@ impl WorkflowPanel {
                     Line::styled(s.label.as_str(), style)
                 })
                 .collect();
-            frame.render_widget(Paragraph::new(rows), side);
-            details
-        } else {
-            body
-        };
-        self.draw_details(frame, details);
-        let keys = if area.width >= 64 {
-            "↑↓ Step · Tab Example · ←→ Scrub · PgUp/PgDn Scroll · Esc Back · q Close"
-        } else {
-            "↑↓ Step  Tab Example  ←→ Time  q Close"
-        };
-        frame.render_widget(
-            Paragraph::new(keys).style(Style::new().fg(color(surface::MUTED))),
-            controls,
-        );
-    }
-
-    fn draw_details(&self, frame: &mut Frame<'_>, area: Rect) {
-        // The published corpus is bounded and all diagnostic information remains reachable in a narrow viewport.
-        let items = self.lines();
-        let width = usize::from(area.width.max(1));
-        let mut rows = Vec::new();
-        for item in items {
-            let mut line = String::new();
-            let mut cells = 0;
-            for character in item.graphemes(true) {
-                let advance = UnicodeWidthStr::width(character);
-                if cells + advance > width && !line.is_empty() {
-                    rows.push(Line::raw(std::mem::take(&mut line)));
-                    cells = 0;
-                }
-                line.push_str(character);
-                cells += advance;
-            }
-            rows.push(Line::raw(line));
+            let top = (self.focus + 1).saturating_sub(usize::from(side.height));
+            frame.render_widget(Paragraph::new(rows).scroll((top as u16, 0)), side);
         }
-        let last = rows.len().saturating_sub(usize::from(area.height));
-        self.last_offset.set(last.min(usize::from(u16::MAX)) as u16);
+        let last = content_height.saturating_sub(usize::from(body.height));
+        self.last_offset
+            .set(u16::try_from(last).unwrap_or(u16::MAX));
         let offset = self.offset.min(self.last_offset.get());
-        frame.render_widget(Paragraph::new(rows).scroll((offset, 0)), area);
+        frame.render_widget(detail.scroll((offset, 0)), details.intersection(body));
+        frame.render_widget(Paragraph::new(hints), controls);
     }
 }
 
@@ -281,10 +273,16 @@ impl LinkedWorkflows {
         if let Some(panel) = &self.panel {
             return panel.draw(frame);
         }
+        let actions: &[&str] = if self.inspecting {
+            &["Esc back", "q Close"]
+        } else {
+            &["Enter open", "Esc back", "↑↓ select"]
+        };
+        let hints = shortcut_rows(frame.area(), actions);
         let [head, body, foot] = Layout::vertical([
             Constraint::Length(1),
             Constraint::Min(1),
-            Constraint::Length(1),
+            Constraint::Length(hints.len() as u16),
         ])
         .areas(frame.area());
         frame.render_widget(
@@ -320,13 +318,10 @@ impl LinkedWorkflows {
                     Line::styled(label, style)
                 })
                 .collect();
-            frame.render_widget(Paragraph::new(rows), body);
+            let top = (self.focus + 1).saturating_sub(usize::from(body.height));
+            frame.render_widget(Paragraph::new(rows).scroll((top as u16, 0)), body);
         }
-        frame.render_widget(
-            Paragraph::new("↑↓ Select  Enter Open  Esc Back")
-                .style(Style::new().fg(color(surface::MUTED))),
-            foot,
-        );
+        frame.render_widget(Paragraph::new(hints), foot);
     }
 }
 
