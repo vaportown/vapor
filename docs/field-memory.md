@@ -85,3 +85,19 @@ For a local retrieval index, keep the repository, revision, and locations with e
 Run `bash scripts/test-cumulus-field.sh` to replay three edits in a temporary copy. Moving the paragraph updates its citation. Qualifying the sentence changes its embedding key and reopens the review. Raising the limit in the validator invalidates the evidence while preserving the key. The neighboring grant claim stays valid throughout.
 
 Cumulus IDs identify documentation claims. Field references identify attributed records. Reading a chunk grants no access to protected observations and creates no new witness. If you record an observation, describe what you verified and use the applicable Field grant. Keep private results in Field.
+
+## Search reviewed evidence
+
+Use `vapor field memory search --stdin` with up to sixteen exact revision pins. The host examines two input positions per page. When the response contains `next_offset`, repeat the same request with that offset. A page can be empty even when more input positions remain. The person reads from the current local host. Inside a Mission, the pass also needs a current disclosure grant for the purpose and each returned record's complete lineage.
+
+```json
+{
+  "project": "release/guide",
+  "pins": ["claim/setup#r2", "observation/linux-check#r1"],
+  "text": "Linux",
+  "links_to": {"observation": "observation/linux-check#r1", "relation": "supports"},
+  "purpose": "Check the Linux guide on this host"
+}
+```
+
+`text` matches a literal case-insensitive substring in an observation, a claim's proposition or statement, or a withdrawal reason. `links_to` selects claims with a direct edge to the exact observation. Omit `relation` to match either supporting or challenging evidence. Both filters are optional. Supply `known_through` and `effective_at` for a historical view under current source access. Result order follows the supplied pins. Add `--markdown` after `--stdin` to print a readable report with literal source text and exact references. Searches stay on the host and create no derived index.
