@@ -25,8 +25,24 @@ use crate::rex::open_url_via_rex;
 /// Default Vapor Cloud relay URL.
 pub const DEFAULT_CLOUD_URL: &str = "https://vapor.town";
 
-/// Pricing page URL shown when a Vapor Cloud subscription is not yet active.
+/// Public comparison of Vapor plans.
 pub const PRICING_URL: &str = "https://vapor.town/pricing";
+
+/// spec[ref vapor-pro.hosted.required]
+/// The portal signs in separately. Never include a device token, address, or return URL.
+fn plan_action(endpoint: &DaemonEndpoint, active: Option<bool>) -> Option<String> {
+    if !matches!(endpoint, DaemonEndpoint::Tcp { host, port: 443, tls: true, .. }
+        if host.eq_ignore_ascii_case("vapor.town"))
+    {
+        return None;
+    }
+    let action = match active {
+        Some(false) => "Start Vapor Pro",
+        Some(true) => "Manage Vapor Pro",
+        None => "Check your Vapor Pro plan",
+    };
+    Some(format!("{action} at {DEFAULT_CLOUD_URL}/account"))
+}
 
 const CLOUD_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const CLOUD_IO_TIMEOUT: Duration = Duration::from_secs(15);
@@ -518,14 +534,19 @@ pub async fn login_cloud(url: Option<&str>) -> Result<i32, String> {
     println!("  Host ID: {}", cfg.host_id);
     println!("  Device:  {}", cfg.device_id);
     println!();
-    println!("Next steps:");
-    println!("  1. Install/update LaunchAgent with relay enabled: vapor daemon install");
-    println!("  2. Restart the daemon to connect:                 vapor daemon restart");
-    if subscription_active == Some(false) {
+    let endpoint = parse_cloud_origin(&cfg.relay_url)?;
+    if let Some(action) = plan_action(&endpoint, subscription_active) {
+        if subscription_active == Some(false) {
+            println!("Cloud Relay requires Vapor Pro.");
+        }
+        println!("{action}");
         println!();
-        println!("Note: Your Vapor Cloud subscription is not yet active.");
-        println!("      Activate it at {PRICING_URL}");
+    } else if subscription_active == Some(false) {
+        println!("This relay requires an active subscription.\n");
     }
+    println!("Install the service and restart it to connect this host.");
+    println!("  vapor daemon install");
+    println!("  vapor daemon restart");
     Ok(0)
 }
 
@@ -829,6 +850,27 @@ pub async fn logout_cloud_in_home(home: &Path) -> Result<i32, String> {
     Ok(0)
 }
 
+/// spec[ref vapor-pro.active.grace]
+/// An overdue plan can have access during the grace period. Prefer the server's
+/// entitlement and use the status only for older replies without that field.
+fn billing_status(billing: &Value) -> (&str, Option<bool>) {
+    let active = billing.get("active").and_then(Value::as_bool);
+    let status = billing
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or(match active {
+            Some(true) => "active",
+            Some(false) => "inactive",
+            None => "unknown",
+        });
+    let entitled = active.or(match status {
+        "active" | "trialing" => Some(true),
+        "inactive" | "none" | "canceled" => Some(false),
+        _ => None,
+    });
+    (status, entitled)
+}
+
 /// Runs `vapor cloud status`: checks `/api/billing/status` and `/api/devices`.
 pub async fn cloud_status() -> Result<i32, String> {
     let home = resolve_home_dir()?;
@@ -875,18 +917,12 @@ pub async fn fetch_cloud_status_in_home(home: &Path) -> Result<String, String> {
         out.push_str(&format!("Account:   {email}\n"));
     }
 
+    let mut active = None;
     match billing_res {
         Ok(resp) if (200..300).contains(&resp.status) => {
             if let Ok(val) = serde_json::from_slice::<Value>(&resp.body) {
-                let status = val
-                    .get("status")
-                    .and_then(Value::as_str)
-                    .or_else(|| {
-                        val.get("active")
-                            .and_then(Value::as_bool)
-                            .map(|b| if b { "active" } else { "inactive" })
-                    })
-                    .unwrap_or("unknown");
+                let (status, entitled) = billing_status(&val);
+                active = entitled;
                 let plan = val
                     .get("plan")
                     .and_then(Value::as_str)
@@ -894,9 +930,6 @@ pub async fn fetch_cloud_status_in_home(home: &Path) -> Result<String, String> {
                 match plan {
                     Some(p) => out.push_str(&format!("Billing:   {status} ({p})\n")),
                     None => out.push_str(&format!("Billing:   {status}\n")),
-                }
-                if status == "inactive" || status == "none" || status == "canceled" {
-                    out.push_str(&format!("Pricing:   {PRICING_URL}\n"));
                 }
             } else {
                 out.push_str("Billing:   ok\n");
@@ -943,6 +976,9 @@ pub async fn fetch_cloud_status_in_home(home: &Path) -> Result<String, String> {
         }
     }
 
+    if let Some(action) = plan_action(&endpoint, active) {
+        out.push_str(&format!("\n{action}\n"));
+    }
     Ok(out)
 }
 
@@ -969,6 +1005,59 @@ mod tests {
         let path = vapor_providers::host_identity::host_id_path(home);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, format!("{id}\n")).unwrap();
+    }
+
+    // spec[verify vapor-pro.hosted.required]
+    #[test]
+    fn hosted_plans_link_to_the_portal_without_passing_login_state() {
+        for origin in [DEFAULT_CLOUD_URL, "https://VAPOR.TOWN:443/"] {
+            let endpoint = parse_cloud_origin(origin).unwrap();
+            for (active, action) in [
+                (Some(false), "Start Vapor Pro"),
+                (Some(true), "Manage Vapor Pro"),
+                (None, "Check your Vapor Pro plan"),
+            ] {
+                assert_eq!(
+                    plan_action(&endpoint, active).as_deref(),
+                    Some(format!("{action} at https://vapor.town/account").as_str())
+                );
+            }
+        }
+    }
+
+    // spec[verify vapor-pro.active.grace]
+    #[test]
+    fn billing_actions_follow_the_server_during_and_after_grace() {
+        use serde_json::json;
+        for active in [true, false] {
+            let reply = json!({"status":"past_due", "active":active});
+            assert_eq!(billing_status(&reply), ("past_due", Some(active)));
+        }
+        assert_eq!(
+            billing_status(&json!({"active":true})),
+            ("active", Some(true))
+        );
+        assert_eq!(
+            billing_status(&json!({"status":"trialing"})),
+            ("trialing", Some(true))
+        );
+        assert_eq!(
+            billing_status(&json!({"status":"canceled"})),
+            ("canceled", Some(false))
+        );
+        assert_eq!(billing_status(&json!({})), ("unknown", None));
+    }
+
+    #[test]
+    fn custom_relays_do_not_advertise_a_vapor_town_purchase() {
+        for origin in [
+            "https://vapor.town.example.org",
+            "https://vapor.town:8443",
+            "http://127.0.0.1:8787",
+        ] {
+            let endpoint = parse_cloud_origin(origin).unwrap();
+            assert_eq!(plan_action(&endpoint, Some(false)), None);
+        }
     }
 
     #[cfg(unix)]
@@ -1424,6 +1513,7 @@ mod tests {
         let status_out = fetch_cloud_status_in_home(&home).await.unwrap();
         assert!(status_out.contains("alice@vapor.town"));
         assert!(status_out.contains("Billing:   active (pro)"));
+        assert!(!status_out.contains("https://vapor.town/account"));
         assert!(status_out.contains("mac-test (mac, id: dev-42)"));
 
         logout_cloud_in_home(&home).await.unwrap();

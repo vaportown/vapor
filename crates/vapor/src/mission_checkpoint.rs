@@ -7,7 +7,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::time::Duration;
-use vapor_proto::missions::{Mission, MissionCheckpoint, WorkClass};
+use vapor_proto::missions::{Mission, MissionCheckpoint, MissionLaunchContext};
 use vapor_providers::mission_receipts;
 
 fn home() -> Result<PathBuf, String> {
@@ -75,8 +75,14 @@ pub async fn checkpoint(client: &VaporClient, input: MissionCheckpoint) -> Resul
 pub async fn launch_context(
     client: &VaporClient,
     run: &str,
-) -> Result<(String, WorkClass, PathBuf, bool), String> {
-    private_post(client, run, "context", json!({"pid":std::process::id()})).await
+) -> Result<MissionLaunchContext, String> {
+    private_post(
+        client,
+        run,
+        "context?private_mailbox=v1",
+        json!({"pid":std::process::id()}),
+    )
+    .await
 }
 
 pub fn wrapper_finished(run: &str, success: bool) -> Result<(), String> {
@@ -101,4 +107,29 @@ pub(crate) async fn field(resource: &str, request: Value) -> Result<Vec<u8>, Str
         .map_err(|_| "Field memory needs the assigned Mission pass")?;
     let client = VaporClient::from_env()?;
     private_bytes(&client, &run, resource, json!({"request": request})).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vapor_proto::missions::PassContext;
+
+    #[test]
+    fn only_the_context_shape_marks_a_private_mailbox_delivery() {
+        let ordinary = json!(["private_mailbox_v1", "routine", "/work", false]);
+        let private = json!({"private_mailbox_v1": ordinary});
+        assert!(matches!(
+            serde_json::from_value::<MissionLaunchContext>(ordinary.clone()).unwrap(),
+            MissionLaunchContext::Ordinary(_)
+        ));
+        assert!(matches!(
+            serde_json::from_value::<MissionLaunchContext>(private.clone()).unwrap(),
+            MissionLaunchContext::Private { .. }
+        ));
+        assert!(serde_json::from_value::<PassContext>(private).is_err());
+        assert!(
+            serde_json::from_value::<MissionLaunchContext>(json!({"private_mailbox_v2": ordinary}))
+                .is_err()
+        );
+    }
 }

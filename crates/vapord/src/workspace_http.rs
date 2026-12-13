@@ -151,6 +151,8 @@ struct Scope {
     #[serde(default)]
     project: String,
     thread: Option<String>,
+    post: Option<String>,
+    offset: Option<usize>,
     plugin_id: Option<String>,
     #[serde(alias = "host")]
     host_id: Option<String>,
@@ -230,7 +232,10 @@ async fn stored<T: Send + 'static>(
         )
     })?
     .map_err(|err| match err.as_str() {
-        "thread not found" | "question not found" => (StatusCode::NOT_FOUND, err),
+        "thread not found" | "post not found" | "question not found" => {
+            (StatusCode::NOT_FOUND, err)
+        }
+        "invalid post offset" => (StatusCode::BAD_REQUEST, err),
         "question already answered" => (StatusCode::CONFLICT, err),
         _ => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -360,10 +365,27 @@ async fn page(
 ) -> Result<Json<serde_json::Value>, Error> {
     let project = scope.project.clone();
     let thread = scope.thread.clone();
+    let start = match (&scope.post, scope.offset) {
+        (None, None) => None,
+        (Some(post), offset) if thread.is_some() && vapor_proto::valid_forum_post_id(post) => {
+            Some(vapor_proto::ForumPageCursor {
+                post: post.clone(),
+                offset: offset.unwrap_or_default(),
+            })
+        }
+        _ => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "Supply a thread and a post for this offset".into(),
+            ));
+        }
+    };
     stored(state, &scope, move |db| {
-        let mut state =
-            serde_json::to_value(db.forum_snapshot(&project)?).map_err(|e| e.to_string())?;
-        state["focused_thread_id"] = thread.into();
+        use vapor_app_core::forum_page;
+        let state = match thread {
+            Some(thread) => forum_page::thread_state(&db, &project, &thread, start)?,
+            None => forum_page::index_state(&db.forum_index(&project)?),
+        };
         crate::plugin_host::plugin_page_json(&db, "forum", state)
     })
     .await

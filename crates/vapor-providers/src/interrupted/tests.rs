@@ -169,6 +169,10 @@ fn codex_summaries_name_the_cause_and_its_status() {
         summary(json!("usage_limit_exceeded")),
         "Codex usage limit reached"
     );
+    assert_eq!(
+        summary(json!({"usage_limit_exceeded":{"resets_at":1797510606}})),
+        "Codex usage limit reached"
+    );
 }
 
 #[test]
@@ -196,6 +200,16 @@ fn a_codex_usage_limit_is_never_transient() {
             started(9_000),
             bare.clone(),
             complete.clone()
+        ]))),
+        Some(FailureKind::UsageLimit)
+    );
+    assert_eq!(
+        kind(codex_turn_failure(&lines(&[
+            started(9_000),
+            failed(
+                5_000,
+                json!({"usage_limit_exceeded":{"resets_at":1797510606}})
+            )
         ]))),
         Some(FailureKind::UsageLimit)
     );

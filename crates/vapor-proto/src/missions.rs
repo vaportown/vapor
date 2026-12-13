@@ -5,6 +5,17 @@
 //! Fuel amounts use integer microfuel. Time fields use Unix seconds.
 use serde::{Deserialize, Serialize};
 
+/// The original tuple is the unmarked response for ordinary passes, including
+/// those launched on an older host. A private reply needs an aware wrapper.
+pub type PassContext = (String, WorkClass, std::path::PathBuf, bool);
+
+#[derive(Deserialize, Serialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum MissionLaunchContext {
+    Ordinary(PassContext),
+    Private { private_mailbox_v1: PassContext },
+}
+
 /// How a helper classified this turn. This is a model observation; assessment
 /// of actual task success is recorded separately when a judge is available.
 #[derive(Deserialize, Serialize, Clone, Copy, PartialEq, Eq, Debug)]

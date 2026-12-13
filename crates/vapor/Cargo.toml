@@ -8,6 +8,7 @@ repository.workspace = true
 description = "Pool coding agent subscriptions, shepherd PRs across forges, and run Missions from the CLI."
 
 [dependencies]
+vapor-notify = { workspace = true }
 vapor-proto = { workspace = true }
 vapor-store = { workspace = true }
 vapor-search.workspace = true

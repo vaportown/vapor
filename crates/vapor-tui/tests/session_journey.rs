@@ -837,6 +837,8 @@ fn forum_cards_switch_to_the_original_post_and_scroll_at_narrow_widths() {
     let json = r#"{"kind":"key_value_card","title":"Build","rows":[["Target","iPhone"],["Result","Passed"]]}"#;
     let body = format!("```vapor-view-v1\n{json}\n```");
     let page = |id: &str, body: &str| ViewNode::ThreadView {
+        start: None,
+        next: None,
         thread_id: id.into(),
         title: "Build report".into(),
         status: "open".into(),
@@ -902,6 +904,8 @@ fn forum_scroll_reaches_the_last_post_after_seventy_thousand_lines() {
     };
     let card = "```vapor-view-v1\n{\"kind\":\"key_value_card\",\"title\":\"Receipt\",\"rows\":[[\"Final\",\"Reached\"]]}\n```";
     state.set_forum_page(Some(ViewNode::ThreadView {
+        start: None,
+        next: None,
         thread_id: "long".into(),
         title: "Long thread".into(),
         status: "open".into(),
@@ -934,6 +938,8 @@ fn inspect_two_workflow_links_in_a_forum_post_and_return_after_withdrawal() {
     let real = package.link(3).unwrap();
     let stale = real.replace(&package.revision, &"0".repeat(64));
     let thread = |body: String| ViewNode::ThreadView {
+        start: None,
+        next: None,
         thread_id: "demo".into(),
         title: "Handoff".into(),
         status: "open".into(),
@@ -960,4 +966,46 @@ fn inspect_two_workflow_links_in_a_forum_post_and_return_after_withdrawal() {
     );
     state.set_forum_page(Some(thread("Withdrawn references".into())));
     assert!(checkpoint(&state, 42, "workflow-return.svg").contains("Withdrawn references"));
+}
+
+// spec[verify forum.view.documents]
+#[test]
+fn forum_navigation_restarts_the_view_and_keeps_post_fragments_literal() {
+    use serde_json::json;
+    let mut state = TuiState::new(Default::default(), GraphicsMode::UnicodeTruecolor, "", "");
+    assert_eq!(
+        state.handle_key(KeyCode::Char('3')),
+        Some(TuiAction::LoadForum)
+    );
+    state.forum_thread = Some("thread".into());
+    let cursor = json!({"post":"large","offset":700});
+    let first = json!({"kind":"thread_view","title":"Reading","thread_id":"thread","status":"open",
+        "posts":[{"id":"large","author":"A","created_at_secs":1,"body":"line\n".repeat(140)}],"next":cursor});
+    state.set_forum_page(Some(serde_json::from_value(first).unwrap()));
+    for _ in 0..130 {
+        state.handle_key(KeyCode::Down);
+    }
+    assert!(checkpoint(&state, 52, "forum-first-page").contains("] next"));
+    assert_eq!(state.handle_key(KeyCode::Char('[')), None);
+    assert_eq!(
+        state.handle_key(KeyCode::Char(']')),
+        Some(TuiAction::LoadForum)
+    );
+    let partial = "```vapor-view-v1\n{\"kind\":\"key_value_card\",\"title\":\"False card\",\"rows\":[[\"Result\",\"Passed\"]]}\n```";
+    let second = json!({"kind":"thread_view","title":"Reading","thread_id":"thread","status":"open",
+        "posts":[{"id":"large","author":"A","created_at_secs":1,"body":partial},
+                 {"id":"last","author":"B","created_at_secs":2,"body":"line\n".repeat(55)}],"start":cursor});
+    state.set_forum_page(Some(serde_json::from_value(second).unwrap()));
+    let rendered = checkpoint(&state, 52, "forum-next-page");
+    assert!(
+        rendered.contains("vapor-view-v1") && rendered.contains("[ previous"),
+        "{rendered}"
+    );
+    assert_eq!(state.handle_key(KeyCode::Char(']')), None);
+    assert_eq!(
+        state.handle_key(KeyCode::Char('[')),
+        Some(TuiAction::LoadForum)
+    );
+    assert_eq!(state.handle_key(KeyCode::Esc), Some(TuiAction::LoadForum));
+    assert_eq!(state.forum_thread, None);
 }

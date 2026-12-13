@@ -81,6 +81,12 @@ pub(crate) const CODEX_AUTO_REVIEW_ARGS: [&str; 6] = [
     r#"approvals_reviewer="auto_review""#,
 ];
 
+/// Claude Code's native automatic permission mode.
+pub(crate) const CLAUDE_AUTO_REVIEW_ARGS: [&str; 2] = ["--permission-mode", "auto"];
+
+/// Antigravity's native automatic execution mode.
+pub(crate) const ANTIGRAVITY_AUTO_REVIEW_ARGS: [&str; 2] = ["--mode", "auto"];
+
 /// Give a Codex session native automatic review within the workspace sandbox
 /// when the caller has left permissions to Vapor.
 pub(crate) fn default_codex_permissions(args: &mut Vec<String>) {
@@ -109,6 +115,53 @@ pub(crate) fn default_codex_permissions(args: &mut Vec<String>) {
         });
     if !explicit {
         args.splice(0..0, CODEX_AUTO_REVIEW_ARGS.map(str::to_owned));
+    }
+}
+
+/// Give a Claude Code session native automatic permission review when the caller
+/// has left permissions to Vapor.
+pub(crate) fn default_claude_permissions(args: &mut Vec<String>) {
+    let explicit = args
+        .iter()
+        .take_while(|arg| arg.as_str() != "--")
+        .any(|arg| {
+            let name = arg.split_once('=').map_or(arg.as_str(), |(flag, _)| flag);
+            matches!(
+                name,
+                "--permission-mode"
+                    | "--dangerously-skip-permissions"
+                    | "--allow-dangerously-skip-permissions"
+                    | "--safe-mode"
+                    | "--restricted"
+            )
+        });
+    if !explicit {
+        args.splice(0..0, CLAUDE_AUTO_REVIEW_ARGS.map(str::to_owned));
+    }
+}
+
+/// Give an Antigravity session native automatic mode when the caller has left
+/// permissions to Vapor.
+pub(crate) fn default_antigravity_permissions(args: &mut Vec<String>) {
+    let explicit = args
+        .iter()
+        .take_while(|arg| arg.as_str() != "--")
+        .any(|arg| {
+            let name = arg.split_once('=').map_or(arg.as_str(), |(flag, _)| flag);
+            matches!(name, "--mode" | "--dangerously-skip-permissions")
+        });
+    if !explicit {
+        args.splice(0..0, ANTIGRAVITY_AUTO_REVIEW_ARGS.map(str::to_owned));
+    }
+}
+
+/// Apply the provider's native automatic permission mode when the caller has
+/// left permissions to Vapor.
+pub(crate) fn default_native_permissions(provider: ProviderKind, args: &mut Vec<String>) {
+    match provider {
+        ProviderKind::Codex => default_codex_permissions(args),
+        ProviderKind::Claude => default_claude_permissions(args),
+        ProviderKind::Antigravity => default_antigravity_permissions(args),
     }
 }
 
@@ -322,6 +375,9 @@ pub struct SessionFacts {
     pub home: Option<String>,
     /// What the session works on: its title or first prompt.
     pub task: Option<String>,
+    /// The host confined the answer to this Mission pass. Its screen, title,
+    /// and command text may repeat the reply.
+    pub private_mailbox: bool,
 }
 
 /// The branch checked out in the repository holding `folder`, read from its `HEAD`. `None`
@@ -776,6 +832,10 @@ impl Approver {
             requested_at_secs: now_secs,
             decided_at_secs: None,
         };
+        if facts.private_mailbox {
+            record.summary = "Review this request in the Mission terminal.".into();
+            record.client_reason = None;
+        }
         let branch = checked_out_branch(Path::new(&facts.cwd));
         let floor_facts = FloorFacts {
             cwd: &facts.cwd,
@@ -801,6 +861,11 @@ impl Approver {
                 }
             });
         let (phase, judge) = match (self.mode, floor) {
+            _ if facts.private_mailbox => {
+                record.rationale =
+                    Some("This pass received a private answer. You decide in the terminal.".into());
+                (Phase::Escalated, None)
+            }
             (ApprovalMode::Off, _) => {
                 record.rationale = Some("Auto-approval is off.".into());
                 (Phase::Escalated, None)
@@ -941,6 +1006,27 @@ mod tests {
         assert_eq!(step.records[1].state, ApprovalState::Escalated);
     }
 
+    #[test]
+    fn a_private_mailbox_pass_keeps_the_approval_with_the_person() {
+        for mode in [ApprovalMode::Auto, ApprovalMode::Review, ApprovalMode::Off] {
+            let mut rig = Rig::new(mode);
+            rig.facts.private_mailbox = true;
+            let marker = "private-reply-marker";
+            rig.facts.task = Some(marker.into());
+            let mut command = request("echo private-reply-marker", 0);
+            command.reason = Some(marker.into());
+            let step = rig.at(0, Some(&command), None);
+            assert!(step.judge.is_none());
+            assert!(step.keys.is_none());
+            assert_eq!(step.records.last().unwrap().state, ApprovalState::Escalated);
+            assert!(
+                !serde_json::to_string(&step.records)
+                    .unwrap()
+                    .contains(marker)
+            );
+        }
+    }
+
     struct Rig {
         approver: Approver,
         start: Instant,
@@ -959,6 +1045,7 @@ mod tests {
                     cwd: "/work/site".into(),
                     home: Some("/Users/me".into()),
                     task: Some("Fix the build".into()),
+                    private_mailbox: false,
                 },
                 modes: TermModes::default(),
                 prompt: false,

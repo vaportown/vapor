@@ -26,7 +26,14 @@ async fn selected_model_uses_the_paired_hosts_catalog_before_opening_rex() {
         let home = temp.path();
         vapor_test_support::write_executable(
             home.join("agy"),
-            "#!/bin/sh\n[ \"$1\" = models ] || exit 1\nprintf 'gemini-10-hydrogen-max\\tHydrogen\\n'\n",
+            r#"#!/bin/sh
+[ "$1" = models ] || exit 1
+if [ -f "$HOME/withdrawn" ]; then
+    printf 'gemini-10-carbon-max\tCarbon\n'
+else
+    printf 'gemini-10-hydrogen-max\tHydrogen\n'
+fi
+"#,
             0o700,
         );
         let output = std::process::Command::new(std::env::current_exe().unwrap())
@@ -70,7 +77,7 @@ esac
     let profile = home.join(".gemini/antigravity-cli");
     std::fs::create_dir_all(&profile).unwrap();
     let host = vapor_proto::HostId("paired-studio".into());
-    let state = DaemonState::new(Default::default(), None, None)
+    let state = DaemonState::new(Default::default(), Some(home.join("state.json")), None)
         .with_home_dir(home.clone())
         .with_host_id(host.clone())
         .with_plugins(vapord::plugins::PluginRegistry::load_from_dir(
@@ -114,8 +121,11 @@ esac
                       target: &str,
                       choice: &str,
                       prompt: &str| {
-        let frame = json!({"type":"rpc_request","request_id":"dispatch","method":"POST","path":"/v2/dispatch",
+        let mut frame = json!({"type":"rpc_request","request_id":"dispatch","method":"POST","path":"/v2/dispatch",
             "body":{"host_id":target,"prompt":prompt,"cwd":home,"route":{"choice":choice,"ultra":false}}});
+        if prompt == "read the file" {
+            frame["body"]["capture"] = json!({"kind":"text","data":"YWJj"});
+        }
         wire.send(Message::Text(frame.to_string().into()))
             .await
             .unwrap();
@@ -137,6 +147,17 @@ esac
         send(&mut wire, "other-studio", "hydrogen", prompt).await.0,
         409
     );
+    // spec[ref routing.explain.output] The composer can offer another choice
+    // after a refusal, but cannot send a pinned prompt to the available client.
+    let (status, reason) = send(&mut wire, &host.0, "astra", prompt).await;
+    assert_eq!(status, 422, "{reason}");
+    let message = reason["error"].as_str().unwrap();
+    assert!(
+        message.contains("Codex") && message.contains("Auto"),
+        "{message}"
+    );
+    assert!(!home.join("pane-argv").exists());
+    assert!(state.list_tasks().is_empty());
     let (status, reason) = send(&mut wire, &host.0, "sonnet", prompt).await;
     assert_eq!(status, 422, "{reason}");
     assert!(state.list_tasks().is_empty());
@@ -156,6 +177,13 @@ esac
 "#,
         0o700,
     );
+    // spec[ref routing.explain.output] A release can disappear and return without a CLI update.
+    std::fs::write(home.join("withdrawn"), "").unwrap();
+    let (status, reason) = send(&mut wire, &host.0, "hydrogen", prompt).await;
+    assert_eq!(status, 422, "{reason}");
+    assert!(!home.join("pane-argv").exists());
+    assert!(state.list_tasks().is_empty());
+    std::fs::remove_file(home.join("withdrawn")).unwrap();
     let (status, receipt) = send(&mut wire, &host.0, "hydrogen", prompt).await;
     assert_eq!(status, 200, "{receipt}");
     let task = &receipt["task"];
@@ -173,6 +201,11 @@ esac
     assert_eq!(routing["choice"], "hydrogen");
     assert_eq!(routing["family_order"], json!(["hydrogen"]));
     assert_eq!(state.list_tasks().len(), 1);
+    let (status, receipt) = send(&mut wire, &host.0, "hydrogen", "read the file").await;
+    assert_eq!(status, 200, "{receipt}");
+    let prompt = receipt["task"]["prompt"].as_str().unwrap();
+    assert!(prompt.contains("vapor files path f_"));
+    assert!(!receipt.to_string().contains("YWJj"));
     shutdown.send(true).unwrap();
     assert_eq!(relay.await.unwrap(), RelaySessionOutcome::Shutdown);
 }

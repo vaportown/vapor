@@ -12,6 +12,8 @@ pub mod bindings;
 #[cfg(feature = "plugins")]
 pub mod builtin_plugins;
 pub mod ffi;
+#[cfg(feature = "plugins")]
+pub mod forum_page;
 pub mod icons;
 #[cfg(feature = "native-session")]
 pub mod network_session;
@@ -369,15 +371,19 @@ impl AppCoreStore {
         focused_thread_id: Option<&str>,
     ) -> Result<(ForumSnapshot, ViewNode, u64), String> {
         let snap = self.db.forum_snapshot(project)?;
-        let mut state_val = serde_json::to_value(&snap).map_err(|e| e.to_string())?;
-        if let Some(tid) = focused_thread_id {
-            state_val["focused_thread_id"] = Value::String(tid.to_string());
-        }
+        let snapshot_state = forum_page::index_state(&snap);
+        let focused = if let Some(thread) = focused_thread_id {
+            Some(forum_page::thread_state(&self.db, project, thread, None)?)
+        } else {
+            None
+        };
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let badge = guard
             .ts_engine
-            .evaluate_badge_count("@vapor/forum", &state_val)?;
-        let node = guard.ts_engine.evaluate_page("forum", &state_val)?;
+            .evaluate_badge_count("@vapor/forum", &snapshot_state)?;
+        let node = guard
+            .ts_engine
+            .evaluate_page("forum", focused.as_ref().unwrap_or(&snapshot_state))?;
         Ok((snap, node, badge))
     }
 }
@@ -562,6 +568,25 @@ mod tests {
 
         let (_, thread_node, _) = core.present_forum_page("vapor", Some(&thr.id)).unwrap();
         assert!(matches!(thread_node, ViewNode::ThreadView { .. }));
+    }
+
+    #[cfg(feature = "plugins")]
+    #[test]
+    fn long_forum_thread_opens_in_a_bounded_page() {
+        let core = AppCoreStore::new_in_memory("fixture").unwrap();
+        let body = "The project review reports a measured observation. ".repeat(67);
+        let (thread, _) = core
+            .store()
+            .forum_post("lab", None, "Reviews", "Reviewer", &body, 1)
+            .unwrap();
+        for time in 2..=52 {
+            core.store()
+                .forum_post("lab", Some(&thread.id), "", "Reviewer", &body, time)
+                .unwrap();
+        }
+        let (_, page, _) = core.present_forum_page("lab", Some(&thread.id)).unwrap();
+        assert!(matches!(&page, ViewNode::ThreadView { posts, .. } if !posts.is_empty()));
+        assert!(serde_json::to_vec(&page).unwrap().len() <= 128 * 1024);
     }
 
     #[cfg(feature = "plugins")]

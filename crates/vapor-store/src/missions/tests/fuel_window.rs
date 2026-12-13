@@ -295,6 +295,9 @@ fn a_matching_task_id_cannot_recreate_a_retired_mission_launch() {
     );
 }
 
+#[path = "fuel_field.rs"]
+mod fuel_field;
+
 #[test]
 fn restoring_the_database_alone_cannot_revive_an_unpriced_citation() {
     let dir = std::env::temp_dir().join(format!("vapor-test-fuel-restore-{}", std::process::id()));

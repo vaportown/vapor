@@ -49,6 +49,7 @@ pub fn sqlite_files_current(
     Ok(true)
 }
 
+pub mod command_output;
 pub mod embedding_power;
 pub mod host;
 #[cfg(feature = "host-health")]

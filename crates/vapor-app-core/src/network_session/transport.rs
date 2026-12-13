@@ -389,6 +389,20 @@ impl Endpoint {
             .await
     }
 
+    pub(super) async fn paired_notification(
+        &self,
+        operation: super::paired_notifications::Operation,
+        body: Vec<u8>,
+    ) -> Result<SurfaceHttpReply, &'static str> {
+        self.send(
+            "POST",
+            operation.path(),
+            body,
+            &super::SurfaceRequestOptions::json(operation.limit()),
+        )
+        .await
+    }
+
     pub(super) async fn read_view(&self, body: Vec<u8>) -> Result<SurfaceHttpReply, &'static str> {
         self.send(
             "POST",

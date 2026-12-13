@@ -318,7 +318,8 @@ proptest! {
 
     #[test]
     fn codex_readers_are_invariant_under_benign_ui_drift(drift in ui_drift()) {
-        // 1. Codex usage limit notice above empty editor.
+        // 1. Codex usage limit notice above empty editor (single-pane, with background-terminal
+        //    status bar, and inside a side-by-side `│` split pane).
         let limit_notice = [
             "■ You've hit your usage limit. Try again at 3:13 PM.",
             "",
@@ -329,6 +330,44 @@ proptest! {
         let notice_lines = drift_rows(&limit_notice, &[0, 2, 4], drift);
         prop_assert_eq!(
             classify_codex_lines(&notice_lines),
+            CodexState::UsageLimitRefusal
+        );
+
+        let limit_with_bg = [
+            "■ You've hit your usage limit. Try again at 3:13 PM.",
+            "",
+            "  1 background terminal running · /ps to view · /stop to close",
+            "",
+            "» Ask Codex to do anything",
+            "",
+            "  GPT-6.3-Astra persistent · ~/work · Main [default]",
+        ];
+        let bg_lines = drift_rows(&limit_with_bg, &[0, 2, 4, 6], drift);
+        prop_assert_eq!(
+            classify_codex_lines(&bg_lines),
+            CodexState::UsageLimitRefusal
+        );
+
+        let right_side = [
+            "  Worked for 5s • 10:41 PM",
+            "",
+            "",
+            "",
+            "›",
+            "",
+            "  GPT-6.3-Astra persistent · ~/work · Side",
+        ];
+        let right_lines = drift_rows(&right_side, &[0, 6], drift);
+        let split_lines: Vec<String> = bg_lines
+            .iter()
+            .zip(right_lines.iter())
+            .map(|(l, r)| {
+                let pad = 68usize.saturating_sub(l.chars().count());
+                format!("{l}{}│{r}", " ".repeat(pad))
+            })
+            .collect();
+        prop_assert_eq!(
+            classify_codex_lines(&split_lines),
             CodexState::UsageLimitRefusal
         );
 

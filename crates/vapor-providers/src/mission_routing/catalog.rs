@@ -6,91 +6,127 @@ use super::*;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{LazyLock, Mutex};
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct Program {
+    path: PathBuf,
+    version: vapor_os::process::ProgramVersion,
+}
+
+impl Program {
+    pub(super) fn inspect(bin: &Path) -> Result<Self, String> {
+        let path = bin
+            .canonicalize()
+            .map_err(|_| "Cannot find the client program")?;
+        let meta = path
+            .metadata()
+            .map_err(|_| "Cannot inspect the client program")?;
+        let version =
+            vapor_os::process::program_version(&meta).ok_or("The client is not executable")?;
+        Ok(Self { path, version })
+    }
+}
+
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 struct Key {
-    binary: PathBuf,
-    modified: SystemTime,
-    length: u64,
+    program: Program,
     cwd: PathBuf,
     profile: String,
     profile_key: String,
     account: AccountId,
+    provider: ProviderKind,
 }
 
-type Read = Result<Vec<Offer>, String>;
+pub(super) struct Catalog {
+    pub(super) offers: Vec<Offer>,
+    pub(super) program: Program,
+    pub(super) profile_key: String,
+}
+
+type Read = Result<Catalog, String>;
 type Job<'a> = (PathBuf, &'a AccountRecord);
 type Answer<'a> = (PathBuf, &'a AccountRecord, Read);
-type Cache = BTreeMap<Key, (Instant, Read)>;
+type Cache = BTreeMap<Key, (Instant, Vec<Offer>)>;
 static CACHE: LazyLock<Mutex<Cache>> = LazyLock::new(|| Mutex::new(BTreeMap::new()));
 const PARALLEL: usize = 4;
+const TTL: Duration = Duration::from_secs(60);
 
 fn read(
     home: &Path,
     cwd: &Path,
     bin: &Path,
     a: &AccountRecord,
-    fresh: bool,
+    discovery: Discovery,
     deadline: Instant,
 ) -> Read {
-    let binary = bin.canonicalize().map_err(|e| e.to_string())?;
-    let meta = binary.metadata().map_err(|e| e.to_string())?;
-    let key = Key {
-        binary,
-        modified: meta.modified().map_err(|e| e.to_string())?,
-        length: meta.len(),
+    let mut key = Key {
+        program: Program::inspect(bin)?,
         cwd: cwd.into(),
         profile: a.config_dir.clone().unwrap_or_default(),
         profile_key: binding_key(a).ok_or("Cannot identify the harness configuration folder")?,
         account: a.id.clone(),
+        provider: a.provider,
     };
-    let stamp = Instant::now();
-    if !fresh
-        && let Ok(cache) = CACHE.lock()
-        && let Some((time, value)) = cache.get(&key)
-        && stamp.saturating_duration_since(*time) < ttl(value)
-    {
-        return value.clone();
-    }
-    let mut result = probe(
-        bin,
-        home,
-        cwd,
-        a,
-        deadline.min(Instant::now() + PROBE_TIMEOUT),
-    );
-    if binding_key(a).as_ref() != Some(&key.profile_key)
-        || bin.canonicalize().ok().as_ref() != Some(&key.binary)
-        || !bin
-            .metadata()
-            .is_ok_and(|m| m.len() == key.length && m.modified().ok() == Some(key.modified))
-    {
-        result = Err(
-            "Provider installation or harness configuration folder changed during discovery".into(),
-        );
-    }
-    if let Ok(mut cache) = CACHE.lock() {
-        cache.retain(|_, (time, v)| stamp.saturating_duration_since(*time) < ttl(v));
-        if cache.len() >= 256 {
-            cache.pop_first();
+    // A managed seat's executable here is Node, not the client chosen by its manager.
+    // Only the authority can tell whether the managed build or work profile changed.
+    let cacheable = managed_seat(a).is_none();
+    let deadline = deadline.min(Instant::now() + PROBE_TIMEOUT);
+    for attempt in 0..2 {
+        let stamp = Instant::now();
+        if stamp >= deadline {
+            break;
         }
-        cache.insert(key, (stamp, result.clone()));
+        if cacheable
+            && discovery == Discovery::Preview
+            && attempt == 0
+            && let Ok(cache) = CACHE.lock()
+            && let Some((time, offers)) = cache.get(&key)
+            && stamp.saturating_duration_since(*time) < TTL
+            && !offers.is_empty()
+        {
+            return Ok(Catalog {
+                offers: offers.clone(),
+                program: key.program,
+                profile_key: key.profile_key,
+            });
+        }
+        let result = probe(bin, home, cwd, a, deadline);
+        if binding_key(a).as_ref() != Some(&key.profile_key) {
+            return Err("The harness configuration folder changed during discovery".into());
+        }
+        let current = Program::inspect(bin)?;
+        if current != key.program {
+            // Discard even a successful result. Retry one atomic upgrade inside
+            // the original time budget, without invoking a second installer.
+            key.program = current;
+            continue;
+        }
+        let profile_key = key.profile_key.clone();
+        if cacheable && let Ok(mut cache) = CACHE.lock() {
+            cache.retain(|_, (time, _)| stamp.saturating_duration_since(*time) < TTL);
+            if cache.get(&key).is_none_or(|(time, _)| *time <= stamp) {
+                cache.remove(&key);
+                if cache.len() >= 256 {
+                    cache.pop_first();
+                }
+                // Empty rows are watermarks only. An older, slower preview cannot
+                // put an offer back after a newer probe withdrew it or failed.
+                cache.insert(key, (stamp, result.as_ref().cloned().unwrap_or_default()));
+            }
+        }
+        return Ok(Catalog {
+            offers: result?,
+            program: current,
+            profile_key,
+        });
     }
-    result
-}
-
-fn ttl(value: &Read) -> Duration {
-    if value.is_ok() {
-        Duration::from_secs(60)
-    } else {
-        Duration::from_secs(5)
-    }
+    Err("The client did not stay at one version during model discovery".into())
 }
 
 pub(super) fn probe_all<'a>(
     home: &Path,
     cwd: &Path,
     jobs: Vec<Job<'a>>,
-    fresh: bool,
+    discovery: Discovery,
 ) -> Result<Vec<Answer<'a>>, String> {
     if jobs.len() > 256 {
         return Err("Model discovery supports up to 256 harnesses".into());
@@ -107,7 +143,7 @@ pub(super) fn probe_all<'a>(
                     q.pop_front()
                 } {
                     let value = if Instant::now() < deadline {
-                        read(home, cwd, &bin, acct, fresh, deadline)
+                        read(home, cwd, &bin, acct, discovery, deadline)
                     } else {
                         Err("Model discovery deadline reached".into())
                     };
