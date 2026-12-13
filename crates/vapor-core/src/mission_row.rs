@@ -19,6 +19,7 @@
 //! so wording changes in one place.
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use vapor_proto::missions::MissionStatus;
 use vapor_proto::{AttentionKind, LandingPhase, TaskRecord, TaskState};
 
@@ -565,11 +566,14 @@ fn counted_decisions(input: &MissionRowInput) -> impl Iterator<Item = &DecisionI
     })
 }
 
-/// Open sessions paused for a reason that needs the person and with no counted Decision
-/// of their own yet.
+/// One pause per open session that needs the person and has no counted Decision.
 fn uncovered_pauses(input: &MissionRowInput) -> impl Iterator<Item = (&ChildInput, PauseKind)> {
+    let mut seen = BTreeSet::new();
     input.children.iter().filter_map(move |c| {
         let pause = c.pause().filter(|p| p.needs_person())?;
+        if input.children.len() > 1 && !seen.insert(c.session.as_str()) {
+            return None;
+        }
         let covered = counted_decisions(input)
             .any(|d| matches!(&d.subject, RecordSubject::Session { id } if *id == c.session));
         (!covered).then_some((c, pause))
