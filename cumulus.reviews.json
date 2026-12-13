@@ -80,8 +80,8 @@
   "rotation.order": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "Followed replacement admission through CheckOriginalBeforeStop and the last progress check before stopping the old process. The original-progress PTY regression, seven rotation tests, and arbitrary-event property passed.",
-    "fingerprint": "285450a0532bfae227a1a386fe949f6f521857c78541f82b47ede1bf9f7c7a65"
+    "evidence": "Traced replacement admission through CheckOriginalBeforeStop and the final switch. Queued input or progress on the original cancels the switch before stop. The blocked-writer and original-progress PTY tests and all seven rotation tests, including the arbitrary-event property, passed.",
+    "fingerprint": "67b1139e0721f1b44e97fe87bee50c02761f6f9060a8e52a0f090eaa8cb7d279"
   },
   "routing.threshold": {
     "assessment": "supported",
