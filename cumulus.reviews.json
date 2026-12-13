@@ -110,8 +110,8 @@
   "land.forges": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "Built the CLI with 3b2c027. Compared land --forges text and JSON with the guide and Rust matrix for ten families. GitHub, GitLab, and Azure support withdrawal. Three families need manual landing. Read the adapter rules for GitLab allowed failures and cancellation, Gerrit revision submission, and the repository and number key across forges. The CLI, core, and daemon landing fixtures passed.",
-    "fingerprint": "9f001ab2be9fbb96598faf92f3c956b267aa45ee1a582657d65dd2af7fcd87ad"
+    "evidence": "Built the CLI with 3b2c027. Compared land --forges text and JSON with the guide and Rust matrix for ten families. GitHub, GitLab, and Azure support withdrawal. Three families need manual landing. Read the adapter rules for GitLab allowed failures and cancellation, Gerrit revision submission, and the repository and number key across forges. The CLI, core, and daemon landing fixtures passed. At c2f8353 the replay branch skips ambient headers. The ten forge fixtures passed offline. The recorder used a loopback server. No live merge or cancellation was attempted.",
+    "fingerprint": "b15911fb19c2724e8c40d22695883b3e6804f4fcaffa63027af8df33ef65659e"
   },
   "land.head": {
     "assessment": "supported",
