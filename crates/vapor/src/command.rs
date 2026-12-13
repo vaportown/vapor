@@ -1583,11 +1583,8 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                             }
                         }
                         Some(TuiAction::LoadForum) => {
-                            let project = state
-                                .selected_task()
-                                .map_or("", |task| task.project.as_str());
                             match handle.block_on(client.forum_page_at(
-                                project,
+                                state.forum_project(),
                                 state.forum_thread.as_deref(),
                                 state.forum_cursor(),
                             )) {

@@ -1747,6 +1747,41 @@ fn forum_refresh_keeps_the_thread_identity_and_reveals_an_empty_list() {
     assert_eq!(state.forum_selection, 0);
     let refreshed = checkpoint(&state, 54, "forum-threads.svg");
     assert!(refreshed.contains("Review guide") && refreshed.contains("Enter open"));
+    let mut behind = state.clone();
+    behind.set_forum_page(Some(list(&["New thread", "Release notes"])));
+    assert_eq!(behind.handle_key(KeyCode::Enter), None);
+    assert!(behind.forum_thread.is_none());
+    assert!(checkpoint(&behind, 54, "forum-replacement.svg").contains("New thread"));
+    assert_eq!(
+        behind.handle_key(KeyCode::Enter),
+        Some(TuiAction::LoadForum)
+    );
+    assert_eq!(behind.forum_thread.as_deref(), Some("New thread"));
+
+    let mut resized = state.clone();
+    let title = "The last question about Cafe\u{301} hours\nFinal choice";
+    resized.set_forum_page(Some(list(&["Release notes", title])));
+    resized.handle_key(KeyCode::Down);
+    let wide = checkpoint(&resized, 54, "forum-wide-thread.svg");
+    assert!(
+        wide.contains("about Cafe\u{301} hours") && wide.contains("Final choice"),
+        "{wide}"
+    );
+    let narrow = checkpoint(&resized, 30, "forum-wrapped-thread.svg");
+    assert!(
+        narrow.contains("Cafe\u{301} hours") && narrow.contains("Final choice"),
+        "{narrow}"
+    );
+    assert_eq!(
+        resized.handle_key(KeyCode::Enter),
+        Some(TuiAction::LoadForum)
+    );
+    assert_eq!(resized.forum_thread.as_deref(), Some(title));
+    assert!(
+        !refreshed.contains("PgUp") && refreshed.contains("r refresh"),
+        "{refreshed}"
+    );
+    state.handle_key(KeyCode::PageDown);
     assert_eq!(state.handle_key(KeyCode::Enter), Some(TuiAction::LoadForum));
     assert_eq!(state.forum_thread.as_deref(), Some("Review guide"));
     assert_eq!(state.handle_key(KeyCode::Esc), Some(TuiAction::LoadForum));
@@ -1759,6 +1794,114 @@ fn forum_refresh_keeps_the_thread_identity_and_reveals_an_empty_list() {
         "{empty}"
     );
     assert_eq!(state.handle_key(KeyCode::Enter), None);
+}
+
+// spec[verify forum.view.documents]
+#[test]
+fn forum_switching_projects_with_a_thread_open_drops_its_page_and_cursor() {
+    use serde_json::json;
+    let mut state = TuiState::new(Default::default(), GraphicsMode::UnicodeTruecolor, "", "");
+    let session = |project: &str| {
+        let mut row = task("session", "Review", "working");
+        row.project = project.into();
+        row
+    };
+    state.update_tasks(vec![session("Garden")]);
+    let enter = |state: &mut TuiState| {
+        assert_eq!(
+            state.handle_key(KeyCode::Char('3')),
+            Some(TuiAction::LoadForum)
+        );
+    };
+    enter(&mut state);
+    let page = json!({"kind":"thread_view","title":"Plans","thread_id":"private","status":"open",
+        "posts":[{"id":"note","author":"Alex","created_at_secs":1,"body":"Keep the map here"}],
+        "next":{"post":"note","offset":5}});
+    state.set_forum_page(Some(serde_json::from_value(page).unwrap()));
+    assert_eq!(
+        state.handle_key(KeyCode::Char(']')),
+        Some(TuiAction::LoadForum)
+    );
+    state.handle_key(KeyCode::Char('1'));
+    enter(&mut state);
+    assert_eq!(state.forum_thread.as_deref(), Some("private"));
+    assert!(state.forum_cursor().is_some());
+    state.handle_key(KeyCode::Char('1'));
+    state.update_tasks(vec![session("Kitchen")]);
+    enter(&mut state);
+    assert!(state.forum_thread.is_none() && state.forum_cursor().is_none());
+    assert!(state.forum_page().is_none());
+    let page = json!({"kind":"section_list","sections":[{"id":"threads","title":"Threads",
+        "items":[{"id":"a","title":"Supplies"},{"id":"b","title":"Repair"}]}]});
+    state.set_forum_page(Some(serde_json::from_value(page).unwrap()));
+    state.handle_key(KeyCode::Down);
+    let scoped = checkpoint(&state, 54, "forum-project.svg");
+    assert!(
+        scoped.contains("Forum · Kitchen") && !scoped.contains("Keep the map"),
+        "{scoped}"
+    );
+    // A background session refresh must not change the destination of Enter.
+    state.update_tasks(vec![]);
+    assert_eq!(state.forum_project(), "Kitchen");
+    assert_eq!(state.handle_key(KeyCode::Enter), Some(TuiAction::LoadForum));
+    assert_eq!(state.forum_thread.as_deref(), Some("b"));
+    enter(&mut state);
+    assert_eq!(state.forum_project(), "Kitchen");
+    assert_eq!(state.forum_thread.as_deref(), Some("b"));
+    state.handle_key(KeyCode::Char('1'));
+    enter(&mut state);
+    assert!(state.forum_thread.is_none());
+    assert_eq!(state.forum_selection, 0);
+    assert!(state.forum_page().is_none());
+    state.set_forum_page(None);
+    state.status_message = Some("Host offline".into());
+    let error = checkpoint(&state, 30, "forum-project-offline.svg");
+    assert!(
+        error.contains("Host offline") && error.contains("Forum · All projects"),
+        "{error}"
+    );
+    assert!(!error.contains("No threads") && !error.contains("Supplies"));
+    assert_eq!(
+        state.handle_key(KeyCode::Char('r')),
+        Some(TuiAction::LoadForum)
+    );
+}
+
+#[test]
+fn forum_shows_only_populated_sections_and_teaches_where_discussions_appear() {
+    use serde_json::json;
+    let core = vapor_app_core::AppCoreStore::new_in_memory("test").unwrap();
+    let mut state = TuiState::new(Default::default(), GraphicsMode::UnicodeTruecolor, "", "");
+    state.handle_key(KeyCode::Char('3'));
+    state.set_forum_page(Some(core.evaluate_page("forum", &json!({})).unwrap()));
+    let empty = checkpoint(&state, 30, "forum-first-visit.svg");
+    assert!(
+        empty.contains("Forum · All projects") && empty.contains("Field"),
+        "{empty}"
+    );
+    assert!(
+        !empty.contains("PgUp") && !empty.contains("Decisions") && !empty.contains("Questions")
+    );
+    state.handle_key(KeyCode::PageDown);
+    let question = json!({"questions":[{"id":"a","question":"Can we open the gate? Please confirm who has the key.","author":"Alex"}]});
+    state.set_forum_page(Some(core.evaluate_page("forum", &question).unwrap()));
+    let content = checkpoint(&state, 54, "forum-questions.svg");
+    assert!(
+        content.contains("Can we open the gate?")
+            && content.contains("key.")
+            && content.contains("by Alex"),
+        "{content}"
+    );
+    assert!(
+        !content.contains("No threads")
+            && !content.contains("Decisions")
+            && !content.contains("Claims")
+    );
+    assert!(!content.contains("Enter open") && !content.contains("Esc threads"));
+    assert!(
+        !content.contains("PgUp") && content.contains("r refresh"),
+        "{content}"
+    );
 }
 
 #[test]
@@ -1941,12 +2084,13 @@ fn page_through_all_forum_claim_details_then_return_to_the_selected_thread() {
         {"id":"reported_claims","title":"Waiting for host confirmation","items":[
             {"id":"reported-1","title":"From another host",
              "subtitle":"unconfirmed-holder-with-a-long-unique-ending · fence 3 · due 2026-12-11 18:20:21 UTC"}]},
-        {"id":"threads","title":"Threads","items":[{"id":"t0","title":"Thread zero"},{"id":"t1","title":"Thread one"}]}
+        {"id":"threads","title":"Threads","items":[{"id":"t0","title":"Thread zero"},{"id":"t1","title":"Thread one","subtitle":"by Sam"}]}
     ]})).unwrap();
     state.set_forum_page(Some(page.clone()));
     state.handle_key(KeyCode::Down);
     let selected = checkpoint(&state, 40, "forum-claim-selected.svg");
     assert!(selected.contains("Thread one") && selected.contains("PgUp/PgDn read"));
+    assert!(selected.contains("by Sam"), "{selected}");
     state.handle_key(KeyCode::Home);
     let reading = checkpoint(&state, 40, "forum-claim-read.svg");
     assert!(
@@ -1954,6 +2098,53 @@ fn page_through_all_forum_claim_details_then_return_to_the_selected_thread() {
         "The first holder is not reachable"
     );
     assert!(reading.contains("Esc threads") && !reading.contains("Enter open"));
+
+    // The terminal drains buffered keys before drawing the refreshed page.
+    // Reading a claim cannot implicitly select or open a replacement thread.
+    use crossterm::event::KeyModifiers;
+    let mut pending = state.clone();
+    assert_eq!(
+        pending.handle_key(KeyCode::Char('r')),
+        Some(TuiAction::LoadForum)
+    );
+    let mut replacement = page.clone();
+    if let ViewNode::SectionList { sections } = &mut replacement {
+        sections.last_mut().unwrap().items[1].id = "replacement".into();
+    }
+    pending.set_forum_page(Some(replacement));
+    assert!(
+        state
+            .clone()
+            .handle_modified_key(KeyCode::Enter, KeyModifiers::SHIFT)
+            .is_none()
+    );
+    assert!(pending.clone().handle_key(KeyCode::Enter).is_none());
+    for mut current in [state.clone(), pending] {
+        for modifier in [
+            KeyModifiers::SHIFT,
+            KeyModifiers::CONTROL,
+            KeyModifiers::ALT,
+        ] {
+            assert!(
+                current
+                    .handle_modified_key(KeyCode::Enter, modifier)
+                    .is_none()
+            );
+            current.handle_modified_key(KeyCode::Up, modifier);
+            assert_eq!(current.forum_selection, 1);
+            assert!(current.forum_thread.is_none());
+        }
+        current.handle_key(KeyCode::Esc);
+        assert!(!current.should_quit);
+        let mut screen = Terminal::new(TestBackend::new(40, 22)).unwrap();
+        screen
+            .draw(|frame| ui::draw_frame(frame, &current))
+            .unwrap();
+        assert_eq!(
+            current.handle_key(KeyCode::Enter),
+            Some(TuiAction::LoadForum)
+        );
+    }
     let mut pages = String::new();
     for _ in 0..8 {
         pages.push_str(&checkpoint(&state, 40, "forum-claim-pages.svg"));

@@ -236,7 +236,14 @@
       "start": "A synthetic host supplies cards, post fragments, and a long thread.",
       "steps": [
         {"action":"Select a thread and refresh after reordering.","expect":"The selection follows the same thread and Enter opens that thread.","image":"forum-threads.svg"},
+        {"action":"Refresh after the selected thread disappears.","expect":"A buffered Enter cannot open the replacement until it appears on screen.","image":"forum-replacement.svg"},
+        {"action":"Select a multiline title at 54 columns.","expect":"Both lines of the selected title fit.","image":"forum-wide-thread.svg"},
+        {"action":"Resize to 30 columns and open the thread.","expect":"The title wraps at a word boundary and Enter opens the same thread.","image":"forum-wrapped-thread.svg"},
         {"action":"Return to an empty thread list.","expect":"The list offers refresh without an open action.","image":"forum-empty.svg"},
+        {"action":"Leave a thread and select a session in another project.","expect":"Forum names that project and opens its list without the previous thread or page.","image":"forum-project.svg"},
+        {"action":"Open Forum without a session while the host is offline.","expect":"The header names all projects and refresh retries the request.","image":"forum-project-offline.svg"},
+        {"action":"Connect to an empty Field at 30 columns.","expect":"One explanation replaces empty headings. Refresh is available.","image":"forum-first-visit.svg"},
+        {"action":"Load a question before anyone starts a thread.","expect":"The question and author appear without thread controls.","image":"forum-questions.svg"},
         {"action":"Read the claims at 40 columns.","expect":"Both holders, fences, and UTC deadlines fit after wrapping.","image":"forum-claim-deadline-compact.svg"},
         {"action":"Read the claims at 96 columns.","expect":"The active and expired claims keep their holders, fences, and UTC deadlines.","image":"forum-claim-deadline.svg"},
         {"action":"Select the second thread below a list of claims.","expect":"The thread stays visible and the footer offers page navigation.","image":"forum-claim-selected.svg"},
@@ -251,7 +258,7 @@
         {"action":"Disconnect and press r.","expect":"The stale post disappears and refresh requests the Forum page.","image":"forum-offline.svg"}
       ],
       "run":["cargo","test","-p","vapor-tui","--test","session_journey","--test","tui_render"],
-      "sources":["crates/vapor-tui/src/forum_thread.rs","crates/vapor-tui/src/forum_panel.rs","crates/vapor-tui/src/app.rs","crates/vapor-tui/src/ui.rs","crates/vapor-tui/src/workspace.rs","crates/vapor-tui/tests/session_journey.rs"]
+      "sources":["crates/vapor/src/command.rs","crates/vapor-app-core/plugins/forum-plugin.ts","crates/vapor-tui/src/document.rs","crates/vapor-tui/src/forum_thread.rs","crates/vapor-tui/src/forum_panel.rs","crates/vapor-tui/src/app.rs","crates/vapor-tui/src/ui.rs","crates/vapor-tui/src/workspace.rs","crates/vapor-tui/tests/session_journey.rs"]
     },
     "read-markdown": {
       "title": "Read a Mission brief and inspect a Forum post’s source",
