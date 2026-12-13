@@ -11,7 +11,9 @@ Check the origin before you reply. A declared question has a place to send the a
 
 ## Try a question you can answer yourself
 
-Use a test host. This opens a notification that can reach its connected clients. Note the starting count, then run the following command from a terminal on that host.
+On a test host, open a terminal outside a Vapor session. Use that terminal for the whole exercise. A session can ask a question, but only the person can acknowledge, snooze, or answer it.
+
+Note the starting count. This command opens a notification that can reach the host's connected clients.
 
 ```sh
 vapor ask 'Which release should I check?' --choice Stable --choice Preview --no-wait

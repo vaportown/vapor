@@ -78,7 +78,9 @@ The daemon assigns `trust`. Here is how to interpret it.
 
 A report can cause the session record to change. That change points to the report and inherits its trust mark. If the daemon later names the session or wakes a Mission independently, that work gets its own `internal` mark.
 
-The log carries IDs, states, counts, and times. To inspect a prompt, title, attention message, working directory, transcript path, harness label, or model output, look in the appropriate client. The log leaves those details out. The v1 socket and plugin payloads have their own formats and can contain text.
+Built-in events carry IDs, states, counts, and times. They leave out prompts, window titles, attention messages, working directories, transcript paths, harness labels, and model output. Look in the corresponding client for those details.
+
+A [trigger](triggers.md) can write a `user.` event with the `data` you supply. Anyone who can read the log can see that data. Keep private text out of it. The v1 socket and plugin payloads have their own formats and can contain text.
 
 ## Event types
 

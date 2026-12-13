@@ -4,7 +4,9 @@ Suppose you want to count answers to questions. A rule that fires when someone s
 
 ## Test a trigger before enabling it
 
-Use a test host where you can create and remove a rule. Complete [the question exercise](notifications.md#try-a-question-you-can-answer-yourself), or find an acknowledgement and an answer on the same host. Use `vapor trigger ls` to check that `answer-log` is free.
+Open a terminal on a test host outside a Vapor session. The host requires [your own credential](#who-can-authorize-a-trigger) to create, test, and remove a rule.
+
+Complete [the question exercise](notifications.md#try-a-question-you-can-answer-yourself), or find an acknowledgement and an answer on the same host. Use `vapor trigger ls` to check that `answer-log` is free.
 
 ```sh
 vapor event ls --type notification.

@@ -560,7 +560,7 @@ The CLI writes to a local queue capped at 256 KiB. Its default path is `~/.local
 | Find a decision in session history | [Search prompts and chapters](docs/prompt-history.md) and [evaluate a summary against its source](docs/turn-digest-evaluation.md). |
 | Support a claim with evidence | [Record an observation in Field](docs/field-memory.md), [choose a passage to share](docs/selection-disclosures.md), or [grade a sample of searches](docs/field-retrieval-grades.md). |
 | Show progress on another screen | [Follow one session](docs/reviewed-sessions.md), [control which rows a viewer can read](docs/reviewed-session-views.md), or [chart fuel by pass](docs/reviewed-fuel.md). |
-| Act on a reply | [Ask a question](docs/notifications.md), [find the answer in the event log](docs/events.md), and [test a trigger](docs/triggers.md). |
+| Act on a reply | [Ask a question](docs/notifications.md), [see when the answer arrived](docs/events.md), and [test a trigger](docs/triggers.md). |
 | Extend Vapor | [Write a plugin](docs/extensions.md), [test a Mission program in the library](docs/programs.md), or [follow a change from the host to each client](docs/unified-architecture.md). |
 
 ## FAQ
