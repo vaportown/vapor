@@ -338,7 +338,8 @@ pub fn build_handoff_with_rollout(
         recent_turns = read_public_turns(src_rollout)
             .map_err(|_| "Could not read the active Codex conversation.".to_owned())?;
 
-        // Only expose/stage native Codex rollout transcript paths when the target is Codex.
+        // claim[rotation.handoff]
+        // Only Codex gets a staged copy. The watermark can retain the original path.
         if target_account.provider == ProviderKind::Codex
             && let Some(file_name) = src_rollout.file_name()
         {
@@ -611,7 +612,7 @@ mod tests {
     }
 
     #[test]
-    fn build_handoff_withholds_native_path_for_non_codex_target() {
+    fn build_handoff_skips_rollout_copy_for_non_codex_target() {
         let dir = unique_temp_dir("cross-provider");
         let codex_home = dir.join("codex-home");
         let handoff_dir = dir.join("handoffs");
@@ -667,7 +668,7 @@ mod tests {
         assert!(unknown.recent_turns.is_empty());
         assert!(unknown.watermark.is_none());
 
-        // Non-Codex target: public turns exported, native transcript path withheld.
+        // A different provider gets the public turns without a staged rollout.
         let cross = adapter
             .build_handoff(
                 &SessionId("sess-1".to_string()),
@@ -685,7 +686,18 @@ mod tests {
         assert_eq!(cross.recent_turns[0].text, "Refactor the router");
         assert_eq!(cross.recent_turns[1].role, "assistant");
         assert_eq!(cross.active_prompt.as_deref(), Some("Refactor the router"));
-        assert!(handoff_json_path(&handoff_dir, &cross.handoff_id).exists());
+        let saved: HandoffBundle = serde_json::from_slice(
+            &fs::read(handoff_json_path(&handoff_dir, &cross.handoff_id)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(saved.recent_turns, cross.recent_turns);
+        assert!(saved.staged_transcript_path.is_none());
+        assert!(
+            !handoff_dir
+                .join("staged-transcripts")
+                .join(&cross.handoff_id)
+                .exists()
+        );
 
         // Same-provider Codex target: native rollout transcript IS staged.
         let same = adapter

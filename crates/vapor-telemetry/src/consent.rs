@@ -1,8 +1,8 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-//! The consent file every Vapor app on the machine shares (C1):
-//! `~/.config/vapor/telemetry.json`, mode 0600, written atomically.
+//! The CLI and daemon share consent (C1) when [`path`] resolves to the same file.
+//! Writers replace the file atomically with mode 0600.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -250,6 +250,23 @@ pub fn rotate_existing(path: &Path) -> io::Result<Option<Consent>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn consent_path_uses_an_absolute_config_home_only_on_linux() {
+        let home = Path::new("/home/test");
+        let default = home.join(".config/vapor/telemetry.json");
+        for value in [None, Some(""), Some("relative")] {
+            let env = |_: &str| value.map(String::from);
+            assert_eq!(path(&env, Some(home)).as_ref(), Some(&default));
+        }
+        let env = |key: &str| (key == "XDG_CONFIG_HOME").then(|| "/custom".to_owned());
+        let expected = if vapor_os::paths::Platform::current() == vapor_os::paths::Platform::Linux {
+            PathBuf::from("/custom/vapor/telemetry.json")
+        } else {
+            default
+        };
+        assert_eq!(path(&env, Some(home)), Some(expected));
+    }
 
     pub(crate) fn temp(label: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(

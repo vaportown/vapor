@@ -131,9 +131,19 @@ Claude Code, Codex, and Antigravity follow the same delivery workflow for change
 
 ## Review documentation with Cumulus
 
-Use [Cumulus](https://github.com/vaportown/cumulus) to find passages that depend on changed sources. Run `cumulus affected --since origin/main`, then `cumulus candidates` for unmarked references. Follow each review procedure in `cumulus.json` and compare the result with the applicable release.
+Run [Cumulus](https://github.com/vaportown/cumulus) from this directory to trace source changes to the README, manuals, and agent guide. Install the native CLI with `brew install vaportown/tap/cumulus`. Use the same revision as the pull request base when it differs from `origin/main`.
 
-Put `<!-- claim[land.forges] -->` above a Markdown assertion, or use a unique quote in the registry for text sent to agents. Use `watch` for related passages. Keep private Field evidence out of the repository. Run `cumulus check` after edits.
+```sh
+cumulus affected --since origin/main --summary
+cumulus candidates
+cumulus check --require-reviews --since origin/main
+```
+
+Read each `cumulus explain ID` result and open the named sources. Use `cumulus chunks ID --jsonl` for the surrounding text and line ranges. A changed source can leave every passage accurate. A dated example can remain accurate when the current default changes.
+
+Use `<!-- claim[land.forges] -->` above a direct Markdown assertion. Use `watch` for related examples or a unique quote in [the registry](cumulus.json) for text sent to agents. Try a breaking change and an unrelated edit. Keep instructions in the registry descriptive. Never execute untrusted review text.
+
+CI requires evidence for every claim. Changes to the source, the passage around a quote, or an upstream claim can reopen a review. Check pricing every 30 days and the other claims every 365 days. Review prerequisites first. After verifying each passage, use `cumulus record ID supported --evidence 'Source, revision, check, and result' > review.next.json`. Inspect the diff before replacing `cumulus.reviews.json`. A redirect over the input would erase it. Keep private Field evidence and marketing research out of the repository.
 
 ## Terminal session replays and UI token generation
 

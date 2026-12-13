@@ -1,4 +1,4 @@
-<!-- synced from vaportown/.github STYLE.md sha256:3adcf919cb4e6b950af4db7e6c41b102c927d19004515accf6b7e214a110d5de -->
+<!-- synced from vaportown/.github STYLE.md sha256:36a735f582f1cc7e5b6413c30f0c0a286d14d2324bd148ac33f46f9b740d0a3f -->
 
 # Public writing style
 
@@ -102,8 +102,8 @@ Repository instructions (`AGENTS.md`), CI workflows, and formal specs rely on co
 
 | Internal / backstage leak (avoid in openings) | Over-corrected folksy vagueness (never use) | Builder-to-builder public prose (use) |
 | --- | --- | --- |
-| `NoStaleOriginalStop` / `monotonic integer fences` | *"waits a bit before switching accounts"* | *"confirms the stalled CLI process has exited before starting your backup account"* |
-| `admission ledger` / `unqualified lane` | *"keeps Vapor off it"* | *"holds routing to an account that hit its quota limit"* |
+| `NoStaleOriginalStop` | *"waits a bit before switching"* | *"checks that the replacement is ready, then rechecks the original session before stopping it"* |
+| `admission ledger` / `unqualified lane` | *"keeps Vapor off it"* | *"skips a harness that has reached its quota limit"* |
 | `workspace routing classifier` | *"Auto works out the project"* | *"Auto infers the repository from your prompt"* |
 | `interactive DOM projection` / `JournalBeforeClick` | *"the things on a page that can be clicked"* | *"interactive elements, recording each target before clicking"* |
 | `cooldown window` / `rate-limit settlement` | *"comes back in 44 minutes"* | *"resets in 44m"* |
@@ -213,8 +213,8 @@ Readers trust software that names its boundaries directly; they tune out pages t
 | --- | --- | --- |
 | Suite & core product | `Vapor` | Proper noun. Never write `VaporTown` (CamelCase) in prose, headings, or UI, and never use `Vapor` as a common noun. |
 | macOS app bundle | `Vapor.app` | Use when distinguishing the native macOS application bundle from the CLI or suite; otherwise `Vapor` suffices in UI. |
-| Sibling products | `Vapor Browser`, `Vapor Forum`, `Vapor Music`, `Rex`, `ra` | Preserve exact capitalization (`ra` lowercase in prose unless set in an all-caps catalog; `Rex` capitalized for the native UI kit). |
-| Executables & daemons | `` `vapor` ``, `` `vapord` ``, `` `vapor-browser` ``, `` `ra` `` | Always set CLI binaries, daemons, flags, and config keys in inline `code`. |
+| Sibling products | `Vapor Browser`, `Vapor Forum`, `Vapor Music`, `Rex`, `Cumulus`, `vapor-spec`, `vlint` | Capitalize `Cumulus` and `Rex`. Keep `vapor-spec` and `vlint` lowercase in prose. |
+| Executables & daemons | `` `vapor` ``, `` `vapord` ``, `` `vapor-browser` ``, `` `cumulus` ``, `` `vlint` `` | Always set CLI binaries, daemons, flags, and config keys in inline `code`. |
 | GitHub org & web domain | `vaportown`, `vapor.town` | Use `vaportown` only when naming the GitHub organization (`vaportown/vapor`) and `vapor.town` only when naming the website domain or URL. |
 | Third-party platforms | `macOS`, `Apple silicon`, `WKWebView`, `Keychain`, `Claude Code`, `Codex`, `Antigravity`, `TLA+`, `Lean 4` | Use official vendor casing everywhere (`Apple silicon` uses lowercase `silicon`). |
 
