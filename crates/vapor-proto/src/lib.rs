@@ -1835,7 +1835,10 @@ pub struct MlIconResponse {
 }
 
 /// Capability permission scopes declared by a `.vpkg` or local Vapor plugin.
+/// Every accepted field must participate in the signed permission review.
+// spec[ref plugin.permission.scopes]
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PluginPermissions {
     #[serde(default)]
     pub storage: bool,
