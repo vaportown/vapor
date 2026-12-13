@@ -4831,12 +4831,15 @@ fn dead_pid() -> u32 {
 #[tokio::test]
 async fn a_lost_session_needs_a_pane_or_an_attached_wrapper_to_resume() {
     // spec[ref writing.send.once-per-request]
+    // spec[ref session.title.automatic]
     for opened in [None, Some(false), Some(true)] {
         let mock = Arc::new(MockRexClient::new());
         let (state, dir) = state_with_project("resume-lost-receipt", &mock);
         let id = "0f8e6c1a-1111-4222-8333-444455556666";
+        // Keep the opening request and pane slug identical through the failed
+        // lookup. Publish a different title during a successful lookup below.
         let original = state
-            .dispatch_task(dispatch_req("resume me"))
+            .dispatch_task(dispatch_req("resume-me"))
             .await
             .unwrap()
             .task;
@@ -4868,6 +4871,7 @@ async fn a_lost_session_needs_a_pane_or_an_attached_wrapper_to_resume() {
         assert_eq!(status, 502, "opened={opened:?}: {body}");
         let retained = state.get_task(&original.id).unwrap();
         assert_eq!(retained.resumable_conversation(), Some(id));
+        assert_eq!(retained.title, "resume-me");
         let pending = state
             .list_tasks()
             .into_iter()
@@ -4910,10 +4914,32 @@ async fn a_lost_session_needs_a_pane_or_an_attached_wrapper_to_resume() {
         // Either entry point can retry. An uncertain attempt must not open
         // a second pane when the first one is present.
         let native = format!("/v1/tasks/{id}/resume");
-        let (first, second) = tokio::join!(
+        let receipt = (opened == Some(true)).then(|| {
+            let (started, begun) = tokio::sync::oneshot::channel();
+            let (release, finish) = std::sync::mpsc::channel();
+            mock.inner.lock().unwrap().inspect_receipt = Some((started, finish));
+            (begun, release)
+        });
+        let rename = async {
+            if let Some((begun, release)) = receipt {
+                // Rex is checking the pane with the old record in hand. Wait
+                // for the new topic to reach the list before it answers.
+                begun.await.unwrap();
+                state.set_auto_rename_interval_for_test(Duration::ZERO);
+                let mut updates = state.subscribe();
+                report_title(&state, "original", "Resume queue");
+                while state.get_task(&original.id).unwrap().title != "Resume queue" {
+                    updates.recv().await.unwrap();
+                }
+                release.send(()).unwrap();
+            }
+        };
+        let (first, second, renamed) = tokio::join!(
             http_request(addr, "POST", &native, None),
             http_request(addr, "POST", &path, None),
+            tokio::time::timeout(Duration::from_secs(5), rename),
         );
+        renamed.expect("Rex must check the existing pane while naming finishes");
         for (status, body) in [&first, &second] {
             assert_eq!(*status, 200, "{body}");
         }
@@ -4927,11 +4953,14 @@ async fn a_lost_session_needs_a_pane_or_an_attached_wrapper_to_resume() {
         assert_eq!(resumed.id, response(&second.1).id);
         assert_eq!(pending.id == resumed.id, opened == Some(true));
         assert_eq!(mock.inner.lock().unwrap().sessions.len(), 1);
-        assert_eq!(
-            state.get_task(&original.id).unwrap().state,
-            TaskState::Exited
-        );
-        if opened != Some(true) {
+        let closed = state.get_task(&original.id).unwrap();
+        assert_eq!(closed.state, TaskState::Exited);
+        if opened == Some(true) {
+            assert_eq!(closed.title, "Resume queue");
+            let saved = state.vapor_store().unwrap().get_task(&original.id).unwrap();
+            assert_eq!(saved.unwrap().title, closed.title);
+        } else {
+            assert_eq!(closed.title, "resume-me");
             let retired = state.get_task(&pending.id).unwrap();
             assert_eq!(retired.state, TaskState::Failed);
             assert_eq!(retired.resumable_conversation(), None);
