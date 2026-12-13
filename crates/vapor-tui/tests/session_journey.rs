@@ -1874,6 +1874,118 @@ fn forum_scroll_reaches_the_last_post_after_seventy_thousand_lines() {
 }
 
 #[test]
+fn forum_claims_show_the_holder_fence_and_deadline_at_two_terminal_widths() {
+    use vapor_proto::ViewNode;
+    let mut state = TuiState::new(
+        Default::default(),
+        GraphicsMode::UnicodeTruecolor,
+        String::new(),
+        String::new(),
+    );
+    state.handle_key(KeyCode::Char('3'));
+    let page: ViewNode = serde_json::from_value(serde_json::json!({
+        "kind": "section_list", "sections": [{
+            "id": "fenced_tasks", "title": "Active Fenced Claims", "items": [{
+                "id": "claim.fixture", "title": "Check the guide",
+                "subtitle": "pass-one · fence 7 · due 2026-12-11 10:11:12 UTC"
+            }]
+        }, {
+            "id": "expired_claims", "title": "Expired claims", "items": [{
+                "id": "claim.past", "title": "Review release notes",
+                "subtitle": "pass-two · fence 9 · due 2026-12-11 08:00:00 UTC"
+            }]
+        }]
+    }))
+    .unwrap();
+    state.set_forum_page(Some(page));
+    for (width, name) in [
+        (40, "forum-claim-deadline-compact.svg"),
+        (96, "forum-claim-deadline.svg"),
+    ] {
+        let screen = checkpoint(&state, width, name);
+        for text in [
+            "Check the guide",
+            "pass-one",
+            "fence 7",
+            "2026-12-11 10:11:12 UTC",
+            "Expired claims",
+            "pass-two",
+            "fence 9",
+            "2026-12-11 08:00:00 UTC",
+        ] {
+            assert!(screen.contains(text), "{width} columns, missing {text}");
+        }
+    }
+}
+
+#[test]
+fn page_through_all_forum_claim_details_then_return_to_the_selected_thread() {
+    use vapor_proto::ViewNode;
+    let mut state = TuiState::new(
+        Default::default(),
+        GraphicsMode::UnicodeTruecolor,
+        String::new(),
+        String::new(),
+    );
+    state.handle_key(KeyCode::Char('3'));
+    let claims: Vec<_> = (0..8)
+        .map(|i| {
+            serde_json::json!({
+                "id":format!("claim-{i}"), "title":format!("Check guide {i}"),
+                "subtitle":format!("owner-{i} · fence 7 · due 2026-12-11 10:11:12 UTC")
+            })
+        })
+        .collect();
+    let page: ViewNode = serde_json::from_value(serde_json::json!({"kind":"section_list","sections":[
+        {"id":"fenced_tasks","title":"Active Fenced Claims","items":claims},
+        {"id":"reported_claims","title":"Waiting for host confirmation","items":[
+            {"id":"reported-1","title":"From another host",
+             "subtitle":"unconfirmed-holder-with-a-long-unique-ending · fence 3 · due 2026-12-11 18:20:21 UTC"}]},
+        {"id":"threads","title":"Threads","items":[{"id":"t0","title":"Thread zero"},{"id":"t1","title":"Thread one"}]}
+    ]})).unwrap();
+    state.set_forum_page(Some(page.clone()));
+    state.handle_key(KeyCode::Down);
+    let selected = checkpoint(&state, 40, "forum-claim-selected.svg");
+    assert!(selected.contains("Thread one") && selected.contains("PgUp/PgDn read"));
+    state.handle_key(KeyCode::Home);
+    let reading = checkpoint(&state, 40, "forum-claim-read.svg");
+    assert!(
+        reading.contains("owner-0"),
+        "The first holder is not reachable"
+    );
+    assert!(reading.contains("Esc threads") && !reading.contains("Enter open"));
+    let mut pages = String::new();
+    for _ in 0..8 {
+        pages.push_str(&checkpoint(&state, 40, "forum-claim-pages.svg"));
+        state.handle_key(KeyCode::PageDown);
+    }
+    for i in 0..8 {
+        assert!(pages.contains(&format!("owner-{i}")));
+    }
+    assert!(pages.contains("ending"));
+    assert!(pages.contains("18:20:21 UTC"));
+    assert!(
+        state.handle_key(KeyCode::Enter).is_none(),
+        "Reading a claim must not open an unrelated thread"
+    );
+    state.handle_key(KeyCode::Esc);
+    assert!(!state.should_quit);
+    assert!(matches!(
+        state.handle_key(KeyCode::Enter),
+        Some(TuiAction::LoadForum)
+    ));
+    assert_eq!(state.forum_thread.as_deref(), Some("t1"));
+    assert!(matches!(
+        state.handle_key(KeyCode::Esc),
+        Some(TuiAction::LoadForum)
+    ));
+    assert!(state.forum_thread.is_none());
+    state.set_forum_page(Some(page));
+    let restored = checkpoint(&state, 40, "forum-claim-return.svg");
+    assert!(restored.contains("Thread one") && restored.contains("Enter open"));
+}
+
+#[test]
 fn inspect_two_workflow_links_in_a_forum_post_and_return_after_withdrawal() {
     use vapor_proto::{ThreadPostNode, ViewNode};
     let mut state = TuiState::new(

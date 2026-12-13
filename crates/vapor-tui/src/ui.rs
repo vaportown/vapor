@@ -791,8 +791,17 @@ fn workspace_actions(state: &TuiState, can_reset: bool, width: u16) -> Vec<&'sta
                     keys.push("W Workflows");
                 }
                 keys.push(scroll_hint(width));
+            } else if state.forum_thread.is_none() && state.forum_index.reading {
+                keys.extend(["Esc threads", "j/k scroll", "PgUp/PgDn page"]);
             } else if state.forum_thread.is_none() && !state.forum_threads().is_empty() {
-                keys.extend(["Enter open", "j/k select thread"]);
+                keys.extend(["Enter open", "PgUp/PgDn read", "j/k select thread"]);
+            } else if state.forum_thread.is_none()
+                && matches!(
+                    state.forum_page(),
+                    Some(vapor_proto::ViewNode::SectionList { .. })
+                )
+            {
+                keys.push("PgUp/PgDn read");
             }
             keys.push("r refresh");
         }

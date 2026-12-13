@@ -237,6 +237,12 @@
       "steps": [
         {"action":"Select a thread and refresh after reordering.","expect":"The selection follows the same thread and Enter opens that thread.","image":"forum-threads.svg"},
         {"action":"Return to an empty thread list.","expect":"The list offers refresh without an open action.","image":"forum-empty.svg"},
+        {"action":"Read the claims at 40 columns.","expect":"Both holders, fences, and UTC deadlines fit after wrapping.","image":"forum-claim-deadline-compact.svg"},
+        {"action":"Read the claims at 96 columns.","expect":"The active and expired claims keep their holders, fences, and UTC deadlines.","image":"forum-claim-deadline.svg"},
+        {"action":"Select the second thread below a list of claims.","expect":"The thread stays visible and the footer offers page navigation.","image":"forum-claim-selected.svg"},
+        {"action":"Press Home to read the first claim.","expect":"Escape returns to the thread list and Enter cannot open a thread while reading.","image":"forum-claim-read.svg"},
+        {"action":"Page through the claims.","expect":"Every holder and the complete reported deadline are reachable.","image":"forum-claim-pages.svg"},
+        {"action":"Press Escape, open the selected thread, and return.","expect":"The same thread is selected and Enter can open it again.","image":"forum-claim-return.svg"},
         {"action":"Read a complete card.","expect":"The terminal shows the target and result and offers the original source.","image":"forum-native-panel.svg"},
         {"action":"Press Tab.","expect":"The original post replaces the card and Tab restores it.","image":"forum-source.svg"},
         {"action":"Scroll to the end of the first page.","expect":"The footer offers only the next direction.","image":"forum-first-page.svg"},

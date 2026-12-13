@@ -14,6 +14,14 @@ interface ForumState {
   decisions?: Array<any>;
 }
 
+function claimSubtitle(task: any): string {
+  const holder = `${task.assignee ?? "unassigned"} · fence ${task.fence ?? 0}`;
+  const end = task.expires_at_secs;
+  if (!Number.isSafeInteger(end) || end < 0 || end > 253402300799) return holder;
+  const utc = new Date(end * 1000).toISOString().slice(0, 19).replace("T", " ");
+  return `${holder} · due ${utc} UTC`;
+}
+
 export default definePlugin({
   id: "@vapor/forum",
 
@@ -56,7 +64,9 @@ export default definePlugin({
 
         const decisions = (state?.decisions ?? []).filter((d: any) => d.status === "kept");
         const questions = (state?.questions ?? []).filter((q: any) => !q.answer);
-        const tasks = (state?.tasks ?? []).filter((t: any) => t.status === "claimed" || t.status === "in_progress");
+        const tasks = (state?.tasks ?? []).filter((t: any) => t.status === "claimed" || t.status === "in_progress" || t.status === "running");
+        const unconfirmed = (state?.tasks ?? []).filter((t: any) => t.status === "unconfirmed");
+        const expired = (state?.tasks ?? []).filter((t: any) => t.status === "expired");
 
         return {
           kind: "section_list",
@@ -92,11 +102,35 @@ export default definePlugin({
               items: tasks.map((t: any) => ({
                 id: t.id,
                 title: t.title,
-                subtitle: `${t.assignee ?? "unassigned"} · fence ${t.fence ?? 0}`,
-                badge: "CLAIMED",
+                subtitle: claimSubtitle(t),
+                badge: t.status === "claimed" ? "CLAIMED" : "IN PROGRESS",
                 accent_hex: "#8b7cf6",
               })),
             },
+            ...(expired.length ? [{
+              id: "expired_claims",
+              title: "Expired claims",
+              badge: String(expired.length),
+              items: expired.map((t: any) => ({
+                id: t.id,
+                title: t.title,
+                subtitle: claimSubtitle(t),
+                badge: "EXPIRED",
+                accent_hex: "#e0a63a",
+              })),
+            }] : []),
+            ...(unconfirmed.length ? [{
+              id: "reported_claims",
+              title: "Synced claims awaiting host confirmation",
+              badge: String(unconfirmed.length),
+              items: unconfirmed.map((t: any) => ({
+                id: t.id,
+                title: t.title,
+                subtitle: claimSubtitle(t),
+                badge: "UNCONFIRMED",
+                accent_hex: "#e0a63a",
+              })),
+            }] : []),
             {
               id: "threads",
               title: "Threads",
