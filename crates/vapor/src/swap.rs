@@ -663,7 +663,6 @@ fn mark_session_lines(spec: &mut SpawnSpec, types: bool) {
 /// The session token the daemon issued for this session, once the wrapper holds one.
 pub type SessionTokenSource = Arc<dyn Fn() -> Option<String> + Send + Sync>;
 
-/// Configuration for a `PtySessionRunner` invocation.
 /// Optional GPG `pinentry` and OpenSSH `SSH_ASKPASS` handoff configuration for a wrapped PTY.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CredentialHandoffOptions {
@@ -675,6 +674,7 @@ pub struct CredentialHandoffOptions {
     pub force_ssh_askpass: bool,
 }
 
+/// Configuration for a `PtySessionRunner` invocation.
 #[derive(Debug, Clone)]
 pub struct RunnerConfig {
     pub provider: ProviderKind,

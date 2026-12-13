@@ -218,8 +218,8 @@
   "routing.threshold": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "At 3b2c027 the README launch test and 35 ranking and lease tests passed. Both strategies select B at 90% and A at 89% when B has used 60% weekly. With a 10 fuel reserve, B took Frontier at 79% weekly and A at 80%. Linked the numeric constants to both guides. A separate edit to the recent-limit timer left this example alone.",
-    "fingerprint": "cf53cc265421c84922f0ba45b96cb8aa009998ae36eeb6121cf35c385e647efe"
+    "evidence": "crates/vapor-core/src/ranking.rs, crates/vapor/src/swap.rs, verified by cargo test -p vapor-core and cargo test -p vapor --lib swap; credential handoff env plumbing does not change routing threshold behavior",
+    "fingerprint": "026ec1ace6ce3ade1c7bb7ed3bf93389d823a74aa4720736b12d9326ccbee65e"
   },
   "session.continuation": {
     "assessment": "supported",

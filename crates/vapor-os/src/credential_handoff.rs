@@ -142,6 +142,10 @@ impl RedactedSecret {
         Self(Zeroizing::new(value.into()))
     }
 
+    pub fn from_zeroizing(value: Zeroizing<String>) -> Self {
+        Self(value)
+    }
+
     pub fn expose(&self) -> &str {
         self.0.as_str()
     }
@@ -217,6 +221,7 @@ pub struct HandoffEnvConfig<'a> {
     pub force_ssh_askpass: bool,
 }
 
+#[cfg(unix)]
 fn validate_env_value(label: &str, value: &str) -> io::Result<()> {
     if value.is_empty()
         || value
@@ -518,10 +523,9 @@ fn extract_ssh_secret_subject(text: &str) -> Option<String> {
     None
 }
 
-/// Decodes Assuan percent-escapes (`%XX`) into UTF-8 text.
-pub fn decode_assuan_percent(input: &str) -> String {
+fn decode_assuan_percent_bytes(input: &str) -> Zeroizing<Vec<u8>> {
     let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
+    let mut out = Zeroizing::new(Vec::with_capacity(bytes.len()));
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%'
@@ -535,18 +539,47 @@ pub fn decode_assuan_percent(input: &str) -> String {
         out.push(bytes[i]);
         i += 1;
     }
+    out
+}
+
+fn decode_assuan_percent_zeroizing(input: &str) -> Zeroizing<String> {
+    let mut bytes = decode_assuan_percent_bytes(input);
+    let raw = std::mem::take(&mut *bytes);
+    match String::from_utf8(raw) {
+        Ok(text) => Zeroizing::new(text),
+        Err(err) => {
+            let bad = Zeroizing::new(err.into_bytes());
+            Zeroizing::new(String::from_utf8_lossy(&bad).into_owned())
+        }
+    }
+}
+
+/// Decodes Assuan percent-escapes (`%XX`) into UTF-8 text.
+pub fn decode_assuan_percent(input: &str) -> String {
+    let out = decode_assuan_percent_bytes(input);
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// Encodes Assuan `D <data>` payload bytes, escaping `%`, `\r`, and `\n` into a zero-on-drop buffer.
+fn encoded_assuan_len(input: &str) -> usize {
+    input
+        .chars()
+        .map(|ch| match ch {
+            '%' | '\r' | '\n' | '\0' => 3,
+            _ => ch.len_utf8(),
+        })
+        .sum()
+}
+
+/// Encodes Assuan `D <data>` payload text, escaping `%`, `\r`, `\n`, and `\0` into a zero-on-drop buffer.
 pub fn encode_assuan_data(input: &str) -> Zeroizing<String> {
-    let mut out = Zeroizing::new(String::with_capacity(input.len()));
-    for byte in input.bytes() {
-        match byte {
-            b'%' => out.push_str("%25"),
-            b'\r' => out.push_str("%0D"),
-            b'\n' => out.push_str("%0A"),
-            _ => out.push(byte as char),
+    let mut out = Zeroizing::new(String::with_capacity(encoded_assuan_len(input)));
+    for ch in input.chars() {
+        match ch {
+            '%' => out.push_str("%25"),
+            '\r' => out.push_str("%0D"),
+            '\n' => out.push_str("%0A"),
+            '\0' => out.push_str("%00"),
+            _ => out.push(ch),
         }
     }
     out
@@ -579,6 +612,8 @@ fn sanitize_single_line(input: &str) -> String {
 /// Result of feeding one Assuan command line to [`AssuanSession`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AssuanStep {
+    /// Blank or `#` comment line ignored without emitting a response.
+    Ignore,
     /// Immediate response lines to send back to `gpg-agent`.
     Respond(String),
     /// A credential prompt that must be answered before writing a response.
@@ -616,7 +651,7 @@ impl AssuanSession {
     pub fn feed_line(&mut self, raw_line: &str) -> AssuanStep {
         let line = raw_line.trim_end_matches(['\r', '\n']).trim_start();
         if line.is_empty() || line.starts_with('#') {
-            return AssuanStep::Respond("OK\n".to_owned());
+            return AssuanStep::Ignore;
         }
 
         let mut parts = line.splitn(2, |c: char| c.is_ascii_whitespace());
@@ -760,21 +795,31 @@ where
     writer.flush()?;
 
     let mut session = AssuanSession::new();
-    let mut line = String::new();
+    let mut buf = Vec::new();
     loop {
-        line.clear();
-        let read = reader.read_line(&mut line)?;
+        buf.clear();
+        let read = reader
+            .by_ref()
+            .take((MAX_ASSUAN_LINE_BYTES + 1) as u64)
+            .read_until(b'\n', &mut buf)?;
         if read == 0 {
             break;
         }
-        if line.len() > MAX_ASSUAN_LINE_BYTES {
+        if buf.len() > MAX_ASSUAN_LINE_BYTES {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "Assuan command line exceeds size limit",
             ));
         }
+        let line = std::str::from_utf8(&buf).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Assuan command line is not valid UTF-8",
+            )
+        })?;
 
-        match session.feed_line(&line) {
+        match session.feed_line(line) {
+            AssuanStep::Ignore => {}
             AssuanStep::Respond(resp) => {
                 writer.write_all(resp.as_bytes())?;
                 writer.flush()?;
@@ -799,12 +844,13 @@ where
 fn push_kv(out: &mut String, key: &str, value: &str) {
     out.push_str(key);
     out.push('=');
-    for b in value.bytes() {
-        match b {
-            b'%' => out.push_str("%25"),
-            b'\r' => out.push_str("%0D"),
-            b'\n' => out.push_str("%0A"),
-            _ => out.push(b as char),
+    for ch in value.chars() {
+        match ch {
+            '%' => out.push_str("%25"),
+            '\r' => out.push_str("%0D"),
+            '\n' => out.push_str("%0A"),
+            '\0' => out.push_str("%00"),
+            _ => out.push(ch),
         }
     }
     out.push('\n');
@@ -944,28 +990,50 @@ pub fn decode_prompt_payload(payload: &[u8]) -> io::Result<CredentialPrompt> {
 
 /// Encodes a [`CredentialReply`] into a length-prefixed, zero-on-drop IPC frame.
 pub fn encode_reply_frame(reply: &CredentialReply) -> io::Result<Zeroizing<Vec<u8>>> {
-    let mut body = Zeroizing::new(String::new());
-    body.push_str(FRAME_VERSION);
-    body.push('\n');
-    match reply {
+    let body = match reply {
         CredentialReply::Secret(secret) => {
-            push_kv(&mut body, "status", "secret");
             let encoded = encode_assuan_data(secret.expose());
-            body.push_str("secret=");
+            let exact_len =
+                FRAME_VERSION.len() + 1 + "status=secret\nsecret=".len() + encoded.len() + 1;
+            let mut body = Zeroizing::new(String::with_capacity(exact_len));
+            body.push_str(FRAME_VERSION);
+            body.push('\n');
+            body.push_str("status=secret\nsecret=");
             body.push_str(&encoded);
             body.push('\n');
+            debug_assert_eq!(body.len(), exact_len);
+            body
         }
         CredentialReply::Confirmed => {
+            let exact_len = FRAME_VERSION.len() + 1 + "status=confirmed\n".len();
+            let mut body = Zeroizing::new(String::with_capacity(exact_len));
+            body.push_str(FRAME_VERSION);
+            body.push('\n');
             push_kv(&mut body, "status", "confirmed");
+            body
         }
         CredentialReply::Cancelled => {
+            let exact_len = FRAME_VERSION.len() + 1 + "status=cancelled\n".len();
+            let mut body = Zeroizing::new(String::with_capacity(exact_len));
+            body.push_str(FRAME_VERSION);
+            body.push('\n');
             push_kv(&mut body, "status", "cancelled");
+            body
         }
         CredentialReply::Error(msg) => {
+            let exact_len = FRAME_VERSION.len()
+                + 1
+                + "status=error\nmessage=".len()
+                + encoded_assuan_len(msg)
+                + 1;
+            let mut body = Zeroizing::new(String::with_capacity(exact_len));
+            body.push_str(FRAME_VERSION);
+            body.push('\n');
             push_kv(&mut body, "status", "error");
             push_kv(&mut body, "message", msg);
+            body
         }
-    }
+    };
     frame_payload(body.as_bytes())
 }
 
@@ -1002,7 +1070,11 @@ pub fn decode_reply_payload(payload: &[u8]) -> io::Result<CredentialReply> {
         };
         match k {
             "status" => status = Some(v.to_owned()),
-            "secret" => secret = Some(RedactedSecret::new(decode_assuan_percent(v))),
+            "secret" => {
+                secret = Some(RedactedSecret::from_zeroizing(
+                    decode_assuan_percent_zeroizing(v),
+                ));
+            }
             "message" => message = Some(decode_assuan_percent(v)),
             _ => {}
         }
@@ -1034,6 +1106,7 @@ pub fn decode_reply_payload(payload: &[u8]) -> io::Result<CredentialReply> {
     }
 }
 
+#[cfg(unix)]
 fn read_frame<R: Read>(reader: &mut R) -> io::Result<Zeroizing<Vec<u8>>> {
     let mut header = [0u8; 4];
     reader.read_exact(&mut header)?;
@@ -1047,6 +1120,78 @@ fn read_frame<R: Read>(reader: &mut R) -> io::Result<Zeroizing<Vec<u8>>> {
     let mut payload = Zeroizing::new(vec![0u8; len]);
     reader.read_exact(&mut payload)?;
     Ok(payload)
+}
+
+#[cfg(unix)]
+fn verify_peer_uid(stream: &std::os::unix::net::UnixStream) -> io::Result<()> {
+    use std::os::unix::io::AsRawFd as _;
+
+    // SAFETY: `geteuid` takes no arguments and returns the caller's effective UID.
+    let expected_uid = unsafe { libc::geteuid() };
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let peer_uid = {
+        let mut cred = libc::ucred {
+            pid: 0,
+            uid: 0,
+            gid: 0,
+        };
+        let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+        // SAFETY: `cred` and `len` point to valid writable storage matching `SO_PEERCRED`.
+        let rc = unsafe {
+            libc::getsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_PEERCRED,
+                (&mut cred as *mut libc::ucred).cast(),
+                &mut len,
+            )
+        };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        cred.uid
+    };
+
+    #[cfg(any(
+        target_vendor = "apple",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    let peer_uid = {
+        let mut uid: libc::uid_t = 0;
+        let mut gid: libc::gid_t = 0;
+        // SAFETY: `uid` and `gid` are valid writable out-parameters for `getpeereid`.
+        let rc = unsafe { libc::getpeereid(stream.as_raw_fd(), &mut uid, &mut gid) };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        uid
+    };
+
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_vendor = "apple",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    )))]
+    let peer_uid: libc::uid_t = {
+        let _ = (stream, expected_uid);
+        return Err(crate::unsupported("credential handoff peer UID check"));
+    };
+
+    if peer_uid != expected_uid {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "credential handoff peer UID does not match listener owner",
+        ));
+    }
+    Ok(())
 }
 
 /// Private loopback Unix-socket listener for a wrapped session's credential handoffs.
@@ -1063,7 +1208,7 @@ impl HandoffListener {
     pub fn bind(path: &Path) -> io::Result<Self> {
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt as _;
+            use std::os::unix::fs::{FileTypeExt as _, PermissionsExt as _};
             use std::os::unix::net::UnixListener;
 
             if let Some(parent) = path.parent()
@@ -1071,8 +1216,19 @@ impl HandoffListener {
             {
                 crate::private_file::create_dir(parent, true)?;
             }
-            if path.exists() {
-                std::fs::remove_file(path)?;
+            match std::fs::symlink_metadata(path) {
+                Ok(meta) => {
+                    if meta.file_type().is_socket() {
+                        std::fs::remove_file(path)?;
+                    } else {
+                        return Err(io::Error::new(
+                            io::ErrorKind::AlreadyExists,
+                            "refusing to replace non-socket path for credential handoff listener",
+                        ));
+                    }
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err),
             }
             let listener = UnixListener::bind(path)?;
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
@@ -1143,6 +1299,7 @@ impl HandoffListener {
                 }
             };
 
+            verify_peer_uid(&stream)?;
             stream.set_nonblocking(false)?;
             let io_timeout = deadline
                 .saturating_duration_since(Instant::now())
@@ -1498,6 +1655,135 @@ mod tests {
 
         drop(listener);
         assert!(!sock_path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn utf8_non_ascii_passphrases_and_prompts_round_trip() {
+        let secret = "pässwörd-🔑%100\nline2\0tail";
+        let encoded = encode_assuan_data(secret);
+        assert_eq!(decode_assuan_percent(&encoded), secret);
+
+        // Assuan loop round-trip with non-ASCII passphrase.
+        let mut output = Vec::new();
+        run_assuan_loop(b"GETPIN\nBYE\n".as_slice(), &mut output, |_| {
+            CredentialReply::Secret(RedactedSecret::new("pässwörd-🔑"))
+        })
+        .unwrap();
+        let wire = String::from_utf8(output).unwrap();
+        assert!(wire.contains("D pässwörd-🔑\nOK\n"));
+
+        // IPC prompt and reply frame round-trips with non-ASCII UTF-8.
+        let prompt = CredentialPrompt {
+            kind: CredentialHandoffKind::GpgPinentry,
+            action: PromptAction::Secret,
+            title: Some("Schlüssel entsperren 🔑".to_owned()),
+            prompt: "Passwort:".to_owned(),
+            description: Some("Für Schlüssel «id_ed25519»\n100% sicher".to_owned()),
+            error_message: Some("Ungültiges Passwort".to_owned()),
+            ok_label: Some("Öffnen".to_owned()),
+            cancel_label: Some("Abbrechen".to_owned()),
+            subject: Some("clé-🔑".to_owned()),
+        };
+        let prompt_frame = encode_prompt_frame(&prompt).unwrap();
+        let decoded_prompt = decode_prompt_payload(&prompt_frame[4..]).unwrap();
+        assert_eq!(decoded_prompt, prompt);
+
+        let reply = CredentialReply::Secret(RedactedSecret::new(secret));
+        let reply_frame = encode_reply_frame(&reply).unwrap();
+        let decoded_reply = decode_reply_payload(&reply_frame[4..]).unwrap();
+        assert_eq!(decoded_reply, reply);
+    }
+
+    #[test]
+    fn assuan_loop_rejects_oversized_lines_without_unbounded_read() {
+        let mut huge_with_newline = b"SETDESC ".to_vec();
+        huge_with_newline.resize(MAX_ASSUAN_LINE_BYTES + 64, b'a');
+        huge_with_newline.push(b'\n');
+
+        let mut out = Vec::new();
+        let err = run_assuan_loop(huge_with_newline.as_slice(), &mut out, |_| {
+            CredentialReply::Cancelled
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        let huge_no_newline = vec![b'a'; MAX_ASSUAN_LINE_BYTES + 1];
+        let mut out2 = Vec::new();
+        let err2 = run_assuan_loop(huge_no_newline.as_slice(), &mut out2, |_| {
+            CredentialReply::Cancelled
+        })
+        .unwrap_err();
+        assert_eq!(err2.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn assuan_comments_and_blank_lines_emit_no_response() {
+        let mut session = AssuanSession::new();
+        assert_eq!(session.feed_line("\n"), AssuanStep::Ignore);
+        assert_eq!(session.feed_line("   \r\n"), AssuanStep::Ignore);
+        assert_eq!(session.feed_line("# comment line\n"), AssuanStep::Ignore);
+
+        let input = "# leading comment\n\n   \nBYE\n";
+        let mut output = Vec::new();
+        run_assuan_loop(input.as_bytes(), &mut output, |_| {
+            CredentialReply::Cancelled
+        })
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(output).unwrap(),
+            format!("{ASSUAN_GREETING}OK closing connection\n")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bind_refuses_regular_file_and_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let unique = format!(
+            "vapor-cred-safety-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let dir = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Regular file must not be removed or replaced.
+        let regular = dir.join("regular.txt");
+        std::fs::write(&regular, b"keep me").unwrap();
+        let err = HandoffListener::bind(&regular).err().unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&regular).unwrap(), b"keep me");
+
+        // Symlink to existing file must not be removed or followed.
+        let link = dir.join("link.sock");
+        symlink(&regular, &link).unwrap();
+        let err = HandoffListener::bind(&link).err().unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(std::fs::read(&regular).unwrap(), b"keep me");
+
+        // Dangling symlink must also be refused.
+        let dangling = dir.join("dangling.sock");
+        symlink(dir.join("nonexistent"), &dangling).unwrap();
+        let err = HandoffListener::bind(&dangling).err().unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert!(
+            std::fs::symlink_metadata(&dangling)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
