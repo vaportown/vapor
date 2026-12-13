@@ -258,6 +258,37 @@ pub fn command_file_in(dir: &std::path::Path, name: &str) -> Option<bool> {
     result
 }
 
+/// File identity and change times for comparing two observations of a program.
+/// Package managers can preserve the size and modification time of a replacement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ProgramVersion {
+    device: u64,
+    inode: u64,
+    length: u64,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+
+/// Returns no version for a non-executable or an unsupported filesystem interface.
+pub fn program_version(metadata: &Metadata) -> Option<ProgramVersion> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        (metadata.is_file() && is_executable(metadata) == Some(true)).then(|| ProgramVersion {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            length: metadata.len(),
+            modified: (metadata.mtime(), metadata.mtime_nsec()),
+            changed: (metadata.ctime(), metadata.ctime_nsec()),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = metadata;
+        None
+    }
+}
+
 /// Whether the file `metadata` describes may be run as a program by someone. `None` where
 /// this platform has no such mark on a file.
 pub fn is_executable(metadata: &Metadata) -> Option<bool> {
@@ -746,6 +777,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn program_version_requires_an_executable_file() {
+        let program = std::env::current_exe().unwrap();
+        let version = program_version(&program.metadata().unwrap());
+        assert_eq!(version.is_some(), cfg!(unix));
+        assert_eq!(version, program_version(&program.metadata().unwrap()));
+        assert_eq!(
+            program_version(&program.parent().unwrap().metadata().unwrap()),
+            None
+        );
+    }
+
+    #[test]
     fn the_thread_cpu_clock_reads_and_never_goes_back() {
         let first = thread_cpu_time();
         let second = thread_cpu_time();
@@ -1047,23 +1090,41 @@ mod tests {
 
     #[test]
     fn tree_writable_files_finds_files_held_open_for_writing() {
-        let path =
-            std::env::temp_dir().join(format!("vapor-os-writable-{}.tmp", std::process::id()));
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .open(&path)
-            .unwrap();
-        let canonical = path.canonicalize().unwrap_or_else(|_| path.clone());
-        let listed = tree_writable_files(std::process::id());
-        let direct = writable_files(std::process::id());
         assert_eq!(writable_files(0), Some(Vec::new()));
-        drop(file);
-        let _ = std::fs::remove_file(&path);
-
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            let pid = std::process::id();
+            assert_eq!(
+                (tree_writable_files(pid), writable_files(pid)),
+                (None, None)
+            );
+        }
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
+            use std::process::Stdio;
+
+            let path =
+                std::env::temp_dir().join(format!("vapor-os-writable-{}.tmp", std::process::id()));
+            let file = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .open(&path)
+                .unwrap();
+            let canonical = path.canonicalize().unwrap_or_else(|_| path.clone());
+            // Sibling tests start and reap helpers. Losing one during a scan of
+            // the test runner's tree correctly yields no ownership evidence.
+            // Keep this writer alive on its input pipe until both probes finish.
+            let mut writer = Command::new("/bin/cat")
+                .stdin(Stdio::piped())
+                .stdout(file)
+                .spawn()
+                .unwrap();
+            let listed = tree_writable_files(writer.id());
+            let direct = writable_files(writer.id());
+            let status = writer.wait().unwrap();
+            let _ = std::fs::remove_file(&path);
+            assert!(status.success());
             let own = direct.expect("a direct writer");
             assert!(own.iter().any(|p| p == &canonical || p == &path));
             let files = listed.expect("macOS and Linux report open writable files");
@@ -1073,7 +1134,5 @@ mod tests {
                 canonical.display()
             );
         }
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-        assert_eq!((listed, direct), (None, None));
     }
 }

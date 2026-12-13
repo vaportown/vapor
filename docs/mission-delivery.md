@@ -38,7 +38,7 @@ bash scripts/stage-trail.sh target/debug
 python3 scripts/test-mission-lifecycle.py target/debug
 ```
 
-The repository also registers the journey as `ra walk mission-lifecycle`. Its two cases verify these outcomes.
+The repository also registers the journey as `vlint walk mission-lifecycle`. Its two cases verify these outcomes.
 
 1. The restarted host retains the reservation. Harness recovery launches the pass once. Pausing lets the first session finish. The second session receives the owner's exact Forum answer under its requested work class. A retried named event starts a third pass, which spends more than the remaining fuel. A fourth wake stays pending until a grant covers the estimate. Retrying the grant returns the original receipt, and the fourth pass runs once. [Package and routing regressions](https://github.com/vaportown/vapor/pull/82)
 2. Recent calibrated measurements admit a spare-capacity pass and produce measured settlement. Stale readings, a distant reset, insufficient interactive reserve, and unpriced usage each defer work.

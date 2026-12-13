@@ -160,23 +160,47 @@ fn catalog_output(
     deadline: Instant,
 ) -> io::Result<String> {
     use std::collections::BTreeSet;
-    use std::sync::{LazyLock, Mutex};
-    static PENDING: LazyLock<Mutex<BTreeSet<(PathBuf, String)>>> = LazyLock::new(Mutex::default);
-    let binding = (home.to_owned(), key.to_owned());
-    {
-        let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
-        if pending.len() >= 4 || !pending.insert(binding.clone()) {
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "Managed model check in progress",
-            ));
+    use std::sync::{Condvar, LazyLock, Mutex};
+    type Binding = (PathBuf, String);
+    static PENDING: LazyLock<Mutex<BTreeSet<Binding>>> = LazyLock::new(Mutex::default);
+    static AVAILABLE: Condvar = Condvar::new();
+
+    // The worker owns the slot, including during cleanup after a caller times out.
+    // Spawn failure and unwinding release it through the same path.
+    struct Slot(Binding);
+    impl Drop for Slot {
+        fn drop(&mut self) {
+            PENDING
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&self.0);
+            AVAILABLE.notify_all();
         }
     }
+
+    let binding = (home.to_owned(), key.to_owned());
+    let slot = {
+        let pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut pending, _) = AVAILABLE
+            .wait_timeout_while(
+                pending,
+                deadline.saturating_duration_since(Instant::now()),
+                |p| p.len() >= 4 || p.contains(&binding),
+            )
+            .unwrap_or_else(|e| e.into_inner());
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "Managed model check timed out",
+            ));
+        }
+        pending.insert(binding.clone());
+        Slot(binding)
+    };
     let (send, receive) = std::sync::mpsc::sync_channel(1);
     // Diocles closes the app server and archive under its work-profile lock. A
     // short preview timeout cannot kill that transaction or launch another one.
-    let worker_binding = binding.clone();
-    let worker = std::thread::Builder::new()
+    std::thread::Builder::new()
         .name("vapor-seat-catalog".into())
         .spawn(move || {
             let result = (|| {
@@ -199,19 +223,9 @@ fn catalog_output(
                 }
                 String::from_utf8(bytes).map_err(io::Error::other)
             })();
-            PENDING
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&worker_binding);
+            drop(slot);
             let _ = send.send(result);
-        });
-    if let Err(e) = worker {
-        PENDING
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&binding);
-        return Err(e);
-    }
+        })?;
     receive
         .recv_timeout(deadline.saturating_duration_since(Instant::now()))
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Managed model check timed out"))?
@@ -293,7 +307,14 @@ mod catalog_tests {
             command,
             Instant::now() + Duration::from_millis(20),
         );
-        let blocked = catalog_output(&dir, "seat", Command::new("/usr/bin/true"), Instant::now());
+        // A second request with a budget should wait for the manager's lock instead of
+        // treating an overlapping preview as a missing subscription.
+        let blocked = catalog_output(
+            &dir,
+            "seat",
+            Command::new("/usr/bin/true"),
+            Instant::now() + Duration::from_millis(1),
+        );
         std::fs::write(dir.join("release"), "").unwrap();
         let stop = Instant::now() + Duration::from_secs(5);
         while !dir.join("finalized").is_file() && Instant::now() < stop {
@@ -302,7 +323,7 @@ mod catalog_tests {
         let finalized = dir.join("finalized").is_file();
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
-        assert_eq!(blocked.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(blocked.unwrap_err().kind(), io::ErrorKind::TimedOut);
         assert!(
             finalized,
             "The timed-out model check must let the profile manager finish its operation"

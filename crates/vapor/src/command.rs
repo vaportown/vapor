@@ -1271,6 +1271,8 @@ USAGE:
         [--no-primer] [--approvals <auto|review|off>] [args...]
   vapor agy [--session <session-id>] [--no-auto-approve] [--no-auto-continue]
         [--no-primer] [--approvals <auto|review|off>] [args...]
+      Each command starts the client you named. Run `vapor harness ls` to check
+      which harnesses are ready. A running session can switch clients at a usage limit.
       By default a wrapped session answers the client's launch question about working in
       the folder it was started in, and retries a turn that died of a transient API error.
       A Claude conversation resumed on another harness is copied to it when Claude asks,
@@ -1293,6 +1295,7 @@ USAGE:
   vapor guide                             Print the reference for agents in a Vapor session
   vapor field quotes (prepare|save|search|forget) --stdin   Manage personal selections on this host
   vapor field selection (prepare|confirm|status|cancel) --stdin   Review a disclosure to an existing session
+  vapor field fuel-marks (prepare|save|status|search|forget) --stdin   Manage reviewed Fuel points in Field
   vapor history prompts --query-stdin     Search private prompts on this host
   vapor history import --after SECONDS    Preview local prompt history imports
   vapor history embed --next-batch        Prepare local prompts for search by meaning
@@ -2510,6 +2513,9 @@ async fn run_provider(
     let cwd = env::current_dir().map_err(|e| format!("Resolve session directory: {e}"))?;
     let rex_env = RexEnv::detect();
     let mut config = RunnerConfig::new(provider, cwd.to_string_lossy().into_owned());
+    // spec[ref session.rotation.at-limit] A bare client command selects the first
+    // provider. Tasks and Mission passes carry their own routing instructions.
+    config.pin_initial_provider = task_id.is_none();
     let mut native_resume = false;
     let mission_run =
         task_id.filter(|id| launch == SessionLaunch::Provider && crate::mission::is_run_id(id));

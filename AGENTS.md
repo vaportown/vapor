@@ -129,24 +129,30 @@ Claude Code, Codex, and Antigravity follow the same delivery workflow for change
 
 ---
 
+## Review documentation with Cumulus
+
+Use [Cumulus](https://github.com/vaportown/cumulus) to find passages that depend on changed sources. Run `cumulus affected --since origin/main`, then `cumulus candidates` for unmarked references. Follow each review procedure in `cumulus.json` and compare the result with the applicable release.
+
+Put `<!-- claim[land.forges] -->` above a Markdown assertion, or use a unique quote in the registry for text sent to agents. Use `watch` for related passages. Keep private Field evidence out of the repository. Run `cumulus check` after edits.
+
 ## Terminal session replays and UI token generation
 
-Run the pinned `ra map` and `ra walk find-session` from this directory with:
+Run the pinned `vlint map` and `vlint walk find-session` from this directory with:
 
 ```bash
-bunx --package https://github.com/vaportown/ra/releases/download/v0.4.1/hraness-ra-0.4.1.tgz ra map
-bunx --package https://github.com/vaportown/ra/releases/download/v0.4.1/hraness-ra-0.4.1.tgz ra walk find-session
+bunx --package https://github.com/vaportown/vlint/releases/download/v0.8.0/vaportown-vlint-0.8.0.tgz vlint map
+bunx --package https://github.com/vaportown/vlint/releases/download/v0.8.0/vaportown-vlint-0.8.0.tgz vlint walk find-session
 ```
 
 The headless Rust test exercises the standard key handler and renderer, saving cell-grid SVG checkpoints for regular, compact, empty-search, and recovery states in the walk directory.
 
-- Replay terminal voice review and microphone recovery with the same pinned command and `ra walk dictate-prompt` (recorder events are synthetic and require no physical microphone).
-- Replay every terminal voice state (`/voice`, the Space hold warmup, Starting, Listening, Finishing, Paused, and Failed) at 80, 60, and 30 columns with `ra walk terminal-voice`.
-- Replay custom badge, menu action, and lens-disable recovery with `ra walk session-lens`.
-- Replay approved plugin page discovery and removal with `ra walk workspace-pages`, and replay mouse selection, compact back navigation, contextual actions, and draft paste with `ra walk terminal-pointer` (both run headlessly against synthetic sessions and extension metadata).
+- Replay terminal voice review and microphone recovery with the same pinned command and `vlint walk dictate-prompt` (recorder events are synthetic and require no physical microphone).
+- Replay every terminal voice state (`/voice`, the Space hold warmup, Starting, Listening, Finishing, Paused, and Failed) at 80, 60, and 30 columns with `vlint walk terminal-voice`.
+- Replay custom badge, menu action, and lens-disable recovery with `vlint walk session-lens`.
+- Replay approved plugin page discovery and removal with `vlint walk workspace-pages`, and replay mouse selection, compact back navigation, contextual actions, and draft paste with `vlint walk terminal-pointer` (both run headlessly against synthetic sessions and extension metadata).
 - Workspace palette and font tokens live in `specs/ui/theme.toml`; responsive dimensions, named extension slots, and workspace shortcuts live in `specs/ui/workspace.spec.yaml`. Run `python3 scripts/generate-surface.py` (Python 3.11+) after editing either file. `scripts/verify-repo.sh` checks that generated Rust and Swift files (`VaporSurfaceTokens.swift`) match a fresh run.
 - Run the signed ejection regression with `cargo test -p vapord --bin vapor-plugin-host ejected::tests`, which edits a synthetic built-in plugin source, syncs the signed bytes to a second store, approves its scopes there, and verifies the rendered slot. Linked daemons publish edits to `bonsai-namer/plugin.ts` or `forum/plugin.ts` on the next sync while keeping signing keys in private local state.
-- Replay `ra walk steer-mission` to inspect Mission detail, pause, and disconnected states on a compact terminal.
-- Replay `ra walk mission-lifecycle` after building both debug binaries and staging Trail. The journey runs the packaged CLI and daemon with isolated credentials, a synthetic provider, and a temporary socket.
-- Replay `ra walk onboard-codex-work` after `cargo build -p vapor -p vapord`. The journey needs Python 3, Node, a local Unix socket, and a PTY. It uses disposable provider fixtures.
-- Replay `ra walk trail-budget` against local debug binaries after running `cargo build -p vapor -p vapord` and `bash scripts/stage-trail.sh target/debug`. The synthetic Codex meter and private temporary daemon require a Unix socket. Each release runs the same journey against the packaged binaries.
+- Replay `vlint walk steer-mission` to inspect Mission detail, pause, and disconnected states on a compact terminal.
+- Replay `vlint walk mission-lifecycle` after building both debug binaries and staging Trail. The journey runs the packaged CLI and daemon with isolated credentials, a synthetic provider, and a temporary socket.
+- Replay `vlint walk onboard-codex-work` after `cargo build -p vapor -p vapord`. The journey needs Python 3, Node, a local Unix socket, and a PTY. It uses disposable provider fixtures.
+- Replay `vlint walk trail-budget` against local debug binaries after running `cargo build -p vapor -p vapord` and `bash scripts/stage-trail.sh target/debug`. The synthetic Codex meter and private temporary daemon require a Unix socket. Each release runs the same journey against the packaged binaries.

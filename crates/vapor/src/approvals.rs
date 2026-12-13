@@ -302,6 +302,13 @@ pub struct ApproverStep {
     pub records: Vec<ApprovalRecord>,
 }
 
+/// Input counts across a menu, one display update, and the resulting reading.
+pub(crate) struct MenuInput {
+    pub(crate) menu_start: u64,
+    pub(crate) before_display: u64,
+    pub(crate) current: u64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Phase {
     /// Waiting for the judge.
@@ -318,6 +325,8 @@ enum Phase {
     Left(Instant, Instant),
     /// Left to the person.
     Escalated,
+    /// The request needs attention and the person has used its menu.
+    EscalatedAfterInput,
     /// A person typed while the request stood, at this instant: whatever happens next is
     /// their answer.
     PersonTook(Instant),
@@ -330,6 +339,8 @@ struct Pending {
     phase: Phase,
     /// When the request was first read.
     first_seen: Instant,
+    /// Input count before the first complete reading of this request.
+    menu_generation: Option<u64>,
     reading_since: Instant,
     acted_on: Option<ApprovalRequest>,
     last_sent: Option<Instant>,
@@ -490,8 +501,15 @@ impl Approver {
         now_secs: u64,
     ) -> Option<ApprovalRecord> {
         self.session_enabled = enabled;
+        if !interrupted {
+            return None;
+        }
+        self.leave_to_person("Vapor Approve was switched off for this session.", now_secs)
+    }
+
+    fn leave_to_person(&mut self, reason: &str, now_secs: u64) -> Option<ApprovalRecord> {
         let pending = self.current.as_mut()?;
-        if !interrupted || !matches!(pending.phase, Phase::Judging | Phase::Approving) {
+        if !matches!(pending.phase, Phase::Judging | Phase::Approving) {
             return None;
         }
         pending.phase = Phase::Escalated;
@@ -499,7 +517,7 @@ impl Approver {
         pending.record = settled(
             pending.record.clone(),
             ApprovalState::Escalated,
-            Some("Vapor Approve was switched off for this session."),
+            Some(reason),
             now_secs,
         );
         Some(pending.record.clone())
@@ -530,7 +548,7 @@ impl Approver {
     #[must_use]
     pub fn waiting_on_person(&self) -> Option<String> {
         let pending = self.current.as_ref()?;
-        (pending.phase == Phase::Escalated).then(|| {
+        matches!(pending.phase, Phase::Escalated | Phase::EscalatedAfterInput).then(|| {
             if pending.request.shortcut.is_some() {
                 "Waiting for you to approve a subagent action"
             } else {
@@ -557,13 +575,42 @@ impl Approver {
         }
     }
 
-    /// The person can move the pointer between display and the first
-    /// observation. Neither the decision nor a late verdict owns that choice.
-    pub(crate) fn keep_selection(&mut self, now: Instant, step: &mut ApproverStep) {
+    /// An input before the next frame belongs to the request being replaced.
+    pub(crate) fn input_before_display(&mut self, now: Instant, generation: u64) {
+        if let Some(pending) = self.current.as_mut()
+            && pending
+                .menu_generation
+                .is_some_and(|seen| seen != generation)
+        {
+            pending.person_took_over(now);
+        }
+    }
+
+    /// A menu can span several requests. Any interaction blocks automation
+    /// until the menu closes. Only input on this request can answer it.
+    pub(crate) fn keep_selection(
+        &mut self,
+        now: Instant,
+        now_secs: u64,
+        input: MenuInput,
+        step: &mut ApproverStep,
+    ) {
+        let Some(pending) = self.current.as_mut() else {
+            return;
+        };
+        let first = *pending.menu_generation.get_or_insert(input.before_display);
+        if input.current == first && input.current == input.menu_start {
+            return;
+        }
         step.keys = None;
         step.judge = None;
-        if let Some(pending) = self.current.as_mut() {
+        if input.current != first {
             pending.person_took_over(now);
+        } else if let Some(record) = self.leave_to_person(
+            "You used the previous menu. Choose an answer in the terminal.",
+            now_secs,
+        ) {
+            step.records.push(record);
         }
     }
 
@@ -639,7 +686,10 @@ impl Approver {
         }
 
         if let Some(pending) = self.current.as_mut()
-            && matches!(pending.phase, Phase::Judging | Phase::Approving)
+            && matches!(
+                pending.phase,
+                Phase::Judging | Phase::Approving | Phase::Escalated
+            )
             && typed_since
                 .and_then(|ago| now.checked_sub(ago))
                 .is_some_and(|at| at >= pending.first_seen)
@@ -711,7 +761,11 @@ impl Approver {
             _ => false,
         };
         if stalled {
-            pending.phase = Phase::Escalated;
+            pending.phase = if matches!(pending.phase, Phase::PersonTook(_)) {
+                Phase::EscalatedAfterInput
+            } else {
+                Phase::Escalated
+            };
             pending.record = settled(
                 pending.record.clone(),
                 ApprovalState::Escalated,
@@ -960,6 +1014,7 @@ impl Approver {
                 record,
                 phase,
                 first_seen: now,
+                menu_generation: None,
                 reading_since: now,
                 acted_on: None,
                 last_sent: None,
@@ -974,6 +1029,10 @@ impl Approver {
 impl Pending {
     fn person_took_over(&mut self, now: Instant) {
         let why = match self.phase {
+            Phase::Escalated => {
+                self.phase = Phase::EscalatedAfterInput;
+                return;
+            }
             Phase::Judging => "You took over while Vapor was reviewing the request.",
             Phase::Approving => "You took over before Vapor submitted the approved choice.",
             _ => return,
@@ -988,8 +1047,8 @@ impl Pending {
 const fn settled_state(phase: Phase) -> ApprovalState {
     match phase {
         Phase::Pressed(_) | Phase::Left(..) => ApprovalState::Approved,
-        Phase::Judging | Phase::Approving => ApprovalState::Withdrawn,
-        Phase::Escalated | Phase::PersonTook(_) => ApprovalState::Answered,
+        Phase::Judging | Phase::Approving | Phase::Escalated => ApprovalState::Withdrawn,
+        Phase::EscalatedAfterInput | Phase::PersonTook(_) => ApprovalState::Answered,
     }
 }
 
@@ -1498,6 +1557,37 @@ mod tests {
     }
 
     #[test]
+    fn an_escalation_does_not_turn_a_failed_write_into_a_persons_answer() {
+        // spec[verify approval-request.left-needs-you]
+        for exit in [false, true] {
+            for acted in [false, true] {
+                let (mut rig, r) = approved_rig();
+                assert_eq!(rig.unwritten_at(400, Some(&r), None).keys, Some(&b"\r"[..]));
+                assert!(rig.at(3_399, Some(&r), None).records.is_empty());
+                let late = rig.at(3_400, Some(&r), None);
+                assert_eq!(late.records[0].state, ApprovalState::Escalated);
+                assert!(rig.approver.waiting_on_person().is_some());
+                let inputs = if acted { Some(10) } else { Some(4_000) };
+                let next = rig.at(3_500, Some(&r), inputs);
+                assert!(next.keys.is_none() && next.judge.is_none());
+                let done = if exit {
+                    rig.approver
+                        .client_exited(1_004, LastScreen::Prompt)
+                        .unwrap()
+                } else {
+                    rig.at(3_600, None, None).records.remove(0)
+                };
+                let expected = if acted {
+                    ApprovalState::Answered
+                } else {
+                    ApprovalState::Withdrawn
+                };
+                assert_eq!(done.state, expected, "exit={exit}, acted={acted}");
+            }
+        }
+    }
+
+    #[test]
     fn a_request_whose_key_was_never_handed_out_is_withdrawn_at_the_exit() {
         // Still with the judge.
         let mut rig = Rig::new(ApprovalMode::Auto);
@@ -1646,6 +1736,56 @@ mod tests {
     }
 
     #[test]
+    fn a_key_on_the_previous_request_does_not_answer_the_next_one() {
+        // spec[verify approval-request.left-needs-you]
+        for mode in [ApprovalMode::Off, ApprovalMode::Auto] {
+            for second_input in [false, true] {
+                let mut rig = Rig::new(mode);
+                let first = request("first", 0);
+                let second = request("second", 0);
+                // There is no prompt or work frame between these menus. One
+                // Enter arrived after the first and before the second.
+                for (ms, req, generation) in [
+                    (10, &first, 0),
+                    (100, &second, 1),
+                    (200, &second, 1),
+                    (300, &second, 1 + u64::from(second_input)),
+                ] {
+                    let now = rig.start + Duration::from_millis(ms);
+                    rig.approver.input_before_display(now, generation);
+                    let mut step = rig.unwritten_at(ms, Some(req), None);
+                    rig.approver.keep_selection(
+                        now,
+                        1_000,
+                        MenuInput {
+                            menu_start: 0,
+                            before_display: generation,
+                            current: generation,
+                        },
+                        &mut step,
+                    );
+                    if ms == 100 {
+                        assert_eq!(step.records[0].state, ApprovalState::Answered);
+                        assert_eq!(step.records.last().unwrap().state, ApprovalState::Escalated);
+                        assert!(rig.approver.waiting_on_person().is_some());
+                    }
+                    if ms >= 100 {
+                        assert!(step.keys.is_none() && step.judge.is_none());
+                    }
+                }
+                rig.prompt = true;
+                let done = rig.at(400, None, None);
+                let expected = if second_input {
+                    ApprovalState::Answered
+                } else {
+                    ApprovalState::Withdrawn
+                };
+                assert_eq!(done.records[0].state, expected, "{mode:?}, {second_input}");
+            }
+        }
+    }
+
+    #[test]
     fn menu_input_before_the_first_observation_keeps_the_selected_choice() {
         // spec[verify approval-request.reread]
         for selected in [0, 1] {
@@ -1653,8 +1793,16 @@ mod tests {
             let r = request("cargo test", 0);
             let mut first = rig.unwritten_at(50, Some(&r), Some(5));
             let id = first.judge.as_ref().unwrap().0.clone();
-            rig.approver
-                .keep_selection(rig.start + Duration::from_millis(50), &mut first);
+            rig.approver.keep_selection(
+                rig.start + Duration::from_millis(50),
+                1_000,
+                MenuInput {
+                    menu_start: 0,
+                    before_display: 0,
+                    current: 1,
+                },
+                &mut first,
+            );
             assert!(first.keys.is_none() && first.judge.is_none());
             rig.approver.judged(
                 &id,
