@@ -12,27 +12,55 @@
     "docs/forge-coverage.md",
     "docs/landing.md",
     "docs/mission-delivery.md",
+    "docs/session-messaging-and-pr-shepherd.md",
     "docs/unified-architecture.md"
   ],
   "claims": {
     "land.forges": {
       "maxAgeDays": 365,
-      "statement": "The CLI lists forge support for watching, merging, and recalling changes.",
+      "statement": "Vapor tracks ten forge families. A landing can request a merge on seven and can attempt to withdraw auto-merge on GitHub, GitLab, and Azure Repos.",
       "sources": [
         {"path": "crates/vapor/src/land_cli.rs", "contains": "vapor land --forges"},
-        {"path": "crates/vapor-core/src/forge.rs", "range": {"start": "pub const FORGE_COVERAGE_MATRIX: &[ForgeCoverageRow] = &[", "end": "];"}}
+        {"path": "crates/vapor-core/src/forge.rs", "range": {"start": "pub const FORGE_COVERAGE_MATRIX: &[ForgeCoverageRow] = &[", "end": "];"}},
+        {"path": "crates/vapord/src/forge_client.rs", "range": {"start": "pub(crate) fn host_allows_ambient_token(forge: ForgeKind, target_host: &str) -> bool {", "end": "pub(crate) fn parse_gitlab_mr_landing_view(mr_json: &str) -> Result<PrView, String> {"}},
+        {"path": "crates/vapord/src/forge_client.rs", "range": {"start": "pub(crate) async fn gitlab_get(host: &str, api_path: &str) -> Result<String, String> {", "end": "pub(crate) async fn gitlab_inspect("}},
+        {"path": "crates/vapord/src/forge_client.rs", "range": {"start": "pub(crate) async fn azure_devops_inspect(", "end": "async fn sourcehut_fetch_patchset_json(host: &str, repo: &str, pr: u64) -> Result<String, String> {"}},
+        {"path": "crates/vapord/src/forge_client.rs", "range": {"start": "pub(crate) async fn non_github_landing_checks(", "end": "fn parses_gitlab_mr_jobs_notes_and_search_results() {"}},
+        {"path": "crates/vapor/src/land_cli.rs", "range": {"start": "fn github_dot_com(row: &Value) -> bool {", "end": "fn types_lines(marker: Option<String>) -> bool {"}},
+        {"path": "crates/vapor/src/land_cli.rs", "range": {"start": "async fn resolve(", "end": "fn terminal_safe(text: &str) -> String {"}},
+        {"path": "crates/vapor/src/land_cli.rs", "range": {"start": "fn pick(list: &[Value], target: Option<&(String, u64)>) -> Result<String, String> {", "end": "const CANCEL_WAIT: Duration = Duration::from_secs(45);"}},
+        {"path": "crates/vapor-store/src/landings.rs", "range": {"start": "pub fn landing_join(", "end": "pub fn landing_due("}},
+        {"path": "crates/vapord/src/landing.rs", "range": {"start": "pub async fn register_landing(&self, req: LandRequest) -> Result<LandResponse, LandError> {", "end": "pub fn list_landings(&self, filter: &ListFilter) -> Result<Vec<LandingRecord>, LandError> {"}},
+        {"path": "crates/vapord/src/forge_client.rs", "range": {"start": "pub(crate) fn parse_gitlab_jobs_as_checks(jobs_json: &str) -> Result<Vec<Check>, String> {", "end": "pub(crate) fn parse_gitlab_mr_observation("}}
       ],
       "targets": [
-        {"path": "docs/landing.md", "quote": "Forge capabilities vary by host"},
-        {"path": "docs/forge-coverage.md", "quote": "across ten git forge families"},
-        {"path": "crates/vapor/src/guide.md", "quote": "lists merge and recall support per forge"},
-        {"path": "README.md", "quote": "Shepherds pull requests across 10 Git forge families", "context": "line"},
-        {"path": "README.md", "quote": "Watch CI checks across 10 Git forge families", "context": "line"},
-        {"path": "README.md", "quote": "patchsets across 10 Git forge families", "context": "line"},
-        {"path": "README.md", "quote": "Both commands support 10 Git forge families"}
+        {"path": "docs/landing.md", "quote": "Forge capabilities vary by host", "context": "line"},
+        {"path": "docs/landing.md", "quote": "On GitHub, Vapor runs `gh pr merge --disable-auto", "context": "line"},
+        {"path": "docs/forge-coverage.md", "quote": "These 10 forge families", "context": "line"},
+        {"path": "docs/forge-coverage.md", "quote": "Only GitHub auto-merge", "context": "line"},
+        {"path": "docs/forge-coverage.md", "quote": "The Bitbucket Data Center request sends", "context": "line"},
+        {"path": "docs/forge-coverage.md", "quote": "The `glab` fallback", "context": "line"},
+        {"path": "docs/forge-coverage.md", "quote": "The `az repos pr show` fallback", "context": "line"},
+        {"path": "docs/forge-coverage.md", "quote": "For Bitbucket Cloud, use a", "context": "line"},
+        {"path": "crates/vapor/src/guide.md", "quote": "lists merge and recall support per forge", "context": "line"},
+        {"path": "crates/vapor/src/guide.md", "quote": "Vapor skips a merge when", "context": "line"},
+        {"path": "README.md", "quote": "Compare 10 Git forge families", "context": "line"},
+        {"path": "README.md", "quote": "Watch one change from a Vapor session.", "context": "line"},
+        {"path": "README.md", "quote": "Follow a change across restarts", "context": "line"},
+        {"path": "README.md", "quote": "The [forge guide]", "context": "line"},
+        {"path": "README.md", "quote": "Start with `vapor land --forges`.", "context": "line"},
+        {"path": "docs/session-messaging-and-pr-shepherd.md", "quote": "On an open change the", "context": "line"},
+        {"path": "docs/landing.md", "quote": "If you use several forges", "context": "line"},
+        {"path": "docs/landing.md", "quote": "A check Vapor classifies", "context": "line"},
+        {"path": "docs/landing.md", "quote": "Ask for a merge after review", "context": "line"},
+        {"path": "docs/landing.md", "quote": "Cancellation matches the repository", "context": "line"},
+        {"path": "docs/forge-coverage.md", "quote": "When using more than one forge", "context": "line"},
+        {"path": "docs/forge-coverage.md", "quote": "A failed job with `allow_failure`", "context": "line"},
+        {"path": "crates/vapor/src/guide.md", "quote": "with the reviewed change's full URL", "context": "line"},
+        {"path": "README.md", "quote": "They can share a watch on the same host.", "context": "line"}
       ],
       "terms": ["GitHub only", "on `github.com`"],
-      "review": "Compare vapor land --forges with the matrix, limitations, and agent guide. Distinguish watch-only support from merge support."
+      "review": "Compare both CLI tables and JSON with the adapters and the guide. Check credentials, discovery, which results represent CI, the exact merge request and any branch deletion, and recall. Run the forge parser, method mapping, and CLI message tests. Trace an explicit URL through watch registration, approval, and cancellation. Verify the store key, GitLab failure handling, and which check logs can reach the session."
     },
     "land.cancel": {
       "maxAgeDays": 365,
@@ -81,7 +109,10 @@
         {"path": "scripts/install.sh", "line": "Linux/x86_64) fits=\"x86_64-unknown-linux-gnu x86_64-unknown-linux-musl\" ;;"},
         {"path": "scripts/install.sh", "line": "Linux/aarch64 | Linux/arm64) fits=\"aarch64-unknown-linux-musl\" ;;"}
       ],
-      "targets": [{"path": "README.md", "quote": "Apple silicon macOS, Linux x86_64, and Linux ARM64"}],
+      "targets": [
+        {"path": "README.md", "quote": "For Apple silicon Macs and Linux on x86-64 or ARM64", "context": "line"},
+        {"path": "README.md", "quote": "**From Windows**", "context": "line"}
+      ],
       "review": "Compare each installer target with the archives in the public release. Check both x86-64 builds."
     },
     "install.glibc": {
@@ -92,7 +123,12 @@
         {"path": "scripts/install.sh", "line": "GLIBC_FLOOR=2.39"},
         {"path": "scripts/check-linux-gnu-abi.py", "line": "if newest > (2, 39):"}
       ],
-      "targets": [{"path": "README.md", "quote": "glibc 2.39 or later"}],
+      "targets": [
+        {"path": "README.md", "quote": "glibc 2.39 or later", "context": "line"},
+        {"path": "docs/mission-delivery.md", "quote": "x86-64 with glibc 2.39 or later", "context": "line"},
+        {"path": "docs/mission-delivery.md", "quote": "If it cannot identify the C library", "context": "line"},
+        {"path": "docs/mission-delivery.md", "quote": "For a pinned release, check the tag.", "context": "line"}
+      ],
       "terms": ["glibc 2.39"],
       "review": "Compare the GNU ABI check and installer fallback. Preserve measurements for a named historical release."
     },
@@ -143,7 +179,7 @@
     },
     "rotation.handoff": {
       "maxAgeDays": 365,
-      "statement": "Claude Code and Codex handoffs select up to 20 recent public turns. A handoff from Codex to Claude Code skips staging the transcript. The JSON can include terminal output and the original path.",
+      "statement": "The JSON handoff can include up to 20 recent user and assistant messages in total, the original path, and up to 80 terminal lines. The Codex reader skips records over 2 MiB. Switching from Codex to Claude Code skips staging the native log.",
       "sources": [
         {"path": "crates/vapor-providers/src/claude.rs", "line": "const MAX_RECENT_TURNS: usize = 20;"},
         {"path": "crates/vapor-providers/src/claude.rs", "line": "recent_turns = extract_public_turns(&raw, MAX_RECENT_TURNS);"},
@@ -162,12 +198,17 @@
         {"path": "crates/vapor-providers/src/claude.rs", "line": "redacted_screen_tail: screen_tail.to_string(),"},
         {"path": "crates/vapor-proto/src/lib.rs", "range": {"start": "pub struct HandoffBundle {", "end": "pub continuation_prompt: String,"}},
         {"path": "crates/vapor-providers/src/codex.rs", "line": "write_handoff_json(handoff_dir, &bundle)"},
-        {"path": "crates/vapor-providers/src/claude.rs", "line": "write_handoff_json(handoff_dir, &bundle)"}
+        {"path": "crates/vapor-providers/src/claude.rs", "line": "write_handoff_json(handoff_dir, &bundle)"},
+        {"path": "crates/vapor-providers/src/codex.rs", "line": "const RECORD_LIMIT: u64 = 2 * 1024 * 1024;"}
       ],
       "targets": [
-        {"path": "README.md", "quote": "The handoff can carry up to 20 recent public turns.", "context": "line"},
-        {"path": "README.md", "quote": "with a handoff of up to 20 recent public turns."},
-        {"path": "README.md", "quote": "The JSON handoff can include up to 20 recent public turns."}
+        {"path": "README.md", "quote": "A handoff can include up to 20 messages", "context": "line"},
+        {"path": "README.md", "quote": "Its replacement starts in the same pane with up to 20 recent messages", "context": "line"},
+        {"path": "README.md", "quote": "The JSON handoff can include up to 20 recent user and assistant messages in total.", "context": "line"},
+        {"path": "README.md", "quote": "When the Codex reader selects messages", "context": "line"},
+        {"path": "README.md", "quote": "Vapor skips the native log.", "context": "line"},
+        {"path": "README.md", "quote": "Vapor can copy the log for the active conversation.", "context": "line"},
+        {"path": "README.md", "quote": "Vapor can stage a copy of the Claude transcript", "context": "line"}
       ],
       "terms": ["20-turn handoff", "last 20 turns", "full transcript path"],
       "review": "Trace both role filters, the limits, and which turns each reader drops. Compare the generated JSON with the README and screenshot caption. Run the oversized rollout and build_handoff tests. Check the staged copy and the original path in the watermark separately."
@@ -226,6 +267,75 @@
       "targets": [{"path": "crates/vapor/src/guide.md", "quote": "press 5 for Missions or 3 for Forum"}],
       "terms": ["press 5 for Missions or 3 for Forum", "press 3 to read Forum", "answers it in `vapor tui`", "for the previous page"],
       "review": "Run the Forum cases in the terminal session journey. Compare the keys with the action sent to the host. Check the answer controls in the current Mac and iOS release before directing someone there."
+    },
+    "routing.threshold": {
+      "maxAgeDays": 365,
+      "statement": "Five-hour use at 90% affects ranking. Frontier eligibility ends at 80% weekly use. The reserve can change the tier before selection.",
+      "sources": [
+        {"path": "crates/vapor-core/src/ranking.rs", "range": {"start": "pub enum QuotaBucket {", "end": "pub(crate) fn select_cross_provider_tier("}},
+        {"path": "crates/vapor-core/src/lease.rs", "range": {"start": "pub fn acquire_with_governor(", "end": "pub fn renew(&mut self, token: LeaseToken, now_secs: u64, ttl_secs: u64) -> bool {"}},
+        {"path": "crates/vapor-core/src/fuel_governor.rs", "range": {"start": "pub const DEFAULT_WINDOW_CAPACITY_MICROFUEL: i64 = 100_000_000;", "end": "pub fn modulate_family_order("}},
+        {"path": "crates/vapor-core/src/health.rs", "range": {"start": "pub struct HealthAwareRankKey {", "end": "#[cfg(test)]"}},
+        {"path": "crates/vapor/src/swap.rs", "range": {"start": "pub fn new(provider: ProviderKind, cwd: impl Into<String>) -> Self {", "end": "pub struct SessionOutcome {"}},
+        {"path": "crates/vapor/src/swap.rs", "range": {"start": "fn readme_claude_launch_checks_frontier_eligibility_after_ranking() {", "end": "fn a_limit_lifts_at_the_latest_reset_among_full_meters_model_meters_included() {"}}
+      ],
+      "targets": [
+        {"path": "README.md", "quote": "**Vapor picks B.**", "context": "line"},
+        {"path": "README.md", "quote": "Suppose both harnesses have half a week", "context": "line"},
+        {"path": "README.md", "quote": "| A | 90% | 10% |", "context": "line"},
+        {"path": "README.md", "quote": "| B | 20% | 60% |", "context": "line"},
+        {"path": "README.md", "quote": "At 80% weekly use", "context": "line"}
+      ],
+      "review": "Run cargo test -p vapor --lib readme_claude_launch and the ranking and lease properties. Check both routing strategies at 89 and 90 percent. Compare the default reserve with 10 fuel and verify the tier and selected harness at 79 and 80 percent weekly use."
+    },
+    "dispatch.placement": {
+      "maxAgeDays": 365,
+      "statement": "Vapor prefers free slots in matching tabs, then reusable panes, then a new tab. The default limit is four panes.",
+      "sources": [
+        {"path": "crates/vapor-core/src/dispatch.rs", "line": "pub const DEFAULT_MAX_PANES_PER_WINDOW: usize = 4;"},
+        {"path": "crates/vapor-core/src/dispatch.rs", "range": {"start": "fn compute_route_plan(", "end": "pub fn extract_at_project(prompt: &str) -> (Option<&str>, &str) {"}},
+        {"path": "crates/vapor-core/src/dispatch.rs", "range": {"start": "fn matching_windows<'a, 'b>(", "end": "fn tokenize_raw(input: &str) -> Vec<String> {"}}
+      ],
+      "targets": [
+        {"path": "README.md", "quote": "Vapor fills free slots", "context": "line"},
+        {"path": "README.md", "quote": "Vapor chooses a Rex tab", "context": "line"}
+      ],
+      "review": "Read the placement rules and run the dispatch tests for free space, recycling, numbered tabs, and the default pane limit."
+    },
+    "messaging.fallback": {
+      "maxAgeDays": 365,
+      "statement": "Side questions use /btw when supported and otherwise wait for a main prompt. Human activity blocks every mode.",
+      "sources": [
+        {"path": "crates/vapor-core/src/messaging.rs", "range": {"start": "pub const fn can_deliver(", "end": "pub fn format_courteous_message("}},
+        {"path": "crates/vapor-proto/src/lib.rs", "range": {"start": "pub const fn supports_btw(self) -> bool {", "end": "pub const fn concurrency_mode(self) -> ProviderConcurrency {"}}
+      ],
+      "targets": [
+        {"path": "README.md", "quote": "If the recipient supports side conversations", "context": "line"},
+        {"path": "crates/vapor/src/guide.md", "quote": "The default `--mode btw`", "context": "line"},
+        {"path": "crates/vapor/src/guide.md", "quote": "Every mode waits while the person", "context": "line"},
+        {"path": "docs/session-messaging-and-pr-shepherd.md", "quote": "During foreground work when the person is free.", "context": "line"},
+        {"path": "docs/session-messaging-and-pr-shepherd.md", "quote": "Otherwise it waits for a free main prompt.", "context": "line"},
+        {"path": "docs/session-messaging-and-pr-shepherd.md", "quote": "Every mode waits while the person", "context": "line"}
+      ],
+      "review": "Compare each delivery mode in the messaging tests with the recipient capability and readiness passed to the inbox. Verify the guide and CLI help."
+    },
+    "sync.session-row": {
+      "maxAgeDays": 365,
+      "statement": "Outgoing session rows omit free text and replace pinned titles. Live requests and separate uploads have different contents.",
+      "sources": [
+        {"path": "crates/vapor-store/src/scrub.rs", "range": {"start": "pub const UNKNOWN_HOST_TITLE: &str = \"Session on another computer\";", "end": "fn upload_reference(value: &Value) -> bool {"}},
+        {"path": "crates/vapor-store/src/scrub.rs", "range": {"start": "fn sent_landing(fields: &serde_json::Map<String, Value>) -> Value {", "end": "pub fn blank_sent_envelope(namespace: &str, table: &str, pk: &str, envelope: &mut Value) {"}},
+        {"path": "crates/vapor-store/src/sync_blobs.rs", "range": {"start": "pub fn externalize(db: &VaporStore, op: &mut SyncOp, now: u64) -> Result<bool, String> {", "end": "pub fn column_refs(envelope: &Value) -> Result<Vec<JsonBlob>, String> {"}}
+      ],
+      "targets": [
+        {"path": "README.md", "quote": "The title **Session on another computer**", "context": "line"},
+        {"path": "README.md", "quote": "A stored row can identify", "context": "line"},
+        {"path": "README.md", "quote": "A stored row is only part of the data.", "context": "line"},
+        {"path": "docs/unified-architecture.md", "quote": "The title becomes", "context": "line"},
+        {"path": "docs/unified-architecture.md", "quote": "The [host's filters]", "context": "line"},
+        {"path": "docs/unified-architecture.md", "quote": "The row and uploaded bytes have separate lifetimes.", "context": "line"}
+      ],
+      "review": "Run the sent_text_tests and check the host filter and blob references against the relay session fields and Cloud Relay guide. Compare a title pinned locally with the outgoing title."
     },
     "pro.monthly": {
       "statement": "The monthly Vapor Pro plan costs USD 10 per month.",
