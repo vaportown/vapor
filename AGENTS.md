@@ -151,7 +151,7 @@ Claude Code, Codex, and Antigravity follow the same delivery workflow for change
 
 ## Review documentation with Cumulus
 
-Use [Cumulus](https://github.com/vaportown/cumulus) 0.7 or later to find passages that need review in the README, manuals, and agent guide. Install the native CLI with `brew install vaportown/tap/cumulus`. Run these commands from this directory, replacing `origin/main` with the pull request base if it differs.
+Use [Cumulus](https://github.com/vaportown/cumulus) 0.10 or later to find passages that need review in the README, manuals, and agent guide. Install the native CLI with `brew install vaportown/tap/cumulus`. Run these commands from this directory, replacing `origin/main` with the pull request base if it differs.
 
 <!-- watch[review.passages] -->
 ```sh
@@ -164,8 +164,16 @@ cumulus check --require-reviews --since origin/main --summary
 <!-- claim[review.passages] -->
 Start with `affected` to include edited passages and reviews that have come due. Add `--changes-only` to isolate changed sources and their dependents. A review can have no source findings when only the wording changes. The required check can fail on a missing or expired review outside your diff.
 
+Try narrowing the rollback warning in memory.
+
 <!-- watch[review.passages] -->
-In a disposable checkout, add “for a beta release” after “can’t read the withdrawal list” in the README. The edit narrows the warning. Expect `affected` to list `update.rollback` and the required check to fail. The source filter skips this edit, and `cumulus test` passes because it replays separate edits.
+```sh
+cumulus probe README.md --before 'can’t read the withdrawal list' \
+  --after 'can’t read the withdrawal list for a beta release' --json
+```
+
+<!-- watch[review.passages] -->
+`probe` leaves the README untouched and exits 0. Expect only `update.rollback` in `document` and `affected`. If you save this edit, the required check rejects the unreviewed warning. The source filter skips this edit, and `cumulus test` passes because it replays separate edits.
 
 Read each `cumulus explain ID` result and open the named sources. Use `cumulus chunks ID --jsonl` for the surrounding text and line ranges. A changed source can leave every passage accurate. A dated example can remain accurate when the current default changes.
 

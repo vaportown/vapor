@@ -14,8 +14,8 @@
   "development.checks": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "The spec lookup returned the accepted one-to-one session rule. Cumulus 0.7.1 located the eight-observation limit and its Rust validator. The Field example withheld a changed citation. The pinned vlint 0.9.2 walk saved all four find-session grids. After the guide rewrite at 0528ec5, the three commands and targets agree. The guide includes the Field evidence count and the review replay.",
-    "fingerprint": "cb1fd2354ede854ff9d539a066c67640edb476fe8c92dc6cca482027b3de90f0"
+    "evidence": "Action 40122fe installs Cumulus 0.10.1. The Field lookup identified the eight-observation limit, the Rust validation call, and the supporting guide passage. The rule lookup returned the accepted one-to-one session requirement. The pinned vlint 0.9.2 journey passed with the regular, compact, empty, and recovered terminal grids. The Field fixture detected a stale citation and the increased limit.",
+    "fingerprint": "a2fb1096430830610aae8ef5748c3678c5647f63b38b120ace32c2f45444939e"
   },
   "development.diagram": {
     "assessment": "supported",
@@ -206,8 +206,8 @@
   "review.passages": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "On 68f2496 the CI release 0.7.1 and a 0.10 build both caught the narrower rollback warning. The source filter omitted it. A heading edit passed both checks. Both caught missing and expired pricing reviews. The tap formula installs cumulus. All 721 cases passed on 0.7.0, 0.7.1, and 0.10, including the install command, minimum version, and output path. Redirecting record to review.next.json preserved its input.",
-    "fingerprint": "7089259c7ca79b334a3c934ee9f42dd09f92eb5dcfb530e8ff4e59842241bbe7"
+    "evidence": "On 0.10.0 and 0.10.1 the rollback qualification reopened only update.rollback and left the README untouched. Saving it produced the same finding. Filtering to changed sources or replaying the saved cases missed the edit. The strict check refused it. A heading change stayed quiet. Removing or expiring pro.monthly failed the review check. Verified the installed CLI, command examples, and separate review output. Compared all 769 simulated edits with fresh disk scans using the 0.10.1 release.",
+    "fingerprint": "8fad6814c7cc452e5c8331c3c1313f5f4dd0db2617234bab6c8d9f390ee64a41"
   },
   "rotation.handoff": {
     "assessment": "supported",
