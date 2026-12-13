@@ -988,9 +988,15 @@ async fn meta(
             vapor_proto::chapters::SUMMARIES_FEATURE,
             vapor_proto::search::HISTORY_HYBRID_FEATURE,
         ] {
+            // spec[impl naming.compat.features]
+            let levels = if name == vapor_proto::session_approval::FEATURE {
+                vec![vapor_events::registry::LAUNCH_CHOICE_LEVEL.into()]
+            } else {
+                Vec::new()
+            };
             meta.features.push(vapor_events::Feature {
                 name: name.into(),
-                levels: Vec::new(),
+                levels,
             });
         }
     }

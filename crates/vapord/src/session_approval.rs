@@ -4,6 +4,8 @@
 //! Person-owned control for a live local wrapper. A desired change and its actual
 //! application at the PTY are separate until the same enrolled process acknowledges it.
 
+mod launch_choice;
+
 use crate::{events_v2::Guard, http::Peer, state::DaemonState, tokens::Writer};
 use axum::{
     Extension, Json, Router,
@@ -49,6 +51,10 @@ pub(crate) fn routes() -> Router<DaemonState> {
         .route("/session-approval/read", post(read))
         .route("/session-approval/set", post(set))
         .route("/session-approval/sync", post(sync))
+        .route(
+            "/session-approval/launch-choice",
+            post(launch_choice::record),
+        )
         .layer(DefaultBodyLimit::max(4096))
 }
 

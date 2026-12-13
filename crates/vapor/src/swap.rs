@@ -770,6 +770,7 @@ struct LivePty {
     redraw_restore: Option<Instant>,
     /// When the client's copy question was first on screen.
     copy_asked_at: Option<Instant>,
+    choice_audit: crate::launch_choice::Tracker,
 }
 
 /// Whether a person typed while the client's copy question was on screen: since `asked`,
@@ -1025,11 +1026,38 @@ impl LivePty {
             resumed: None,
             forks: false,
             copy_asked_at: None,
+            choice_audit: Default::default(),
         })
     }
 
+    fn observe_launch_choice(&mut self, gate: &SessionApproval, view: &ScreenView, input: u64) {
+        if self.screen.frame_complete() && self.screen.drawn_since_resize() {
+            self.choice_audit.observe(
+                gate.audit.as_ref(),
+                view.folder_question.as_ref(),
+                view.account_copy.as_ref(),
+                view.at_empty_prompt || at_work(view.classification),
+                self.last_change,
+                input,
+            );
+        }
+    }
+
+    fn send_launch_key(
+        &mut self,
+        key: &[u8],
+        selection: Option<MenuSelection<'_>>,
+    ) -> io::Result<bool> {
+        let result = self.send_keys_if(key, || selection.is_none_or(MenuSelection::current));
+        if key == b"\r" {
+            self.choice_audit
+                .entered(&result, selection.map_or(0, |seen| seen.generation));
+        }
+        result
+    }
+
     fn answer_folder(
-        &self,
+        &mut self,
         now: Instant,
         answerer: &mut FolderAnswerer,
         question: Option<&FolderQuestion>,
@@ -1041,10 +1069,8 @@ impl LivePty {
             now.duration_since(self.last_output),
             selection.is_some_and(|seen| seen.generation != 0 || !seen.current()),
             &self.modes,
-        ) && !matches!(
-            self.send_keys_if(key, || selection.is_none_or(MenuSelection::current)),
-            Ok(true)
-        ) {
+        ) && !matches!(self.send_launch_key(key, selection), Ok(true))
+        {
             answerer.key_withheld();
         }
     }
@@ -1082,10 +1108,7 @@ impl LivePty {
             person_typed,
             &self.modes,
         ) && let Some(question) = question
-            && !matches!(
-                self.send_keys_if(key, || selection.is_none_or(MenuSelection::current)),
-                Ok(true)
-            )
+            && !matches!(self.send_launch_key(key, selection), Ok(true))
         {
             self.copier.key_withheld(question.stage);
         }
@@ -3147,6 +3170,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     }
                 });
             }
+            active.observe_launch_choice(
+                &self.approval_control,
+                &view,
+                router.selection().generation,
+            );
             self.approval_control.if_current(policy, || {
                 active.answer_folder(
                     now,
@@ -3156,6 +3184,14 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 );
                 active.answer_copy(now, view.account_copy.as_ref(), Some(selection));
             });
+            if (!policy.enabled && (view.folder_question.is_some() || view.account_copy.is_some()))
+                || (view.folder_question.is_some()
+                    && (!self.config.auto_approve_folder || answerer.left_to_person().is_some()))
+                || (view.account_copy.is_some()
+                    && (!active.copier.enabled() || active.copier.left_to_person().is_some()))
+            {
+                active.choice_audit.waiting();
+            }
             // A session parked at its limit answers Claude's limit menu with the choice to
             // wait here, so the client continues on its own at its reset. One key at a time,
             // each read back before the next, and Enter only on that choice. Never a paid
@@ -4821,10 +4857,17 @@ fn wait_for_replacement_admission(
         }
 
         let now = Instant::now();
+        rep.observe_launch_choice(gate, &view, 0);
         let permitted = gate.if_current(admitted_policy, || {
             rep.answer_folder(now, &mut answerer, view.folder_question.as_ref(), None);
             rep.answer_copy(now, view.account_copy.as_ref(), None);
         });
+        if (permitted.is_none() && (view.folder_question.is_some() || view.account_copy.is_some()))
+            || (view.folder_question.is_some() && answerer.left_to_person().is_some())
+            || (view.account_copy.is_some() && rep.copier.left_to_person().is_some())
+        {
+            rep.choice_audit.waiting();
+        }
         if permitted.is_none() && (view.folder_question.is_some() || view.account_copy.is_some()) {
             return AdmissionResult::TimedOut;
         }
