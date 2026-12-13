@@ -709,12 +709,25 @@ function clientArgs(input) {
   let model = null;
   let reviewer = false, workspace = false, onRequest = false, conflictingPolicy = false;
   for (let i = 0; i < input.length; i++) {
-    const flag = input[i];
-    if (flag === "--") {
+    const raw = input[i];
+    // Split only named options that already take a value. The first "="
+    // separates the name. Config entries keep their own key and value.
+    const equals = raw.startsWith("--") ? raw.indexOf("=") : -1;
+    const flag = equals > 0 ? raw.slice(0, equals) : raw;
+    if (raw === "--") {
       argv.push(...input.slice(i));
       break;
     }
-    if (switches.includes(flag)) {
+    if (raw === "--approve-for-me" || raw === "--not-so-yolo") {
+      // Some managed clients predate this spelling. Pass the same bounded
+      // policy as Vapor's automatic mode, never a bypass flag.
+      if (reviewer || workspace || onRequest || conflictingPolicy) denied("unavailable");
+      reviewer = workspace = onRequest = true;
+      argv.push("--sandbox", "workspace-write", "--ask-for-approval", "on-request",
+        "-c", 'approvals_reviewer="auto_review"');
+      continue;
+    }
+    if (switches.includes(raw)) {
       if (flag !== "--no-alt-screen" && flag !== "--search") conflictingPolicy = true;
       argv.push(flag);
       continue;
@@ -731,24 +744,29 @@ function clientArgs(input) {
         "--config",
       ].includes(flag)
     ) {
-      const value = input[++i];
+      const value = equals > 0 ? raw.slice(equals + 1) : input[++i];
       if (typeof value !== "string" || !value || value.startsWith("-"))
         denied("unavailable");
       if (flag === "-c" || flag === "--config") {
-        if (value === 'approvals_reviewer="auto_review"' || value === "approvals_reviewer=auto_review")
+        if (value === 'approvals_reviewer="auto_review"' || value === "approvals_reviewer=auto_review") {
+          if (reviewer) denied("unavailable");
           reviewer = true;
-        else if (!/^(model_reasoning_effort|model_verbosity)=[a-zA-Z0-9"_-]+$/.test(value))
+        } else if (!/^(model_reasoning_effort|model_verbosity)=[a-zA-Z0-9"_-]+$/.test(value))
           denied("unavailable");
       }
       if (flag === "--sandbox" || flag === "-s") {
-        if (value === "workspace-write") workspace = true;
+        if (!workspace && value === "workspace-write") workspace = true;
         else conflictingPolicy = true;
       }
       if (flag === "--ask-for-approval" || flag === "-a") {
-        if (value === "on-request") onRequest = true;
+        if (!onRequest && value === "on-request") onRequest = true;
         else conflictingPolicy = true;
       }
-      if (flag === "--model" || flag === "-m") model = value;
+      if (flag === "--model" || flag === "-m") {
+        // Admission and the client must agree on a single model.
+        if (model !== null) denied("unavailable");
+        model = value;
+      }
       argv.push(flag, value);
       continue;
     }

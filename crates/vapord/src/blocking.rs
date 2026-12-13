@@ -20,6 +20,14 @@ pub(crate) fn run<T: Send + 'static>(
     }
 }
 
+/// Hand off best-effort observations from a guard that cannot await.
+/// A task dropped outside a runtime must not try to spawn on shutdown.
+pub(crate) fn on_drop(work: impl FnOnce() + Send + 'static) {
+    if tokio::runtime::Handle::try_current().is_ok() {
+        drop(run(work));
+    }
+}
+
 #[inline(never)]
 fn submit(job: Job) -> JoinHandle<Output> {
     tokio::task::spawn_blocking(job)

@@ -3,8 +3,10 @@
 
 //! Replays keypresses against the production reducer and Ratatui renderer.
 use crossterm::event::KeyCode;
-use ratatui::{Terminal, backend::TestBackend, style::Color};
+use ratatui::{Terminal, backend::TestBackend};
+mod support;
 use std::time::{Duration, Instant};
+use support::checkpoint;
 use vapor_proto::{PoolSnapshot, TaskRecord};
 use vapor_tui::{GraphicsMode, TuiAction, TuiState, ui};
 
@@ -14,50 +16,6 @@ fn task(id: &str, title: &str, state: &str) -> TaskRecord {
         "prompt":"Check the session browser on two screens.", "cwd":"/demo/terminal",
         "rex_session":"demo", "headline":"Read the search results", "created_at_secs":12, "updated_at_secs":20
     })).unwrap()
-}
-
-fn checkpoint(state: &TuiState, cols: u16, name: &str) -> String {
-    use std::fmt::Write;
-    let mut terminal = Terminal::new(TestBackend::new(cols, 22)).unwrap();
-    terminal.draw(|f| ui::draw_frame(f, state)).unwrap();
-    let buffer = terminal.backend().buffer();
-    let mut text = String::new();
-    let mut svg = format!(
-        r##"<svg xmlns="http://www.w3.org/2000/svg" width="{}" height="396"><rect width="100%" height="100%" fill="#101010"/><g font-family="monospace" font-size="14">"##,
-        cols * 9
-    );
-    let rgb = |c: Color, default: &str| match c {
-        Color::Rgb(r, g, b) => format!("#{r:02x}{g:02x}{b:02x}"),
-        Color::DarkGray => "#606060".into(),
-        _ => default.to_owned(),
-    };
-    for y in 0..22 {
-        for x in 0..cols {
-            let cell = &buffer[(x, y)];
-            text.push_str(cell.symbol());
-            let glyph = cell
-                .symbol()
-                .replace('&', "&amp;")
-                .replace('<', "&lt;")
-                .replace('>', "&gt;");
-            let _ = write!(
-                svg,
-                r#"<rect x="{}" y="{}" width="9" height="18" fill="{}"/><text x="{}" y="{}" fill="{}">{glyph}</text>"#,
-                x * 9,
-                y * 18,
-                rgb(cell.bg, "#101010"),
-                x * 9,
-                y * 18 + 14,
-                rgb(cell.fg, "#f2f2f0")
-            );
-        }
-        text.push('\n');
-    }
-    if let Some(dir) = std::env::var_os("RA_WALK_DIR") {
-        svg.push_str("</g></svg>");
-        std::fs::write(std::path::Path::new(&dir).join(name), svg).unwrap();
-    }
-    text
 }
 
 // spec[verify ui.chip.project-label]
@@ -204,6 +162,7 @@ fn find_session_then_recover_from_empty_search() {
     }
     state.handle_key(KeyCode::Enter);
     assert_eq!(state.selected_task().unwrap().id, "b");
+    state.set_terminal_width(54);
     state.handle_key(KeyCode::Enter);
     assert!(checkpoint(&state, 54, "compact.svg").contains("Read the search results"));
     state.handle_key(KeyCode::Esc);
@@ -224,41 +183,343 @@ fn find_session_then_recover_from_empty_search() {
     // A failed dispatch retains the editable prompt and never retries on a refresh.
     assert_eq!(state.draft, "Build");
     state.handle_key(KeyCode::Esc);
-    state.handle_key(KeyCode::Char('r'));
-    let target = state.selected_task().unwrap().id.clone();
-    state.update_tasks(vec![task("x", "New session", "waiting")]);
-    assert!(
-        matches!(state.handle_key(KeyCode::Enter),Some(TuiAction::Rename{id,..}) if id == target)
-    );
 }
 
+// spec[verify session.summary.generated+2] spec[verify summary.pending.original]
+// spec[verify session.grid.activity]
 #[test]
-fn rename_stays_pinned_to_the_host_selected_before_another_snapshot() {
+fn find_session_then_recover_the_current_chapter_after_a_wrapper_change() {
     let mut state = TuiState::new(
         Default::default(),
         GraphicsMode::UnicodeTruecolor,
         "rex",
-        "relay",
+        "local",
     );
-    let mut first = task("shared", "From studio", "working");
-    first.host_id = Some(vapor_proto::HostId("studio".into()));
-    let mut second = first.clone();
-    second.host_id = Some(vapor_proto::HostId("laptop".into()));
-    state.update_tasks(vec![first.clone()]);
+    let mut sample = task("a", "Check the preset", "working");
+    sample.host_id = Some(vapor_proto::HostId("studio".into()));
+    sample.session_id = Some(vapor_proto::SessionId("old".into()));
+    sample.headline = "Reading files".into();
+    state.update_tasks(vec![sample.clone()]);
+    state.handle_key(KeyCode::Char('1'));
+    let startup = checkpoint(&state, 54, "summary-working.svg");
+    assert!(startup.contains("Check the preset"));
+    assert!(startup.contains("Reading files"));
+    let ids = vec!["a".into(), "a".into(), "other".into()];
+    assert!(state.summary_query("neighbor", &ids).is_none());
+    let read = state.summary_query("studio", &ids).unwrap();
+    assert_eq!(read.query.tasks.len(), 1);
+    assert_eq!(read.query.tasks[0].session_id.as_deref(), Some("old"));
+    let mut rows: vapor_proto::chapters::SessionSummaries =
+        serde_json::from_value(serde_json::json!({
+            "host_id":"studio",
+            "sessions":[{
+                "task_id":"a", "session_id":"old", "source":"supplied_digests",
+                "chapter":{"first_turn":1,"last_turn":2,"title":"Tablet preset","summary":"Check both screen sizes."},
+                "latest_turn":{"turn":2,"exchange_id":"b","summary":"Width verified."},
+                "pending_from":3,
+                "pending_turn":{"turn":3,"exchange_id":"c","request":"Try portrait.","response":"Portrait preview fits."}
+            }]
+        })).unwrap();
+    assert!(read.query.accepts(&rows));
+    let mut stale = rows.clone();
+    stale.sessions[0].session_id = None;
+    assert!(!read.query.accepts(&stale));
+    state.apply_session_summaries(&read, Some(rows.clone()));
+    let pending = checkpoint(&state, 110, "summary-pending.svg");
+    assert!(pending.contains("Try portrait."));
+    assert!(pending.contains("Portrait preview fits."));
+    assert!(pending.contains("Summarizing"));
+    assert_eq!(pending.matches("Width verified.").count(), 2);
+    assert!(pending.contains("Reading files"));
+    assert!(pending.contains("Check both screen sizes."));
+    assert!(pending.find("Check both screen sizes.") < pending.rfind("Width verified."));
+    assert!(pending.rfind("Width verified.") < pending.find("Try portrait."));
+    state.set_terminal_width(54);
+    state.handle_key(KeyCode::Enter);
+    assert!(state.detail_open);
+    let mut compact = Terminal::new(TestBackend::new(54, 13)).unwrap();
+    compact.draw(|frame| ui::draw_frame(frame, &state)).unwrap();
+    let short = compact
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect::<String>();
+    assert!(short.contains("Try portrait."));
+    assert!(short.contains("Portrait preview fits."));
+    state.handle_key(KeyCode::Esc);
+    rows.sessions[0].pending_turn = None;
+    rows.sessions[0].pending_from = None;
+    state.apply_session_summaries(&read, Some(rows.clone()));
+    state.set_terminal_width(110);
+    let ready = checkpoint(&state, 110, "summary-ready.svg");
+    assert!(ready.contains("Tablet preset"));
+    assert!(ready.contains("Check both screen sizes."));
+    assert_eq!(ready.matches("Width verified.").count(), 2);
+    assert!(ready.find("Check both screen sizes.") < ready.rfind("Width verified."));
+    let chapter_line = ready
+        .lines()
+        .position(|line| line.contains("Check both screen sizes."))
+        .unwrap();
+    assert!(
+        ready
+            .lines()
+            .skip(chapter_line + 1)
+            .take(3)
+            .any(|line| line.contains("Width verified."))
+    );
+    assert!(ready.contains("Latest turn"));
+    assert!(!ready.contains("Try portrait."));
+    assert!(!ready.contains("Summarizing"));
+    state.handle_key(KeyCode::Char('/'));
+    for c in "tablet".chars() {
+        state.handle_key(KeyCode::Char(c));
+    }
+    state.handle_key(KeyCode::Enter);
+    assert_eq!(state.sessions.total_matching, 1);
+    assert_eq!(state.selected_task().unwrap().title, "Check the preset");
+    state.handle_key(KeyCode::Esc);
+    sample.session_id = Some(vapor_proto::SessionId("new".into()));
+    sample.headline = "Editing files".into();
+    state.update_tasks(vec![sample]);
+    state.apply_session_summaries(&read, Some(rows));
+    let next = checkpoint(&state, 54, "summary-rebound.svg");
+    assert!(next.contains("Check the preset"));
+    assert!(next.contains("Editing files"));
+    assert!(!next.contains("Reading files"));
+    assert!(!next.contains("Tablet preset"));
+    assert!(!next.contains("Width verified."));
+}
+
+// spec[verify session.grid.activity]
+#[test]
+fn find_session_then_recover_the_top_row_after_scrolling_past_a_live_session() {
+    let mut state = TuiState::new(
+        Default::default(),
+        GraphicsMode::UnicodeTruecolor,
+        "rex",
+        "local",
+    );
+    state.update_tasks(
+        (1..=12)
+            .map(|n| {
+                let mut row = task(&format!("p{n}"), &format!("Read part {n}"), "working");
+                row.headline = "Reading files".into();
+                row
+            })
+            .collect(),
+    );
+    state.handle_key(KeyCode::Char('1'));
+    for _ in 0..10 {
+        state.handle_key(KeyCode::Down);
+    }
+    let scrolled = checkpoint(&state, 54, "summary-scroll.svg");
+    let first_title = scrolled.find("Read part").unwrap();
+    let first_activity = scrolled.find("Reading files").unwrap();
+    assert!(first_title < first_activity, "{scrolled}");
+    assert!(scrolled.contains(&state.selected_task().unwrap().title));
+}
+
+#[test]
+fn find_session_then_recover_unknown_working_headlines_do_not_become_activity() {
+    let mut state = TuiState::new(
+        Default::default(),
+        GraphicsMode::UnicodeTruecolor,
+        "rex",
+        "local",
+    );
+    let mut row = task("a", "Inspect the release", "working");
+    row.headline = "Private tool argument".into();
+    state.update_tasks(vec![row]);
+    state.handle_key(KeyCode::Char('1'));
+    let frame = checkpoint(&state, 110, "summary-legacy.svg");
+    assert!(!frame.contains("Private tool argument"));
+    assert!(frame.matches("Working").count() >= 3);
+}
+
+#[test]
+fn find_session_then_recover_generated_title_search_after_a_withdrawal() {
+    let mut state = TuiState::new(
+        Default::default(),
+        GraphicsMode::UnicodeTruecolor,
+        "rex",
+        "local",
+    );
+    let mut tasks = Vec::new();
+    let mut rows = vapor_proto::chapters::SessionSummaries {
+        host_id: "studio".into(),
+        sessions: Vec::new(),
+    };
+    for id in ["north", "south"] {
+        let mut sample = task(id, "Original request", "idle");
+        sample.host_id = Some(vapor_proto::HostId("studio".into()));
+        sample.session_id = Some(vapor_proto::SessionId(id.into()));
+        tasks.push(sample);
+        rows.sessions.push(serde_json::from_value(serde_json::json!({
+            "task_id":id,"session_id":id,"source":"supplied_digests",
+            "chapter":{"first_turn":1,"last_turn":1,"title":format!("Tablet {id}"),"summary":"Review both sizes."},
+            "latest_turn":{"turn":1,"exchange_id":id,"summary":"Checked layout."}
+        })).unwrap());
+    }
+    state.update_tasks(tasks);
+    let read = state
+        .summary_query("studio", &["north".into(), "south".into()])
+        .unwrap();
+    state.apply_session_summaries(&read, Some(rows.clone()));
+    state.handle_key(KeyCode::Char('/'));
+    for c in "tablet".chars() {
+        state.handle_key(KeyCode::Char(c));
+    }
+    assert_eq!(state.editor, vapor_app_core::InputMode::Search);
+    assert_eq!(state.sessions.total_matching, 2);
+    let scope = state
+        .visible_sessions(ratatui::layout::Rect::new(0, 0, 110, 22))
+        .ids_for(Some("studio"));
+    let read = state.summary_query("studio", &scope).unwrap();
+    rows.sessions.retain(|row| {
+        read.query
+            .tasks
+            .iter()
+            .any(|item| item.task_id == row.task_id)
+    });
+    state.apply_session_summaries(&read, Some(rows.clone()));
+    assert_eq!(state.sessions.total_matching, 2);
+    let matches = checkpoint(&state, 110, "search-titles.svg");
+    assert!(matches.contains("Tablet north"));
+    assert!(matches.contains("Tablet south"));
+    state.handle_key(KeyCode::Char('x'));
+    assert_eq!(state.sessions.total_matching, 0);
+    let hidden = state
+        .visible_sessions(ratatui::layout::Rect::new(0, 0, 110, 22))
+        .ids_for(Some("studio"));
+    assert!(
+        hidden.is_empty(),
+        "hidden session IDs stay out of plugin slots"
+    );
+    let read = state
+        .summary_query("studio", &hidden)
+        .expect("recheck the prior local titles");
+    assert_eq!(read.query.tasks.len(), 2);
+    state.apply_session_summaries(&read, Some(rows.clone()));
+    assert_eq!(state.sessions.total_matching, 0);
+    state.handle_key(KeyCode::Backspace);
+    assert_eq!(state.sessions.total_matching, 2);
+    for c in " nor".chars() {
+        state.handle_key(KeyCode::Char(c));
+    }
+    assert_eq!(state.sessions.total_matching, 1);
+    let narrowed = state
+        .visible_sessions(ratatui::layout::Rect::new(0, 0, 110, 22))
+        .ids_for(Some("studio"));
+    assert_eq!(narrowed, ["north"]);
+    let read = state.summary_query("studio", &narrowed).unwrap();
+    assert_eq!(read.query.tasks.len(), 2);
+    state.apply_session_summaries(&read, Some(rows.clone()));
+    for _ in " nor".chars() {
+        state.handle_key(KeyCode::Backspace);
+    }
+    assert_eq!(state.sessions.total_matching, 2);
+    let previous = rows.clone();
+    rows.sessions.retain(|row| row.task_id == "south");
+    state.apply_session_summaries(&read, Some(rows));
+    state.apply_session_summaries(&read, Some(previous));
+    assert_eq!(state.sessions.total_matching, 1);
+    let remaining = checkpoint(&state, 110, "search-withdrawal.svg");
+    assert!(!remaining.contains("Tablet north"));
+    assert!(remaining.contains("Tablet south"));
+    state.clear_session_summaries();
+    assert_eq!(state.sessions.total_matching, 0);
+}
+
+#[test]
+fn find_session_then_recover_after_a_native_conversation_changes_under_the_same_wrapper() {
+    let mut state = TuiState::new(
+        Default::default(),
+        GraphicsMode::UnicodeTruecolor,
+        "rex",
+        "local",
+    );
+    let mut task = task("owner", "Original request", "working");
+    task.host_id = Some(vapor_proto::HostId("studio".into()));
+    task.session_id = Some(vapor_proto::SessionId("wrapper".into()));
+    task.facets.insert(
+        vapor_proto::NATIVE_SESSION_FACET.into(),
+        serde_json::json!({"provider":"codex","id":"original","account_id":"codex:first"}),
+    );
+    let rows: vapor_proto::chapters::SessionSummaries =
+        serde_json::from_value(serde_json::json!({
+            "host_id":"studio",
+            "sessions":[{
+                "task_id":"owner","session_id":"wrapper","source":"supplied_digests",
+                "chapter":{"first_turn":1,"last_turn":1,"title":"Old chapter","summary":"Private chapter."},
+                "latest_turn":{"turn":1,"exchange_id":"a","summary":"Previous result."},
+                "pending_from":2,
+                "pending_turn":{"turn":2,"exchange_id":"b","request":"Private request.","response":"Private response."}
+            }]
+        })).unwrap();
+    state.handle_key(KeyCode::Char('1'));
+    for change in ["native", "withdraw", "provider", "account", "recreate"] {
+        state.update_tasks(vec![task.clone()]);
+        let selection = state
+            .summary_query("studio", &["owner".to_owned()])
+            .unwrap();
+        assert!(selection.query.accepts(&rows));
+        state.apply_session_summaries(&selection, Some(rows.clone()));
+        let get_text = |state: &TuiState| {
+            let mut view = Terminal::new(TestBackend::new(110, 22)).unwrap();
+            view.draw(|f| ui::draw_frame(f, state)).unwrap();
+            view.backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|c| c.symbol())
+                .collect::<String>()
+        };
+        assert!(get_text(&state).contains("Private request."));
+        let mut replacement = task.clone();
+        match change {
+            "native" => {
+                replacement
+                    .facets
+                    .get_mut(vapor_proto::NATIVE_SESSION_FACET)
+                    .unwrap()["id"] = "replacement".into()
+            }
+            "withdraw" => replacement.facets.clear(),
+            "provider" => replacement.provider = vapor_proto::ProviderKind::Claude,
+            "account" => {
+                replacement.account_id = Some(vapor_proto::AccountId("codex:second".into()))
+            }
+            _ => replacement.created_at_secs += 1,
+        }
+        state.update_tasks(vec![replacement]);
+        assert!(!get_text(&state).contains("Old chapter"), "{change}");
+        assert!(!get_text(&state).contains("Private response."), "{change}");
+        state.update_tasks(vec![task.clone()]);
+        let current = state
+            .summary_query("studio", &["owner".to_owned()])
+            .unwrap();
+        assert!(current != selection, "{change}");
+        state.apply_session_summaries(&selection, Some(rows.clone()));
+        assert!(!get_text(&state).contains("Private request."), "{change}");
+    }
+}
+
+// spec[verify session.title.automatic]
+#[test]
+fn find_session_then_recover_the_context_menu_without_a_title_editor() {
+    let mut state = TuiState::new(
+        Default::default(),
+        GraphicsMode::UnicodeTruecolor,
+        "rex",
+        "local",
+    );
+    state.update_tasks(vec![task("a", "Guide repair", "working")]);
     state.handle_key(KeyCode::Char('1'));
     state.handle_key(KeyCode::Char('r'));
-    state.update_tasks(vec![second.clone(), first.clone()]);
-    assert!(
-        matches!(state.handle_key(KeyCode::Enter), Some(TuiAction::Rename { host: Some(host), id, .. }) if id == "shared" && host == "studio")
-    );
-    state.handle_key(KeyCode::Esc);
-    state.handle_key(KeyCode::Char('r'));
-    assert!(
-        state
-            .status_message
-            .as_deref()
-            .is_some_and(|s| s.contains("Multiple hosts"))
-    );
+    assert_eq!(state.editor, vapor_app_core::presenter::InputMode::Normal);
+    state.handle_key(KeyCode::Char('.'));
+    assert!(!checkpoint(&state, 54, "automatic-title.svg").contains("Rename session"));
 }
 
 fn key(state: &mut TuiState, code: KeyCode, at: Instant) -> Option<TuiAction> {
@@ -447,6 +708,21 @@ fn voice_states() {
                 bottom.contains(row),
                 "{name} at {cols}: {bottom:?}\n{frame}"
             );
+            if name == "idle" {
+                assert!(
+                    frame.contains("quit."),
+                    "First-use note cut off at {cols}:\n{frame}"
+                );
+            }
+            if name == "failed" {
+                assert!(
+                    frame.contains("again."),
+                    "Retry instruction cut off at {cols}:\n{frame}"
+                );
+            }
+            if name == "finishing" {
+                assert!(!frame.contains("Esc pause"));
+            }
         }
     }
 }
@@ -472,7 +748,8 @@ fn review_a_scoped_session_lens() {
         shortcut: None,
         accent_hex: None,
     };
-    state.slots.insert(
+    let mut slots = std::collections::BTreeMap::new();
+    slots.insert(
         "a".into(),
         [
             (S::SESSION_ROW_BADGES.into(), badge),
@@ -481,13 +758,15 @@ fn review_a_scoped_session_lens() {
         .into_iter()
         .collect(),
     );
+    state.set_session_slots(None, &["a".into()], slots);
+    state.set_terminal_width(72);
     assert!(checkpoint(&state, 72, "lens-row.svg").contains("Build passed"));
     state.handle_key(KeyCode::Char('.'));
     assert!(checkpoint(&state, 72, "lens-menu.svg").contains("Inspect result"));
     state.handle_key(KeyCode::Enter);
     assert!(checkpoint(&state, 72, "lens-detail.svg").contains("Session detail"));
     state.handle_key(KeyCode::Esc);
-    state.slots.clear();
+    state.set_session_slots(None, &[], Default::default());
     let fallback = checkpoint(&state, 72, "lens-default.svg");
     assert!(fallback.contains("Review") && !fallback.contains("Build passed"));
 }
@@ -512,11 +791,15 @@ fn approved_transform_requires_a_keypress_and_keeps_the_draft_editable() {
         shortcut: None,
         accent_hex: None,
     };
-    state
-        .slots
-        .entry(String::new())
-        .or_default()
-        .insert(UiSlotId::COMPOSER_TEXT_TRANSFORMS.into(), action);
+    state.set_session_slots(
+        None,
+        &[],
+        [(
+            String::new(),
+            [(UiSlotId::COMPOSER_TEXT_TRANSFORMS.into(), action)].into(),
+        )]
+        .into(),
+    );
     assert!(checkpoint(&state, 72, "draft-transform.svg").contains("F4 Quote lines"));
     assert!(state.handle_key(KeyCode::F(4)).is_none());
     assert_eq!(state.draft, "> one\n> two");
@@ -524,7 +807,7 @@ fn approved_transform_requires_a_keypress_and_keeps_the_draft_editable() {
     state.handle_key(KeyCode::Char('!'));
     assert_eq!(state.draft, "> one\n> two!");
     assert!(checkpoint(&state, 72, "draft-edited.svg").contains("> two!"));
-    state.slots.clear();
+    state.set_session_slots(None, &[], Default::default());
     state.handle_key(KeyCode::F(4));
     assert_eq!(state.draft, "> one\n> two!");
 }
@@ -539,9 +822,11 @@ fn plugin_canvas_raster_is_visible_and_cleared_when_leaving_detail() {
         "Local",
     );
     state.update_tasks(vec![task("a", "Weather chart", "working")]);
+    state.set_terminal_width(72);
     state.handle_key(KeyCode::Char('1'));
     state.handle_key(KeyCode::Enter);
-    state.slots.entry("a".into()).or_default().insert(
+    let mut slot = std::collections::BTreeMap::new();
+    slot.insert(
         UiSlotId::SESSION_DETAIL_BODY_CARDS.into(),
         ViewNode::Canvas2D {
             width: 120,
@@ -585,6 +870,7 @@ fn plugin_canvas_raster_is_visible_and_cleared_when_leaving_detail() {
             ],
         },
     );
+    state.set_session_slots(None, &["a".into()], [("a".into(), slot)].into());
     assert!(checkpoint(&state, 72, "lens-chart.svg").contains('▀'));
     let screen = ratatui::layout::Rect::new(0, 0, 72, 22);
     assert!(
@@ -639,7 +925,10 @@ fn discover_workspace_page_and_recover_after_removal() {
     state.page_link =
         Some("vapor://workspace/page?id=review&plugin_id=example%2Freview&host_id=fixture".into());
     let web = checkpoint(&state, 64, "web-page.svg");
-    assert!(web.contains("Release chart") && web.contains("Open in Vapor"));
+    assert!(
+        web.contains("Release chart") && web.contains("Open in Vapor") && web.contains("Esc pages"),
+        "{web}"
+    );
     assert!(!web.contains("Private HTML fixture"));
     state.terminal_links = false;
     let plain = checkpoint(&state, 48, "plain-web-page.svg");
@@ -674,6 +963,7 @@ fn choose_with_pointer_and_recover_in_a_compact_terminal() {
         row,
         modifiers: KeyModifiers::NONE,
     };
+    state.set_terminal_width(54);
     let screen = checkpoint(&state, 54, "pointer-list.svg");
     let row = |snapshot: &str, find: &str| {
         snapshot
@@ -706,9 +996,9 @@ fn choose_with_pointer_and_recover_in_a_compact_terminal() {
     state.handle_mouse(mouse(
         M::Down(MouseButton::Left),
         5,
-        row(&menu, "Rename session"),
+        row(&menu, "Open session"),
     ));
-    assert_eq!(state.editor, InputMode::Rename);
+    assert!(state.detail_open);
     state.handle_key(KeyCode::Esc);
     state.handle_key(KeyCode::Char('n'));
     state.paste_draft("Build\r\nReview \x1bchanges");
@@ -720,11 +1010,15 @@ fn choose_with_pointer_and_recover_in_a_compact_terminal() {
         title: "Release notes".into(),
         plugin_id: "example/notes".into(),
     }];
-    checkpoint(&state, 54, "pointer-session-return.svg");
+    state.set_terminal_width(30);
+    let tabs = checkpoint(&state, 30, "pointer-session-return.svg");
+    assert!(tabs.contains("1 Sessions") && tabs.contains("5 Missions") && tabs.contains("q Quit"));
+    let plugins = tabs.lines().last().unwrap().find("4 Plugins").unwrap() as u16;
     assert_eq!(
-        state.handle_mouse(mouse(M::Down(MouseButton::Left), 35, 21)),
+        state.handle_mouse(mouse(M::Down(MouseButton::Left), plugins, 21)),
         Some(TuiAction::LoadPlugins)
     );
+    state.set_terminal_width(54);
     let pages = checkpoint(&state, 54, "pointer-pages.svg");
     let action = state.handle_mouse(mouse(
         M::Down(MouseButton::Left),
@@ -751,6 +1045,583 @@ fn choose_with_pointer_and_recover_in_a_compact_terminal() {
     assert!(state.workspace_page.is_none());
 }
 
+fn click_label(state: &mut TuiState, frame: &str, label: &str) {
+    use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+    let (row, line) = frame
+        .lines()
+        .enumerate()
+        .find(|(_, line)| line.contains(label))
+        .unwrap();
+    let before = line.split_once(label).unwrap().0;
+    let event = MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: unicode_width::UnicodeWidthStr::width(before) as u16,
+        row: row as u16,
+        modifiers: KeyModifiers::NONE,
+    };
+    assert_eq!(state.handle_mouse(event), None);
+}
+
+// spec[verify ui.navigation.compact-detail]
+#[test]
+fn empty_sessions_always_offer_a_next_action() {
+    let mut state = TuiState::new(
+        Default::default(),
+        GraphicsMode::UnicodeTruecolor,
+        "Rex",
+        "Local",
+    );
+    state.set_terminal_width(54);
+    state.handle_key(KeyCode::Char('1'));
+    for key in [KeyCode::Enter, KeyCode::Tab] {
+        assert_eq!(state.handle_key(key), None);
+        assert!(!state.detail_open);
+    }
+    let empty = checkpoint(&state, 54, "sessions-start.svg");
+    assert!(
+        empty.contains("No tracked sessions") && empty.contains("n New prompt"),
+        "{empty}"
+    );
+    assert!(!empty.contains("Enter detail") && !empty.contains("Esc back"));
+    click_label(&mut state, &empty, "n New prompt");
+    assert_eq!(state.editor, vapor_app_core::InputMode::Composer);
+    state.handle_key(KeyCode::Esc);
+    state.handle_key(KeyCode::Char('n'));
+    let editor = checkpoint(&state, 54, "sessions-compose.svg");
+    assert!(
+        editor.contains("F2 dictate")
+            && !editor.contains("q Quit")
+            && !editor.contains("Enter send"),
+        "{editor}"
+    );
+    assert!(
+        editor.contains("Describe the work") && !editor.contains("No tracked sessions"),
+        "{editor}"
+    );
+    assert!(state.draft.is_empty());
+    state.handle_key(KeyCode::Char('q'));
+    state.handle_key(KeyCode::Char('1'));
+    assert_eq!(state.draft, "q1");
+    let draft = checkpoint(&state, 30, "sessions-draft.svg");
+    assert!(
+        draft.contains("Enter send") && draft.contains("Esc close"),
+        "{draft}"
+    );
+    state.handle_key(KeyCode::Esc);
+    assert!(!state.should_quit);
+}
+
+// spec[verify ui.navigation.compact-detail]
+#[test]
+fn compact_detail_survives_search_and_host_loss() {
+    let mut state = TuiState::new(
+        Default::default(),
+        GraphicsMode::UnicodeTruecolor,
+        "Rex",
+        "Local",
+    );
+    state.set_terminal_width(54);
+    state.update_tasks(vec![task("a", "Review sidebar", "working")]);
+    state.handle_key(KeyCode::Char('1'));
+    state.handle_key(KeyCode::Enter);
+    assert!(state.detail_open);
+    state.handle_key(KeyCode::Char('/'));
+    state.handle_key(KeyCode::Char('z'));
+    assert!(!state.detail_open);
+    let search = checkpoint(&state, 54, "sessions-filter.svg");
+    assert!(
+        search.contains("No matching sessions") && search.contains("Esc clear"),
+        "{search}"
+    );
+    assert!(!search.contains("q Quit") && !search.contains("↑↓ select"));
+    state.handle_key(KeyCode::Enter);
+    state.handle_key(KeyCode::Enter);
+    assert!(!state.detail_open);
+    let stalled = checkpoint(&state, 54, "sessions-no-matches.svg");
+    click_label(&mut state, &stalled, "Esc clear search");
+    assert_eq!(state.sessions.total_matching, 1);
+    state.handle_key(KeyCode::Enter);
+    state.update_tasks(vec![]);
+    assert!(!state.detail_open);
+    state.set_terminal_width(110);
+    let lost = checkpoint(&state, 110, "sessions-disconnected.svg");
+    assert!(lost.contains("No tracked sessions") && lost.contains("n New prompt"));
+    assert!(!lost.contains("Session detail") && !lost.contains("Review sidebar"));
+}
+
+fn compact_sessions(rows: Vec<TaskRecord>) -> TuiState {
+    let mut state = TuiState::new(
+        Default::default(),
+        GraphicsMode::UnicodeTruecolor,
+        "Rex",
+        "Local",
+    );
+    state.set_terminal_width(54);
+    state.handle_key(KeyCode::Char('1'));
+    state.update_tasks(rows);
+    state
+}
+
+fn host_session(host: &str) -> TaskRecord {
+    let mut row = task("shared", host, "working");
+    row.host_id = Some(vapor_proto::HostId(host.into()));
+    row.session_id = Some(vapor_proto::SessionId("wrapper".into()));
+    row
+}
+
+fn session_frame(state: &TuiState) -> String {
+    let mut view = Terminal::new(TestBackend::new(54, 22)).unwrap();
+    view.draw(|f| ui::draw_frame(f, state)).unwrap();
+    view.backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect()
+}
+
+fn install_studio_lens(state: &mut TuiState) {
+    use vapor_proto::{UiSlotId as S, ViewNode};
+    let badge = |s: &str| ViewNode::BadgePill {
+        label: s.into(),
+        accent_hex: "#ff9900".into(),
+    };
+    let action = |id: &str, label: &str| ViewNode::ActionButton {
+        id: id.into(),
+        label: label.into(),
+        shortcut: None,
+        accent_hex: None,
+    };
+    let mut slots = std::collections::BTreeMap::new();
+    slots.insert(
+        "shared".into(),
+        [
+            (S::SESSION_ROW_BADGES.into(), badge("Badge one")),
+            (S::SESSION_DETAIL_BODY_CARDS.into(), badge("Body one")),
+            (
+                S::SESSION_ROW_CONTEXT_MENU.into(),
+                action("composer.open", "Draft one"),
+            ),
+        ]
+        .into_iter()
+        .collect(),
+    );
+    slots.insert(
+        String::new(),
+        [(
+            S::COMPOSER_TEXT_TRANSFORMS.into(),
+            action("composer.quote", "Quote lines"),
+        )]
+        .into(),
+    );
+    state.set_session_slots(Some("studio"), &["shared".into()], slots);
+}
+
+// spec[verify ui.navigation.compact-detail]
+#[test]
+fn host_visuals_do_not_follow_an_id_to_another_host_or_wrapper() {
+    let row = host_session("studio");
+    let mut rebound = row.clone();
+    rebound.session_id = Some(vapor_proto::SessionId("other".into()));
+    let mut switched = row.clone();
+    switched.facets.insert(
+        vapor_proto::NATIVE_SESSION_FACET.into(),
+        serde_json::json!({"provider":"codex","id":"other","account_id":"codex:second"}),
+    );
+    for next in [host_session("laptop"), rebound, switched] {
+        let mut state = compact_sessions(vec![row.clone()]);
+        install_studio_lens(&mut state);
+        assert!(session_frame(&state).contains("Badge one"));
+        state.handle_key(KeyCode::Enter);
+        assert!(session_frame(&state).contains("Body one"));
+        state.handle_key(KeyCode::Esc);
+        state.update_tasks(vec![next]);
+        assert!(!session_frame(&state).contains("Badge one"));
+        state.handle_key(KeyCode::Char('.'));
+        assert!(!session_frame(&state).contains("Draft one"));
+        state.handle_key(KeyCode::Enter);
+        assert!(state.detail_open);
+        assert!(!session_frame(&state).contains("Body one"));
+        state.update_tasks(vec![row.clone()]);
+        assert!(!session_frame(&state).contains("Body one"));
+        assert!(!session_frame(&state).contains("Badge one"));
+        state.handle_key(KeyCode::Char('n'));
+        state.draft = "review".into();
+        state.handle_key(KeyCode::F(4));
+        assert_eq!(state.draft, "> review");
+    }
+}
+
+#[test]
+fn host_visuals_only_decorate_one_row_when_hosts_reuse_an_id() {
+    let mut local = host_session("studio");
+    local.updated_at_secs += 1;
+    let mut state = compact_sessions(vec![local, host_session("laptop")]);
+    let area = ratatui::layout::Rect::new(0, 0, 54, 22);
+    let list = state.visible_sessions(area);
+    assert_eq!(list.first_host(), Some("studio"));
+    assert_eq!(list.ids_for(Some("studio")), ["shared"]);
+    assert_eq!(list.ids_for(Some("laptop")), ["shared"]);
+    assert!(list.ids_for(None).is_empty());
+    install_studio_lens(&mut state);
+    assert_eq!(session_frame(&state).matches("Badge one").count(), 1);
+    state.handle_key(KeyCode::Enter);
+    assert!(session_frame(&state).contains("Body one"));
+    state.handle_key(KeyCode::Char('j'));
+    assert_eq!(state.selected_task().unwrap().title, "laptop");
+    let detail = state.visible_sessions(area);
+    assert_eq!(detail.first_host(), Some("laptop"));
+    assert!(detail.ids_for(Some("studio")).is_empty());
+    assert_eq!(detail.ids_for(Some("laptop")), ["shared"]);
+    assert!(!session_frame(&state).contains("Body one"));
+    state.handle_key(KeyCode::Char('.'));
+    assert!(!session_frame(&state).contains("Draft one"));
+}
+
+#[test]
+fn host_visuals_close_the_menu_if_a_refresh_replaces_its_actions() {
+    let mut state = compact_sessions(vec![host_session("studio")]);
+    install_studio_lens(&mut state);
+    state.handle_key(KeyCode::Char('.'));
+    assert!(session_frame(&state).contains("Draft one"));
+    install_studio_lens(&mut state);
+    assert_eq!(state.editor, vapor_app_core::InputMode::ContextMenu);
+    state.set_session_slots(Some("studio"), &["shared".into()], Default::default());
+    assert_eq!(state.editor, vapor_app_core::InputMode::Normal);
+    assert!(!state.detail_open);
+}
+
+// spec[verify summary.pending.original]
+#[test]
+fn host_visuals_skip_hidden_local_originals_and_late_replies() {
+    let mut local = host_session("studio");
+    local.updated_at_secs += 1;
+    let mut neighbor = host_session("studio");
+    neighbor.id = "neighbor".into();
+    neighbor.title = "Neighbor".into();
+    let rows: vapor_proto::chapters::SessionSummaries = serde_json::from_value(serde_json::json!({
+        "host_id":"studio", "sessions":[{
+            "task_id":"shared", "session_id":"wrapper", "source":"supplied_digests",
+            "chapter":{"first_turn":1,"last_turn":1,"title":"Local chapter","summary":"Local text."},
+            "latest_turn":{"turn":1,"exchange_id":"a","summary":"Local result."},
+            "pending_from":2,
+            "pending_turn":{"turn":2,"exchange_id":"b","request":"Private request.","response":"Private response."}
+        }]
+    })).unwrap();
+    for other in [host_session("laptop"), neighbor] {
+        let mut state = compact_sessions(vec![local.clone(), other.clone()]);
+        let area = ratatui::layout::Rect::new(0, 0, 54, 22);
+        state.handle_key(KeyCode::Enter);
+        let read = state
+            .summary_query(
+                "studio",
+                &state.visible_sessions(area).ids_for(Some("studio")),
+            )
+            .unwrap();
+        assert!(read.query.accepts(&rows));
+        assert!(state.apply_session_summaries(&read, Some(rows.clone())));
+        assert!(session_frame(&state).contains("Private request."));
+        state.handle_key(KeyCode::Char('j'));
+        assert_eq!(state.selected_task().unwrap().title, other.title);
+        assert!(!state.has_pending_turns());
+        assert!(!state.apply_session_summaries(&read, Some(rows.clone())));
+        assert!(!session_frame(&state).contains("Private request."));
+        let next = state.summary_query(
+            "studio",
+            &state.visible_sessions(area).ids_for(Some("studio")),
+        );
+        if other.id == "neighbor" {
+            let next = next.unwrap();
+            assert_eq!(next.query.tasks.len(), 1);
+            assert_eq!(next.query.tasks[0].task_id, "neighbor");
+        } else {
+            assert!(next.is_none());
+        }
+        state.handle_key(KeyCode::Char('k'));
+        assert!(!session_frame(&state).contains("Private request."));
+    }
+}
+
+// spec[verify ui.navigation.compact-detail]
+#[test]
+fn navigation_refresh_does_not_open_another_match_when_a_title_changes() {
+    let mut first = task("a", "Check tablet", "working");
+    let other = task("b", "Repair tablet", "working");
+    let mut state = compact_sessions(vec![first.clone(), other.clone()]);
+    for key in "/tablet".chars() {
+        state.handle_key(KeyCode::Char(key));
+    }
+    state.handle_key(KeyCode::Enter);
+    state.handle_key(KeyCode::Enter);
+    assert!(state.detail_open);
+    assert_eq!(state.selected_task().unwrap().id, "a");
+    first.title = "Check keyboard".into();
+    state.update_tasks(vec![first, other]);
+    assert_eq!(state.selected_task().unwrap().id, "b");
+    assert!(!state.detail_open);
+}
+
+#[test]
+fn navigation_refresh_closes_a_menu_before_another_session_takes_its_place() {
+    for rows in [vec![], vec![task("b", "Other", "working")]] {
+        let mut state = compact_sessions(vec![task("a", "Original", "working")]);
+        state.handle_key(KeyCode::Char('.'));
+        assert_eq!(state.editor, vapor_app_core::InputMode::ContextMenu);
+        state.update_tasks(rows);
+        assert_eq!(state.editor, vapor_app_core::InputMode::Normal);
+        assert!(!state.detail_open);
+    }
+}
+
+#[test]
+fn navigation_refresh_keeps_a_host_local_id_bound_to_the_chosen_row() {
+    let mut first = task("same", "First", "working");
+    let mut other = task("same", "Other", "working");
+    first.host_id = Some(vapor_proto::HostId("one".into()));
+    other.host_id = Some(vapor_proto::HostId("two".into()));
+    first.updated_at_secs += 1;
+    for live in [true, false] {
+        let mut state = compact_sessions(vec![other.clone(), first.clone()]);
+        state.handle_key(KeyCode::Enter);
+        assert!(state.detail_open);
+        assert_eq!(state.selected_task().unwrap().title, "First");
+        state.handle_key(KeyCode::Char('j'));
+        assert_eq!(state.selected_task().unwrap().title, "Other");
+        assert!(state.detail_open);
+        if live {
+            let mut feed = vapor_tui::surface_feed::SurfaceProjection::default();
+            let frame = serde_json::json!({"kind":"event","body":{"type":"task_removed","task_id":"same","host_id":"two"}});
+            feed.receive(&mut state, &serde_json::to_vec(&frame).unwrap())
+                .unwrap();
+        } else {
+            state.update_tasks(vec![first.clone()]);
+        }
+        assert!(!state.detail_open);
+        assert_eq!(state.selected_task().unwrap().title, "First");
+    }
+}
+
+// spec[verify session.title.automatic]
+#[test]
+fn navigation_refresh_does_not_load_private_views_behind_the_composer() {
+    let mut row = task("one", "Review", "working");
+    row.host_id = Some(vapor_proto::HostId("studio".into()));
+    row.session_id = Some(vapor_proto::SessionId("wrapper".into()));
+    let mut state = compact_sessions(vec![row]);
+    let area = ratatui::layout::Rect::new(0, 0, 54, 22);
+    let ids = state.visible_sessions(area).ids_for(Some("studio"));
+    assert!(state.summary_query("studio", &ids).is_some());
+    state.handle_key(KeyCode::Char('n'));
+    assert_eq!(state.editor, vapor_app_core::InputMode::Composer);
+    assert!(!state.showing_sessions());
+    assert!(
+        state
+            .visible_sessions(area)
+            .ids_for(Some("studio"))
+            .is_empty()
+    );
+    assert!(state.summary_query("studio", &ids).is_none());
+    state.handle_key(KeyCode::Esc);
+    assert!(state.summary_query("studio", &ids).is_some());
+}
+
+#[test]
+fn navigation_refresh_reaches_the_end_beyond_a_terminal_coordinate() {
+    let mut row = task("one", "Long prompt", "working");
+    row.prompt = format!(
+        "start{}{}tail-marker",
+        "\n".repeat(65_510),
+        "x\n".repeat(32)
+    );
+    let mut state = compact_sessions(vec![row]);
+    let mut screen = Terminal::new(TestBackend::new(54, 22)).unwrap();
+    state.handle_key(KeyCode::Enter);
+    screen.draw(|f| ui::draw_frame(f, &state)).unwrap();
+    state.handle_key(KeyCode::End);
+    screen.draw(|f| ui::draw_frame(f, &state)).unwrap();
+    let text: String = screen
+        .backend()
+        .buffer()
+        .content
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect();
+    assert!(text.contains("tail-marker"));
+}
+
+// spec[verify ui.navigation.compact-detail]
+#[test]
+fn a_live_removal_closes_only_the_missing_detail() {
+    use vapor_tui::surface_feed::SurfaceProjection;
+    let mut feed = SurfaceProjection::default();
+    let mut state = TuiState::new(
+        Default::default(),
+        GraphicsMode::UnicodeTruecolor,
+        "Rex",
+        "Local",
+    );
+    state.set_terminal_width(54);
+    state.handle_key(KeyCode::Char('1'));
+    state.update_tasks(
+        ["a", "b", "c"]
+            .into_iter()
+            .map(|id| {
+                let mut row = task(id, id, "working");
+                row.host_id = Some(vapor_proto::HostId("studio".into()));
+                row
+            })
+            .collect(),
+    );
+    let mut remove = |state: &mut TuiState, id: &str| {
+        let frame = serde_json::json!({
+            "kind": "event",
+            "body": {"type":"task_removed","task_id":id,"host_id":"studio"}
+        });
+        feed.receive(state, &serde_json::to_vec(&frame).unwrap())
+            .unwrap();
+    };
+    state.handle_key(KeyCode::Enter);
+    assert!(state.detail_open);
+    remove(&mut state, "c");
+    assert!(state.detail_open);
+    remove(&mut state, "a");
+    assert!(!state.detail_open);
+    assert_eq!(state.selected_task().unwrap().id, "b");
+    state.handle_key(KeyCode::Enter);
+    remove(&mut state, "b");
+    assert!(!state.detail_open);
+    assert!(state.selected_task().is_none());
+}
+
+// spec[verify ui.navigation.compact-detail]
+#[test]
+fn read_a_long_session_without_changing_selection() {
+    use crossterm::event::{KeyModifiers, MouseEvent, MouseEventKind};
+    for width in [30, 54] {
+        let mut state = TuiState::new(
+            Default::default(),
+            GraphicsMode::UnicodeTruecolor,
+            "Rex",
+            "Local",
+        );
+        state.set_terminal_width(width);
+        state.handle_key(KeyCode::Char('1'));
+        let mut first = task("a", "Deployment review", "working");
+        first.prompt = format!("{}Final note", "Review the staging run. ".repeat(60));
+        let other = task("b", "Second session", "working");
+        state.update_tasks(vec![first.clone(), other.clone()]);
+        state.handle_key(KeyCode::Enter);
+        let top = checkpoint(&state, width, &format!("detail-first-{width}.svg"));
+        assert!(top.contains("Sessions (2)"), "{top}");
+        assert!(
+            top.contains("PgDn more") && !top.contains("Final note"),
+            "{top}"
+        );
+        if width == 30 {
+            click_label(&mut state, &top, "PgDn more");
+        } else {
+            state.handle_key(KeyCode::PageDown);
+        }
+        assert_eq!(state.selected_task().unwrap().id, "a");
+        for _ in 0..12 {
+            state.handle_key(KeyCode::PageDown);
+        }
+        let tail = checkpoint(&state, width, &format!("detail-last-{width}.svg"));
+        assert!(
+            tail.contains("Final note") && tail.contains("PgUp") && tail.contains("Esc top"),
+            "{tail}"
+        );
+        assert!(!tail.contains("PgDn more"));
+        state.handle_key(KeyCode::Esc);
+        assert!(state.detail_open);
+        let mouse = MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: 6,
+            row: 9,
+            modifiers: KeyModifiers::NONE,
+        };
+        assert_eq!(state.handle_mouse(mouse), None);
+        assert_eq!(state.selected_task().unwrap().id, "a");
+        state.handle_key(KeyCode::Esc);
+        assert!(
+            state.detail_open,
+            "The wheel scrolls the detail without moving the selection"
+        );
+        state.handle_key(KeyCode::End);
+        click_label(&mut state, &tail, "‹ Sessions");
+        assert!(!state.detail_open);
+        assert_eq!(state.selected_task().unwrap().id, "a");
+        state.handle_key(KeyCode::Enter);
+        let mut terminal = Terminal::new(TestBackend::new(width, 22)).unwrap();
+        terminal
+            .draw(|frame| ui::draw_frame(frame, &state))
+            .unwrap();
+        state.handle_key(KeyCode::End);
+        first.prompt = "Shorter after refresh".into();
+        state.update_tasks(vec![first, other]);
+        terminal
+            .draw(|frame| ui::draw_frame(frame, &state))
+            .unwrap();
+        let cells = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        assert!(cells.contains("Shorter after refresh") && !cells.contains("PgUp"));
+        assert_eq!(state.selected_task().unwrap().id, "a");
+        state.handle_key(KeyCode::Esc);
+        assert!(!state.detail_open);
+    }
+}
+
+#[test]
+fn escape_at_a_workspace_root_never_quits() {
+    for tab in '1'..='5' {
+        let mut state = TuiState::new(
+            Default::default(),
+            GraphicsMode::UnicodeTruecolor,
+            "Rex",
+            "Local",
+        );
+        state.handle_key(KeyCode::Char(tab));
+        assert_eq!(state.handle_key(KeyCode::Esc), None);
+        assert!(!state.should_quit, "Esc quit workspace {tab}");
+        state.handle_key(KeyCode::Char('q'));
+        assert!(state.should_quit);
+    }
+}
+
+#[test]
+fn wide_session_detail_cannot_consume_the_back_gesture_for_search() {
+    let mut state = TuiState::new(
+        Default::default(),
+        GraphicsMode::UnicodeTruecolor,
+        "Rex",
+        "Local",
+    );
+    state.set_terminal_width(110);
+    state.update_tasks(vec![task("a", "Review guide", "working")]);
+    for key in [
+        KeyCode::Char('1'),
+        KeyCode::Char('/'),
+        KeyCode::Char('g'),
+        KeyCode::Enter,
+    ] {
+        state.handle_key(key);
+    }
+    let split = checkpoint(&state, 110, "sessions-split.svg");
+    assert!(
+        split.contains("Session detail") && split.contains("Esc clear"),
+        "{split}"
+    );
+    assert!(!split.contains("Enter detail") && !split.contains("Esc back"));
+    state.handle_key(KeyCode::Enter);
+    state.handle_key(KeyCode::Esc);
+    assert!(state.sessions.query.is_empty() && !state.should_quit);
+}
+
 #[test]
 fn steer_mission_and_recover_on_a_compact_terminal() {
     use vapor_proto::missions::{Mission, MissionAction, MissionStatus};
@@ -773,8 +1644,23 @@ fn steer_mission_and_recover_on_a_compact_terminal() {
         "last_result":"Tested the package.","active_run_id":null,"pending_wake":false
     })).unwrap());
     state.mission_notice = None;
+    let list = checkpoint(&state, 60, "mission-list.svg");
+    assert!(
+        list.contains("Enter detail") && list.contains("p pause") && list.contains("w wake"),
+        "{list}"
+    );
+    assert!(!list.contains("resume") && !list.contains("pages"));
     state.handle_key(KeyCode::Enter);
     let detail = checkpoint(&state, 60, "mission-detail.svg");
+    assert!(!detail.contains("W Workflows"));
+    for _ in 0..80 {
+        state.handle_key(KeyCode::Down);
+    }
+    let end = checkpoint(&state, 30, "mission-end.svg");
+    assert!(
+        end.contains("Tested the package.") && end.contains("Esc back"),
+        "{end}"
+    );
     for label in [
         "Care for the guides",
         "Forum question q-release",
@@ -785,6 +1671,7 @@ fn steer_mission_and_recover_on_a_compact_terminal() {
     }
     let workflow = &vapor_app_core::workflow_preview::catalog()[0];
     state.missions[0].brief.instructions = workflow.link(1).unwrap();
+    assert!(checkpoint(&state, 54, "mission-linked.svg").contains("W Workflows"));
     assert_eq!(state.handle_key(KeyCode::Char('W')), None);
     let overlay = checkpoint(&state, 54, "workflow-mission.svg");
     assert!(overlay.contains(&workflow.title));
@@ -809,7 +1696,23 @@ fn steer_mission_and_recover_on_a_compact_terminal() {
         })
     );
     state.missions[0].status = MissionStatus::Paused;
-    assert!(checkpoint(&state, 60, "mission-paused.svg").contains("paused"));
+    let paused = checkpoint(&state, 60, "mission-paused.svg");
+    assert!(
+        paused.contains("paused") && paused.contains("p resume"),
+        "{paused}"
+    );
+    assert!(!paused.contains("p pause") && !paused.contains("w wake"));
+    assert_eq!(state.handle_key(KeyCode::Char('w')), None);
+    state.missions[0].status = MissionStatus::Ended;
+    let ended = checkpoint(&state, 60, "mission-ended.svg");
+    assert!(
+        ended.contains("ended")
+            && !ended.contains("p pause")
+            && !ended.contains("p resume")
+            && !ended.contains("w wake"),
+        "{ended}"
+    );
+    assert_eq!(state.handle_key(KeyCode::Char('p')), None);
     state.missions.clear();
     state.mission_notice = Some("Studio is offline".into());
     assert!(checkpoint(&state, 60, "mission-offline.svg").contains("Studio is offline"));
@@ -819,6 +1722,43 @@ fn steer_mission_and_recover_on_a_compact_terminal() {
     );
     state.mission_notice = None;
     assert!(checkpoint(&state, 60, "mission-recovery.svg").contains("No Missions on this host"));
+}
+
+#[test]
+fn forum_refresh_keeps_the_thread_identity_and_reveals_an_empty_list() {
+    use serde_json::json;
+    let mut state = TuiState::new(
+        Default::default(),
+        GraphicsMode::UnicodeTruecolor,
+        "Rex",
+        "Local",
+    );
+    state.handle_key(KeyCode::Char('3'));
+    let list = |titles: &[&str]| {
+        let items = titles
+            .iter()
+            .map(|title| json!({"id":title, "title":title}))
+            .collect::<Vec<_>>();
+        serde_json::from_value(json!({"kind":"section_list","sections":[{"id":"threads","title":"Threads","items":items}]})).unwrap()
+    };
+    state.set_forum_page(Some(list(&["Release notes", "Review guide"])));
+    state.handle_key(KeyCode::Down);
+    state.set_forum_page(Some(list(&["Review guide", "Release notes"])));
+    assert_eq!(state.forum_selection, 0);
+    let refreshed = checkpoint(&state, 54, "forum-threads.svg");
+    assert!(refreshed.contains("Review guide") && refreshed.contains("Enter open"));
+    assert_eq!(state.handle_key(KeyCode::Enter), Some(TuiAction::LoadForum));
+    assert_eq!(state.forum_thread.as_deref(), Some("Review guide"));
+    assert_eq!(state.handle_key(KeyCode::Esc), Some(TuiAction::LoadForum));
+    state.set_forum_page(Some(list(&[])));
+    let empty = checkpoint(&state, 30, "forum-empty.svg");
+    assert!(
+        empty.contains("No threads")
+            && !empty.contains("Enter open")
+            && empty.contains("r refresh"),
+        "{empty}"
+    );
+    assert_eq!(state.handle_key(KeyCode::Enter), None);
 }
 
 #[test]
@@ -862,7 +1802,7 @@ fn forum_cards_switch_to_the_original_post_and_scroll_at_narrow_widths() {
             .collect::<Vec<_>>()
             .join("\n")
     };
-    let rendered = checkpoint(&state, 72, "forum-native-panel");
+    let rendered = checkpoint(&state, 72, "forum-native-panel.svg");
     assert!(
         rendered.contains("Target: iPhone") && rendered.contains("Result: Passed"),
         "{rendered}"
@@ -870,7 +1810,8 @@ fn forum_cards_switch_to_the_original_post_and_scroll_at_narrow_widths() {
     assert!(!rendered.contains("key_value_card"));
     assert!(rendered.contains("Tab show source") && !rendered.contains("select thread"));
     state.handle_key(KeyCode::Tab);
-    assert!(screen(&state, 72, 20).contains("vapor-view-v1"));
+    let source = checkpoint(&state, 72, "forum-source.svg");
+    assert!(source.contains("vapor-view-v1") && source.contains("Tab show panels"));
     for _ in 0..40 {
         state.handle_key(KeyCode::Down);
     }
@@ -882,7 +1823,18 @@ fn forum_cards_switch_to_the_original_post_and_scroll_at_narrow_widths() {
     let changed = screen(&state, 72, 20);
     assert!(changed.contains("New text") && !changed.contains("Passed"));
     state.set_forum_page(None);
-    assert!(!screen(&state, 72, 20).contains("New text"));
+    state.status_message = Some("Studio is offline".into());
+    let offline = checkpoint(&state, 42, "forum-offline.svg");
+    assert!(
+        !offline.contains("New text")
+            && offline.contains("Studio is offline")
+            && offline.contains("r refresh"),
+        "{offline}"
+    );
+    assert_eq!(
+        state.handle_key(KeyCode::Char('r')),
+        Some(TuiAction::LoadForum)
+    );
 }
 
 #[test]
@@ -917,8 +1869,120 @@ fn forum_scroll_reaches_the_last_post_after_seventy_thousand_lines() {
     for _ in 0..70_100 {
         state.handle_key(KeyCode::Down);
     }
-    let screen = checkpoint(&state, 72, "forum-large-thread-last-post");
+    let screen = checkpoint(&state, 72, "forum-large-thread-last-post.svg");
     assert!(screen.contains("Final: Reached"), "{screen}");
+}
+
+#[test]
+fn forum_claims_show_the_holder_fence_and_deadline_at_two_terminal_widths() {
+    use vapor_proto::ViewNode;
+    let mut state = TuiState::new(
+        Default::default(),
+        GraphicsMode::UnicodeTruecolor,
+        String::new(),
+        String::new(),
+    );
+    state.handle_key(KeyCode::Char('3'));
+    let page: ViewNode = serde_json::from_value(serde_json::json!({
+        "kind": "section_list", "sections": [{
+            "id": "fenced_tasks", "title": "Active Fenced Claims", "items": [{
+                "id": "claim.fixture", "title": "Check the guide",
+                "subtitle": "pass-one · fence 7 · due 2026-12-11 10:11:12 UTC"
+            }]
+        }, {
+            "id": "expired_claims", "title": "Expired claims", "items": [{
+                "id": "claim.past", "title": "Review release notes",
+                "subtitle": "pass-two · fence 9 · due 2026-12-11 08:00:00 UTC"
+            }]
+        }]
+    }))
+    .unwrap();
+    state.set_forum_page(Some(page));
+    for (width, name) in [
+        (40, "forum-claim-deadline-compact.svg"),
+        (96, "forum-claim-deadline.svg"),
+    ] {
+        let screen = checkpoint(&state, width, name);
+        for text in [
+            "Check the guide",
+            "pass-one",
+            "fence 7",
+            "2026-12-11 10:11:12 UTC",
+            "Expired claims",
+            "pass-two",
+            "fence 9",
+            "2026-12-11 08:00:00 UTC",
+        ] {
+            assert!(screen.contains(text), "{width} columns, missing {text}");
+        }
+    }
+}
+
+#[test]
+fn page_through_all_forum_claim_details_then_return_to_the_selected_thread() {
+    use vapor_proto::ViewNode;
+    let mut state = TuiState::new(
+        Default::default(),
+        GraphicsMode::UnicodeTruecolor,
+        String::new(),
+        String::new(),
+    );
+    state.handle_key(KeyCode::Char('3'));
+    let claims: Vec<_> = (0..8)
+        .map(|i| {
+            serde_json::json!({
+                "id":format!("claim-{i}"), "title":format!("Check guide {i}"),
+                "subtitle":format!("owner-{i} · fence 7 · due 2026-12-11 10:11:12 UTC")
+            })
+        })
+        .collect();
+    let page: ViewNode = serde_json::from_value(serde_json::json!({"kind":"section_list","sections":[
+        {"id":"fenced_tasks","title":"Active Fenced Claims","items":claims},
+        {"id":"reported_claims","title":"Waiting for host confirmation","items":[
+            {"id":"reported-1","title":"From another host",
+             "subtitle":"unconfirmed-holder-with-a-long-unique-ending · fence 3 · due 2026-12-11 18:20:21 UTC"}]},
+        {"id":"threads","title":"Threads","items":[{"id":"t0","title":"Thread zero"},{"id":"t1","title":"Thread one"}]}
+    ]})).unwrap();
+    state.set_forum_page(Some(page.clone()));
+    state.handle_key(KeyCode::Down);
+    let selected = checkpoint(&state, 40, "forum-claim-selected.svg");
+    assert!(selected.contains("Thread one") && selected.contains("PgUp/PgDn read"));
+    state.handle_key(KeyCode::Home);
+    let reading = checkpoint(&state, 40, "forum-claim-read.svg");
+    assert!(
+        reading.contains("owner-0"),
+        "The first holder is not reachable"
+    );
+    assert!(reading.contains("Esc threads") && !reading.contains("Enter open"));
+    let mut pages = String::new();
+    for _ in 0..8 {
+        pages.push_str(&checkpoint(&state, 40, "forum-claim-pages.svg"));
+        state.handle_key(KeyCode::PageDown);
+    }
+    for i in 0..8 {
+        assert!(pages.contains(&format!("owner-{i}")));
+    }
+    assert!(pages.contains("ending"));
+    assert!(pages.contains("18:20:21 UTC"));
+    assert!(
+        state.handle_key(KeyCode::Enter).is_none(),
+        "Reading a claim must not open an unrelated thread"
+    );
+    state.handle_key(KeyCode::Esc);
+    assert!(!state.should_quit);
+    assert!(matches!(
+        state.handle_key(KeyCode::Enter),
+        Some(TuiAction::LoadForum)
+    ));
+    assert_eq!(state.forum_thread.as_deref(), Some("t1"));
+    assert!(matches!(
+        state.handle_key(KeyCode::Esc),
+        Some(TuiAction::LoadForum)
+    ));
+    assert!(state.forum_thread.is_none());
+    state.set_forum_page(Some(page));
+    let restored = checkpoint(&state, 40, "forum-claim-return.svg");
+    assert!(restored.contains("Thread one") && restored.contains("Enter open"));
 }
 
 #[test]
@@ -960,12 +2024,41 @@ fn inspect_two_workflow_links_in_a_forum_post_and_return_after_withdrawal() {
     assert_eq!(state.handle_key(KeyCode::Esc), None);
     assert_eq!(state.handle_key(KeyCode::Down), None);
     assert_eq!(state.handle_key(KeyCode::Enter), None);
+    let stale = checkpoint(&state, 72, "workflow-stale.svg");
+    assert!(stale.contains("This workflow revision or step is unavailable."));
     assert!(
-        checkpoint(&state, 72, "workflow-stale.svg")
-            .contains("This workflow revision or step is unavailable.")
+        stale.contains("Esc back") && !stale.contains("Enter"),
+        "{stale}"
     );
     state.set_forum_page(Some(thread("Withdrawn references".into())));
     assert!(checkpoint(&state, 42, "workflow-return.svg").contains("Withdrawn references"));
+}
+
+#[test]
+fn standalone_workflow_keeps_its_controls_reachable() {
+    use vapor_tui::workflow_view::{WorkflowPanel, catalog};
+    let workflow = catalog()
+        .iter()
+        .find(|w| w.slug == "review-a-change")
+        .unwrap();
+    let mut panel = WorkflowPanel::from_link(&workflow.link(3).unwrap()).unwrap();
+    let plain = support::surface(64, "workflow-step.svg", |f| panel.draw(f));
+    assert!(
+        plain.contains("Tab example") && plain.contains("q Close") && !plain.contains("scrub"),
+        "{plain}"
+    );
+    for key in [KeyCode::Tab, KeyCode::Tab, KeyCode::Right, KeyCode::Right] {
+        assert!(!panel.key(key));
+    }
+    let compact = support::surface(30, "workflow-example.svg", |f| panel.draw(f));
+    for label in ["Summarize", "skipped", "←→ scrub", "q Close"] {
+        assert!(compact.contains(label), "Missing {label} in {compact}");
+    }
+    assert_eq!(compact.matches(&workflow.title).count(), 1, "{compact}");
+    assert!(compact.contains("step completion"), "{compact}");
+    assert!(!panel.key(KeyCode::Up));
+    assert!(!panel.key(KeyCode::Esc));
+    assert!(panel.key(KeyCode::Char('q')));
 }
 
 // spec[verify forum.view.documents]
@@ -985,7 +2078,7 @@ fn forum_navigation_restarts_the_view_and_keeps_post_fragments_literal() {
     for _ in 0..130 {
         state.handle_key(KeyCode::Down);
     }
-    assert!(checkpoint(&state, 52, "forum-first-page").contains("] next"));
+    assert!(checkpoint(&state, 52, "forum-first-page.svg").contains("] next"));
     assert_eq!(state.handle_key(KeyCode::Char('[')), None);
     assert_eq!(
         state.handle_key(KeyCode::Char(']')),
@@ -996,7 +2089,7 @@ fn forum_navigation_restarts_the_view_and_keeps_post_fragments_literal() {
         "posts":[{"id":"large","author":"A","created_at_secs":1,"body":partial},
                  {"id":"last","author":"B","created_at_secs":2,"body":"line\n".repeat(55)}],"start":cursor});
     state.set_forum_page(Some(serde_json::from_value(second).unwrap()));
-    let rendered = checkpoint(&state, 52, "forum-next-page");
+    let rendered = checkpoint(&state, 52, "forum-next-page.svg");
     assert!(
         rendered.contains("vapor-view-v1") && rendered.contains("[ previous"),
         "{rendered}"

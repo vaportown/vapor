@@ -29,10 +29,19 @@ use vapor_proto::missions::DigestOutcome as Outcome;
 #[serde(deny_unknown_fields)]
 pub struct Digest {
     pub turn_summary: String,
+    pub chapter_title: String,
     pub chapter_summary: String,
+    pub finalized_chapter: Option<FinalizedChapter>,
     pub starts_chapter: bool,
     pub outcome: Outcome,
     pub asks: Vec<String>,
+}
+
+#[derive(Deserialize, Serialize, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct FinalizedChapter {
+    pub title: String,
+    pub summary: String,
 }
 
 fn line(s: &str, chars: usize, words: usize) -> bool {
@@ -44,11 +53,24 @@ fn line(s: &str, chars: usize, words: usize) -> bool {
         })
 }
 
+// spec[impl summary.chapter.title-pair]
+// spec[impl session.title.generated+2] spec[impl session.title.regenerated]
 impl Digest {
     fn valid(&self, input: &Input<'_>) -> bool {
         line(&self.turn_summary, 512, 40)
+            && line(&self.chapter_title, 96, 12)
+            && self.chapter_title.trim().to_lowercase() != self.turn_summary.trim().to_lowercase()
             && line(&self.chapter_summary, 2048, 120)
             && (input.turn != 1 || self.starts_chapter)
+            && match &self.finalized_chapter {
+                Some(finalized) => {
+                    input.turn > 1
+                        && self.starts_chapter
+                        && line(&finalized.title, 96, 12)
+                        && line(&finalized.summary, 2048, 120)
+                }
+                None => input.turn == 1 || !self.starts_chapter,
+            }
             && self.asks.len() <= 4
             && self.asks.iter().enumerate().all(|(i, ask)| {
                 line(ask, 512, 80) && input.response.contains(ask) && !self.asks[..i].contains(ask)
@@ -76,6 +98,8 @@ pub struct CacheCreation {
 pub struct Attempt {
     /// Usage may be present for a call that returned an invalid answer.
     pub usage: Option<Usage>,
+    /// A single matching API request, including server wait and input processing.
+    pub api_ms: Option<u64>,
     pub digest: Option<Digest>,
 }
 
@@ -117,7 +141,15 @@ fn parse(stdout: &[u8], model: &str, input: &Input<'_>) -> Attempt {
     } else {
         None
     };
-    Attempt { usage, digest }
+    let api_ms = usage
+        .as_ref()
+        .and_then(|_| envelope["duration_api_ms"].as_u64())
+        .filter(|time| *time > 0 && *time <= 86_400_000);
+    Attempt {
+        usage,
+        digest,
+        api_ms,
+    }
 }
 
 fn argv(model: &str, reserved_microfuel: u64) -> Vec<String> {
@@ -195,6 +227,54 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    // spec[verify session.title.generated+2] spec[verify session.title.not-redundant]
+    #[test]
+    fn a_boundary_requires_both_chapter_pairs_in_the_single_turn_response() {
+        let model = "claude-sonnet-4-6";
+        let source = Input {
+            turn: 2,
+            previous_chapter: "",
+            current_chapter: "Restored the preset and verified the first exercise.",
+            request: "Draft a release note.",
+            response: "The draft is ready for review.",
+        };
+        let valid = |value: &Value| {
+            let envelope = json!({"modelUsage":{(model):{}},"num_turns":1,"is_error":false,
+                "subtype":"success","result":value.to_string()});
+            parse(&serde_json::to_vec(&envelope).unwrap(), model, &source)
+                .digest
+                .is_some()
+        };
+        let mut answer = json!({
+            "turn_summary":"Drafted the release note.",
+            "chapter_title":"Release announcement",
+            "chapter_summary":"The release note awaits review.",
+            "starts_chapter":true, "outcome":"done", "asks":[],
+            "finalized_chapter":{"title":"Guide repair","summary":source.current_chapter}
+        });
+        assert!(valid(&answer));
+        for title in [
+            " ",
+            "long ".repeat(13).as_str(),
+            "🌘".repeat(97).as_str(),
+            "Drafted the release note.",
+            "Release\nannouncement",
+        ] {
+            let mut invalid = answer.clone();
+            invalid["chapter_title"] = json!(title);
+            assert!(!valid(&invalid));
+        }
+        let mut invalid = answer.clone();
+        invalid["finalized_chapter"]["title"] = json!(" ");
+        assert!(!valid(&invalid));
+        answer["starts_chapter"] = json!(false);
+        assert!(!valid(&answer));
+        answer["finalized_chapter"] = Value::Null;
+        assert!(valid(&answer));
+        answer["starts_chapter"] = json!(true);
+        assert!(!valid(&answer));
+    }
+
     #[test]
     fn unverified_answers_never_supply_a_digest_but_keep_the_usage_receipt() {
         let model = "claude-sonnet-4-6";
@@ -205,11 +285,17 @@ mod tests {
             request: "Check the guide.",
             response: "Which edition should I use?",
         };
-        let answer = json!({"turn_summary":"Asked which guide to check.","chapter_summary":"The guide check needs an edition.","starts_chapter":true,"outcome":"asked","asks":["Which edition should I use?"]});
+        let answer = json!({"turn_summary":"Asked which guide to check.","chapter_title":"Guide verification","chapter_summary":"The guide check needs an edition.","finalized_chapter":null,"starts_chapter":true,"outcome":"asked","asks":["Which edition should I use?"]});
         let mut envelope = json!({"modelUsage":{(model):{}},"num_turns":1,"is_error":false,"subtype":"success",
             "usage":{"input_tokens":120,"output_tokens":27,"cache_read_input_tokens":0,"cache_creation_input_tokens":0},"result":answer.to_string()});
         let read = |v: &Value| parse(&serde_json::to_vec(v).unwrap(), model, &source);
         assert_eq!(read(&envelope).digest.unwrap().outcome, Outcome::Asked);
+        assert!(read(&envelope).api_ms.is_none());
+        envelope["duration_api_ms"] = json!(500);
+        assert_eq!(read(&envelope).api_ms, Some(500));
+        envelope["num_turns"] = json!(2);
+        assert!(read(&envelope).api_ms.is_none());
+        envelope["num_turns"] = json!(1);
         let mut incorrect = answer.clone();
         incorrect["asks"] = json!(["What is the password?"]);
         envelope["result"] = json!(incorrect.to_string());

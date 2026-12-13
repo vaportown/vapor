@@ -4,6 +4,9 @@
 //! Shared daemon state, atomic JSON persistence, lease reaper, and reset-hook dispatch.
 
 pub(crate) mod archive;
+#[cfg(test)]
+mod codex_reset_tests;
+mod health;
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -120,7 +123,6 @@ pub(crate) const PROBE_REPLY_WAIT: Duration = Duration::from_secs(30);
 const MAX_LISTED_PROJECTS: usize = 25;
 #[cfg(test)]
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
-static TASK_ID_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 /// Runtime summary returned by `GET /v1/routing`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -326,9 +328,6 @@ struct NamingNote {
     last_auto_rename: Option<Instant>,
     /// A rename is already waiting for [`AUTO_RENAME_INTERVAL`] to pass.
     flush_scheduled: bool,
-    /// Monotonic counter bumped on every manual pin/unpin so a slow unpin plugin cannot
-    /// overwrite a pin or rename that arrived while it was running.
-    rename_epoch: u64,
     /// Most recent automatic evaluation, including a newer terminal-title signal.
     auto_generation: u64,
     art_generation: u64,
@@ -339,14 +338,14 @@ struct NamingNote {
 #[derive(Debug, Clone)]
 struct PendingNameRetry {
     timer: Arc<()>,
-    epoch: (u64, u64),
+    epoch: u64,
     reason: &'static str,
 }
 
 impl NamingNote {
     /// Return a new timer only if no existing timer can run this evaluation.
-    fn queue_retry(&mut self, epoch: (u64, u64), reason: &'static str) -> Option<Arc<()>> {
-        if (self.rename_epoch, self.auto_generation) != epoch {
+    fn queue_retry(&mut self, epoch: u64, reason: &'static str) -> Option<Arc<()>> {
+        if self.auto_generation != epoch {
             return None;
         }
         if let Some(pending) = &mut self.name_retry {
@@ -368,7 +367,7 @@ impl NamingNote {
         let pending = self
             .name_retry
             .take_if(|pending| Arc::ptr_eq(&pending.timer, timer))?;
-        (pending.epoch == (self.rename_epoch, self.auto_generation)).then_some(pending.reason)
+        (pending.epoch == self.auto_generation).then_some(pending.reason)
     }
 }
 
@@ -428,6 +427,7 @@ fn lifecycle_transitions(
 }
 
 struct RuntimeNotes {
+    health: health::Health,
     file_upload_slots: Arc<tokio::sync::Semaphore>,
     chapter_reads: crate::prompt_history::chapter_reads::ChapterReads,
     account_import_lock: Mutex<()>,
@@ -455,6 +455,8 @@ struct RuntimeNotes {
     seen: StdMutex<HashMap<String, SeenTask>>,
     /// The least time between two automatic renames of one task, in milliseconds.
     auto_rename_interval_ms: AtomicU64,
+    #[cfg(test)]
+    skip_auto_name: std::sync::atomic::AtomicBool,
     /// Serializes Rex pane relabelling so rapid renames always apply in order.
     relabel_lock: Mutex<()>,
     auto_claim_reset: std::sync::atomic::AtomicBool,
@@ -470,6 +472,7 @@ struct RuntimeNotes {
     reports: StdMutex<()>,
     /// The approval requests wrappers reported, for timelines.
     approvals: crate::approvals::ApprovalHistory,
+    approval_controls: crate::session_approval::Sessions,
     /// The forge landings read and the supervisor's wake.
     landing: crate::landing::LandingNotes,
     /// The usage pass `POST /v1/probe` starts or joins.
@@ -505,6 +508,7 @@ struct RecentRexSessions {
 impl Default for RuntimeNotes {
     fn default() -> Self {
         Self {
+            health: health::Health::default(),
             native_login: RwLock::default(),
             claude_logins: crate::claude_login::LoginNotes::default(),
             slot_switches: crate::slot_switch::SlotSwitchNotes::default(),
@@ -525,6 +529,8 @@ impl Default for RuntimeNotes {
             naming: StdMutex::default(),
             seen: StdMutex::default(),
             auto_rename_interval_ms: AtomicU64::new(AUTO_RENAME_INTERVAL.as_millis() as u64),
+            #[cfg(test)]
+            skip_auto_name: false.into(),
             relabel_lock: Mutex::new(()),
             auto_claim_reset: crate::auto_claim::enabled(
                 std::env::var("VAPOR_AUTO_CLAIM_RESET").ok().as_deref(),
@@ -541,6 +547,7 @@ impl Default for RuntimeNotes {
             notifications: crate::notifications_v2::NotificationNotes::default(),
             reports: StdMutex::default(),
             approvals: crate::approvals::ApprovalHistory::default(),
+            approval_controls: crate::session_approval::Sessions::default(),
             landing: crate::landing::LandingNotes::default(),
             usage_pass: crate::shared_pass::SharedPass::default(),
             rex_sessions: Mutex::default(),
@@ -557,7 +564,7 @@ impl Default for RuntimeNotes {
 #[derive(Serialize, Deserialize)]
 struct NameTaskPluginRequest<'a> {
     action: Cow<'a, str>,
-    /// Why a name is asked for now: created, terminal_title, idle or unpinned.
+    /// A session starts, reports a terminal title, or finishes a turn.
     reason: Cow<'a, str>,
     task: Cow<'a, TaskRecord>,
     signals: Cow<'a, NameSignals>,
@@ -580,6 +587,14 @@ fn base_title(task: &TaskRecord) -> String {
 /// retrying it without appending a log row or changing the accepted decision.
 #[derive(Debug)]
 pub(crate) struct ApprovalReplay;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MeterUpdate {
+    Enrollment,
+    Readiness,
+    Probe,
+    Reset,
+}
 
 struct DaemonStateInner {
     plugins: Arc<PluginRegistry>,
@@ -1507,7 +1522,6 @@ impl DaemonState {
         // Ask on creation and turn completion. Restoration and remote updates never schedule
         // model work for another host's session.
         if transitions.iter().any(|t| matches!(*t, "created" | "idle"))
-            && !task.title_pinned
             && task.host_id.as_ref().is_none_or(|id| id == self.host_id())
             && (!task.prompt.trim().is_empty()
                 || self
@@ -1580,13 +1594,17 @@ impl DaemonState {
             }
             Err(_) => false,
         };
-        if changed && !task.title_pinned {
+        if changed {
             self.schedule_auto_name(task.id, "terminal_title", Duration::ZERO);
         }
     }
 
     /// Names `task_id` automatically after `delay`, off the caller's path.
     fn schedule_auto_name(&self, task_id: String, reason: &'static str, delay: Duration) {
+        #[cfg(test)]
+        if self.inner.runtime.skip_auto_name.load(Ordering::Relaxed) {
+            return;
+        }
         if tokio::runtime::Handle::try_current().is_err() {
             return;
         }
@@ -1638,10 +1656,7 @@ impl DaemonState {
         } else {
             None
         };
-        let mut answer = self.name_from_helpers(&request, context).await?;
-        if reason == "unpinned" && answer.title.is_none() {
-            answer.title = Some(base_title(&request.task));
-        }
+        let answer = self.name_from_helpers(&request, context).await?;
         if self.connections_on() {
             let data = self
                 .checked_name_data(serde_json::to_value(answer)?)
@@ -1667,6 +1682,20 @@ impl DaemonState {
         let task = request.task.as_ref();
         let signals = request.signals.as_ref();
         let reason = request.reason.as_ref();
+        let normalized = task.title.is_empty() || task.title == base_title(task);
+        let native = signals
+            .terminal_title
+            .as_deref()
+            .and_then(|title| vapor_core::clean_terminal_title(title, &signals.cwd));
+        // Idle events and empty terminal reports must not replace a more specific
+        // topic with the opening request.
+        let fallback = || {
+            if normalized {
+                builtin_session_name(signals)
+            } else {
+                native.clone()
+            }
+        };
         // Preserve the checked field order in the actual hook input.
         let payload = match &checked_context {
             Some(context) => serde_json::to_string(context),
@@ -1750,10 +1779,8 @@ impl DaemonState {
             if let Ok(mut answer) = result {
                 if answer.use_local_title
                     && !signals.prompt.trim().is_empty()
-                    && builtin_session_name(signals).is_none()
-                    && (reason == "unpinned"
-                        || task.title.is_empty()
-                        || task.title == base_title(task))
+                    && native.is_none()
+                    && normalized
                 {
                     let socket = self.effective_home_dir().join(".local/state/vapor/ml.sock");
                     if let Some(raw) =
@@ -1768,23 +1795,17 @@ impl DaemonState {
                         }
                     }
                 }
-                answer.title = answer.title.or_else(|| builtin_session_name(signals));
+                answer.title = answer.title.or_else(fallback);
                 return Ok(answer);
             }
         }
         Ok(NameTaskOutput {
-            title: builtin_session_name(signals),
+            title: fallback(),
             ..Default::default()
         })
     }
 
-    fn defer_auto_name(
-        &self,
-        task_id: &str,
-        reason: &'static str,
-        epoch: (u64, u64),
-        delay: Duration,
-    ) {
+    fn defer_auto_name(&self, task_id: &str, reason: &'static str, epoch: u64, delay: Duration) {
         let timer = {
             let mut notes = self
                 .inner
@@ -1812,9 +1833,7 @@ impl DaemonState {
         });
     }
 
-    /// Renames a task to follow its work, unless a person pinned its name. At most one
-    /// automatic rename per task every [`AUTO_RENAME_INTERVAL`]; a change that comes sooner
-    /// is applied when the interval is up.
+    /// Apply the newest automatic name once per [`AUTO_RENAME_INTERVAL`].
     async fn auto_name_task(
         &self,
         task_id: &str,
@@ -1835,9 +1854,6 @@ impl DaemonState {
                 };
                 reason = latest_reason;
             }
-            if task.title_pinned {
-                return;
-            }
             if retry.is_none()
                 && let Some(last) = note.last_auto_rename
             {
@@ -1857,7 +1873,7 @@ impl DaemonState {
                 }
             }
             note.auto_generation = note.auto_generation.wrapping_add(1);
-            (note.rename_epoch, note.auto_generation)
+            note.auto_generation
         };
         let answer = match self.propose_task_name(&task, reason).await {
             Ok(answer) => answer,
@@ -1881,10 +1897,7 @@ impl DaemonState {
             let Some(note) = notes.get_mut(task_id) else {
                 return;
             };
-            if current.title_pinned
-                || (note.rename_epoch, note.auto_generation) != epoch
-                || current.title != task.title
-            {
+            if note.auto_generation != epoch || current.title != task.title {
                 return;
             }
             let changed_title = answer
@@ -2059,81 +2072,6 @@ impl DaemonState {
             }
         })
         .await;
-    }
-
-    /// Pins `title` as the task's name, or with `None` (or a blank title) unpins it and
-    /// returns the task to its automatic name. `Ok(None)` when there is no such task.
-    pub async fn rename_task(
-        &self,
-        id: &str,
-        title: Option<&str>,
-    ) -> io::Result<Option<TaskRecord>> {
-        let Some(task) = self.get_task(id) else {
-            return Ok(None);
-        };
-        let epoch = {
-            let mut notes = self
-                .inner
-                .runtime
-                .naming
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let note = notes.entry(id.to_string()).or_default();
-            note.rename_epoch = note.rename_epoch.wrapping_add(1);
-            note.rename_epoch
-        };
-        let pinned = match title {
-            Some(text) if self.connections_on() => self.checked_tidy_name(text.to_owned()).await?,
-            _ => title.and_then(tidy_title),
-        };
-        let answer = match &pinned {
-            Some(title) => NameTaskOutput {
-                title: Some(title.clone()),
-                ..Default::default()
-            },
-            None => {
-                let mut unpinned = task.clone();
-                unpinned.title_pinned = false;
-                self.propose_task_name(&unpinned, "unpinned").await?
-            }
-        };
-        let renamed = {
-            let mut store = self
-                .inner
-                .tasks
-                .write()
-                .map_err(|_| io::Error::other("task store lock poisoned"))?;
-            let Some(mut current) = store.get(id) else {
-                return Ok(None);
-            };
-            let latest_epoch = self
-                .inner
-                .runtime
-                .naming
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(id)
-                .map(|n| n.rename_epoch);
-            if latest_epoch != Some(epoch) {
-                return Ok(Some(current));
-            }
-            if let Some(title) = answer.title {
-                current.title = title;
-            }
-            current.facets.extend(answer.facets);
-            current.title_pinned = pinned.is_some();
-            current.updated_at_secs = Self::now_secs();
-            store.upsert(current.clone());
-            current
-        };
-        self.before_session_publish(&renamed.id);
-        // The rename was written. If the record was removed since, only the publish and
-        // the follow-up work are skipped; the caller still gets the record as written.
-        if self.publish_if_present(renamed.clone()) {
-            let needs_art = !renamed.facets.contains_key("session-art");
-            self.after_rename(renamed.clone(), needs_art, true).await;
-        }
-        Ok(Some(renamed))
     }
 
     /// Marks the panes of finished dispatched tasks in `(session_id, base_window)` as free to
@@ -2352,7 +2290,7 @@ impl DaemonState {
             project: req.project,
             host_id: req.host_id,
             cwd: req.cwd,
-            provider: None,
+            provider: req.provider,
         };
         let response = self
             .dispatch_checked(dispatch, None, None, None, Some(route))
@@ -2440,6 +2378,39 @@ impl DaemonState {
         forum: Option<&vapor_proto::ForumDispatchRequest>,
         route: Option<RoutedLaunch>,
     ) -> Result<DispatchResponse, DispatchError> {
+        let start = !matches!(
+            route
+                .as_ref()
+                .and_then(|r| r.receipt.as_ref())
+                .map(|(_, action)| action),
+            Some(vapor_proto::dispatch::ReceiptAction::Check)
+        );
+        let mut observe = self
+            .inner
+            .runtime
+            .health
+            .dispatch(mission.map(|(run, _, _)| run.mission_id.as_str()), start)
+            .await;
+        let result = self
+            .dispatch_observed(req, mission, keyed, forum, route, &mut observe)
+            .await;
+        observe.returned(result.as_ref().err()).await;
+        result
+    }
+
+    async fn dispatch_observed(
+        &self,
+        req: DispatchRequest,
+        mission: Option<(
+            &vapor_proto::missions::MissionRun,
+            vapor_proto::missions::WorkClass,
+            Option<&crate::scoped_settings::Snapshot>,
+        )>,
+        keyed: Option<&Keyed>,
+        forum: Option<&vapor_proto::ForumDispatchRequest>,
+        route: Option<RoutedLaunch>,
+        observe: &mut health::Dispatch<'_>,
+    ) -> Result<DispatchResponse, DispatchError> {
         if req
             .host_id
             .as_ref()
@@ -2476,9 +2447,17 @@ impl DaemonState {
                     return Err(DispatchError::BadRequest(DISPATCH_KEY_CONFLICT.into()));
                 }
                 DispatchLookup::Confirmed(task) if task.prompt == req.prompt => {
+                    observe.replay();
                     return Ok(DispatchResponse { task: *task });
                 }
-                _ => return Err(DispatchError::Failed("No confirmed launch receipt.".into())),
+                DispatchLookup::Unconfirmed
+                | DispatchLookup::Confirmed(_)
+                | DispatchLookup::Missing => {
+                    // A retry of a reservation is not a second launch.
+                    // A missing receipt can reach here only on a lookup.
+                    observe.replay();
+                    return Err(DispatchError::Failed("No confirmed launch receipt.".into()));
+                }
             }
         }
         let validated_cwd = match req.cwd.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -2736,10 +2715,7 @@ impl DaemonState {
         let task_id = match (mission, keyed) {
             (Some((run, _, _)), _) => run.id.clone(),
             (None, Some(keyed)) => keyed.id.clone(),
-            (None, None) => {
-                let seq = TASK_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
-                format!("task-{now}-{seq}")
-            }
+            (None, None) => self.new_session_record_id("task", now)?,
         };
         let mut facets = keyed.map(|k| k.facets.clone()).unwrap_or_default();
         if mission.is_none() && keyed.is_none() && forum.is_none() {
@@ -2833,7 +2809,6 @@ impl DaemonState {
             model: None,
             attention: None,
             origin: TaskOrigin::Dispatch,
-            title_pinned: false,
             facets,
         };
 
@@ -2888,6 +2863,7 @@ impl DaemonState {
                 .map_err(|_| DispatchError::Failed("task store lock poisoned".into()))?
                 .refresh_synced(&task_id, Some(initial_record.clone()));
         }
+        observe.spawning(&task_id);
         let plan_for_spawn = plan.clone();
         let task_id_for_spawn = task_id.clone();
         let native_resume = initial_record.resumes_native_conversation();
@@ -2916,6 +2892,7 @@ impl DaemonState {
                 Ok(spawned)
             }
         });
+        observe.rex_reply(&spawn_result, &plan, needs_claim);
         match spawn_result {
             Ok(spawned) => {
                 if let Some((run, _, _)) = mission
@@ -3064,6 +3041,20 @@ impl DaemonState {
         self.inner.tasks.read().ok().and_then(|store| store.get(id))
     }
 
+    fn new_session_record_id(&self, base: &str, now: u64) -> Result<String, DispatchError> {
+        // The first dispatch on two hosts or across a restart can share a
+        // second. Keep the decimal wire shape without a process-local counter.
+        let mut bytes = [0; 8];
+        vapor_os::secrets::fill_random(&mut bytes)
+            .map_err(|error| DispatchError::Failed(error.to_string()))?;
+        let tasks = self
+            .inner
+            .tasks
+            .read()
+            .map_err(|_| DispatchError::Failed("task store lock poisoned".into()))?;
+        Ok(tasks.available_id(&format!("{base}-{now}"), u64::from_le_bytes(bytes)))
+    }
+
     /// Records an ordinary local dispatch whose wrapper exited before attaching.
     pub async fn task_launch_failed(&self, id: String) -> io::Result<()> {
         let state = self.clone();
@@ -3098,8 +3089,20 @@ impl DaemonState {
                     .map(str::to_owned);
                 // A failed adoption may have taken its staged copy back. A retry
                 // must discover the native source again instead of this record.
+                // A rejected launch never took over the original session.
+                // Leave one retry target, even after a host restart.
+                let parent = resume["from"].as_str().filter(|from| {
+                    task.resumes_native_conversation()
+                        && !task.has_launch_evidence()
+                        && tasks.get(from).is_some_and(|lost| {
+                            lost.resumable_conversation().is_some()
+                                && lost.resumable_conversation() == resume["id"].as_str()
+                        })
+                });
                 let retry = if let Some(native) = native {
                     native
+                } else if let Some(parent) = parent {
+                    parent.to_owned()
                 } else {
                     task.facets.insert(
                         vapor_proto::LOST_FACET.to_owned(),
@@ -3115,6 +3118,7 @@ impl DaemonState {
             db.upsert_task(&task).map_err(io::Error::other)?;
             tasks.refresh_synced(&id, Some(task.clone()));
             drop(tasks);
+            state.inner.runtime.health.failed(&id);
             state.publish_if_present(task);
             Ok(())
         })
@@ -3147,9 +3151,10 @@ impl DaemonState {
                 .tasks
                 .write()
                 .map_err(|_| io::Error::other("task store lock poisoned"))?;
-            if (req.host_id.as_ref() != Some(state.host_id())
-                || req.pid == 0
-                || !vapor_proto::dispatch::usable_launch_id(&req.session_id.0))
+            let local_wrapper = req.host_id.as_ref() == Some(state.host_id())
+                && req.pid != 0
+                && vapor_proto::dispatch::usable_launch_id(&req.session_id.0);
+            if !local_wrapper
                 && db
                     .requires_local_attachment(&id)
                     .map_err(io::Error::other)?
@@ -3159,7 +3164,14 @@ impl DaemonState {
             if req.host_id.as_ref().is_none_or(|h| h == state.host_id()) {
                 store.allow_pane_registration(req.rex_block.as_deref(), Some(&id))?;
             }
-            Ok(store.attach(&id, &req, Some(state.host_id()), active_tier, now))
+            let attached = store.attach(&id, &req, Some(state.host_id()), active_tier, now);
+            drop(store);
+            // Older launches allow remote registration. It does not prove a
+            // local wrapper started on this host.
+            if local_wrapper && let Some(task) = &attached {
+                state.inner.runtime.health.attached(task);
+            }
+            Ok(attached)
         })
         .await
         .map_err(io::Error::other)??;
@@ -3300,6 +3312,10 @@ impl DaemonState {
     /// An `id` that names no session but is a Claude conversation id opens that
     /// conversation instead ([`Self::resume_conversation`]).
     pub async fn resume_task(&self, id: &str) -> Result<Option<TaskRecord>, DispatchError> {
+        // Both the conversation ID and a lost session ID can name one launch.
+        // Keep the lookup, any transcript staging, Rex call, and settlement
+        // together so another caller cannot retire a launch in progress.
+        let _resume = self.inner.runtime.conversation_resume_lock.lock().await;
         match self.get_task(id) {
             Some(lost) => self.resume_lost(lost).await.map(Some),
             None if vapor_proto::is_conversation_id(id) => self.resume_conversation(id).await,
@@ -3307,20 +3323,44 @@ impl DaemonState {
         }
     }
 
-    async fn resume_lost(&self, lost: TaskRecord) -> Result<TaskRecord, DispatchError> {
+    async fn resume_lost(&self, mut lost: TaskRecord) -> Result<TaskRecord, DispatchError> {
         if lost.host_id.as_ref().is_some_and(|h| h != self.host_id()) {
             return Err(DispatchError::BadRequest(
                 "resume this session on its owning host".into(),
             ));
         }
-        let base = lost.id.split("-resume-").next().unwrap_or(&lost.id);
-        let new_id = format!("{base}-resume-{}", lost.updated_at_secs);
-        if let Some(resumed) = self.get_task(&new_id) {
-            return self.settle_resumed(&lost, resumed).await;
-        }
-        // Settling the lost record moves its last change, so a request after that second
-        // derives another id from it: find the session by the record it resumes.
-        if let Some(resumed) = self.session_resumed_from(&lost.id) {
+        // Follow replacements that never reached Claude. A pane can exit
+        // between Rex acknowledging it and the wrapper registering.
+        let mut replacements = self.resume_successors();
+        let first = lost.id.clone();
+        while let Some(resumed) = replacements.remove(&lost.id) {
+            if resumed.id == first {
+                return Err(DispatchError::Failed(
+                    "The saved session links form a cycle.".into(),
+                ));
+            }
+            // Only a wrapper which registers first can be fenced out after
+            // Rex reports a missing pane. An older attempt may yet attach.
+            if resumed.resumes_native_conversation() && resumed.session_id.is_none() {
+                if resumed.state == TaskState::Launching {
+                    if let Some(found) = self.reconcile_native_resume(&resumed).await? {
+                        return self.settle_resumed(&lost, found).await;
+                    }
+                    if let Some(failed) = self
+                        .get_task(&resumed.id)
+                        .filter(|t| t.resumable_conversation().is_some())
+                    {
+                        lost = failed;
+                    }
+                    break;
+                }
+                if resumed.resumable_conversation().is_some()
+                    || replacements.contains_key(&resumed.id)
+                {
+                    lost = resumed;
+                    continue;
+                }
+            }
             return self.settle_resumed(&lost, resumed).await;
         }
         let (Some(conversation), Some(account)) =
@@ -3334,11 +3374,20 @@ impl DaemonState {
                     .into(),
             ));
         };
+        let base = lost.id.split("-resume-").next().unwrap_or(&lost.id);
+        // A failed resume can have the same timestamp as its parent.
+        let new_id = self
+            .inner
+            .tasks
+            .read()
+            .map_err(|_| DispatchError::Failed("task store lock poisoned".into()))?
+            .available_id(&format!("{base}-resume"), lost.updated_at_secs);
         let native = serde_json::json!({
             "provider": ProviderKind::Claude, "id": conversation, "account_id": account,
         });
         let resume = serde_json::json!({
             "from": lost.id, "id": conversation, "account_id": account,
+            "register_before_start": true,
         });
         let record: RecordKeyed = {
             let (state, cwd) = (self.clone(), lost.cwd.clone());
@@ -3353,10 +3402,7 @@ impl DaemonState {
                     ));
                 }
                 let db = state.vapor_store().map_err(|e| e.to_string())?;
-                if db.get_task(&task.id)?.is_some() {
-                    return Ok(false);
-                }
-                db.upsert_task(task)?;
+                db.create_local_session_task(&state.host_id().0, task)?;
                 Ok(true)
             })
         };
@@ -3381,11 +3427,25 @@ impl DaemonState {
         };
         let resumed = match self.dispatch_keyed(request, None, Some(&keyed)).await {
             Ok(response) => response.task,
-            // Another request opened it first.
-            Err(err) => match self.get_task(&new_id) {
-                Some(resumed) if resumed.facets.contains_key(vapor_proto::RESUME_FACET) => resumed,
-                _ => return Err(err),
-            },
+            Err(err) => {
+                let Some(attempt) = self
+                    .get_task(&new_id)
+                    .filter(|t| self.resumes_record(t, &lost.id))
+                else {
+                    return Err(err);
+                };
+                // The wrapper can register before Rex loses the reply.
+                if !attempt.has_launch_evidence() {
+                    if matches!(&err, DispatchError::Failed(reason) if !crate::rex_client::rex_no_answer_error(reason))
+                    {
+                        self.task_launch_failed(new_id)
+                            .await
+                            .map_err(|e| DispatchError::Failed(e.to_string()))?;
+                    }
+                    return Err(err);
+                }
+                attempt
+            }
         };
         self.settle_resumed(&lost, resumed).await
     }
@@ -3482,12 +3542,21 @@ impl DaemonState {
     /// session, and one running it already is the answer, so asking again, or twice at
     /// once, opens one session.
     async fn resume_conversation(&self, id: &str) -> Result<Option<TaskRecord>, DispatchError> {
-        // Staging a transcript can change which copy discovery sees as newest. Keep
-        // the lookup, staging, and dispatch under one guard so a second request
-        // finds the session the first opened instead of adopting the staged copy.
-        let _resume = self.inner.runtime.conversation_resume_lock.lock().await;
         let tasks = self.list_tasks();
         if let Some(open) = tasks.iter().find(|t| runs_conversation(t, id)) {
+            if let Some(lost) = open
+                .facets
+                .get(vapor_proto::RESUME_FACET)
+                .and_then(|r| r["from"].as_str())
+                .and_then(|from| self.get_task(from))
+                .filter(|lost| {
+                    self.resumes_record(open, &lost.id)
+                        && (lost.resumable_conversation() == Some(id)
+                            || lost.state == TaskState::Exited)
+                })
+            {
+                return self.resume_lost(lost).await.map(Some);
+            }
             if open.state == TaskState::Launching && open.session_id.is_none() {
                 if open.resumes_native_conversation() {
                     if let Some(reconciled) = self.reconcile_native_resume(open).await? {
@@ -3537,8 +3606,7 @@ impl DaemonState {
             .get_task(&new_id)
             .is_some_and(|t| !runs_conversation(&t, id))
         {
-            let suffix = TASK_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
-            new_id = format!("{new_id}-{now}-{suffix}");
+            new_id = self.new_session_record_id(&new_id, now)?;
         }
         let native = serde_json::json!({
             "provider": ProviderKind::Claude, "id": id, "account_id": found.account.0,
@@ -3619,15 +3687,32 @@ impl DaemonState {
         adopted
     }
 
-    /// The session opened to resume the conversation of the record `lost_id`, if any.
-    fn session_resumed_from(&self, lost_id: &str) -> Option<TaskRecord> {
-        self.list_tasks().into_iter().find(|task| {
-            task.facets
+    /// Index the newest local successor once, even when several wrappers failed.
+    fn resume_successors(&self) -> HashMap<String, TaskRecord> {
+        let mut successors = HashMap::new();
+        for task in self.list_tasks() {
+            if let Some(from) = task
+                .facets
+                .get(vapor_proto::RESUME_FACET)
+                .and_then(|f| f["from"].as_str())
+                && self.resumes_record(&task, from)
+                && (task.state != TaskState::Failed || task.has_launch_evidence())
+            {
+                successors.entry(from.to_owned()).or_insert(task);
+            }
+        }
+        successors
+    }
+
+    fn resumes_record(&self, task: &TaskRecord, lost_id: &str) -> bool {
+        task.id != lost_id
+            && task.host_id.as_ref() == Some(self.host_id())
+            && task
+                .facets
                 .get(vapor_proto::RESUME_FACET)
                 .and_then(|resume| resume.get("from"))
                 .and_then(|from| from.as_str())
                 == Some(lost_id)
-        })
     }
 
     /// Lists `lost` as taken over by `resumed`, and returns `resumed`.
@@ -3636,6 +3721,11 @@ impl DaemonState {
         lost: &TaskRecord,
         resumed: TaskRecord,
     ) -> Result<TaskRecord, DispatchError> {
+        if !resumed.has_launch_evidence() || !self.resumes_record(&resumed, &lost.id) {
+            return Err(DispatchError::Failed(
+                "Rex did not confirm a resumed session".into(),
+            ));
+        }
         let note = format!("Resumed as {}", resumed.id);
         let closed = self
             .inner
@@ -4134,8 +4224,8 @@ impl DaemonState {
 
     /// Inserts or updates an account, persists state, and broadcasts `PoolEvent::AccountUpdated`.
     ///
-    /// If `earned_reset_available` is true on the account's usage snapshot, also triggers
-    /// `trigger_reset_hook` (broadcasting `PoolEvent::ResetEligible` and spawning the hook if set).
+    /// A current enrollment with a reset offer also emits `PoolEvent::ResetEligible`
+    /// and starts the configured reset hook.
     pub async fn upsert_account(&self, mut account: AccountRecord) -> io::Result<AccountRecord> {
         // Full account edits may contain a stale view; only the scoped facet endpoint owns
         // general facets, while daemon-validated exclusive-slot metadata stays on the record.
@@ -4145,7 +4235,7 @@ impl DaemonState {
             meta.apply_to_record(&mut account);
         }
         let account_id = account.id.clone();
-        let mut stored = {
+        let (mut stored, revision) = {
             let mut ledger = self.inner.ledger.write().await;
             // Preserve previously stored exclusive-slot metadata if the edit omitted it.
             if vapor_proto::ExclusiveSlotMeta::from_record(&account).is_none()
@@ -4155,24 +4245,23 @@ impl DaemonState {
                 meta.apply_to_record(&mut account);
             }
             ledger.upsert_account(account);
-            ledger
+            let stored = ledger
                 .get_account(&account_id)
                 .cloned()
-                .expect("account was just upserted")
+                .expect("account was just upserted");
+            let revision = ledger
+                .account_revision(&account_id)
+                .expect("enrolled harness");
+            (stored, revision)
         };
 
         self.persist().await?;
         self.populate_account_facets(&mut stored).await;
-        self.emit_event(PoolEvent::AccountUpdated(stored.clone()));
+        self.publish_meter(&stored, revision, MeterUpdate::Enrollment, |event| {
+            self.emit_event(event)
+        })
+        .await;
         self.mission_accounts_changed();
-
-        if stored
-            .usage
-            .as_ref()
-            .is_some_and(|u| u.earned_reset_available)
-        {
-            self.trigger_reset_hook(stored.id.clone(), stored.provider, None);
-        }
 
         Ok(stored)
     }
@@ -4484,6 +4573,21 @@ impl DaemonState {
         &self.inner.runtime.scoped
     }
 
+    /// Keep the live task identity fixed through a session-control handoff or settings
+    /// transaction. Reattachment uses the write side of this same lock.
+    pub(crate) fn with_approval_task<T>(
+        &self,
+        id: &str,
+        operation: impl FnOnce(&TaskRecord) -> T,
+    ) -> Option<T> {
+        let tasks = self.inner.tasks.read().ok()?;
+        Some(operation(tasks.by_id(id)?))
+    }
+
+    pub(crate) fn approval_controls(&self) -> &crate::session_approval::Sessions {
+        &self.inner.runtime.approval_controls
+    }
+
     pub(crate) fn runtime_connections(&self) -> &crate::connections::ConnectionNotes {
         &self.inner.runtime.connections
     }
@@ -4510,8 +4614,12 @@ impl DaemonState {
     }
 
     /// Records an automatic attempt unless one is already inside the cooldown.
-    pub(crate) async fn begin_auto_claim(&self, id: &AccountId, now: u64) -> bool {
+    pub(crate) async fn begin_auto_claim(&self, id: &AccountId, revision: u64, now: u64) -> bool {
         let mut claims = self.inner.runtime.auto_claims.lock().await;
+        let ledger = self.inner.ledger.read().await;
+        if ledger.account_revision(id) != Some(revision) {
+            return false;
+        }
         let cooldown = vapor_providers::codex_rpc::AUTO_CLAIM_COOLDOWN_SECS;
         if claims
             .get(id)
@@ -4597,6 +4705,72 @@ impl DaemonState {
             Joined::Finished => Ok(true),
             Joined::StillRunning => Ok(false),
             Joined::Failed(why) => Err(io::Error::other(why)),
+        }
+    }
+
+    async fn meter_current(
+        &self,
+        id: &AccountId,
+        revision: u64,
+        usage: &vapor_proto::UsageSnapshot,
+    ) -> bool {
+        let ledger = self.inner.ledger.read().await;
+        ledger.account_revision(id) == Some(revision)
+            && ledger.get_account(id).and_then(|row| row.usage.as_ref()) == Some(usage)
+    }
+
+    // spec[impl harness.identity.not-fungible]
+    // Persistence and Trail can yield after the meter is stored. Recheck after
+    // each callback and release the ledger before calling any subscriber.
+    async fn publish_meter(
+        &self,
+        captured: &AccountRecord,
+        revision: u64,
+        source: MeterUpdate,
+        mut emit: impl FnMut(PoolEvent),
+    ) {
+        let stored = {
+            let ledger = self.inner.ledger.read().await;
+            if ledger.account_revision(&captured.id) != Some(revision) {
+                return;
+            }
+            let row = ledger.get_account(&captured.id).expect("enrolled harness");
+            // A reset replaces the captured meter. A probe offers its own sample only.
+            if source != MeterUpdate::Reset && row.usage != captured.usage {
+                return;
+            }
+            let mut row = row.clone();
+            if source == MeterUpdate::Enrollment {
+                // Scoped facets come from the store after persistence. Keep current lease counts.
+                row.facets.clone_from(&captured.facets);
+            }
+            row
+        };
+        emit(PoolEvent::AccountUpdated(stored.clone()));
+        if source == MeterUpdate::Readiness {
+            return;
+        }
+        let Some(usage) = stored.usage else { return };
+        if source != MeterUpdate::Enrollment {
+            if !self.meter_current(&stored.id, revision, &usage).await {
+                return;
+            }
+            emit(PoolEvent::UsageObserved {
+                account_id: stored.id.clone(),
+                provider: stored.provider,
+                usage: usage.clone(),
+            });
+        }
+        if matches!(source, MeterUpdate::Probe | MeterUpdate::Enrollment)
+            && usage.earned_reset_available
+            && self.meter_current(&stored.id, revision, &usage).await
+        {
+            emit(PoolEvent::ResetEligible {
+                account_id: stored.id.clone(),
+                provider: stored.provider,
+                claim_url: None,
+            });
+            self.spawn_reset_hook(stored.id, stored.provider, None, Some((revision, usage)));
         }
     }
 
@@ -4711,9 +4885,6 @@ impl DaemonState {
                         .then(|| ledger.observe_account_readiness(&account.id, account.readiness))
                         .flatten();
                     let fresh = account.usage.is_some();
-                    if native {
-                        native_codex.push(account.id.clone());
-                    }
                     if let Some(usage) = account.usage {
                         updated = ledger.update_account_usage(&account.id, usage);
                     } else if clear {
@@ -4721,6 +4892,9 @@ impl DaemonState {
                     }
                     if let Some(row) = updated {
                         let version = ledger.account_revision(&row.id).expect("enrolled account");
+                        if native {
+                            native_codex.push((row.id.clone(), version));
+                        }
                         stored.push((row, identity, fresh, version));
                     }
                 }
@@ -4736,24 +4910,13 @@ impl DaemonState {
                 {
                     bindings.insert(stored.id.clone(), binding);
                 }
-                self.emit_event(PoolEvent::AccountUpdated(stored.clone()));
-                if !fresh {
-                    continue;
-                }
-                if let Some(usage) = stored.usage.clone() {
-                    self.emit_event(PoolEvent::UsageObserved {
-                        account_id: stored.id.clone(),
-                        provider: stored.provider,
-                        usage,
-                    });
-                }
-                if stored
-                    .usage
-                    .as_ref()
-                    .is_some_and(|u| u.earned_reset_available)
-                {
-                    self.trigger_reset_hook(stored.id.clone(), stored.provider, None);
-                }
+                let source = if fresh {
+                    MeterUpdate::Probe
+                } else {
+                    MeterUpdate::Readiness
+                };
+                self.publish_meter(&stored, revision, source, |event| self.emit_event(event))
+                    .await;
             }
             self.maybe_auto_switch_exclusive_slot(now).await;
         }
@@ -4900,28 +5063,46 @@ impl DaemonState {
         crate::trail::advise(&accounts, &bindings, self.host_id(), kind, now, fuel, model).await
     }
 
+    // spec[impl harness.identity.not-fungible]
+    async fn codex_claim_current(
+        &self,
+        id: &AccountId,
+        revision: u64,
+        requester: vapor_providers::codex_rpc::ClaimRequester,
+    ) -> bool {
+        let hostname = local_hostname();
+        let ledger = self.inner.ledger.read().await;
+        ledger.account_revision(id) == Some(revision)
+            && ledger.get_account(id).is_some_and(|row| {
+                row.provider == ProviderKind::Codex
+                    && vapor_providers::host_identity::local_enrollment(
+                        row,
+                        Some(self.host_id()),
+                        &hostname,
+                    )
+                    && (requester == vapor_providers::codex_rpc::ClaimRequester::Person
+                        || !vapor_core::ranking::operator_hold(&row.readiness))
+            })
+    }
+
     /// The native Codex claim, journaled beside the pool state. It starts no follow-up
     /// probe, so the probe pass can call it.
     pub(crate) async fn claim_codex_reset(
         &self,
         account: AccountRecord,
+        revision: u64,
         codex_bin: &str,
         requester: vapor_providers::codex_rpc::ClaimRequester,
     ) -> io::Result<ClaimResetResponse> {
-        if requester == vapor_providers::codex_rpc::ClaimRequester::Unattended
-            && self
-                .inner
-                .ledger
-                .read()
-                .await
-                .get_account(&account.id)
-                .is_none_or(|row| vapor_core::ranking::operator_hold(&row.readiness))
+        if !self
+            .codex_claim_current(&account.id, revision, requester)
+            .await
         {
             return Ok(ClaimResetResponse {
                 account_id: account.id,
                 provider: account.provider,
                 status: ClaimResetStatus::Unavailable,
-                reason: Some("The harness is held or has been removed".into()),
+                reason: Some("Check that the harness belongs to this host and is available, then refresh usage.".into()),
                 reason_code: None,
                 claim_url: None,
                 source: "pool".into(),
@@ -4978,40 +5159,64 @@ impl DaemonState {
         .await
         .map_err(io::Error::other)?;
 
+        self.finish_codex_reset(account, revision, outcome).await
+    }
+
+    async fn finish_codex_reset(
+        &self,
+        account: AccountRecord,
+        revision: u64,
+        outcome: Result<vapor_providers::codex_rpc::CodexClaimOutcome, String>,
+    ) -> io::Result<ClaimResetResponse> {
         match outcome {
             Ok(claim) => {
                 if claim.status == ClaimResetStatus::Restored {
-                    let stored = {
+                    // The provider has confirmed the original reset. Keep its journal entry,
+                    // but never let a replacement harness use that confirmation.
+                    let reason = "Codex confirmed the reset, but the harness changed. \
+                                  Refresh usage without claiming another reset.";
+                    let changed = || ClaimResetResponse {
+                        account_id: account.id.clone(),
+                        provider: account.provider,
+                        status: ClaimResetStatus::Unavailable,
+                        reason: Some(reason.into()),
+                        reason_code: None,
+                        claim_url: None,
+                        source: "native:codex".into(),
+                    };
+                    let committed = {
                         let mut ledger = self.inner.ledger.write().await;
+                        if ledger.account_revision(&account.id) != Some(revision) {
+                            return Ok(changed());
+                        }
                         let mut updated = ledger
                             .get_account(&account.id)
                             .cloned()
-                            .unwrap_or_else(|| account.clone());
+                            .expect("enrolled harness");
                         if let Some(usage) = claim.updated_usage {
                             updated.usage = Some(usage);
                         }
-                        // A timed hold, or a hold placed while the claim ran,
-                        // stays in force.
-                        let new_hold = vapor_core::ranking::operator_hold(&updated.readiness)
-                            && updated.readiness != account.readiness;
-                        if !new_hold && !vapor_core::ranking::timed_hold(&updated.readiness) {
+                        // Even a repeated hold advances the revision. Keep a timed hold
+                        // already present when the person requested the reset.
+                        if !vapor_core::ranking::timed_hold(&updated.readiness) {
                             updated.readiness = AccountReadiness::Ready;
                         }
                         ledger.upsert_account(updated);
+                        ledger.confirm_account_quota_reset(&account.id);
                         ledger
-                            .confirm_account_quota_reset(&account.id)
-                            .or_else(|| ledger.get_account(&account.id).cloned())
-                            .expect("account was just upserted")
+                            .account_revision(&account.id)
+                            .expect("enrolled harness")
                     };
 
                     self.persist().await?;
-                    self.emit_event(PoolEvent::AccountUpdated(stored.clone()));
-                    if let Some(usage) = stored.usage.clone() {
-                        self.emit_event(PoolEvent::UsageObserved {
-                            account_id: stored.id.clone(),
-                            provider: stored.provider,
-                            usage,
-                        });
+                    self.publish_meter(&account, committed, MeterUpdate::Reset, |event| {
+                        self.emit_event(event);
+                    })
+                    .await;
+                    if self.inner.ledger.read().await.account_revision(&account.id)
+                        != Some(committed)
+                    {
+                        return Ok(changed());
                     }
                 }
 
@@ -5052,7 +5257,7 @@ impl DaemonState {
             )
         };
 
-        let Some(account) = account else {
+        let (Some(account), Some(revision)) = (account, revision) else {
             let inferred_provider = if account_id.0.starts_with("codex:") {
                 ProviderKind::Codex
             } else if account_id.0.starts_with("antigravity:") {
@@ -5073,7 +5278,9 @@ impl DaemonState {
 
         if account.provider == ProviderKind::Codex {
             let bin = crate::probe::resolve_codex_bin();
-            return self.claim_codex_reset(account, &bin, requester).await;
+            return self
+                .claim_codex_reset(account, revision, &bin, requester)
+                .await;
         }
 
         let capability = format!("claim_reset:{}", account.provider.as_str());
@@ -5189,7 +5396,7 @@ impl DaemonState {
                     source: "native:claude-browser".into(),
                 });
             };
-            if self.inner.ledger.read().await.account_revision(account_id) != revision {
+            if self.inner.ledger.read().await.account_revision(account_id) != Some(revision) {
                 return Err(io::Error::new(
                     io::ErrorKind::WouldBlock,
                     "Account changed during reset verification",
@@ -5472,6 +5679,15 @@ impl DaemonState {
         .await
     }
 
+    /// Keep short-lived launch fixtures from starting a detached naming helper.
+    #[cfg(test)]
+    pub(crate) fn skip_auto_name_for_test(&self) {
+        self.inner
+            .runtime
+            .skip_auto_name
+            .store(true, Ordering::Relaxed);
+    }
+
     /// Shortens the pause between automatic renames, so tests need not wait for it.
     #[doc(hidden)]
     pub fn set_auto_rename_interval_for_test(&self, interval: Duration) {
@@ -5662,6 +5878,16 @@ impl DaemonState {
             claim_url: claim_url.clone(),
         });
 
+        self.spawn_reset_hook(account_id, provider, claim_url, None);
+    }
+
+    fn spawn_reset_hook(
+        &self,
+        account_id: AccountId,
+        provider: ProviderKind,
+        claim_url: Option<String>,
+        observed: Option<(u64, vapor_proto::UsageSnapshot)>,
+    ) {
         let Some(cmd) = self.inner.reset_hook.clone() else {
             return;
         };
@@ -5670,7 +5896,14 @@ impl DaemonState {
             return;
         }
 
+        let state = self.clone();
         spawn_background(async move {
+            if let Some((revision, usage)) = observed
+                && !state.meter_current(&account_id, revision, &usage).await
+            {
+                return;
+            }
+            drop(state);
             #[cfg(unix)]
             let mut command = {
                 let mut c = tokio::process::Command::new("sh");
@@ -5919,21 +6152,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_name_retry_coalesces_new_signals_and_cannot_outlive_a_pin_or_task() {
+    fn a_name_retry_coalesces_new_signals_and_cannot_outlive_a_newer_signal_or_task() {
         let mut note = NamingNote::default();
-        let timer = note.queue_retry((0, 0), "created").unwrap();
+        let timer = note.queue_retry(0, "created").unwrap();
         note.auto_generation = 1;
-        assert!(note.queue_retry((0, 1), "terminal_title").is_none());
+        assert!(note.queue_retry(1, "terminal_title").is_none());
         // A late failure from the first request must not replace the newer reason.
-        assert!(note.queue_retry((0, 0), "created").is_none());
+        assert!(note.queue_retry(0, "created").is_none());
         assert_eq!(note.take_retry(&timer), Some("terminal_title"));
 
-        let old = note.queue_retry((0, 1), "idle").unwrap();
-        note.rename_epoch = 1;
+        let old = note.queue_retry(1, "idle").unwrap();
+        note.auto_generation = 2;
         assert_eq!(note.take_retry(&old), None);
 
         let mut replacement = NamingNote::default();
-        let current = replacement.queue_retry((0, 0), "created").unwrap();
+        let current = replacement.queue_retry(0, "created").unwrap();
         assert_eq!(replacement.take_retry(&old), None);
         assert_eq!(replacement.take_retry(&current), Some("created"));
     }
@@ -6096,6 +6329,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_resume_cannot_be_its_own_successor_or_claim_an_unrelated_session() {
+        // spec[ref writing.send.once-per-request]
+        for occupied in ["self", "unrelated", "another-host"] {
+            let (state, base) = adopted("collision").await;
+            let mut lost = state.get_task(&base).unwrap();
+            lost.state = TaskState::Failed;
+            lost.updated_at_secs = 100;
+            let mut other = lost.clone();
+            other.id = format!("{base}-resume-100");
+            match occupied {
+                "self" => lost.id.clone_from(&other.id),
+                "unrelated" => {
+                    other.facets.insert(
+                        vapor_proto::RESUME_FACET.to_owned(),
+                        serde_json::json!({"from":"elsewhere"}),
+                    );
+                }
+                _ => {
+                    other.host_id = Some(HostId("another-host".into()));
+                    other.facets.insert(
+                        vapor_proto::RESUME_FACET.to_owned(),
+                        serde_json::json!({"from":base}),
+                    );
+                }
+            }
+            {
+                let mut store = state.inner.tasks.write().unwrap();
+                store.upsert(other);
+                store.upsert(lost.clone());
+            }
+            // There is no saved conversation to launch. An ID collision alone
+            // cannot authorize closing this record as successfully resumed.
+            assert!(
+                matches!(
+                    state.resume_task(&lost.id).await,
+                    Err(DispatchError::BadRequest(_))
+                ),
+                "{occupied}"
+            );
+            assert_eq!(state.get_task(&lost.id), Some(lost));
+        }
+    }
+
+    #[tokio::test]
     async fn asking_again_for_a_resumed_session_finds_it_after_the_second_has_passed() {
         let (state, id) = adopted("wrapper-lost").await;
         let mut lost = state.get_task(&id).unwrap();
@@ -6177,28 +6454,6 @@ mod tests {
         );
         assert_eq!(state.event_log().session_record("window-1"), None);
         assert_eq!(state.event_log().session_count(), 0);
-    }
-
-    // A rename is written, then the record is removed before the publish. The caller
-    // still gets the record as written; only the publish is skipped.
-    #[tokio::test]
-    async fn a_rename_whose_record_is_removed_before_its_publish_still_answers() {
-        let (state, record) = adopted("window-2").await;
-        let mut rx = state.subscribe();
-        remove_in_the_window(&state);
-        let renamed = state
-            .rename_task(&record, Some("a new name"))
-            .await
-            .unwrap()
-            .expect("the rename was written");
-        assert_eq!(renamed.title, "a new name");
-        let mut heard = Vec::new();
-        while let Ok(event) = rx.try_recv() {
-            if let PoolEvent::TaskUpdated(task) = event {
-                heard.push(task.id);
-            }
-        }
-        assert!(heard.is_empty(), "{heard:?}");
     }
 
     #[tokio::test]

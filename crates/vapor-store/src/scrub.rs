@@ -6,19 +6,57 @@
 
 use serde_json::Value;
 
+fn decimal(part: &str) -> bool {
+    !part.is_empty()
+        && (part == "0" || !part.starts_with('0'))
+        && part.len() <= 20
+        && part.bytes().all(|byte| byte.is_ascii_digit())
+        && part.parse::<u64>().is_ok()
+}
+
 /// Host-minted task identifiers end their fixed prefix in the generic bearer marker.
 pub(crate) fn is_host_task_id(value: &str) -> bool {
-    let decimal = |part: &str| {
-        !part.is_empty()
-            && (part == "0" || !part.starts_with('0'))
-            && part.len() <= 20
-            && part.bytes().all(|byte| byte.is_ascii_digit())
-            && part.parse::<u64>().is_ok()
-    };
     value
         .strip_prefix("task-")
         .and_then(|rest| rest.split_once('-'))
         .is_some_and(|(time, sequence)| decimal(time) && decimal(sequence))
+}
+
+/// Each resume keeps the original task ID and adds one decimal suffix after `-resume-`.
+fn task_base(id: &str) -> Option<&str> {
+    let base = match id.split_once("-resume-") {
+        Some((base, at)) if decimal(at) => base,
+        Some(_) => return None,
+        None => id,
+    };
+    is_host_task_id(base).then_some(base)
+}
+
+/// Preserve identity only in the typed positions of a matching task record.
+/// Older outbox rows can carry the exact scrubbed spelling of their primary key.
+/// After this step, the outbox calls `blank_task_envelope` on every send to
+/// clear the local title and pin without losing this identity.
+// spec[impl sync.compat.released-apps+2]
+pub(crate) fn scrub_task_envelope(pk: &str, envelope: &mut Value) {
+    let base = task_base(pk).filter(|_| {
+        envelope["id"]
+            .as_str()
+            .is_some_and(|id| id == pk || id == scrub_text_secrets(pk).0)
+    });
+    // A second resume can refer to the first one. Never guess a masked predecessor.
+    let from = base.filter(|&base| base != pk).and_then(|base| {
+        envelope["facets"][vapor_proto::RESUME_FACET]["from"]
+            .as_str()
+            .filter(|&from| from != pk && task_base(from) == Some(base))
+            .map(str::to_owned)
+    });
+    scrub_secrets(envelope);
+    if base.is_some() {
+        envelope["id"] = Value::String(pk.to_owned());
+    }
+    if let Some(from) = from {
+        envelope["facets"][vapor_proto::RESUME_FACET]["from"] = Value::String(from);
+    }
 }
 
 const REDACTED: &str = "[REDACTED]";
@@ -92,10 +130,10 @@ pub const UNSENT_TASK_TEXT: &[&str] = &["prompt", "cwd", "project", "headline", 
 
 /// Empties the prompt, folder, automatic title, project, headline, terminal session
 /// names, and attention message of a `core_tasks` envelope in place, leaving every key
-/// where it was: released decoders require them. A title a person pinned is kept. Apply
-/// it to what leaves the device, never to the local record.
+/// where released decoders expect it. A queued title from an older client gets
+/// the same neutral text. Apply this only to what leaves the device.
 // spec[impl sync.never.prompt]
-// spec[impl sync.compat.released-apps]
+// spec[impl sync.compat.released-apps+2]
 pub fn blank_task_envelope(envelope: &mut Value) {
     let Some(fields) = envelope.as_object_mut() else {
         return;
@@ -110,10 +148,9 @@ pub fn blank_task_envelope(envelope: &mut Value) {
             *value = Value::Null;
         }
     }
-    if fields.get("title_pinned") != Some(&Value::Bool(true))
-        && let Some(title) = fields.get_mut("title")
-    {
-        *title = Value::String(UNKNOWN_HOST_TITLE.to_owned());
+    if fields.contains_key("title") || fields.contains_key("title_pinned") {
+        fields.insert("title".into(), Value::String(UNKNOWN_HOST_TITLE.to_owned()));
+        fields.insert("title_pinned".into(), Value::Bool(false));
     }
     if let Some(message) = fields
         .get_mut("attention")

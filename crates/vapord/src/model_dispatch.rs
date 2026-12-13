@@ -18,8 +18,17 @@ use vapor_proto::{
     missions::WorkClass,
 };
 
-const NO_ELIGIBLE_MODEL: &str =
-    "No ready subscription on this host offers the selected model under your routing rules.";
+const PREFERENCES_UNREADABLE: &str =
+    "Vapor couldn't read the routing preferences. Run vapor routing show on this host.";
+const PROVIDER_CONFLICT: &str =
+    "This selection conflicts with the assigned provider. Choose a model for that provider.";
+const NO_READY_HARNESS: &str =
+    "No harness is ready for this selection on this host. Check Harnesses for limits or sign-in.";
+const MODELS_UNVERIFIED: &str =
+    "Vapor couldn't verify available models on this host. Check Harnesses and retry.";
+const NO_MATCHING_MODEL: &str =
+    "Vapor found no matching model on this host. Choose another model or check Harnesses.";
+const FRONTIER_LIMIT: &str = "Frontier limits block this selection. Check usage in Harnesses or pick a model under Standard.";
 const NO_CODEX: &str = "No Codex harness is ready on this host. Check Harnesses for limits or sign-in, or choose Auto to let Vapor pick a model.";
 const NO_CLAUDE: &str = "No Claude Code harness is ready on this host. Check Harnesses for limits or sign-in, or choose Auto to let Vapor pick a model.";
 const NO_ANTIGRAVITY: &str = "No Antigravity harness is ready on this host. Check Harnesses for limits or sign-in, or choose Auto to let Vapor pick a model.";
@@ -69,6 +78,7 @@ async fn dispatch(
                 host_id: Some(host_id),
                 route,
                 receipt: None,
+                provider: None,
             },
             Some(capture),
         ),
@@ -168,7 +178,9 @@ async fn dispatch(
     result.map(|response| Json(RoutedDispatchResponse { task:response.task, receipt })).map_err(|error| match error {
         DispatchError::BadRequest(detail) => {
             let message = match detail.as_str() {
-                NO_ELIGIBLE_MODEL | NO_CODEX | NO_CLAUDE | NO_ANTIGRAVITY => detail.as_str(),
+                PREFERENCES_UNREADABLE | PROVIDER_CONFLICT | NO_READY_HARNESS
+                | MODELS_UNVERIFIED | NO_MATCHING_MODEL | FRONTIER_LIMIT
+                | NO_CODEX | NO_CLAUDE | NO_ANTIGRAVITY => detail.as_str(),
                 crate::state::DISPATCH_KEY_CONFLICT => crate::state::DISPATCH_KEY_CONFLICT,
                 crate::state::REX_PREFLIGHT_FAILED => crate::state::REX_PREFLIGHT_FAILED,
                 crate::rex_client::MODEL_WRAPPER_UNAVAILABLE => crate::rex_client::MODEL_WRAPPER_UNAVAILABLE,
@@ -206,37 +218,44 @@ pub(crate) async fn admit(
         .filter(|a| crate::trail::local_ready(a, state.host_id(), now))
         .collect::<Vec<_>>();
     let policy = state.policy().clone();
-    let unavailable = || DispatchError::BadRequest(NO_ELIGIBLE_MODEL.into());
+    let refuse = |reason: &str| DispatchError::BadRequest(reason.into());
     crate::blocking::run(move || {
         let prefs = match prefs {
             Some(prefs) => prefs,
             None => vapor_providers::mission_routing::load_preferences(&home)
-                .map_err(|_| unavailable())?,
+                .map_err(|_| refuse(PREFERENCES_UNREADABLE))?,
         };
         let mut order = prefs.choice_order(class, choice);
-        // Explain a missing provider only for an explicit family. A catalog
-        // miss or a full frontier allowance does not mean the harness is down.
-        if let [family] = order.as_slice()
-            && choice != ModelChoice::Auto
-            && pinned_provider.is_none()
-            && !accounts.iter().any(|a| a.provider == family.provider())
-        {
-            let reason = match family.provider() {
-                ProviderKind::Codex => NO_CODEX,
-                ProviderKind::Claude => NO_CLAUDE,
-                ProviderKind::Antigravity => NO_ANTIGRAVITY,
-            };
-            return Err(DispatchError::BadRequest(reason.into()));
-        }
         order.retain(|family| pinned_provider.is_none_or(|p| family.provider() == p));
-        if order.is_empty() || accounts.is_empty() {
-            return Err(unavailable());
+        if order.is_empty() {
+            return Err(refuse(PROVIDER_CONFLICT));
+        }
+        if !accounts
+            .iter()
+            .any(|a| order.iter().any(|family| family.provider() == a.provider))
+        {
+            // Only an explicit family identifies one provider. Auto cannot override a pin.
+            let reason = match order.as_slice() {
+                [family] if choice != ModelChoice::Auto && pinned_provider.is_none() => {
+                    match family.provider() {
+                        ProviderKind::Codex => NO_CODEX,
+                        ProviderKind::Claude => NO_CLAUDE,
+                        ProviderKind::Antigravity => NO_ANTIGRAVITY,
+                    }
+                }
+                _ => NO_READY_HARNESS,
+            };
+            return Err(refuse(reason));
         }
         let fixed = MissionRoutingPreferences::fixed_order(order.clone());
         let routes = vapor_providers::mission_routing::resolve_for_admission(
             &home, &cwd, class, &accounts, &fixed,
         )
-        .map_err(|_| unavailable())?;
+        .map_err(|_| refuse(MODELS_UNVERIFIED))?;
+        // spec[ref routing.explain.output] Only confirmed offers reach the Frontier check.
+        if routes.is_empty() {
+            return Err(refuse(NO_MATCHING_MODEL));
+        }
         let route = routes
             .iter()
             .find(|r| {
@@ -245,7 +264,7 @@ pub(crate) async fn admit(
                         a.id == r.account_id && vapor_core::ranking::can_use_frontier(a, &policy)
                     })
             })
-            .ok_or_else(unavailable)?;
+            .ok_or_else(|| refuse(FRONTIER_LIMIT))?;
         Ok((order, route.provider))
     })
     .await

@@ -92,11 +92,26 @@ elif "--max-budget-usd" in args:
     assert args[args.index("--model")+1] == "claude-sonnet-4-6"
     assert "--no-session-persistence" in args and args[args.index("--max-turns")+1] == "1"
     material=json.loads(sys.stdin.read().splitlines()[-1])
-    assert material["request"] == "Review the sample." and material["response"] == "Checked the sample."
+    if material["turn"]==3:
+        assert material["request"]=="Draft the announcement." and material["response"]=="Drafted the news."
+        assert material["current_chapter"]=="The sample passed both checks."
+    else:
+        assert material["request"] == "Review the sample." and material["response"] == "Checked the sample."
     assert "SENSITIVE TOOL TEXT" not in str(material)
     with (home/"digest-operating-calls").open("a") as count: print(material["turn"],file=count)
+    until=time.monotonic()+20
+    while (home/"observe-first-preview").exists():
+        assert time.monotonic()<until
+        time.sleep(0.05)
     result={"turn_summary":"Checked the sample.","chapter_summary":"The sample passed verification.",
+        "chapter_title":"Sample verification","finalized_chapter":None,
         "starts_chapter":material["turn"]==1,"outcome":"done","asks":[]}
+    if material["turn"]==2:
+        result.update(chapter_title="Sample rerun",chapter_summary="The sample passed both checks.")
+    if material["turn"]==3:
+        result.update(starts_chapter=True,turn_summary="Drafted the news.",chapter_title="Release announcement",
+            chapter_summary="The announcement is ready for editing.",
+            finalized_chapter={"title":"Sample verified","summary":"The sample passed twice."})
     print(json.dumps({"type":"result","num_turns":1,"is_error":False,"subtype":"success","result":json.dumps(result),
         "modelUsage":{"claude-sonnet-4-6":{}},"usage":{"input_tokens":1000,"output_tokens":100,
         "cache_read_input_tokens":0,"cache_creation_input_tokens":0}}))

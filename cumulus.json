@@ -2,40 +2,235 @@
   "version": 1,
   "documents": [
     "AGENTS.md",
+    "README.md",
+    "STYLE.md",
     "crates/vapor/src/guide.md",
+    "crates/vapor/src/telemetry.rs",
+    "crates/vapor-providers/src/codex.rs",
+    "crates/vapor-telemetry/src/lib.rs",
     "docs/field-memory.md",
+    "docs/forge-coverage.md",
     "docs/landing.md",
-    "docs/mission-delivery.md"
+    "docs/mission-delivery.md",
+    "docs/unified-architecture.md"
   ],
   "claims": {
     "land.forges": {
+      "maxAgeDays": 365,
       "statement": "The CLI lists forge support for watching, merging, and recalling changes.",
       "sources": [
         {"path": "crates/vapor/src/land_cli.rs", "contains": "vapor land --forges"},
-        {"path": "crates/vapor-core/src/forge.rs"}
+        {"path": "crates/vapor-core/src/forge.rs", "range": {"start": "pub const FORGE_COVERAGE_MATRIX: &[ForgeCoverageRow] = &[", "end": "];"}}
       ],
       "targets": [
         {"path": "docs/landing.md", "quote": "Forge capabilities vary by host"},
-        {"path": "crates/vapor/src/guide.md", "quote": "lists merge and recall support per forge"}
+        {"path": "docs/forge-coverage.md", "quote": "across ten git forge families"},
+        {"path": "crates/vapor/src/guide.md", "quote": "lists merge and recall support per forge"},
+        {"path": "README.md", "quote": "Shepherds pull requests across 10 Git forge families", "context": "line"},
+        {"path": "README.md", "quote": "Watch CI checks across 10 Git forge families", "context": "line"},
+        {"path": "README.md", "quote": "patchsets across 10 Git forge families", "context": "line"},
+        {"path": "README.md", "quote": "Both commands support 10 Git forge families"}
       ],
       "terms": ["GitHub only", "on `github.com`"],
-      "review": "Compare vapor land --forges with the limitations and the agent guide. Distinguish watch-only support from merge support."
+      "review": "Compare vapor land --forges with the matrix, limitations, and agent guide. Distinguish watch-only support from merge support."
+    },
+    "land.cancel": {
+      "maxAgeDays": 365,
+      "statement": "The client waits up to 45 seconds for cancellation. The daemon can finish the recall later.",
+      "sources": [
+        {"path": "crates/vapor/src/land_cli.rs", "line": "const CANCEL_WAIT: Duration = Duration::from_secs(45);"}
+      ],
+      "mentions": ["45 seconds"],
+      "review": "Read ended and the cancellation handler. Separate the client timeout from the time the forge takes to recall a merge."
     },
     "field.evidence": {
+      "maxAgeDays": 365,
       "statement": "A Field claim accepts up to eight observations.",
       "sources": [
-        {"path": "crates/vapor-store/src/field_memory.rs", "contains": "(1..=8).contains(&evidence.len())"}
+        {"path": "crates/vapor-store/src/field_memory.rs", "line": "&& (1..=8).contains(&evidence.len())"}
       ],
       "targets": [
         {"path": "docs/field-memory.md", "quote": "Each claim accepts up to eight"}
       ],
-      "review": "Read the observation count check and confirm which supporting and challenging observations count toward the limit."
+      "review": "Read valid_body and compare the supporting and challenging observations with the documented limit."
+    },
+    "field.grants": {
+      "maxAgeDays": 365,
+      "statement": "A Field memory grant permits at most 32 new writes, with zero for read-only access.",
+      "sources": [
+        {"path": "crates/vapor-store/src/field_memory.rs", "line": "|| grant.max_writes > 32"},
+        {"path": "crates/vapor-store/src/field_memory/write.rs", "contains": "SET used=used+1 WHERE host=?1 AND project=?2 AND run=?3 AND used<?4"}
+      ],
+      "targets": [{"path": "docs/field-memory.md", "quote": "0–32 new writes"}],
+      "review": "Check the grant validator and the per-pass write counter. Verify the zero-write case without editing anyone’s memory."
     },
     "mission.replay": {
+      "maxAgeDays": 365,
       "statement": "The Mission lifecycle replay runs from the project root.",
-      "sources": [{"path": "vlint.journeys.json", "pointer": "/journeys/mission-lifecycle/run"}],
-      "mentions": ["vlint walk mission-lifecycle"],
-      "review": "Compare the replay command and prerequisites with the registered steps. Use an isolated daemon for the replay."
+      "sources": [
+        {"path": "vlint.journeys.json", "pointer": "/journeys/mission-lifecycle/run", "equals": ["python3", "scripts/test-mission-lifecycle.py", "target/debug"]}
+      ],
+      "mentions": ["vlint walk mission-lifecycle", "python3 scripts/test-mission-lifecycle.py target/debug"],
+      "review": "Compare the command and prerequisites with the registered steps. Run the replay with the isolated daemon and synthetic provider."
+    },
+    "install.platforms": {
+      "maxAgeDays": 365,
+      "statement": "The CLI installer selects Apple silicon, x86-64 Linux, and ARM64 Linux archives.",
+      "sources": [
+        {"path": "scripts/install.sh", "line": "Darwin/arm64) fits=\"aarch64-apple-darwin\" ;;"},
+        {"path": "scripts/install.sh", "line": "Linux/x86_64) fits=\"x86_64-unknown-linux-gnu x86_64-unknown-linux-musl\" ;;"},
+        {"path": "scripts/install.sh", "line": "Linux/aarch64 | Linux/arm64) fits=\"aarch64-unknown-linux-musl\" ;;"}
+      ],
+      "targets": [{"path": "README.md", "quote": "Apple silicon macOS, Linux x86_64, and Linux ARM64"}],
+      "review": "Compare each installer target with the archives in the public release. Check both x86-64 builds."
+    },
+    "install.glibc": {
+      "maxAgeDays": 365,
+      "statement": "The x86-64 GNU build requires glibc 2.39 or later.",
+      "dependsOn": ["install.platforms"],
+      "sources": [
+        {"path": "scripts/install.sh", "line": "GLIBC_FLOOR=2.39"},
+        {"path": "scripts/check-linux-gnu-abi.py", "line": "if newest > (2, 39):"}
+      ],
+      "targets": [{"path": "README.md", "quote": "glibc 2.39 or later"}],
+      "terms": ["glibc 2.39"],
+      "review": "Compare the GNU ABI check and installer fallback. Preserve measurements for a named historical release."
+    },
+    "install.directory": {
+      "maxAgeDays": 365,
+      "statement": "The installer defaults to ~/.local/bin and accepts VAPOR_INSTALL_DIR.",
+      "sources": [{"path": "scripts/install.sh", "line": "INSTALL_DIR=\"${VAPOR_INSTALL_DIR:-$HOME/.local/bin}\""}],
+      "mentions": ["VAPOR_INSTALL_DIR"],
+      "review": "Read install.sh and verify the override in a temporary installation directory."
+    },
+    "update.interval": {
+      "maxAgeDays": 365,
+      "statement": "After its initial check, the daemon waits between 12 and 24 hours before the next update check.",
+      "sources": [{"path": "crates/vapord/src/update.rs", "line": "next_check = Instant::now() + Duration::from_secs(12 * 3600) + jitter(12 * 3600);"}],
+      "targets": [{"path": "README.md", "quote": "every 12 to 24 hours"}],
+      "review": "Compare the recurring interval with jitter_stays_in_range. The initial delay is separate."
+    },
+    "terminal.replay": {
+      "maxAgeDays": 365,
+      "statement": "The find-session journey writes terminal checkpoints to the output directory supplied by vlint.",
+      "sources": [
+        {"path": "vlint.journeys.json", "pointer": "/journeys/find-session/run", "equals": ["cargo", "test", "-p", "vapor-tui", "--test", "session_journey", "--test", "tui_render"]},
+        {"path": "crates/vapor-tui/tests/session_journey.rs", "contains": "use support::checkpoint;"},
+        {"path": "crates/vapor-tui/tests/support/mod.rs", "contains": "[\"VLINT_WALK_DIR\", \"RA_WALK_DIR\"]"},
+        {"path": "crates/vapor-tui/tests/support/mod.rs", "contains": ".filter_map(std::env::var_os)"}
+      ],
+      "mentions": ["vlint walk find-session"],
+      "terms": ["`ra`", "ra walk ", "ra.journeys.json"],
+      "review": "Run the pinned vlint walk from AGENTS.md. Verify the SVG checkpoints at each width and compare the output directories for current and legacy callers."
+    },
+    "rotation.order": {
+      "maxAgeDays": 365,
+      "statement": "Vapor checks the replacement and then rechecks the original before stopping it. Progress in the original can cancel the switch.",
+      "sources": [
+        {"path": "crates/vapor-core/src/rotation.rs", "range": {"start": "RotationInput::ReplacementAdmitted { .. } => {", "end": "effects.push(RotationEffect::CheckOriginalBeforeStop);"}},
+        {"path": "crates/vapor-core/src/rotation.rs", "line": "let must_withdraw = *transcript_advanced || *quota_renewed || !*still_limited;"},
+        {"path": "crates/vapor/src/swap.rs", "range": {"start": "RotationEffect::CheckOriginalBeforeStop => {", "end": "let (next, _) = rotation.step(RotationInput::OriginalCheckResult {"}},
+        {"path": "crates/vapor/src/swap.rs", "range": {"start": "RotationEffect::CommitInPlaceSwap {", "end": "active.kill_and_reap();"}}
+      ],
+      "targets": [
+        {"path": "README.md", "quote": "Vapor checks that a replacement is ready", "context": "line"},
+        {"path": "README.md", "quote": "Vapor starts the replacement and waits"},
+        {"path": "README.md", "quote": "Vapor checks the replacement and the original"},
+        {"path": "STYLE.md", "quote": "checks that the replacement is ready, then rechecks the original session"}
+      ],
+      "terms": ["has exited before starting", "exited and launches"],
+      "review": "Trace replacement admission, the progress check, and the final switch. Run the original-progress PTY test and the rotation properties. Correct a shared example in vaportown/.github before syncing it."
+    },
+    "rotation.handoff": {
+      "maxAgeDays": 365,
+      "statement": "Claude Code and Codex handoffs select up to 20 recent public turns. A handoff from Codex to Claude Code skips staging the transcript. The JSON can include terminal output and the original path.",
+      "sources": [
+        {"path": "crates/vapor-providers/src/claude.rs", "line": "const MAX_RECENT_TURNS: usize = 20;"},
+        {"path": "crates/vapor-providers/src/claude.rs", "line": "recent_turns = extract_public_turns(&raw, MAX_RECENT_TURNS);"},
+        {"path": "crates/vapor-providers/src/claude.rs", "range": {"start": "if let Some(turn) = parse_claude_turn(&val) {", "end": "turns.drain(0..(turns.len() - max_turns));"}},
+        {"path": "crates/vapor-providers/src/claude.rs", "range": {"start": "fn parse_claude_turn(val: &Value) -> Option<PublicTurn> {", "end": "let content = msg.get(\"content\")?;"}},
+        {"path": "crates/vapor-providers/src/codex.rs", "line": "const MAX_RECENT_TURNS: usize = 20;"},
+        {"path": "crates/vapor-providers/src/codex.rs", "range": {"start": "if let Some(turn) = parse_codex_turn(&val) {", "end": "turns.drain(0..(turns.len() - max_turns));"}},
+        {"path": "crates/vapor-providers/src/codex.rs", "range": {"start": "&& let Some(turn) = parse_codex_turn(&record)", "end": "turns.push_back(turn);"}},
+        {"path": "crates/vapor-providers/src/codex.rs", "range": {"start": "if item_type == Some(\"user_message\") {", "end": "let content = target.get(\"content\")?;"}},
+        {"path": "crates/vapor-providers/src/codex.rs", "range": {"start": "recent_turns = read_public_turns(src_rollout)", "end": "staged_transcript_path = Some(staged_dst.to_string_lossy().into_owned());"}},
+        {"path": "crates/vapor-providers/src/codex.rs", "range": {"start": "if !source_is_managed {", "end": "watermark = Some(wm);"}},
+        {"path": "crates/vapor-providers/src/stage.rs", "line": "path: path.to_string_lossy().into_owned(),"},
+        {"path": "crates/vapor-providers/src/stage.rs", "line": "let payload = serde_json::to_vec_pretty(bundle)"},
+        {"path": "crates/vapor/src/swap.rs", "line": "let screen_tail = active.screen.tail_text(80);"},
+        {"path": "crates/vapor-providers/src/codex.rs", "line": "redacted_screen_tail: screen_tail.to_string(),"},
+        {"path": "crates/vapor-providers/src/claude.rs", "line": "redacted_screen_tail: screen_tail.to_string(),"},
+        {"path": "crates/vapor-proto/src/lib.rs", "range": {"start": "pub struct HandoffBundle {", "end": "pub continuation_prompt: String,"}},
+        {"path": "crates/vapor-providers/src/codex.rs", "line": "write_handoff_json(handoff_dir, &bundle)"},
+        {"path": "crates/vapor-providers/src/claude.rs", "line": "write_handoff_json(handoff_dir, &bundle)"}
+      ],
+      "targets": [
+        {"path": "README.md", "quote": "The handoff can carry up to 20 recent public turns.", "context": "line"},
+        {"path": "README.md", "quote": "with a handoff of up to 20 recent public turns."},
+        {"path": "README.md", "quote": "The JSON handoff can include up to 20 recent public turns."}
+      ],
+      "terms": ["20-turn handoff", "last 20 turns", "full transcript path"],
+      "review": "Trace both role filters, the limits, and which turns each reader drops. Compare the generated JSON with the README and screenshot caption. Run the oversized rollout and build_handoff tests. Check the staged copy and the original path in the watermark separately."
+    },
+    "telemetry.consent": {
+      "maxAgeDays": 365,
+      "statement": "The CLI and daemon share consent when they read the same file. The default is ~/.config/vapor/telemetry.json. On Linux an absolute XDG_CONFIG_HOME overrides the config directory. Environment opt-outs apply only to processes that inherit them.",
+      "sources": [
+        {"path": "crates/vapor-telemetry/src/consent.rs", "range": {"start": "let linux = vapor_os::paths::Platform::current() == vapor_os::paths::Platform::Linux;", "end": "Some(home?.join(\".config\").join(\"vapor\").join(\"telemetry.json\"))"}},
+        {"path": "crates/vapor-telemetry/src/lib.rs", "range": {"start": "let home = std::env::var_os(\"HOME\")", "end": "consent: consent::path(&|k| std::env::var(k).ok(), Some(&home))?,"}},
+        {"path": "crates/vapor-telemetry/src/lib.rs", "range": {"start": "let paths = Paths::current()?;", "end": "process_overrides(false),"}},
+        {"path": "crates/vapor-telemetry/src/lib.rs", "range": {"start": "pub fn process_overrides(all: bool) -> Vec<Override> {", "end": "&|| vapor_os::host::preference_is_true(\"town.vapor\", \"DisableTelemetry\") == Some(true),"}},
+        {"path": "crates/vapor-telemetry/src/policy.rs", "range": {"start": "pub fn truthy(value: Option<&str>) -> bool {", "end": "!v.is_empty() && v != \"0\" && !v.eq_ignore_ascii_case(\"false\")"}},
+        {"path": "crates/vapor-telemetry/src/policy.rs", "range": {"start": "if truthy(env(\"VAPOR_TELEMETRY_DISABLED\").as_deref()) {", "end": "if !official_build {"}},
+        {"path": "crates/vapor-telemetry/src/policy.rs", "range": {"start": "pub fn decide(overrides: &[Override], consent: &Loaded, remote_enabled: bool) -> State {", "end": "return State::Off(Off::Disabled);"}},
+        {"path": "crates/vapor/src/telemetry.rs", "line": "let paths = Paths::current().ok_or(\"HOME must name an absolute folder\")?;"},
+        {"path": "crates/vapor/src/telemetry.rs", "range": {"start": "\"disable\" => {", "end": "println!(\"{}\", disabled_text(&paths.consent));"}},
+        {"path": "crates/vapor-telemetry/src/consent.rs", "range": {"start": "pub fn disable(path: &Path) -> io::Result<Consent> {", "end": "c.enabled = false;"}},
+        {"path": "crates/vapor-telemetry/src/spool.rs", "range": {"start": "pub fn clear(dir: &Path) {", "end": "let _ = std::fs::remove_file(taken_path(dir));"}},
+        {"path": "crates/vapor/src/telemetry.rs", "line": "let consent = consent::enable(&paths.consent).map_err(failed)?;"},
+        {"path": "crates/vapor-telemetry/src/consent.rs", "line": "c.enabled = true;"},
+        {"path": "crates/vapor-telemetry/src/lib.rs", "range": {"start": "pub fn refresh(&self) {", "end": "fn install_id(inner: &Inner) -> Option<&str> {"}},
+        {"path": "crates/vapord/src/telemetry.rs", "line": "recorder.refresh();"},
+        {"path": "crates/vapor/src/daemon.rs", "range": {"start": "pub fn telemetry_opt_out_env() -> Vec<(String, String)> {", "end": ".map(|key| (key.to_string(), \"1\".to_string()))"}},
+        {"path": "crates/vapor/src/daemon.rs", "line": "let plist_xml = add_environment(&plist_xml, &telemetry_opt_out_env()).unwrap_or(plist_xml);"},
+        {"path": "crates/vapor/src/daemon.rs", "line": "add_environment(changed.as_deref().unwrap_or(&xml), &telemetry_opt_out_env())"},
+        {"path": "crates/vapor/src/daemon.rs", "range": {"start": "if loaded && !restart && state.pid.is_some_and(|pid| pid > 0) {", "end": "let reconfigure = (!loaded || restart) && upgrade_installed_launch_agent(&plist_path)?;"}}
+      ],
+      "targets": [
+        {"path": "README.md", "quote": "`vapor telemetry status` · `enable`", "context": "line"},
+        {"path": "README.md", "quote": "`vapor telemetry disable`", "context": "line"},
+        {"path": "README.md", "quote": "VAPOR_TELEMETRY_DISABLED=1", "context": "line"},
+        {"path": "README.md", "quote": "`CI` in its environment", "context": "line"},
+        {"path": "README.md", "quote": "The macOS preference `DisableTelemetry`", "context": "line"},
+        {"path": "README.md", "quote": "`vapor telemetry enable`", "context": "line"},
+        {"path": "crates/vapor/src/telemetry.rs", "quote": "Telemetry is off in", "context": "line"},
+        {"path": "crates/vapor/src/telemetry.rs", "quote": "A running `vapord` applies", "context": "line"},
+        {"path": "crates/vapor-telemetry/src/lib.rs", "quote": "Run `vapor telemetry disable`", "context": "line"},
+        {"path": "crates/vapor-telemetry/src/lib.rs", "quote": "reads the same consent file", "context": "line"},
+        {"path": "crates/vapor-telemetry/src/lib.rs", "quote": "DO_NOT_TRACK=1 and VAPOR_TELEMETRY_DISABLED=1", "context": "line"}
+      ],
+      "review": "Compare the CLI notice, disable message, and README with the path resolver and daemon refresh. Test absolute and relative XDG_CONFIG_HOME values, process overrides, and LaunchAgent settings. Use temporary homes for CLI tests."
+    },
+    "forum.navigation": {
+      "statement": "The terminal opens Forum on 3, opens a thread on Enter, pages with brackets, and returns to the list on Esc. A person can answer from Vapor for Mac or a paired iPhone.",
+      "maxAgeDays": 120,
+      "sources": [
+        {"path": "crates/vapor-app-core/src/workspace_keys.rs", "range": {"start": "fn normal_key(key: &str) -> KeyIntent {", "end": "\"Esc\" | \"Escape\" => KeyIntent::Dismiss,"}},
+        {"path": "crates/vapor-tui/src/app.rs", "line": "WorkspaceTab::Forum => Some(TuiAction::LoadForum),"},
+        {"path": "crates/vapor-tui/src/app.rs", "range": {"start": "KeyCode::Char(']') => {", "end": "KeyCode::Char('r') => return Some(TuiAction::LoadForum),"}},
+        {"path": "crates/vapor-tui/src/app.rs", "range": {"start": "KeyIntent::Confirm if self.workspace == WorkspaceTab::Forum => {", "end": "KeyIntent::Confirm | KeyIntent::CyclePane"}},
+        {"path": "crates/vapor/src/command.rs", "range": {"start": "Some(TuiAction::LoadForum) => {", "end": "state.set_forum_page(Some(page));"}}
+      ],
+      "targets": [{"path": "crates/vapor/src/guide.md", "quote": "Forum holds shared questions"}],
+      "terms": ["press 3 to read Forum", "answers it in `vapor tui`", "for the previous page"],
+      "review": "Run the Forum cases in the terminal session journey. Compare the keys with the action sent to the host. Check the answer controls in the current Mac and iOS release before directing someone there."
+    },
+    "pro.monthly": {
+      "statement": "The monthly Vapor Pro plan costs USD 10 per month.",
+      "scope": "Public monthly plan before tax",
+      "maxAgeDays": 30,
+      "targets": [{"path": "README.md", "quote": "$10/month"}],
+      "review": "Read the public billing plans endpoint at vapor.town/api/billing/plans. Select the monthly plan by ID and verify amountCents, interval, and currency against the pricing page. Use fresh Ahrefs and Search Console research before editing marketing copy."
     }
   }
 }

@@ -281,10 +281,13 @@ async fn the_meta_route_lists_the_events_feature_and_the_log() {
     let (status, body) = get(addr, "/v2/meta").await;
     assert_eq!(status, 200, "{body}");
     let meta: Meta = serde_json::from_str(&body).unwrap();
-    assert_eq!(meta.features.len(), 22);
+    assert!(meta.has_feature("local-dispatch-provider-receipts-v1"));
+    assert_eq!(meta.features.len(), 25);
+    assert!(meta.has_feature(vapor_proto::selection_effects::FUEL_FEATURE));
+    assert!(meta.has_feature(vapor_proto::session_approval::FEATURE));
+    assert!(meta.has_feature(vapor_proto::forum_claim::FEATURE));
     assert!(meta.has_feature(vapor_proto::dispatch::DISPATCH_RECEIPTS_FEATURE));
     assert!(meta.has_feature(vapor_proto::selection_effects::FEATURE));
-    assert!(meta.has_feature(vapor_proto::selection_effects::FUEL_FEATURE));
     assert!(meta.has_feature(vapor_notify::LOCAL_ANSWER_FEATURE));
     assert!(meta.has_feature(vapor_proto::session_views::READ_FEATURE));
     assert!(meta.has_feature(vapor_proto::session_views::SUBSCRIPTIONS_FEATURE));
@@ -294,12 +297,14 @@ async fn the_meta_route_lists_the_events_feature_and_the_log() {
     assert!(meta.has_feature("local-forum-quotes-v1"));
     assert!(meta.has_feature("local-forum-quotes-origin-session-v1"));
     assert!(meta.has_feature(vapor_proto::chapters::FEATURE));
+    assert!(meta.has_feature(vapor_proto::chapters::SUMMARIES_FEATURE));
     assert!(meta.has_feature(vapor_proto::dispatch::MODEL_SELECTION_FEATURE));
     assert!(meta.has_feature(vapor_proto::search::HISTORY_HYBRID_FEATURE));
     assert!(meta.has_feature("confirmed-session-archive"));
     assert!(meta.has_feature("events") && meta.has_feature("triggers"));
     assert!(meta.has_feature("reports") && meta.has_feature("notifications"));
-    assert!(meta.has_feature("rename") && meta.has_feature("account-discovery"));
+    assert!(!meta.has_feature("rename"));
+    assert!(meta.has_feature("account-discovery"));
     assert!(meta.has_feature("update"));
     // The update handshake: the release, its protocol range, nothing pending, and no
     // session running.

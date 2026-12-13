@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 
 CASES = Path(__file__).resolve().parents[1] / "examples/turn-digests/cases.json"
-FIELDS = {"turn_summary", "chapter_summary", "starts_chapter", "outcome", "asks"}
+FIELDS = {"turn_summary", "chapter_title", "chapter_summary", "finalized_chapter", "starts_chapter", "outcome", "asks"}
 OUTCOMES = {"done", "partial", "asked", "stuck", "failed", "answered"}
 INSTRUCTION = (Path(__file__).resolve().parents[1] / "examples/turn-digests/instruction.txt").read_text().strip()
 
@@ -20,17 +20,30 @@ def requests(cases):
                "input": {k: case[k] for k in ("turn", "previous_chapter", "current_chapter", "request", "response")}}
 
 
+def line(text, words, chars):
+    return (isinstance(text, str) and text.strip() and text.isprintable()
+            and len(text.split()) <= words and len(text) <= chars)
+
+
 def validate(output, case):
     if not isinstance(output, dict) or set(output) != FIELDS:
         raise ValueError("wrong output fields")
     if type(output["starts_chapter"]) is not bool or output["outcome"] not in OUTCOMES:
         raise ValueError("invalid classification")
-    for field, words, chars in (("turn_summary", 40, 512), ("chapter_summary", 120, 2048)):
-        text = output[field]
-        if not isinstance(text, str) or not text.strip() or not text.isprintable() or len(text.split()) > words or len(text) > chars:
+    for field, words, chars in (("turn_summary", 40, 512), ("chapter_title", 12, 96), ("chapter_summary", 120, 2048)):
+        if not line(output[field], words, chars):
             raise ValueError("invalid " + field)
+    if output["chapter_title"].strip().casefold() == output["turn_summary"].strip().casefold():
+        raise ValueError("the title repeats the latest turn")
+    final = output["finalized_chapter"]
+    if case["turn"] > 1 and output["starts_chapter"]:
+        if (not isinstance(final, dict) or set(final) != {"title", "summary"}
+                or not line(final["title"], 12, 96) or not line(final["summary"], 120, 2048)):
+            raise ValueError("missing or invalid final chapter")
+    elif final is not None:
+        raise ValueError("no chapter to finalize")
     asks = output["asks"]
-    if not isinstance(asks, list) or any(not isinstance(a, str) or not a.strip() or a not in case["response"] for a in asks):
+    if not isinstance(asks, list) or len(asks) > 4 or any(not line(a, 80, 512) or a not in case["response"] for a in asks):
         raise ValueError("an ask lacks evidence in the response")
     if len(asks) != len(set(asks)):
         raise ValueError("duplicate ask")

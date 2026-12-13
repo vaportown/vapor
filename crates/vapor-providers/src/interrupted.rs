@@ -344,9 +344,12 @@ fn codex_transient(error: &Value) -> bool {
 
 fn codex_usage_limit(error: &Value) -> bool {
     error["codex_error_info"] == "usage_limit_exceeded"
-        || error["codex_error_info"]
-            .as_object()
-            .is_some_and(|kinds| kinds.contains_key("usage_limit_exceeded"))
+        || error["codex_error_info"].as_object().is_some_and(|kinds| {
+            kinds.len() == 1
+                && kinds
+                    .get("usage_limit_exceeded")
+                    .is_some_and(Value::is_object)
+        })
 }
 
 fn codex_summary(error: &Value) -> String {
@@ -359,7 +362,7 @@ fn codex_summary(error: &Value) -> String {
         }
         .to_owned(),
         Value::Object(kinds) => {
-            if kinds.contains_key("usage_limit_exceeded") {
+            if codex_usage_limit(error) {
                 return "Codex usage limit reached".to_owned();
             }
             match kinds.iter().next() {

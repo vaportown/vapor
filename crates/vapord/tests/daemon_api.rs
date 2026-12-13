@@ -4071,22 +4071,47 @@ async fn dispatch_persists_model_title_and_content_addressed_icon() {
     service.abort();
 }
 
+// spec[verify session.title.automatic]
+#[tokio::test]
+async fn sessions_never_accept_manual_titles() {
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+    let mock = Arc::new(MockRexClient::new());
+    let (state, dir) = state_with_project("automatic-title", &mock);
+    let app = vapord::http::router_with_auth(state.clone(), Some("fixture-person".into()));
+    let task = state
+        .dispatch_task(dispatch_req("router"))
+        .await
+        .unwrap()
+        .task;
+    for body in [r#"{"title":"My name"}"#, r#"{"title":null}"#] {
+        let request = Request::builder()
+            .method("POST")
+            .uri(format!("/v1/tasks/{}/rename", task.id))
+            .header("Content-Type", "application/json")
+            .header("Authorization", "Bearer fixture-person")
+            .body(Body::from(body))
+            .unwrap();
+        assert_eq!(app.clone().oneshot(request).await.unwrap().status(), 404);
+        assert_eq!(state.get_task(&task.id).unwrap().title, task.title);
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[tokio::test]
 #[ignore = "after the timed run: waits on real rename pauses (see long_run)"]
-async fn titles_follow_the_terminal_title_until_a_person_pins_one() {
+async fn automatic_titles_follow_the_newest_terminal_topic() {
     let mock = Arc::new(MockRexClient::new());
     let (state, dir) = state_with_project("rename", &mock);
     state.set_auto_rename_interval_for_test(Duration::from_millis(80));
-    let mut rx = state.subscribe();
-    let (addr, handle) = spawn_test_server(state.clone()).await;
 
+    // The launch slug and request fallback agree before the first terminal topic.
     let task = state
-        .dispatch_task(dispatch_req("fix the router lint"))
+        .dispatch_task(dispatch_req("fix-router-lint"))
         .await
         .unwrap()
         .task;
     assert_eq!(task.title, "fix-router-lint");
-    assert!(!task.title_pinned);
     attach(&state, &task, "sess-rename").await;
 
     // The client's own name and an empty title say nothing about the work.
@@ -4126,81 +4151,6 @@ async fn titles_follow_the_terminal_title_until_a_person_pins_one() {
         "a second automatic rename waits for the pause"
     );
     wait_for_title(&state, &task.id, "Router lint: step 2").await;
-    // From here on an automatic rename would land at once, if one were allowed.
-    state.set_auto_rename_interval_for_test(Duration::ZERO);
-
-    // POST /v1/tasks/{id}/rename pins a name.
-    let (status, body) = http_request(
-        addr,
-        "POST",
-        &format!("/v1/tasks/{}/rename", task.id),
-        Some(r#"{"title": "  My   router work \n"}"#),
-    )
-    .await;
-    assert_eq!(status, 200);
-    let pinned: TaskRecord = serde_json::from_str(&body).unwrap();
-    assert_eq!(pinned.title, "My router work");
-    assert!(pinned.title_pinned);
-    assert!(body.contains(r#""title_pinned":true"#));
-    let mut saw_update = false;
-    while let Ok(Ok(event)) = tokio::time::timeout(Duration::from_millis(200), rx.recv()).await {
-        if matches!(&event, PoolEvent::TaskUpdated(t) if t.title == "My router work" && t.title_pinned)
-        {
-            saw_update = true;
-            break;
-        }
-    }
-    assert!(saw_update, "a rename is announced as TaskUpdated");
-
-    // A pinned name is never renamed automatically.
-    report_title(&state, "sess-rename", "Something else entirely");
-    tokio::time::sleep(Duration::from_millis(30)).await;
-    assert_eq!(state.get_task(&task.id).unwrap().title, "My router work");
-
-    // {"title": null} unpins and returns to the automatic name: the newest terminal title.
-    let (status, body) = http_request(
-        addr,
-        "POST",
-        &format!("/v1/tasks/{}/rename", task.id),
-        Some(r#"{"title": null}"#),
-    )
-    .await;
-    assert_eq!(status, 200);
-    let unpinned: TaskRecord = serde_json::from_str(&body).unwrap();
-    assert_eq!(unpinned.title, "Something else entirely");
-    assert!(!unpinned.title_pinned);
-    assert!(!body.contains("title_pinned"), "omitted when false");
-
-    // A task with no terminal title falls back to its prompt's slug when unpinned.
-    let other = state
-        .dispatch_task(dispatch_req("write the changelog entry"))
-        .await
-        .unwrap()
-        .task;
-    let renamed = state
-        .rename_task(&other.id, Some("Notes"))
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(renamed.title_pinned);
-    let back = state
-        .rename_task(&other.id, Some("   "))
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(back.title, "write-changelog-entry");
-    assert!(!back.title_pinned);
-
-    let (status, _) = http_request(
-        addr,
-        "POST",
-        "/v1/tasks/no-such-task/rename",
-        Some(r#"{"title": "x"}"#),
-    )
-    .await;
-    assert_eq!(status, 404);
-
-    handle.abort();
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -4439,17 +4389,20 @@ async fn task_lifecycle_plugins_hear_each_transition_with_flat_task_fields() {
         "journal",
         "events = [\"task_lifecycle\"]",
         r#"read -r payload
-printf '%s %s %s\n' "$VAPOR_TRANSITION" "$VAPOR_TASK_STATE" "$VAPOR_TASK_TITLE" >> journal.txt
-printf '%s\n' "$payload" >> payloads.jsonl"#,
+printf '%s\n' "$payload" >> payloads.jsonl
+printf '%s %s %s\n' "$VAPOR_TRANSITION" "$VAPOR_TASK_STATE" "$VAPOR_TASK_TITLE" >> journal.txt"#,
     );
     let state = state.with_plugins(PluginRegistry::load_from_dir(&plugins));
     state.set_auto_rename_interval_for_test(Duration::ZERO);
 
     let task = state
-        .dispatch_task(dispatch_req("fix the router lint"))
+        .dispatch_task(dispatch_req("fix-router-lint"))
         .await
         .unwrap()
         .task;
+    // Keep the initial slug and prompt identical. The creation namer may
+    // run on either side of attach. Only the terminal changes this title.
+    assert_eq!(task.title, task.prompt);
     attach(&state, &task, "sess-life").await;
     report_title(&state, "sess-life", "Router lint");
     wait_for_title(&state, &task.id, "Router lint").await;
@@ -4598,11 +4551,11 @@ async fn reuse_checks_are_scoped_to_target_group_and_work_after_plugin_redirect(
 #[cfg(unix)]
 #[tokio::test]
 #[ignore = "after the timed run: runs plugin processes (see long_run)"]
-async fn slow_unpin_cannot_overwrite_a_title_pinned_while_namer_ran() {
+async fn slow_naming_cannot_overwrite_a_newer_terminal_topic() {
     #[cfg(target_os = "macos")]
     let _slot = NATIVE_FIXTURES.acquire().await.unwrap();
     let mock = Arc::new(MockRexClient::new());
-    let (state, dir) = state_with_project("unpin-race", &mock);
+    let (state, dir) = state_with_project("name-race", &mock);
     let plugins = dir.join("plugins");
     std::fs::create_dir_all(&plugins).unwrap();
     let state = state.with_plugins(PluginRegistry::load_from_dir(&plugins));
@@ -4615,6 +4568,7 @@ async fn slow_unpin_cannot_overwrite_a_title_pinned_while_namer_ran() {
 name = "slow-namer"
 command = ["/bin/sh", "run.sh"]
 capabilities = ["name_task"]
+max_concurrency = 2
 "#,
     )
     .unwrap();
@@ -4622,10 +4576,13 @@ capabilities = ["name_task"]
         plugin.join("run.sh"),
         r#"
 cat >/dev/null
-if [ "$VAPOR_NAME_REASON" = unpinned ]; then
+if [ "$VAPOR_TERMINAL_TITLE" = "Slow topic" ]; then
     touch started
     while [ ! -f release ]; do sleep 0.01; done
     echo 'Stale auto name'
+    touch finished
+elif [ "$VAPOR_TERMINAL_TITLE" = "Release blocker" ]; then
+    echo 'Release blocker'
 else
     echo 'Initial auto name'
 fi
@@ -4635,7 +4592,7 @@ fi
     state.reload_plugins();
 
     let task = state
-        .dispatch_task(dispatch_req("investigate unpin race"))
+        .dispatch_task(dispatch_req("investigate naming race"))
         .await
         .unwrap()
         .task;
@@ -4648,41 +4605,28 @@ fi
         }
     })
     .await
-    .expect("creation naming must complete before exercising unpin");
-    state
-        .rename_task(&task.id, Some("Initial pin"))
-        .await
-        .unwrap();
-
-    // Start unpinning (`None`), wait until slow-namer is running, then pin "Release blocker".
-    let state_for_unpin = state.clone();
-    let id_for_unpin = task.id.clone();
-    let unpin_fut =
-        tokio::spawn(async move { state_for_unpin.rename_task(&id_for_unpin, None).await });
-
+    .expect("creation naming must complete before the terminal report");
+    state.set_auto_rename_interval_for_test(Duration::ZERO);
+    attach(&state, &task, "slow-topic").await;
+    report_title(&state, "slow-topic", "Slow topic");
     tokio::time::timeout(Duration::from_secs(8), async {
         while !plugin.join("started").exists() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
     .await
-    .expect("unpin naming must start before the new pin");
-
-    let pinned = state
-        .rename_task(&task.id, Some("Release blocker"))
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(pinned.title, "Release blocker");
-    assert!(pinned.title_pinned);
-
+    .expect("the slow evaluation must be running");
+    report_title(&state, "slow-topic", "Release blocker");
+    wait_for_title(&state, &task.id, "Release blocker").await;
     std::fs::write(plugin.join("release"), "").unwrap();
-    let after_unpin = unpin_fut.await.unwrap().unwrap().unwrap();
-    assert_eq!(after_unpin.title, "Release blocker");
-    assert!(after_unpin.title_pinned);
-    let final_task = state.get_task(&task.id).unwrap();
-    assert_eq!(final_task.title, "Release blocker");
-    assert!(final_task.title_pinned);
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while !plugin.join("finished").exists() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the old evaluation must finish");
+    assert_eq!(state.get_task(&task.id).unwrap().title, "Release blocker");
 
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -4885,6 +4829,192 @@ fn dead_pid() -> u32 {
 }
 
 #[tokio::test]
+async fn a_lost_session_needs_a_pane_or_an_attached_wrapper_to_resume() {
+    // spec[ref writing.send.once-per-request]
+    for opened in [None, Some(false), Some(true)] {
+        let mock = Arc::new(MockRexClient::new());
+        let (state, dir) = state_with_project("resume-lost-receipt", &mock);
+        let id = "0f8e6c1a-1111-4222-8333-444455556666";
+        let original = state
+            .dispatch_task(dispatch_req("resume me"))
+            .await
+            .unwrap()
+            .task;
+        state
+            .attach_task(
+                &original.id,
+                AttachTaskRequest {
+                    native_session_id: Some(id.into()),
+                    pid: dead_pid(),
+                    host_id: Some(state.host_id().clone()),
+                    session_id: SessionId("original".into()),
+                    account_id: AccountId("claude:work".into()),
+                    rex_block: None,
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(state.reap_dead_tasks().await.unwrap(), 1);
+        {
+            let mut rex = mock.inner.lock().unwrap();
+            rex.sessions.clear();
+            rex.reject_new_session = opened.is_none();
+            rex.lose_resume_reply = opened;
+        }
+        let (addr, server) = spawn_test_server(state.clone()).await;
+        let path = format!("/v1/tasks/{}/resume", original.id);
+        let (status, body) = http_request(addr, "POST", &path, None).await;
+        assert_eq!(status, 502, "opened={opened:?}: {body}");
+        let retained = state.get_task(&original.id).unwrap();
+        assert_eq!(retained.resumable_conversation(), Some(id));
+        let pending = state
+            .list_tasks()
+            .into_iter()
+            .find(|t| t.id != original.id)
+            .unwrap();
+        assert!(!pending.has_launch_evidence());
+        assert_eq!(pending.resumable_conversation(), None);
+        if opened.is_some() {
+            assert_eq!(pending.state, TaskState::Launching);
+            mock.inner.lock().unwrap().resume_lookup_unavailable = true;
+            let (status, _) = http_request(addr, "POST", &path, None).await;
+            assert_eq!(status, 502);
+            assert_eq!(state.list_tasks().len(), 2);
+            // Dispatch can finish the original icon while the lookup is pending.
+            // Allow only that first publication, computed from the original id.
+            // Every other field, including any earlier icon, must be unchanged.
+            let current = state.get_task(&original.id).unwrap();
+            let mut expected = retained;
+            if !expected.facets.contains_key("session-art")
+                && current.facets.contains_key("session-art")
+            {
+                let icon =
+                    vapor_app_core::generate_procedural_icon_png(&original.id, None, 128).unwrap();
+                expected.facets.insert(
+                    "session-art".into(),
+                    serde_json::json!({
+                        "generator": "procedural",
+                        "icon_sha256": icon.sha256,
+                        "fallback_glyph": icon.fallback_glyph,
+                        "accent_hex": icon.accent_hex,
+                    }),
+                );
+            }
+            assert_eq!(current, expected);
+            mock.inner.lock().unwrap().resume_lookup_unavailable = false;
+        } else {
+            assert_eq!(pending.state, TaskState::Failed);
+            mock.inner.lock().unwrap().reject_new_session = false;
+        }
+        // Either entry point can retry. An uncertain attempt must not open
+        // a second pane when the first one is present.
+        let native = format!("/v1/tasks/{id}/resume");
+        let (first, second) = tokio::join!(
+            http_request(addr, "POST", &native, None),
+            http_request(addr, "POST", &path, None),
+        );
+        for (status, body) in [&first, &second] {
+            assert_eq!(*status, 200, "{body}");
+        }
+        let response = |body: &str| {
+            serde_json::from_str::<vapor_proto::ResumeTaskResponse>(body)
+                .unwrap()
+                .task
+        };
+        let resumed = response(&first.1);
+        assert!(resumed.has_launch_evidence());
+        assert_eq!(resumed.id, response(&second.1).id);
+        assert_eq!(pending.id == resumed.id, opened == Some(true));
+        assert_eq!(mock.inner.lock().unwrap().sessions.len(), 1);
+        assert_eq!(
+            state.get_task(&original.id).unwrap().state,
+            TaskState::Exited
+        );
+        if opened != Some(true) {
+            let retired = state.get_task(&pending.id).unwrap();
+            assert_eq!(retired.state, TaskState::Failed);
+            assert_eq!(retired.resumable_conversation(), None);
+            let late = state
+                .attach_task(
+                    &retired.id,
+                    AttachTaskRequest {
+                        native_session_id: Some(id.into()),
+                        pid: std::process::id(),
+                        host_id: Some(state.host_id().clone()),
+                        session_id: SessionId("too-late".into()),
+                        account_id: AccountId("claude:work".into()),
+                        rex_block: Some("delayed".into()),
+                    },
+                )
+                .await
+                .unwrap();
+            assert!(
+                late.is_none(),
+                "a delayed wrapper cannot start a second conversation"
+            );
+        }
+        // An acknowledged pane can exit before the wrapper registers.
+        // Asking through either name must then reach one live replacement.
+        mock.inner
+            .lock()
+            .unwrap()
+            .exited
+            .push(resumed.rex_block.clone().unwrap());
+        let (status, body) = http_request(addr, "POST", &path, None).await;
+        assert_eq!(status, 200, "{body}");
+        let fresh = response(&body);
+        assert_ne!(fresh.id, resumed.id);
+        assert!(fresh.has_launch_evidence());
+        assert_eq!(
+            state.get_task(&resumed.id).unwrap().state,
+            TaskState::Exited
+        );
+        for retry in [&native, &path] {
+            let (status, body) = http_request(addr, "POST", retry, None).await;
+            assert_eq!(status, 200, "{body}");
+            assert_eq!(response(&body).id, fresh.id);
+        }
+        assert_eq!(mock.inner.lock().unwrap().sessions.len(), 2);
+        server.abort();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+// spec[ref session.title.automatic]
+async fn assert_resume_saved(state: &DaemonState, resumed: &TaskRecord) {
+    // The response already commits the launch. Only the automatic title, its
+    // update time, and the icon can change while the two reads are in flight.
+    fn launch(mut task: TaskRecord) -> TaskRecord {
+        task.title.clear();
+        task.updated_at_secs = 0;
+        task.facets.remove("session-art");
+        task
+    }
+
+    let db = state.vapor_store().unwrap();
+    let expected = launch(resumed.clone());
+    let read = || {
+        let saved = db.get_task(&resumed.id).unwrap().unwrap();
+        let live = state.get_task(&resumed.id).unwrap();
+        assert_eq!(launch(saved.clone()), expected);
+        assert_eq!(launch(live.clone()), expected);
+        (saved, live)
+    };
+    let (mut saved, mut live) = read();
+    // Naming publishes to the session list before its SQLite write finishes.
+    // Let the writer finish on its own, then compare every field.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while saved != live {
+            tokio::task::yield_now().await;
+            (saved, live) = read();
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("resume did not persist: saved {saved:?}, live {live:?}"));
+}
+
+#[tokio::test]
 async fn a_session_lost_to_a_reboot_resumes_its_conversation_in_a_new_pane() {
     let (state, dir) = state_with_project("resume-lost", &Arc::new(MockRexClient::new()));
     // A rule that would move or switch any session mentioning "Resume" cannot move one.
@@ -4948,19 +5078,31 @@ async fn a_session_lost_to_a_reboot_resumes_its_conversation_in_a_new_pane() {
     );
     assert_eq!(resumed.provider, ProviderKind::Claude);
     assert_eq!(resumed.cwd, failed.cwd);
+    // Only a host-issued attempt can rely on registration before launch.
+    assert!(resumed.resumes_native_conversation());
+    for suffix in ["+1", "01", "1-resume-1", "18446744073709551616", ""] {
+        let mut malformed = resumed.clone();
+        malformed.id = format!("{}-resume-{suffix}", lost.id);
+        assert!(!malformed.resumes_native_conversation(), "{suffix:?}");
+    }
+    let mut old = resumed.clone();
+    old.facets
+        .get_mut(vapor_proto::RESUME_FACET)
+        .unwrap()
+        .as_object_mut()
+        .unwrap()
+        .remove("register_before_start");
+    assert!(!old.resumes_native_conversation());
     assert_eq!(
         resumed.facets[vapor_proto::RESUME_FACET],
-        serde_json::json!({"from": lost.id, "id": conversation, "account_id": "claude:work"})
+        serde_json::json!({"from": lost.id, "id": conversation, "account_id": "claude:work", "register_before_start": true})
     );
     assert_eq!(
         resumed.facets[vapor_proto::NATIVE_SESSION_FACET]["id"],
         conversation,
         "a resume that never starts can itself be resumed"
     );
-    assert_eq!(
-        state.vapor_store().unwrap().get_task(&resumed.id).unwrap(),
-        state.get_task(&resumed.id)
-    );
+    assert_resume_saved(&state, &resumed).await;
     let settled = state.get_task(&lost.id).unwrap();
     assert_eq!(settled.state, TaskState::Exited);
     assert_eq!(settled.headline, format!("Resumed as {}", resumed.id));
@@ -5012,21 +5154,43 @@ async fn a_session_lost_to_a_reboot_resumes_its_conversation_in_a_new_pane() {
         "{}",
         stalled.headline
     );
-    let (status, body) = http_request(
-        addr,
-        "POST",
-        &format!("/v1/tasks/{}/resume", resumed.id),
-        None,
-    )
-    .await;
+    let retry = format!("/v1/tasks/{}/resume", resumed.id);
+    let ((status, body), (other_status, other_body)) = tokio::join!(
+        http_request(addr, "POST", &retry, None),
+        http_request(addr, "POST", &retry, None),
+    );
     assert_eq!(status, 200, "{body}");
+    assert_eq!(other_status, 200, "{other_body}");
     let retried = serde_json::from_str::<vapor_proto::ResumeTaskResponse>(&body)
         .unwrap()
         .task;
+    let other = serde_json::from_str::<vapor_proto::ResumeTaskResponse>(&other_body)
+        .unwrap()
+        .task;
+    assert_eq!(other.id, retried.id);
     assert_eq!(
-        retried.id,
-        format!("{}-resume-{}", lost.id, stalled.updated_at_secs)
+        state
+            .list_tasks()
+            .iter()
+            .filter(|task| task.id.contains("-resume-"))
+            .count(),
+        2,
+        "one replacement for each of the two failed wrappers"
     );
+    assert_ne!(
+        retried.id, stalled.id,
+        "a failed wrapper cannot resume itself"
+    );
+    assert_eq!(retried.state, TaskState::Launching);
+    assert_eq!(
+        retried.facets[vapor_proto::RESUME_FACET]["from"],
+        stalled.id
+    );
+    let mut suffix = stalled.updated_at_secs;
+    if format!("{}-resume-{suffix}", lost.id) == stalled.id {
+        suffix = suffix.wrapping_add(1);
+    }
+    assert_eq!(retried.id, format!("{}-resume-{suffix}", lost.id));
 
     // A session that ended on its own with an error was not lost.
     let ended = state
@@ -5122,10 +5286,7 @@ async fn a_conversation_started_outside_vapor_resumes_by_its_id_in_a_new_pane() 
         resumed.facets[vapor_proto::RESUME_FACET],
         serde_json::json!({"from": conversation, "id": conversation, "account_id": "claude:b"})
     );
-    assert_eq!(
-        state.vapor_store().unwrap().get_task(&resumed.id).unwrap(),
-        state.get_task(&resumed.id)
-    );
+    assert_resume_saved(&state, &resumed).await;
 
     // Asking again answers with the session already open for it.
     let (status, body) = http_request(addr, "POST", &path, None).await;

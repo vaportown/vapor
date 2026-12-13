@@ -181,6 +181,7 @@ pub(crate) fn mission_checkpointed(run: &str) -> bool {
 /// provider profile. Directory-wide modification time cannot identify a writer.
 #[derive(Clone)]
 pub(crate) struct NativeSource {
+    pub harness: String,
     pub pid: u32,
     pub profile: std::path::PathBuf,
     pub bin: String,
@@ -250,17 +251,18 @@ impl NativeSource {
     /// The daemon measures a pass only when every segment has a source, so the wrapper
     /// calls this once right after the client starts, before it can report the pass
     /// finished. A Claude client launched with `--session-id` is named at once; other
-    /// clients are named once they open their transcript, by later samples.
+    /// clients may open their transcript after launch. Returns false only if
+    /// this Mission segment needs another sample.
     pub(crate) fn record_mission_source(
         &self,
         home: &std::path::Path,
         token: vapor_proto::LeaseToken,
-    ) {
+    ) -> bool {
         let Some(run) = self.mission_run_id.as_deref() else {
-            return;
+            return true;
         };
         let Some((id, path)) = self.receipt_source() else {
-            return;
+            return false;
         };
         let harness = match self.kind {
             ProviderKind::Codex => "codex",
@@ -272,8 +274,11 @@ impl NativeSource {
             id,
             path,
         };
-        let _ = vapor_providers::mission_receipts::observe(home, run, token, &receipt);
+        if vapor_providers::mission_receipts::observe(home, run, token, &receipt).is_err() {
+            return false;
+        }
         let _ = vapor_providers::mission_routing::observe_route(home, run, token, &receipt);
+        true
     }
 
     pub(crate) fn receipt_source(&self) -> Option<(String, std::path::PathBuf)> {
@@ -315,13 +320,16 @@ impl NativeSource {
         .ok()?;
 
         let mut matches = std::collections::BTreeSet::new();
-        for path in writable_files(self.pid) {
+        for path in vapor_os::process::writable_files(self.pid)? {
+            if path.extension().and_then(|ext| ext.to_str()) != Some("jsonl")
+                || !std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_file())
+            {
+                continue;
+            }
             let Ok(path) = path.canonicalize() else {
                 continue;
             };
-            if !path.starts_with(&root)
-                || path.extension().and_then(|p| p.to_str()) != Some("jsonl")
-            {
+            if !path.starts_with(&root) {
                 continue;
             }
             let Some(stem) = path.file_stem().and_then(|p| p.to_str()) else {
@@ -348,7 +356,9 @@ impl NativeSource {
                 _ => None,
             };
             if let Some(id) = id.filter(|s| uuid(s)) {
-                if self.kind == ProviderKind::Codex && !codex_subscription_rollout(&path, id) {
+                if self.kind == ProviderKind::Codex
+                    && !codex_subscription_rollout(&path, id, &self.cwd)
+                {
                     continue;
                 }
                 matches.insert((id.to_owned(), path));
@@ -358,7 +368,7 @@ impl NativeSource {
     }
 }
 
-fn codex_subscription_rollout(path: &std::path::Path, id: &str) -> bool {
+fn codex_subscription_rollout(path: &std::path::Path, id: &str, cwd: &str) -> bool {
     use std::io::{BufRead, BufReader, Read};
     let Ok(file) = std::fs::File::open(path) else {
         return false;
@@ -374,60 +384,9 @@ fn codex_subscription_rollout(path: &std::path::Path, id: &str) -> bool {
     let Ok(value) = serde_json::from_slice::<serde_json::Value>(&line) else {
         return false;
     };
-    value["type"] == "session_meta"
+    vapor_providers::conversation::primary_codex_source(&value, cwd)
         && value["payload"]["id"] == id
         && value["payload"]["model_provider"] == "openai"
-}
-
-#[cfg(target_os = "linux")]
-fn writable_files(pid: u32) -> Vec<std::path::PathBuf> {
-    let base = std::path::PathBuf::from(format!("/proc/{pid}"));
-    let Ok(entries) = std::fs::read_dir(base.join("fd")) else {
-        return Vec::new();
-    };
-    entries
-        .flatten()
-        .filter_map(|e| {
-            let flags = std::fs::read_to_string(base.join("fdinfo").join(e.file_name())).ok()?;
-            let value = flags.lines().find_map(|s| s.strip_prefix("flags:"))?.trim();
-            if u32::from_str_radix(value, 8).ok()? & 3 == 0 {
-                return None;
-            }
-            std::fs::read_link(e.path()).ok()
-        })
-        .collect()
-}
-
-#[cfg(target_os = "macos")]
-fn writable_files(pid: u32) -> Vec<std::path::PathBuf> {
-    use std::os::unix::ffi::OsStrExt;
-    let Ok(out) = std::process::Command::new("/usr/sbin/lsof")
-        .args(["-nP", "-w", "-b", "-a", "-p", &pid.to_string(), "-F0fan"])
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .output()
-    else {
-        return Vec::new();
-    };
-    let mut write = false;
-    let mut result = Vec::new();
-    for field in out.stdout.split(|&b| b == 0) {
-        let field = field.strip_prefix(b"\n").unwrap_or(field);
-        match field.first() {
-            Some(b'f') => write = false,
-            Some(b'a') => write = matches!(&field[1..], b"w" | b"u"),
-            Some(b'n') if write => result.push(std::path::PathBuf::from(
-                std::ffi::OsStr::from_bytes(&field[1..]),
-            )),
-            _ => {}
-        }
-    }
-    result
-}
-
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn writable_files(_: u32) -> Vec<std::path::PathBuf> {
-    Vec::new()
 }
 
 type Receipt = (String, std::path::PathBuf);
@@ -462,21 +421,52 @@ pub(crate) struct Tracker {
     previous: Option<Observation>,
     native_conversation: Option<String>,
     first_payer: Option<(vapor_proto::LeaseToken, String, bool)>,
-    executable: std::path::PathBuf,
+    executable: Option<std::path::PathBuf>,
+    timing: Option<crate::health::NativeTiming>,
 }
 
 impl Tracker {
-    pub fn new() -> Option<Self> {
+    pub fn new(timing: Option<crate::health::NativeTiming>) -> Option<Self> {
+        let executable = vapor_providers::trail::executable_path().ok();
+        if executable.is_none() && timing.is_none() {
+            return None;
+        }
         Some(Self {
+            timing,
             previous: None,
             native_conversation: None,
             first_payer: None,
-            executable: vapor_providers::trail::executable_path().ok()?,
+            executable,
         })
     }
 
     pub fn take_native_conversation(&mut self) -> Option<String> {
         self.native_conversation.take()
+    }
+
+    /// A turn can finish between the periodic Trail observations. Reuse
+    /// their source and lease checks without moving a billing boundary or
+    /// changing the conversation the terminal can open.
+    // spec[impl health.sample.evidence]
+    pub fn sample_completed_turn<T: vapor_core::PoolTransport>(
+        &mut self,
+        transport: &T,
+        token: vapor_proto::LeaseToken,
+        session: &vapor_proto::SessionId,
+        source: &NativeSource,
+    ) {
+        let Some(timing) = self.timing.take() else {
+            return;
+        };
+        let mut probe = Self {
+            previous: None,
+            native_conversation: None,
+            first_payer: self.first_payer.clone(),
+            executable: None,
+            timing: Some(timing),
+        };
+        probe.sample(transport, token, session, source);
+        self.timing = probe.timing;
     }
 
     /// Observe both ends. Nothing before the first sample, after a swap, or on a
@@ -488,11 +478,16 @@ impl Tracker {
         session: &vapor_proto::SessionId,
         source: &NativeSource,
     ) {
-        if let Some(home) = std::env::var_os("HOME") {
-            source.record_mission_source(std::path::Path::new(&home), token);
-        }
         self.native_conversation = None;
         let previous = self.previous.take();
+        if self.executable.is_none()
+            && self
+                .timing
+                .as_ref()
+                .is_none_or(|timing| !timing.accepts(source.kind))
+        {
+            return;
+        }
         let Some(binding) = transport.trail_binding(token) else {
             return;
         };
@@ -511,7 +506,10 @@ impl Tracker {
         };
         // The child owns the unique writable transcript in this lease's profile.
         // Knowing which conversation to open needs no cost or funding inference.
-        self.native_conversation = Some(receipt.0.clone());
+        // Enabling Health cannot affect which conversation opens from a task.
+        if self.executable.is_some() {
+            self.native_conversation = Some(receipt.0.clone());
+        }
         let Ok(now) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) else {
             return;
         };
@@ -534,6 +532,14 @@ impl Tracker {
         if *changed {
             return;
         }
+        if let Some(recorder) = &mut self.timing {
+            recorder.sample(token, &binding, source, &receipt, now as u64);
+        }
+        // The timing reader can operate without a Trail executable. It
+        // never triggers an authentication probe or a sync on its own.
+        let Some(executable) = self.executable.as_deref() else {
+            return;
+        };
         // Recheck the child's own profile and working directory at each boundary. The
         // daemon deliberately uses isolated, first-party probe options which can differ.
         if previous
@@ -567,8 +573,7 @@ impl Tracker {
         if !path.is_file() {
             return;
         }
-        let ok = self
-            .command()
+        let ok = Self::command(executable)
             .args([
                 "bind-window",
                 "--account",
@@ -593,13 +598,16 @@ impl Tracker {
                 ProviderKind::Codex => "--codex",
                 ProviderKind::Antigravity => return,
             };
-            let _ = self.command().args(["sync", option]).arg(path).status();
+            let _ = Self::command(executable)
+                .args(["sync", option])
+                .arg(path)
+                .status();
         }
     }
 
-    fn command(&self) -> std::process::Command {
+    fn command(executable: &std::path::Path) -> std::process::Command {
         use std::process::Stdio;
-        let mut command = std::process::Command::new(&self.executable);
+        let mut command = std::process::Command::new(executable);
         command
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -853,6 +861,7 @@ mod tests {
         let profile = std::env::temp_dir().join(format!("vapor-trail-before-turn-{id}"));
         std::fs::create_dir(&profile).unwrap();
         let source = NativeSource {
+            harness: "test".into(),
             mission_run_id: None,
             kind: ProviderKind::Claude,
             bin: "claude".into(),
@@ -871,6 +880,126 @@ mod tests {
         std::fs::remove_dir(&profile).unwrap();
     }
 
+    // spec[verify health.measurement.content]
+    #[test]
+    fn a_health_only_reader_cannot_link_tasks_and_stops_at_opt_out() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use vapor_proto::{
+            AccountRecord, AcquireLeaseRequest, Lease, LeaseToken, SessionId, TrailLeaseBinding,
+        };
+
+        struct Probe(TrailLeaseBinding, AtomicUsize);
+        impl vapor_core::PoolTransport for Probe {
+            fn acquire_lease(&self, _: AcquireLeaseRequest) -> Result<Option<Lease>, String> {
+                unreachable!()
+            }
+            fn renew_lease(&self, _: LeaseToken, _: u64) -> Result<bool, String> {
+                unreachable!()
+            }
+            fn release_lease(&self, _: LeaseToken) -> Result<(), String> {
+                unreachable!()
+            }
+            fn list_accounts(&self) -> Result<Vec<AccountRecord>, String> {
+                unreachable!()
+            }
+            fn trail_binding(&self, _: LeaseToken) -> Option<TrailLeaseBinding> {
+                self.1.fetch_add(1, Ordering::Relaxed);
+                Some(self.0.clone())
+            }
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let profile = directory.path().canonicalize().unwrap();
+        let health = vapor_store::local_health::Development::in_state(&profile);
+        health.configure(true).unwrap();
+        let timing = crate::health::NativeTiming::new(health.permit().unwrap(), None);
+        let mut tracker = Tracker {
+            native_conversation: None,
+            previous: None,
+            first_payer: None,
+            executable: None,
+            timing: Some(timing),
+        };
+        let id = vapor_providers::trail::new_claude_id(&[]).unwrap();
+        std::fs::create_dir(profile.join("sessions")).unwrap();
+        use std::io::Write;
+        let mut writer =
+            std::fs::File::create(profile.join(format!("sessions/rollout-example-{id}.jsonl")))
+                .unwrap();
+        writeln!(writer, "{}", serde_json::json!({"type":"session_meta","payload":{"id":id,"model_provider":"openai","cwd":"/"}})).unwrap();
+        let source = NativeSource {
+            harness: "test".into(),
+            mission_run_id: None,
+            kind: ProviderKind::Codex,
+            bin: "mock".into(),
+            cwd: "/".into(),
+            explicit_id: None,
+            pid: std::process::id(),
+            profile_key: vapor_providers::trail::profile_key(&profile).unwrap(),
+            profile,
+        };
+        assert_eq!(source.receipt_source().unwrap().0, id);
+        let session = SessionId("test".into());
+        let transport = Probe(
+            TrailLeaseBinding {
+                provider: source.kind,
+                session_id: session.clone(),
+                profile_key: source.profile_key.clone(),
+                daemon_host: vapor_proto::HostId("example".into()),
+                account: "a".repeat(64),
+                acquired_at: 10,
+                observed_at: 11,
+            },
+            AtomicUsize::new(0),
+        );
+        tracker.sample(&transport, LeaseToken(1), &session, &source);
+        assert_eq!(tracker.take_native_conversation(), None);
+        // A short turn can finish well before the next billing tick.
+        writeln!(
+            writer,
+            "{}",
+            serde_json::json!({"type":"event_msg","payload":{
+                "type":"task_started","turn_id":"quick","started_at":12
+            }})
+        )
+        .unwrap();
+        writeln!(
+            writer,
+            "{}",
+            serde_json::json!({"type":"event_msg","payload":{
+                "type":"task_complete","turn_id":"quick","started_at":12,
+                "completed_at":13,"duration_ms":1000,"time_to_first_token_ms":110
+            }})
+        )
+        .unwrap();
+        let count = || {
+            health
+                .report(Default::default())
+                .unwrap()
+                .current
+                .output
+                .first_token_ms
+                .count
+        };
+        assert_eq!(count(), 0);
+        // An idle update cannot consume a pending conversation notification,
+        // advance paid metering, or require a Trail install.
+        tracker.native_conversation = Some("pending".into());
+        tracker.sample_completed_turn(&transport, LeaseToken(1), &session, &source);
+        assert_eq!(count(), 1);
+        assert_eq!(
+            tracker.take_native_conversation().as_deref(),
+            Some("pending")
+        );
+        assert!(tracker.previous.is_none());
+        tracker.sample_completed_turn(&transport, LeaseToken(1), &session, &source);
+        assert_eq!(count(), 1);
+        health.configure(false).unwrap();
+        tracker.sample_completed_turn(&transport, LeaseToken(1), &session, &source);
+        tracker.sample(&transport, LeaseToken(1), &session, &source);
+        assert_eq!(transport.1.load(Ordering::Relaxed), 3);
+    }
+
     #[test]
     fn uniquely_open_native_writer_identifies_the_wrapped_codex_session() {
         use std::io::Write;
@@ -887,6 +1016,7 @@ mod tests {
         )
         .unwrap();
         let source = NativeSource {
+            harness: "test".into(),
             mission_run_id: None,
             kind: ProviderKind::Codex,
             bin: "codex".into(),
@@ -903,6 +1033,49 @@ mod tests {
         drop(writer);
         assert!(source.receipt_source().is_none());
         std::fs::remove_dir_all(profile).unwrap();
+    }
+
+    #[test]
+    fn native_codex_source_cannot_name_a_worker_or_side_chat() {
+        // A side chat may be the only rollout with an open writer while the
+        // primary editor is idle. The lease belongs to the primary session.
+        let id = vapor_providers::trail::new_claude_id(&[]).unwrap();
+        let profile = std::env::temp_dir().join(format!("vapor-trail-child-{id}"));
+        let sessions = profile.join("sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        let path = sessions.join(format!("rollout-fixture-{id}.jsonl"));
+        let source = NativeSource {
+            harness: "test".into(),
+            mission_run_id: None,
+            kind: ProviderKind::Codex,
+            bin: "codex".into(),
+            cwd: "/repo".into(),
+            explicit_id: None,
+            pid: std::process::id(),
+            profile_key: vapor_providers::trail::profile_key(&profile).unwrap(),
+            profile: profile.clone(),
+        };
+        let writer = std::fs::File::create(&path).unwrap();
+        let mut observations = Vec::new();
+        for (thread, cwd) in [
+            ("subagent", "/repo"),
+            ("tui_side_chat", "/repo"),
+            ("user", "/another"),
+            ("user", "/repo"),
+        ] {
+            std::fs::write(
+                &path,
+                serde_json::json!({"type":"session_meta",
+                "payload":{"id":id, "model_provider":"openai","source":"cli",
+                "thread_source":thread,"cwd":cwd}})
+                .to_string(),
+            )
+            .unwrap();
+            observations.push(source.receipt_source().is_some());
+        }
+        drop(writer);
+        std::fs::remove_dir_all(profile).unwrap();
+        assert_eq!(observations, [false, false, false, true]);
     }
 
     #[test]
@@ -925,10 +1098,10 @@ mod tests {
             serde_json::json!({"type":"session_meta","payload":{"id":id,"model_provider":"custom"}})
         )
         .unwrap();
-        assert!(!codex_subscription_rollout(&path, id));
+        assert!(!codex_subscription_rollout(&path, id, "/"));
         std::fs::write(&path, serde_json::json!({"type":"session_meta","payload":{"id":id,"model_provider":"openai"}}).to_string()).unwrap();
-        assert!(codex_subscription_rollout(&path, id));
-        assert!(!codex_subscription_rollout(&path, "another-id"));
+        assert!(codex_subscription_rollout(&path, id, "/"));
+        assert!(!codex_subscription_rollout(&path, "another-id", "/"));
         drop(f);
         std::fs::remove_file(&path).unwrap();
     }

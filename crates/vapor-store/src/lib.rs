@@ -23,6 +23,7 @@ pub mod forum_quotes;
 pub mod harness_health;
 pub mod hlc;
 pub mod landings;
+pub mod local_health;
 pub mod mission_effects;
 pub mod mission_shadow;
 pub mod missions;
@@ -42,6 +43,7 @@ pub mod plugins;
 pub mod scrub;
 mod search_source;
 pub mod selection_effects;
+pub mod session_approval;
 pub mod session_views;
 pub use search_source::{
     SEARCH_LOG_CAP, SearchLogBounds, SearchSource, SearchSourceChange, SearchSourceChanges,
@@ -170,6 +172,7 @@ fn migrate(conn: &SqliteConn) -> Result<bool, String> {
     conn.exec_batch(SCHEMA_SQL)?;
     migrate_forum_clocks(conn)?;
     conn.exec_batch(include_str!("forum_quotes.sql"))?;
+    conn.exec_batch(include_str!("forum_claims/receipts.sql"))?;
     conn.exec_batch(include_str!("session_views.sql"))?;
     conn.exec_batch(include_str!("missions.sql"))?;
     missions::migrate_price_basis(conn)?;
@@ -1013,58 +1016,80 @@ impl VaporStore {
     /// Reads up to `limit` pending deduplicated [`SyncOp`]s from `_vapor_outbox` ordered by `local_seq ASC`.
     pub fn pending_outbox_ops(&self, limit: usize) -> Result<Vec<SyncOp>, String> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let rows = guard.conn.query(
-            "SELECT local_seq, namespace, table_name, pk, op, hlc, fence, changed_cols_json, envelope_json
-             FROM _vapor_outbox WHERE local_seq NOT IN (SELECT local_seq FROM _vapor_sync_deferred)
-             ORDER BY local_seq ASC
-             LIMIT ?1",
-            &[SqlVal::from(limit as i64)],
-        )?;
-        let mut ops = Vec::with_capacity(rows.len());
-        for row in rows {
-            let changed_cols: Vec<String> = row.json(7).unwrap_or_default();
-            let mut envelope: Value = row.json(8).unwrap_or(Value::Object(Default::default()));
-            let namespace = row.get_string(1);
-            let op = row.get_string(4);
-            // Older Forum triggers on newer SQLite stored the per-field clock object
-            // as JSON text. Preserve already queued edits without rewriting the outbox.
-            if namespace == "plugin:forum"
-                && op == "upsert"
-                && let Some(clocks) = envelope.get_mut("_col_hlcs")
-                && let Some(raw) = clocks.as_str()
-                && let Ok(Value::Object(fields)) = serde_json::from_str(raw)
-                && fields.values().all(Value::is_string)
-            {
-                *clocks = Value::Object(fields);
+        let mut ops = Vec::new();
+        let mut after = 0_i64;
+        while ops.len() < limit {
+            let remaining = i64::try_from(limit - ops.len()).unwrap_or(i64::MAX);
+            let rows = guard.conn.query(
+                "SELECT local_seq, namespace, table_name, pk, op, hlc, fence, changed_cols_json, envelope_json
+                 FROM _vapor_outbox WHERE local_seq > ?2 AND local_seq NOT IN (SELECT local_seq FROM _vapor_sync_deferred)
+                 ORDER BY local_seq ASC LIMIT ?1",
+                &[remaining.into(), after.into()],
+            )?;
+            let Some(last) = rows.last() else { break };
+            after = last.get_i64(0);
+            let mut deferred = false;
+            for row in rows {
+                let changed_cols: Vec<String> = row.json(7).unwrap_or_default();
+                let mut envelope: Value = row.json(8).unwrap_or(Value::Object(Default::default()));
+                let namespace = row.get_string(1);
+                let table = row.get_string(2);
+                let pk = row.get_string(3);
+                let op = row.get_string(4);
+                // Older Forum triggers on newer SQLite stored the per-field clock object
+                // as JSON text. Preserve already queued edits without rewriting the outbox.
+                if namespace == "plugin:forum"
+                    && op == "upsert"
+                    && let Some(clocks) = envelope.get_mut("_col_hlcs")
+                    && let Some(raw) = clocks.as_str()
+                    && let Ok(Value::Object(fields)) = serde_json::from_str(raw)
+                    && fields.values().all(Value::is_string)
+                {
+                    *clocks = Value::Object(fields);
+                }
+                if namespace == "core" && table == "core_tasks" && op == "upsert" {
+                    scrub::scrub_task_envelope(&pk, &mut envelope);
+                } else {
+                    scrub_secrets(&mut envelope);
+                }
+                // Every push reads its ops here, so this is where a session record and a
+                // session facet row take their sent form. It also covers rows queued by a
+                // build that sent them readable.
+                blank_sent_envelope(&namespace, &table, &pk, &mut envelope);
+                if namespace == "core"
+                    && table == "core_plugins"
+                    && op == "upsert"
+                    && (changed_cols != ["package"] || !offers::sendable(&pk, &envelope))
+                {
+                    // Keep older unreviewable bytes local. A newly queued replacement
+                    // gets its own sequence and can sync normally.
+                    guard.conn.execute("INSERT OR IGNORE INTO _vapor_sync_deferred SELECT local_seq,'package needs review' FROM _vapor_outbox WHERE local_seq=?1",
+                    &[row.get_i64(0).into()])?;
+                    deferred = true;
+                    continue;
+                }
+                ops.push(SyncOp {
+                    local_seq: row.get_i64(0),
+                    namespace,
+                    table,
+                    pk,
+                    op,
+                    hlc: HlcStamp(row.get_string(5)),
+                    fence: row.get_i64(6),
+                    changed_cols: changed_cols
+                        .into_iter()
+                        .filter(|k| k != "pid")
+                        .map(|k| {
+                            let v = envelope.get(&k).cloned().unwrap_or(Value::Null);
+                            (k, v)
+                        })
+                        .collect(),
+                    envelope,
+                });
             }
-            scrub_secrets(&mut envelope);
-            // Every push reads its ops here, so this is where a session record and a
-            // session facet row take their sent form. It also covers rows queued by a
-            // build that sent them readable.
-            blank_sent_envelope(
-                &namespace,
-                &row.get_string(2),
-                &row.get_string(3),
-                &mut envelope,
-            );
-            ops.push(SyncOp {
-                local_seq: row.get_i64(0),
-                namespace,
-                table: row.get_string(2),
-                pk: row.get_string(3),
-                op,
-                hlc: HlcStamp(row.get_string(5)),
-                fence: row.get_i64(6),
-                changed_cols: changed_cols
-                    .into_iter()
-                    .filter(|k| k != "pid")
-                    .map(|k| {
-                        let v = envelope.get(&k).cloned().unwrap_or(Value::Null);
-                        (k, v)
-                    })
-                    .collect(),
-                envelope,
-            });
+            if !deferred {
+                break;
+            }
         }
         Ok(ops)
     }
@@ -1861,17 +1886,18 @@ impl VaporStore {
 
         let task_rows = if filter_all {
             guard.conn.query(
-                "SELECT id, project, title, status, assignee, fence, advisory_paths_json, updated_at_secs, json_extract(envelope_json,'$.depends_on')
-                 FROM plugin_forum__tasks ORDER BY updated_at_secs DESC LIMIT 100",
+                "SELECT id, project, title, status, assignee, fence, advisory_paths_json, updated_at_secs, json_extract(envelope_json,'$.depends_on'), json_extract(envelope_json,'$.expires_at_secs')
+                 FROM _vapor_forum_tasks ORDER BY updated_at_secs DESC LIMIT 100",
                 &[],
             )?
         } else {
             guard.conn.query(
-                "SELECT id, project, title, status, assignee, fence, advisory_paths_json, updated_at_secs, json_extract(envelope_json,'$.depends_on')
-                 FROM plugin_forum__tasks WHERE project = ?1 ORDER BY updated_at_secs DESC LIMIT 100",
+                "SELECT id, project, title, status, assignee, fence, advisory_paths_json, updated_at_secs, json_extract(envelope_json,'$.depends_on'), json_extract(envelope_json,'$.expires_at_secs')
+                 FROM _vapor_forum_tasks WHERE project = ?1 ORDER BY updated_at_secs DESC LIMIT 100",
                 &[SqlVal::from(project)],
             )?
         };
+        let now = now_ms_system() / 1000;
         let mut tasks = Vec::with_capacity(task_rows.len());
         for r in task_rows {
             let tid = r.get_string(0);
@@ -1888,15 +1914,17 @@ impl VaporStore {
             deps.sort_unstable();
             deps.dedup();
             let advisory_paths: Vec<String> = r.json(6).unwrap_or_default();
+            let expires_at_secs = r.0[9].as_i64().and_then(|n| n.try_into().ok());
             tasks.push(ForumTask {
                 id: tid,
                 project: r.get_string(1),
                 title: r.get_string(2),
-                status: r.get_string(3),
+                status: forum_claims::display_status(&r.get_string(3), expires_at_secs, now).into(),
                 assignee: r.get_opt_string(4),
                 fence: r.get_i64(5),
                 advisory_paths,
                 depends_on: deps,
+                expires_at_secs,
                 updated_at_secs: r.get_u64(7),
             });
         }
@@ -1972,7 +2000,7 @@ impl VaporStore {
         max_tokens: usize,
     ) -> Result<ForumPrimeContext, String> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        forum_prime::build(&guard.conn, project, max_tokens)
+        forum_prime::build(&guard.conn, project, max_tokens, now_ms_system() / 1000)
     }
 
     // -------------------------------------------------------------------------
@@ -2090,6 +2118,20 @@ fn write_task(
         shadow_host,
     )
 }
+
+const TASK_UPSERT: &str = "INSERT INTO core_tasks
+         (id, record_json, facets_json, field_hlcs_json, hlc, fence, changed_cols_json, envelope_json, updated_at_secs, deleted)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0)
+         ON CONFLICT(id) DO UPDATE SET
+           record_json = excluded.record_json,
+           facets_json = excluded.facets_json,
+           field_hlcs_json = excluded.field_hlcs_json,
+           hlc = excluded.hlc,
+           fence = excluded.fence,
+           changed_cols_json = excluded.changed_cols_json,
+           envelope_json = excluded.envelope_json,
+           updated_at_secs = excluded.updated_at_secs,
+           deleted = 0";
 
 /// [`write_task`]; `restamp_facets` stamps and sends the facet bag even when it is unchanged.
 fn write_task_with(
@@ -2211,7 +2253,7 @@ fn write_task_with(
     let changed_cols_json = serde_json::to_string(&changed_cols).map_err(|e| e.to_string())?;
 
     // Outbound envelope is scrubbed before entering SQLite triggers / _vapor_outbox.
-    scrub_secrets(&mut new_val);
+    scrub::scrub_task_envelope(&task.id, &mut new_val);
     let envelope_json = {
         if let Some(object) = new_val.as_object_mut() {
             object.remove("pid");
@@ -2225,20 +2267,8 @@ fn write_task_with(
         serde_json::to_string(&new_val).map_err(|e| e.to_string())?
     };
 
-    conn.execute(
-        "INSERT INTO core_tasks
-         (id, record_json, facets_json, field_hlcs_json, hlc, fence, changed_cols_json, envelope_json, updated_at_secs, deleted)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0)
-         ON CONFLICT(id) DO UPDATE SET
-           record_json = excluded.record_json,
-           facets_json = excluded.facets_json,
-           field_hlcs_json = excluded.field_hlcs_json,
-           hlc = excluded.hlc,
-           fence = excluded.fence,
-           changed_cols_json = excluded.changed_cols_json,
-           envelope_json = excluded.envelope_json,
-           updated_at_secs = excluded.updated_at_secs,
-           deleted = 0",
+    conn.execute_cached(
+        TASK_UPSERT,
         &[
             SqlVal::from(task.id.as_str()),
             SqlVal::from(record_json),
@@ -2272,8 +2302,8 @@ fn write_task_with(
     Ok(())
 }
 
-/// Fields a host keeps on a record it ran, whatever arrives from the relay: everything
-/// that leaves the host empty, and the title unless a person pinned another one.
+/// A host keeps its own text and title, even if an older client sends a pin.
+// spec[impl sync.own-record.kept+2]
 const OWN_FIELDS: &[&str] = &[
     "prompt",
     "cwd",
@@ -2284,11 +2314,10 @@ const OWN_FIELDS: &[&str] = &[
     "rex_window",
     "rex_block",
     "title",
-    "title_pinned",
 ];
 
 /// The version of the sent form whose rewrite of queued bytes has run on this store.
-const SENT_FORM_VERSION: &str = "1";
+const SENT_FORM_VERSION: &str = "2";
 
 /// Rewrites, once per sent form, the queued bytes an older build wrote readable: session
 /// record and session facet row envelopes in the outbox, and the queued copy of each
@@ -2416,7 +2445,7 @@ fn keep_own_landing_text(own: &Value, incoming: &mut Value) {
 
 /// This host ran the session. A legacy row without `host_id` is this host's when its `id`
 /// field clock carries this device (as `task_history_origins` decides).
-// spec[ref sync.own-record.kept]
+// spec[ref sync.own-record.kept+2]
 fn own_record(
     local: &serde_json::Map<String, Value>,
     field_hlcs: &BTreeMap<String, HlcStamp>,
@@ -2430,21 +2459,6 @@ fn own_record(
     }
 }
 
-/// Whether an own record keeps its value of `col` against the incoming record `remote`.
-/// A title is taken only when a person pinned one that is not the relay's neutral title;
-/// a pin comes with such a title, and an unpin is always taken.
-// spec[impl sync.own-record.kept]
-fn keeps_own_field(col: &str, remote: &serde_json::Map<String, Value>) -> bool {
-    let pinned = remote.get("title_pinned") == Some(&Value::Bool(true));
-    let typed_title =
-        pinned && remote.get("title").and_then(Value::as_str) != Some(scrub::UNKNOWN_HOST_TITLE);
-    match col {
-        "title" => !typed_title,
-        "title_pinned" => pinned && !typed_title,
-        _ => OWN_FIELDS.contains(&col),
-    }
-}
-
 fn apply_change(
     conn: &SqliteConn,
     fts5_enabled: bool,
@@ -2452,6 +2466,36 @@ fn apply_change(
     ch: &SyncChange,
     report: &mut ApplySyncReport,
 ) -> Result<(), String> {
+    let authority = (ch.namespace == "plugin:forum" && ch.table == "tasks")
+        .then(|| vapor_proto::forum_claim::authority(&ch.pk))
+        .flatten();
+    let mut timed_claim = false;
+    if let Some(owner) = authority {
+        let projected =
+            ch.envelope.get("claim_protocol").and_then(Value::as_str) == Some("host-v1");
+        let local_scheme = forum_claims::timed_scheme(conn, &ch.pk)?;
+        // Only the host may allocate its reserved IDs. Preexisting free-form
+        // claims keep their original protocol, even when their name matches.
+        if local_scheme.is_none() && (owner == device || !projected) {
+            report.skipped_stale_fields += 1;
+            return Ok(());
+        }
+        timed_claim = projected || local_scheme == Some(true);
+        // A timed projection is one whole revision, and cannot change the owner's
+        // state or take over a historical free-form ID with the same spelling.
+        if timed_claim
+            && (owner == device
+                || !projected
+                || local_scheme == Some(false)
+                || ch.op != "upsert"
+                || ch.hlc.parse_parts().map(|(_, _, origin)| origin) != Some(owner)
+                || ch.fence <= 0
+                || ch.envelope.get("fence").and_then(Value::as_i64) != Some(ch.fence))
+        {
+            report.skipped_stale_fields += 1;
+            return Ok(());
+        }
+    }
     let mut hydrated;
     let ch = if ch
         .envelope
@@ -2575,7 +2619,7 @@ fn apply_change(
         return Ok(());
     }
     let merged;
-    let ch = if known_forum && ch.op == "upsert" && ch.table != "posts" {
+    let ch = if known_forum && ch.op == "upsert" && ch.table != "posts" && !timed_claim {
         merged = forum_merge::merge(conn, ch)?;
         &merged
     } else {
@@ -2592,7 +2636,7 @@ fn apply_change(
             apply_remote_forum_post(conn, fts5_enabled, ch, report)?;
         }
         ("plugin:forum", "tasks") => {
-            apply_remote_forum_task(conn, ch, report)?;
+            apply_remote_forum_task(conn, ch, report, timed_claim)?;
         }
         ("plugin:forum", "questions") => {
             apply_remote_forum_question(conn, fts5_enabled, ch, report)?;
@@ -2642,7 +2686,21 @@ fn apply_remote_core_task(
         return Ok(());
     }
 
-    let remote_obj = ch.envelope.as_object().ok_or("invalid remote task")?;
+    // A former client can send a title edit. Strip it before initial insert,
+    // field merges, and resurrection of a deleted record.
+    let mut legacy;
+    let envelope = if ch.envelope.get("title_pinned").is_some() {
+        legacy = ch.envelope.clone();
+        let fields = legacy.as_object_mut().ok_or("invalid remote task")?;
+        if let Some(title) = fields.get_mut("title") {
+            *title = Value::String(scrub::UNKNOWN_HOST_TITLE.into());
+        }
+        fields.remove("title_pinned");
+        &legacy
+    } else {
+        &ch.envelope
+    };
+    let remote_obj = envelope.as_object().ok_or("invalid remote task")?;
     if remote_obj.get("id").and_then(Value::as_str) != Some(&ch.pk) {
         return Err("remote task key mismatch".into());
     }
@@ -2671,13 +2729,13 @@ fn apply_remote_core_task(
 
         let mut any_applied = false;
         for col in candidate_cols {
-            if col == "pid" || col == "id" || col.starts_with('_') {
+            if col == "pid" || col == "id" || col == "title_pinned" || col.starts_with('_') {
                 continue;
             }
             // A synced wrapper identifier cannot prove that this host launched Rex.
             // Keep ordinary records' field clocks and cross-host updates intact.
             if own
-                && (keeps_own_field(&col, remote_obj)
+                && (OWN_FIELDS.contains(&col.as_str())
                     || (col == "session_id" && session_views::reserved_launch(conn, &ch.pk)?))
             {
                 report.skipped_stale_fields += 1;
@@ -2777,7 +2835,7 @@ fn apply_remote_core_task(
             return Ok(());
         }
         let mut remote_task =
-            serde_json::from_value::<TaskRecord>(ch.envelope.clone()).map_err(|e| e.to_string())?;
+            serde_json::from_value::<TaskRecord>(envelope.clone()).map_err(|e| e.to_string())?;
         if remote_task.id != ch.pk {
             return Err("remote task key mismatch".into());
         }
@@ -2786,7 +2844,7 @@ fn apply_remote_core_task(
         for k in remote_obj.keys() {
             field_hlcs.insert(k.clone(), ch.col_hlcs.get(k).unwrap_or(&ch.hlc).clone());
         }
-        let mut remote_record = ch.envelope.clone();
+        let mut remote_record = envelope.clone();
         if let Some(raw) = remote_record.as_object_mut() {
             raw.retain(|key, _| !key.starts_with('_'));
             raw.insert("pid".into(), Value::Null);
@@ -2801,9 +2859,6 @@ fn apply_remote_core_task(
                     raw.insert("facets".into(), facets);
                 }
                 for col in OWN_FIELDS.iter().chain(["id"].iter()) {
-                    if *col != "id" && !keeps_own_field(col, remote_obj) {
-                        continue;
-                    }
                     match local.get(*col) {
                         Some(value) => raw.insert((*col).to_owned(), value.clone()),
                         None => raw.remove(*col),
@@ -3011,6 +3066,7 @@ fn apply_remote_forum_task(
     conn: &SqliteConn,
     ch: &SyncChange,
     report: &mut ApplySyncReport,
+    timed: bool,
 ) -> Result<(), String> {
     let t = serde_json::from_value::<ForumTask>(ch.envelope.clone())
         .map_err(|e| format!("invalid Forum change: {e}"))?;
@@ -3032,7 +3088,9 @@ fn apply_remote_forum_task(
             report.skipped_stale_fields += 1;
             return Ok(());
         }
-        if remote_fence < local_fence || (remote_fence == local_fence && ch.hlc < local_hlc) {
+        if remote_fence < local_fence
+            || (remote_fence == local_fence && (timed || ch.hlc < local_hlc))
+        {
             report.skipped_stale_fields += 1;
             return Ok(());
         }
@@ -3055,7 +3113,9 @@ fn apply_remote_forum_task(
             SqlVal::from(t.id.as_str()),
             SqlVal::from(t.project.as_str()),
             SqlVal::from(t.title.as_str()),
-            SqlVal::from(t.status.as_str()),
+            // The relay authenticates the batch sender; the row clock alone
+            // does not authenticate its writer. Keep timed replicas advisory.
+            SqlVal::from(if timed { "unconfirmed" } else { t.status.as_str() }),
             SqlVal::from(t.assignee.clone()),
             SqlVal::from(remote_fence),
             SqlVal::from(paths_json),
@@ -3372,6 +3432,9 @@ fn paths_overlap(a: &[String], b: &[String]) -> bool {
 mod sent_text_tests;
 
 #[cfg(test)]
+mod task_id_sync_tests;
+
+#[cfg(test)]
 mod session_facet_tests;
 
 #[cfg(test)]
@@ -3643,7 +3706,6 @@ mod tests {
             model: None,
             attention: None,
             origin: TaskOrigin::Dispatch,
-            title_pinned: false,
             facets: BTreeMap::new(),
         }
     }
@@ -4125,8 +4187,7 @@ mod tests {
     #[test]
     fn field_level_hlc_lww_and_max_fence_resolve_concurrent_remote_changes() {
         let store_a = VaporStore::open_in_memory("aaaa0000aaaa0000").unwrap();
-        let mut base = sample_task("task-sync", "Initial title", 1000);
-        base.title_pinned = true;
+        let base = sample_task("task-sync", "Initial title", 1000);
         store_a.upsert_task_fenced(&base, 2, 1_000_000).unwrap();
         let initial_ops = store_a.pending_outbox_ops(10).unwrap();
         store_a.ack_pushed_ops(initial_ops[0].local_seq).unwrap();

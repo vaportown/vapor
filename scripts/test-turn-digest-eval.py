@@ -15,6 +15,9 @@ class TurnDigestEvaluation(unittest.TestCase):
         self.cases = json.loads(EVAL["CASES"].read_text())
         self.outputs = {
             c["id"]: {**copy.deepcopy(c["expected"]), "turn_summary": "Finished the check.",
+                      "chapter_title": "Release verification",
+                      "finalized_chapter": {"title":"Guide repair", "summary":c["current_chapter"]}
+                          if c["turn"] > 1 and c["expected"]["starts_chapter"] else None,
                       "chapter_summary": "The check completed and its result is available."}
             for c in self.cases
         }
@@ -34,6 +37,7 @@ class TurnDigestEvaluation(unittest.TestCase):
         self.assertEqual(score["boundaries_correct"], 8)
         self.assertEqual(score["asks_matched"], 2)
         self.outputs["guide.2"]["starts_chapter"] = True
+        self.outputs["guide.2"]["finalized_chapter"] = {"title": "Guide repair", "summary":"Verified the guide."}
         self.outputs["guide.3"]["asks"] = []
         self.outputs["review.2"]["asks"] = ["Vapor has queued the retry."]
         score = EVAL["evaluate"](self.cases, self.outputs)
@@ -50,11 +54,18 @@ class TurnDigestEvaluation(unittest.TestCase):
 
     def test_invalid_summary_or_first_boundary_is_rejected(self):
         for key, value in (("turn_summary", "long " * 41), ("chapter_summary", "first\nsecond"),
+                           ("chapter_title", "long " * 13), ("chapter_title", "Finished the check."),
+                           ("finalized_chapter", {"title":"Prior work", "summary":"Checked the draft."}),
                            ("starts_chapter", False), ("starts_chapter", 1)):
             outputs = copy.deepcopy(self.outputs)
             outputs["guide.1"][key] = value
             with self.assertRaises(ValueError):
                 EVAL["evaluate"](self.cases, outputs)
+
+    def test_a_boundary_must_finalize_the_previous_chapter(self):
+        self.outputs["guide.3"]["finalized_chapter"] = None
+        with self.assertRaises(ValueError):
+            EVAL["evaluate"](self.cases, self.outputs)
 
 
 if __name__ == "__main__":

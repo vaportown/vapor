@@ -433,12 +433,45 @@ def main(binary):
         assert status == 0 and b'BOUND-PTY-OK' in output, output[-900:]
         assert json.loads(native_args.read_text())[-len(reviewed):] == reviewed
         assert not (home / 'record').exists()
+        # Both native spellings have the same bounded meaning. Normalize here
+        # so an older managed client does not have to know the new switch.
+        for flag in ['--approve-for-me', '--not-so-yolo']:
+            prompt = ['--', '--approve-for-me']
+            status, output = run_on_pty(command('launch', KEY, binary, flag, *prompt))
+            assert status == 0 and b'BOUND-PTY-OK' in output, (flag, output[-900:])
+            assert json.loads(native_args.read_text())[-len(reviewed + prompt):] == reviewed + prompt
+            assert not (home / 'record').exists()
+        # Long options can carry their values after the first equals sign.
+        # Match the split form even for clients that only support separate values.
+        for options, forwarded in [
+            (['--sandbox=read-only'], ['--sandbox', 'read-only']),
+            (['--model=gpt-13-astra', '--ask-for-approval=untrusted'],
+             ['--model', 'gpt-13-astra', '--ask-for-approval', 'untrusted']),
+            (['--sandbox=workspace-write', '--ask-for-approval=on-request',
+              '--config=approvals_reviewer="auto_review"'], reviewed[:4] + ['--config', reviewed[5]]),
+        ]:
+            prompt = ['--', '--sandbox=workspace-write']
+            status, output = run_on_pty(command('launch', KEY, binary, *options, *prompt))
+            assert status == 0 and b'BOUND-PTY-OK' in output, (options, output[-900:])
+            assert json.loads(native_args.read_text())[-len(forwarded + prompt):] == forwarded + prompt
+            assert not (home / 'record').exists()
         # Flags in the prompt do not establish the selected sandbox or approval policy.
         for options in [
             reviewed[:2] + reviewed[4:], reviewed[2:], reviewed[4:] + ['--'] + reviewed[:4],
             reviewed + ['-a', 'untrusted'], reviewed + ['-s', 'read-only'],
             reviewed + ['--full-auto'], ['--dangerously-bypass-approvals-and-sandbox'] + reviewed,
             reviewed[:4] + ['-c', 'approvals_reviewer=unknown'],
+            ['--approve-for-me', '--not-so-yolo'], ['--not-so-yolo', '-s', 'read-only'],
+            ['-a', 'never', '--approve-for-me'], ['--approve-for-me', '--full-auto'],
+            ['--approve-for-me', '--dangerously-bypass-approvals-and-sandbox'],
+            ['--approve-for-me'] + reviewed[4:], reviewed[:2] + ['--approve-for-me'],
+            reviewed + reviewed[4:], reviewed + reviewed[:2], reviewed + reviewed[2:4],
+            ['--model='], ['--sandbox=--search'], ['--config=model_provider="other"'],
+            ['--search=yes'], ['--approve-for-me=1'], ['--=prompt'], ['--unknown=read-only'],
+            ['--sandbox=read-only', '--approve-for-me'], reviewed + ['--ask-for-approval=never'],
+            ['--ask-for-approval=on-request', '--config=approvals_reviewer=auto_review'],
+            ['--approve-for-me', '--config=approvals_reviewer=auto_review'],
+            ['--model', 'fixture', '--model=gpt-13-astra'],
         ]:
             native_args.unlink(missing_ok=True)
             refused = subprocess.run(command('launch', KEY, binary, *options), capture_output=True, timeout=5)
