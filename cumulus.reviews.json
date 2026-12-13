@@ -50,8 +50,8 @@
   "field.search": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "The in-memory example checked two pin positions per page, an empty first page with a continuation, and the same match and witness on the first ranked page. The ranked tail was empty. A stronger hit came first. A tie kept the earlier pin first. The wrong purpose, protected premise, expired disclosure, revoked grant, and later revision supplied no usable evidence. Read the sixteen-pin limit, default order, wire names, matching, and offset labels against the CLI and guide. Both native readers agreed on the 620 edit cases, including witness, project, timestamp, and order mutations.",
-    "fingerprint": "22fe6f8a82ff0e577f87aed0eb868978c6f523a7c4eb7ff2dffe8ea884bae1fe"
+    "evidence": "The in-memory example followed an empty pin page to the exact claim and its witness. Relevance returned that pair first and an empty tail. A stronger hit led, and ties kept pin order. A missing grant, a different purpose, a protected source, a later revision, expiry, and revocation yielded no usable match. Neither private marker entered the guide index. Compared the sixteen-pin limit, two-position offsets, literal text, direct links, order names, and time filters with the guide. All 622 edit cases passed, including both delivery deadline checks.",
+    "fingerprint": "7732c2d5b0a4efacff61f444edf463dd54f107b91a7d6d7df379532ae0f13027"
   },
   "forum.navigation": {
     "assessment": "supported",
@@ -164,14 +164,14 @@
   "release.archive": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "The release check counts the CLI and daemon once and the separate plugin host once. Commit 7d3dd48 set the combined Linux ARM64 limit to 21.25 MiB. The image limit stayed at 14.75 MiB. All four synthetic archives passed at their exact image, combined, and Trail limits. All twelve one-byte overruns and both invalid link layouts failed. Ran the updated guide query on budgets.json. Each of its four image and combined limits matches the table. The packaging check enforces 6 MiB for Trail.",
-    "fingerprint": "7229af2dc0b9e9c98db758e877ef9576186024e797294bb5098e63a737456812"
+    "evidence": "Run 49145990114 at 5f7ba5d0 supplied four runtime sizes and four native totals. The revised budgets match every table entry. Both archive modes call runtime-sizes.py before the optional smoke tests. All four synthetic archives passed exactly at the three limits, including the separate 6 MiB Trail limit. Each of twelve isolated one-byte overruns and two incorrect hard-link layouts failed.",
+    "fingerprint": "f5b575ea2a995773d1b8f8fcb64988162b26068e9505400db0a6fbb9d552c39d"
   },
   "release.shares": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "The upstream budgets at 3e70c6a cap the CLI at 6.5 MiB and the daemon at 10.5 MiB. CI run 49109147753 measured 10.253231 MiB for the daemon. The same runtime-sizes.py and check-budgets.sh split the savings. The 366 valid and 1,254 inconsistent synthetic inputs covered rounding and refusal. Editing either maximum reopened review. Compared the names in the amended guide with both budget entries and reviewed the byte rounding in runtime-sizes.py.",
-    "fingerprint": "2b45e76f4563c4a7897fee5f53e4fd40a33df6c318fd524758960e0937fa87d7"
+    "evidence": "Run 49145990114 at 5f7ba5d0 measured a CLI share of 6,851,636 bytes and a daemon share of 10,854,412 bytes. The guide and budgets give 6.75 MiB and 10.5 MiB, respectively. Linux CI calls check-budgets.sh with the release option. Synthetic inputs confirmed byte rounding for 609 valid pairs with even and odd link savings. The script rejected 198 inconsistent pairs.",
+    "fingerprint": "d8bcaeabe853835867e6333069aa31d1a84bb798151ef3843477b86995471a70"
   },
   "reset.background": {
     "assessment": "supported",

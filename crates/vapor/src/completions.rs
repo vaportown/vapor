@@ -141,7 +141,7 @@ const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "field",
         description: "Manage Field quotes, memory, selections, and fuel marks",
-        subcommands: &["quotes", "memory", "selection", "fuel-marks"],
+        subcommands: &["quotes", "memory", "selection", "fuel-marks", "feedback"],
         flags: &["--stdin", "--markdown", "-h", "--help"],
     },
     CommandSpec {
@@ -707,6 +707,9 @@ mod tests {
         let script = generate(Shell::Bash);
         assert!(script.contains("_vapor_completions()"));
         assert!(script.contains("complete -o default -F _vapor_completions vapor"));
+        assert!(
+            script.contains(r#"compgen -W "quotes memory selection fuel-marks feedback --stdin"#)
+        );
         for cmd in MAJOR_SUBCOMMANDS {
             assert!(
                 script.contains(cmd),
@@ -721,6 +724,9 @@ mod tests {
         assert!(script.starts_with("#compdef vapor\n"));
         assert!(script.contains("_vapor()"));
         assert!(script.contains("compdef _vapor vapor"));
+        assert!(script.contains(
+            "_values 'field options' 'quotes' 'memory' 'selection' 'fuel-marks' 'feedback'"
+        ));
         for cmd in MAJOR_SUBCOMMANDS {
             assert!(
                 script.contains(&format!("'{cmd}:")),
@@ -733,6 +739,9 @@ mod tests {
     fn fish_completion_contains_major_subcommands_and_structure() {
         let script = generate(Shell::Fish);
         assert!(script.contains("complete -c vapor -f"));
+        assert!(script.contains(
+            "__fish_seen_subcommand_from field' -a 'quotes memory selection fuel-marks feedback'"
+        ));
         for cmd in MAJOR_SUBCOMMANDS {
             assert!(
                 script.contains(&format!("-a '{cmd}'")),

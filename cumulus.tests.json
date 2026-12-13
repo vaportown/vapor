@@ -2012,9 +2012,23 @@
     },
     "field.delivery-expiry": {
       "path": "crates/vapor-store/src/field_memory/search.rs",
-      "before": "clock() >= delivery_deadline",
-      "after": "clock() > delivery_deadline",
+      "before": "|| clock() >= delivery_deadline",
+      "after": "|| clock() > delivery_deadline",
       "expect": ["field.search"],
+      "expectBroken": []
+    },
+    "field.feedback-expiry": {
+      "path": "crates/vapor-store/src/field_memory/search.rs",
+      "before": "if clock() >= delivery_deadline",
+      "after": "if clock() > delivery_deadline",
+      "expect": ["field.search"],
+      "expectBroken": []
+    },
+    "field.control-search-comment": {
+      "path": "crates/vapor-store/src/field_memory/search.rs",
+      "before": "Resolve only the supplied exact pins",
+      "after": "Resolve only the requested exact pins",
+      "expect": [],
       "expectBroken": []
     },
     "field.wrong-purpose": {
@@ -2908,14 +2922,14 @@
     },
     "release.gnu-runtime": {
       "path": "budgets.json",
-      "before": "\"imageMiB\": 16.75",
-      "after": "\"imageMiB\": 17.0",
+      "before": "\"imageMiB\": 17.0",
+      "after": "\"imageMiB\": 17.25",
       "expect": ["release.archive"],
       "expectBroken": ["release.archive"]
     },
     "release.musl-total": {
       "path": "budgets.json",
-      "before": "\"executablesMiB\": 25.5",
+      "before": "\"executablesMiB\": 25.75",
       "after": "\"executablesMiB\": 26.0",
       "expect": ["release.archive"],
       "expectBroken": ["release.archive"]
@@ -2950,7 +2964,7 @@
     },
     "release.cli-share": {
       "path": "budgets.json",
-      "before": "\"vapor_bin_mb\": {\n      \"max\": 6.5",
+      "before": "\"vapor_bin_mb\": {\n      \"max\": 6.75",
       "after": "\"vapor_bin_mb\": {\n      \"max\": 7.0",
       "expect": ["release.shares"],
       "expectBroken": ["release.shares"]

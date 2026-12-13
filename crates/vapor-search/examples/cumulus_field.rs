@@ -350,6 +350,7 @@ fn field(guide: &Guide, revoke: bool) {
     };
 
     let mut query = EvidenceSearch {
+        lookup_id: None,
         project: PROJECT.into(),
         pins: pins_for(guide.find("Falcon")[0]).unwrap(),
         purpose: Some(PURPOSE.into()),
