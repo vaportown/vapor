@@ -82,6 +82,42 @@ pub struct Switches {
     pub attempts: Distribution,
 }
 
+/// The last stage observed for a withdrawal. A missing measurement
+/// cannot say why a request left the screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WithdrawalStage {
+    BeforeLookup,
+    InReview,
+    AfterVerdict,
+    AfterWrite,
+    AfterHandoff,
+    Unmeasured,
+}
+
+impl WithdrawalStage {
+    // spec[impl health.review.outcomes]
+    fn observed(timing: Option<ReviewTiming>, reached_person: bool) -> Self {
+        if reached_person {
+            return Self::AfterHandoff;
+        }
+        let Some(t) = timing else {
+            return Self::Unmeasured;
+        };
+        if t.request_to_write_ms.is_some() || t.verdict_to_write_ms.is_some() {
+            Self::AfterWrite
+        } else if t.judge_ms.is_some() || t.verdict_delivery_ms.is_some() {
+            Self::AfterVerdict
+        } else if t.lookup_ms.is_some() || t.queue_ms.is_some() {
+            Self::InReview
+        } else if t.withdrawn_ms.is_some() {
+            Self::BeforeLookup
+        } else {
+            Self::Unmeasured
+        }
+    }
+}
+
 #[derive(Debug, Default, Serialize)]
 pub struct Approvals {
     pub auto: u64,
@@ -93,11 +129,13 @@ pub struct Approvals {
     pub answered: u64,
     pub declined: u64,
     pub withdrawn: u64,
+    pub withdrawn_at: std::collections::BTreeMap<WithdrawalStage, u64>,
     pub failed: u64,
     pub reached_person: u64,
     pub causes: std::collections::BTreeMap<ReviewCause, u64>,
     pub autonomy: Fraction,
     pub intervention: Fraction,
+    pub withdrawal: Fraction,
     pub oldest_review_age_secs: Option<u64>,
     pub oldest_wait_age_secs: Option<u64>,
     pub untimed: u64,
@@ -214,6 +252,8 @@ struct Series {
     tokens: Vec<u64>,
     automatic: u64,
     interrupted: u64,
+    closed_auto: u64,
+    withdrawn_auto: u64,
     attempted: u64,
 }
 
@@ -330,6 +370,10 @@ impl Window {
                 match mode {
                     ReviewMode::Auto => {
                         approvals.auto += 1;
+                        if let Some(withdrawn) = outcome.withdrawal() {
+                            series.closed_auto += 1;
+                            series.withdrawn_auto += u64::from(withdrawn);
+                        }
                         match outcome.intervention(reached_person) {
                             Some(true) => series.interrupted += 1,
                             Some(false) => {
@@ -356,7 +400,11 @@ impl Window {
                     ReviewOutcome::Escalated => approvals.waiting += 1,
                     ReviewOutcome::Answered => approvals.answered += 1,
                     ReviewOutcome::Declined => approvals.declined += 1,
-                    ReviewOutcome::Withdrawn => approvals.withdrawn += 1,
+                    ReviewOutcome::Withdrawn => {
+                        approvals.withdrawn += 1;
+                        let stage = WithdrawalStage::observed(timing, reached_person);
+                        *approvals.withdrawn_at.entry(stage).or_default() += 1;
+                    }
                     ReviewOutcome::Failed => {}
                 }
                 // The row time advances on escalation, so each open clock
@@ -480,6 +528,7 @@ impl Window {
         let decided = series.automatic + series.interrupted;
         a.autonomy = Fraction::of(series.automatic, decided);
         a.intervention = Fraction::of(series.interrupted, decided);
+        a.withdrawal = Fraction::of(series.withdrawn_auto, series.closed_auto);
         a.queue_ms = Distribution::summarize(series.queue_ms);
         a.lookup_ms = Distribution::summarize(series.lookup_ms);
         a.judge_ms = Distribution::summarize(series.judge_ms);

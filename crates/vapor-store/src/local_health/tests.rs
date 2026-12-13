@@ -1215,6 +1215,57 @@ fn a_withdrawn_request_preserves_its_fault_but_never_adds_a_success() {
     assert_eq!(a.causes[&ReviewCause::JudgeAsked], 1);
 }
 
+// spec[verify health.review.outcomes]
+#[test]
+fn a_withdrawal_records_the_last_observed_stage_once_without_inventing_a_decision() {
+    let mut timing = ReviewTiming {
+        withdrawn_ms: Some(100),
+        ..ReviewTiming::default()
+    };
+    let row = |timing, reached_person| {
+        (
+            0,
+            Sample::Approval {
+                outcome: ReviewOutcome::Withdrawn,
+                mode: ReviewMode::Auto,
+                reached_person,
+                cause: reached_person.then_some(ReviewCause::ClientIgnored),
+                review_ms: None,
+                person_ms: None,
+                timing,
+            },
+        )
+    };
+    let mut samples = vec![row(None, false), row(Some(timing), false)];
+    timing.queue_ms = Some(0);
+    samples.push(row(Some(timing), false));
+    timing.lookup_ms = Some(3);
+    samples.push(row(Some(timing), false));
+    timing.judge_ms = Some(20);
+    samples.push(row(Some(timing), false));
+    timing.verdict_delivery_ms = Some(0);
+    samples.push(row(Some(timing), false));
+    timing.request_to_write_ms = Some(50);
+    samples.push(row(Some(timing), false));
+    samples.push(row(Some(timing), true));
+    let a = Window::from_rows("build", samples.into_iter()).approvals;
+    assert_eq!(
+        (a.withdrawn, a.approved, a.reached_person, a.failed),
+        (8, 0, 1, 1)
+    );
+    assert_eq!(a.intervention.denominator, 1);
+    assert_eq!(a.technical_failure.denominator, 1);
+    assert_eq!(a.auto_review_ms.count, 0);
+    let data = serde_json::to_value(a).unwrap();
+    assert_eq!(
+        data["withdrawn_at"],
+        serde_json::json!({
+            "unmeasured": 1, "before_lookup": 1, "in_review": 2,
+            "after_verdict": 2, "after_write": 1, "after_handoff": 1,
+        })
+    );
+}
+
 // spec[verify health.sample.evidence]
 #[test]
 fn pending_ages_start_at_the_latest_state_and_leave_the_window_on_completion() {
@@ -1259,6 +1310,78 @@ fn pending_ages_start_at_the_latest_state_and_leave_the_window_on_completion() {
     assert_eq!(report()["oldest_review_age_secs"], 0);
     emit("three", ReviewOutcome::Approved, 100);
     assert!(report()["oldest_review_age_secs"].is_null());
+}
+
+// spec[verify health.review.outcomes] spec[verify health.development.revisions]
+#[test]
+fn only_closed_auto_requests_set_the_withdrawal_rate() {
+    use ReviewMode::{Auto, Off, Review};
+    use ReviewOutcome::{Answered, Approved, Declined, Escalated, Failed, Reviewing, Withdrawn};
+    let request = |mode, outcome, reached_person| Sample::Approval {
+        mode,
+        outcome,
+        reached_person,
+        cause: None,
+        review_ms: None,
+        person_ms: None,
+        timing: None,
+    };
+    let excluded = [
+        request(Review, Withdrawn, true),
+        request(Off, Withdrawn, true),
+        request(Auto, Reviewing, false),
+        request(Auto, Escalated, true),
+        request(Auto, Failed, false),
+    ];
+    let closed = [
+        request(Auto, Withdrawn, true),
+        request(Auto, Withdrawn, false),
+        request(Auto, Answered, true),
+        request(Auto, Declined, true),
+        request(Auto, Approved, false),
+    ];
+    let rows = excluded.into_iter().chain(closed).map(|s| (0, s));
+    let a = Window::from_rows("build", rows).approvals;
+    assert_eq!(a.withdrawn, 4);
+    let rate = &serde_json::to_value(a).unwrap()["withdrawal"];
+    assert_eq!(
+        rate,
+        &serde_json::json!({"numerator":2, "denominator":5, "percent":40.0})
+    );
+    for (n, reverse, signal) in [
+        (19, false, "too_few"),
+        (20, false, "review"),
+        (20, true, "improved"),
+    ] {
+        let mut comparisons = compare::Comparisons::default();
+        for current in [false, true] {
+            for sample in excluded {
+                comparisons.observe(current, Default::default(), sample);
+            }
+            for i in 0..n {
+                let sample = if current != reverse {
+                    request(Auto, Withdrawn, i % 2 == 0)
+                } else {
+                    request(Auto, Approved, false)
+                };
+                comparisons.observe(current, Default::default(), sample);
+            }
+        }
+        comparisons.observe(true, [vec![1], vec![], vec![]], closed[0]);
+        let changes = serde_json::to_value(comparisons.finish(Scope::default())).unwrap();
+        let rate = changes
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["metric"] == "auto_review_withdrawal")
+            .unwrap();
+        assert_eq!(rate["unit"], "withdrawal_percent");
+        assert_eq!(rate["groups"], 1);
+        assert_eq!(rate["per_build"], n);
+        assert_eq!(rate["signal"], signal);
+        assert_eq!(rate["previous"], if reverse { 100.0 } else { 0.0 });
+        assert_eq!(rate["current"], if reverse { 0.0 } else { 100.0 });
+    }
 }
 
 // spec[verify health.development.revisions] spec[verify health.review.outcomes]
@@ -1321,7 +1444,12 @@ fn matched_auto_interventions_include_handoffs_without_judging_them_as_faults() 
             .find(|c| c.metric == Metric::AutoReviewFailure)
             .unwrap();
         assert_eq!((failures.previous, failures.current), (0.0, 0.0));
-        assert_eq!(changes.len(), 2);
+        assert!(
+            changes
+                .iter()
+                .any(|c| c.metric == Metric::AutoReviewWithdrawal)
+        );
+        assert_eq!(changes.len(), 3);
     }
 }
 

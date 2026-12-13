@@ -103,6 +103,16 @@ impl ReviewOutcome {
         }
     }
 
+    /// Compare requests with a recorded closure. An open handoff or a
+    /// legacy failure without a final answer tells us nothing about withdrawal.
+    pub(super) fn withdrawal(self) -> Option<bool> {
+        match self {
+            Self::Withdrawn => Some(true),
+            Self::Approved | Self::Answered | Self::Declined => Some(false),
+            Self::Reviewing | Self::Escalated | Self::Failed => None,
+        }
+    }
+
     /// An escalation can be correct. A failed attempt stays a failure even
     /// after someone else answers the request. An unattempted review cannot
     /// contribute a success to the denominator.
