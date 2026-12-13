@@ -140,9 +140,16 @@ const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "field",
-        description: "Manage Field quotes, memory, selections, and fuel marks",
-        subcommands: &["quotes", "memory", "selection", "fuel-marks", "feedback"],
-        flags: &["--stdin", "--markdown", "-h", "--help"],
+        description: "Manage Field apps, quotes, memory, selections, and fuel marks",
+        subcommands: &[
+            "app",
+            "quotes",
+            "memory",
+            "selection",
+            "fuel-marks",
+            "feedback",
+        ],
+        flags: &["--stdin", "--markdown", "--app", "--digest", "-h", "--help"],
     },
     CommandSpec {
         name: "history",
@@ -708,7 +715,7 @@ mod tests {
         assert!(script.contains("_vapor_completions()"));
         assert!(script.contains("complete -o default -F _vapor_completions vapor"));
         assert!(
-            script.contains(r#"compgen -W "quotes memory selection fuel-marks feedback --stdin"#)
+            script.contains(r#"compgen -W "app quotes memory selection fuel-marks feedback --stdin --markdown --app --digest"#)
         );
         for cmd in MAJOR_SUBCOMMANDS {
             assert!(
@@ -725,7 +732,7 @@ mod tests {
         assert!(script.contains("_vapor()"));
         assert!(script.contains("compdef _vapor vapor"));
         assert!(script.contains(
-            "_values 'field options' 'quotes' 'memory' 'selection' 'fuel-marks' 'feedback'"
+            "_values 'field options' 'app' 'quotes' 'memory' 'selection' 'fuel-marks' 'feedback' '--stdin' '--markdown' '--app' '--digest'"
         ));
         for cmd in MAJOR_SUBCOMMANDS {
             assert!(
@@ -740,8 +747,11 @@ mod tests {
         let script = generate(Shell::Fish);
         assert!(script.contains("complete -c vapor -f"));
         assert!(script.contains(
-            "__fish_seen_subcommand_from field' -a 'quotes memory selection fuel-marks feedback'"
+            "__fish_seen_subcommand_from field' -a 'app quotes memory selection fuel-marks feedback'"
         ));
+        for option in ["app", "digest"] {
+            assert!(script.contains(&format!("__fish_seen_subcommand_from field' -l {option}")));
+        }
         for cmd in MAJOR_SUBCOMMANDS {
             assert!(
                 script.contains(&format!("-a '{cmd}'")),

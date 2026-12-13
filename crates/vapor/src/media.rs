@@ -6,6 +6,20 @@ use std::{fs::OpenOptions, io::Read, path::Path};
 const MAX_BYTES: usize = 4 * 1024 * 1024;
 
 pub(crate) fn read_file(path: &Path) -> Result<Vec<u8>, String> {
+    read_bounded_file(
+        path,
+        MAX_BYTES,
+        "Choose a regular media file of at most 4 MiB",
+        "Media exceeds 4 MiB",
+    )
+}
+
+pub(crate) fn read_bounded_file(
+    path: &Path,
+    limit: usize,
+    wrong_size: &str,
+    over_limit: &str,
+) -> Result<Vec<u8>, String> {
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -15,15 +29,15 @@ pub(crate) fn read_file(path: &Path) -> Result<Vec<u8>, String> {
     }
     let file = options.open(path).map_err(|e| e.to_string())?;
     let metadata = file.metadata().map_err(|e| e.to_string())?;
-    if !metadata.is_file() || metadata.len() > MAX_BYTES as u64 {
-        return Err("Choose a regular media file of at most 4 MiB".into());
+    if !metadata.is_file() || metadata.len() > limit as u64 {
+        return Err(wrong_size.into());
     }
     let mut bytes = Vec::with_capacity(metadata.len() as usize);
-    file.take(MAX_BYTES as u64 + 1)
+    file.take(limit as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(|e| e.to_string())?;
-    if bytes.len() > MAX_BYTES {
-        return Err("Media exceeds 4 MiB".into());
+    if bytes.len() > limit {
+        return Err(over_limit.into());
     }
     Ok(bytes)
 }
