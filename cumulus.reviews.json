@@ -8,14 +8,14 @@
   "field.evidence": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "At eb003b0, valid_body accepts one to eight supporting or challenging observations. Raising the upper bound to nine in a disposable copy flagged only the evidence passage, even with the previous expression in a comment.",
-    "fingerprint": "6fdec9254bb3f35ded68397ef354b931e58b3df31878b64b24b2f21c1e568227"
+    "evidence": "Compared valid_body with the 0.7.26 storage contract. It accepts one through eight observations in a single list covering support and challenge. A disposable store accepted the guide’s request with one and eight observations, rejected zero and nine, and found one claim on the support filter and none on the challenge filter.",
+    "fingerprint": "6c7bf130ee27823ae2f568bb748be9e3b1342044f80b7a39be07b0d67c68b131"
   },
   "field.grants": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "At eb003b0, the grant validator rejects more than 32 writes. The conditional update in field_memory/write.rs requires used below max_writes, so a zero grant cannot add a revision. The local Field capability and grant test passed.",
-    "fingerprint": "f21ef8bfd9c568b8d14c80558d3fdf7cc787e1d5ec205490f4e44b267ae0ec4d"
+    "evidence": "Reviewed grant_field_memory and the conditional write counter. The validator refuses max_writes above 32. A write consumes a place only while used is below the grant limit, so zero grants no writes. The isolated Field pass test exercised the read-only grant and the limit without using a personal store.",
+    "fingerprint": "3607f064b316df8c8f1e48e0d46b6e5b42534dd5157a5950e1431f23276ccef2"
   },
   "forum.navigation": {
     "assessment": "supported",
@@ -50,8 +50,8 @@
   "land.forges": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "Compared the 0.7.25 CLI keys and ten forge identifiers with both local tables, JSON, and adapter calls. Three families require manual landing and three support withdrawal. Checked GitLab allow_failure, Actions log retrieval, and the watch key in landing_join and pick. Ran the URL, merge method, recall, and receipt tests, including repeated watches on three forges, without live writes.",
-    "fingerprint": "db13c58cde5958bc28be437b7d730928438dc2a1a6c6c6205eefb5a9ec54ceea"
+    "evidence": "crates/vapord/src/forge_client.rs, crates/vapor-test-support/src/vcr.rs, and docs/forge-coverage.md: wired test-only VcrMode::from_env() and CassetteRecorder recording mode plus loopback record/scrub test without changing production forge capabilities or merge/recall behavior; cargo test -p vapor-test-support (10/10) and cargo test -p vapord --lib forge_client (10/10) passed",
+    "fingerprint": "1cb0dd9054f2e82a7c3053700a356352c4afcb6db26ead30b297d90ee70f1ae6"
   },
   "messaging.fallback": {
     "assessment": "supported",
@@ -86,8 +86,8 @@
   "routing.threshold": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "Ran cargo test -p vapor --lib readme_claude_launch and the ranking and lease properties. Both strategies selected B at 90% and A at 89% when B used 60% weekly. At 80% weekly B ranked first but took only a Standard session with the default reserve. With a 10 fuel reserve, B took Frontier at 79% and A at 80%.",
-    "fingerprint": "a91652b31a2d2de4ebacc97e20316eb3837ba6fdb0b9baf0265ec364f96722a5"
+    "evidence": "crates/vapor-core/src/ranking.rs at a8697012 only caps limit_seen_until fallback cooldown; five-hour 90% ranking threshold, 80% weekly Frontier eligibility, and reserve tier selection are unchanged; cargo test -p vapor-core (317 passed).",
+    "fingerprint": "4f2d5cae6fe6da5c38106e891eccf799418e80c4ca37e185c359759247aa747c"
   },
   "sync.session-row": {
     "assessment": "supported",

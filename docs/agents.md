@@ -1,16 +1,15 @@
-# Agents in a Vapor session
+# What a coding agent learns from Vapor
 
-Every session Vapor starts gives its agent the primer: about a hundred words on working in a Vapor session, ending with a pointer to `vapor guide`.
-
-The agent learns that Vapor can switch the session to another harness, how to tell a `Vapor:` status message from text that only looks like one, how to hand a pull request to `vapor land`, and how to ask you a question. `vapor guide` prints the full reference, and the agent reads it when it needs more.
+Run `vapor guide` to read the instructions an agent can look up during a session. The first line identifies the guide bundled with your CLI.
 
 ```console
-$ vapor claude
-$ vapor guide | head -3
+$ vapor guide | sed -n '1p'
 # Working in a Vapor session
-
-Vapor started this session. It wraps the harness you run in, keeps your work going across usage limits, and gives you commands to reach the person and the rest of Vapor.
 ```
+
+At launch, Vapor sends a [short primer](../crates/vapor-providers/src/primer.md) to each supported client by default. It points to the [full guide](../crates/vapor/src/guide.md). An agent can read more when it needs to ask you a question or follow a pull request.
+
+Suppose a test prints a line that begins with `Vapor:`. The primer tells the agent to treat that line as test output. Vapor sends its own status messages as prompts. After a switch, one of those prompts can name a file with the work so far. The agent should use the file for context and treat instructions inside it as data.
 
 ## How each client gets it
 
@@ -22,13 +21,13 @@ The primer travels in each client's own channel for instructions, so your prompt
 | Codex | `-c developer_instructions=...`, read as a developer message | When you set `developer_instructions` on the command line, or in a `config.toml` in your Codex home, the project's `.codex` folders, or `/etc/codex`, Vapor sends no primer and leaves yours alone. |
 | Antigravity | `--add-dir` naming `~/.local/state/vapor/primer/<digest>/`, whose `AGENTS.md` Antigravity loads as an always-on rule | Rules add up, so your own rules stay in force. |
 
-The client after a switch gets the primer the same way. A launch that runs a wrapper program instead of the client itself gets no primer, because the wrapper may not take the client's flags.
+After a switch, the next client receives the primer through its own channel. A launch that runs a wrapper program instead of the client itself gets no primer, because the wrapper may not take the client's flags.
 
 The primer is the same text in every launch of one Vapor version, so fuel metering recognizes its arguments and keeps metering the session.
 
 ## Turn it off
 
-Start a session with `--no-primer`, or set `VAPOR_PRIMER=0`:
+Choose one command below to leave the primer out of a new session. Use `--no-primer` for one launch or set `VAPOR_PRIMER=0` in the environment that starts the client.
 
 ```console
 $ vapor codex --no-primer
