@@ -86,6 +86,7 @@ impl Worker {
         facts: &SessionFacts,
         fast: Option<OversightLevel>,
         deadline: Duration,
+        wake: impl FnOnce() + Send + 'static,
     ) -> Option<Decision> {
         if let Some(check) = &pending.checking {
             if check.home != facts.home || check.fast != fast {
@@ -135,6 +136,7 @@ impl Worker {
                         Decision::Changed
                     };
                     let _ = answer.set(decision);
+                    wake();
                 }
             })
         else {

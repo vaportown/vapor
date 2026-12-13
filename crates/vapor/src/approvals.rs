@@ -350,19 +350,21 @@ enum Phase {
 }
 
 /// The caller may retry a confirmation only when the writer saw new
-/// output before attempting a write. Both states keep the first deadline.
+/// output before attempting a write. A partial frame can start the grace
+/// period before the writer receives a key. Retries keep the first deadline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Confirmation {
     NotOffered,
+    WaitingForFrame(Instant),
     Offered(Instant),
     Deferred(Instant),
 }
 
 impl Confirmation {
-    fn first_offer(self) -> Option<Instant> {
+    fn grace_start(self) -> Option<Instant> {
         match self {
             Self::NotOffered => None,
-            Self::Offered(at) | Self::Deferred(at) => Some(at),
+            Self::WaitingForFrame(at) | Self::Offered(at) | Self::Deferred(at) => Some(at),
         }
     }
 }
@@ -386,6 +388,7 @@ struct Pending {
     /// Input count before the first complete reading of this request.
     menu_generation: Option<u64>,
     reading_since: Instant,
+    reread_at: Option<Instant>,
     acted_on: Option<ApprovalRequest>,
     last_sent: Option<Instant>,
     moves: u32,
@@ -540,6 +543,15 @@ impl Approver {
             fast_allow: false,
             oversight: OversightLevel::Fast,
         }
+    }
+
+    /// Wake once to reread a settled choice. The wake carries no key or verdict.
+    pub(crate) fn poll_timeout(&mut self, now: Instant, normal: Duration) -> Duration {
+        self.current
+            .as_mut()
+            .filter(|pending| pending.phase == Phase::Approving)
+            .and_then(|pending| pending.reread_at.take())
+            .map_or(normal, |at| normal.min(at.saturating_duration_since(now)))
     }
 
     /// Enables or disables the Layer 0 deterministic fast-allow path.
@@ -738,7 +750,7 @@ impl Approver {
     }
 
     /// The writer can block after the last observation. Bound every key by
-    /// the request's lifetime and, after the first confirmation, its grace.
+    /// the request's lifetime and the grace for an attempted or delayed answer.
     pub(crate) fn key_deadline(&self) -> Option<Instant> {
         let pending = self.current.as_ref()?;
         if pending.phase != Phase::Approving {
@@ -747,7 +759,7 @@ impl Approver {
         let end = pending.first_seen.checked_add(LEFT_STANDING)?;
         let answer = pending
             .confirmation
-            .first_offer()
+            .grace_start()
             .and_then(|at| at.checked_add(self.pace.answer_grace));
         Some(answer.map_or(end, |until| end.min(until)))
     }
@@ -775,6 +787,23 @@ impl Approver {
             pending.confirmation = Confirmation::Deferred(first);
             pending.acted_on = None;
         }
+    }
+
+    /// An unfinished redraw cannot establish either a request or an answer.
+    /// Keep the same deadlines while the client owes us a complete frame.
+    // spec[impl approval-request.reread]
+    pub(crate) fn incomplete(&mut self, now: Instant, now_secs: u64) -> Option<ApprovalRecord> {
+        let pending = self.current.as_mut()?;
+        if pending.phase == Phase::Approving && pending.confirmation == Confirmation::NotOffered {
+            pending.confirmation = Confirmation::WaitingForFrame(now);
+        }
+        pending.expire(
+            now,
+            now_secs,
+            self.judge_deadline,
+            self.pace.answer_grace,
+            false,
+        )
     }
 
     /// A completed work frame separates menus even without an empty prompt.
@@ -895,7 +924,7 @@ impl Approver {
             modes,
         );
         if reading.is_some() {
-            self.advance_checks(now, now_secs, facts, || (*tail).clone(), &mut step);
+            self.advance_checks(now, now_secs, facts, || (*tail).clone(), || {}, &mut step);
         }
         step
     }
@@ -976,7 +1005,10 @@ impl Approver {
                         needs_person: !matches!(
                             done.phase,
                             Phase::Checking | Phase::Judging | Phase::Approving
-                        ) || done.confirmation != Confirmation::NotOffered,
+                        ) || matches!(
+                            done.confirmation,
+                            Confirmation::Offered(_) | Confirmation::Deferred(_)
+                        ),
                     });
                 }
                 step.records.push(settled(
@@ -1057,71 +1089,27 @@ impl Approver {
             }
         }
 
-        // A request Vapor stopped acting on, still on screen long after: the person who took
-        // it, or the client, left it, and it needs someone.
-        let stalled = match pending.phase {
-            Phase::Checking | Phase::Judging => {
-                now.duration_since(pending.first_seen) >= judge_deadline
-            }
-            Phase::PersonTook(at) => now.duration_since(at) >= LEFT_STANDING,
-            Phase::Approving => now.duration_since(pending.first_seen) >= LEFT_STANDING,
-            _ => false,
-        };
-        if stalled {
-            pending.answer_expired = pending.phase == Phase::Approving;
-            pending.cause = Some(match pending.phase {
-                Phase::Checking | Phase::Judging => ReviewCause::JudgeTimeout,
-                Phase::PersonTook(_) => ReviewCause::PersonTookOver,
-                _ => ReviewCause::DeliveryFailed,
-            });
-            pending.judging = None;
-            pending.phase = if matches!(pending.phase, Phase::PersonTook(_)) {
-                Phase::EscalatedAfterInput
-            } else {
-                Phase::Escalated
-            };
-            pending.record = settled(
-                pending.record.clone(),
-                ApprovalState::Escalated,
-                Some("The request is still waiting for an answer."),
-                now_secs,
-            );
-            step.records.push(pending.record.clone());
+        if let Some(record) = pending.expire(now, now_secs, judge_deadline, pace.answer_grace, true)
+        {
+            step.records.push(record);
             return step;
         }
 
         match pending.phase {
-            Phase::Approving
-                if pending
-                    .confirmation
-                    .first_offer()
-                    .is_some_and(|at| now.duration_since(at) >= pace.answer_grace) =>
-            {
-                // The Enter was handed out but never written: the screen withheld it or the
-                // write failed. The request needs the person, as an Enter the client
-                // ignored would.
-                pending.answer_expired = true;
-                pending.cause = Some(ReviewCause::DeliveryFailed);
-                pending.phase = Phase::Escalated;
-                pending.record = settled(
-                    pending.record.clone(),
-                    ApprovalState::Escalated,
-                    Some("Vapor could not write its answer to the client."),
-                    now_secs,
-                );
-                step.records.push(pending.record.clone());
-            }
             // A write may have reached the client even if its flush failed.
             // Pointer motion cannot authorize another key on this request.
             Phase::Approving if matches!(pending.confirmation, Confirmation::Offered(_)) => {}
             Phase::Approving => {
                 // spec[impl approval-request.reread]
                 let settle = pace.settle.min(APPROVAL_REDRAW_SETTLE);
-                if quiet_for < pace.output_quiet.min(settle)
-                    || now.duration_since(pending.reading_since) < settle
-                {
+                let quiet = pace.output_quiet.min(settle).saturating_sub(quiet_for);
+                let stable = settle.saturating_sub(now.duration_since(pending.reading_since));
+                let wait = quiet.max(stable);
+                if !wait.is_zero() {
+                    pending.reread_at = Some(now + wait);
                     return step;
                 }
+                pending.reread_at = None;
                 let key = request.next_step();
                 if pending.acted_on.as_ref() == Some(request) {
                     let waited = pending
@@ -1134,7 +1122,7 @@ impl Approver {
                 // Enter counts as pressed only once the caller has written it.
                 if key == FolderStep::Confirm {
                     pending.confirmation =
-                        Confirmation::Offered(pending.confirmation.first_offer().unwrap_or(now));
+                        Confirmation::Offered(pending.confirmation.grace_start().unwrap_or(now));
                 } else {
                     if pending.moves >= MAX_MOVES {
                         pending.cause = Some(ReviewCause::DeliveryFailed);
@@ -1153,18 +1141,6 @@ impl Approver {
                 pending.acted_on = Some(request.clone());
                 pending.last_sent = Some(now);
                 step.keys = Some(request.shortcut.unwrap_or_else(|| modes.key_for(key)));
-            }
-            Phase::Pressed(at) if now.duration_since(at) >= pace.answer_grace => {
-                // Enter changed nothing: the client did not take the answer.
-                pending.cause = Some(ReviewCause::ClientIgnored);
-                pending.phase = Phase::Escalated;
-                pending.record = settled(
-                    pending.record.clone(),
-                    ApprovalState::Escalated,
-                    Some("The client did not take Vapor's answer."),
-                    now_secs,
-                );
-                step.records.push(pending.record.clone());
             }
             _ => {}
         }
@@ -1331,6 +1307,7 @@ impl Approver {
             first_seen: now,
             menu_generation: None,
             reading_since: now,
+            reread_at: None,
             acted_on: None,
             last_sent: None,
             moves: 0,
@@ -1352,6 +1329,9 @@ impl Approver {
             )
             .expect("inline checks are not cancelled");
             judge = pending.checked(decision, now_secs, facts, screen_tail);
+            if pending.phase == Phase::Approving {
+                pending.reread_at = Some(now + self.pace.settle.min(APPROVAL_REDRAW_SETTLE));
+            }
         }
         (pending, judge)
     }
@@ -1368,6 +1348,7 @@ impl Approver {
         now_secs: u64,
         facts: &SessionFacts,
         screen_tail: impl FnOnce() -> String,
+        wake: impl FnOnce() + Send + 'static,
         step: &mut ApproverStep,
     ) {
         let fast = self.fast_policy();
@@ -1387,9 +1368,15 @@ impl Approver {
             }
             return;
         }
-        if let Some(decision) = self.checks.poll(pending, facts, fast, self.judge_deadline) {
+        if let Some(decision) = self
+            .checks
+            .poll(pending, facts, fast, self.judge_deadline, wake)
+        {
             step.judge = pending.checked(decision, now_secs, facts, screen_tail);
-            if pending.phase == Phase::Escalated {
+            if pending.phase == Phase::Approving {
+                // Revisit the screen and input before offering even a local answer.
+                pending.reread_at = Some(now);
+            } else if pending.phase == Phase::Escalated {
                 step.records.push(pending.record.clone());
             }
         }
@@ -1397,6 +1384,72 @@ impl Approver {
 }
 
 impl Pending {
+    // spec[impl approval-request.judge.unavailable]
+    fn expire(
+        &mut self,
+        now: Instant,
+        now_secs: u64,
+        judge_deadline: Duration,
+        answer_grace: Duration,
+        complete: bool,
+    ) -> Option<ApprovalRecord> {
+        let waiting = "The request is still waiting for an answer.";
+        let elapsed = now.saturating_duration_since(self.first_seen);
+        let (cause, reason) = match self.phase {
+            Phase::Checking | Phase::Judging if elapsed >= judge_deadline => {
+                (ReviewCause::JudgeTimeout, waiting)
+            }
+            Phase::PersonTook(at) if now.saturating_duration_since(at) >= LEFT_STANDING => {
+                (ReviewCause::PersonTookOver, waiting)
+            }
+            Phase::Approving if elapsed >= LEFT_STANDING => (ReviewCause::DeliveryFailed, waiting),
+            Phase::Approving
+                if self
+                    .confirmation
+                    .grace_start()
+                    .is_some_and(|at| now.saturating_duration_since(at) >= answer_grace) =>
+            {
+                (
+                    ReviewCause::DeliveryFailed,
+                    "Vapor could not write its answer to the client.",
+                )
+            }
+            Phase::Pressed(at) | Phase::Left(at, _)
+                if now.saturating_duration_since(at) >= answer_grace =>
+            {
+                if complete {
+                    (
+                        ReviewCause::ClientIgnored,
+                        "The client did not take Vapor's answer.",
+                    )
+                } else {
+                    (
+                        ReviewCause::DeliveryFailed,
+                        "Vapor could not confirm the answer. Check the terminal.",
+                    )
+                }
+            }
+            _ => return None,
+        };
+        self.answer_expired = self.phase == Phase::Approving;
+        self.cause = Some(cause);
+        self.judging = None;
+        self.checking = None;
+        self.deferred = None;
+        self.phase = if matches!(self.phase, Phase::PersonTook(_)) {
+            Phase::EscalatedAfterInput
+        } else {
+            Phase::Escalated
+        };
+        self.record = settled(
+            self.record.clone(),
+            ApprovalState::Escalated,
+            Some(reason),
+            now_secs,
+        );
+        Some(self.record.clone())
+    }
+
     fn checked(
         &mut self,
         decision: readings::Decision,
@@ -1667,6 +1720,128 @@ mod tests {
     }
 
     #[test]
+    fn approval_wake_keeps_the_redraw_window_without_an_extra_poll() {
+        // spec[verify approval-request.reread]
+        let mut rig = Rig::new(ApprovalMode::Auto);
+        let menu = request("cargo test", 0);
+        let id = rig.at(0, Some(&menu), None).judge.unwrap().0;
+        let normal = Duration::from_millis(20);
+        assert_eq!(rig.approver.poll_timeout(rig.start, normal), normal);
+        let verdict = Verdict::Approve {
+            rationale: "Tests.".into(),
+        };
+        let start = rig.start;
+        let at = |ms| start + Duration::from_millis(ms);
+        assert!(
+            rig.approver
+                .judged_at(&id, Ok((verdict, judge())), 1000, at(4))
+                .is_none()
+        );
+        assert!(rig.at(4, Some(&menu), None).keys.is_none());
+        assert_eq!(
+            rig.approver.poll_timeout(at(6), normal),
+            Duration::from_millis(9)
+        );
+        assert_eq!(rig.approver.poll_timeout(at(6), normal), normal);
+        assert!(rig.at(14, Some(&menu), None).keys.is_none());
+        assert_eq!(rig.approver.poll_timeout(at(16), normal), Duration::ZERO);
+        // A wake cannot authorize a different menu, even after the wait ends.
+        assert!(
+            rig.at(16, Some(&request("cargo check", 0)), None)
+                .keys
+                .is_none()
+        );
+        assert_eq!(rig.approver.poll_timeout(at(16), normal), normal);
+    }
+
+    #[test]
+    fn approval_wake_waits_for_output_and_choice_stability_on_local_answers() {
+        // spec[verify approval-request.reread]
+        let menu = request("cargo test -p vapor-vt", 0);
+        let normal = Duration::from_millis(20);
+        for selected in [0, 1] {
+            let mut rig = Rig::new(ApprovalMode::Auto);
+            rig.approver = rig.approver.with_fast_allow(true);
+            let start = rig.start;
+            let at = |ms| start + Duration::from_millis(ms);
+            let first = request(&menu.summary, selected);
+            let open = rig.at(0, Some(&first), None);
+            assert!(open.keys.is_none() && open.judge.is_none());
+            assert_eq!(
+                rig.approver.poll_timeout(at(6), normal),
+                Duration::from_millis(9)
+            );
+
+            // Output resumes at 14 ms, with or without a change of choice.
+            // Check quiet time alone, then reading stability alone.
+            for ms in [14, 15, 28, 29] {
+                let quiet = if selected == 0 { ms - 14 } else { 100 };
+                let step = rig.approver.observe(
+                    at(ms),
+                    1000,
+                    Some(&menu),
+                    false,
+                    Duration::from_millis(quiet),
+                    None,
+                    ProviderKind::Claude,
+                    &AccountId("claude:work".into()),
+                    &rig.facts,
+                    || "screen".into(),
+                    &rig.modes,
+                );
+                assert!(step.judge.is_none());
+                if ms == 29 {
+                    assert_eq!(step.keys, Some(&b"\r"[..]));
+                    rig.approver.key_written(at(ms));
+                    assert_eq!(rig.approver.poll_timeout(at(ms), normal), normal);
+                } else {
+                    assert!(step.keys.is_none());
+                    assert_eq!(
+                        rig.approver.poll_timeout(at(ms), normal),
+                        Duration::from_millis(29 - ms)
+                    );
+                }
+            }
+            assert!(rig.at(49, Some(&menu), None).keys.is_none());
+        }
+    }
+
+    #[test]
+    fn approval_wake_follows_the_last_long_menu_check() {
+        // spec[verify approval-request.reread]
+        let mut rig = Rig::new(ApprovalMode::Auto);
+        let menu = long_codex_menu();
+        let mut step = rig.approver.observe_before_input(
+            rig.start,
+            1000,
+            Some(&menu),
+            false,
+            Duration::from_secs(1),
+            None,
+            ProviderKind::Codex,
+            &AccountId("codex:work".into()),
+            &rig.facts,
+            || "screen".into(),
+            &rig.modes,
+        );
+        let (tx, rx) = std::sync::mpsc::channel();
+        rig.approver.advance_checks(
+            rig.start,
+            1000,
+            &rig.facts,
+            || "screen".into(),
+            move || tx.send(()).unwrap(),
+            &mut step,
+        );
+        assert!(step.keys.is_none() && step.judge.is_none());
+        rig.approver.checks.finish();
+        assert_eq!(rx.try_iter().count(), 1);
+        // The person moves before the wrapper handles the wake.
+        let next = rig.checked_at(40, Some(&menu), Some(0));
+        assert!(next.keys.is_none() && next.judge.is_none());
+    }
+
+    #[test]
     fn long_codex_checks_do_not_hand_the_menu_to_a_judge_on_the_reader() {
         for mode in [ApprovalMode::Auto, ApprovalMode::Review] {
             let mut rig = Rig::new(mode);
@@ -1725,8 +1900,14 @@ mod tests {
                 || "screen".into(),
                 &self.modes,
             );
-            self.approver
-                .advance_checks(now, stamp, &self.facts, || "screen".into(), &mut step);
+            self.approver.advance_checks(
+                now,
+                stamp,
+                &self.facts,
+                || "screen".into(),
+                || {},
+                &mut step,
+            );
             step
         }
     }
@@ -2260,6 +2441,88 @@ mod tests {
         let id = rig.at(0, Some(&r), None).judge.unwrap().0;
         approve(&mut rig, &id);
         (rig, r)
+    }
+
+    // spec[verify approval-request.reread]
+    #[test]
+    fn an_incomplete_redraw_neither_confirms_nor_extends_an_answer() {
+        for written in [false, true] {
+            let (mut rig, r) = approved_rig();
+            let offered = rig.start + Duration::from_millis(400);
+            if written {
+                assert!(rig.at(400, Some(&r), None).keys.is_some());
+            }
+            assert!(rig.approver.incomplete(offered, 1_000).is_none());
+            assert!(
+                rig.approver
+                    .incomplete(offered + Duration::from_millis(2_999), 1_003)
+                    .is_none()
+            );
+            let end = offered + Duration::from_secs(3);
+            let handoff = rig.approver.incomplete(end, 1_003).unwrap();
+            assert_eq!(handoff.state, ApprovalState::Escalated);
+            assert_eq!(rig.approver.answer_expired(&handoff.approval_id), !written);
+            assert_eq!(
+                rig.approver.review_cause(&handoff.approval_id),
+                Some(ReviewCause::DeliveryFailed)
+            );
+            assert!(!rig.approver.engaged());
+            assert!(rig.approver.incomplete(end, 1_004).is_none());
+            let next = rig.at(4_000, Some(&r), None);
+            assert_eq!(next, ApproverStep::default());
+            let done = rig
+                .approver
+                .client_exited(1_005, LastScreen::Unread)
+                .unwrap();
+            assert_eq!(done.state, ApprovalState::Withdrawn);
+        }
+    }
+
+    // spec[verify approval-request.reread]
+    #[test]
+    fn a_redraw_must_finish_before_the_original_answer_deadline() {
+        for (delay, on_time) in [(2_999, true), (3_000, false)] {
+            let (mut rig, r) = approved_rig();
+            let start = rig.start + Duration::from_millis(400);
+            assert!(rig.approver.incomplete(start, 1_000).is_none());
+            assert_eq!(
+                rig.approver.key_deadline(),
+                Some(start + Duration::from_secs(3))
+            );
+            let next = rig.at(400 + delay, Some(&r), None);
+            assert_eq!(next.keys.is_some(), on_time);
+            assert_eq!(next.records.is_empty(), on_time);
+            if !on_time {
+                assert_eq!(next.records[0].state, ApprovalState::Escalated);
+            }
+        }
+    }
+
+    // spec[verify approval-request.judge.unavailable]
+    #[test]
+    fn the_judge_clock_runs_while_a_frame_is_incomplete() {
+        let mut rig = Rig::new(ApprovalMode::Auto);
+        rig.approver.set_judge_deadline(Duration::from_secs(5));
+        let r = request("cargo test", 0);
+        let (id, _) = rig.at(0, Some(&r), None).judge.unwrap();
+        let active = rig.approver.watch_judgment(&id).unwrap();
+        let deadline = rig.start + Duration::from_secs(5);
+        assert!(
+            rig.approver
+                .incomplete(deadline - Duration::from_millis(1), 1_004)
+                .is_none()
+        );
+        assert_eq!(
+            rig.approver.incomplete(deadline, 1_005).unwrap().state,
+            ApprovalState::Escalated
+        );
+        assert!(!active());
+        assert_eq!(
+            rig.approver.review_cause(&id),
+            Some(ReviewCause::JudgeTimeout)
+        );
+        assert!(!rig.approver.answer_expired(&id));
+        assert!(rig.at(5_100, Some(&r), None).keys.is_none());
     }
 
     #[test]

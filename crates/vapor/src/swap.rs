@@ -1998,7 +1998,8 @@ fn compute_inbox_readiness(
 struct ApproverAtExit {
     approver: Approver,
     on_event: Option<EventCallback>,
-    prewarm_owned: bool,
+    activation: JudgeActivation,
+    standby: vapor_providers::judge::JudgeStandby,
 }
 
 impl std::ops::Deref for ApproverAtExit {
@@ -2022,9 +2023,37 @@ impl Drop for ApproverAtExit {
         {
             cb(PoolEvent::ApprovalUpdated(record));
         }
-        if self.prewarm_owned {
-            vapor_providers::judge::shutdown_standby();
+    }
+}
+
+#[derive(Default)]
+struct JudgeActivation(
+    Option<(
+        SessionPolicy,
+        AccountId,
+        vapor_core::approval::OversightLevel,
+    )>,
+);
+
+impl JudgeActivation {
+    fn changed(
+        &mut self,
+        policy: SessionPolicy,
+        account: &AccountId,
+        oversight: vapor_core::approval::OversightLevel,
+    ) -> bool {
+        if !policy.enabled {
+            return self.0.take().is_some();
         }
+        if let Some((previous, session, level)) = &self.0
+            && *previous == policy
+            && session == account
+            && *level == oversight
+        {
+            return false;
+        }
+        self.0 = Some((policy, account.clone(), oversight));
+        true
     }
 }
 
@@ -2749,9 +2778,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 + Duration::from_secs(15)
         };
         let mut oversight = session_oversight(active.provider);
-        let effective_judges = self.config.approvals.judges.effective_for(oversight);
         // Each judge gets its own time; past all of them, and a margin, the person decides.
-        let judge_deadline = judge_deadline_for(&effective_judges);
+        let judge_deadline =
+            judge_deadline_for(&self.config.approvals.judges.effective_for(oversight));
         let mut last_policy = self.approval_control.current();
         let may_prewarm = self.config.permits_judge_prewarm()
             && self.judge.is_none()
@@ -2767,7 +2796,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             .with_fast_allow(self.config.approvals.fast_allow && self.judge.is_none())
             .with_oversight(oversight),
             on_event: self.on_event.clone(),
-            prewarm_owned: false,
+            activation: JudgeActivation::default(),
+            standby: vapor_providers::judge::JudgeStandby::default(),
         };
         approver.apply_session_policy(last_policy.enabled, false, now_secs());
         let (judged_tx, judged_rx) = mpsc::channel::<(SessionPolicy, String, JudgeResult)>();
@@ -2825,7 +2855,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     if active.eof_seen {
                         Ok(PtyEvent::Eof)
                     } else {
-                        active.rx.recv_timeout(POLL_INTERVAL)
+                        active
+                            .rx
+                            .recv_timeout(approver.poll_timeout(Instant::now(), POLL_INTERVAL))
                     }
                 },
                 Ok,
@@ -3297,23 +3329,23 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 }
                 last_policy = policy;
             }
-            if policy.enabled && may_prewarm && !approver.prewarm_owned {
-                approver.prewarm_owned = true;
-                let transport = Arc::clone(&self.transport);
-                let judges = effective_judges.clone();
-                let session_account = active.account.id.clone();
-                let control = self.approval_control.clone();
-                std::thread::spawn(move || {
-                    if let Ok(accounts) = transport.list_accounts() {
-                        control.if_current(policy, || {
-                            vapor_providers::judge::prewarm_judge(
-                                &judges,
-                                &accounts,
-                                Some(&session_account),
-                            );
-                        });
-                    }
-                });
+            if may_prewarm
+                && approver
+                    .activation
+                    .changed(policy, &active.account.id, oversight)
+            {
+                if policy.enabled {
+                    let transport = Arc::clone(&self.transport);
+                    let control = self.approval_control.clone();
+                    approver.standby.activate(
+                        self.config.approvals.judges.effective_for(oversight),
+                        active.account.id.clone(),
+                        move || control.current() == policy,
+                        move || transport.list_accounts().ok(),
+                    );
+                } else {
+                    approver.standby.disable();
+                }
             }
             active.observe_launch_choice(
                 &self.approval_control,
@@ -3426,11 +3458,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     )?;
                 }
             }
+            let complete = active.screen.frame_complete() && active.screen.drawn_since_resize();
             if view.folder_question.is_none()
                 && view.account_copy.is_none()
                 && is_limit_state(view.classification).is_none()
-                && active.screen.frame_complete()
-                && active.screen.drawn_since_resize()
+                && complete
                 && self.approval_control.current() == policy
             {
                 let stamp = now_secs();
@@ -3468,11 +3500,15 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     && active.output_current()
                     && self.approval_control.current() == policy
                 {
+                    let wake = active.wake_tx.clone();
                     approver.advance_checks(
                         Instant::now(),
                         stamp,
                         &facts,
                         || active.screen.tail_text(40),
+                        move || {
+                            let _ = wake.send(PtyEvent::Wake);
+                        },
                         &mut step,
                     );
                 }
@@ -3508,6 +3544,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     let judges = self.config.approvals.judges.effective_for(oversight);
                     let judge = self.judge.clone();
                     let session_account = active.account.id.clone();
+                    let standby = approver.standby.ticket();
                     let done = judged_tx.clone();
                     let wake = active.wake_tx.clone();
                     let gate = self.approval_control.clone();
@@ -3530,7 +3567,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             },
                             |accounts| match &judge {
                                 Some(judge) => judge(&prompt),
-                                None => vapor_providers::judge::run_judge(
+                                None => standby.run_judge(
                                     &judges,
                                     accounts,
                                     Some(&session_account),
@@ -3549,6 +3586,19 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 }
                 for record in step.records {
                     refresh_work |= record.state.is_final();
+                    self.report_approval(
+                        record,
+                        &approver,
+                        &active,
+                        &mut host_out,
+                        &mut last_osc_status,
+                    )?;
+                }
+            } else if !complete && self.approval_control.current() == policy {
+                // A resize or a stalled synchronized update cannot supply
+                // an answer. Input and deadlines remain live between frames.
+                approver.input_before_display(now, router.selection().generation);
+                if let Some(record) = approver.incomplete(now, now_secs()) {
                     self.report_approval(
                         record,
                         &approver,
@@ -6467,6 +6517,27 @@ mod tests {
     }
 
     #[test]
+    fn prewarm_follows_account_oversight_and_each_policy_activation_once() {
+        use vapor_core::approval::OversightLevel::{Elevated, Fast};
+        let mut activation = JudgeActivation::default();
+        let control = SessionApproval::new(false);
+        let first = AccountId("first".into());
+        let second = AccountId("second".into());
+        assert!(!activation.changed(control.current(), &first, Fast));
+        control.set_enabled(true);
+        assert!(activation.changed(control.current(), &first, Elevated));
+        assert!(!activation.changed(control.current(), &first, Elevated));
+        assert!(activation.changed(control.current(), &second, Elevated));
+        assert!(activation.changed(control.current(), &second, Fast));
+        control.set_enabled(false);
+        control.set_enabled(true);
+        assert!(activation.changed(control.current(), &second, Fast));
+        control.set_enabled(false);
+        assert!(activation.changed(control.current(), &second, Fast));
+        assert!(!activation.changed(control.current(), &second, Fast));
+    }
+
+    #[test]
     fn private_mailbox_passes_cannot_prewarm_an_approval_judge() {
         use crate::approvals::ApprovalMode;
         let mut config = RunnerConfig::new(ProviderKind::Claude, ".");
@@ -7230,22 +7301,50 @@ mod tests {
 
     #[test]
     fn an_enter_whose_write_failed_is_not_reported_approved() {
-        // Every key write fails. The client clears the request once Vapor tried to press
-        // it, so only the failed write stands between the request and Approved.
-        let dir = unique_temp_dir("key-write-failed");
-        let failed = dir.join("failed");
+        // spec[verify health.review.outcomes]
+        use vapor_store::local_health::{Development, ReviewCause, Scope};
+        let dir = tempfile::tempdir().unwrap();
+        let store = Development::in_state(dir.path());
+        store.configure(true).unwrap();
+        let failed = dir.path().join("failed");
         super::key_hooks::KEYS_FAIL.with(|path| *path.borrow_mut() = Some(failed.clone()));
-        let states = run_approval_session(
+        let (states, result) = run_approval_with(
+            health::Health::fixture(&store),
             "key-write-failed-run",
             &format!(
                 "#!/bin/sh\nstty -icanon -echo\ncat '$QUESTION'\n{}{CLEAR}exit 0\n",
                 wait_for(&failed.to_string_lossy())
             ),
             approves,
+            BufWriter::default(),
         );
         super::key_hooks::KEYS_FAIL.with(|path| *path.borrow_mut() = None);
-        let _ = fs::remove_dir_all(&dir);
-        assert_eq!(states, [ApprovalState::Reviewing, ApprovalState::Withdrawn]);
+        assert_eq!(result.unwrap().exit_code, 0);
+        assert!(failed.is_file());
+        let a = store.report(Scope::default()).unwrap().current.approvals;
+        assert_eq!((a.auto, a.withdrawn, a.approved), (1, 1, 0));
+        assert_eq!((a.request_to_write_ms.count, a.acceptance_ms.count), (0, 0));
+
+        // The client can take longer than the grace period to see the marker.
+        // Only an expired write can put a handoff before the withdrawal.
+        if a.answer_expired == 0 {
+            assert_eq!((a.reached_person, a.failed), (0, 0));
+            assert_eq!(states, [ApprovalState::Reviewing, ApprovalState::Withdrawn]);
+        } else {
+            assert_eq!((a.answer_expired, a.reached_person, a.failed), (1, 1, 1));
+            assert_eq!(a.causes.get(&ReviewCause::DeliveryFailed), Some(&1));
+            assert!(
+                Duration::from_millis(a.review_ms.p50.unwrap()) >= Pace::default().answer_grace
+            );
+            assert_eq!(
+                states,
+                [
+                    ApprovalState::Reviewing,
+                    ApprovalState::Escalated,
+                    ApprovalState::Withdrawn,
+                ]
+            );
+        }
     }
 
     #[test]
@@ -7638,6 +7737,65 @@ mod tests {
 
         fn flush(&mut self) -> io::Result<()> {
             Err(io::Error::other("fixture failed to flush"))
+        }
+    }
+
+    #[test]
+    fn failed_approval_write_before_and_at_the_answer_deadline() {
+        // spec[verify approval-request.reread]
+        for still_open in [false, true] {
+            let (mut pty, _reader, attempts, pace) = idle_handoff_client();
+            // Fail inside the writer, after checking the screen under the lock.
+            let mut tried = attempts.clone();
+            pty.writer = Arc::new(Mutex::new(Box::new(FailingHost(move |bytes: &[u8]| {
+                tried.write_all(bytes).unwrap();
+                true
+            }))));
+            // Keep the writer's clock behind both synthetic observations.
+            let start = Instant::now() + Duration::from_secs(60);
+            let mut approver = approved_sample(&mut pty, start, pace);
+            let offered = start + Duration::from_millis(400);
+            let key = sample_step(&mut approver, &pty, offered).keys.unwrap();
+            assert_eq!(key, b"\r");
+            pty.send_approval_key(key, || true, &mut approver);
+            assert!(approver.written_answer().is_none());
+
+            // The client either clears the menu before expiry or leaves
+            // it on screen for the first observation at the deadline.
+            let deadline = offered + pace.answer_grace;
+            assert_eq!(approver.key_deadline(), Some(deadline));
+            let before = deadline - Duration::from_nanos(1);
+            let waiting = sample_step(&mut approver, &pty, before);
+            assert!(waiting.records.is_empty() && waiting.keys.is_none());
+            assert_eq!(
+                approver.current_record().unwrap().state,
+                ApprovalState::Reviewing
+            );
+            if still_open {
+                let expired = sample_step(&mut approver, &pty, deadline);
+                assert!(expired.keys.is_none());
+                let [record] = expired.records.as_slice() else {
+                    panic!("expected one handoff");
+                };
+                assert_eq!(record.state, ApprovalState::Escalated);
+            }
+            let id = &approver.current_record().unwrap().approval_id;
+            assert_eq!(approver.answer_expired(id), still_open);
+            assert_eq!(
+                approver.review_cause(id),
+                still_open.then_some(vapor_store::local_health::ReviewCause::DeliveryFailed)
+            );
+            pty.draw(vapor_vt::samples::CLAUDE_IDLE.as_bytes());
+            let clear = sample_step(
+                &mut approver,
+                &pty,
+                if still_open { deadline } else { before },
+            );
+            assert!(clear.keys.is_none());
+            assert_eq!(clear.records.len(), 1);
+            assert_eq!(clear.records[0].state, ApprovalState::Withdrawn);
+            assert!(approver.current_record().is_none());
+            assert_eq!(attempts.text(), "\r");
         }
     }
 

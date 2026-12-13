@@ -21,7 +21,7 @@ use std::fs;
 use std::io::{self, BufRead as _, BufReader, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::{LazyLock, Mutex, mpsc};
+use std::sync::{Arc, LazyLock, Mutex, Weak, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -180,13 +180,151 @@ const LOCAL_COMPLETE_SYSTEM: &str = "You decide whether Vapor approves a coding 
 static LOCAL_ML_UNAVAILABLE: LazyLock<Mutex<HashMap<(PathBuf, &'static str), Instant>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-/// Pre-warmed single-use standby worker so the next approval skips CLI startup latency.
-static STANDBY: LazyLock<Mutex<Option<StandbyWorker>>> = LazyLock::new(|| Mutex::new(None));
+// Standalone callers share a process slot. A wrapper owns a private slot so
+// policy changes, hand-offs, and teardown cannot affect a different session.
+static STANDBY: LazyLock<JudgeStandby> = LazyLock::new(|| JudgeStandby {
+    current: Some(Arc::new(|| true)),
+    slot: Arc::new(Mutex::new(StandbySlot::empty())),
+});
+
+type Preparation<W> = Box<dyn FnOnce() -> Option<W> + Send>;
+type Current = Arc<dyn Fn() -> bool + Send + Sync>;
+
+struct StandbySlot<W> {
+    generation: u64,
+    ready: Option<W>,
+    queued: Option<Preparation<W>>,
+    running: bool,
+}
+
+impl<W> StandbySlot<W> {
+    fn empty() -> Self {
+        Self {
+            generation: 0,
+            ready: None,
+            queued: None,
+            running: false,
+        }
+    }
+
+    fn retire(&mut self) -> Option<W> {
+        self.generation = self.generation.wrapping_add(1);
+        self.queued = None;
+        self.ready.take()
+    }
+
+    // One active preparation and at most the latest replacement. A successful
+    // fallback supersedes a slower initial lookup, even within one activation.
+    fn queue(&mut self, generation: u64, job: Preparation<W>) -> bool {
+        if self.generation != generation {
+            return false;
+        }
+        self.queued = Some(job);
+        !std::mem::replace(&mut self.running, true)
+    }
+
+    fn drain(slot: &Mutex<Self>) {
+        loop {
+            let job = {
+                let Ok(mut state) = slot.lock() else { return };
+                let Some(job) = state.queued.take() else {
+                    state.running = false;
+                    return;
+                };
+                job
+            };
+            prepare(slot, job);
+        }
+    }
+}
+
+// Run account lookup, child startup, and worker teardown outside the slot
+// lock. A foreground miss takes its ordinary cold path without waiting.
+fn prepare<W>(slot: &Mutex<StandbySlot<W>>, spawn: impl FnOnce() -> Option<W>) {
+    let Ok(generation) = slot.lock().map(|s| s.generation) else {
+        return;
+    };
+    let Some(fresh) = spawn() else { return };
+    let replaced = match slot.lock() {
+        Ok(mut state) if state.generation == generation && state.queued.is_none() => {
+            state.ready.replace(fresh)
+        }
+        _ => Some(fresh),
+    };
+    drop(replaced);
+}
+
+/// Owns the single-use standby for one wrapper. Dropping it retires even
+/// preparations that are waiting for the account snapshot.
+pub struct JudgeStandby {
+    slot: Arc<Mutex<StandbySlot<StandbyWorker>>>,
+    current: Option<Current>,
+}
+
+impl Default for JudgeStandby {
+    fn default() -> Self {
+        Self {
+            slot: Arc::new(Mutex::new(StandbySlot::empty())),
+            current: None,
+        }
+    }
+}
+
+impl Drop for JudgeStandby {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+/// A review keeps the activation it started with, including across account lookup.
+#[derive(Clone)]
+pub struct StandbyTicket {
+    slot: Weak<Mutex<StandbySlot<StandbyWorker>>>,
+    generation: u64,
+    current: Option<Current>,
+}
+
+impl JudgeStandby {
+    /// Capture ownership before an asynchronous review starts.
+    #[must_use]
+    pub fn ticket(&self) -> StandbyTicket {
+        StandbyTicket {
+            slot: Arc::downgrade(&self.slot),
+            generation: self.slot.lock().map_or(0, |s| s.generation),
+            current: self.current.clone(),
+        }
+    }
+
+    fn clear(&self) {
+        let worker = self.slot.lock().ok().and_then(|mut s| s.retire());
+        drop(worker);
+    }
+
+    /// Retire the previous policy and any pending replacement.
+    pub fn disable(&mut self) {
+        self.current = None;
+        self.clear();
+    }
+
+    /// Prime one worker using the active oversight and fresh local capabilities.
+    pub fn activate(
+        &mut self,
+        config: JudgeConfig,
+        session: AccountId,
+        current: impl Fn() -> bool + Send + Sync + 'static,
+        lookup: impl FnOnce() -> Option<Vec<AccountRecord>> + Send + 'static,
+    ) {
+        self.clear();
+        self.current = Some(Arc::new(current));
+        self.ticket().schedule(lookup, move |accounts| {
+            standby_choice(&config, &accounts, Some(&session))
+        });
+    }
+}
 
 struct StandbyWorker {
-    provider: ProviderKind,
+    choice: JudgeChoice,
     account_id: AccountId,
-    model: String,
     spawned_at: Instant,
     child: Child,
     group: u32,
@@ -203,11 +341,10 @@ impl Drop for StandbyWorker {
     }
 }
 
-/// Terminates any idle pre-warmed standby judge process and removes its temporary working
-/// directory. Called when a session exits so no child process or temp dir is leaked.
+/// Retire the standalone standby and its pending replacement. Session owners
+/// retire their own workers on drop.
 pub fn shutdown_standby() {
-    let worker = STANDBY.lock().ok().and_then(|mut guard| guard.take());
-    drop(worker);
+    STANDBY.clear();
 }
 
 /// The harness a judge runs on for `provider`: a ready one enrolled on this host, other
@@ -238,8 +375,19 @@ pub fn prewarm_judge(
     accounts: &[AccountRecord],
     session: Option<&AccountId>,
 ) {
+    let ticket = STANDBY.ticket();
+    if let Some(choice) = standby_choice(config, accounts, session) {
+        ticket.schedule(move || Some(choice), Some);
+    }
+}
+
+fn standby_choice(
+    config: &JudgeConfig,
+    accounts: &[AccountRecord],
+    session: Option<&AccountId>,
+) -> Option<(JudgeChoice, AccountRecord)> {
     if config.judges.is_empty() || accounts.is_empty() {
-        return;
+        return None;
     }
     let installation = std::env::var_os("HOME")
         .and_then(|home| crate::host_identity::load_host_id(Path::new(&home)));
@@ -251,6 +399,16 @@ pub fn prewarm_judge(
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
+    select_standby(config, accounts, session, local, now)
+}
+
+fn select_standby(
+    config: &JudgeConfig,
+    accounts: &[AccountRecord],
+    session: Option<&AccountId>,
+    local: impl Fn(&AccountRecord) -> bool,
+    now: u64,
+) -> Option<(JudgeChoice, AccountRecord)> {
     for choice in &config.judges {
         if !matches!(
             choice.provider,
@@ -265,13 +423,9 @@ pub fn prewarm_judge(
         }) else {
             continue;
         };
-        let choice = choice.clone();
-        let account = account.clone();
-        thread::spawn(move || {
-            let _ = ensure_standby(&choice, &account);
-        });
-        return;
+        return Some((choice.clone(), account.clone()));
     }
+    None
 }
 
 /// Tries local on-device ML (when enabled and available), then each configured judge in
@@ -287,28 +441,48 @@ pub fn run_judge(
     session: Option<&AccountId>,
     prompt: &str,
 ) -> Result<(Verdict, ApprovalJudge), String> {
-    let installation = std::env::var_os("HOME")
-        .and_then(|home| crate::host_identity::load_host_id(Path::new(&home)));
-    let hostname = crate::host_identity::local_hostname();
-    let local = |account: &AccountRecord| {
-        crate::host_identity::local_enrollment(account, installation.as_ref(), &hostname)
-    };
-    run_judge_with(
-        config,
-        accounts,
-        session,
-        local,
-        |choice, account, timeout| {
-            run_one(
-                choice,
-                account,
-                prompt,
-                timeout,
-                config.allow_model_fallback,
-            )
-        },
-        || try_local_ml_judge(prompt),
-    )
+    STANDBY
+        .ticket()
+        .run_judge(config, accounts, session, prompt)
+}
+
+impl StandbyTicket {
+    /// Run the configured judges in order. A missed or disabled standby uses
+    /// the ordinary isolated review path.
+    ///
+    /// # Errors
+    /// Returns the same failures as [`run_judge`] when no judge can answer.
+    pub fn run_judge(
+        &self,
+        config: &JudgeConfig,
+        accounts: &[AccountRecord],
+        session: Option<&AccountId>,
+        prompt: &str,
+    ) -> Result<(Verdict, ApprovalJudge), String> {
+        let installation = std::env::var_os("HOME")
+            .and_then(|home| crate::host_identity::load_host_id(Path::new(&home)));
+        let hostname = crate::host_identity::local_hostname();
+        let local = |account: &AccountRecord| {
+            crate::host_identity::local_enrollment(account, installation.as_ref(), &hostname)
+        };
+        run_judge_with(
+            config,
+            accounts,
+            session,
+            local,
+            |choice, account, timeout| {
+                run_one(
+                    self,
+                    choice,
+                    account,
+                    prompt,
+                    timeout,
+                    config.allow_model_fallback,
+                )
+            },
+            || try_local_ml_judge(prompt),
+        )
+    }
 }
 
 fn run_judge_with(
@@ -589,19 +763,26 @@ fn try_local_ml_judge_at(
 // ---------------------------------------------------------------------------
 
 fn run_one(
+    standby: &StandbyTicket,
     choice: &JudgeChoice,
     account: &AccountRecord,
     prompt: &str,
     timeout: Duration,
     allow_model_fallback: bool,
 ) -> Result<Verdict, String> {
-    match choice.provider {
-        ProviderKind::Claude => run_claude_warm_or_cold(choice, account, prompt, timeout),
-        ProviderKind::Antigravity => run_agy_warm_or_cold(choice, account, prompt, timeout),
-        ProviderKind::Codex => {
-            run_codex_isolated(choice, account, prompt, timeout, allow_model_fallback)
+    let verdict = match choice.provider {
+        ProviderKind::Claude => run_claude_warm_or_cold(standby, choice, account, prompt, timeout),
+        ProviderKind::Antigravity => {
+            run_agy_warm_or_cold(standby, choice, account, prompt, timeout)
         }
-    }
+        ProviderKind::Codex => {
+            return run_codex_isolated(choice, account, prompt, timeout, allow_model_fallback);
+        }
+    }?;
+    let choice = choice.clone();
+    let account = account.clone();
+    standby.schedule(move || Some((choice, account)), Some);
+    Ok(verdict)
 }
 
 fn spawn_standby(choice: &JudgeChoice, account: &AccountRecord) -> Result<StandbyWorker, String> {
@@ -667,9 +848,8 @@ fn spawn_standby(choice: &JudgeChoice, account: &AccountRecord) -> Result<Standb
         let _ = stdin.flush();
     }
     Ok(StandbyWorker {
-        provider: choice.provider,
+        choice: choice.clone(),
         account_id: account.id.clone(),
-        model: choice.model.clone(),
         spawned_at: Instant::now(),
         child,
         group,
@@ -679,59 +859,121 @@ fn spawn_standby(choice: &JudgeChoice, account: &AccountRecord) -> Result<Standb
     })
 }
 
-fn ensure_standby(choice: &JudgeChoice, account: &AccountRecord) -> Result<(), String> {
-    let stale = {
-        let mut guard = STANDBY.lock().map_err(|_| "standby lock poisoned")?;
-        if let Some(worker) = guard.as_mut() {
-            let alive = worker.child.try_wait().ok().flatten().is_none();
-            if alive
-                && worker.provider == choice.provider
-                && worker.account_id == account.id
-                && worker.model == choice.model
-                && worker.spawned_at.elapsed() < MAX_STANDBY_AGE
-            {
-                return Ok(());
-            }
-            if !alive { guard.take() } else { None }
-        } else {
-            None
-        }
-    };
-    drop(stale);
-    let fresh = spawn_standby(choice, account)?;
-    let replaced = match STANDBY.lock() {
-        Ok(mut guard) => guard.replace(fresh),
-        Err(_) => Some(fresh),
-    };
-    drop(replaced);
-    Ok(())
+impl StandbyWorker {
+    fn matches(&self, choice: &JudgeChoice, account: &AccountRecord) -> bool {
+        matches_standby(
+            &self.choice,
+            &self.account_id,
+            self.spawned_at.elapsed(),
+            choice,
+            &account.id,
+        )
+    }
+
+    fn alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
 }
 
-fn take_standby(choice: &JudgeChoice, account: &AccountRecord) -> Option<StandbyWorker> {
-    let candidate = {
-        let mut guard = STANDBY.lock().ok()?;
-        let matches = guard.as_ref().is_some_and(|w| {
-            w.provider == choice.provider
-                && w.account_id == account.id
-                && w.model == choice.model
-                && w.spawned_at.elapsed() < MAX_STANDBY_AGE
-        });
-        if matches { guard.take() } else { None }
-    };
-    let mut worker = candidate?;
-    if worker.child.try_wait().ok().flatten().is_some() {
-        drop(worker);
+fn matches_standby(
+    worker: &JudgeChoice,
+    id: &AccountId,
+    age: Duration,
+    choice: &JudgeChoice,
+    account: &AccountId,
+) -> bool {
+    worker == choice && id == account && age < MAX_STANDBY_AGE
+}
+
+fn prepare_if_current<T, W>(
+    current: impl Fn() -> bool,
+    lookup: impl FnOnce() -> Option<T>,
+    prepare_worker: impl FnOnce(T) -> Option<W>,
+) -> Option<W> {
+    if !current() {
         return None;
     }
-    Some(worker)
+    let snapshot = lookup()?;
+    if !current() {
+        return None;
+    }
+    let fresh = prepare_worker(snapshot)?;
+    current().then_some(fresh)
 }
 
-fn schedule_reprewarm(choice: &JudgeChoice, account: &AccountRecord) {
-    let choice = choice.clone();
-    let account = account.clone();
-    thread::spawn(move || {
-        let _ = ensure_standby(&choice, &account);
-    });
+impl StandbyTicket {
+    fn current(&self) -> bool {
+        self.current.as_ref().is_some_and(|check| check())
+    }
+
+    fn schedule<T>(
+        &self,
+        lookup: impl FnOnce() -> Option<T> + Send + 'static,
+        select: impl FnOnce(T) -> Option<(JudgeChoice, AccountRecord)> + Send + 'static,
+    ) {
+        let Some(slot) = self.slot.upgrade() else {
+            return;
+        };
+        if !self.current() {
+            return;
+        }
+        let ticket = self.clone();
+        let job = Box::new(move || {
+            let slot = ticket.slot.upgrade()?;
+            let current = || {
+                ticket.current()
+                    && slot
+                        .lock()
+                        .is_ok_and(|s| s.generation == ticket.generation && s.queued.is_none())
+            };
+            // Recheck after the snapshot before consulting local enrollment.
+            prepare_if_current(current, lookup, |snapshot| {
+                let (choice, account) = select(snapshot)?;
+                let stale = {
+                    let mut state = slot.lock().ok()?;
+                    if state.generation != ticket.generation || state.queued.is_some() {
+                        return None;
+                    }
+                    if state
+                        .ready
+                        .as_mut()
+                        .is_some_and(|w| w.matches(&choice, &account) && w.alive())
+                    {
+                        return None;
+                    }
+                    state.ready.take()
+                };
+                drop(stale);
+                if !current() {
+                    return None;
+                }
+                spawn_standby(&choice, &account).ok()
+            })
+        });
+        let start = slot
+            .lock()
+            .is_ok_and(|mut state| state.queue(self.generation, job));
+        if start {
+            thread::spawn(move || StandbySlot::drain(&slot));
+        }
+    }
+
+    fn take(&self, choice: &JudgeChoice, account: &AccountRecord) -> Option<StandbyWorker> {
+        let slot = self.slot.upgrade()?;
+        if !self.current() {
+            return None;
+        }
+        let mut worker = {
+            let mut state = slot.lock().ok()?;
+            if state.generation != self.generation
+                || !state.ready.as_ref()?.matches(choice, account)
+            {
+                return None;
+            }
+            state.ready.take()?
+        };
+        worker.alive().then_some(worker)
+    }
 }
 
 fn write_standby_line_async(worker: &mut StandbyWorker, mut line: Vec<u8>) -> Result<(), String> {
@@ -748,12 +990,13 @@ fn write_standby_line_async(worker: &mut StandbyWorker, mut line: Vec<u8>) -> Re
 }
 
 fn run_claude_warm_or_cold(
+    standby: &StandbyTicket,
     choice: &JudgeChoice,
     account: &AccountRecord,
     prompt: &str,
     timeout: Duration,
 ) -> Result<Verdict, String> {
-    if let Some(mut worker) = take_standby(choice, account) {
+    if let Some(mut worker) = standby.take(choice, account) {
         let deadline = Instant::now() + timeout;
         let payload = serde_json::json!({
             "type": "user",
@@ -762,18 +1005,12 @@ fn run_claude_warm_or_cold(
         if let Ok(line) = serde_json::to_vec(&payload)
             && write_standby_line_async(&mut worker, line).is_ok()
         {
-            let outcome = read_claude_stream_verdict(&worker.lines, deadline);
-            // Drop kills the single-use worker; pre-warm the next standby only on success.
-            drop(worker);
-            if outcome.is_ok() {
-                schedule_reprewarm(choice, account);
-            }
-            return outcome;
+            return read_claude_stream_verdict(&worker.lines, deadline);
         }
         drop(worker);
     }
     // Cold path: run isolated single-shot and pre-warm standby for the next approval.
-    let result = run_isolated(
+    run_isolated(
         choice.provider,
         account,
         None,
@@ -781,11 +1018,7 @@ fn run_claude_warm_or_cold(
         prompt,
         timeout,
     )
-    .and_then(|stdout| review_verdict(&stdout));
-    if result.is_ok() {
-        schedule_reprewarm(choice, account);
-    }
-    result
+    .and_then(|stdout| review_verdict(&stdout))
 }
 
 fn read_claude_stream_verdict(
@@ -811,12 +1044,13 @@ fn read_claude_stream_verdict(
 }
 
 fn run_agy_warm_or_cold(
+    standby: &StandbyTicket,
     choice: &JudgeChoice,
     account: &AccountRecord,
     prompt: &str,
     timeout: Duration,
 ) -> Result<Verdict, String> {
-    let mut worker = match take_standby(choice, account) {
+    let mut worker = match standby.take(choice, account) {
         Some(worker) => worker,
         None => spawn_standby(choice, account)?,
     };
@@ -827,12 +1061,7 @@ fn run_agy_warm_or_cold(
     });
     let line = serde_json::to_vec(&payload).map_err(|e| format!("encode prompt: {e}"))?;
     write_standby_line_async(&mut worker, line)?;
-    let outcome = read_agy_stream_verdict(&worker.lines, deadline);
-    drop(worker);
-    if outcome.is_ok() {
-        schedule_reprewarm(choice, account);
-    }
-    outcome
+    read_agy_stream_verdict(&worker.lines, deadline)
 }
 
 fn read_agy_stream_verdict(
@@ -1329,6 +1558,144 @@ mod tests {
             active_sessions: 0,
             active_frontier_sessions: 0,
             supports_images: true,
+        }
+    }
+
+    #[test]
+    fn prewarm_shutdown_reaps_a_late_spawn_before_it_can_be_used() {
+        let dropped = std::cell::Cell::new(false);
+        struct Worker<'a>(&'a std::cell::Cell<bool>);
+        impl Drop for Worker<'_> {
+            fn drop(&mut self) {
+                self.0.set(true);
+            }
+        }
+        let slot = Mutex::new(StandbySlot::empty());
+        prepare(&slot, || {
+            drop(slot.lock().unwrap().retire());
+            Some(Worker(&dropped))
+        });
+        assert!(dropped.get());
+        assert!(slot.lock().unwrap().ready.is_none());
+    }
+
+    #[test]
+    fn prewarm_keeps_only_the_latest_request_and_cannot_revive_an_old_policy() {
+        let slot = Arc::new(Mutex::new(StandbySlot::empty()));
+        let slow = Arc::clone(&slot);
+        assert!(slot.lock().unwrap().queue(
+            0,
+            Box::new(move || {
+                // The foreground falls back rather than awaiting this fake spawn.
+                let mut pending = slow.try_lock().unwrap();
+                assert!(pending.ready.is_none());
+                assert!(!pending.queue(0, Box::new(|| panic!("superseded fallback"))));
+                assert!(!pending.queue(0, Box::new(|| Some("winner"))));
+                Some("late startup")
+            })
+        ));
+        StandbySlot::drain(&slot);
+        assert_eq!(slot.lock().unwrap().ready.take(), Some("winner"));
+        assert!(slot.lock().unwrap().ready.is_none());
+        let mut state = slot.lock().unwrap();
+        assert!(state.queue(0, Box::new(|| panic!("retired"))));
+        state.retire();
+        assert!(!state.queue(0, Box::new(|| panic!("late verdict"))));
+        assert!(!state.queue(1, Box::new(|| None)));
+        drop(state);
+        StandbySlot::drain(&slot);
+        assert!(slot.lock().unwrap().ready.is_none());
+        assert!(!slot.lock().unwrap().running);
+    }
+
+    #[test]
+    fn prewarm_disabled_and_retired_tickets_never_queue_a_worker() {
+        let mut owner = JudgeStandby::default();
+        let stale = owner.ticket();
+        stale.schedule(|| panic!("a disabled wrapper cannot prewarm"), Some);
+        let gate = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let read = Arc::clone(&gate);
+        owner.current = Some(Arc::new(move || {
+            read.load(std::sync::atomic::Ordering::SeqCst)
+        }));
+        let ticket = owner.ticket();
+        assert!(ticket.current());
+        gate.store(false, std::sync::atomic::Ordering::SeqCst);
+        ticket.schedule(|| panic!("a retired policy cannot prewarm"), Some);
+        gate.store(true, std::sync::atomic::Ordering::SeqCst);
+        owner.disable();
+        ticket.schedule(
+            || panic!("a late result cannot request another worker"),
+            Some,
+        );
+        assert!(!owner.slot.lock().unwrap().running);
+    }
+
+    #[test]
+    fn prewarm_requires_exact_harness_model_and_lifetime() {
+        let fast = default_judges()[1].clone();
+        let elevated = elevated_judges()[1].clone();
+        let first = AccountId("first".into());
+        let second = AccountId("second".into());
+        let age = Duration::from_millis(299_999);
+        assert!(matches_standby(&fast, &first, age, &fast, &first));
+        assert!(!matches_standby(&fast, &first, age, &fast, &second));
+        assert!(!matches_standby(&fast, &first, age, &elevated, &first));
+        assert!(!matches_standby(
+            &fast,
+            &first,
+            Duration::from_secs(300),
+            &fast,
+            &first
+        ));
+    }
+
+    #[test]
+    fn prewarm_uses_the_active_judges_and_skips_unavailable_and_remote_harnesses() {
+        let accounts = [
+            account("remote", ProviderKind::Claude),
+            account("session", ProviderKind::Antigravity),
+            account("other", ProviderKind::Antigravity),
+        ];
+        let session = Some(&accounts[1].id);
+        let config = JudgeConfig::default().effective_for(OversightLevel::Elevated);
+        let (choice, selected) =
+            select_standby(&config, &accounts, session, |a| a.id != accounts[0].id, 1).unwrap();
+        assert_eq!(selected.id, accounts[2].id);
+        assert_eq!(choice, elevated_judges()[1]);
+        assert!(select_standby(&config, &accounts, session, |_| false, 1).is_none());
+        let codex = [account("local", ProviderKind::Codex)];
+        assert!(select_standby(&config, &codex, None, |_| true, 1).is_none());
+    }
+
+    #[test]
+    fn prewarm_rechecks_after_lookup_before_local_enrollment_and_after_spawn() {
+        // spec[verify approval-request.reread]
+        use std::cell::Cell;
+        for retire in 0..=3 {
+            let lookups = Cell::new(0);
+            let enrollments = Cell::new(0);
+            let active = Cell::new(retire != 0);
+            let prepared = prepare_if_current(
+                || active.get(),
+                || {
+                    lookups.set(lookups.get() + 1);
+                    if retire == 1 {
+                        active.set(false);
+                    }
+                    Some(())
+                },
+                |()| {
+                    enrollments.set(enrollments.get() + 1);
+                    if retire == 2 {
+                        active.set(false);
+                    }
+                    Some("standby")
+                },
+            );
+            assert_eq!(lookups.get(), usize::from(retire > 0));
+            assert_eq!(enrollments.get(), usize::from(retire > 1));
+            assert_eq!(prepared, (retire == 3).then_some("standby"));
         }
     }
 
