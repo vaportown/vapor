@@ -176,8 +176,8 @@
   "release.archive": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "Native Apps CI run 49167191713. Compared all four archive target rows with budgets.json and traced full and package-only checks. With linked command names and a separate plugin host, every target passed at its exact limits and rejected each one-byte excess, including Trail.",
-    "fingerprint": "060ff271b9b5cb1c0b789e8f11baa5d18ca20ad7efa06bbf418d96ee428fc2f8"
+    "evidence": "Compared the Native Apps limits from ace5917 with the four release rows and the separate Trail limit in the Rust table test. Traced both archive modes. With a linked runtime and distinct plugin host, all four targets passed at the exact caps. Each one-byte increase failed across the twelve checks. Two incorrect layouts failed. Both ARM samples from CI runs 49167348353 and 49167505191 fit the limits.",
+    "fingerprint": "74f2af63061bc57882163cee2318e4e6d850e7933bcff90abf0ceaab855ad07f"
   },
   "release.shares": {
     "assessment": "supported",
@@ -206,8 +206,8 @@
   "review.passages": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "On c38f5c6, Cumulus 0.7.1 from CI and 0.9.1 both reported the narrower rollback warning only in the inclusive report. Source findings stayed empty, the edit cases passed, and both required checks failed. A heading change passed. Each check caught an unrelated expired or missing price review. Changing PREVIOUS_KEPT appeared in both reports. Editing any of the four commands in AGENTS.md reopened the block.",
-    "fingerprint": "ab56bedc3c7494fa2c354d7e62bb7f492867ae9874f692af1ce35d3729c8bc79"
+    "evidence": "On 68f2496 the CI release 0.7.1 and a 0.10 build both caught the narrower rollback warning. The source filter omitted it. A heading edit passed both checks. Both caught missing and expired pricing reviews. The tap formula installs cumulus. All 721 cases passed on 0.7.0, 0.7.1, and 0.10, including the install command, minimum version, and output path. Redirecting record to review.next.json preserved its input.",
+    "fingerprint": "7089259c7ca79b334a3c934ee9f42dd09f92eb5dcfb530e8ff4e59842241bbe7"
   },
   "rotation.handoff": {
     "assessment": "supported",
@@ -254,26 +254,26 @@
   "telemetry.consent": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "The 54 telemetry tests passed at 09db94e. Eight temporary path cases covered home, relative and absolute XDG_CONFIG_HOME, and launch settings. The notice, daemon refresh, and CLI use the same consent file for the same path. The policy tests reject sending with CI set, even to an empty string.",
-    "fingerprint": "1fc673b8146c074f45812ea52d4efa84e0211eb653876e8726f1d5c529c94bc0"
+    "evidence": "At f7da852 the consent tests caught both a missing ID rotation and a new file marked as shown. In temporary homes the signed CLI 0.7.27 showed the notice once on success, usage error, and command failure only with terminals on stdin and stderr. Explicit enable marked it with terminal stderr. Normal reset changed the ID. Malformed consent survived until reset --force. Linux config path and LaunchAgent override tests passed.",
+    "fingerprint": "edeb1d87c790a75d89c15f80b4f6b5c98610fc3f7b11205aacedda210ffab136"
   },
   "telemetry.delivery": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "Read telemetry.rs, policy.rs, spool.rs, paths.rs, and release-build.yml at b32b461. Replayed flush_once with a fake transport. Before notice and after disable it sent nothing. With 205 events a 503 on the first 100 left no retry. Invalid and failed config reads allowed posting. A pause blocked at 86,399 seconds and expired at 86,400. The writer accepted exactly 256 KiB and rejected one byte over. Eight synthetic path cases passed.",
-    "fingerprint": "54c342546fe916d07d221243e3ceee5ca6c2c5691f01a27990f64dbf0ff4b6a0"
+    "evidence": "At 68f2496 the CLI appends to the spool. The daemon waits 60 seconds, then 900 between attempts. A fake transport saw no requests before notice or after disable. A 503 on the first 100 of 205 events left no retry. A failed config read allowed posting. The pause expired at 86,400 seconds and the spool accepted exactly 256 KiB, then rejected another write. Eight vapor-os path tests passed.",
+    "fingerprint": "a4b444e59e74840f46bf4814f41b0de6397b9404b2b7a75ce78b2b2ea4e559d1"
   },
   "telemetry.events": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "Read the event envelope, recorder, and command classifiers at b32b461. Verified 19 synthetic command forms across passive, agent, and ordinary cases. A generated panic kept a relative source path and line number, removed the absolute prefix, and withheld a composed message. Scrubbing capped a long message at 1,024 bytes. All 54 vapor-telemetry tests passed offline.",
-    "fingerprint": "c9276c3c008961deb916dfc00c8e964826387a5acd125f9e9eb0b41f87390f77"
+    "evidence": "All 55 vapor-telemetry tests passed on a copy of f7da852. Synthetic crashes kept a relative source path or file name and line 37 without the absolute prefix. Disabling the path, email, URL, or credential filter separately failed the scrubber test. Removing the 1,024-byte limit failed its test. The CLI classifier replay covered 27 command forms. Each omitted finish call reopened the event and consent reviews. A fixture passed one worker and two main thread panics through the recorder. It wrote three exceptions and one command_run for doctor with exit class panic. The pending, opt-out, and development cases wrote no events. The startup code passes the classified name to the recorder before the command runs.",
+    "fingerprint": "fc4393cf2130ebb99bb62f7dc530ecb2b40e315425520cee0c462c87ca8f3c3d"
   },
   "telemetry.identity": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "At b32b461, read Run::finish, signed_out, and device_rejected. A temporary recorder kept four events after sign-out, including the sign-out event under the original user ID, and rotated the installation ID. A stale rejection left the queue and ID intact. A matching rejection emptied the queue and assigned a new ID to the next event.",
-    "fingerprint": "95d2290a9ab86f6a539551b6e9614af89389c459b4742748045bf3ca669d2c55"
+    "evidence": "The f7da852 tests used temporary recorders. The queue kept the sign-out event with the prior user ID and the next event used a fresh installation ID. A stale rejection preserved the queued sign-in and ID. A matching rejection cleared the queue and rotated the ID. Sign-out and reset both call Consent::rotate. Removing its ID assignment failed the rotation test and reopened both reviews.",
+    "fingerprint": "409a10a4dd52961dcae10dab530c31e19983c29f477d6f2cbd3b50220468ff46"
   },
   "terminal.replay": {
     "assessment": "supported",
@@ -320,8 +320,8 @@
   "update.rollback": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "The offline matrix exercised 216 background cases, 36 manual selections, and 16 command branches with temporary release folders. Three automatic script installs switched and three attempts found no eligible release. Flat layouts and package managers did not switch automatically. The command chose 1.0.0 with 1.1.0 withdrawn, then warned and chose 1.1.0 when the service was unreachable. A separate fixture kept both previous releases and the copy in use.",
-    "fingerprint": "8be4afd86eaaa6927de663fe4ac5d3eb9aa245b3805126bff1482aafa4a9a255"
+    "evidence": "At 68f2496 the offline replay covered 323,200 decisions, 216 background cases, 36 manual selections, and 16 command branches. Only automatic script installs with version folders switched. The command selected 1.0.0 with 1.1.0 withdrawn, then warned and selected 1.1.0 offline. The 40 vapor-update tests included retention of earlier releases and the copy in use.",
+    "fingerprint": "740ae59f5c5703fdff4c28815b1060151f26bbef775aecca21ecc8395094c0fe"
   },
   "update.rollout": {
     "assessment": "supported",

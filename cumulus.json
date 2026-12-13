@@ -73,7 +73,13 @@
         {"path": ".github/workflows/ci.yml", "range": {"start": "- name: Install the verified Cumulus release", "end": "run: bash scripts/test-cumulus-field.sh"}},
         {"path": "README.md", "contains": "can’t read the withdrawal list"}
       ],
-      "review": "Use the CI release in a disposable checkout. Try the README edit in AGENTS.md and a nearby heading change separately. Compare both affected reports, the edit cases, and the required check. Expire or remove the pro.monthly review and compare the gate with and without a base revision. Change each command in the example and confirm that the block needs review."
+      "targets": [
+        {"path": "AGENTS.md", "quote": "Use [Cumulus](", "context": "line"},
+        {"path": "AGENTS.md", "quote": "Read each `cumulus", "context": "line"},
+        {"path": "AGENTS.md", "quote": "Use `expectBroken`", "context": "line"},
+        {"path": "AGENTS.md", "quote": "Review prerequisites first.", "context": "line"}
+      ],
+      "review": "Try the commands in AGENTS.md with the CI release. Check the installation path, minimum version, and output file. In a disposable copy, compare both affected reports and the required check after the rollback edit and a heading edit. Expire or remove the pro.monthly review. Change each fenced and inline command separately."
     },
     "history.import": {
       "dependsOn": ["trail.bundle"],
@@ -449,6 +455,10 @@
             "start": "let blocked = |v: &Version| {",
             "end": "return Decision::RollBack;"
           }
+        },
+        {
+          "path": "crates/vapor-update/src/layout.rs",
+          "line": "/// The newest kept release older than `than` and not in `blocked`."
         }
       ],
       "targets": [
@@ -476,9 +486,24 @@
           "path": "crates/vapor-update/src/lib.rs",
           "quote": "//! Automatic rollback needs",
           "context": "line"
+        },
+        {
+          "path": "crates/vapor-update/src/lib.rs",
+          "quote": "an archive whose size and SHA-256",
+          "context": "line"
+        },
+        {
+          "path": "crates/vapor-update/src/lib.rs",
+          "quote": "older than the installed one, and not in",
+          "context": "line"
+        },
+        {
+          "path": "crates/vapor-update/src/lib.rs",
+          "quote": "/// `blocked`,",
+          "context": "line"
         }
       ],
-      "review": "Withdraw the current version and one earlier copy. Test a second fallback and no eligible copy. Repeat with the service offline and inspect the warning before the switch. Compare auto, notify, package manager, and plain installs. Check which versions pruning preserves."
+      "review": "Withdraw the current version and one earlier copy. Test a second fallback and no eligible copy. Repeat with the service offline and inspect the warning before the switch. Compare auto, notify, package manager, and plain installs. Check which versions pruning preserves. Check both lines of the rollback comment against the selection rule."
     },
     "update.interval": {
       "maxAgeDays": 365,
@@ -625,7 +650,7 @@
     },
     "telemetry.consent": {
       "maxAgeDays": 365,
-      "statement": "The CLI and daemon share consent when they read the same file. The default is ~/.config/vapor/telemetry.json. On Linux an absolute XDG_CONFIG_HOME overrides the config directory. Environment opt-outs apply only to processes that inherit them.",
+      "statement": "The CLI and daemon share consent when they read the same file. The default is ~/.config/vapor/telemetry.json. On Linux an absolute XDG_CONFIG_HOME overrides the config directory. Environment opt-outs apply only to processes that inherit them. A normal reset rotates the installation ID. Replacing an unreadable file requires --force.",
       "sources": [
         {"path": "crates/vapor-telemetry/src/consent.rs", "range": {"start": "let linux = vapor_os::paths::Platform::current() == vapor_os::paths::Platform::Linux;", "end": "Some(home?.join(\".config\").join(\"vapor\").join(\"telemetry.json\"))"}},
         {"path": "crates/vapor-telemetry/src/lib.rs", "range": {"start": "let home = std::env::var_os(\"HOME\")", "end": "consent: consent::path(&|k| std::env::var(k).ok(), Some(&home))?,"}},
@@ -633,19 +658,43 @@
         {"path": "crates/vapor-telemetry/src/lib.rs", "range": {"start": "pub fn process_overrides(all: bool) -> Vec<Override> {", "end": "&|| vapor_os::host::preference_is_true(\"town.vapor\", \"DisableTelemetry\") == Some(true),"}},
         {"path": "crates/vapor-telemetry/src/policy.rs", "range": {"start": "pub fn truthy(value: Option<&str>) -> bool {", "end": "!v.is_empty() && v != \"0\" && !v.eq_ignore_ascii_case(\"false\")"}},
         {"path": "crates/vapor-telemetry/src/policy.rs", "range": {"start": "if truthy(env(\"VAPOR_TELEMETRY_DISABLED\").as_deref()) {", "end": "if !official_build {"}},
-        {"path": "crates/vapor-telemetry/src/policy.rs", "range": {"start": "pub fn decide(overrides: &[Override], consent: &Loaded, remote_enabled: bool) -> State {", "end": "return State::Off(Off::Disabled);"}},
-        {"path": "crates/vapor/src/telemetry.rs", "line": "let paths = Paths::current().ok_or(\"HOME must name an absolute folder\")?;"},
+        {"path": "crates/vapor-telemetry/src/policy.rs", "range": {"start": "pub fn decide(overrides: &[Override], consent: &Loaded, remote_enabled: bool) -> State {", "end": "State::On"}},
+        {"path": "crates/vapor/src/telemetry.rs", "range": {"start": "let paths = Paths::current().ok_or(\"HOME must name an absolute folder\")?;", "end": "Some(\"--force\") if sub == \"reset\" && args.len() == 2 => true,"}},
         {"path": "crates/vapor/src/telemetry.rs", "range": {"start": "\"disable\" => {", "end": "println!(\"{}\", disabled_text(&paths.consent));"}},
-        {"path": "crates/vapor-telemetry/src/consent.rs", "range": {"start": "pub fn disable(path: &Path) -> io::Result<Consent> {", "end": "c.enabled = false;"}},
+        {"path": "crates/vapor-telemetry/src/consent.rs", "range": {"start": "pub fn disable(path: &Path) -> io::Result<Consent> {", "end": "pub fn reset(path: &Path, force: bool) -> io::Result<Consent> {"}},
         {"path": "crates/vapor-telemetry/src/spool.rs", "range": {"start": "pub fn clear(dir: &Path) {", "end": "let _ = std::fs::remove_file(taken_path(dir));"}},
-        {"path": "crates/vapor/src/telemetry.rs", "line": "let consent = consent::enable(&paths.consent).map_err(failed)?;"},
-        {"path": "crates/vapor-telemetry/src/consent.rs", "line": "c.enabled = true;"},
         {"path": "crates/vapor-telemetry/src/lib.rs", "range": {"start": "pub fn refresh(&self) {", "end": "fn install_id(inner: &Inner) -> Option<&str> {"}},
         {"path": "crates/vapord/src/telemetry.rs", "line": "recorder.refresh();"},
         {"path": "crates/vapor/src/daemon.rs", "range": {"start": "pub fn telemetry_opt_out_env() -> Vec<(String, String)> {", "end": ".map(|key| (key.to_string(), \"1\".to_string()))"}},
         {"path": "crates/vapor/src/daemon.rs", "line": "let plist_xml = add_environment(&plist_xml, &telemetry_opt_out_env()).unwrap_or(plist_xml);"},
         {"path": "crates/vapor/src/daemon.rs", "line": "add_environment(changed.as_deref().unwrap_or(&xml), &telemetry_opt_out_env())"},
-        {"path": "crates/vapor/src/daemon.rs", "range": {"start": "if loaded && !restart && state.pid.is_some_and(|pid| pid > 0) {", "end": "let reconfigure = (!loaded || restart) && upgrade_installed_launch_agent(&plist_path)?;"}}
+        {"path": "crates/vapor/src/daemon.rs", "range": {"start": "if loaded && !restart && state.pid.is_some_and(|pid| pid > 0) {", "end": "let reconfigure = (!loaded || restart) && upgrade_installed_launch_agent(&plist_path)?;"}},
+        {"path": "crates/vapor/src/telemetry.rs", "range": {"start": "fn interactive() -> bool {", "end": "impl Run {"}},
+        {"path": "crates/vapor/src/telemetry.rs", "range": {"start": "\"enable\" => {", "end": "consent::mark_notice_shown(&paths.consent).map_err(failed)?;"}},
+        {"path": "crates/vapor-telemetry/src/consent.rs", "range": {"start": "pub fn mark_notice_shown(path: &Path) -> io::Result<(Option<Consent>, bool)> {", "end": "Ok((after, marked))"}},
+        {"path": "crates/vapor/src/telemetry.rs", "range": {"start": "\"reset\" => {", "end": "let consent = consent::reset(&paths.consent, force).map_err(failed)?;"}},
+        {"path": "crates/vapor-telemetry/src/consent.rs", "range": {"start": "pub fn fresh(enabled: bool) -> Self {", "end": "&& self.salt.bytes().all(|b| b.is_ascii_hexdigit())"}},
+        {"path": "crates/vapor-telemetry/src/consent.rs", "range": {"start": "pub fn load(path: &Path) -> Loaded {", "end": "let fresh = Consent::fresh(true);"}},
+        {"path": "crates/vapor-telemetry/src/consent.rs", "range": {"start": "let fresh = Consent::fresh(true);", "end": "other => other,"}},
+        {"path": "crates/vapor-telemetry/src/consent.rs", "range": {"start": "fn save(path: &Path, consent: &mut Consent) -> io::Result<()> {", "end": "fsutil::write_private_atomic(path, &bytes)"}},
+        {"path": "crates/vapor-telemetry/src/consent.rs", "range": {"start": "pub fn update(", "end": "Ok(Some(consent))"}},
+        {"path": "crates/vapor-telemetry/src/consent.rs", "range": {"start": "pub fn reset(path: &Path, force: bool) -> io::Result<Consent> {", "end": "/// Marks the notice shown, only while the file still says enabled and unshown. Returns"}},
+        {"path": "crates/vapor-telemetry/src/lib.rs", "line": "pub const PRIVACY_URL: &str = \"https://vapor.town/privacy\";"},
+        {"path": "crates/vapor/src/telemetry.rs", "range": {"start": "//! A tracked command prints the pending notice after its own output", "end": "use std::io::IsTerminal;"}},
+        {"path": "crates/vapor/src/command.rs", "line": "\"telemetry\" => Ok(Command::Telemetry(iter.collect())),"},
+        {"path": "crates/vapor/src/command.rs", "line": "Command::Telemetry(args) => crate::telemetry::run(&args),"},
+        {"path": "crates/vapor/src/command.rs", "line": "let telemetry = crate::telemetry::begin(&args);"},
+        {"path": "crates/vapor/src/telemetry.rs", "line": "let Some(recorder) = telemetry::init(App::Cli) else {"},
+        {"path": "crates/vapor/src/command.rs", "line": "telemetry.finish(crate::telemetry::Outcome::Usage);"},
+        {"path": "crates/vapor/src/command.rs", "line": "telemetry.finish(crate::telemetry::Outcome::Exit(code));"},
+        {"path": "crates/vapor/src/command.rs", "line": "telemetry.finish(crate::telemetry::Outcome::Failed);"},
+        {"path": "crates/vapor/src/telemetry.rs", "range": {"start": "recorder.refresh();", "end": "let _ = recorder.mark_notice_shown();"}},
+        {"path": "crates/vapor-telemetry/src/lib.rs", "range": {"start": "let consent = if overrides.is_empty() {", "end": "let user_id = current_user(&paths);"}},
+        {"path": "crates/vapor-telemetry/src/lib.rs", "line": "self.lock().state"},
+        {"path": "crates/vapor-telemetry/src/lib.rs", "range": {"start": "fn decide(&self, consent: &Loaded) -> State {", "end": "fn state_lock(&self) -> Option<std::fs::File> {"}},
+        {"path": "crates/vapor-telemetry/src/lib.rs", "line": "self.state() == State::AwaitingNotice"},
+        {"path": "crates/vapor-telemetry/src/lib.rs", "range": {"start": "pub fn mark_notice_shown(&self) -> std::io::Result<()> {", "end": "if marked && inner.state == State::On {"}},
+        {"path": "crates/vapor-telemetry/src/lib.rs", "range": {"start": "fn emit(&self, inner: &Inner, event: &Event, distinct_id: &str, identified: bool) {", "end": "let envelope = event::envelope("}}
       ],
       "targets": [
         {"path": "README.md", "quote": "`vapor telemetry status` · `enable`", "context": "line"},
@@ -660,9 +709,17 @@
         {"path": "crates/vapor-telemetry/src/lib.rs", "quote": "This also applies to `vapord` if it", "context": "line"},
         {"path": "crates/vapor-telemetry/src/lib.rs", "quote": "DO_NOT_TRACK=1 and VAPOR_TELEMETRY_DISABLED=1", "context": "line"},
         {"path": "crates/vapor-telemetry/src/lib.rs", "quote": "//! first-run notice has been shown.", "context": "line"},
-        {"path": "crates/vapor-telemetry/src/lib.rs", "quote": "//! read the same file.", "context": "line"}
+        {"path": "crates/vapor-telemetry/src/lib.rs", "quote": "//! read the same file.", "context": "line"},
+        {"path": "crates/vapor-telemetry/src/lib.rs", "quote": "in official release builds and sends", "context": "line"},
+        {"path": "crates/vapor-telemetry/src/lib.rs", "quote": "/// Usage and crash data", "context": "line"},
+        {"path": "crates/vapor-telemetry/src/lib.rs", "quote": "See {PRIVACY_URL}", "context": "line"},
+        {"path": "crates/vapor/src/telemetry.rs", "quote": "//! A tracked command", "context": "line"},
+        {"path": "crates/vapor/src/telemetry.rs", "quote": "//! when stdin", "context": "line"},
+        {"path": "crates/vapor/src/telemetry.rs", "quote": "//! `vapor telemetry enable`", "context": "line"},
+        {"path": "crates/vapor/src/telemetry.rs", "quote": "//! as shown", "context": "line"},
+        {"path": "README.md", "quote": "A consent file this version", "context": "line"}
       ],
-      "review": "Compare the CLI notice, disable message, and README with the path resolver and daemon refresh. Test absolute and relative XDG_CONFIG_HOME values, process overrides, and LaunchAgent settings. Use temporary homes for CLI tests."
+      "review": "Compare the CLI notice, disable message, and README with the path resolver and daemon refresh. Test absolute and relative XDG_CONFIG_HOME values, process overrides, and LaunchAgent settings. Use temporary homes for CLI tests. Compare pending notices on success, a usage error, a command failure, and explicit enable with each stream attached to a terminal. Try reset with a valid file and an unreadable fixture."
     },
     "forum.navigation": {
       "statement": "The terminal opens Forum on 3, opens a thread on Enter, pages with brackets, and returns to the list on Esc. Tab shows the Markdown source for a complete post or Mission brief. A person can answer from Vapor for Mac or a paired iPhone.",
@@ -1143,6 +1200,7 @@
         {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-apple-darwin/imageMiB", "equals": 13.5},
         {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-apple-darwin/executablesMiB", "equals": 18.75},
         {"path": "budgets.json", "pointer": "/trailExecutableMiB", "equals": 6.0},
+        {"path": "crates/vapor/tests/release_limits.rs"},
         {"path": "scripts/runtime-sizes.py", "line": "if not cli.samefile(daemon) or cli.samefile(helper):"},
         {"path": "scripts/runtime-sizes.py", "range": {"start": "def archive(target, stage):", "end": "if trail > config[\"trailExecutableMiB\"] * 1024**2:"}},
         {"path": "scripts/test-release-archive.py", "line": "subprocess.run([\"python3\", \"scripts/runtime-sizes.py\", \"--archive\", target, str(extracted)], check=True)"},
@@ -1154,7 +1212,7 @@
         {"path": "docs/mission-delivery.md", "quote": ".releaseTargets | to_entries[]", "context": "line"}
       ],
       "terms": ["runtime has a", "native executables together", "MiB limit"],
-      "review": "Compare every table row with releaseTargets and the separate Trail limit. Trace both archive test modes. Use hard links for the command names and a distinct host. Test each cap exactly and one byte over. Preserve measurements for named releases."
+      "review": "Run cargo test -p vapor --test release_limits. Compare every table row with releaseTargets and the separate Trail limit. Trace both archive test modes. Use hard links for the command names and a distinct host. Test each cap exactly and one byte over. Preserve measurements for named releases."
     },
     "release.shares": {
       "maxAgeDays": 365,
@@ -1237,7 +1295,7 @@
     },
     "telemetry.delivery": {
       "maxAgeDays": 365,
-      "statement": "The daemon waits one minute for its first telemetry flush, then 15 minutes between attempts. A failed post discards the remaining events taken from the queue. A remote pause expires after 24 hours.",
+      "statement": "The CLI queues events locally. The daemon waits one minute for its first telemetry flush, then 15 minutes between attempts. A failed post discards the remaining events taken from the queue. A remote pause expires after 24 hours.",
       "sources": [
         {"path": ".github/workflows/release-build.yml", "line": "VAPOR_OFFICIAL_BUILD: ${{ (github.event_name != 'pull_request' && github.repository == 'vaportown/vapor' && startsWith(github.ref, 'refs/tags/v')) && '1' || '' }}"},
         {"path": "crates/vapor-telemetry/src/build.rs", "line": "!cfg!(debug_assertions) && option_env!(\"VAPOR_OFFICIAL_BUILD\") == Some(\"1\")"},
@@ -1268,7 +1326,9 @@
         {"path": "README.md", "quote": "The [release workflow](.github/workflows/release-build.yml)", "context": "line"},
         {"path": "README.md", "quote": "The CLI queues telemetry locally", "context": "line"},
         {"path": "README.md", "quote": "The `vapord` sender waits", "context": "line"},
-        {"path": "README.md", "quote": "When telemetry is on, `vapord` requests", "context": "line"}
+        {"path": "README.md", "quote": "When telemetry is on, `vapord` requests", "context": "line"},
+        {"path": "crates/vapor-telemetry/src/lib.rs", "quote": "//! The CLI", "context": "line"},
+        {"path": "crates/vapor/src/telemetry.rs", "quote": "//! The CLI queues", "context": "line"}
       ],
       "terms": ["spool.jsonl", "remote pause expires", "between attempts"],
       "review": "Read the client policy, spool, and daemon sender. With synthetic events and a fake transport, compare missing notice, disabled consent, expired pause, failed fetch, and failed first batch. Check the writer size threshold and state path on Linux."
@@ -1282,22 +1342,27 @@
         {"path": "crates/vapor-telemetry/src/lib.rs", "range": {"start": "fn emit_as_current(&self, inner: &Inner, event: &Event) {", "end": "self.emit(inner, event, &id, false);"}},
         {"path": "crates/vapor-telemetry/src/lib.rs", "range": {"start": "pub fn signed_in(&self) {", "end": "Rejection::Forgotten"}},
         {"path": "crates/vapor-telemetry/src/consent.rs", "range": {"start": "pub fn rotate_existing(path: &Path) -> io::Result<Option<Consent>> {", "end": "#[cfg(test)]"}},
-        {"path": "crates/vapor/src/telemetry.rs", "range": {"start": "let signed_in_now = recorder.paths().cloud.exists();", "end": "recorder.signed_out(self.prior_user.as_deref())"}}
+        {"path": "crates/vapor/src/telemetry.rs", "range": {"start": "let signed_in_now = recorder.paths().cloud.exists();", "end": "recorder.signed_out(self.prior_user.as_deref())"}},
+        {"path": "crates/vapor/src/command.rs", "line": "let telemetry = crate::telemetry::begin(&args);"},
+        {"path": "crates/vapor/src/telemetry.rs", "line": "let Some(recorder) = telemetry::init(App::Cli) else {"},
+        {"path": "crates/vapor/src/command.rs", "line": "telemetry.finish(crate::telemetry::Outcome::Exit(code));"},
+        {"path": "crates/vapor-telemetry/src/consent.rs", "range": {"start": "pub fn rotate(&mut self) {", "end": "fn is_valid(&self) -> bool {"}}
       ],
       "targets": [
         {"path": "README.md", "quote": "recognizes a rejected device credential", "context": "line"},
         {"path": "README.md", "quote": "| `account_signed_in`", "context": "line"},
-        {"path": "README.md", "quote": "| `$identify`", "context": "line"}
+        {"path": "README.md", "quote": "| `$identify`", "context": "line"},
+        {"path": "crates/vapor-telemetry/src/lib.rs", "quote": "Events can include", "context": "line"}
       ],
       "terms": ["after sign-out", "rejected device credential"],
-      "review": "Compare the CLI sign-in and sign-out events with the recorder and device rejection. Use temporary files and synthetic IDs. Inspect queued event names and IDs before and after sign-out. Try a stale device rejection and a matching one."
+      "review": "Compare the CLI sign-in and sign-out events with the recorder and device rejection. Use temporary files and synthetic IDs. Inspect queued event names and IDs before and after sign-out. Try a stale device rejection and a matching one. Match both forms of ID in the notice to synthetic events."
     },
     "telemetry.events": {
       "maxAgeDays": 365,
-      "statement": "The CLI skips usage recording for passive commands and omits the normal completion event for agent commands. A crash report can include a relative source path.",
+      "statement": "The CLI skips usage recording for passive commands and omits the normal completion event for agent commands. A crash report can include a relative source path or file name and a line number.",
       "sources": [
         {"path": "crates/vapor/src/telemetry.rs", "range": {"start": "const TRAIL_WAIT_REPORT: &str = \"trail session-waits\";", "end": "| TRAIL_WAIT_REPORT"}},
-        {"path": "crates/vapor/src/telemetry.rs", "line": "if passive(command) {"},
+        {"path": "crates/vapor/src/telemetry.rs", "range": {"start": "pub(crate) fn begin(args: &[String]) -> Run {", "end": "run.signed_in_before = recorder.paths().cloud.exists();"}},
         {"path": "crates/vapor/src/telemetry.rs", "range": {"start": "if passive(self.command) {", "end": "recorder.daily_active();"}},
         {"path": "crates/vapor/src/telemetry.rs", "line": "const AGENT_COMMANDS: &[&str] = &[\"event\", \"report\", \"notification\", \"ask\", \"land\"];"},
         {"path": "crates/vapor/src/telemetry.rs", "range": {"start": "pub(crate) fn command_name(args: &[String]) -> &'static str {", "end": "_ => \"unknown\","}},
@@ -1306,13 +1371,23 @@
         {"path": "crates/vapor-telemetry/src/event.rs", "range": {"start": "pub fn duration_bucket(duration: Duration) -> &'static str {", "end": "Self::Exception(props) => return props.clone(),"}},
         {"path": "crates/vapor-telemetry/src/event.rs", "range": {"start": "pub fn envelope(", "end": "\"properties\": properties,"}},
         {"path": "crates/vapor-telemetry/src/lib.rs", "range": {"start": "pub fn mark_notice_shown(&self) -> std::io::Result<()> {", "end": "self.emit_as_current(&inner, &Event::AppDailyActive);"}},
-        {"path": "crates/vapor-telemetry/src/lib.rs", "range": {"start": "pub fn record_panic(&self, info: &std::panic::PanicHookInfo<'_>) {", "end": "duration: started.elapsed(),"}},
+        {"path": "crates/vapor-telemetry/src/lib.rs", "range": {"start": "pub fn command_panicked(&self) -> bool {", "end": "self.panicked.load(Ordering::SeqCst)"}},
+        {"path": "crates/vapor-telemetry/src/lib.rs", "range": {"start": "pub fn set_command(&self, command: &'static str) {", "end": "duration: started.elapsed(),"}},
+        {"path": "crates/vapor-telemetry/src/lib.rs", "range": {"start": "pub fn install_panic_hook(before: fn()) {", "end": "previous(info);"}},
         {"path": "crates/vapord/src/telemetry.rs", "range": {"start": "fn event_for(event: &PoolEvent) -> Option<(String, Event)> {", "end": "/// Records `session_started` and `rotation_performed` from the daemon's pool events."}},
         {"path": "crates/vapor-telemetry/src/panic.rs", "range": {"start": "pub const WITHHELD: &str = \"panic (message withheld)\";", "end": ".unwrap_or(WITHHELD)"}},
         {"path": "crates/vapor-telemetry/src/panic.rs", "range": {"start": "let site = location.map(|(file, line)| {", "end": "let value = scrub(message);"}},
         {"path": "crates/vapor-telemetry/src/scrub.rs", "range": {"start": "pub const MAX_MESSAGE_BYTES: usize = 1024;", "end": "truncate(text, MAX_MESSAGE_BYTES)"}},
         {"path": "crates/vapor-telemetry/src/scrub.rs", "range": {"start": "pub fn relative_path(path: &str) -> String {", "end": "scrub(name)"}},
-        {"path": "crates/vapor-telemetry/src/scrub.rs", "range": {"start": "fn redact_word(word: &str) -> String {", "end": "aws_keys(&word)"}}
+        {"path": "crates/vapor-telemetry/src/scrub.rs", "range": {"start": "fn truncate(mut text: String, max: usize) -> String {", "end": "#[cfg(test)]"}},
+        {"path": "crates/vapor-telemetry/src/panic.rs", "range": {"start": "if let Some(file) = &self.filename {", "end": "frame[\"lineno\"] = line.into();"}},
+        {"path": "crates/vapor-telemetry/src/panic.rs", "range": {"start": "let (file, line_no) = split_location(at);", "end": "frame.lineno = line_no;"}},
+        {"path": "crates/vapor-telemetry/src/lib.rs", "range": {"start": "pub fn notice_text() -> String {", "end": "See {PRIVACY_URL}\""}},
+        {"path": "crates/vapor/src/command.rs", "line": "let telemetry = crate::telemetry::begin(&args);"},
+        {"path": "crates/vapor/src/telemetry.rs", "line": "let Some(recorder) = telemetry::init(App::Cli) else {"},
+        {"path": "crates/vapor/src/command.rs", "line": "telemetry.finish(crate::telemetry::Outcome::Usage);"},
+        {"path": "crates/vapor/src/command.rs", "line": "telemetry.finish(crate::telemetry::Outcome::Exit(code));"},
+        {"path": "crates/vapor/src/command.rs", "line": "telemetry.finish(crate::telemetry::Outcome::Failed);"}
       ],
       "targets": [
         {"path": "README.md", "quote": "Each event includes the app", "context": "line"},
@@ -1324,10 +1399,14 @@
         {"path": "README.md", "quote": "| `update_checked`", "context": "line"},
         {"path": "README.md", "quote": "| `update_applied`", "context": "line"},
         {"path": "README.md", "quote": "| `$exception`", "context": "line"},
-        {"path": "README.md", "quote": "repository names, host names, branch names", "context": "line"}
+        {"path": "README.md", "quote": "repository names, host names, branch names", "context": "line"},
+        {"path": "crates/vapor-telemetry/src/lib.rs", "quote": "Vapor records command names", "context": "line"},
+        {"path": "crates/vapor-telemetry/src/lib.rs", "quote": "Usage events", "context": "line"},
+        {"path": "crates/vapor-telemetry/src/lib.rs", "quote": "Crash reports can include", "context": "line"},
+        {"path": "crates/vapor-telemetry/src/lib.rs", "quote": "Vapor filters absolute paths", "context": "line"}
       ],
       "terms": ["normal `command_run`", "relative source path or file name"],
-      "review": "Compare the README event table with the event envelope, CLI command classifier, panic handling, and scrubber. Use synthetic commands and panic text. Verify the skipped commands, filtered paths, and maximum message size."
+      "review": "Compare the first-run disclosure and README event table with the CLI classifier, event envelope, and crash filter. Check a synthetic panic with an absolute prefix and a relative source path. Inspect the serialized filename, line number, and filtered message. Try synthetic paths, email addresses, and credentials. Verify skipped commands and the message limit. In an isolated process, compare worker and main thread panics. Trace the command name from startup to the first main thread failure."
     },
     "reset.window": {
       "maxAgeDays": 365,

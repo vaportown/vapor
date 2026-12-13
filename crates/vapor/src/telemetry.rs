@@ -3,9 +3,11 @@
 
 //! Usage telemetry for the CLI, and `vapor telemetry status|enable|disable|reset`.
 //!
-//! The CLI only writes events to the local spool; vapord sends them. Nothing is
-//! recorded until the first-run notice has been shown, which happens at the end of the
-//! first run with a terminal on stdin and stderr, after the command's own output.
+//! The CLI queues events locally. Only vapord sends them.
+//! A tracked command prints the pending notice after its own output
+//! when stdin and stderr are terminals. Recording waits for that notice.
+//! `vapor telemetry enable` can also print the notice. It marks the notice
+//! as shown only when stderr is a terminal.
 
 use std::io::IsTerminal;
 use std::time::Instant;

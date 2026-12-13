@@ -50,6 +50,62 @@
       "expect": ["development.checks", "review.passages"],
       "expectBroken": []
     },
+    "review.install": {
+      "kind": "document",
+      "path": "AGENTS.md",
+      "before": "brew install vaportown/tap/cumulus",
+      "after": "brew install vaportown/cumulus",
+      "expect": ["review.passages"]
+    },
+    "review.minimum": {
+      "kind": "document",
+      "path": "AGENTS.md",
+      "before": "cumulus) 0.7 or later",
+      "after": "cumulus) 0.5 or later",
+      "expect": ["review.passages"]
+    },
+    "review.explain": {
+      "kind": "document",
+      "path": "AGENTS.md",
+      "before": "cumulus explain ID",
+      "after": "cumulus explain --unknown ID",
+      "expect": ["review.passages"]
+    },
+    "review.chunks": {
+      "kind": "document",
+      "path": "AGENTS.md",
+      "before": "cumulus chunks ID --jsonl",
+      "after": "cumulus chunks ID --json",
+      "expect": ["review.passages"]
+    },
+    "review.inline-test": {
+      "kind": "document",
+      "path": "AGENTS.md",
+      "before": "Run `cumulus test` to compare",
+      "after": "Run `cumulus scan` to compare",
+      "expect": ["review.passages"]
+    },
+    "review.record": {
+      "kind": "document",
+      "path": "AGENTS.md",
+      "before": "cumulus record ID supported",
+      "after": "cumulus record ID accepted",
+      "expect": ["review.passages"]
+    },
+    "review.redirect": {
+      "kind": "document",
+      "path": "AGENTS.md",
+      "before": "> review.next.json",
+      "after": "> cumulus.reviews.json",
+      "expect": ["review.passages"]
+    },
+    "review.title-control": {
+      "kind": "document",
+      "path": "AGENTS.md",
+      "before": "## Review documentation with Cumulus",
+      "after": "## Checking documentation with Cumulus",
+      "expect": []
+    },
     "review.source-filter": {
       "kind": "document",
       "path": "AGENTS.md",
@@ -283,6 +339,454 @@
       "expect": ["history.import", "trail.approvals", "trail.bundle", "trail.record"],
       "expectBroken": []
     },
+    "telemetry.rotate-id": {
+      "path": "crates/vapor-telemetry/src/consent.rs",
+      "before": "self.install_id = fsutil::uuid_v4();",
+      "after": "",
+      "expect": ["telemetry.consent", "telemetry.identity"],
+      "expectBroken": []
+    },
+    "telemetry.fresh-pending": {
+      "path": "crates/vapor-telemetry/src/consent.rs",
+      "before": "notice_shown_at: None,",
+      "after": "notice_shown_at: Some(\"now\".into()),",
+      "expect": ["telemetry.consent"],
+      "expectBroken": []
+    },
+    "telemetry.path-filter": {
+      "path": "crates/vapor-telemetry/src/scrub.rs",
+      "before": "if starts && path {",
+      "after": "if false {",
+      "expect": ["telemetry.events"],
+      "expectBroken": []
+    },
+    "telemetry.email-filter": {
+      "path": "crates/vapor-telemetry/src/scrub.rs",
+      "before": "if bytes[i] != b'@' {",
+      "after": "if true {",
+      "expect": ["telemetry.events"],
+      "expectBroken": []
+    },
+    "telemetry.notice-interactive": {
+      "path": "crates/vapor/src/telemetry.rs",
+      "before": "if recorder.notice_pending() && interactive() {",
+      "after": "if recorder.notice_pending() {",
+      "expect": ["telemetry.consent", "telemetry.events"],
+      "expectBroken": []
+    },
+    "telemetry.recorder-pending": {
+      "path": "crates/vapor-telemetry/src/lib.rs",
+      "before": "self.state() == State::AwaitingNotice",
+      "after": "false",
+      "expect": ["telemetry.consent"],
+      "expectBroken": ["telemetry.consent"]
+    },
+    "telemetry.finish-success": {
+      "path": "crates/vapor/src/command.rs",
+      "before": "telemetry.finish(crate::telemetry::Outcome::Exit(code));",
+      "after": "drop(telemetry);",
+      "expect": ["telemetry.consent", "telemetry.events", "telemetry.identity"],
+      "expectBroken": ["telemetry.consent", "telemetry.events", "telemetry.identity"]
+    },
+    "telemetry.finish-usage": {
+      "path": "crates/vapor/src/command.rs",
+      "before": "telemetry.finish(crate::telemetry::Outcome::Usage);",
+      "after": "drop(telemetry);",
+      "expect": ["telemetry.consent", "telemetry.events"],
+      "expectBroken": ["telemetry.consent", "telemetry.events"]
+    },
+    "telemetry.finish-error": {
+      "path": "crates/vapor/src/command.rs",
+      "before": "telemetry.finish(crate::telemetry::Outcome::Failed);",
+      "after": "drop(telemetry);",
+      "expect": ["telemetry.consent", "telemetry.events"],
+      "expectBroken": ["telemetry.consent", "telemetry.events"]
+    },
+    "telemetry.dispatch-command": {
+      "path": "crates/vapor/src/command.rs",
+      "before": "Command::Telemetry(args) => crate::telemetry::run(&args),",
+      "after": "Command::Telemetry(args) => crate::telemetry::run(&[]),",
+      "expect": ["telemetry.consent"],
+      "expectBroken": ["telemetry.consent"]
+    },
+    "telemetry.enable-dispatch": {
+      "path": "crates/vapor/src/telemetry.rs",
+      "before": "\"enable\" => {",
+      "after": "\"start\" => {",
+      "expect": ["telemetry.consent"],
+      "expectBroken": ["telemetry.consent"]
+    },
+    "telemetry.disable-dispatch": {
+      "path": "crates/vapor/src/telemetry.rs",
+      "before": "consent::disable(&paths.consent).map_err(failed)?;",
+      "after": "consent::enable(&paths.consent).map_err(failed)?;",
+      "expect": ["telemetry.consent"],
+      "expectBroken": []
+    },
+    "telemetry.reset-dispatch": {
+      "path": "crates/vapor/src/telemetry.rs",
+      "before": "\"reset\" => {",
+      "after": "\"rotate\" => {",
+      "expect": ["telemetry.consent"],
+      "expectBroken": ["telemetry.consent"]
+    },
+    "telemetry.force-default": {
+      "path": "crates/vapor/src/telemetry.rs",
+      "before": "None => false,",
+      "after": "None => true,",
+      "expect": ["telemetry.consent"],
+      "expectBroken": []
+    },
+    "telemetry.enable-persist": {
+      "path": "crates/vapor-telemetry/src/consent.rs",
+      "before": "c.enabled = true;",
+      "after": "c.enabled = false;",
+      "expect": ["telemetry.consent"],
+      "expectBroken": []
+    },
+    "telemetry.disable-persist": {
+      "path": "crates/vapor-telemetry/src/consent.rs",
+      "before": "c.enabled = false;",
+      "after": "c.enabled = true;",
+      "expect": ["telemetry.consent"],
+      "expectBroken": []
+    },
+    "telemetry.load-invalid": {
+      "path": "crates/vapor-telemetry/src/consent.rs",
+      "before": "_ => Loaded::Unreadable,",
+      "after": "_ => Loaded::Missing,",
+      "expect": ["telemetry.consent"],
+      "expectBroken": []
+    },
+    "telemetry.opt-in-create": {
+      "path": "crates/vapor-telemetry/src/lib.rs",
+      "before": "let consent = if overrides.is_empty() {",
+      "after": "let consent = if false {",
+      "expect": ["telemetry.consent"],
+      "expectBroken": ["telemetry.consent"]
+    },
+    "telemetry.notice-write": {
+      "path": "crates/vapor-telemetry/src/lib.rs",
+      "before": "if inner.state != State::AwaitingNotice {",
+      "after": "if inner.state == State::AwaitingNotice {",
+      "expect": ["telemetry.consent", "telemetry.events"],
+      "expectBroken": []
+    },
+    "telemetry.emit-consent": {
+      "path": "crates/vapor-telemetry/src/lib.rs",
+      "before": "if !self.debug && inner.state != State::On {\n            return;\n        }\n        let envelope = event::envelope(",
+      "after": "if false {\n            return;\n        }\n        let envelope = event::envelope(",
+      "expect": ["telemetry.consent", "telemetry.delivery"],
+      "expectBroken": []
+    },
+    "telemetry.url-filter": {
+      "path": "crates/vapor-telemetry/src/scrub.rs",
+      "before": "out.push_str(\"[url]\");",
+      "after": "out.push_str(tail);",
+      "expect": ["telemetry.events"],
+      "expectBroken": []
+    },
+    "telemetry.credential-filter": {
+      "path": "crates/vapor-telemetry/src/scrub.rs",
+      "before": "if is_secret_key(key) {",
+      "after": "if false {",
+      "expect": ["telemetry.events"],
+      "expectBroken": []
+    },
+    "telemetry.message-cap": {
+      "path": "crates/vapor-telemetry/src/scrub.rs",
+      "before": "text.truncate(end);",
+      "after": "text.truncate(text.len());",
+      "expect": ["telemetry.events"],
+      "expectBroken": []
+    },
+    "telemetry.wait-control": {
+      "path": "crates/vapor/src/command.rs",
+      "before": "if !telemetry.is_trail_wait_report()",
+      "after": "if telemetry.is_trail_wait_report()",
+      "expect": [],
+      "expectBroken": []
+    },
+    "telemetry.scrub-test-control": {
+      "path": "crates/vapor-telemetry/src/scrub.rs",
+      "before": "fn known_messages() {",
+      "after": "fn known_message_examples() {",
+      "expect": [],
+      "expectBroken": []
+    },
+    "telemetry.consent-test-control": {
+      "path": "crates/vapor-telemetry/src/consent.rs",
+      "before": "fn the_notice_is_marked_only_while_enabled_and_unshown() {",
+      "after": "fn notice_guard_examples() {",
+      "expect": [],
+      "expectBroken": []
+    },
+    "telemetry.status-control": {
+      "path": "crates/vapor/src/telemetry.rs",
+      "before": "print!(\"{}\", status_text(&paths));",
+      "after": "println!(\"{}\", status_text(&paths));",
+      "expect": [],
+      "expectBroken": []
+    },
+    "telemetry.debug-control": {
+      "path": "crates/vapor-telemetry/src/lib.rs",
+      "before": "/// Whether `VAPOR_TELEMETRY_DEBUG` is set",
+      "after": "/// Whether the debug flag is set",
+      "expect": [],
+      "expectBroken": []
+    },
+    "telemetry.recorder-state": {
+      "path": "crates/vapor-telemetry/src/lib.rs",
+      "before": "self.lock().state",
+      "after": "State::On",
+      "expect": ["telemetry.consent"],
+      "expectBroken": ["telemetry.consent"]
+    },
+    "telemetry.start-tracked": {
+      "path": "crates/vapor/src/telemetry.rs",
+      "before": "let Some(recorder) = telemetry::init(App::Cli) else {",
+      "after": "let Some(recorder) = telemetry::global() else {",
+      "expect": ["telemetry.consent", "telemetry.events", "telemetry.identity"],
+      "expectBroken": ["telemetry.consent", "telemetry.events", "telemetry.identity"]
+    },
+    "telemetry.open-consent": {
+      "path": "crates/vapor-telemetry/src/consent.rs",
+      "before": "other => other,",
+      "after": "_ => Loaded::Unreadable,",
+      "expect": ["telemetry.consent"],
+      "expectBroken": ["telemetry.consent"]
+    },
+    "telemetry.refresh-consent": {
+      "path": "crates/vapor-telemetry/src/lib.rs",
+      "before": "&self.overrides,\n            consent,",
+      "after": "&self.overrides,\n            &Loaded::Missing,",
+      "expect": ["telemetry.consent"],
+      "expectBroken": []
+    },
+    "telemetry.default-build": {
+      "kind": "document",
+      "path": "crates/vapor-telemetry/src/lib.rs",
+      "before": "Telemetry is on by default",
+      "after": "Telemetry is off by default",
+      "expect": ["telemetry.consent"]
+    },
+    "telemetry.notice-scope": {
+      "kind": "document",
+      "path": "crates/vapor-telemetry/src/lib.rs",
+      "before": "discloses before recording begins",
+      "after": "discloses after recording begins",
+      "expect": ["telemetry.consent"]
+    },
+    "telemetry.queue-writer": {
+      "kind": "document",
+      "path": "crates/vapor/src/telemetry.rs",
+      "before": "Only vapord sends them.",
+      "after": "The CLI sends them.",
+      "expect": ["telemetry.delivery"]
+    },
+    "telemetry.queue-blocking": {
+      "kind": "document",
+      "path": "crates/vapor-telemetry/src/lib.rs",
+      "before": "never waits on the network.",
+      "after": "waits on the network.",
+      "expect": ["telemetry.delivery"]
+    },
+    "telemetry.notice-after-output": {
+      "kind": "document",
+      "path": "crates/vapor/src/telemetry.rs",
+      "before": "after its own output",
+      "after": "before its own output",
+      "expect": ["telemetry.consent"]
+    },
+    "telemetry.notice-streams": {
+      "kind": "document",
+      "path": "crates/vapor/src/telemetry.rs",
+      "before": "stdin and stderr are terminals",
+      "after": "stdin or stderr is a terminal",
+      "expect": ["telemetry.consent"]
+    },
+    "telemetry.notice-explicit": {
+      "kind": "document",
+      "path": "crates/vapor/src/telemetry.rs",
+      "before": "can also print the notice",
+      "after": "skips the notice",
+      "expect": ["telemetry.consent"]
+    },
+    "telemetry.notice-mark": {
+      "kind": "document",
+      "path": "crates/vapor/src/telemetry.rs",
+      "before": "only when stderr is a terminal",
+      "after": "when output is redirected",
+      "expect": ["telemetry.consent"]
+    },
+    "telemetry.notice-insertion": {
+      "path": "crates/vapor/src/telemetry.rs",
+      "before": "//! when stdin",
+      "after": "//! even with no terminal.\n//! when stdin",
+      "expect": ["telemetry.consent"],
+      "expectBroken": []
+    },
+    "telemetry.tracked-terminals": {
+      "path": "crates/vapor/src/telemetry.rs",
+      "before": "std::io::stdin().is_terminal() &&",
+      "after": "std::io::stdin().is_terminal() ||",
+      "expect": ["telemetry.consent"],
+      "expectBroken": []
+    },
+    "telemetry.enable-terminal": {
+      "path": "crates/vapor/src/telemetry.rs",
+      "before": "if std::io::stderr().is_terminal() {",
+      "after": "if !std::io::stderr().is_terminal() {",
+      "expect": ["telemetry.consent"],
+      "expectBroken": []
+    },
+    "telemetry.first-consent": {
+      "path": "crates/vapor-telemetry/src/consent.rs",
+      "before": "let fresh = Consent::fresh(true);",
+      "after": "let fresh = Consent::fresh(false);",
+      "expect": ["telemetry.consent"],
+      "expectBroken": ["telemetry.consent"]
+    },
+    "telemetry.mark-notice": {
+      "path": "crates/vapor-telemetry/src/consent.rs",
+      "before": "c.enabled && c.notice_shown_at.is_none()",
+      "after": "c.enabled || c.notice_shown_at.is_none()",
+      "expect": ["telemetry.consent"],
+      "expectBroken": []
+    },
+    "telemetry.reset-guide": {
+      "kind": "document",
+      "path": "README.md",
+      "before": "reset` replaces the install ID",
+      "after": "reset` preserves the install ID",
+      "expect": ["telemetry.consent"]
+    },
+    "telemetry.reset-override": {
+      "path": "crates/vapor/src/telemetry.rs",
+      "before": "Some(\"--force\") if sub == \"reset\"",
+      "after": "Some(\"--force\") if sub == \"enable\"",
+      "expect": ["telemetry.consent"],
+      "expectBroken": ["telemetry.consent"]
+    },
+    "telemetry.reset-condition": {
+      "path": "crates/vapor/src/telemetry.rs",
+      "before": "consent::reset(&paths.consent, force)",
+      "after": "consent::reset(&paths.consent, true)",
+      "expect": ["telemetry.consent"],
+      "expectBroken": ["telemetry.consent"]
+    },
+    "telemetry.reset-mode": {
+      "path": "crates/vapor-telemetry/src/consent.rs",
+      "before": "let mode = if force {",
+      "after": "let mode = if !force {",
+      "expect": ["telemetry.consent"],
+      "expectBroken": []
+    },
+    "telemetry.reset-refusal": {
+      "path": "crates/vapor-telemetry/src/consent.rs",
+      "before": "if mode == Mode::Force => Consent::fresh(true)",
+      "after": "if mode != Mode::Force => Consent::fresh(true)",
+      "expect": ["telemetry.consent"],
+      "expectBroken": []
+    },
+    "telemetry.user-in-notice": {
+      "kind": "document",
+      "path": "crates/vapor-telemetry/src/lib.rs",
+      "before": "user ID when signed in.",
+      "after": "user ID when signed out.",
+      "expect": ["telemetry.identity"]
+    },
+    "telemetry.commands-in-notice": {
+      "kind": "document",
+      "path": "crates/vapor-telemetry/src/lib.rs",
+      "before": "command names and outcomes",
+      "after": "command names and arguments",
+      "expect": ["telemetry.events"]
+    },
+    "telemetry.prompts-in-notice": {
+      "kind": "document",
+      "path": "crates/vapor-telemetry/src/lib.rs",
+      "before": "omit your prompts",
+      "after": "include your prompts",
+      "expect": ["telemetry.events"]
+    },
+    "telemetry.path-in-notice": {
+      "kind": "document",
+      "path": "crates/vapor-telemetry/src/lib.rs",
+      "before": "relative source path or file name and line number in Vapor",
+      "after": "full source path and line number in Vapor",
+      "expect": ["telemetry.events"]
+    },
+    "telemetry.filter-in-notice": {
+      "kind": "document",
+      "path": "crates/vapor-telemetry/src/lib.rs",
+      "before": "email addresses, and credential patterns in crash messages",
+      "after": "and leaves email addresses in crash messages",
+      "expect": ["telemetry.events"]
+    },
+    "telemetry.notice-inserted-clause": {
+      "path": "crates/vapor-telemetry/src/lib.rs",
+      "before": "Usage events omit",
+      "after": "Vapor records every project name. \\\nUsage events omit",
+      "expect": ["telemetry.events"],
+      "expectBroken": []
+    },
+    "telemetry.frame-path": {
+      "path": "crates/vapor-telemetry/src/panic.rs",
+      "before": "frame[\"filename\"] = file.clone().into();",
+      "after": "frame[\"filename\"] = Value::Null;",
+      "expect": ["telemetry.events"],
+      "expectBroken": []
+    },
+    "telemetry.frame-line": {
+      "path": "crates/vapor-telemetry/src/panic.rs",
+      "before": "frame[\"lineno\"] = line.into();",
+      "after": "frame[\"lineno\"] = Value::Null;",
+      "expect": ["telemetry.events"],
+      "expectBroken": ["telemetry.events"]
+    },
+    "telemetry.frame-filter": {
+      "path": "crates/vapor-telemetry/src/panic.rs",
+      "before": "frame.filename = Some(relative_path(file));",
+      "after": "frame.filename = Some(file.to_owned());",
+      "expect": ["telemetry.events"],
+      "expectBroken": []
+    },
+    "telemetry.frame-control": {
+      "path": "crates/vapor-telemetry/src/panic.rs",
+      "before": "/// The frames of a",
+      "after": "/// Frames of a",
+      "expect": [],
+      "expectBroken": []
+    },
+    "telemetry.privacy-address": {
+      "path": "crates/vapor-telemetry/src/lib.rs",
+      "before": "PRIVACY_URL: &str = \"https://vapor.town/privacy\"",
+      "after": "PRIVACY_URL: &str = \"https://vapor.town/\"",
+      "expect": ["telemetry.consent"],
+      "expectBroken": ["telemetry.consent"]
+    },
+    "telemetry.comment-control": {
+      "kind": "document",
+      "path": "crates/vapor-telemetry/src/lib.rs",
+      "before": "//! Hooks for other features:",
+      "after": "//! More hooks:",
+      "expect": []
+    },
+    "telemetry.terminal-control": {
+      "kind": "document",
+      "path": "crates/vapor/src/telemetry.rs",
+      "before": "/// The offline wait reader also",
+      "after": "/// The offline wait reader usually",
+      "expect": []
+    },
+    "telemetry.consent-control": {
+      "path": "crates/vapor-telemetry/src/consent.rs",
+      "before": "/// The lock every writer",
+      "after": "/// The lock each writer",
+      "expect": [],
+      "expectBroken": []
+    },
     "telemetry.comment-notice": {
       "kind": "document",
       "path": "crates/vapor-telemetry/src/lib.rs",
@@ -303,6 +807,13 @@
       "before": "Automatic Codex attempts and on-demand Claude resets",
       "after": "Manual claims only",
       "expect": ["reset.claude", "reset.background"]
+    },
+    "release.verify-table": {
+      "path": "crates/vapor/tests/release_limits.rs",
+      "before": "let total = targets[target][\"executablesMiB\"]",
+      "after": "let total = targets[target][\"imageMiB\"]",
+      "expect": ["release.archive"],
+      "expectBroken": []
     },
     "release.arm-guide": {
       "kind": "document",
@@ -968,6 +1479,41 @@
         "update.rollback"
       ],
       "kind": "document"
+    },
+    "update.rollback-order": {
+      "kind": "document",
+      "path": "crates/vapor-update/src/lib.rs",
+      "before": "Makes the newest kept release",
+      "after": "Makes the oldest kept release",
+      "expect": ["update.rollback"]
+    },
+    "update.rollback-qualifier": {
+      "kind": "document",
+      "path": "crates/vapor-update/src/lib.rs",
+      "before": "manifest lists. A check excludes",
+      "after": "manifest lists. A check admits",
+      "expect": ["update.rollback"]
+    },
+    "update.rollback-blocked": {
+      "kind": "document",
+      "path": "crates/vapor-update/src/lib.rs",
+      "before": "`blocked`, current.",
+      "after": "`blocked`, unavailable.",
+      "expect": ["update.rollback"]
+    },
+    "update.rollback-selection-comment": {
+      "path": "crates/vapor-update/src/layout.rs",
+      "before": "/// The newest kept release older than `than`",
+      "after": "/// The oldest kept release older than `than`",
+      "expect": ["update.rollback"],
+      "expectBroken": ["update.rollback"]
+    },
+    "update.rollback-header-control": {
+      "kind": "document",
+      "path": "crates/vapor-update/src/lib.rs",
+      "before": "/// The largest release archive",
+      "after": "/// Largest release archive",
+      "expect": []
     },
     "update.notice-control": {
       "path": "crates/vapor-update/src/state.rs",
@@ -3609,7 +4155,7 @@
       "path": "crates/vapor-telemetry/src/policy.rs",
       "before": "if consent.notice_shown_at.is_none() {",
       "after": "if false {",
-      "expect": ["telemetry.delivery"],
+      "expect": ["telemetry.consent", "telemetry.delivery"],
       "expectBroken": []
     },
     "telemetry.first-flush": {
@@ -3734,6 +4280,62 @@
       "path": "crates/vapor/src/telemetry.rs",
       "before": "| \"host health\"\n",
       "after": "| \"host status\"\n",
+      "expect": ["telemetry.events"],
+      "expectBroken": []
+    },
+    "telemetry.begin-name": {
+      "path": "crates/vapor/src/telemetry.rs",
+      "before": "let command = command_name(args);",
+      "after": "let command = \"unknown\";",
+      "expect": ["telemetry.events"],
+      "expectBroken": []
+    },
+    "telemetry.panic-install": {
+      "path": "crates/vapor/src/telemetry.rs",
+      "before": "telemetry::install_panic_hook(crate::host_tty::restore_terminal);",
+      "after": "",
+      "expect": ["telemetry.events"],
+      "expectBroken": []
+    },
+    "telemetry.panic-name": {
+      "path": "crates/vapor/src/telemetry.rs",
+      "before": "recorder.set_command(command);",
+      "after": "recorder.set_command(\"unknown\");",
+      "expect": ["telemetry.events"],
+      "expectBroken": []
+    },
+    "telemetry.panic-store": {
+      "path": "crates/vapor-telemetry/src/lib.rs",
+      "before": "self.lock().command = Some((command, Instant::now()));",
+      "after": "self.lock().command = None;",
+      "expect": ["telemetry.events"],
+      "expectBroken": []
+    },
+    "telemetry.panic-hook": {
+      "path": "crates/vapor-telemetry/src/lib.rs",
+      "before": "recorder.record_panic(info);",
+      "after": "",
+      "expect": ["telemetry.events"],
+      "expectBroken": []
+    },
+    "telemetry.panic-flag": {
+      "path": "crates/vapor-telemetry/src/lib.rs",
+      "before": "self.panicked.load(Ordering::SeqCst)",
+      "after": "false",
+      "expect": ["telemetry.events"],
+      "expectBroken": ["telemetry.events"]
+    },
+    "telemetry.panic-worker": {
+      "path": "crates/vapor-telemetry/src/lib.rs",
+      "before": "std::thread::current().name() == Some(\"main\")",
+      "after": "true",
+      "expect": ["telemetry.events"],
+      "expectBroken": []
+    },
+    "telemetry.panic-handler": {
+      "path": "crates/vapor-telemetry/src/lib.rs",
+      "before": "std::panic::set_hook(Box::new(move |info| {",
+      "after": "std::panic::set_hook(Box::new(move |info| { if std::thread::panicking() { return; }",
       "expect": ["telemetry.events"],
       "expectBroken": []
     },
