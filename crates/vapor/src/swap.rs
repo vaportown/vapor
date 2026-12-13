@@ -7805,9 +7805,25 @@ mod tests {
             &["--sandbox=read-only"][..],
             &["-a", "never"][..],
             &["--approve-for-me"][..],
+            &["--not-so-yolo"][..],
             &["-c", "approvals_reviewer=user"][..],
+            &["-c", " approval_policy = 'untrusted'"][..],
+            &["--config", r#""sandbox_mode" = "read-only""#][..],
+            &["--config='approvals_reviewer' = 'user'"][..],
+            &["-capproval_policy=on-request"][..],
+            &["-c=sandbox_mode=read-only"][..],
         ] {
             assert_eq!(launch(explicit, ApprovalMode::Auto, true), explicit);
+        }
+        for prompt in [
+            &["--", "--not-so-yolo"][..],
+            &["--", "sandbox_mode=read-only"][..],
+            &["approval_policy=untrusted"][..],
+        ] {
+            assert_eq!(
+                launch(prompt, ApprovalMode::Auto, true),
+                [permissions.as_slice(), prompt].concat()
+            );
         }
         assert_eq!(launch(&model_args, ApprovalMode::Review, true), model_args);
         assert_eq!(launch(&model_args, ApprovalMode::Auto, false), model_args);
