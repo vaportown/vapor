@@ -1213,9 +1213,6 @@ fn parse_provider(raw: &str) -> Result<ProviderKind, String> {
     }
 }
 
-/// The reference `vapor guide` prints. The primer points every session at it.
-const GUIDE: &str = include_str!("guide.md");
-
 fn print_help() {
     println!("{}", help_text());
 }
@@ -1468,7 +1465,7 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
             Ok(0)
         }
         Command::Guide => {
-            print!("{GUIDE}");
+            print!("{}", crate::embedded_text::guide()?);
             Ok(0)
         }
         Command::Routing(args) => crate::mission::routing(&args).await,
@@ -4775,11 +4772,12 @@ mod tests {
     fn guide_prints_the_session_reference() {
         assert!(matches!(parse_args(vec_s(&["guide"])), Ok(Command::Guide)));
         assert!(parse_args(vec_s(&["guide", "extra"])).is_err());
-        assert!(GUIDE.starts_with("# Working in a Vapor session"));
-        assert!(GUIDE.contains("vapor land --no-merge"));
-        assert!(GUIDE.contains("vapor mission forum-claim-show <project> <work-item-id>"));
-        assert!(GUIDE.contains("--no-primer"));
-        assert!(!GUIDE.contains('\u{2014}'), "no em dashes");
+        let guide = crate::embedded_text::guide().unwrap();
+        assert!(guide.starts_with("# Working in a Vapor session"));
+        assert!(guide.contains("vapor land --no-merge"));
+        assert!(guide.contains("vapor mission forum-claim-show <project> <work-item-id>"));
+        assert!(guide.contains("--no-primer"));
+        assert!(!guide.contains('\u{2014}'), "no em dashes");
     }
 
     #[test]

@@ -89,7 +89,7 @@ curl -fsSL https://raw.githubusercontent.com/vaportown/vapor/main/scripts/instal
 
 On Linux x86-64, the installer selects the GNU build with glibc 2.39 or later and system SQLite. It selects the static musl build on older systems, on musl, or when SQLite is missing. Linux ARM64 uses the static build. [Archive selection and measurements](docs/mission-delivery.md#runtime-distribution)
 
-**From Windows**, connect over SSH to a Mac or Linux host and run the commands there. Vapor 0.7.25 has no native Windows installer. A [Rex server on Windows](https://www.superlogical.com/rex/docs/windows/installation) can host panes, but [launching a Vapor session there requires more work](https://vapor.town/blog/cross-platform-rust#evidence).
+**From Windows**, connect over SSH to a Mac or Linux host and run the commands there. Vapor 0.7.26 has no native Windows installer. A [Rex server on Windows](https://www.superlogical.com/rex/docs/windows/installation) can host panes, but [launching a Vapor session there requires more work](https://vapor.town/blog/cross-platform-rust#evidence).
 
 [Start the service and import your sign-ins](#quickstart) after installation.
 
@@ -98,6 +98,7 @@ On Linux x86-64, the installer selects the GNU build with glibc 2.39 or later an
 
 The CLI installer puts `vapor`, `vapord`, and `vapor-plugin-host` in `~/.local/bin` by default. Set `VAPOR_INSTALL_DIR` to choose another directory. The receipt lives at `~/.config/vapor/install.json`.
 
+<!-- claim[install.layout] -->
 A per-user install keeps each release under `~/.local/share/vapor/versions/`. The commands link through `~/.local/share/vapor/current`, so one link switches them together. An install as root or outside your home directory writes separate files. Use the installer to update those files.
 
 On Linux, if the default directory is absent, the installer checks for an absolute `XDG_CONFIG_HOME` or `XDG_DATA_HOME`. It appends `vapor` to the corresponding path.
@@ -114,7 +115,10 @@ cargo install --git https://github.com/vaportown/vapor.git vapor vapord
 
 ### Update
 
-For an installation managed by Vapor, start with `vapor update --check`. It reports availability without installing anything. Run `vapor update` to confirm an installation or `vapor update --rollback` to select the most recent older release on disk.
+For an installation managed by Vapor, start with `vapor update --check`. It reports availability without installing anything. Run `vapor update` to confirm an installation.
+
+<!-- claim[update.rollback] -->
+Run `vapor update --rollback` to switch to the newest older release on disk that the update service hasn’t withdrawn. If Vapor can’t read the withdrawal list, it warns you and can select a withdrawn version. Automatic rollback requires a script installation with version folders and automatic updates turned on.
 
 The daemon checks for updates every 12 to 24 hours after the initial check. The default installer setting, `auto`, lets it install a newer release in the background. It waits for a minute without sessions, trigger runs, or landings before restarting. Use `vapor daemon status` to see which version is running.
 
@@ -132,9 +136,10 @@ The default channel is `channel = "stable"`. To try beta releases, set `channel 
 <summary>Release checks, rollback, and package managers</summary>
 
 - `vapor update` and its alias `vapor self-update` verify the signed manifest, archive size, and SHA-256 digest. They unpack into a new folder. The installer and updater share `~/.local/share/vapor/.update.lock`.
-- Vapor keeps the current release, any newer releases, releases used by running daemons, and the two preceding releases. Both rollback and `--version` skip releases marked withdrawn. Use `--channel beta` to follow prereleases.
+- Vapor keeps the current release, any newer releases, releases used by running daemons, and the two preceding releases. Use `--channel beta` to follow prereleases.
 - Homebrew, npm, pip, and Cargo installations default to notifications. `vapor update` prints the package manager's command. Set `VAPOR_MANAGED_BY` to identify the manager. Interactive commands mention available updates at most once per day.
 - The check contacts `vapor.town/api/update/check` and can fall back to the latest GitHub release. It sends the product, version, channel, operating system, architecture, and installation method.
+- For staged releases, Vapor stores a random seed in its local update state so repeated checks use the same rollout bucket. A critical release or a version below the supported minimum skips the wait.
 - `VAPOR_DISABLE_AUTOUPDATE=1` or a set `CI` variable stops background checks. `VAPOR_DISABLE_UPDATES=1` turns off all updates.
 - A manual `vapor daemon restart` can interrupt work. It requests `--force` if the service reports a running job or cannot confirm it is idle. Older daemons may report sessions and leases without a complete job count.
 
@@ -172,6 +177,7 @@ Leave it running and return to the first terminal.
 
 ### Import your sign-ins
 
+<!-- watch[cli.doctor] -->
 ```sh
 vapor harness import
 vapor harness status
@@ -202,7 +208,10 @@ A managed Codex harness uses its assigned host and session lock. Two profiles si
 
 On supported Antigravity versions, Vapor reads the Google email and plan from the local status line. The daemon checks again on the first usage probe after 11 minutes. The identity expires after 15 minutes or a failed verification. Syncing harnesses clears it and requests a fresh check.
 
-Without the daemon, `vapor claude` can launch and switch harnesses in enrollment order. Start the service for routing based on live usage, plugins, and Missions.
+`vapord` polls 5-hour and weekly usage, coordinates harness assignments, claims Codex resets, and runs plugins.
+
+<!-- claim[pool.local] -->
+If `vapor claude` cannot reach `vapord`, it can rank eligible harnesses from `~/.config/vapor/pool.json`. The local pool uses saved quota readings and counts sessions in this process.
 
 ## Missions
 
@@ -278,7 +287,7 @@ This table describes the main branch. Run `vapor --help` to see the commands in 
 | `vapor harness ls` · `vapor harness status` | List harnesses, readiness, active session counts, and config directories. |
 | `vapor harness hold <harness-id> [--until <time>]` · `unhold <harness-id>` | Hold routing of new sessions to a harness, or resume routing to it. With `--until`, routing resumes by itself at that time. A harness whose session reaches a usage limit is held this way until the reset its meters name. |
 | `vapor harness claim-reset <harness-id>` | Claim an available free quota reset on a harness. |
-| `vapor dispatch [--project <p>] [--cwd <dir>] [--provider <claude\|codex\|agy>] <prompt>` | Dispatch a session into a dedicated Rex pane (requires Rex). |
+| `vapor dispatch [--project <p>] [--cwd <dir>] [--provider <claude\|codex\|agy>] <prompt>` | Open a session in a Rex pane. Use `--provider` to select the first client. |
 | `vapor sessions` | List dispatched and interactive sessions with their current state. |
 | `vapor history session-summaries --query-stdin` | Read verified chapter titles, chapter summaries, and latest turns for up to 32 local sessions as the person on this host. |
 | `vapor sessions resume` · `resume <session-id>...` · `resume --all` | List Claude sessions lost to a crash or reboot, or reopen them in their own Rex panes where their conversations stopped, on any ready Claude harness. |
@@ -297,7 +306,7 @@ This table describes the main branch. Run `vapor --help` to see the commands in 
 | `vapor describe fact [--json]` | Inspect the fields, search limits, freshness, and disclosure of local setup facts. |
 | `vapor health` | See host pressure, interruptions, and switch outcomes. [Capture and compare builds](docs/health.md) |
 | `vapor host health --json` | Read local CPU, memory, disk, interface traffic, power and available sensors. [Measurements and units](docs/host-health.md) |
-| `vapor doctor [--json]` | Inspect the daemon, Rex, Vapor Browser, and harness counts. Read the reported statuses even when the command exits with zero. |
+| `vapor doctor [--json]` | Check whether `vapord`, Rex, and Vapor Browser respond. Harness counts come from the daemon’s snapshot. Read the status in the report even when the command exits with code 0. |
 | `vapor telemetry status` · `enable` · `disable` · `reset` | Check which setting controls usage data or change consent for the CLI and any `vapord` that reads the same file. See [telemetry](#telemetry). |
 
 `vapor` talks to `vapord` at `http://127.0.0.1:7845` by default. Override the address with `VAPOR_DAEMON_URL` (HTTP, HTTPS, or a Unix domain socket).
@@ -318,7 +327,7 @@ Vapor forwards terminal resizes to the client and watches for prompts, errors, a
 
 - **Permission review.** Client defaults can allow an automatic reviewer to answer permission prompts. Use `--approvals off` to turn off Vapor’s permission review. Check your client’s own settings too. [Try the launch options](https://vapor.town/docs/getting-started#quickstart).
 - **Workspace trust prompt.** When Claude Code or Codex asks whether to trust the launch folder, Vapor approves that folder one keystroke at a time. It sends `Enter` only while the selector sits on the accept option, and it disables itself permanently once you press a key. It never approves parent directories, permission bypasses, MCP servers, or managed settings (`--no-auto-approve` or `VAPOR_AUTO_APPROVE=0` turns it off).
-- **Transient API failures.** When a turn aborts on an overloaded or unreachable API, Vapor waits 15 seconds (doubling up to 30 minutes) and asks the agent to continue. Retries cap at 12 per six hours, trigger only at an idle prompt on an unshared transcript, and stop after manual keystrokes (`--no-auto-continue` or `VAPOR_AUTO_CONTINUE=0` turns it off).
+- **Transient API failures.** At an idle, empty prompt, Vapor can ask the agent to continue once per eligible failure. The first wait is 15 seconds. Further failures double it up to 30 minutes. Vapor leaves the next step to you after more than 12 failures in six hours or if you type after the failure. Use `--no-auto-continue` or `VAPOR_AUTO_CONTINUE=0` to disable retries.
 - **Attention tracking.** When a session waits on a permission, question, or sign-in, `vapord` marks the session `waiting` with the request summary (`attention` on `/v1/tasks`). [`Vapor.app`](https://github.com/vaportown/vapor-mac) renders that count in your menu bar. Interactive `vapor claude` sessions appear alongside dispatched sessions and disappear automatically within seconds after their local terminal closes.
 
 #### Row states
@@ -333,11 +342,16 @@ For client developers, [`mission_row`](crates/vapor-core/src/mission_row.rs) mod
   <img alt="Terminal showing Codex continuing on the same harness after Vapor redeemed a banked reset, returning 5-hour usage to 0%." src="docs/images/reset-claim.png" width="100%" />
 </p>
 
-**Codex during a session.** Vapor can spend one banked reset per limit window to keep the session on the same harness. If the limit returns in that window, you decide whether to use another. To spend a reset yourself, run `vapor harness claim-reset <harness-id>` in your own terminal outside the session.
+At a Codex limit, Vapor can try a banked reset before switching harnesses. If Codex confirms access, the session stays on that harness.
 
-**Codex in the background.** A usage check can redeem a banked reset even with no session running. A five-hour or weekly window must be at 100% with more than an hour to go. Vapor skips held, duplicate, signed-out, and profile-managed work harnesses. Attempts are at least six hours apart. Start `vapord` with `VAPOR_AUTO_CLAIM_RESET=0` to turn off these background claims.
+<!-- claim[reset.window] -->
+If a claim may have spent a credit, Vapor blocks another automatic claim on that harness until the recorded window ends. Without a usable reset time, this guard lasts six hours. To request another reset, run `vapor harness claim-reset <harness-id>` in your terminal outside a Vapor session.
 
-**Claude Code.** To inspect an offer without spending it, open the usage settings on claude.ai. In Vapor for Mac, **Check for reset** and **Claim reset** can both redeem an offer. If the button names a second Mac, verify the Mac and sign-in before choosing it. [How to inspect and claim a reset](https://vapor.town/docs/reset-claiming)
+<!-- claim[reset.background] -->
+Even without a session, `vapord` can try a banked Codex reset. A fresh local reading must show a five-hour or weekly window at 100% with more than an hour left. The daemon skips held and managed harnesses and waits at least six hours between background attempts per harness. Starting `vapord` with `VAPOR_AUTO_CLAIM_RESET=0` disables only background claims.
+
+<!-- claim[reset.claude] -->
+To inspect a Claude offer without using it, open [Claude usage settings](https://claude.ai/settings/usage) yourself. To request one on Mac, run `vapor harness claim-reset claude:work` with your harness ID. The built-in flow uses Vapor Browser to match your sign-in email and find exactly one eligible **Reset for free** button. Check your usage after submission. See [which Mac actions can redeem an offer](https://vapor.town/docs/reset-claiming).
 
 ### Keep awake in the terminal
 
@@ -355,6 +369,7 @@ vapor dispatch "@api audit the websocket backoff"
 vapor tui
 ```
 
+<!-- claim[dispatch.placement] -->
 Vapor chooses a Rex tab for the repository and work category (`ci`, `ui`, `auth`, or `main`). Each tab holds up to four panes by default. With four running sessions in `main`, a fifth opens `main-2`. If a matching tab has an open slot, Vapor fills it first. When all matching tabs are full, Vapor checks for an exited pane to reuse before opening another tab.
 
 Use `~/.config/vapor/routing.toml` to change the categories, pane limits, or provider choice.
@@ -370,7 +385,8 @@ set_provider = "codex"
 set_window = "ci"
 ```
 
-See [programmable routing](docs/programmable-routing.md) for rule matchers and capability hooks.
+<!-- claim[dispatch.provider] -->
+With these rules and no routing plugin, the test prompt starts with Codex in the `ci` tab. Add `--provider claude` to start with Claude Code in the same bucket. See [programmable routing](docs/programmable-routing.md) for matchers and hooks.
 
 To record which settings applied to a dispatch, start `vapord` with `VAPOR_ROUTING_SCOPED=1`. The daemon keeps versioned copies of `routing.toml`, `mission-routing.json`, and `approvals.json` in `vapor.db`. Placement and Mission model selection read the host's global settings from that copy. [Scoped settings](docs/settings-scopes.md#the-routingscoped-switch) are off by default.
 
@@ -439,7 +455,10 @@ A stored row can identify the provider, model, tier, harness, host, session, and
 
 ## Telemetry
 
-Official releases of `vapor` and `vapord` can send usage counts and crash reports to vapor.town after the CLI shows a one-time notice. Run `vapor telemetry status` to see the setting that applies to your process. Here is sample output from a release build.
+<!-- claim[telemetry.delivery] -->
+Official releases of `vapor` and `vapord` can record usage counts and crash reports once the consent file shows a first-run notice. Run `vapor telemetry status` to see what the CLI allows.
+
+The [release workflow](.github/workflows/release-build.yml) sets `VAPOR_OFFICIAL_BUILD=1` for release tags. A source build can send telemetry if you set that flag at compile time and disable debug assertions.
 
 ```console
 $ vapor telemetry status
@@ -465,26 +484,36 @@ Each of these settings turns telemetry off.
 
 `vapor telemetry reset` replaces the install ID. A consent file this version cannot read keeps telemetry off and is never rewritten, except by `vapor telemetry reset --force`. `VAPOR_TELEMETRY_DEBUG=1` prints each event to stderr and records nothing.
 
-A [build setting](crates/vapor-telemetry/src/build.rs) controls whether the binaries can send events. Debug builds and ordinary source builds keep sending off. The release workflow sets `VAPOR_OFFICIAL_BUILD=1` at compile time. A custom release build with that flag can send too.
+Each event includes the app (`vapor-cli` or `vapord`), version, build, channel, OS and its major and minor version, CPU architecture, and installation method.
 
-Events include the app, version, build, channel, operating system and version, CPU architecture, and install method. They carry a random install ID or, when you sign in, your vapor.town user ID. Signing out or revoking the device resets that ID and drops unsent events.
+<!-- claim[telemetry.identity] -->
+Events use a random installation ID or your opaque vapor.town user ID. Signing out rotates the installation ID in a readable consent file. Queued events can arrive after sign-out with their original IDs.
+
+When `vapord` recognizes a rejected device credential for the current user, it tries to clear the queue and rotate the installation ID. A rejection for a superseded credential leaves the queue alone.
+
+<!-- claim[telemetry.events] -->
+The CLI skips usage recording for `telemetry`, `workflow`, `facts`, `describe`, `health`, `host health`, and `trail session-waits`. When `event`, `report`, `notification`, `ask`, or `land` finishes, the CLI omits the normal `command_run` event.
 
 | Event | Recorded when | Properties |
 | --- | --- | --- |
-| `install_first_run` | The first-run notice is shown. | None |
-| `app_daily_active` | The CLI or the daemon first runs on a UTC day. | None |
-| `command_run` | A CLI command ends, except `event`, `report`, `notification`, `ask`, and `land`, which sessions run for themselves. | `command` (the subcommand's name, never its arguments), `exit_class` (`ok`, `user_error`, `error`, or `panic`), `duration_bucket` (`<1s`, `1-10s`, `10-60s`, or `>60s`) |
+| `install_first_run` | The recorder marks the first-run notice as shown. | None |
+| `app_daily_active` | The first recorded activity check for each app on a UTC day. | None |
+| `command_run` | A tracked command finishes or its main thread panics. | `command` (a name from a fixed list or `unknown`), `exit_class` (`ok`, `user_error`, `error`, or `panic`), `duration_bucket` (`<1s`, `1-10s`, `10-60s`, or `>60s`) |
 | `session_started` | `vapord` sees a session start. | `harness` (`claude`, `codex`, or `agy`) |
 | `rotation_performed` | A session moves to another harness at a limit. | `harness` |
-| `account_signed_in` · `account_signed_out` | `vapor login` or `vapor logout` succeeds. | None |
-| `$identify` | The first sign-in on this install. | The install id it links to the user id |
+| `account_signed_in` · `account_signed_out` | A successful `vapor login` or `vapor cloud link` leaves the device linked, or `vapor logout` or `vapor cloud unlink` removes a link. | None |
+| `$identify` | A sign-in links an installation ID to a different user ID or links it for the first time. | The installation ID it links to the user ID |
 | `update_checked` | An update check finishes. | `result` (`current`, `available`, `blocked`, or `error`) |
 | `update_applied` | An update is installed. | `from_version`, `to_version`, `method` (`auto`, `manual`, or `rollback`) |
-| `$exception` | `vapor` or `vapord` panics. | The panic message only when it is a constant in the source (a composed message is sent as `panic (message withheld)`), cut to 1 KB, and stack frames by module, function, source file within the repository, and line. URLs, absolute paths, emails, bearer tokens, API keys, JWTs, AWS key ids, and `token=` or `password=` values are removed first. |
+| `$exception` | The recorder captures a panic in `vapor` or `vapord`. | A filtered constant message or `panic (message withheld)`, up to 1,024 bytes. Stack frames can include a module, function, relative source path or file name, and line number. |
 
-Telemetry excludes prompts, terminal output, local file paths, repository names, host names, branch names, command arguments, and email addresses. [Live connections and sync](#multi-machine-setups) have separate data rules.
+Usage events exclude prompts, terminal output, repository names, host names, branch names, command arguments, and email addresses. [Crash filtering](crates/vapor-telemetry/src/scrub.rs) covers URLs, absolute paths, email addresses, and credential patterns.
 
-The CLI writes to a local queue capped at 256 KiB. Its default path is `~/.local/state/vapor/telemetry/spool.jsonl`. Every 15 minutes `vapord` sends queued events to `https://vapor.town/t/batch`. It drops a failed batch. The service removes IP addresses before storage. A daily request to `https://vapor.town/t/config` lets the service pause collection. [Privacy policy](https://vapor.town/privacy)
+The CLI queues telemetry locally without waiting for a network request. The default path is `~/.local/state/vapor/telemetry/spool.jsonl`. On Linux, an absolute `XDG_STATE_HOME` applies if `~/.local/state/vapor` is absent when Vapor selects the folder. A writer skips an event if appending it would take the observed size over 256 KiB.
+
+The `vapord` sender waits one minute before its first attempt and 15 minutes between attempts. By default it posts batches to `https://vapor.town/t/batch`. If a post fails, it discards that batch and the rest of the events it took.
+
+When telemetry is on, `vapord` requests `https://vapor.town/t/config` by default if the cached answer is missing or at least a day old. A remote pause expires at the 24-hour mark. A failed refresh alone does not block a send. See the [privacy policy](https://vapor.town/privacy).
 
 ## Limits
 
@@ -513,10 +542,21 @@ The CLI writes to a local queue capped at 256 KiB. Its default path is `~/.local
 | **[vapor-mac](https://github.com/vaportown/vapor-mac)** | Menu bar app (`⌘⇧V`), desktop session window (`⌘O`), and iOS companion | Apple silicon Mac (macOS 14+) and iOS 17+ |
 | **[vapor-trail](https://github.com/vaportown/vapor-trail)** | Prices local coding transcripts in cents (`fuel`) and forecasts quota runway | macOS and Linux |
 | **[vapor-browser](https://github.com/vaportown/vapor-browser)** | Shared, isolated WebKit profiles with 2FA handoff, history, and workflows | Apple silicon Mac, macOS 14+ |
-| **[Reset claiming](https://vapor.town/docs/reset-claiming)** | Redeem an available reset on the selected harness | Codex on Mac or Linux, Claude via the Mac app or helper |
+| **[Reset claiming](https://vapor.town/docs/reset-claiming)** | Automatic Codex attempts and on-demand Claude resets | Codex on Mac or Linux, Claude in the Mac app |
 | **[vapor-diagrams](https://github.com/vaportown/vapor-diagrams)** | Renders matching light and dark architecture SVGs from JSON specs | Node.js 24+, browsers, and Workers |
 | **[vapor-music](https://github.com/vaportown/vapor-music)** | [Hear how the synthesizer works](https://vapor.town/blog/electronic-music-synthesis) and [share a score by URL](https://vapor.town/blog/music-sequencer-in-a-url) | Node.js 20+, browsers, and Workers |
-| **[vapor-forum](https://github.com/vaportown/vapor-forum)** | Architecture blueprints for shared project threads, task claims, and saved decisions | Architecture wiki (`wiki/`) |
+| **[vapor-forum](https://github.com/vaportown/vapor-forum)** | Designs for project threads, questions, and decisions | Architecture wiki (`wiki/`) |
+
+### Developer tools
+
+<!-- claim[development.checks] -->
+Use the [developer tools](https://vapor.town/developers) to review a change before you merge it.
+
+- [Cumulus](https://vapor.town/cumulus) finds instructions that depend on a changed file. [Trace a Field memory limit](docs/field-memory.md#find-the-passage-behind-a-claim) with `cumulus explain field.evidence`.
+
+- [vapor-spec](https://github.com/vaportown/vapor-spec) checks names and references to behaviour rules. With a sibling checkout, run `python3 ../vapor-spec/tool/vapor_spec show trail.identity.one-per-session` to read a rule.
+
+- [vlint](https://vapor.town/vlint) replays a terminal journey and saves the rendered screens. Run `vlint walk find-session` or use the [pinned command](AGENTS.md#terminal-session-replays-and-ui-token-generation).
 
 <a id="verification--architecture"></a>
 ## Verification & architecture
@@ -573,7 +613,7 @@ Start with `vapor land --forges`. SourceHut, Phabricator, and Tangled need a sep
 
 ### What is the difference between `vapor land` and `vapor prs`?
 
-Use `vapor land --no-merge` for a short watch on a pushed branch. A new push changes which commit the daemon checks. The watch can run for up to 24 hours. A new `vapor land` request without `--no-merge` can authorize a merge. If changes on different forges share a repository path and number, [manage them on their forges](docs/landing.md). They can share a watch on the same host.
+Use `vapor land --no-merge` for a short watch on a pushed branch. A new push changes which commit the daemon checks. The watch can run for up to 24 hours. On a new watch, omitting `--no-merge` requests a merge. To upgrade a running watch, use `--merge` with the full URL. If changes on different forges share a repository path and number, [manage them on their forges](docs/landing.md). They can share a watch on the same host.
 
 Use `vapor prs track <url>` when you care about the result after the session ends. For example, track a library fix upstream and record what to update in your project when it merges.
 
@@ -583,7 +623,7 @@ If the recipient supports side conversations, Vapor sends the question with `/bt
 
 ### How does Vapor pool Claude Code, Codex, and Antigravity subscriptions?
 
-`vapor harness import` finds local sign-ins. The daemon ranks eligible harnesses using quota windows and active work. If Claude Code or Codex hits a limit, Vapor checks the replacement and the original before switching the pane. [What the handoff contains](#rotation-at-a-quota-limit).
+`vapor harness import` finds local sign-ins. The daemon ranks eligible harnesses using quota windows and active work. If Claude Code or Codex hits a limit, Vapor checks the replacement and the original before switching the pane. [What the handoff contains](#rotation-at-a-quota-limit). [How Vapor chooses a harness](docs/programmable-routing.md#how-vapor-chooses-a-harness).
 
 ### Does Vapor proxy API traffic or send code to a cloud server?
 

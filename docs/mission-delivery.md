@@ -105,6 +105,7 @@ On an x86-64 host, the distribution name alone cannot tell you which binary to i
 | x86-64 with older glibc, musl, or no system SQLite library | Static musl, with SQLite included |
 | ARM64 | Static musl, with SQLite included |
 
+<!-- watch[install.glibc] -->
 The [installer](../scripts/install.sh) checks `getconf GNU_LIBC_VERSION` and falls back to `ldd --version`. It looks for SQLite in `ldconfig -p` and the system library directories. Set `VAPOR_TARGET` to select a build for your architecture explicitly. Forcing the GNU build on a host that lacks either library can leave you with a binary that cannot start.
 
 The installer checks the release's `SHA256SUMS` before choosing an archive. If it cannot identify the C library, it prefers static musl and can use GNU when the release lists only GNU. If it knows the host needs musl and the release lacks that archive, it stops before replacing the installation. A download or checksum failure stops the install. [Release choice tests](../scripts/test-install-release-choice.py)
@@ -123,19 +124,34 @@ The performance tests spend most of their time in SQLite. Treat the figures belo
 | Elapsed time on ARM64, one runner CPU type | About the same |
 | Peak memory | 52.4 to 52.5 MiB for static versus 47.2 to 47.9 MiB for glibc, a difference of 4.5 to 5.3 MiB |
 
-### Size budgets and upgrades
+### Release size limits
 
+<!-- claim[release.archive] -->
 CI measures the files after extraction. The two command names share the runtime image, so the [archive check](../scripts/runtime-sizes.py) counts the image once, adds the plugin host, and checks the bundled Trail executable separately. To see the limits in MiB for this checkout, run the command below from the repository root.
 
 ```sh
 jq -r '.releaseTargets | to_entries[] | [.key, .value.imageMiB, .value.executablesMiB] | @tsv' budgets.json
 ```
 
-The second column limits the runtime alone. The third limits the runtime plus the plugin host. The musl images include SQLite. Read `trailExecutableMiB` in [the same file](../budgets.json) for Trail's separate limit.
+<!-- watch[release.archive] -->
+The second column limits the runtime alone. The third limits the runtime plus the plugin host. The musl images include SQLite. Read `trailExecutableMiB` in [the same file](../budgets.json) for Trail's separate 6 MiB limit.
 
-The Linux job also builds each role on its own with the same toolchain. To apportion space, it subtracts half the shared link savings from each standalone size. See `vapor_bin_mb` and `vapord_bin_mb` for those budgets. [Startup and health checks](../scripts/test-runtime-footprint.py) measure launch time and peak resident memory under each public name.
+| Release target | Runtime (MiB) | Runtime and plugin host (MiB) |
+| --- | ---: | ---: |
+| Linux x86-64 (GNU) | 16.75 | 23 |
+| Linux x86-64 (musl) | 18 | 25.5 |
+| Linux ARM64 (musl) | 14.75 | 21.25 |
+| Apple silicon Mac | 13 | 18.5 |
 
-The installer stages the verified release on the destination filesystem, takes a kernel lock on the destination directory, and replaces each public path by rename. Both names point to the same inode on disk. A running process keeps its original inode and lease. A failed rename or handled interruption restores the previously published paths under the lock. After a power loss, rerunning the installer reinstates the complete release.
+<!-- claim[release.shares] -->
+[Linux CI](../scripts/check-budgets.sh) also builds the CLI and daemon separately to measure each one's share of the runtime. It subtracts half the bytes saved by linking them together from each standalone size, rounding each share up to a whole byte. The limit is 6.5 MiB for the CLI share and 10.5 MiB for the daemon share. See `vapor_bin_mb` and `vapord_bin_mb` in [the budgets](../budgets.json).
+
+[Startup and health tests](../scripts/test-runtime-footprint.py) measure startup time and peak resident memory for each command.
+
+### Upgrading an installation
+
+<!-- claim[install.layout] -->
+For a non-root installation under your home directory, the installer links the commands through `current`. An upgrade switches `current` to a new release directory in one rename. As root or outside your home directory, the installer replaces each executable by rename.
 
 The published 0.6.7 and 0.7.0 Mac archives were exercised on the same disposable project. The older daemon created a Forum thread, a reply, and a harness lease. The newer daemon read them and created a manual Mission. Starting 0.6.7 and then 0.7.0 again preserved the thread, lease, and Mission. Repeating the original create request returned its recorded result.
 

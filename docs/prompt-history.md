@@ -50,17 +50,29 @@ The generation identifies the model revision, tokenizer, inference library, inpu
 
 ## Import native prompts
 
-Run the command on the host that owns the sessions. Vapor finds the bundled Trail 0.6.6 reader, verifies its release checksum, and checks that the local daemon accepts the person's request. The importer uses Python 3.9 or later. On a new host, run `vapor trail sync` to index native session metadata, or run it again to discover new sessions before importing. Set the start and end of the time window in Unix seconds.
+<!-- claim[trail.bundle] -->
+Vapor ships with Trail 0.6.7. Run `vapor trail --version` to check the bundled reader.
+
+<!-- claim[history.import] -->
+Run the command on the host that owns the sessions. The importer verifies the reader's release checksum and checks that the local daemon accepts your request. It uses Python 3.9 or later with SQLite support for reading a write-ahead log (WAL) in read-only mode. On a new host, run `vapor trail sync` to index native session metadata, or run it again to discover new sessions before importing. Set the start and end of the time window in Unix seconds.
 
 ```sh
 vapor history import --after "$START_SECONDS" --before "$END_SECONDS"
 ```
 
-The default run compares proposed changes with entries in the index and your exclusions. It keeps candidate text in memory. Look for counts of eligible, suppressed, and temporarily unavailable exchanges before deciding whether to add `--apply`.
+The default run compares proposed changes with entries in the index and your exclusions. It keeps candidate text in memory. Read the counts of eligible, suppressed, and temporarily unavailable exchanges. Add `--apply` to the same command to admit eligible prompts into this host's private index. The host checks caller identity and registered secrets. Trail verifies each source before supplying a human prompt.
 
-On import the host checks caller identity and registered secrets. Trail verifies each source before returning a human prompt. A changed source can be temporarily unavailable. Let Trail index it and repeat the command, or use `--refresh-changed-sources` to refresh changed sources once in the temporary snapshot.
+<!-- watch[history.import] -->
+A continued or changed source can be temporarily unavailable. Add `--refresh-changed-sources` to index changed sources once in the temporary snapshot and retry the original exchange IDs. After a rewrite or append, run `vapor trail sync` and import again to pick up new IDs.
 
-The host commits up to 64 exchanges per transaction. If a run stops, repeat it to keep committed pages and update rewritten entries.
+<!-- watch[history.import] -->
+Each page contains at most 64 exchanges. If the encoded JSON exceeds 5 MiB, the importer sends smaller requests in order. The host commits each request separately. If an import stops partway through, repeat it with the same time window. The host keeps completed changes and skips matching entries.
+
+<!-- watch[history.import] -->
+When Connections is on, the host also checks each prompt and project name for secrets. Each field must fit in 64 KiB as a JSON string, including quotes and escapes. A field over this limit stops the request with HTTP 503 before the host writes it. Splitting the page cannot shrink a single field.
+
+<!-- watch[history.import] -->
+If Python cannot open the temporary index in read-only mode, use a Python build with read-only SQLite WAL support. On Apple silicon, if you have Homebrew Python installed in its default location, prefix the preview command above with `PATH="/opt/homebrew/bin:$PATH"` and a space. Check the preview before applying changes.
 
 The source-checkout helper’s `--source-counts-only` option measures the native reader's coverage when a host is awaiting an upgrade. It does not create or update a search index. The source-checkout diagnostic and the installed import command print only counts.
 

@@ -85,9 +85,9 @@ class IntegrationScopes(unittest.TestCase):
         self.add("specs/tla2tools.py", "checker pin")
         self.assertEqual(self.scopes(*self.integrate()), {"code", "tla", "tlaheavy"})
 
-    def test_routing_guide_runs_the_windows_examples_without_requesting_release_archives(self):
+    def test_routing_guide_runs_the_unix_and_windows_examples_without_release_archives(self):
         self.add("docs/programmable-routing.md", "routing snippet")
-        self.assertEqual(self.scopes(*self.integrate()), {"windows"})
+        self.assertEqual(self.scopes(*self.integrate()), {"code", "windows"})
 
     def test_native_workflow_itself_requires_the_windows_job(self):
         self.add(".github/workflows/windows-host-qualification.yml", "qualification")
@@ -106,6 +106,10 @@ class IntegrationScopes(unittest.TestCase):
     def test_apple_dependency_change_qualifies_the_sdk_and_packages(self):
         self.add("crates/vapor-store/Cargo.toml", "[package]")
         self.assertTrue({"apple_sdk", "release"} <= self.scopes(*self.integrate()))
+
+    def test_embedded_history_importer_qualifies_the_release_archives(self):
+        self.add("scripts/backfill-prompt-history.py", "importer change")
+        self.assertEqual(self.scopes(*self.integrate()), {"code", "release"})
 
     def test_restart_guard_fixture_alone_qualifies_the_release_archives(self):
         self.add("scripts/test-daemon-restart-guard.py", "fixture change")

@@ -11,7 +11,7 @@ use std::{
 use vapor_proto::ProviderKind;
 
 /// The `trail` binary from the pinned vapor-trail release, staged beside `vapor` and `vapord`.
-pub const EXECUTABLE: &str = "vapor-trail-0.6.6";
+pub const EXECUTABLE: &str = "vapor-trail-0.6.7";
 
 pub fn executable_path() -> io::Result<PathBuf> {
     let path = std::env::current_exe()?.with_file_name(EXECUTABLE);
@@ -158,4 +158,42 @@ pub fn model_id(text: &str) -> bool {
         && text
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"/._:-".contains(&b))
+}
+
+#[test]
+fn bundled_trail_uses_one_release() {
+    let version = EXECUTABLE.strip_prefix("vapor-trail-").unwrap();
+    let parts: Vec<_> = version.split('.').collect();
+    assert_eq!(parts.len(), 3);
+    assert!(parts.iter().all(|v| v.parse::<u32>().is_ok()));
+    let stage = include_str!("../../../scripts/stage-trail.sh");
+    let versions: Vec<_> = stage
+        .lines()
+        .filter_map(|line| line.strip_prefix("version="))
+        .collect();
+    assert_eq!(versions, [version]);
+    let importer = include_str!("../../../scripts/backfill-prompt-history.py");
+    let check = format!(r#"!= b"vapor-trail {version}""#);
+    assert!(importer.lines().any(|line| line.trim() == check));
+
+    let mut assets = std::collections::BTreeSet::new();
+    for pin in include_str!("../../../scripts/trail-release.sha256").lines() {
+        let (digest, asset) = pin.split_once("  ").unwrap();
+        assert_eq!(digest.len(), 64);
+        assert!(
+            digest
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        );
+        assert!(assets.insert(asset));
+    }
+    assert_eq!(
+        assets,
+        std::collections::BTreeSet::from([
+            "trail-aarch64-apple-darwin",
+            "trail-aarch64-unknown-linux-musl",
+            "trail-x86_64-unknown-linux-gnu",
+            "trail-x86_64-unknown-linux-musl",
+        ])
+    );
 }

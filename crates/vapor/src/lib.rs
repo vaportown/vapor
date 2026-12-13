@@ -18,6 +18,7 @@ pub mod completions;
 pub mod connection_cli;
 pub mod daemon;
 pub mod doctor;
+mod embedded_text;
 pub mod event_cli;
 mod field_cli;
 mod field_fuel_cli;
