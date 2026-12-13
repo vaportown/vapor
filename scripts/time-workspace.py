@@ -2,10 +2,11 @@
 # Copyright 2026 XTE Industries LLC
 # SPDX-License-Identifier: FSL-1.1-MIT
 
-"""Time Cargo's integration tests alongside its other test targets."""
+"""Time the test binaries from one completed Cargo workspace build."""
 
 import concurrent.futures
 import json
+import os
 import re
 import subprocess
 import sys
@@ -14,9 +15,16 @@ from pathlib import Path
 
 
 CRATES = Path(__file__).resolve().parents[1] / "crates"
-STORE = CRATES / "vapor-store"
-QUEUED = (CRATES / "vapor-core", CRATES / "vapor-providers")
 PTY = "e2e_pty_rotation"
+# Start the longest suites first so either worker can pick up smaller
+# targets as it finishes.
+EARLY = (
+    ("vapor-store", "lib"), ("vapord", "lib"), ("vapor", "lib"),
+    ("vapord", "daemon_api"), ("vapor-sim", "dst_suite"),
+    ("vapor-app-core", "lib"), ("vapor-core", "lib"), ("vapor-device", "lib"),
+    ("vapor-search", "lib"), ("vapor-providers", "lib"), ("vapor-tui", "lib"),
+    ("vapor-program", "engine"), ("vapor-sim", "dst_tui_chaos"),
+)
 
 
 def run(command, *, cwd=None, label=None):
@@ -33,7 +41,7 @@ def run(command, *, cwd=None, label=None):
             line = raw.decode("utf-8", "replace")
             # Cargo's Running line names a binary, even when CI enables color.
             plain = re.sub(r"\x1b\[[0-9;]*m", "", line)
-            if re.match(r"\s+Running ", plain):
+            if not label and re.match(r"\s+Running ", plain):
                 if current is not None:
                     binaries.append((now - mark, current))
                 current, mark = plain.strip()[len("Running "):], now
@@ -45,57 +53,171 @@ def run(command, *, cwd=None, label=None):
     return code, binaries
 
 
-def warm_binary(candidates, kind):
-    if len(candidates) != 1:
-        return None
-    record = candidates[0]
-    if record["target"]["kind"] != [kind] or not record["profile"]["test"]:
-        return None
-    return record.get("executable")
+def read_targets(lines):
+    targets = []
+    complete = False
+    for line in lines:
+        record = json.loads(line)
+        if complete:
+            raise ValueError("unexpected records after the Cargo build")
+        if record["reason"] == "build-finished":
+            if record["success"] is not True:
+                raise ValueError("Cargo failed to build the workspace tests")
+            complete = True
+        elif record["reason"] == "compiler-artifact" and (
+            record.get("executable") or record["profile"]["test"] or record["target"]["kind"] in (["bin"], ["test"])
+        ):
+            targets.append(record)
+    if not complete or not targets:
+        raise ValueError("incomplete Cargo test build")
+    return targets
 
 
-def run_suites(cargo, targets):
-    tests = [r for r in targets if r["target"]["kind"] == ["test"]]
-    integrations = {r["target"]["name"] for r in tests} - {PTY}
-    pty = [r for r in tests if r["target"]["name"] == PTY]
+def cargo_configured():
+    # Cargo resolves runner and environment settings in these locations.
+    # Leave them to Cargo without opening any configuration file.
+    cwd = Path.cwd()
+    home = os.environ.get("CARGO_HOME")
+    roots = [Path(home) if home else Path.home() / ".cargo"]
+    roots.extend(path / ".cargo" for path in (cwd, *cwd.parents))
+    return any((root / name).exists() for root in roots for name in ("config", "config.toml"))
+
+
+def target_id(manifest, target):
+    # Cargo preserves the caller's spelling, including symlinked worktrees.
+    return Path(manifest).resolve(), tuple(target["kind"]), target["name"], Path(target["src_path"]).resolve()
+
+
+def workspace_targets(cargo):
+    # The build report cannot tell us which records went missing. Ask Cargo
+    # independently, using the same workspace and exclusions as the build.
+    command = [cargo[0], "metadata", "--no-deps", "--frozen", "--format-version", "1",
+               "--manifest-path", str(CRATES.parent / "Cargo.toml")]
+    result = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL)
+    if result.returncode:
+        raise ValueError("Cargo could not list the workspace targets")
+    metadata = json.loads(result.stdout)
+    excluded = {cargo[i + 1] for i, arg in enumerate(cargo) if arg == "--exclude"}
+    excluded.update(arg.split("=", 1)[1] for arg in cargo if arg.startswith("--exclude="))
+    members = set(metadata["workspace_members"])
+    if not members or not members.issubset(p["id"] for p in metadata["packages"]):
+        raise ValueError("The Cargo inventory lacks a workspace member")
+    # --all-targets includes examples even when their default test flag is false.
+    return {
+        target_id(package["manifest_path"], target)
+        for package in metadata["packages"]
+        if package["id"] in members and package["name"] not in excluded
+        for target in package["targets"] if target["kind"] != ["custom-build"]
+    }
+
+
+def warm_suites(cargo, targets):
+    # A configured runner must launch its own binaries. An explicit target
+    # also changes the artifact layout, even for a build on the same host.
+    host, target = os.environ.get("HOST"), os.environ.get("TARGET")
+    if (
+        cargo_configured()
+        or (host and target and host != target)
+        or "CARGO_BUILD_TARGET" in os.environ
+        or any(k.startswith("CARGO_") and k.endswith("_RUNNER") for k in os.environ)
+        or any((k == "RUSTFLAGS" or k.startswith("CARGO_") and k.endswith("_RUSTFLAGS"))
+               and "prefer-dynamic" in v for k, v in os.environ.items())
+        or any(arg.split("=")[0] in ("--target", "--config") for arg in cargo)
+    ):
+        return None
+    debug = Path(os.environ.get("CARGO_TARGET_DIR", CRATES.parent / "target")).resolve() / "debug"
+    suites = {}
+    helpers = set()
+    executables = set()
+    for record in targets:
+        target = record["target"]
+        kind = target["kind"]
+        if kind not in (["lib"], ["rlib", "staticlib"], ["test"], ["bin"], ["example"]):
+            return None
+        manifest = Path(record["manifest_path"]).resolve()
+        crate = manifest.parent
+        name = target["name"]
+        role = "lib" if kind[0] == "rlib" else kind[0]
+        key = crate.name, role, name
+        if manifest.name != "Cargo.toml" or crate.parent != CRATES or not name:
+            return None
+        if not record.get("executable"):
+            return None
+        binary = Path(record["executable"])
+        try:
+            resolved = binary.resolve(strict=True)
+            stat = resolved.stat()
+        except (OSError, RuntimeError):
+            return None
+        # A helper, even under another path or hard link, is never a test.
+        identity = stat.st_dev, stat.st_ino
+        if (
+            not binary.is_absolute() or debug not in resolved.parents
+            or not resolved.is_file() or not os.access(resolved, os.X_OK)
+            or identity in executables
+        ):
+            return None
+        executables.add(identity)
+        if role == "bin" and record["profile"]["test"] is False:
+            helpers.add(key)
+            continue
+        if record["profile"]["test"] is not True or key in suites:
+            return None
+        if role == "test" and name == PTY and crate.name != "vapor":
+            return None
+        label = "unit tests" if role == "lib" else f"{role} {name}"
+        suites[key] = ([str(binary), "--quiet"], crate, f"{crate.name} {label}")
+    pty = suites.pop(("vapor", "test", PTY), None)
+    if not pty or not helpers <= suites.keys():
+        return None
+
+    def priority(key):
+        package, role, name = key
+        task = package, role if role == "lib" else name
+        return EARLY.index(task) if task in EARLY else len(EARLY)
+
+    return [suites[key] for key in sorted(suites, key=priority)], pty
+
+
+def plan_suites(cargo, targets, expected):
+    built = {target_id(r["manifest_path"], r["target"]) for r in targets if r["profile"]["test"]}
+    if not built.issubset(expected):
+        # Falling back to a list of integrations derived from incomplete
+        # metadata would silently skip a binary Cargo actually built.
+        raise ValueError("A built test is missing from the Cargo inventory")
+    if expected == built:
+        warm = warm_suites(cargo, targets)
+        if warm is not None:
+            return warm
+
+    # Rebuild every group through Cargo. Select integrations from metadata,
+    # even if their entire artifact record was absent from the build report.
+    names = {name for _, kind, name, _ in expected if kind == ("test",)} - {PTY}
     units = cargo + ["--lib", "--bins", "--examples", "--benches"]
-    # Use the warm workspace binaries. Building each package separately
-    # would change the dependency features and add compilation to the timer.
-    libraries = {}
-    for crate in (STORE, *QUEUED):
-        # Excluding a package here also excludes its binaries, examples, and
-        # benches. Leave the package with Cargo if any appear.
-        candidates = [
-            r for r in targets if r["target"]["kind"] != ["test"]
-            and Path(r["manifest_path"]).resolve().parent == crate
-        ]
-        if executable := warm_binary(candidates, "lib"):
-            libraries[crate] = executable
-            units += ["--exclude", crate.name]
+    groups = [(units + ["--", "--quiet"], None, None)]
+    if names:
+        selectors = [arg for name in sorted(names) for arg in ("--test", name)]
+        groups.append((cargo + selectors + ["--", "--quiet"], None, None))
+    return groups, (cargo + ["--test", PTY, "--", "--quiet"], None, None)
 
-    def run_library(crate):
-        return run([libraries[crate], "--quiet"], cwd=crate, label=f"{crate.name} unit tests")
+
+def run_suites(groups, pty):
+    def invoke(job):
+        command, cwd, label = job
+        try:
+            return run(command, cwd=cwd, label=label)
+        except OSError as exc:
+            # Cargo arguments can contain private inline configuration.
+            reason = os.strerror(exc.errno) if exc.errno else "launch failed"
+            print(f"Could not start {label or 'Cargo tests'} ({reason})", file=sys.stderr)
+            return 1, []
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-        jobs = [pool.submit(run, units + ["--", "--quiet"])]
-        results = []
-        # Start the store before the daemon tests reach their write-heavy phase.
-        if STORE in libraries:
-            results.append(run_library(STORE))
-        if integrations:
-            selectors = [arg for name in sorted(integrations) for arg in ("--test", name)]
-            jobs.append(pool.submit(run, cargo + selectors + ["--", "--quiet"]))
-        # Whichever Cargo group finishes first can pick up the next library.
-        jobs.extend(pool.submit(run_library, crate) for crate in QUEUED if crate in libraries)
-        results.extend(job.result() for job in jobs)
-    # Run the PTY mocks alone, inside the timer. This test reads its Cargo
-    # paths at compile time. Keep Cargo in charge of any other target.
-    binary = warm_binary(pty, "test")
-    directory = CRATES / "vapor"
-    if binary and Path(pty[0]["manifest_path"]).resolve().parent == directory:
-        results.append(run([binary, "--quiet"], cwd=directory, label=f"tests/{PTY}.rs"))
-    else:
-        results.append(run(cargo + ["--test", PTY, "--", "--quiet"]))
+        results = list(pool.map(invoke, groups))
+    # The PTY tests already schedule their own workers. Run them alone,
+    # inside the timer, even when an earlier suite failed.
+    results.append(invoke(pty))
     return results
 
 
@@ -103,20 +225,20 @@ def main():
     out_path, targets_path, *cargo = sys.argv[1:]
     cargo.append("--no-fail-fast")
     with open(targets_path) as reports:
-        targets = [
-            record for line in reports
-            if (record := json.loads(line))["reason"] == "compiler-artifact"
-            and record.get("executable")
-        ]
+        targets = read_targets(reports)
+    expected = workspace_targets(cargo)
     start = time.monotonic()
-    results = run_suites(cargo, targets)
+    groups, pty = plan_suites(cargo, targets, expected)
+    results = run_suites(groups, pty)
     elapsed = time.monotonic() - start
-    Path(out_path).write_text(str(int(elapsed * 1000)))
     binaries = [entry for _, group in results for entry in group]
     print("Slowest test binaries in this run:")
     for seconds, name in sorted(binaries, reverse=True)[:10]:
         print(f"  {seconds * 1000:6.0f} ms  {name}")
-    return int(any(code for code, _ in results))
+    if any(code for code, _ in results):
+        return 1
+    Path(out_path).write_text(str(int(elapsed * 1000)))
+    return 0
 
 
 if __name__ == "__main__":
