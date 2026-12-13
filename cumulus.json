@@ -2,40 +2,172 @@
   "version": 1,
   "documents": [
     "AGENTS.md",
+    "README.md",
+    "STYLE.md",
     "crates/vapor/src/guide.md",
+    "crates/vapor-providers/src/codex.rs",
     "docs/field-memory.md",
+    "docs/forge-coverage.md",
     "docs/landing.md",
-    "docs/mission-delivery.md"
+    "docs/mission-delivery.md",
+    "docs/unified-architecture.md"
   ],
   "claims": {
     "land.forges": {
+      "maxAgeDays": 365,
       "statement": "The CLI lists forge support for watching, merging, and recalling changes.",
       "sources": [
         {"path": "crates/vapor/src/land_cli.rs", "contains": "vapor land --forges"},
-        {"path": "crates/vapor-core/src/forge.rs"}
+        {"path": "crates/vapor-core/src/forge.rs", "range": {"start": "pub const FORGE_COVERAGE_MATRIX: &[ForgeCoverageRow] = &[", "end": "];"}}
       ],
       "targets": [
         {"path": "docs/landing.md", "quote": "Forge capabilities vary by host"},
-        {"path": "crates/vapor/src/guide.md", "quote": "lists merge and recall support per forge"}
+        {"path": "docs/forge-coverage.md", "quote": "across ten git forge families"},
+        {"path": "crates/vapor/src/guide.md", "quote": "lists merge and recall support per forge"},
+        {"path": "README.md", "quote": "Shepherds pull requests across 10 Git forge families", "context": "line"},
+        {"path": "README.md", "quote": "Watch CI checks across 10 Git forge families", "context": "line"},
+        {"path": "README.md", "quote": "patchsets across 10 Git forge families", "context": "line"},
+        {"path": "README.md", "quote": "Both commands support 10 Git forge families"}
       ],
       "terms": ["GitHub only", "on `github.com`"],
-      "review": "Compare vapor land --forges with the limitations and the agent guide. Distinguish watch-only support from merge support."
+      "review": "Compare vapor land --forges with the matrix, limitations, and agent guide. Distinguish watch-only support from merge support."
+    },
+    "land.cancel": {
+      "maxAgeDays": 365,
+      "statement": "The client waits up to 45 seconds for cancellation. The daemon can finish the recall later.",
+      "sources": [
+        {"path": "crates/vapor/src/land_cli.rs", "line": "const CANCEL_WAIT: Duration = Duration::from_secs(45);"}
+      ],
+      "mentions": ["45 seconds"],
+      "review": "Read ended and the cancellation handler. Separate the client timeout from the time the forge takes to recall a merge."
     },
     "field.evidence": {
+      "maxAgeDays": 365,
       "statement": "A Field claim accepts up to eight observations.",
       "sources": [
-        {"path": "crates/vapor-store/src/field_memory.rs", "contains": "(1..=8).contains(&evidence.len())"}
+        {"path": "crates/vapor-store/src/field_memory.rs", "line": "&& (1..=8).contains(&evidence.len())"}
       ],
       "targets": [
         {"path": "docs/field-memory.md", "quote": "Each claim accepts up to eight"}
       ],
-      "review": "Read the observation count check and confirm which supporting and challenging observations count toward the limit."
+      "review": "Read valid_body and compare the supporting and challenging observations with the documented limit."
+    },
+    "field.grants": {
+      "maxAgeDays": 365,
+      "statement": "A Field memory grant permits at most 32 new writes, with zero for read-only access.",
+      "sources": [
+        {"path": "crates/vapor-store/src/field_memory.rs", "line": "|| grant.max_writes > 32"},
+        {"path": "crates/vapor-store/src/field_memory/write.rs", "contains": "SET used=used+1 WHERE host=?1 AND project=?2 AND run=?3 AND used<?4"}
+      ],
+      "targets": [{"path": "docs/field-memory.md", "quote": "0–32 new writes"}],
+      "review": "Check the grant validator and the per-pass write counter. Verify the zero-write case without editing anyone’s memory."
     },
     "mission.replay": {
+      "maxAgeDays": 365,
       "statement": "The Mission lifecycle replay runs from the project root.",
-      "sources": [{"path": "vlint.journeys.json", "pointer": "/journeys/mission-lifecycle/run"}],
-      "mentions": ["vlint walk mission-lifecycle"],
-      "review": "Compare the replay command and prerequisites with the registered steps. Use an isolated daemon for the replay."
+      "sources": [
+        {"path": "vlint.journeys.json", "pointer": "/journeys/mission-lifecycle/run", "equals": ["python3", "scripts/test-mission-lifecycle.py", "target/debug"]}
+      ],
+      "mentions": ["vlint walk mission-lifecycle", "python3 scripts/test-mission-lifecycle.py target/debug"],
+      "review": "Compare the command and prerequisites with the registered steps. Run the replay with the isolated daemon and synthetic provider."
+    },
+    "install.platforms": {
+      "maxAgeDays": 365,
+      "statement": "The CLI installer selects Apple silicon, x86-64 Linux, and ARM64 Linux archives.",
+      "sources": [
+        {"path": "scripts/install.sh", "line": "Darwin/arm64) fits=\"aarch64-apple-darwin\" ;;"},
+        {"path": "scripts/install.sh", "line": "Linux/x86_64) fits=\"x86_64-unknown-linux-gnu x86_64-unknown-linux-musl\" ;;"},
+        {"path": "scripts/install.sh", "line": "Linux/aarch64 | Linux/arm64) fits=\"aarch64-unknown-linux-musl\" ;;"}
+      ],
+      "targets": [{"path": "README.md", "quote": "Apple silicon macOS, Linux x86_64, and Linux ARM64"}],
+      "review": "Compare each installer target with the archives in the public release. Check both x86-64 builds."
+    },
+    "install.glibc": {
+      "maxAgeDays": 365,
+      "statement": "The x86-64 GNU build requires glibc 2.39 or later.",
+      "dependsOn": ["install.platforms"],
+      "sources": [
+        {"path": "scripts/install.sh", "line": "GLIBC_FLOOR=2.39"},
+        {"path": "scripts/check-linux-gnu-abi.py", "line": "if newest > (2, 39):"}
+      ],
+      "targets": [{"path": "README.md", "quote": "glibc 2.39 or later"}],
+      "terms": ["glibc 2.39"],
+      "review": "Compare the GNU ABI check and installer fallback. Preserve measurements for a named historical release."
+    },
+    "install.directory": {
+      "maxAgeDays": 365,
+      "statement": "The installer defaults to ~/.local/bin and accepts VAPOR_INSTALL_DIR.",
+      "sources": [{"path": "scripts/install.sh", "line": "INSTALL_DIR=\"${VAPOR_INSTALL_DIR:-$HOME/.local/bin}\""}],
+      "mentions": ["VAPOR_INSTALL_DIR"],
+      "review": "Read install.sh and verify the override in a temporary installation directory."
+    },
+    "update.interval": {
+      "maxAgeDays": 365,
+      "statement": "After its initial check, the daemon waits between 12 and 24 hours before the next update check.",
+      "sources": [{"path": "crates/vapord/src/update.rs", "line": "next_check = Instant::now() + Duration::from_secs(12 * 3600) + jitter(12 * 3600);"}],
+      "targets": [{"path": "README.md", "quote": "every 12 to 24 hours"}],
+      "review": "Compare the recurring interval with jitter_stays_in_range. The initial delay is separate."
+    },
+    "terminal.replay": {
+      "maxAgeDays": 365,
+      "statement": "The find-session journey writes terminal checkpoints to the output directory supplied by vlint.",
+      "sources": [
+        {"path": "vlint.journeys.json", "pointer": "/journeys/find-session/run", "equals": ["cargo", "test", "-p", "vapor-tui", "--test", "session_journey", "find_session_then_recover"]},
+        {"path": "crates/vapor-tui/tests/session_journey.rs", "contains": "std::env::var_os(\"VLINT_WALK_DIR\")"}
+      ],
+      "mentions": ["vlint walk find-session"],
+      "terms": ["`ra`", "ra walk ", "ra.journeys.json"],
+      "review": "Run the pinned vlint walk from AGENTS.md. Verify the SVG checkpoints at each width and compare the output directories for current and legacy callers."
+    },
+    "rotation.order": {
+      "maxAgeDays": 365,
+      "statement": "Vapor checks the replacement and then rechecks the original before stopping it. Progress in the original can cancel the switch.",
+      "sources": [
+        {"path": "crates/vapor-core/src/rotation.rs", "range": {"start": "RotationInput::ReplacementAdmitted { .. } => {", "end": "effects.push(RotationEffect::CheckOriginalBeforeStop);"}},
+        {"path": "crates/vapor-core/src/rotation.rs", "line": "let must_withdraw = *transcript_advanced || *quota_renewed || !*still_limited;"},
+        {"path": "crates/vapor/src/swap.rs", "range": {"start": "RotationEffect::CheckOriginalBeforeStop => {", "end": "let (next, _) = rotation.step(RotationInput::OriginalCheckResult {"}},
+        {"path": "crates/vapor/src/swap.rs", "range": {"start": "RotationEffect::CommitInPlaceSwap {", "end": "active.kill_and_reap();"}}
+      ],
+      "targets": [
+        {"path": "README.md", "quote": "Vapor checks that a replacement is ready", "context": "line"},
+        {"path": "README.md", "quote": "Vapor starts the replacement and waits"},
+        {"path": "README.md", "quote": "Vapor checks the replacement and the original"},
+        {"path": "STYLE.md", "quote": "checks that the replacement is ready, then rechecks the original session"}
+      ],
+      "terms": ["has exited before starting", "exited and launches"],
+      "review": "Trace replacement admission, the progress check, and the final switch. Run the original-progress PTY test and the rotation properties. Correct a shared example in vaportown/.github before syncing it."
+    },
+    "rotation.handoff": {
+      "maxAgeDays": 365,
+      "statement": "Claude Code and Codex handoffs select up to 20 recent public turns. A handoff from Codex to Claude Code skips staging the transcript. The JSON can include terminal output and the original path.",
+      "sources": [
+        {"path": "crates/vapor-providers/src/claude.rs", "line": "const MAX_RECENT_TURNS: usize = 20;"},
+        {"path": "crates/vapor-providers/src/codex.rs", "line": "const MAX_RECENT_TURNS: usize = 20;"},
+        {"path": "crates/vapor-providers/src/codex.rs", "range": {"start": "recent_turns = read_public_turns(src_rollout)", "end": "staged_transcript_path = Some(staged_dst.to_string_lossy().into_owned());"}},
+        {"path": "crates/vapor-providers/src/codex.rs", "range": {"start": "if !source_is_managed {", "end": "watermark = Some(wm);"}},
+        {"path": "crates/vapor-providers/src/stage.rs", "line": "path: path.to_string_lossy().into_owned(),"},
+        {"path": "crates/vapor-providers/src/stage.rs", "line": "let payload = serde_json::to_vec_pretty(bundle)"},
+        {"path": "crates/vapor/src/swap.rs", "line": "let screen_tail = active.screen.tail_text(80);"},
+        {"path": "crates/vapor-providers/src/codex.rs", "line": "redacted_screen_tail: screen_tail.to_string(),"},
+        {"path": "crates/vapor-providers/src/claude.rs", "line": "redacted_screen_tail: screen_tail.to_string(),"},
+        {"path": "crates/vapor-proto/src/lib.rs", "range": {"start": "pub struct HandoffBundle {", "end": "pub continuation_prompt: String,"}},
+        {"path": "crates/vapor-providers/src/codex.rs", "line": "write_handoff_json(handoff_dir, &bundle)"},
+        {"path": "crates/vapor-providers/src/claude.rs", "line": "write_handoff_json(handoff_dir, &bundle)"}
+      ],
+      "targets": [
+        {"path": "README.md", "quote": "The handoff can carry up to 20 recent public turns.", "context": "line"},
+        {"path": "README.md", "quote": "with a handoff of up to 20 recent public turns."},
+        {"path": "README.md", "quote": "The JSON handoff can include up to 20 recent public turns."}
+      ],
+      "terms": ["20-turn handoff", "last 20 turns", "full transcript path"],
+      "review": "Check both transcript extractors, the generated handoff, and the screenshot caption. Run build_handoff_skips_rollout_copy_for_non_codex_target. Check the staged copy and the original path in the watermark separately."
+    },
+    "pro.monthly": {
+      "statement": "The monthly Vapor Pro plan costs USD 10 per month.",
+      "scope": "Public monthly plan before tax",
+      "maxAgeDays": 30,
+      "targets": [{"path": "README.md", "quote": "$10/month"}],
+      "review": "Read the public billing plans endpoint at vapor.town/api/billing/plans. Select the monthly plan by ID and verify amountCents, interval, and currency against the pricing page. Use fresh Ahrefs and Search Console research before editing marketing copy."
     }
   }
 }

@@ -39,7 +39,7 @@
 ## How Vapor routes sessions
 
 - **Pools your local subscriptions.** Run `vapor claude`, `vapor codex`, or `vapor agy` in any terminal; `vapord` assigns the harness with the most 5-hour and weekly headroom.
-- **Rotates in the same pane.** When Claude Code or Codex reaches a quota limit, Vapor confirms the stalled CLI has exited and starts your next ready harness with a 20-turn handoff file.
+- **Rotates in the same pane.** When Claude Code or Codex hits a limit, Vapor checks that a replacement is ready before it stops the original session. The handoff can carry up to 20 recent public turns.
 - **Dispatches into 2×2 Rex tabs.** `vapor dispatch` and `Vapor.app` (`⌘⇧V`) tile four panes per tab in [Rex](https://www.superlogical.com/rex), Superlogical's programmable terminal, reusing exited panes first.
 - **Supervises running sessions.** Approves launch-folder trust prompts, retries transient API errors with exponential backoff, redeems banked Codex resets, and tracks sessions waiting on you.
 - **Shepherds pull requests across 10 Git forge families.** `vapor land` watches CI and queues auto-merge, while `vapor prs` tracks long-lived changes, reviewer alerts, and post-merge follow-ups across GitHub and GHE, GitLab nested subgroups, Bitbucket Cloud and Data Center, Forgejo, Gitea, and Codeberg, Azure DevOps Repos, SourceHut (`sr.ht`), Gerrit, Phabricator and Phorge, Tangled, and AWS CodeCommit.
@@ -157,13 +157,15 @@ The same document can group cards in a vertical `stack`. Each post can contain u
 ## Rotation at a quota limit
 
 <p align="center">
-  <img alt="Split terminal showing Vapor switching from a spent Claude harness to a second Claude harness in the same pane with a 20-turn handoff." src="docs/images/limit-switch.png" width="100%" />
+  <img alt="Split terminal showing Vapor switching from a spent Claude harness to a second Claude harness in the same pane with a handoff of up to 20 recent public turns." src="docs/images/limit-switch.png" width="100%" />
 </p>
 
 1. Vapor watches terminal output from the wrapped session and detects when Claude Code or Codex reports a 5-hour or weekly quota limit.
 2. If the limited harness is a Codex harness with a free reset banked, Vapor redeems the reset and continues in the same session.
 3. Otherwise, Vapor selects the ready harness with the most headroom, skipping held harnesses. If every Claude harness is spent, it can fall back to Codex, and vice versa.
-4. Vapor starts a fresh session on that harness in the same terminal pane and passes a handoff file containing the last 20 turns and the full transcript path.
+4. Vapor starts the replacement and waits for it to become ready. It checks the original session again. If the original has resumed work, Vapor cancels the switch. Otherwise, once the checks pass, it stops the original and connects the replacement to the same pane.
+
+The JSON handoff can include up to 20 recent public turns. When switching from Codex to Claude Code, Vapor skips copying the native transcript. Treat the handoff as private. It can contain terminal output and the original transcript path.
 
 See [in-place rotation docs](https://vapor.town/docs/in-place-rotation) for handoff format details.
 
@@ -441,7 +443,7 @@ Use `vapor land` when you push a branch and want `vapord` to watch CI for up to 
 
 ### How does Vapor pool Claude Code, Codex, and Antigravity subscriptions?
 
-`vapor harness import` discovers your local provider sign-ins and `vapord` polls 5-hour and weekly headroom across every enrolled harness. When you run `vapor claude`, `vapor codex`, or `vapor agy`, Vapor assigns the ready harness with the most headroom. If Claude Code or Codex hits a quota limit mid-session, Vapor confirms the stalled process exited and launches a replacement harness in the same terminal pane with a 20-turn handoff file.
+`vapor harness import` discovers your local provider sign-ins and `vapord` polls 5-hour and weekly headroom across every enrolled harness. When you run `vapor claude`, `vapor codex`, or `vapor agy`, Vapor assigns the ready harness with the most headroom. If Claude Code or Codex hits a limit, Vapor checks the replacement and the original before switching the pane.
 
 ### Does Vapor proxy API traffic or send code to a cloud server?
 
