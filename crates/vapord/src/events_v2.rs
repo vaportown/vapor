@@ -969,6 +969,12 @@ async fn meta(
         });
     }
     if matches!(rule, HostRule::Socket | HostRule::Loopback(_)) {
+        if state.mission_checkpoint_reminders() {
+            meta.features.push(vapor_events::Feature {
+                name: vapor_proto::session_approval::CHECKPOINT_FEATURE.into(),
+                levels: Vec::new(),
+            });
+        }
         for name in [
             vapor_proto::selection_effects::FEATURE,
             vapor_proto::selection_effects::FUEL_FEATURE,

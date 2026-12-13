@@ -26,6 +26,8 @@ use vapor_proto::{
     session_approval::{Change, Limits, Status, Subject, Synchronize, valid_instance},
 };
 
+mod checkpoint;
+
 const WATCH: Duration = Duration::from_secs(10);
 const FRESH: Duration = Duration::from_secs(30);
 const MAX_LIVE: usize = 512;
@@ -54,6 +56,10 @@ pub(crate) fn routes() -> Router<DaemonState> {
         .route(
             "/session-approval/launch-choice",
             post(launch_choice::record),
+        )
+        .route(
+            "/session-approval/mission-checkpoint",
+            post(checkpoint::claim),
         )
         .layer(DefaultBodyLimit::max(4096))
 }
