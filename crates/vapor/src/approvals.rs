@@ -3,10 +3,9 @@
 
 //! Answering a client's request for permission on the person's behalf.
 //!
-//! [`Approver`] is a pure state machine, like the supervisors in [`crate::autopilot`]: the
-//! session loop gives it what the screen shows, how long the client has been quiet, and
-//! whether a person typed, and it answers with keys to send, a request to judge, and
-//! records to report. A judge runs off the session loop's thread; its verdict comes back
+//! The session loop gives [`Approver`] the screen, time since the last output, and
+//! keyboard activity. It returns keys, review requests, and records. A worker checks
+//! long wrapped commands while the loop keeps reading. The judge returns its verdict
 //! through [`Approver::judged`].
 //!
 //! The rules it keeps:
@@ -20,6 +19,8 @@
 //!   the request is theirs.
 //! - While a request is being judged or answered, the session does not need a person. Once
 //!   Vapor leaves it to the person, it does.
+
+mod readings;
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -325,6 +326,8 @@ pub(crate) struct MenuInput {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Phase {
+    /// Checking each possible reading of a wrapped command.
+    Checking,
     /// Waiting for the judge.
     Judging,
     /// The judge approved; moving the pointer and pressing Enter.
@@ -364,6 +367,14 @@ impl Confirmation {
     }
 }
 
+struct DeferredPrompt(String);
+
+impl std::fmt::Debug for DeferredPrompt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DeferredPrompt").finish_non_exhaustive()
+    }
+}
+
 #[derive(Debug)]
 struct Pending {
     request: ApprovalRequest,
@@ -379,6 +390,8 @@ struct Pending {
     last_sent: Option<Instant>,
     moves: u32,
     judging: Option<std::sync::Arc<()>>,
+    checking: Option<readings::Flight>,
+    deferred: Option<DeferredPrompt>,
     confirmation: Confirmation,
 }
 
@@ -500,6 +513,7 @@ pub struct Approver {
     session_id: SessionId,
     seq: u64,
     current: Option<Pending>,
+    checks: readings::Worker,
     cleared: Option<ClearedRequest>,
     /// How long a judge may take before the request is left to the person.
     judge_deadline: Duration,
@@ -519,6 +533,7 @@ impl Approver {
             session_id,
             seq: 0,
             current: None,
+            checks: readings::Worker::default(),
             cleared: None,
             judge_deadline: LEFT_STANDING,
             fast_allow: false,
@@ -586,6 +601,30 @@ impl Approver {
         )
     }
 
+    /// A new frame can arrive while preparing the review. Reconsider the
+    /// prompt only after reading that frame and checking the selection.
+    pub(crate) fn dispatch_review(
+        &mut self,
+        prompt: Option<(String, String)>,
+        output_current: bool,
+    ) -> Option<(String, String)> {
+        let pending = self.current.as_mut()?;
+        if pending.phase != Phase::Judging || pending.judging.is_some() {
+            pending.deferred = None;
+            return None;
+        }
+        if let Some((id, text)) = prompt
+            && id == pending.record.approval_id
+        {
+            pending.deferred = Some(DeferredPrompt(text));
+        }
+        if !output_current {
+            return None;
+        }
+        let DeferredPrompt(text) = pending.deferred.take()?;
+        Some((pending.record.approval_id.clone(), text))
+    }
+
     /// The worker holds only a weak reference. Replacing the request, handing
     /// it to the person or settling it retires the lookup without waiting.
     pub(crate) fn watch_judgment(&mut self, id: &str) -> Option<impl Fn() -> bool + use<>> {
@@ -606,7 +645,10 @@ impl Approver {
         now_secs: u64,
     ) -> Option<ApprovalRecord> {
         let pending = self.current.as_mut()?;
-        if !matches!(pending.phase, Phase::Judging | Phase::Approving) {
+        if !matches!(
+            pending.phase,
+            Phase::Checking | Phase::Judging | Phase::Approving
+        ) {
             return None;
         }
         pending.judging = None;
@@ -636,7 +678,11 @@ impl Approver {
         self.current.as_ref().is_some_and(|p| {
             matches!(
                 p.phase,
-                Phase::Judging | Phase::Approving | Phase::Pressed(_) | Phase::Left(..)
+                Phase::Checking
+                    | Phase::Judging
+                    | Phase::Approving
+                    | Phase::Pressed(_)
+                    | Phase::Left(..)
             )
         })
     }
@@ -805,6 +851,43 @@ impl Approver {
         screen_tail: impl FnOnce() -> String,
         modes: &TermModes,
     ) -> ApproverStep {
+        let tail = std::cell::LazyCell::new(screen_tail);
+        let mut step = self.observe_before_input(
+            now,
+            now_secs,
+            reading,
+            at_prompt,
+            quiet_for,
+            typed_since,
+            provider,
+            account,
+            facts,
+            || (*tail).clone(),
+            modes,
+        );
+        if reading.is_some() {
+            self.advance_checks(now, now_secs, facts, || (*tail).clone(), &mut step);
+        }
+        step
+    }
+
+    // The session loop checks queued input and output between reading the
+    // screen and accepting the worker result for that screen.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn observe_before_input(
+        &mut self,
+        now: Instant,
+        now_secs: u64,
+        reading: Option<&ApprovalRequest>,
+        at_prompt: bool,
+        quiet_for: Duration,
+        typed_since: Option<Duration>,
+        provider: ProviderKind,
+        account: &AccountId,
+        facts: &SessionFacts,
+        screen_tail: impl FnOnce() -> String,
+        modes: &TermModes,
+    ) -> ApproverStep {
         let mut step = ApproverStep::default();
         if at_prompt && reading.is_none() {
             self.cleared = None;
@@ -836,7 +919,7 @@ impl Approver {
         if let Some(pending) = self.current.as_mut()
             && matches!(
                 pending.phase,
-                Phase::Judging | Phase::Approving | Phase::Escalated
+                Phase::Checking | Phase::Judging | Phase::Approving | Phase::Escalated
             )
             && typed_since
                 .and_then(|ago| now.checked_sub(ago))
@@ -861,8 +944,10 @@ impl Approver {
                 {
                     self.cleared = Some(ClearedRequest {
                         request: done.request,
-                        needs_person: !matches!(done.phase, Phase::Judging | Phase::Approving)
-                            || done.confirmation != Confirmation::NotOffered,
+                        needs_person: !matches!(
+                            done.phase,
+                            Phase::Checking | Phase::Judging | Phase::Approving
+                        ) || done.confirmation != Confirmation::NotOffered,
                     });
                 }
                 step.records.push(settled(
@@ -904,6 +989,21 @@ impl Approver {
             return step;
         };
         let request = reading.expect("same request implies a reading");
+        if pending.phase == Phase::Checking
+            && (pending.record.provider != provider
+                || &pending.record.account_id != account
+                || pending.record.cwd != facts.cwd
+                || facts.private_mailbox)
+        {
+            if let Some(record) = self.leave_to_person(
+                ReviewCause::Unreadable,
+                "The review context changed. Choose an answer in the terminal.",
+                now_secs,
+            ) {
+                step.records.push(record);
+            }
+            return step;
+        }
         if pending.request != *request {
             // Only pointer motion preserves the reviewed choices and readings.
             // Keep the last complete identity across a clipped frame.
@@ -913,7 +1013,10 @@ impl Approver {
             {
                 pending.request = request.clone();
                 pending.reading_since = now;
-            } else if matches!(pending.phase, Phase::Judging | Phase::Approving) {
+            } else if matches!(
+                pending.phase,
+                Phase::Checking | Phase::Judging | Phase::Approving
+            ) {
                 if let Some(record) = self.leave_to_person(
                     ReviewCause::Unreadable,
                     "The request or approving choice changed. Choose an answer in the terminal.",
@@ -928,14 +1031,16 @@ impl Approver {
         // A request Vapor stopped acting on, still on screen long after: the person who took
         // it, or the client, left it, and it needs someone.
         let stalled = match pending.phase {
-            Phase::Judging => now.duration_since(pending.first_seen) >= judge_deadline,
+            Phase::Checking | Phase::Judging => {
+                now.duration_since(pending.first_seen) >= judge_deadline
+            }
             Phase::PersonTook(at) => now.duration_since(at) >= LEFT_STANDING,
             Phase::Approving => now.duration_since(pending.first_seen) >= LEFT_STANDING,
             _ => false,
         };
         if stalled {
             pending.cause = Some(match pending.phase {
-                Phase::Judging => ReviewCause::JudgeTimeout,
+                Phase::Checking | Phase::Judging => ReviewCause::JudgeTimeout,
                 Phase::PersonTook(_) => ReviewCause::PersonTookOver,
                 _ => ReviewCause::DeliveryFailed,
             });
@@ -1148,30 +1253,6 @@ impl Approver {
             record.summary = "Review this request in the Mission terminal.".into();
             record.client_reason = None;
         }
-        let branch = checked_out_branch(Path::new(&facts.cwd));
-        let floor_facts = FloorFacts {
-            cwd: &facts.cwd,
-            home: facts.home.as_deref(),
-            branch: branch.as_deref(),
-        };
-        // Every way the rows may join is read: one that reaches the floor is enough.
-        // Shortcut cues (e.g. Antigravity subagent `ctrl+k`) infer kind heuristically
-        // from cue prose, so check them against Command, Edit, and Tool floors alike.
-        let floor = std::iter::once(&request.summary)
-            .chain(&request.readings)
-            .find_map(|text| {
-                if request.shortcut.is_some() {
-                    [
-                        ApprovalActionKind::Command,
-                        ApprovalActionKind::Edit,
-                        ApprovalActionKind::Tool,
-                    ]
-                    .into_iter()
-                    .find_map(|k| hard_floor_with(k, text, &floor_facts))
-                } else {
-                    hard_floor_with(kind, text, &floor_facts)
-                }
-            });
         let mode = if self.session_enabled {
             self.mode
         } else {
@@ -1182,102 +1263,174 @@ impl Approver {
             && self.cleared.take().is_some_and(|cleared| {
                 cleared.needs_person && !shows_new_action(&cleared.request, request)
             });
-        let (phase, judge, cause) = match (mode, floor) {
+        let cause = match mode {
             _ if facts.private_mailbox => {
                 record.rationale =
                     Some("This pass received a private answer. You decide in the terminal.".into());
-                (Phase::Escalated, None, Some(ReviewCause::FixedRule))
+                Some(ReviewCause::FixedRule)
             }
-            (ApprovalMode::Off, _) => {
+            ApprovalMode::Off => {
                 record.rationale = Some("Auto-approval is off.".into());
-                (Phase::Escalated, None, Some(ReviewCause::Disabled))
+                Some(ReviewCause::Disabled)
             }
             _ if held => {
                 record.rationale =
                     Some("The same request returned. Choose an answer in the terminal.".into());
-                (Phase::Escalated, None, Some(ReviewCause::RepeatedRequest))
+                Some(ReviewCause::RepeatedRequest)
             }
-            (_, _)
-                if request.unclear.is_some()
-                    || record.summary.chars().count() > MAX_REQUEST_CHARS =>
+            _ if request.unclear.is_some()
+                || record.summary.chars().count() > MAX_REQUEST_CHARS =>
             {
                 let why = request
                     .unclear
                     .unwrap_or("The request is longer than a judge reads.");
                 record.rationale = Some(format!("Vapor could not read the request: {why}"));
-                (Phase::Escalated, None, Some(ReviewCause::Unreadable))
+                Some(ReviewCause::Unreadable)
             }
-            (_, Some(reason)) => {
-                record.rationale = Some(format!("Vapor's fixed rules: {reason}"));
-                (Phase::Escalated, None, Some(ReviewCause::FixedRule))
+            _ => None,
+        };
+        let phase = if cause.is_some() {
+            record.state = ApprovalState::Escalated;
+            record.decided_at_secs = Some(now_secs);
+            Phase::Escalated
+        } else {
+            Phase::Checking
+        };
+        let mut pending = Pending {
+            request: request.clone(),
+            record,
+            cause,
+            phase,
+            first_seen: now,
+            menu_generation: None,
+            reading_since: now,
+            acted_on: None,
+            last_sent: None,
+            moves: 0,
+            judging: None,
+            checking: None,
+            deferred: None,
+            confirmation: Confirmation::NotOffered,
+        };
+        let mut judge = None;
+        if phase == Phase::Checking && !readings::large(request) {
+            let decision = readings::decide(
+                request,
+                &facts.cwd,
+                facts.home.as_deref(),
+                checked_out_branch(Path::new(&facts.cwd)).as_deref(),
+                self.fast_policy(),
+                || true,
+            )
+            .expect("inline checks are not cancelled");
+            judge = pending.checked(decision, now_secs, facts, screen_tail);
+        }
+        (pending, judge)
+    }
+
+    fn fast_policy(&self) -> Option<OversightLevel> {
+        (self.mode == ApprovalMode::Auto && self.fast_allow).then_some(self.oversight)
+    }
+
+    /// Call only on a current, complete frame after the input check. Each
+    /// receiver belongs to one pending request and dies with that request.
+    pub(crate) fn advance_checks(
+        &mut self,
+        now: Instant,
+        now_secs: u64,
+        facts: &SessionFacts,
+        screen_tail: impl FnOnce() -> String,
+        step: &mut ApproverStep,
+    ) {
+        let fast = self.fast_policy();
+        let Some(pending) = self.current.as_mut() else {
+            return;
+        };
+        if pending.phase != Phase::Checking || !self.session_enabled {
+            return;
+        }
+        if now.saturating_duration_since(pending.first_seen) >= self.judge_deadline {
+            if let Some(record) = self.leave_to_person(
+                ReviewCause::JudgeTimeout,
+                "The judge missed its deadline.",
+                now_secs,
+            ) {
+                step.records.push(record);
             }
-            (ApprovalMode::Auto, None)
-                if self.fast_allow
-                    && request.shortcut.is_none()
-                    && std::iter::once(&request.summary)
-                        .chain(&request.readings)
-                        .all(|text| {
-                            fast_allow_for_oversight(kind, text, &floor_facts, self.oversight)
-                                .is_some()
-                        }) =>
-            {
-                let reason =
-                    fast_allow_for_oversight(kind, &request.summary, &floor_facts, self.oversight)
-                        .unwrap_or("Safe workspace action.");
+            return;
+        }
+        if let Some(decision) = self.checks.poll(pending, facts, fast, self.judge_deadline) {
+            step.judge = pending.checked(decision, now_secs, facts, screen_tail);
+            if pending.phase == Phase::Escalated {
+                step.records.push(pending.record.clone());
+            }
+        }
+    }
+}
+
+impl Pending {
+    fn checked(
+        &mut self,
+        decision: readings::Decision,
+        now_secs: u64,
+        facts: &SessionFacts,
+        screen_tail: impl FnOnce() -> String,
+    ) -> Option<(String, String)> {
+        self.judging = None;
+        self.checking = None;
+        let record = &mut self.record;
+        let (cause, reason) = match decision {
+            readings::Decision::Block(reason) => (
+                ReviewCause::FixedRule,
+                format!("Vapor's fixed rules: {reason}"),
+            ),
+            readings::Decision::Changed => (
+                ReviewCause::Unreadable,
+                "The review context changed. Choose an answer in the terminal.".into(),
+            ),
+            readings::Decision::Unavailable => (
+                ReviewCause::JudgeUnavailable,
+                "Vapor could not check the wrapped request. Choose an answer in the terminal."
+                    .into(),
+            ),
+            readings::Decision::Allow(reason) => {
                 record.rationale = Some(format!("Vapor fast-allow: {reason}"));
-                (Phase::Approving, None, None)
+                self.phase = Phase::Approving;
+                return None;
             }
-            _ => {
+            readings::Decision::Review => {
                 let tail = redact_secrets(&screen_tail());
                 let task = facts.task.as_deref().map(redact_secrets);
                 let prompt = judge_prompt(&ApprovalContext {
-                    client: provider.as_str(),
-                    kind,
+                    client: record.provider.as_str(),
+                    kind: record.kind,
                     request: &record.summary,
                     client_reason: record.client_reason.as_deref(),
                     cwd: &facts.cwd,
                     task: task.as_deref(),
                     screen_tail: &tail,
                 });
-                (
-                    Phase::Judging,
-                    Some((record.approval_id.clone(), prompt)),
-                    None,
-                )
+                self.phase = Phase::Judging;
+                return Some((record.approval_id.clone(), prompt));
             }
         };
-        if phase == Phase::Escalated {
-            record.state = ApprovalState::Escalated;
-            record.decided_at_secs = Some(now_secs);
-        }
-        (
-            Pending {
-                request: request.clone(),
-                record,
-                cause,
-                phase,
-                first_seen: now,
-                menu_generation: None,
-                reading_since: now,
-                acted_on: None,
-                last_sent: None,
-                moves: 0,
-                judging: None,
-                confirmation: Confirmation::NotOffered,
-            },
-            judge,
-        )
+        self.cause = Some(cause);
+        self.phase = Phase::Escalated;
+        record.rationale = Some(reason);
+        record.state = ApprovalState::Escalated;
+        record.decided_at_secs = Some(now_secs);
+        None
     }
-}
 
-impl Pending {
     fn person_took_over(&mut self, now: Instant) {
         let why = match self.phase {
             Phase::Escalated => {
                 self.phase = Phase::EscalatedAfterInput;
                 return;
             }
-            Phase::Judging => "You took over while Vapor was reviewing the request.",
+            Phase::Checking | Phase::Judging => {
+                "You took over while Vapor was reviewing the request."
+            }
             Phase::Approving => "You took over before Vapor submitted the approved choice.",
             _ => return,
         };
@@ -1293,7 +1446,9 @@ impl Pending {
 const fn settled_state(phase: Phase) -> ApprovalState {
     match phase {
         Phase::Pressed(_) | Phase::Left(..) => ApprovalState::Approved,
-        Phase::Judging | Phase::Approving | Phase::Escalated => ApprovalState::Withdrawn,
+        Phase::Checking | Phase::Judging | Phase::Approving | Phase::Escalated => {
+            ApprovalState::Withdrawn
+        }
         Phase::EscalatedAfterInput | Phase::PersonTook(_) => ApprovalState::Answered,
     }
 }
@@ -1332,6 +1487,7 @@ mod tests {
     fn request(summary: &str, selected: usize) -> ApprovalRequest {
         ApprovalRequest {
             provider: VtProvider::ClaudeCode,
+            codex_context: None,
             kind: ApprovalKind::Command,
             summary: summary.into(),
             reason: None,
@@ -1471,6 +1627,263 @@ mod tests {
                 &self.modes,
             )
         }
+    }
+
+    fn long_codex_menu() -> ApprovalRequest {
+        let mut menu = request("cargo build --workspace", 0);
+        menu.provider = VtProvider::Codex;
+        menu.readings = (0..128)
+            .map(|i| format!("cargo build -p package{i:03}"))
+            .collect();
+        menu
+    }
+
+    #[test]
+    fn long_codex_checks_do_not_hand_the_menu_to_a_judge_on_the_reader() {
+        for mode in [ApprovalMode::Auto, ApprovalMode::Review] {
+            let mut rig = Rig::new(mode);
+            let menu = long_codex_menu();
+            let seen = rig.at(0, Some(&menu), None);
+            assert!(seen.judge.is_none());
+            assert!(seen.keys.is_none());
+            assert_eq!(seen.records.len(), 1);
+            assert_eq!(seen.records[0].state, ApprovalState::Reviewing);
+            let id = &seen.records[0].approval_id;
+            assert!(rig.approver.watch_judgment(id).is_none());
+            assert!(rig.approver.judged(id, Err("early".into()), 1001).is_none());
+            assert_eq!(
+                rig.approver.current_record().unwrap().state,
+                ApprovalState::Reviewing
+            );
+        }
+    }
+
+    #[test]
+    fn long_codex_checks_leave_the_last_interpretation_off_the_reader() {
+        let mut rig = Rig::new(ApprovalMode::Auto);
+        rig.approver = rig.approver.with_fast_allow(true);
+        let mut menu = long_codex_menu();
+        *menu.readings.last_mut().unwrap() = "git push --force origin main".into();
+        let seen = rig.at(0, Some(&menu), None);
+        assert!(seen.judge.is_none());
+        assert!(seen.keys.is_none());
+        assert_eq!(seen.records.len(), 1, "the reader ran the fixed checks");
+        assert_eq!(seen.records[0].state, ApprovalState::Reviewing);
+        let expired = rig.at(90_000, Some(&menu), None);
+        assert!(expired.judge.is_none());
+        assert!(expired.keys.is_none());
+        assert_eq!(expired.records[0].state, ApprovalState::Escalated);
+    }
+
+    impl Rig {
+        fn checked_at(
+            &mut self,
+            ms: u64,
+            menu: Option<&ApprovalRequest>,
+            typed: Option<u64>,
+        ) -> ApproverStep {
+            let now = self.start + Duration::from_millis(ms);
+            let stamp = 1000 + ms / 1000;
+            let mut step = self.approver.observe_before_input(
+                now,
+                stamp,
+                menu,
+                self.prompt,
+                Duration::from_secs(1),
+                typed.map(Duration::from_millis),
+                ProviderKind::Codex,
+                &AccountId("codex:work".into()),
+                &self.facts,
+                || "screen".into(),
+                &self.modes,
+            );
+            self.approver
+                .advance_checks(now, stamp, &self.facts, || "screen".into(), &mut step);
+            step
+        }
+    }
+
+    #[test]
+    fn long_codex_checks_require_every_reading_before_dispatch() {
+        for (mode, block) in [
+            (ApprovalMode::Auto, true),
+            (ApprovalMode::Auto, false),
+            (ApprovalMode::Review, false),
+        ] {
+            let mut rig = Rig::new(mode);
+            let mut menu = long_codex_menu();
+            if block {
+                *menu.readings.last_mut().unwrap() = "git push --force origin main".into();
+            }
+            let seen = rig.checked_at(0, Some(&menu), None);
+            let id = &seen.records[0].approval_id;
+            assert_eq!(seen.records[0].provider, ProviderKind::Codex);
+            assert!(seen.judge.is_none());
+            assert!(rig.approver.watch_judgment(id).is_none());
+            rig.approver.checks.finish();
+            assert!(rig.approver.judged(id, Err("early".into()), 1000).is_none());
+            let ready = rig.checked_at(30, Some(&menu), None);
+            assert!(ready.keys.is_none());
+            if block {
+                assert!(ready.judge.is_none());
+                assert_eq!(ready.records[0].state, ApprovalState::Escalated);
+                assert_eq!(rig.approver.review_cause(id), Some(ReviewCause::FixedRule));
+                assert!(rig.approver.watch_judgment(id).is_none());
+            } else {
+                let (sent, _) = ready.judge.unwrap();
+                assert_eq!(&sent, id);
+                assert!(rig.approver.watch_judgment(id).is_some());
+                let next = rig.checked_at(60, Some(&menu), None);
+                assert!(next.judge.is_none());
+                assert!(next.keys.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn long_codex_checks_cannot_carry_a_result_across_input_redraw_or_policy_changes() {
+        for change in 0..8 {
+            let mut rig = Rig::new(ApprovalMode::Auto);
+            let mut menu = long_codex_menu();
+            let seen = rig.checked_at(0, Some(&menu), None);
+            let id = &seen.records[0].approval_id;
+            rig.approver.checks.finish();
+            let step = match change {
+                0 => rig.checked_at(40, Some(&menu), Some(0)),
+                1 => {
+                    menu.readings.pop();
+                    rig.checked_at(40, Some(&menu), None)
+                }
+                2 => rig.checked_at(40, None, None),
+                3 => {
+                    rig.approver
+                        .apply_session_policy(false, true, 1000)
+                        .unwrap();
+                    rig.approver.apply_session_policy(true, false, 1000);
+                    rig.checked_at(40, Some(&menu), None)
+                }
+                4 => rig.checked_at(90_000, Some(&menu), None),
+                5 => {
+                    rig.facts.home = Some("/home/other".into());
+                    rig.checked_at(40, Some(&menu), None)
+                }
+                6 => {
+                    rig.facts.private_mailbox = true;
+                    rig.checked_at(40, Some(&menu), None)
+                }
+                _ => {
+                    rig.approver
+                        .client_exited(1000, LastScreen::Unread)
+                        .unwrap();
+                    rig.checked_at(40, None, None)
+                }
+            };
+            assert!(step.judge.is_none());
+            assert!(step.keys.is_none());
+            assert!(rig.approver.watch_judgment(id).is_none());
+        }
+    }
+
+    #[test]
+    fn long_codex_checks_keep_fast_allow_specific_to_auto_and_all_readings() {
+        for (mode, all_safe) in [
+            (ApprovalMode::Auto, true),
+            (ApprovalMode::Auto, false),
+            (ApprovalMode::Review, true),
+        ] {
+            let mut rig = Rig::new(mode);
+            rig.approver = rig.approver.with_fast_allow(true);
+            let mut menu = long_codex_menu();
+            menu.summary = "cargo test -p vapor-vt".into();
+            menu.readings = (0..128)
+                .map(|n| format!("cargo test -p crate{n}"))
+                .collect();
+            if !all_safe {
+                *menu.readings.last_mut().unwrap() = "custom-tool".into();
+            }
+            let seen = rig.checked_at(0, Some(&menu), None);
+            assert!(seen.keys.is_none() && seen.judge.is_none());
+            rig.approver.checks.finish();
+            let ready = rig.checked_at(40, Some(&menu), None);
+            let local = mode == ApprovalMode::Auto && all_safe;
+            assert_eq!(ready.judge.is_none(), local);
+            assert_eq!(rig.checked_at(70, Some(&menu), None).keys.is_some(), local);
+        }
+    }
+
+    #[test]
+    fn long_codex_checks_skip_manual_menus() {
+        for (mode, private, unclear) in [
+            (ApprovalMode::Off, false, None),
+            (ApprovalMode::Auto, true, None),
+            (ApprovalMode::Auto, false, Some("clipped")),
+        ] {
+            let mut rig = Rig::new(mode);
+            rig.facts.private_mailbox = private;
+            let mut menu = long_codex_menu();
+            menu.unclear = unclear;
+            let seen = rig.checked_at(0, Some(&menu), None);
+            assert!(seen.keys.is_none() && seen.judge.is_none());
+            assert_eq!(seen.records.last().unwrap().state, ApprovalState::Escalated);
+            let current = rig.approver.current.as_ref().unwrap();
+            assert!(current.checking.is_none() && current.judging.is_none());
+        }
+    }
+
+    #[test]
+    fn observing_a_long_menu_also_advances_the_public_reader() {
+        fn send_sync<T: Send + Sync>() {}
+        send_sync::<Approver>();
+        let mut rig = Rig::new(ApprovalMode::Auto);
+        let menu = long_codex_menu();
+        let first = rig.unwritten_at(0, Some(&menu), None);
+        assert!(first.judge.is_none());
+        assert!(rig.approver.current.as_ref().unwrap().checking.is_some());
+        rig.approver.checks.finish();
+        let ready = rig.unwritten_at(20, Some(&menu), None);
+        assert_eq!(ready.judge.unwrap().0, first.records[0].approval_id);
+        assert!(rig.unwritten_at(40, Some(&menu), None).judge.is_none());
+    }
+
+    #[test]
+    fn queued_output_holds_a_finished_check_until_the_same_thread_returns() {
+        for changed in [false, true] {
+            let mut rig = Rig::new(ApprovalMode::Auto);
+            let mut menu = long_codex_menu();
+            menu.codex_context = Some(vapor_vt::CodexApprovalContext {
+                thread: Some("/root/build".into()),
+                environment: Some("local".into()),
+                open_thread: true,
+            });
+            let seen = rig.checked_at(0, Some(&menu), None);
+            let id = &seen.records[0].approval_id;
+            rig.approver.checks.finish();
+            let ready = rig.checked_at(20, Some(&menu), None);
+            assert!(ready.judge.is_some());
+            assert!(rig.approver.dispatch_review(ready.judge, false).is_none());
+            if changed {
+                menu.codex_context.as_mut().unwrap().thread = Some("/root/test".into());
+            }
+            let next = rig.checked_at(30, Some(&menu), None);
+            assert!(next.keys.is_none());
+            let released = rig.approver.dispatch_review(next.judge, true);
+            assert_eq!(released.as_ref().map(|r| &r.0), (!changed).then_some(id));
+            assert!(rig.approver.dispatch_review(None, true).is_none());
+            assert_eq!(rig.approver.watch_judgment(id).is_some(), !changed);
+        }
+    }
+
+    #[test]
+    fn a_changed_oversight_level_retires_a_finished_local_check() {
+        let mut rig = Rig::new(ApprovalMode::Auto);
+        rig.approver = rig.approver.with_fast_allow(true);
+        let menu = long_codex_menu();
+        let _ = rig.checked_at(0, Some(&menu), None);
+        rig.approver.checks.finish();
+        rig.approver.set_oversight(OversightLevel::Elevated);
+        let ready = rig.checked_at(30, Some(&menu), None);
+        assert!(ready.judge.is_none() && ready.keys.is_none());
+        assert_eq!(ready.records[0].state, ApprovalState::Escalated);
     }
 
     fn judge() -> ApprovalJudge {
@@ -1919,6 +2332,56 @@ mod tests {
         assert_eq!(back.records.last().unwrap().state, ApprovalState::Escalated);
         let other = request("cargo build", 0);
         assert!(rig.at(300, Some(&other), None).judge.is_some());
+    }
+
+    #[test]
+    fn a_codex_subagent_cannot_receive_another_threads_verdict() {
+        // spec[verify approval-request.reread]
+        let menu = |thread: &str, environment: &str, footer: &str| {
+            let lines = format!(
+                "  Would you like to run the following command?\n\n  Thread: {thread}\n\n  Environment: {environment}\n\n  Reason: Run the test suite.\n\n  $ cargo test\n\n› 1. Yes, proceed (y)\n  2. No, and tell Codex what to do differently (esc)\n\n  Press enter to confirm or esc to cancel{footer}"
+            );
+            vapor_vt::read_approval_request_lines(
+                VtProvider::Codex,
+                &lines.lines().map(str::to_owned).collect::<Vec<_>>(),
+                96,
+            )
+            .unwrap()
+        };
+        let open = " or o to open thread";
+        let original = menu("/root/build", "local", open);
+        for changed in [
+            menu("/root/tests", "local", open),
+            menu("/root/build", "other", open),
+            menu("/root/build", "local", ""),
+        ] {
+            for pending in [true, false] {
+                let mut rig = Rig::new(ApprovalMode::Auto);
+                let id = rig.at(0, Some(&original), None).judge.unwrap().0;
+                let watching = rig.approver.watch_judgment(&id).unwrap();
+                if !pending {
+                    approve(&mut rig, &id);
+                }
+                let redraw = rig.unwritten_at(20, Some(&changed), None);
+                assert!(redraw.keys.is_none() && redraw.judge.is_none());
+                assert_eq!(
+                    rig.approver.review_cause(&id),
+                    Some(ReviewCause::Unreadable)
+                );
+                assert!(!watching());
+                if pending {
+                    let verdict = Verdict::Approve {
+                        rationale: "Tests.".into(),
+                    };
+                    assert!(
+                        rig.approver
+                            .judged(&id, Ok((verdict, judge())), 1_000)
+                            .is_none()
+                    );
+                }
+                assert!(rig.at(100, Some(&changed), None).keys.is_none());
+            }
+        }
     }
 
     #[test]

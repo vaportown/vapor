@@ -26,9 +26,9 @@
 use crate::classify::ProviderKind;
 use crate::folder_question::FolderStep;
 use crate::rows::{
-    contains_ci, ends_with_ci, eq_norm_words, hint_clauses, hint_eq_clauses, indent, reach,
-    split_once_ci, split_once_norm, starts_with_ci, strip_prefix_ci, strip_prefix_norm,
-    strip_suffix_ci, strip_suffix_norm,
+    contains_ci, ends_with_ci, eq_norm_words, eq_norm_words_iter, hint_clauses, hint_eq_clauses,
+    indent, reach, split_once_ci, split_once_norm, starts_with_ci, strip_prefix_ci,
+    strip_prefix_norm, strip_suffix_ci, strip_suffix_norm,
 };
 use crate::screen::VtScreen;
 
@@ -45,11 +45,30 @@ pub enum ApprovalKind {
     Tool,
 }
 
+/// Which Codex thread and environment displayed the request. These labels
+/// distinguish otherwise identical menus without changing the command.
+#[derive(Clone, PartialEq, Eq)]
+pub struct CodexApprovalContext {
+    pub thread: Option<String>,
+    pub environment: Option<String>,
+    pub open_thread: bool,
+}
+
+// Keep the labels local to the screen comparison.
+impl std::fmt::Debug for CodexApprovalContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CodexApprovalContext")
+            .finish_non_exhaustive()
+    }
+}
+
 /// A client's request for permission, as currently displayed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApprovalRequest {
     /// The client whose layout was read.
     pub provider: ProviderKind,
+    /// Identity of the Codex menu. Compare it before using a prior decision.
+    pub codex_context: Option<CodexApprovalContext>,
     pub kind: ApprovalKind,
     /// The command, file path, URL or tool call. A command keeps its lines: a row that
     /// ends before the terminal's edge ends a line.
@@ -95,7 +114,9 @@ impl ApprovalRequest {
     /// Whether `other` asks for the same thing in the same way, wherever its pointer is.
     #[must_use]
     pub fn same_request(&self, other: &Self) -> bool {
+        // spec[impl approval-request.reread]
         self.provider == other.provider
+            && self.codex_context == other.codex_context
             && self.kind == other.kind
             && self.summary == other.summary
             && self.reason == other.reason
@@ -148,9 +169,25 @@ pub fn read_approval_request_lines(
     }?;
     // Text that hides or reorders what follows it can make a request read as something
     // else to a person, a judge, or the floor.
+    // A complete Codex command retains every row in its summary. Its
+    // alternative joins change only spaces and newlines, neither hidden.
+    let other_text: &[String] = if provider == ProviderKind::Codex
+        && request.kind == ApprovalKind::Command
+        && request.unclear.is_none()
+    {
+        &[]
+    } else {
+        &request.readings
+    };
     let hidden = std::iter::once(&request.summary)
         .chain(request.reason.as_ref())
-        .chain(&request.readings)
+        .chain(other_text)
+        .chain(
+            request
+                .codex_context
+                .iter()
+                .flat_map(|context| context.thread.iter().chain(&context.environment)),
+        )
         .any(|text| text.chars().any(hides_text));
     if hidden {
         request.unclear = Some(HIDDEN_TEXT);
@@ -360,6 +397,9 @@ fn command_lines(rows: &[&str], cols: usize) -> Option<String> {
 
 /// Most doubtful row breaks whose every mix of joins is read.
 const MAX_MIXES: usize = 6;
+/// Additional Codex joins are allowed only when all their readings fit.
+const MAX_CODEX_MIXES: usize = 10;
+const MAX_CODEX_READING_BYTES: usize = 1024 * 1024;
 
 /// Columns a client may keep free around a command's rows. A row that ends within this
 /// many columns of the edge, plus the next word, may have been wrapped.
@@ -368,61 +408,81 @@ const WRAP_SLACK: usize = 8;
 /// Other ways `rows` may join into a command, each break judged on its own: a row that
 /// fills the line was likely cut inside a word, and a row the next word would not have
 /// fit after was likely word-wrapped. Each such break may be a space or nothing: the
-/// readings cover every mix of the two. `None` past [`MAX_MIXES`] such breaks: too many
-/// to read every way. Every other break stays a new line.
-fn row_readings(rows: &[&str], cols: usize) -> Option<Vec<String>> {
+/// readings cover every mix of the two. Keep every other break as a newline.
+/// A partial set cannot establish what the command does.
+// spec[impl approval-request.floor]
+fn row_readings(
+    rows: &[&str],
+    cols: usize,
+    provider: ProviderKind,
+) -> Result<Vec<String>, &'static str> {
     let rows: Vec<&str> = rows
         .iter()
         .map(|r| r.trim())
         .filter(|r| !r.is_empty())
         .collect();
-    let breaks: Vec<(bool, bool)> = rows
+    let breaks: Vec<bool> = rows
         .windows(2)
-        .map(|pair| {
-            let end = reach(pair[0]);
-            let next = reach(pair[1].split_whitespace().next().unwrap_or_default());
-            let filled = end + WRAP_SLACK >= cols;
-            let wrapped = end + 1 + next + WRAP_SLACK > cols;
-            (filled, wrapped)
-        })
+        .map(|pair| may_wrap_into(pair[0], pair[1], cols))
         .collect();
-    if breaks.iter().all(|(filled, wrapped)| !filled && !wrapped) {
-        return Some(Vec::new());
+    let doubtful = breaks.iter().filter(|&&wrap| wrap).count();
+    if doubtful == 0 {
+        return Ok(Vec::new());
     }
-    // Each doubtful break is a space or nothing. Try every mix; with more breaks than
-    // that allows, the request is unclear.
-    let doubtful: Vec<usize> = breaks
-        .iter()
-        .enumerate()
-        .filter(|(_, (filled, wrapped))| *filled || *wrapped)
-        .map(|(i, _)| i)
-        .collect();
-    let join = |pick: &dyn Fn(usize, bool) -> &'static str| {
-        let mut out = String::from(rows[0]);
-        for (i, (row, (filled, wrapped))) in rows[1..].iter().zip(&breaks).enumerate() {
-            out.push_str(if *filled || *wrapped {
-                pick(i, *filled)
-            } else {
-                "\n"
-            });
-            out.push_str(row);
+    let codex = provider == ProviderKind::Codex;
+    let limit = if codex { MAX_CODEX_MIXES } else { MAX_MIXES };
+    if doubtful > limit {
+        return Err(TOO_MANY_BREAKS);
+    }
+    let count = 1usize << doubtful;
+    // Each break adds at most one byte and one character. Bound the longest
+    // reading before allocating the set, even when the summary used no spaces.
+    let capacity = if codex {
+        let bytes = rows
+            .iter()
+            .try_fold(breaks.len(), |len, row| len.checked_add(row.len()))
+            .ok_or(CUT_SHORT)?;
+        if doubtful > MAX_MIXES && bytes > MAX_CODEX_READING_BYTES / count {
+            return Err(TOO_MANY_BREAKS);
         }
-        out.chars().take(MAX_TEXT).collect::<String>()
+        if bytes > MAX_TEXT
+            && rows
+                .iter()
+                .try_fold(breaks.len(), |len, row| {
+                    len.checked_add(row.chars().count())
+                })
+                .is_none_or(|chars| chars > MAX_TEXT)
+        {
+            return Err(CUT_SHORT);
+        }
+        bytes
+    } else {
+        rows[0].len()
     };
-    if doubtful.len() > MAX_MIXES {
-        return None;
+    let mut readings = Vec::with_capacity(count);
+    for mut mix in 0..count {
+        let mut text = String::with_capacity(capacity);
+        text.push_str(rows[0]);
+        for (&wrap, row) in breaks.iter().zip(&rows[1..]) {
+            if wrap {
+                if mix & 1 == 0 {
+                    text.push(' ');
+                }
+                mix >>= 1;
+            } else {
+                text.push('\n');
+            }
+            text.push_str(row);
+        }
+        readings.push(if codex {
+            text
+        } else {
+            text.chars().take(MAX_TEXT).collect()
+        });
     }
-    let mut readings: Vec<String> = (0..1usize << doubtful.len())
-        .map(|mix| {
-            join(&|i, _| {
-                let bit = doubtful.iter().position(|d| *d == i).unwrap_or(0);
-                if mix >> bit & 1 == 1 { "" } else { " " }
-            })
-        })
-        .collect();
-    readings.sort();
+    readings.sort_unstable();
     readings.dedup();
-    Some(readings)
+    Ok(readings)
 }
 
 const TOO_MANY_BREAKS: &str = "The command wraps in too many places to read every way.";
@@ -654,6 +714,7 @@ fn claude(rows: &[&str], cols: usize) -> Option<ApprovalRequest> {
         let summary = command_lines(&shown, cols).unwrap_or_else(|| joined(&shown, cols));
         return Some(ApprovalRequest {
             provider: ProviderKind::ClaudeCode,
+            codex_context: None,
             kind: ApprovalKind::Tool,
             summary: if summary.trim().is_empty() {
                 question.to_string()
@@ -713,8 +774,8 @@ fn claude(rows: &[&str], cols: usize) -> Option<ApprovalRequest> {
         let command: Vec<String> = unframe(command);
         let command: Vec<&str> = command.iter().map(String::as_str).collect();
         let reason = (!before_box.is_empty()).then(|| joined(before_box, cols));
-        readings = row_readings(&command, cols).unwrap_or_else(|| {
-            unclear = unclear.or(Some(TOO_MANY_BREAKS));
+        readings = row_readings(&command, cols, ProviderKind::ClaudeCode).unwrap_or_else(|why| {
+            unclear = unclear.or(Some(why));
             Vec::new()
         });
         let summary = command_lines(&command, cols).unwrap_or_else(|| {
@@ -905,6 +966,7 @@ fn claude(rows: &[&str], cols: usize) -> Option<ApprovalRequest> {
     }
     Some(ApprovalRequest {
         provider: ProviderKind::ClaudeCode,
+        codex_context: None,
         kind,
         summary: summary.chars().take(MAX_TEXT).collect(),
         reason: reason.filter(|r| !r.is_empty()),
@@ -927,6 +989,40 @@ const CODEX_KEY_ROWS: [&str; 2] = [
     "Press enter to confirm or esc to cancel",
     "Press enter to confirm or esc to cancel or o to open thread",
 ];
+
+/// Read the full key hint, and the final refusal above it, even when
+/// Codex wrapped a line in a narrow pane. Never join across a blank row.
+fn codex_choices_end(rows: &[&str], after_blank: &[bool], cols: usize) -> Option<(usize, bool)> {
+    let last = rows.len().checked_sub(1)?;
+    let wraps = |at: usize, first: &str, expected: &str| {
+        !after_blank[at]
+            && may_wrap_into(rows[at - 1], rows[at].trim(), cols)
+            && eq_norm_words_iter(
+                first.split_whitespace().chain(rows[at].split_whitespace()),
+                expected,
+            )
+    };
+    let (mut end, open_thread) = CODEX_KEY_ROWS.iter().enumerate().find_map(|(i, hint)| {
+        if eq_norm_words(rows[last], hint) {
+            Some((last, i == 1))
+        } else if last > 0 && wraps(last, rows[last - 1], hint) {
+            Some((last - 1, i == 1))
+        } else {
+            None
+        }
+    })?;
+    if end >= 2
+        && let Some((_, label)) = rows[end - 2].split_once(". ")
+        && wraps(
+            end - 1,
+            label,
+            "No, and tell Codex what to do differently (esc)",
+        )
+    {
+        end -= 1;
+    }
+    Some((end, open_thread))
+}
 
 /// Most arguments Codex shows in a tool call's approval
 /// (`APPROVAL_TOOL_PARAM_DISPLAY_LIMIT`).
@@ -982,20 +1078,13 @@ const HIDDEN_ARGUMENTS: &str = "Codex may have hidden some of the tool's argumen
 /// refusal last, and a key row that starts "Press enter to confirm or esc to cancel". An
 /// MCP tool call has a layout of its own, read by [`codex_tool`].
 fn codex(rows: &[&str], after_blank: &[bool], cols: usize) -> Option<ApprovalRequest> {
-    let (&hint, above) = rows.split_last()?;
-    let hint = hint.trim();
-    if hint_eq_clauses(hint, &["enter to submit", "esc to cancel"]) {
+    if hint_eq_clauses(rows.last()?.trim(), &["enter to submit", "esc to cancel"]) {
         return codex_tool(rows, cols);
     }
-    if !CODEX_KEY_ROWS
-        .iter()
-        .any(|known| eq_norm_words(hint, known))
-    {
-        return None;
-    }
+    let (end, open_thread) = codex_choices_end(rows, after_blank, cols)?;
     let (selected, count, first_row) = choices(
         rows,
-        above.len(),
+        end,
         '›',
         |label| {
             [
@@ -1028,6 +1117,7 @@ fn codex(rows: &[&str], after_blank: &[bool], cols: usize) -> Option<ApprovalReq
         let summary = joined(&rows[first_row.saturating_sub(1)..first_row], cols);
         return Some(ApprovalRequest {
             provider: ProviderKind::Codex,
+            codex_context: None,
             kind: ApprovalKind::Tool,
             summary,
             reason: None,
@@ -1095,6 +1185,23 @@ fn codex(rows: &[&str], after_blank: &[bool], cols: usize) -> Option<ApprovalReq
             .find(|(label, _)| label.eq_ignore_ascii_case(name))
             .map(|(_, values)| joined(values, cols))
     };
+    let thread = field("Thread");
+    let environment = field("Environment");
+    if thread.is_some() != open_thread
+        || fields.iter().any(|(label, parts)| {
+            matches!(label.as_str(), "Thread" | "Environment")
+                && (parts.len() != 1 || parts[0].is_empty() || parts[0].chars().count() > MAX_TEXT)
+        })
+    {
+        unclear = Some(AMBIGUOUS);
+    }
+    let codex_context = (thread.is_some() || environment.is_some() || open_thread).then_some(
+        CodexApprovalContext {
+            thread,
+            environment,
+            open_thread,
+        },
+    );
     // Each question allows once with a choice of its own.
     let mut once = "Yes, proceed";
     let mut readings = Vec::new();
@@ -1102,10 +1209,11 @@ fn codex(rows: &[&str], after_blank: &[bool], cols: usize) -> Option<ApprovalReq
         if eq_norm_words(question, "Would you like to run the following command?") {
             match fields.iter().find(|(label, _)| label == "$") {
                 Some(command) => {
-                    readings = row_readings(&command.1, cols).unwrap_or_else(|| {
-                        unclear = unclear.or(Some(TOO_MANY_BREAKS));
-                        Vec::new()
-                    });
+                    readings =
+                        row_readings(&command.1, cols, ProviderKind::Codex).unwrap_or_else(|why| {
+                            unclear = unclear.or(Some(why));
+                            Vec::new()
+                        });
                     let summary = command_lines(&command.1, cols).unwrap_or_else(|| {
                         unclear = Some(CUT_SHORT);
                         joined(&command.1, cols)
@@ -1234,6 +1342,7 @@ fn codex(rows: &[&str], after_blank: &[bool], cols: usize) -> Option<ApprovalReq
     }
     Some(ApprovalRequest {
         provider: ProviderKind::Codex,
+        codex_context,
         kind,
         summary,
         reason,
@@ -1248,6 +1357,14 @@ fn codex(rows: &[&str], after_blank: &[bool], cols: usize) -> Option<ApprovalReq
 
 /// A detail row's `Label: value`, when the row is shaped like one.
 fn field_label(text: &str) -> Option<(&str, &str)> {
+    // Canonicalize only the label so a second spelling cannot hide a duplicate.
+    if let Some((label, value)) = text.split_once(':')
+        && let Some(name) = ["Thread", "Environment"]
+            .into_iter()
+            .find(|name| label.trim_end().eq_ignore_ascii_case(name))
+    {
+        return Some((name, value.trim()));
+    }
     let (label, value) = text.split_once(": ")?;
     (!label.is_empty()
         && label.len() <= 20
@@ -1362,6 +1479,7 @@ fn codex_tool(rows: &[&str], cols: usize) -> Option<ApprovalRequest> {
     }
     Some(ApprovalRequest {
         provider: ProviderKind::Codex,
+        codex_context: None,
         kind: ApprovalKind::Tool,
         summary: summary.chars().take(MAX_TEXT).collect(),
         reason: None,
@@ -1640,6 +1758,7 @@ fn antigravity_menu(rows: &[&str], cols: usize) -> Option<ApprovalRequest> {
     }
     Some(ApprovalRequest {
         provider: ProviderKind::Antigravity,
+        codex_context: None,
         kind,
         summary: summary.chars().take(MAX_TEXT).collect(),
         reason,
@@ -1722,6 +1841,7 @@ fn antigravity_subagent(lines: &[String], cols: usize) -> Option<ApprovalRequest
     };
     Some(ApprovalRequest {
         provider: ProviderKind::Antigravity,
+        codex_context: None,
         kind,
         summary: summary.chars().take(MAX_TEXT).collect(),
         reason: Some("Subagent pending approval (ctrl+k)".into()),
@@ -1769,10 +1889,11 @@ fn antigravity_command(
         }
         joined(&parts, cols)
     });
-    let mut readings = row_readings(command, cols).unwrap_or_else(|| {
-        unclear = unclear.or(Some(TOO_MANY_BREAKS));
-        Vec::new()
-    });
+    let mut readings =
+        row_readings(command, cols, ProviderKind::Antigravity).unwrap_or_else(|why| {
+            unclear = unclear.or(Some(why));
+            Vec::new()
+        });
     let summary = if command.len() > 1 {
         let non_empty: Vec<&str> = command
             .iter()
@@ -1823,6 +1944,7 @@ fn antigravity_command(
     }
     Some(ApprovalRequest {
         provider: ProviderKind::Antigravity,
+        codex_context: None,
         kind: ApprovalKind::Command,
         summary,
         reason,
@@ -1976,7 +2098,17 @@ mod tests {
         assert_eq!(claude.unclear, Some(TOO_MANY_BREAKS));
         let mut codex: Vec<String> = vec![format!("$ {}", rows[0])];
         codex.extend(rows[1..].iter().map(|r| (*r).to_string()));
-        let codex: Vec<&str> = codex.iter().map(String::as_str).collect();
+        let mut codex: Vec<&str> = codex.iter().map(String::as_str).collect();
+        let expanded = codex_command(&codex).unwrap();
+        assert_eq!(expanded.unclear, None);
+        assert_eq!(expanded.readings.len(), 512);
+        assert!(
+            expanded
+                .readings
+                .iter()
+                .any(|text| text.contains("refs/heads/main"))
+        );
+        codex.splice(1..1, [rows[1]; 2]);
         assert_eq!(
             codex_command(&codex).unwrap().unclear,
             Some(TOO_MANY_BREAKS)

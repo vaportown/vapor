@@ -3395,7 +3395,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 // Attribute input at the boundary between frames. Rounding a
                 // timestamp to milliseconds can join two adjacent requests.
                 approver.input_before_display(now, before_selection.generation);
-                let mut step = approver.observe(
+                let mut step = approver.observe_before_input(
                     now,
                     stamp,
                     view.approval.as_ref(),
@@ -3421,12 +3421,26 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     },
                     &mut step,
                 );
+                if view.approval.is_some()
+                    && selection.current()
+                    && active.output_current()
+                    && self.approval_control.current() == policy
+                {
+                    approver.advance_checks(
+                        Instant::now(),
+                        stamp,
+                        &facts,
+                        || active.screen.tail_text(40),
+                        &mut step,
+                    );
+                }
                 if let Some(key) = step.keys {
                     self.approval_control.if_current(policy, || {
                         active.send_approval_key(key, || selection.current(), &mut approver);
                     });
                 }
-                if let Some((approval_id, prompt)) = step.judge
+                if let Some((approval_id, prompt)) =
+                    approver.dispatch_review(step.judge, active.output_current())
                     && selection.current()
                     && let Some(pending) = approver.watch_judgment(&approval_id)
                 {
