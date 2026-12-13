@@ -161,8 +161,8 @@ CI requires evidence for every claim. Changes to the source, the passage around 
 From this directory, inspect the fixtures, then run a headless session replay with Bun and Node.js 22.18 or later.
 
 ```bash
-bunx --package https://github.com/vaportown/vlint/releases/download/v0.9.1/vaportown-vlint-0.9.1.tgz vlint map --summary
-bunx --package https://github.com/vaportown/vlint/releases/download/v0.9.1/vaportown-vlint-0.9.1.tgz vlint walk find-session
+bunx --package https://github.com/vaportown/vlint/releases/download/v0.9.2/vaportown-vlint-0.9.2.tgz vlint map --summary
+bunx --package https://github.com/vaportown/vlint/releases/download/v0.9.2/vaportown-vlint-0.9.2.tgz vlint walk find-session
 ```
 
 The session replay uses the shipping key handler and renderer. It saves SVG cell grids under `.vlint/walks/`. For a group, replace `walk find-session` with `walk find-session inspect-pool read-forum`. The runner executes a shared command once and checks each requested goal against its own steps.

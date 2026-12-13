@@ -8,8 +8,8 @@
   "development.checks": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "The spec lookup returned the accepted one-to-one session rule. Cumulus 0.7.1 located the eight-observation limit and its Rust validator. The Field example withheld a changed citation and the pinned vlint 0.9.1 find-session walk saved the four named grids.",
-    "fingerprint": "d4948eac0c40714715b114b10d31a5a53472c9bab801eb081a26525c6fd88808"
+    "evidence": "The spec lookup returned the accepted one-to-one session rule. Cumulus 0.7.1 located the eight-observation limit and its Rust validator. The Field example withheld a changed citation. The pinned vlint 0.9.2 walk saved all four find-session grids.",
+    "fingerprint": "b857762babf7120f3c10d073cde50e9d2a9ba9afc6f6d22d8ae3e53038c666af"
   },
   "development.diagram": {
     "assessment": "supported",
@@ -260,8 +260,8 @@
   "terminal.replay": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "AGENTS.md names the SVG grids and shared command. vlint.journeys.json runs both Cargo test targets. session_journey.rs writes the four named SVG checkpoints through support/mod.rs, which checks VLINT_WALK_DIR before RA_WALK_DIR. The two target suites passed 51 and 14 tests. The pinned read-forum and find-session walks wrote the named grids. Compared the shared command with the pin in AGENTS.md and the README reference after merging the forge guide.",
-    "fingerprint": "c76605247f3438af95b412399bba76adbd49e0f76ad11ad1e9818637f3ec3701"
+    "evidence": "vlint 0.9.2 replayed find-session. Both Cargo targets passed, with 51 session tests and 14 rendering tests. The 110-column regular view and 54-column compact, empty, and recovery views matched the four SVGs from a separate RA_WALK_DIR run byte for byte. The regular SVG was 990 pixels wide and the other three were 486 pixels wide.",
+    "fingerprint": "ac31b2be71fc7ed52ab1851f5662dea0957ce3523d8a3d4e1133a684b6d9d31b"
   },
   "trail.bundle": {
     "assessment": "supported",
