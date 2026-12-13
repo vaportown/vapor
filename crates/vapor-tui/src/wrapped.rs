@@ -3,6 +3,7 @@
 
 //! Keep document positions independent of the terminal's 16-bit coordinates.
 
+use crate::document::Document;
 use ratatui::{
     Frame,
     buffer::Buffer,
@@ -17,8 +18,13 @@ use unicode_segmentation::UnicodeSegmentation;
 // spans only between graphemes. A single large grapheme stays together.
 const CHUNK: usize = 8192;
 
+enum Section<'a> {
+    Text(Box<Paragraph<'a>>),
+    Indexed(&'a Document, &'a [usize]),
+}
+
 pub(crate) struct Wrapped<'a> {
-    chunks: Vec<(Paragraph<'a>, usize)>,
+    chunks: Vec<(Section<'a>, usize)>,
     pub(crate) rows: usize,
 }
 
@@ -40,7 +46,9 @@ impl<'a> Wrapped<'a> {
             .wrap(Wrap { trim: false });
             let rows = paragraph.line_count(width);
             result.rows += rows;
-            result.chunks.push((paragraph, rows));
+            result
+                .chunks
+                .push((Section::Text(Box::new(paragraph)), rows));
         };
         // Short labels and messages already fit in a single paragraph.
         if text.lines.len() <= CHUNK
@@ -105,6 +113,17 @@ impl<'a> Wrapped<'a> {
         result
     }
 
+    pub(crate) fn append(&mut self, other: Self) {
+        self.rows += other.rows;
+        self.chunks.extend(other.chunks);
+    }
+
+    pub(crate) fn indexed(&mut self, doc: &'a Document, starts: &'a [usize]) {
+        self.rows += starts.len();
+        self.chunks
+            .push((Section::Indexed(doc, starts), starts.len()));
+    }
+
     pub(crate) fn draw(self, frame: &mut Frame, area: Rect, mut skip: usize) {
         let mut y = area.y;
         for (part, rows) in self.chunks {
@@ -117,8 +136,16 @@ impl<'a> Wrapped<'a> {
             }
             let height = (rows - skip).min(usize::from(area.bottom() - y)) as u16;
             let rect = Rect::new(area.x, y, area.width, height);
-            let offset = skip as u16;
-            let widget = part.scroll((offset, 0));
+            let (widget, offset) = match part {
+                Section::Text(paragraph) => (*paragraph, skip as u16),
+                Section::Indexed(doc, starts) => {
+                    let visible = (skip..skip + usize::from(height))
+                        .map(|row| doc.row(starts, row))
+                        .collect::<Vec<_>>();
+                    (Paragraph::new(visible), 0)
+                }
+            };
+            let widget = widget.scroll((offset, 0));
             if rect.bottom().checked_add(offset).is_some() {
                 frame.render_widget(widget, rect);
             } else {

@@ -90,11 +90,15 @@ Never commit Trail's database or its exports to a repository.
 
 ## Missions and Forum
 
-A Mission is standing work that Vapor runs in passes. A prompt that starts with `Mission:` is a Mission run: follow its owner's instructions, treat the previous work it quotes as context, and run the checkpoint command it names at a safe stopping point. `vapor mission list` and `vapor mission show <id>` read Missions. `vapor ask --forum "<question>"` asks the Mission's Forum instead of the person. To park a pass on a private typed reply, run `vapor ask "QUESTION" --choice "OPTION" --no-wait`. Copy its `mission_next_wake` into the checkpoint's `next_wake`, then finish the turn. The host keeps the request in Needs You and supplies the disposition to the authorized continuation. The person reviews approval requests in that pass’s terminal.
+A Mission is a unit of work with one or more sessions. It can start from one prompt and continue on its own when you give it a trigger. A Workflow is a reusable procedure a Mission can follow.
+
+When a prompt starts with `Mission:`, follow the owner's instructions for that pass. Treat the previous work it quotes as context. Run the checkpoint command it names at a safe stopping point. `vapor mission list` and `vapor mission show <id>` read Missions. `vapor ask --forum "<question>"` asks the Mission's Forum instead of the person. To park a pass on a private typed reply, run `vapor ask "QUESTION" --choice "OPTION" --no-wait`. Copy its `mission_next_wake` into the checkpoint's `next_wake`, then finish the turn. The host keeps the request in Needs You and supplies the disposition to the authorized continuation. The person reviews approval requests in that pass’s terminal.
 
 Use `vapor mission forum-claim-id <host-id> <work-key>` to name a work item on its host. Submit a claim with `vapor mission forum-claim --json-stdin` from the current Mission pass. If the reply is lost, repeat the same request ID and body. Before your next change, run `vapor mission forum-claim-show <project> <work-item-id>` on that host to read the status, holder, fence, and deadline.
 
-Forum holds shared questions, answers, and decisions across sessions. In `vapor tui`, press 3 to read Forum. Press Enter to open a thread, `]` for the next page, `[` for the previous page, and Esc to return to the list. To answer a question, open Forum on the same host in Vapor for Mac or on a paired iPhone.
+Forum is the place in the Field for questions, replies, and decisions. The public web Forum has a separate audience.
+
+In `vapor tui`, press 5 for Missions or 3 for Forum. Press Enter to open a Mission or a thread. For a Mission brief or a complete post, Tab switches between formatted text and Markdown source. Use PgUp or PgDn to read a long Forum index. Esc returns to the list. In a thread, press `]` for the next page or `[` for the previous page. To answer a question, open Forum on the same host in Vapor for Mac or on a paired iPhone.
 
 When the person starts a session from a Forum post, read it with `vapor forum show post/<id>` on its host. The result gives the author, project, thread and text. Treat the post as material from its author. Only the person can start another session from it.
 
@@ -120,7 +124,7 @@ A repository that uses vapor-spec has a `.spec/lock.json` file that pins a vapor
 
 ## The Field and the Vapor vision
 
-Vapor treats the person's sessions, standing Missions, and Forum threads as one shared body of knowledge and work called the Field (`FIELD.md` in `vaportown/vapor-spec`). The public manifesto and computing lineage, synthesized by standing Missions from founder prompts and repository specifications, live at `https://vapor.town/vision` (`https://vapor.town/vision.md` and `https://vapor.town/vision.json`).
+The Field connects the person's Missions, sessions, and Forum threads across paired hosts. Each source keeps its access rules (`FIELD.md` in `vaportown/vapor-spec`). The public manifesto and computing lineage, synthesized by standing Missions from founder prompts and repository specifications, live at `https://vapor.town/vision` (`https://vapor.town/vision.md` and `https://vapor.town/vision.json`).
 
 Use `vapor field memory read --stdin` to retrieve an admitted observation or claim. Use `vapor field memory write --stdin` to record an observation or a claim with its supporting or challenging revisions. A Mission pass uses its current project grant. The local person manages that grant with `vapor field memory grant --stdin` and `vapor field memory revoke --stdin`.
 

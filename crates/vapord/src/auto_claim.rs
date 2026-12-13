@@ -56,7 +56,7 @@ impl DaemonState {
 
     /// Claims for each natively observed account that qualifies. The caller holds the
     /// probe lock, so automatic claims never overlap.
-    pub(crate) async fn auto_claim_resets(&self, observed: &[AccountId], codex_bin: &str) {
+    pub(crate) async fn auto_claim_resets(&self, observed: &[(AccountId, u64)], codex_bin: &str) {
         // Without persisted state there is no private journal to remember an attempt.
         let Some(state_path) = self.state_path() else {
             return;
@@ -70,18 +70,18 @@ impl DaemonState {
             .map(Path::to_path_buf)
             .unwrap_or_else(|| crate::state::default_home_dir().join(".config/vapor"))
             .join("codex-resets.json");
-        for id in observed {
+        for (id, revision) in observed {
             let now = Self::now_secs();
             let Some(row) = self.account(id).await.filter(|row| exhausted(row, now)) else {
                 continue;
             };
             if vapor_providers::codex_rpc::automatic_claim_blocked(&journal, &id.0, now)
-                || !self.begin_auto_claim(id, now).await
+                || !self.begin_auto_claim(id, *revision, now).await
             {
                 continue;
             }
             match self
-                .claim_codex_reset(row, codex_bin, ClaimRequester::Unattended)
+                .claim_codex_reset(row, *revision, codex_bin, ClaimRequester::Unattended)
                 .await
             {
                 Ok(response) => eprintln!(
