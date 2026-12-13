@@ -1905,6 +1905,32 @@
       "after": "\n\n## Replay a review with Field",
       "expect": []
     },
+    "field.app-digest": {
+      "path": "crates/vapor/src/field_cli.rs",
+      "before": "if app.release().digest != digest {",
+      "after": "if false {",
+      "expect": ["field.portable-app"]
+    },
+    "field.app-inspect-copy": {
+      "kind": "document",
+      "path": "docs/field-memory.md",
+      "before": "Preview a signed app file with sample records.",
+      "after": "Preview a signed app file with project records.",
+      "expect": ["field.portable-app"]
+    },
+    "field.app-inspect-command": {
+      "kind": "document",
+      "path": "docs/field-memory.md",
+      "before": "vapor field app inspect reading-list.vapor-app.json",
+      "after": "vapor field app import reading-list.vapor-app.json",
+      "expect": ["field.portable-app"]
+    },
+    "field.app-unrelated": {
+      "path": "crates/vapor-store/src/portable_app.rs",
+      "before": "/// The publisher signed the enclosed definition and reuse terms.",
+      "after": "/// A signed app file.",
+      "expect": []
+    },
     "field.max-pins": {
       "path": "crates/vapor-proto/src/field_evidence.rs",
       "before": "MAX_PINS: usize = 16;",
@@ -2091,7 +2117,7 @@
       "path": "crates/vapor/src/field_cli.rs",
       "before": "format==\"--markdown\"",
       "after": "format==\"--text\"",
-      "expect": ["field.search"],
+      "expect": ["field.search", "field.portable-app"],
       "expectBroken": ["field.search"]
     },
     "field.render-raw-source": {

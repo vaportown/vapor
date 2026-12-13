@@ -116,6 +116,132 @@
   },
   "format": 1,
   "statements": {
+    "app.definition.portable": {
+      "applies": [
+        "core",
+        "web"
+      ],
+      "critical": false,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/apps-and-shared-spaces.md",
+      "hash": "sha256:b8a0d7c2c5e8536e623f507e30b4aad3477990efbc8e6c753a17151e856ec6e0",
+      "line": 7,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/1311-apps-and-shared-spaces.md",
+      "status": "proposed",
+      "text": "A portable app definition MUST describe its identity, version, labels, named query, layout, and displayed fields. Readers MUST reject unknown or repeated keys, unsupported values, and executable content.",
+      "version": 1,
+      "was": []
+    },
+    "app.install.binding": {
+      "applies": [
+        "core",
+        "web"
+      ],
+      "critical": true,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/apps-and-shared-spaces.md",
+      "hash": "sha256:3c53b14ef5ae5bcdbdd3e66cc380eae6d75846885ece77d5a3e20e95e2a34a75",
+      "line": 14,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/1311-apps-and-shared-spaces.md",
+      "status": "proposed",
+      "text": "An installation MUST read only a compatible collection the person explicitly chose, within the app's request and the person's current access. Using the app with another collection MUST require a separate choice and permission to reuse the app.",
+      "version": 1,
+      "was": []
+    },
+    "app.revision.proposal": {
+      "applies": [
+        "core",
+        "web"
+      ],
+      "critical": false,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/apps-and-shared-spaces.md",
+      "hash": "sha256:4fd761695fb9fa020f9bdb23510a97b577d911f1abeae38e507abd938f19be3b",
+      "line": 40,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/1311-apps-and-shared-spaces.md",
+      "status": "proposed",
+      "text": "A proposed edit MUST identify its contributor, exact base release, and selected changes under a verifiable signature. Applying it MUST require the publisher's review against that base.",
+      "version": 1,
+      "was": []
+    },
+    "app.revision.signed": {
+      "applies": [
+        "core",
+        "web"
+      ],
+      "critical": true,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/apps-and-shared-spaces.md",
+      "hash": "sha256:0ce4c0a18fcefecd2a3e632424d4bc964abb230b75217ffa4e80b4af232ff7c7",
+      "line": 32,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/1311-apps-and-shared-spaces.md",
+      "status": "proposed",
+      "text": "A release MUST bind the publisher, app identifier, version, definition, and reuse terms under a verifiable signature. A reader MUST reject a different release claiming the same publisher, identifier, and version.",
+      "version": 1,
+      "was": []
+    },
+    "app.revision.update": {
+      "applies": [
+        "core",
+        "web"
+      ],
+      "critical": false,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/apps-and-shared-spaces.md",
+      "hash": "sha256:687f82e90572290accf2b11b6dd15b2c81624073f223710398abb4a8aebb8281",
+      "line": 47,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/1311-apps-and-shared-spaces.md",
+      "status": "proposed",
+      "text": "Each person MUST choose whether to apply a new release. Applying it MUST preserve the installation's collection, private choices, and records without expanding access.",
+      "version": 1,
+      "was": []
+    },
+    "app.share.definition": {
+      "applies": [
+        "core",
+        "web"
+      ],
+      "critical": true,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/apps-and-shared-spaces.md",
+      "hash": "sha256:5ad35bda84ea0d408d228844f9520c225d784dfc8b4aaaa16692221a60a6caab",
+      "line": 22,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/1311-apps-and-shared-spaces.md",
+      "status": "proposed",
+      "text": "Before sharing an app, the person MUST be able to review the exact definition and its reuse terms. Only the reviewed definition, reuse terms, and proof of publication MAY travel with the release.",
+      "version": 1,
+      "was": []
+    },
     "approval-request.detected": {
       "applies": [
         "core"
@@ -22806,6 +22932,174 @@
       "version": 1,
       "was": []
     },
+    "shared-space.access": {
+      "applies": [
+        "core",
+        "web"
+      ],
+      "critical": true,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/apps-and-shared-spaces.md",
+      "hash": "sha256:e4190142fc0d78b91c3d211de461cb8271642faa38630f533c0f494008eb4242",
+      "line": 72,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/1311-apps-and-shared-spaces.md",
+      "status": "proposed",
+      "text": "Each read or write MUST check the caller's current membership and permission in the addressed space. A refused lookup MUST reveal no more than a lookup for an unknown record.",
+      "version": 1,
+      "was": []
+    },
+    "shared-space.copy.empty": {
+      "applies": [
+        "core",
+        "web"
+      ],
+      "critical": false,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/apps-and-shared-spaces.md",
+      "hash": "sha256:fb6e48912c214cde8468fc4f5e1c95a7182487bb1591f005f944c077a82f01a2",
+      "line": 80,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/1311-apps-and-shared-spaces.md",
+      "status": "proposed",
+      "text": "Copying a setup MUST create an empty space with a new address. Only the selected post shapes and reusable app definitions MAY carry over.",
+      "version": 1,
+      "was": []
+    },
+    "shared-space.membership": {
+      "applies": [
+        "core",
+        "web"
+      ],
+      "critical": true,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/apps-and-shared-spaces.md",
+      "hash": "sha256:3f223b59d18770d907ae3eda5fe92877f6534af5d312fbaeee60982f73302492",
+      "line": 64,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/1311-apps-and-shared-spaces.md",
+      "status": "proposed",
+      "text": "Joining a shared space MUST require accepting a valid invitation independently of installing an app or opening a post. Neither installation nor membership MAY pair devices, grant access to a harness, or authorize spending another person's fuel.",
+      "version": 1,
+      "was": []
+    },
+    "shared-space.post.address": {
+      "applies": [
+        "core",
+        "web"
+      ],
+      "critical": false,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/apps-and-shared-spaces.md",
+      "hash": "sha256:e0476a427b0012c0dee9a6b11b0d7a471aa0f7cbe4413d803fb5c6054a28dba4",
+      "line": 89,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/1311-apps-and-shared-spaces.md",
+      "status": "proposed",
+      "text": "A post address MUST identify the space and post independently of the app and MAY specify a revision. An address MUST NOT carry an invitation or grant access.",
+      "version": 1,
+      "was": []
+    },
+    "shared-space.post.preview": {
+      "applies": [
+        "core",
+        "web"
+      ],
+      "critical": true,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/apps-and-shared-spaces.md",
+      "hash": "sha256:5001bff4da8d4501b68669d7fce1a33d144ab55525e2b33722b52606dad71f94",
+      "line": 103,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/1311-apps-and-shared-spaces.md",
+      "status": "proposed",
+      "text": "Publishing MUST require confirmation of the destination, audience, and exact contribution. The service MUST attribute the post to the authenticated author and copy only the confirmed content, independently of later source edits.",
+      "version": 1,
+      "was": []
+    },
+    "shared-space.private.choices": {
+      "applies": [
+        "core",
+        "web"
+      ],
+      "critical": false,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/apps-and-shared-spaces.md",
+      "hash": "sha256:8639f6795ec8d47568533c1efa66021f4c1bdcdc98fef94497cb0fd27e85a412",
+      "line": 111,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/1311-apps-and-shared-spaces.md",
+      "status": "proposed",
+      "text": "Each person's labels, favorites, and choice of app MUST stay private to that person.",
+      "version": 1,
+      "was": []
+    },
+    "shared-space.reader": {
+      "applies": [
+        "core",
+        "web"
+      ],
+      "critical": false,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/apps-and-shared-spaces.md",
+      "hash": "sha256:c57ce2bd0e481c6017f4600c44f4f89605b1fcd14c851a6430438877afaee1ca",
+      "line": 96,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/1311-apps-and-shared-spaces.md",
+      "status": "proposed",
+      "text": "A member MUST be able to open an accessible post in a built-in reader without installing an app.",
+      "version": 1,
+      "was": []
+    },
+    "shared-space.separate": {
+      "applies": [
+        "core",
+        "web"
+      ],
+      "critical": true,
+      "editorial": [],
+      "evidence": [
+        "test"
+      ],
+      "file": "behaviour/apps-and-shared-spaces.md",
+      "hash": "sha256:7f5b19a4dc947977fd58efa2512fc231bedba29da49196129adda4836d9168d4",
+      "line": 56,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/1311-apps-and-shared-spaces.md",
+      "status": "proposed",
+      "text": "A shared space MUST keep its members and records separate from every personal Field, other shared spaces, and the public web Forum.",
+      "version": 1,
+      "was": []
+    },
     "spec.check.every-change": {
       "applies": [
         "core",
@@ -30584,7 +30878,7 @@
       "file": "glossary.md",
       "ignore": [],
       "kept": null,
-      "line": 813,
+      "line": 819,
       "never": [
         "inspector"
       ],
@@ -30599,7 +30893,7 @@
       "file": "glossary.md",
       "ignore": [],
       "kept": null,
-      "line": 805,
+      "line": 811,
       "never": [
         "dashboard view",
         "board"
@@ -30648,7 +30942,7 @@
       "file": "glossary.md",
       "ignore": [],
       "kept": null,
-      "line": 957,
+      "line": 963,
       "never": [],
       "note": [
         "The owner's name for the plan. It waits for the owner to rule on it as a term.",
@@ -30732,9 +31026,9 @@
       "never": [],
       "note": [],
       "since": "2026-12-12",
-      "source": "decisions/1310-work-views-and-reusable-definitions.md",
+      "source": "decisions/1311-apps-and-shared-spaces.md",
       "status": "proposed",
-      "text": "A reusable interface to the Field. An installed app asks the host for scoped records and actions. Its package carries the interface and its requirements.",
+      "text": "A reusable interface to records in a person's Field or a shared space. The person chooses a source for each installation. The host checks access to that source.",
       "was": []
     },
     "approval request": {
@@ -30759,7 +31053,7 @@
       "file": "glossary.md",
       "ignore": [],
       "kept": null,
-      "line": 922,
+      "line": 928,
       "never": [
         "dismiss",
         "hide"
@@ -30819,7 +31113,7 @@
       "file": "glossary.md",
       "ignore": [],
       "kept": null,
-      "line": 852,
+      "line": 858,
       "never": [
         "component library",
         "design system"
@@ -30923,7 +31217,7 @@
       "file": "glossary.md",
       "ignore": [],
       "kept": null,
-      "line": 1040,
+      "line": 1046,
       "never": [
         "legacy module",
         "shim"
@@ -31002,7 +31296,7 @@
       "file": "glossary.md",
       "ignore": [],
       "kept": null,
-      "line": 965,
+      "line": 971,
       "never": [],
       "note": [],
       "since": "2026-12-09",
@@ -31015,7 +31309,7 @@
       "file": "glossary.md",
       "ignore": [],
       "kept": null,
-      "line": 909,
+      "line": 915,
       "never": [
         "flavor",
         "provider syntax"
@@ -31283,7 +31577,7 @@
       "file": "glossary.md",
       "ignore": [],
       "kept": null,
-      "line": 916,
+      "line": 922,
       "never": [],
       "note": [],
       "since": "2026-12-08",
@@ -31415,7 +31709,7 @@
       "file": "glossary.md",
       "ignore": [],
       "kept": null,
-      "line": 978,
+      "line": 984,
       "never": [],
       "note": [],
       "since": "2026-12-09",
@@ -31428,7 +31722,7 @@
       "file": "glossary.md",
       "ignore": [],
       "kept": null,
-      "line": 888,
+      "line": 894,
       "never": [],
       "note": [
         "A Forum \"work item\" is a post of the work item shape, a different thing."
@@ -31489,7 +31783,7 @@
       "file": "glossary.md",
       "ignore": [],
       "kept": null,
-      "line": 996,
+      "line": 1002,
       "never": [],
       "note": [],
       "since": "2026-12-09",
@@ -31658,7 +31952,7 @@
       "file": "glossary.md",
       "ignore": [],
       "kept": null,
-      "line": 1033,
+      "line": 1039,
       "never": [
         "term lint",
         "vocabulary lint"
@@ -31925,7 +32219,7 @@
       "file": "glossary.md",
       "ignore": [],
       "kept": null,
-      "line": 874,
+      "line": 880,
       "never": [
         "suggestion",
         "draft"
@@ -31994,7 +32288,7 @@
       "file": "glossary.md",
       "ignore": [],
       "kept": null,
-      "line": 820,
+      "line": 826,
       "never": [],
       "note": [
         "Grammar: `reference = kind \"/\" id [ \"#\" fragment ]`. The kind runs to the first slash; an id percent-encodes any `/`, `#`, or `@`; a part or a revision of a thing goes in the fragment (`trail/<id>#<event id>`). `@<host>` is not part of a reference: a search document id appends it, always last, to name the host its row came from.",
@@ -32010,7 +32304,7 @@
       "file": "glossary.md",
       "ignore": [],
       "kept": null,
-      "line": 859,
+      "line": 865,
       "never": [
         "zone",
         "slot",
@@ -32062,7 +32356,7 @@
       "file": "glossary.md",
       "ignore": [],
       "kept": null,
-      "line": 984,
+      "line": 990,
       "never": [],
       "note": [],
       "since": "2026-12-09",
@@ -32075,7 +32369,7 @@
       "file": "glossary.md",
       "ignore": [],
       "kept": null,
-      "line": 990,
+      "line": 996,
       "never": [],
       "note": [],
       "since": "2026-12-09",
@@ -32190,7 +32484,7 @@
       "file": "glossary.md",
       "ignore": [],
       "kept": null,
-      "line": 932,
+      "line": 938,
       "never": [
         "memory",
         "knowledge base"
@@ -32255,7 +32549,7 @@
       "file": "glossary.md",
       "ignore": [],
       "kept": null,
-      "line": 902,
+      "line": 908,
       "never": [
         "headline",
         "status line"
@@ -32282,11 +32576,24 @@
       "text": "The description, as data, of one kind of post: its states, who may move it between them, and its properties.",
       "was": []
     },
+    "shared space": {
+      "file": "glossary.md",
+      "ignore": [],
+      "kept": null,
+      "line": 805,
+      "never": [],
+      "note": [],
+      "since": "2026-12-13",
+      "source": "decisions/1311-apps-and-shared-spaces.md",
+      "status": "proposed",
+      "text": "An invite-only space with its own members and post history. Its records live apart from each person's Field and the public web Forum.",
+      "was": []
+    },
     "size class": {
       "file": "glossary.md",
       "ignore": [],
       "kept": null,
-      "line": 867,
+      "line": 873,
       "never": [
         "breakpoint",
         "form factor"
@@ -32320,7 +32627,7 @@
       "file": "glossary.md",
       "ignore": [],
       "kept": null,
-      "line": 1024,
+      "line": 1030,
       "never": [
         "vendored spec"
       ],
@@ -32351,7 +32658,7 @@
       "file": "glossary.md",
       "ignore": [],
       "kept": null,
-      "line": 895,
+      "line": 901,
       "never": [],
       "note": [
         "A mission step is a different thing: one commit of a mission. Statements about missions say \"step\" only for that."
@@ -32366,7 +32673,7 @@
       "file": "glossary.md",
       "ignore": [],
       "kept": null,
-      "line": 836,
+      "line": 842,
       "never": [
         "frontend"
       ],
@@ -32401,7 +32708,7 @@
       "file": "glossary.md",
       "ignore": [],
       "kept": null,
-      "line": 971,
+      "line": 977,
       "never": [
         "analytics",
         "tracking"
@@ -32417,7 +32724,7 @@
       "file": "glossary.md",
       "ignore": [],
       "kept": null,
-      "line": 939,
+      "line": 945,
       "never": [
         "mirror",
         "export"
@@ -32433,7 +32740,7 @@
       "file": "glossary.md",
       "ignore": [],
       "kept": null,
-      "line": 881,
+      "line": 887,
       "never": [
         "transcript view",
         "chat view",
@@ -32583,7 +32890,7 @@
       "file": "glossary.md",
       "ignore": [],
       "kept": null,
-      "line": 1004,
+      "line": 1010,
       "never": [],
       "note": [],
       "since": "2026-12-07",
@@ -32596,7 +32903,7 @@
       "file": "glossary.md",
       "ignore": [],
       "kept": null,
-      "line": 1017,
+      "line": 1023,
       "never": [
         "trail-ui",
         "chat UI"
@@ -32612,7 +32919,7 @@
       "file": "glossary.md",
       "ignore": [],
       "kept": null,
-      "line": 1010,
+      "line": 1016,
       "never": [],
       "note": [
         "Owner: vapor-ui is \"mostly intended for internal modularity\", and outside customization is \"a secondary goal\"."
@@ -32627,7 +32934,7 @@
       "file": "glossary.md",
       "ignore": [],
       "kept": null,
-      "line": 948,
+      "line": 954,
       "never": [],
       "note": [
         "Owner decision 2026-12-10: the spec calls this identity the \"vapor.town account\". It replaces \"Vapor ID\", which decision 1402 first used and no ruled term records.",
@@ -32660,7 +32967,7 @@
       "file": "glossary.md",
       "ignore": [],
       "kept": null,
-      "line": 844,
+      "line": 850,
       "never": [
         "view spec",
         "layout file",
@@ -32714,7 +33021,7 @@
       "file": "glossary.md",
       "ignore": [],
       "kept": null,
-      "line": 828,
+      "line": 834,
       "never": [
         "panel",
         "card",

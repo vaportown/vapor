@@ -920,6 +920,26 @@
       ],
       "review": "Compare the guide and command with the pin limit, offsets, literal text, direct links, and historical filters. Follow an empty page in pin order. Check the same match on the first ranked page and follow its continuation to an empty page. Run the in-memory replay. Check a tie, a stronger match in a later position, the wire spelling, the exact revision, witness count, and denial for a different purpose, a protected source, an expired disclosure, or a revoked grant. Keep private results out of the guide index."
     },
+    "field.portable-app": {
+      "maxAgeDays": 365,
+      "statement": "The client verifies a signed app before showing samples. Applying it to a search requires the reviewed digest and reuse permission. The client formats one authorized page of exact Field revisions.",
+      "sources": [
+        {"path": "crates/vapor-store/src/portable_app.rs", "range": {"start": "fn supported(app: &AppDefinition) -> bool {", "end": "Ok(VerifiedApp(release))"}},
+        {"path": "crates/vapor/src/field_cli.rs", "range": {"start": "fn read_app(path: &str) -> Result<VerifiedApp, String> {", "end": "check_binding(&app, digest)?;"}},
+        {"path": "crates/vapor/src/field_cli.rs", "line": "print!(\"{}\", portable::render(&app, &query, &bytes)?);"},
+        {"path": "crates/vapor/src/field_cli/portable.rs", "range": {"start": "impl<'a> From<&'a MemoryEntry> for Item<'a> {", "end": "#[cfg(test)]"}}
+      ],
+      "targets": [
+        {"path": "crates/vapor/src/guide.md", "quote": "Use `vapor field app inspect FILE`"},
+        {"path": "docs/field-memory.md", "quote": "Preview a signed app file"},
+        {"path": "docs/field-memory.md", "quote": "vapor field app "},
+        {"path": "docs/field-memory.md", "quote": "Compare the key with the one the publisher gave you"},
+        {"path": "docs/field-memory.md", "quote": "--stdin --app reading-list.vapor-app.json"},
+        {"path": "docs/field-memory.md", "quote": "The title identifies the revision"},
+        {"path": "docs/field-memory.md", "quote": "The client formats one page in memory"}
+      ],
+      "review": "Inspect the signed example. Change the digest and a signed field separately. Check the displayed values and pagination on a synthetic authorized page and refuse a page from another project."
+    },
     "pool.ranking": {
       "maxAgeDays": 365,
       "statement": "Direct commands start with the named provider. By default, vapord prefers a healthy harness in use over an untouched one at the same priority. At 90% usage in the 5-hour window, the used harness drops behind its untouched peer.",

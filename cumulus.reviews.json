@@ -41,6 +41,12 @@
     "evidence": "Reviewed grant_field_memory and the conditional write counter. The validator refuses max_writes above 32. A write consumes a place only while used is below the grant limit, so zero grants no writes. The isolated Field pass test exercised the read-only grant and the limit without using a personal store. Checked the example JSON with zero writes, one explicit run, two readable revisions, and a disclosure covering both records. Neither write permission is enabled.",
     "fingerprint": "aa9fa806ef006d2f5b756a07ad23fedc7930ecf1f2701c2285076552035f1a05"
   },
+  "field.portable-app": {
+    "assessment": "supported",
+    "date": "2026-12-13",
+    "evidence": "On c38f5c6c with field_cli/portable.rs and the v1 fixture, all 15 Field CLI tests passed. Two in-memory stores rendered different notes at the same revision and hid protected evidence under both versions. The tests reject another project and a file without reuse permission and preserve continuation offsets. The CLI inspected two browser exports, matched both SHA-256 digests and publisher keys, and refused an altered label and incorrect digest. The replay and both document edits passed with Cumulus 0.7.1.",
+    "fingerprint": "c260476ac5f12911e44988a5f4f2234c0fd6003f61f66223667b5820949c0680"
+  },
   "field.replay": {
     "assessment": "supported",
     "date": "2026-12-13",
@@ -50,8 +56,8 @@
   "field.search": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "The in-memory example followed an empty pin page to the exact claim and its witness. Relevance returned that pair first and an empty tail. A stronger hit led, and ties kept pin order. A missing grant, a different purpose, a protected source, a later revision, expiry, and revocation yielded no usable match. Neither private marker entered the guide index. Compared the sixteen-pin limit, two-position offsets, literal text, direct links, order names, and time filters with the guide. All 622 edit cases passed, including both delivery deadline checks.",
-    "fingerprint": "7732c2d5b0a4efacff61f444edf463dd54f107b91a7d6d7df379532ae0f13027"
+    "evidence": "On c38f5c6c with the app flags in field_cli.rs, the field_evidence tests passed the 16-pin bound and two-position pages. The field_memory tests passed direct links and read restrictions. The cumulus_field example ranked a later match first, kept ties in pin order, followed both empty-page cases, counted one witness, and denied wrong purpose, protected sources, expiry, and revocation. The host reuses the authorized search before any rendering.",
+    "fingerprint": "884b683c022ea5dc2c1d75fbdfef55303782dc790a746e9c8621fa772faba674"
   },
   "forum.navigation": {
     "assessment": "supported",

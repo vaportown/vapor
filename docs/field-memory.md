@@ -173,3 +173,24 @@ Add `"order": "relevance"` and a nonempty `text` to rank matching evidence acros
 Ranked pages return up to two records. Each request checks at most sixteen exact pins and their current source grants, lineage, protected text, and expiry. Only those admitted records can affect the order. Continue using the supplied offset with the same query. Each page is a fresh read, so withdrawals between requests can move a record into an earlier page. Restart at offset zero for an updated first page. The continuation depends only on the number of supplied pins and can lead to an empty page.
 
 For a sample of many lookups, see [how to grade retrievals](field-retrieval-grades.md).
+
+## View selected revisions with an app
+
+Preview a signed app file with sample records. Find the publisher key and SHA-256 digest above the sample.
+
+```sh
+vapor field app inspect reading-list.vapor-app.json
+```
+
+Compare the key with the one the publisher gave you. Check the fields, grouping, and reuse terms. For a reusable app, set `DIGEST` to the digest you reviewed. From your local client, give the search its own project and exact revisions.
+
+```sh
+vapor field memory search \
+  --stdin --app reading-list.vapor-app.json --digest "$DIGEST" <<'JSON'
+{"project":"release-guide","pins":["observation/linux-check#r1","claim/first-exercise#r1"]}
+JSON
+```
+
+The title identifies the revision. A note shows observation text or the claim statement. The tag identifies the record type. The author is the recorded actor. The date comes from the reported time in UTC. Grouping shows the group field even when you hide it on individual rows. Field supplies no links to this view.
+
+The client formats one page in memory. The file supplies no search inputs and receives no credentials. A different release needs its own review and digest. To return to JSON, omit both app options.

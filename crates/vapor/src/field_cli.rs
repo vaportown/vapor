@@ -6,10 +6,12 @@ use serde::Deserialize;
 use std::io::Read;
 mod evidence;
 mod feedback;
+mod portable;
 use vapor_proto::field_evidence::{EvidenceSearch, MemoryAction, matches_read};
 use vapor_proto::field_memory::{
     MemoryEntry, MemoryRead, MemoryWrite, MemoryWriteResult, exact_reference,
 };
+use vapor_store::portable_app::{VerifiedApp, verify_release};
 
 const INVALID_REPLY: &str = "Invalid Field response";
 
@@ -107,13 +109,62 @@ impl MemoryRequest {
 
 mod selection;
 
+fn read_app(path: &str) -> Result<VerifiedApp, String> {
+    let size = "Choose a signed app file of at most 8192 bytes";
+    let data = crate::media::read_bounded_file(
+        std::path::Path::new(path),
+        vapor_proto::portable_app::MAX_APP_BYTES,
+        size,
+        size,
+    )?;
+    verify_release(&data).map_err(String::from)
+}
+
+// spec[impl app.install.binding]
+// One invocation binds one reviewed file to an independent search from stdin.
+// The app cannot supply pins, a project, credentials, or a destination.
+fn check_binding(app: &VerifiedApp, digest: &str) -> Result<(), &'static str> {
+    if !app.release().reusable {
+        return Err("The publisher allows inspection only");
+    }
+    if app.release().digest != digest {
+        return Err("The app differs from the reviewed digest. Inspect the file again");
+    }
+    Ok(())
+}
+
 pub(crate) async fn run(args: &[String]) -> Result<i32, String> {
+    if let [kind, op, file] = args
+        && kind == "app"
+        && op == "inspect"
+    {
+        print!("{}", portable::inspect(&read_app(file)?));
+        return Ok(0);
+    }
     if args.first().is_some_and(|kind| kind == "fuel-marks") {
         return crate::field_fuel_cli::run(&args[1..]).await;
     }
-    let usage = "usage: vapor field {quotes (prepare|save|search|forget) | fuel-marks (prepare|save|status|search|forget) | memory (grant|revoke|write|read) | selection (prepare|confirm|status|cancel)} --stdin\n       vapor field memory search --stdin [--markdown]\n       vapor field feedback (enroll|coverage|export|offer|grade) --stdin";
+    let usage = "usage: vapor field {quotes (prepare|save|search|forget) | fuel-marks (prepare|save|status|search|forget) | memory (grant|revoke|write|read) | selection (prepare|confirm|status|cancel)} --stdin\n       vapor field app inspect FILE\n       vapor field memory search --stdin [--markdown | --app FILE --digest SHA256]\n       vapor field feedback (enroll|coverage|export|offer|grade) --stdin";
     let markdown = matches!(args,[kind,op,flag,format] if kind=="memory" && op=="search" && flag=="--stdin" && format=="--markdown");
-    let args = if markdown { &args[..3] } else { args };
+    let app = if let [kind, op, flag, format, file, digest_flag, digest] = args
+        && kind == "memory"
+        && op == "search"
+        && flag == "--stdin"
+        && format == "--app"
+        && digest_flag == "--digest"
+    {
+        crate::client::require_person_context("Using a Field app")?;
+        let app = read_app(file)?;
+        check_binding(&app, digest)?;
+        Some(app)
+    } else {
+        None
+    };
+    let args = if markdown || app.is_some() {
+        &args[..3]
+    } else {
+        args
+    };
     let [kind, op, input] = args else {
         return Err(usage.into());
     };
@@ -181,7 +232,12 @@ pub(crate) async fn run(args: &[String]) -> Result<i32, String> {
         let (resource, value) = memory.as_ref().ok_or(usage)?.pass_request(value)?;
         crate::mission_checkpoint::field(resource, value).await?
     };
-    if let Some(memory) = memory {
+    if let Some(app) = app {
+        let Some(MemoryRequest::Search(query)) = memory else {
+            return Err(usage.into());
+        };
+        print!("{}", portable::render(&app, &query, &bytes)?);
+    } else if let Some(memory) = memory {
         println!("{}", memory.checked_reply(&bytes, markdown)?);
     } else {
         let answer: serde_json::Value = serde_json::from_slice(&bytes)
@@ -195,6 +251,25 @@ pub(crate) async fn run(args: &[String]) -> Result<i32, String> {
 mod tests {
     use super::*;
     use serde_json::{Value, json};
+
+    pub(super) fn sample_app(key: &str) -> VerifiedApp {
+        let fixtures: Value = serde_json::from_str(include_str!(
+            "../../vapor-proto/fixtures/portable-app-v1.json"
+        ))
+        .unwrap();
+        let file: vapor_proto::portable_app::AppRelease =
+            serde_json::from_value(fixtures[key].clone()).unwrap();
+        verify_release(&serde_json::to_vec(&file).unwrap()).unwrap()
+    }
+
+    // spec[verify app.install.binding]
+    #[test]
+    fn app_requires_the_reviewed_digest_for_this_search() {
+        let app = sample_app("release");
+        assert!(check_binding(&app, &app.release().digest).is_ok());
+        assert!(check_binding(&app, "").is_err());
+        assert!(check_binding(&sample_app("update"), &app.release().digest).is_err());
+    }
 
     fn check(op: &str, req: &Value, reply: &Value) -> Result<String, &'static str> {
         MemoryRequest::parse(op, &serde_json::to_vec(req).unwrap())?

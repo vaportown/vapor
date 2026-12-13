@@ -29,6 +29,7 @@ pub mod mission_shadow;
 pub mod missions;
 pub mod notifications;
 mod offers;
+pub mod portable_app;
 mod registry_store;
 pub mod replication;
 pub mod shepherd;
