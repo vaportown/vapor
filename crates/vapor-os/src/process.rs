@@ -1118,6 +1118,7 @@ mod tests {
         }
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
+            use std::io::Read;
             use std::process::Stdio;
 
             let path =
@@ -1131,11 +1132,22 @@ mod tests {
             let canonical = path.canonicalize().unwrap_or_else(|_| path.clone());
             // Sibling tests start and reap helpers. Losing one during a scan of
             // the test runner's tree correctly yields no ownership evidence.
-            // Keep this writer alive on its input pipe until both probes finish.
-            let mut writer = Command::new("/bin/cat")
+            // The loader can also close a descriptor during a scan. Wait for a
+            // builtin to signal readiness on stdout, then keep the file open
+            // on stderr until wait closes the input pipe after both probes.
+            let mut writer = Command::new("/bin/sh")
+                .env_clear()
+                .args(["-c", "printf .; read line || :"])
                 .stdin(Stdio::piped())
-                .stdout(file)
+                .stdout(Stdio::piped())
+                .stderr(file)
                 .spawn()
+                .unwrap();
+            writer
+                .stdout
+                .as_mut()
+                .unwrap()
+                .read_exact(&mut [0])
                 .unwrap();
             let listed = tree_writable_files(writer.id());
             let direct = writable_files(writer.id());

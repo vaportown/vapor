@@ -170,8 +170,8 @@
   "release.archive": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "Run 49145990114 at 5f7ba5d0 supplied four runtime sizes and four native totals. The revised budgets match every table entry. Both archive modes call runtime-sizes.py before the optional smoke tests. All four synthetic archives passed exactly at the three limits, including the separate 6 MiB Trail limit. Each of twelve isolated one-byte overruns and two incorrect hard-link layouts failed.",
-    "fingerprint": "f5b575ea2a995773d1b8f8fcb64988162b26068e9505400db0a6fbb9d552c39d"
+    "evidence": "The Linux ARM64 archive in run 49167348353 measured 15,499,352 runtime bytes and 22,280,752 total native bytes. The old limit refused both this build and the separate branch from run 49167505191. The repository tool changed the runtime cap alone. The Rust table test failed on the old guide and passed on all four corrected rows. Both archive modes call the size check. Four synthetic layouts passed at all three limits, twelve one-byte overruns and two incorrect hard links failed.",
+    "fingerprint": "48b05a61da242afaff4f0c423ee238821a8ad2ab9f8adb7a4ef561bcdac85e46"
   },
   "release.shares": {
     "assessment": "supported",
@@ -248,8 +248,8 @@
   "telemetry.consent": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "On 68f2496 with the revised notice, cargo test covered Linux config paths, inherited overrides, and the LaunchAgent settings. In temporary homes, the signed 0.7.27 CLI showed the pending notice on a tracked command only with terminals on stdin and stderr. Both that CLI and the local build marked explicit enable only with terminal stderr. Both rotated the ID on reset and left malformed consent intact until reset --force.",
-    "fingerprint": "4601839c3f7aa1ff3c169b9384ee6e9184a56e743005322e3f1c7497c182427d"
+    "evidence": "At f7da852 the consent tests caught both a missing ID rotation and a new file marked as shown. In temporary homes the signed CLI 0.7.27 showed the notice once on success, usage error, and command failure only with terminals on stdin and stderr. Explicit enable marked it with terminal stderr. Normal reset changed the ID. Malformed consent survived until reset --force. Linux config path and LaunchAgent override tests passed.",
+    "fingerprint": "edeb1d87c790a75d89c15f80b4f6b5c98610fc3f7b11205aacedda210ffab136"
   },
   "telemetry.delivery": {
     "assessment": "supported",
@@ -260,14 +260,14 @@
   "telemetry.events": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "On 68f2496 with the revised notice, cargo test passed 55 vapor-telemetry tests and three CLI telemetry tests. Two synthetic crashes kept a relative source path or file name and line 37, without the absolute prefix. The scrubber capped messages at 1,024 bytes. An offline replay classified 27 command forms, including passive commands and agent aliases that skip the normal completion event.",
-    "fingerprint": "1dff510dfb72f65481d70d0c4b81f511cf0f23a37c683dc13d96eee36d9dd0de"
+    "evidence": "All 55 vapor-telemetry tests passed on a copy of f7da852. Synthetic crashes kept a relative source path or file name and line 37 without the absolute prefix. Disabling the path, email, URL, or credential filter separately failed the scrubber test. Removing the 1,024-byte limit failed its test. The CLI classifier replay covered 27 command forms. Each omitted finish call reopened the event and consent reviews.",
+    "fingerprint": "0eac59e1bc39e25a16824ca59fbfacab88f24314247ef4aebfe0cd45c1d2b988"
   },
   "telemetry.identity": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "At 68f2496 the vapor-telemetry tests used temporary recorders. The queue kept the sign-out event with the prior user ID and the next event used a fresh installation ID. A stale device rejection kept the ID and queued sign-in. A matching rejection cleared the queue and rotated the ID. The revised notice names both forms of ID.",
-    "fingerprint": "d7bdcd8c5c126146ca81142188e1fd98bb5666889812b2f18c002b33f84eb194"
+    "evidence": "The f7da852 tests used temporary recorders. The queue kept the sign-out event with the prior user ID and the next event used a fresh installation ID. A stale rejection preserved the queued sign-in and ID. A matching rejection cleared the queue and rotated the ID. Sign-out and reset both call Consent::rotate. Removing its ID assignment failed the rotation test and reopened both reviews.",
+    "fingerprint": "409a10a4dd52961dcae10dab530c31e19983c29f477d6f2cbd3b50220468ff46"
   },
   "terminal.replay": {
     "assessment": "supported",

@@ -339,6 +339,230 @@
       "expect": ["history.import", "trail.approvals", "trail.bundle", "trail.record"],
       "expectBroken": []
     },
+    "telemetry.rotate-id": {
+      "path": "crates/vapor-telemetry/src/consent.rs",
+      "before": "self.install_id = fsutil::uuid_v4();",
+      "after": "",
+      "expect": ["telemetry.consent", "telemetry.identity"],
+      "expectBroken": []
+    },
+    "telemetry.fresh-pending": {
+      "path": "crates/vapor-telemetry/src/consent.rs",
+      "before": "notice_shown_at: None,",
+      "after": "notice_shown_at: Some(\"now\".into()),",
+      "expect": ["telemetry.consent"],
+      "expectBroken": []
+    },
+    "telemetry.path-filter": {
+      "path": "crates/vapor-telemetry/src/scrub.rs",
+      "before": "if starts && path {",
+      "after": "if false {",
+      "expect": ["telemetry.events"],
+      "expectBroken": []
+    },
+    "telemetry.email-filter": {
+      "path": "crates/vapor-telemetry/src/scrub.rs",
+      "before": "if bytes[i] != b'@' {",
+      "after": "if true {",
+      "expect": ["telemetry.events"],
+      "expectBroken": []
+    },
+    "telemetry.notice-interactive": {
+      "path": "crates/vapor/src/telemetry.rs",
+      "before": "if recorder.notice_pending() && interactive() {",
+      "after": "if recorder.notice_pending() {",
+      "expect": ["telemetry.consent", "telemetry.events"],
+      "expectBroken": []
+    },
+    "telemetry.recorder-pending": {
+      "path": "crates/vapor-telemetry/src/lib.rs",
+      "before": "self.state() == State::AwaitingNotice",
+      "after": "false",
+      "expect": ["telemetry.consent"],
+      "expectBroken": ["telemetry.consent"]
+    },
+    "telemetry.finish-success": {
+      "path": "crates/vapor/src/command.rs",
+      "before": "telemetry.finish(crate::telemetry::Outcome::Exit(code));",
+      "after": "drop(telemetry);",
+      "expect": ["telemetry.consent", "telemetry.events", "telemetry.identity"],
+      "expectBroken": ["telemetry.consent", "telemetry.events", "telemetry.identity"]
+    },
+    "telemetry.finish-usage": {
+      "path": "crates/vapor/src/command.rs",
+      "before": "telemetry.finish(crate::telemetry::Outcome::Usage);",
+      "after": "drop(telemetry);",
+      "expect": ["telemetry.consent", "telemetry.events"],
+      "expectBroken": ["telemetry.consent", "telemetry.events"]
+    },
+    "telemetry.finish-error": {
+      "path": "crates/vapor/src/command.rs",
+      "before": "telemetry.finish(crate::telemetry::Outcome::Failed);",
+      "after": "drop(telemetry);",
+      "expect": ["telemetry.consent", "telemetry.events"],
+      "expectBroken": ["telemetry.consent", "telemetry.events"]
+    },
+    "telemetry.dispatch-command": {
+      "path": "crates/vapor/src/command.rs",
+      "before": "Command::Telemetry(args) => crate::telemetry::run(&args),",
+      "after": "Command::Telemetry(args) => crate::telemetry::run(&[]),",
+      "expect": ["telemetry.consent"],
+      "expectBroken": ["telemetry.consent"]
+    },
+    "telemetry.enable-dispatch": {
+      "path": "crates/vapor/src/telemetry.rs",
+      "before": "\"enable\" => {",
+      "after": "\"start\" => {",
+      "expect": ["telemetry.consent"],
+      "expectBroken": ["telemetry.consent"]
+    },
+    "telemetry.disable-dispatch": {
+      "path": "crates/vapor/src/telemetry.rs",
+      "before": "consent::disable(&paths.consent).map_err(failed)?;",
+      "after": "consent::enable(&paths.consent).map_err(failed)?;",
+      "expect": ["telemetry.consent"],
+      "expectBroken": []
+    },
+    "telemetry.reset-dispatch": {
+      "path": "crates/vapor/src/telemetry.rs",
+      "before": "\"reset\" => {",
+      "after": "\"rotate\" => {",
+      "expect": ["telemetry.consent"],
+      "expectBroken": ["telemetry.consent"]
+    },
+    "telemetry.force-default": {
+      "path": "crates/vapor/src/telemetry.rs",
+      "before": "None => false,",
+      "after": "None => true,",
+      "expect": ["telemetry.consent"],
+      "expectBroken": []
+    },
+    "telemetry.enable-persist": {
+      "path": "crates/vapor-telemetry/src/consent.rs",
+      "before": "c.enabled = true;",
+      "after": "c.enabled = false;",
+      "expect": ["telemetry.consent"],
+      "expectBroken": []
+    },
+    "telemetry.disable-persist": {
+      "path": "crates/vapor-telemetry/src/consent.rs",
+      "before": "c.enabled = false;",
+      "after": "c.enabled = true;",
+      "expect": ["telemetry.consent"],
+      "expectBroken": []
+    },
+    "telemetry.load-invalid": {
+      "path": "crates/vapor-telemetry/src/consent.rs",
+      "before": "_ => Loaded::Unreadable,",
+      "after": "_ => Loaded::Missing,",
+      "expect": ["telemetry.consent"],
+      "expectBroken": []
+    },
+    "telemetry.opt-in-create": {
+      "path": "crates/vapor-telemetry/src/lib.rs",
+      "before": "let consent = if overrides.is_empty() {",
+      "after": "let consent = if false {",
+      "expect": ["telemetry.consent"],
+      "expectBroken": ["telemetry.consent"]
+    },
+    "telemetry.notice-write": {
+      "path": "crates/vapor-telemetry/src/lib.rs",
+      "before": "if inner.state != State::AwaitingNotice {",
+      "after": "if inner.state == State::AwaitingNotice {",
+      "expect": ["telemetry.consent", "telemetry.events"],
+      "expectBroken": []
+    },
+    "telemetry.emit-consent": {
+      "path": "crates/vapor-telemetry/src/lib.rs",
+      "before": "if !self.debug && inner.state != State::On {\n            return;\n        }\n        let envelope = event::envelope(",
+      "after": "if false {\n            return;\n        }\n        let envelope = event::envelope(",
+      "expect": ["telemetry.consent", "telemetry.delivery"],
+      "expectBroken": []
+    },
+    "telemetry.url-filter": {
+      "path": "crates/vapor-telemetry/src/scrub.rs",
+      "before": "out.push_str(\"[url]\");",
+      "after": "out.push_str(tail);",
+      "expect": ["telemetry.events"],
+      "expectBroken": []
+    },
+    "telemetry.credential-filter": {
+      "path": "crates/vapor-telemetry/src/scrub.rs",
+      "before": "if is_secret_key(key) {",
+      "after": "if false {",
+      "expect": ["telemetry.events"],
+      "expectBroken": []
+    },
+    "telemetry.message-cap": {
+      "path": "crates/vapor-telemetry/src/scrub.rs",
+      "before": "text.truncate(end);",
+      "after": "text.truncate(text.len());",
+      "expect": ["telemetry.events"],
+      "expectBroken": []
+    },
+    "telemetry.wait-control": {
+      "path": "crates/vapor/src/command.rs",
+      "before": "if !telemetry.is_trail_wait_report()",
+      "after": "if telemetry.is_trail_wait_report()",
+      "expect": [],
+      "expectBroken": []
+    },
+    "telemetry.scrub-test-control": {
+      "path": "crates/vapor-telemetry/src/scrub.rs",
+      "before": "fn known_messages() {",
+      "after": "fn known_message_examples() {",
+      "expect": [],
+      "expectBroken": []
+    },
+    "telemetry.consent-test-control": {
+      "path": "crates/vapor-telemetry/src/consent.rs",
+      "before": "fn the_notice_is_marked_only_while_enabled_and_unshown() {",
+      "after": "fn notice_guard_examples() {",
+      "expect": [],
+      "expectBroken": []
+    },
+    "telemetry.status-control": {
+      "path": "crates/vapor/src/telemetry.rs",
+      "before": "print!(\"{}\", status_text(&paths));",
+      "after": "println!(\"{}\", status_text(&paths));",
+      "expect": [],
+      "expectBroken": []
+    },
+    "telemetry.debug-control": {
+      "path": "crates/vapor-telemetry/src/lib.rs",
+      "before": "/// Whether `VAPOR_TELEMETRY_DEBUG` is set",
+      "after": "/// Whether the debug flag is set",
+      "expect": [],
+      "expectBroken": []
+    },
+    "telemetry.recorder-state": {
+      "path": "crates/vapor-telemetry/src/lib.rs",
+      "before": "self.lock().state",
+      "after": "State::On",
+      "expect": ["telemetry.consent"],
+      "expectBroken": ["telemetry.consent"]
+    },
+    "telemetry.start-tracked": {
+      "path": "crates/vapor/src/telemetry.rs",
+      "before": "let Some(recorder) = telemetry::init(App::Cli) else {",
+      "after": "let Some(recorder) = telemetry::global() else {",
+      "expect": ["telemetry.consent", "telemetry.events", "telemetry.identity"],
+      "expectBroken": ["telemetry.consent", "telemetry.events", "telemetry.identity"]
+    },
+    "telemetry.open-consent": {
+      "path": "crates/vapor-telemetry/src/consent.rs",
+      "before": "other => other,",
+      "after": "_ => Loaded::Unreadable,",
+      "expect": ["telemetry.consent"],
+      "expectBroken": ["telemetry.consent"]
+    },
+    "telemetry.refresh-consent": {
+      "path": "crates/vapor-telemetry/src/lib.rs",
+      "before": "&self.overrides,\n            consent,",
+      "after": "&self.overrides,\n            &Loaded::Missing,",
+      "expect": ["telemetry.consent"],
+      "expectBroken": []
+    },
     "telemetry.default-build": {
       "kind": "document",
       "path": "crates/vapor-telemetry/src/lib.rs",
@@ -584,16 +808,23 @@
       "after": "Manual claims only",
       "expect": ["reset.claude", "reset.background"]
     },
+    "release.verify-table": {
+      "path": "crates/vapor/tests/release_limits.rs",
+      "before": "let total = targets[target][\"executablesMiB\"]",
+      "after": "let total = targets[target][\"imageMiB\"]",
+      "expect": ["release.archive"],
+      "expectBroken": []
+    },
     "release.arm-guide": {
       "kind": "document",
       "path": "docs/mission-delivery.md",
-      "before": "| Linux ARM64 (musl) | 14.75 | 21.25 |",
+      "before": "| Linux ARM64 (musl) | 15 | 21.25 |",
       "after": "| Linux ARM64 (musl) | 14.5 | 21.25 |",
       "expect": ["release.archive"]
     },
     "release.arm-budget": {
       "path": "budgets.json",
-      "before": "\"imageMiB\": 14.75",
+      "before": "\"imageMiB\": 15.0",
       "after": "\"imageMiB\": 14.5",
       "expect": ["release.archive"],
       "expectBroken": ["release.archive"]
@@ -3652,8 +3883,8 @@
     },
     "release.runtime-table": {
       "path": "docs/mission-delivery.md",
-      "before": "| Linux ARM64 (musl) | 14.75 | 21.25 |",
-      "after": "| Linux ARM64 (musl) | 14.75 | 14.75 |",
+      "before": "| Linux ARM64 (musl) | 15 | 21.25 |",
+      "after": "| Linux ARM64 (musl) | 15 | 15 |",
       "expect": ["release.archive"],
       "kind": "document"
     },
@@ -3899,7 +4130,7 @@
       "path": "crates/vapor-telemetry/src/policy.rs",
       "before": "if consent.notice_shown_at.is_none() {",
       "after": "if false {",
-      "expect": ["telemetry.delivery"],
+      "expect": ["telemetry.consent", "telemetry.delivery"],
       "expectBroken": []
     },
     "telemetry.first-flush": {

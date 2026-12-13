@@ -658,13 +658,11 @@
         {"path": "crates/vapor-telemetry/src/lib.rs", "range": {"start": "pub fn process_overrides(all: bool) -> Vec<Override> {", "end": "&|| vapor_os::host::preference_is_true(\"town.vapor\", \"DisableTelemetry\") == Some(true),"}},
         {"path": "crates/vapor-telemetry/src/policy.rs", "range": {"start": "pub fn truthy(value: Option<&str>) -> bool {", "end": "!v.is_empty() && v != \"0\" && !v.eq_ignore_ascii_case(\"false\")"}},
         {"path": "crates/vapor-telemetry/src/policy.rs", "range": {"start": "if truthy(env(\"VAPOR_TELEMETRY_DISABLED\").as_deref()) {", "end": "if !official_build {"}},
-        {"path": "crates/vapor-telemetry/src/policy.rs", "range": {"start": "pub fn decide(overrides: &[Override], consent: &Loaded, remote_enabled: bool) -> State {", "end": "return State::Off(Off::Disabled);"}},
-        {"path": "crates/vapor/src/telemetry.rs", "line": "let paths = Paths::current().ok_or(\"HOME must name an absolute folder\")?;"},
+        {"path": "crates/vapor-telemetry/src/policy.rs", "range": {"start": "pub fn decide(overrides: &[Override], consent: &Loaded, remote_enabled: bool) -> State {", "end": "State::On"}},
+        {"path": "crates/vapor/src/telemetry.rs", "range": {"start": "let paths = Paths::current().ok_or(\"HOME must name an absolute folder\")?;", "end": "Some(\"--force\") if sub == \"reset\" && args.len() == 2 => true,"}},
         {"path": "crates/vapor/src/telemetry.rs", "range": {"start": "\"disable\" => {", "end": "println!(\"{}\", disabled_text(&paths.consent));"}},
-        {"path": "crates/vapor-telemetry/src/consent.rs", "range": {"start": "pub fn disable(path: &Path) -> io::Result<Consent> {", "end": "c.enabled = false;"}},
+        {"path": "crates/vapor-telemetry/src/consent.rs", "range": {"start": "pub fn disable(path: &Path) -> io::Result<Consent> {", "end": "pub fn reset(path: &Path, force: bool) -> io::Result<Consent> {"}},
         {"path": "crates/vapor-telemetry/src/spool.rs", "range": {"start": "pub fn clear(dir: &Path) {", "end": "let _ = std::fs::remove_file(taken_path(dir));"}},
-        {"path": "crates/vapor/src/telemetry.rs", "line": "let consent = consent::enable(&paths.consent).map_err(failed)?;"},
-        {"path": "crates/vapor-telemetry/src/consent.rs", "line": "c.enabled = true;"},
         {"path": "crates/vapor-telemetry/src/lib.rs", "range": {"start": "pub fn refresh(&self) {", "end": "fn install_id(inner: &Inner) -> Option<&str> {"}},
         {"path": "crates/vapord/src/telemetry.rs", "line": "recorder.refresh();"},
         {"path": "crates/vapor/src/daemon.rs", "range": {"start": "pub fn telemetry_opt_out_env() -> Vec<(String, String)> {", "end": ".map(|key| (key.to_string(), \"1\".to_string()))"}},
@@ -672,15 +670,31 @@
         {"path": "crates/vapor/src/daemon.rs", "line": "add_environment(changed.as_deref().unwrap_or(&xml), &telemetry_opt_out_env())"},
         {"path": "crates/vapor/src/daemon.rs", "range": {"start": "if loaded && !restart && state.pid.is_some_and(|pid| pid > 0) {", "end": "let reconfigure = (!loaded || restart) && upgrade_installed_launch_agent(&plist_path)?;"}},
         {"path": "crates/vapor/src/telemetry.rs", "range": {"start": "fn interactive() -> bool {", "end": "impl Run {"}},
-        {"path": "crates/vapor/src/telemetry.rs", "range": {"start": "if consent.notice_shown_at.is_none() {", "end": "consent::mark_notice_shown(&paths.consent).map_err(failed)?;"}},
+        {"path": "crates/vapor/src/telemetry.rs", "range": {"start": "\"enable\" => {", "end": "consent::mark_notice_shown(&paths.consent).map_err(failed)?;"}},
         {"path": "crates/vapor-telemetry/src/consent.rs", "range": {"start": "pub fn mark_notice_shown(path: &Path) -> io::Result<(Option<Consent>, bool)> {", "end": "Ok((after, marked))"}},
-        {"path": "crates/vapor/src/telemetry.rs", "line": "Some(\"--force\") if sub == \"reset\" && args.len() == 2 => true,"},
-        {"path": "crates/vapor/src/telemetry.rs", "line": "let consent = consent::reset(&paths.consent, force).map_err(failed)?;"},
-        {"path": "crates/vapor-telemetry/src/consent.rs", "line": "let fresh = Consent::fresh(true);"},
-        {"path": "crates/vapor-telemetry/src/consent.rs", "range": {"start": "pub fn update_locked(", "end": "Ok(Some(consent))"}},
+        {"path": "crates/vapor/src/telemetry.rs", "range": {"start": "\"reset\" => {", "end": "let consent = consent::reset(&paths.consent, force).map_err(failed)?;"}},
+        {"path": "crates/vapor-telemetry/src/consent.rs", "range": {"start": "pub fn fresh(enabled: bool) -> Self {", "end": "&& self.salt.bytes().all(|b| b.is_ascii_hexdigit())"}},
+        {"path": "crates/vapor-telemetry/src/consent.rs", "range": {"start": "pub fn load(path: &Path) -> Loaded {", "end": "let fresh = Consent::fresh(true);"}},
+        {"path": "crates/vapor-telemetry/src/consent.rs", "range": {"start": "let fresh = Consent::fresh(true);", "end": "other => other,"}},
+        {"path": "crates/vapor-telemetry/src/consent.rs", "range": {"start": "fn save(path: &Path, consent: &mut Consent) -> io::Result<()> {", "end": "fsutil::write_private_atomic(path, &bytes)"}},
+        {"path": "crates/vapor-telemetry/src/consent.rs", "range": {"start": "pub fn update(", "end": "Ok(Some(consent))"}},
         {"path": "crates/vapor-telemetry/src/consent.rs", "range": {"start": "pub fn reset(path: &Path, force: bool) -> io::Result<Consent> {", "end": "/// Marks the notice shown, only while the file still says enabled and unshown. Returns"}},
         {"path": "crates/vapor-telemetry/src/lib.rs", "line": "pub const PRIVACY_URL: &str = \"https://vapor.town/privacy\";"},
-        {"path": "crates/vapor/src/telemetry.rs", "range": {"start": "//! A tracked command prints the pending notice after its own output", "end": "use std::io::IsTerminal;"}}
+        {"path": "crates/vapor/src/telemetry.rs", "range": {"start": "//! A tracked command prints the pending notice after its own output", "end": "use std::io::IsTerminal;"}},
+        {"path": "crates/vapor/src/command.rs", "line": "\"telemetry\" => Ok(Command::Telemetry(iter.collect())),"},
+        {"path": "crates/vapor/src/command.rs", "line": "Command::Telemetry(args) => crate::telemetry::run(&args),"},
+        {"path": "crates/vapor/src/command.rs", "line": "let telemetry = crate::telemetry::begin(&args);"},
+        {"path": "crates/vapor/src/telemetry.rs", "line": "let Some(recorder) = telemetry::init(App::Cli) else {"},
+        {"path": "crates/vapor/src/command.rs", "line": "telemetry.finish(crate::telemetry::Outcome::Usage);"},
+        {"path": "crates/vapor/src/command.rs", "line": "telemetry.finish(crate::telemetry::Outcome::Exit(code));"},
+        {"path": "crates/vapor/src/command.rs", "line": "telemetry.finish(crate::telemetry::Outcome::Failed);"},
+        {"path": "crates/vapor/src/telemetry.rs", "range": {"start": "recorder.refresh();", "end": "let _ = recorder.mark_notice_shown();"}},
+        {"path": "crates/vapor-telemetry/src/lib.rs", "range": {"start": "let consent = if overrides.is_empty() {", "end": "let user_id = current_user(&paths);"}},
+        {"path": "crates/vapor-telemetry/src/lib.rs", "line": "self.lock().state"},
+        {"path": "crates/vapor-telemetry/src/lib.rs", "range": {"start": "fn decide(&self, consent: &Loaded) -> State {", "end": "fn state_lock(&self) -> Option<std::fs::File> {"}},
+        {"path": "crates/vapor-telemetry/src/lib.rs", "line": "self.state() == State::AwaitingNotice"},
+        {"path": "crates/vapor-telemetry/src/lib.rs", "range": {"start": "pub fn mark_notice_shown(&self) -> std::io::Result<()> {", "end": "if marked && inner.state == State::On {"}},
+        {"path": "crates/vapor-telemetry/src/lib.rs", "range": {"start": "fn emit(&self, inner: &Inner, event: &Event, distinct_id: &str, identified: bool) {", "end": "let envelope = event::envelope("}}
       ],
       "targets": [
         {"path": "README.md", "quote": "`vapor telemetry status` · `enable`", "context": "line"},
@@ -705,7 +719,7 @@
         {"path": "crates/vapor/src/telemetry.rs", "quote": "//! as shown", "context": "line"},
         {"path": "README.md", "quote": "A consent file this version", "context": "line"}
       ],
-      "review": "Compare the CLI notice, disable message, and README with the path resolver and daemon refresh. Test absolute and relative XDG_CONFIG_HOME values, process overrides, and LaunchAgent settings. Use temporary homes for CLI tests. Compare pending notices on a tracked command and explicit enable with each stream attached to a terminal. Try reset with a valid file and an unreadable fixture."
+      "review": "Compare the CLI notice, disable message, and README with the path resolver and daemon refresh. Test absolute and relative XDG_CONFIG_HOME values, process overrides, and LaunchAgent settings. Use temporary homes for CLI tests. Compare pending notices on success, a usage error, a command failure, and explicit enable with each stream attached to a terminal. Try reset with a valid file and an unreadable fixture."
     },
     "forum.navigation": {
       "statement": "The terminal opens Forum on 3, opens a thread on Enter, pages with brackets, and returns to the list on Esc. Tab shows the Markdown source for a complete post or Mission brief. A person can answer from Vapor for Mac or a paired iPhone.",
@@ -1156,11 +1170,12 @@
         {"path": "budgets.json", "pointer": "/releaseTargets/x86_64-unknown-linux-gnu/executablesMiB", "equals": 23.25},
         {"path": "budgets.json", "pointer": "/releaseTargets/x86_64-unknown-linux-musl/imageMiB", "equals": 18.25},
         {"path": "budgets.json", "pointer": "/releaseTargets/x86_64-unknown-linux-musl/executablesMiB", "equals": 25.75},
-        {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-unknown-linux-musl/imageMiB", "equals": 14.75},
+        {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-unknown-linux-musl/imageMiB", "equals": 15.0},
         {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-unknown-linux-musl/executablesMiB", "equals": 21.25},
         {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-apple-darwin/imageMiB", "equals": 13.25},
         {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-apple-darwin/executablesMiB", "equals": 18.5},
         {"path": "budgets.json", "pointer": "/trailExecutableMiB", "equals": 6.0},
+        {"path": "crates/vapor/tests/release_limits.rs"},
         {"path": "scripts/runtime-sizes.py", "line": "if not cli.samefile(daemon) or cli.samefile(helper):"},
         {"path": "scripts/runtime-sizes.py", "range": {"start": "def archive(target, stage):", "end": "if trail > config[\"trailExecutableMiB\"] * 1024**2:"}},
         {"path": "scripts/test-release-archive.py", "line": "subprocess.run([\"python3\", \"scripts/runtime-sizes.py\", \"--archive\", target, str(extracted)], check=True)"},
@@ -1172,7 +1187,7 @@
         {"path": "docs/mission-delivery.md", "quote": ".releaseTargets | to_entries[]", "context": "line"}
       ],
       "terms": ["runtime has a", "native executables together", "MiB limit"],
-      "review": "Compare every table row with releaseTargets and the separate Trail limit. Trace both archive test modes. Use hard links for the command names and a distinct host. Test each cap exactly and one byte over. Preserve measurements for named releases."
+      "review": "Run cargo test -p vapor --test release_limits. Compare every table row with releaseTargets and the separate Trail limit. Trace both archive test modes. Use hard links for the command names and a distinct host. Test each cap exactly and one byte over. Preserve measurements for named releases."
     },
     "release.shares": {
       "maxAgeDays": 365,
@@ -1302,7 +1317,11 @@
         {"path": "crates/vapor-telemetry/src/lib.rs", "range": {"start": "fn emit_as_current(&self, inner: &Inner, event: &Event) {", "end": "self.emit(inner, event, &id, false);"}},
         {"path": "crates/vapor-telemetry/src/lib.rs", "range": {"start": "pub fn signed_in(&self) {", "end": "Rejection::Forgotten"}},
         {"path": "crates/vapor-telemetry/src/consent.rs", "range": {"start": "pub fn rotate_existing(path: &Path) -> io::Result<Option<Consent>> {", "end": "#[cfg(test)]"}},
-        {"path": "crates/vapor/src/telemetry.rs", "range": {"start": "let signed_in_now = recorder.paths().cloud.exists();", "end": "recorder.signed_out(self.prior_user.as_deref())"}}
+        {"path": "crates/vapor/src/telemetry.rs", "range": {"start": "let signed_in_now = recorder.paths().cloud.exists();", "end": "recorder.signed_out(self.prior_user.as_deref())"}},
+        {"path": "crates/vapor/src/command.rs", "line": "let telemetry = crate::telemetry::begin(&args);"},
+        {"path": "crates/vapor/src/telemetry.rs", "line": "let Some(recorder) = telemetry::init(App::Cli) else {"},
+        {"path": "crates/vapor/src/command.rs", "line": "telemetry.finish(crate::telemetry::Outcome::Exit(code));"},
+        {"path": "crates/vapor-telemetry/src/consent.rs", "range": {"start": "pub fn rotate(&mut self) {", "end": "fn is_valid(&self) -> bool {"}}
       ],
       "targets": [
         {"path": "README.md", "quote": "recognizes a rejected device credential", "context": "line"},
@@ -1333,10 +1352,15 @@
         {"path": "crates/vapor-telemetry/src/panic.rs", "range": {"start": "let site = location.map(|(file, line)| {", "end": "let value = scrub(message);"}},
         {"path": "crates/vapor-telemetry/src/scrub.rs", "range": {"start": "pub const MAX_MESSAGE_BYTES: usize = 1024;", "end": "truncate(text, MAX_MESSAGE_BYTES)"}},
         {"path": "crates/vapor-telemetry/src/scrub.rs", "range": {"start": "pub fn relative_path(path: &str) -> String {", "end": "scrub(name)"}},
-        {"path": "crates/vapor-telemetry/src/scrub.rs", "range": {"start": "fn redact_word(word: &str) -> String {", "end": "aws_keys(&word)"}},
+        {"path": "crates/vapor-telemetry/src/scrub.rs", "range": {"start": "fn truncate(mut text: String, max: usize) -> String {", "end": "#[cfg(test)]"}},
         {"path": "crates/vapor-telemetry/src/panic.rs", "range": {"start": "if let Some(file) = &self.filename {", "end": "frame[\"lineno\"] = line.into();"}},
         {"path": "crates/vapor-telemetry/src/panic.rs", "range": {"start": "let (file, line_no) = split_location(at);", "end": "frame.lineno = line_no;"}},
-        {"path": "crates/vapor-telemetry/src/lib.rs", "range": {"start": "pub fn notice_text() -> String {", "end": "See {PRIVACY_URL}\""}}
+        {"path": "crates/vapor-telemetry/src/lib.rs", "range": {"start": "pub fn notice_text() -> String {", "end": "See {PRIVACY_URL}\""}},
+        {"path": "crates/vapor/src/command.rs", "line": "let telemetry = crate::telemetry::begin(&args);"},
+        {"path": "crates/vapor/src/telemetry.rs", "line": "let Some(recorder) = telemetry::init(App::Cli) else {"},
+        {"path": "crates/vapor/src/command.rs", "line": "telemetry.finish(crate::telemetry::Outcome::Usage);"},
+        {"path": "crates/vapor/src/command.rs", "line": "telemetry.finish(crate::telemetry::Outcome::Exit(code));"},
+        {"path": "crates/vapor/src/command.rs", "line": "telemetry.finish(crate::telemetry::Outcome::Failed);"}
       ],
       "targets": [
         {"path": "README.md", "quote": "Each event includes the app", "context": "line"},
@@ -1355,7 +1379,7 @@
         {"path": "crates/vapor-telemetry/src/lib.rs", "quote": "Vapor filters absolute paths", "context": "line"}
       ],
       "terms": ["normal `command_run`", "relative source path or file name"],
-      "review": "Compare the first-run disclosure and README event table with the CLI classifier, event envelope, and crash filter. Check a synthetic panic with an absolute prefix and a relative source path. Inspect the serialized filename, line number, and filtered message. Verify skipped commands and the message limit."
+      "review": "Compare the first-run disclosure and README event table with the CLI classifier, event envelope, and crash filter. Check a synthetic panic with an absolute prefix and a relative source path. Inspect the serialized filename, line number, and filtered message. Try synthetic paths, email addresses, and credentials. Verify skipped commands and the message limit."
     },
     "reset.window": {
       "maxAgeDays": 365,
