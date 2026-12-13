@@ -314,6 +314,13 @@ pub struct ApproverStep {
     pub records: Vec<ApprovalRecord>,
 }
 
+/// Input counts across a menu, one display update, and the resulting reading.
+pub(crate) struct MenuInput {
+    pub(crate) menu_start: u64,
+    pub(crate) before_display: u64,
+    pub(crate) current: u64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Phase {
     /// Waiting for the judge.
@@ -330,9 +337,29 @@ enum Phase {
     Left(Instant, Instant),
     /// Left to the person.
     Escalated,
+    /// The request needs attention and the person has used its menu.
+    EscalatedAfterInput,
     /// A person typed while the request stood, at this instant: whatever happens next is
     /// their answer.
     PersonTook(Instant),
+}
+
+/// The caller may retry a confirmation only when the writer saw new
+/// output before attempting a write. Both states keep the first deadline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Confirmation {
+    NotOffered,
+    Offered(Instant),
+    Deferred(Instant),
+}
+
+impl Confirmation {
+    fn first_offer(self) -> Option<Instant> {
+        match self {
+            Self::NotOffered => None,
+            Self::Offered(at) | Self::Deferred(at) => Some(at),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -342,13 +369,44 @@ struct Pending {
     phase: Phase,
     /// When the request was first read.
     first_seen: Instant,
+    /// Input count before the first complete reading of this request.
+    menu_generation: Option<u64>,
     reading_since: Instant,
     acted_on: Option<ApprovalRequest>,
     last_sent: Option<Instant>,
     moves: u32,
-    /// When the keys last handed to the caller were the Enter that answers the request. It
-    /// counts as pressed only once the caller reports them written ([`Approver::key_written`]).
-    enter_handed: Option<Instant>,
+    confirmation: Confirmation,
+}
+
+/// A clipped frame or a different set of choices cannot prove that the
+/// client moved on. Only a readable, distinct action can replace the menu.
+fn shows_new_action(prior: &ApprovalRequest, shown: &ApprovalRequest) -> bool {
+    if shown.unclear.is_some() {
+        return false;
+    }
+    if prior.provider != shown.provider
+        || prior.kind != shown.kind
+        || prior.shortcut != shown.shortcut
+    {
+        return true;
+    }
+    // Either frame can wrap the same command. A shared reading is enough
+    // to withhold a second answer, never enough to reuse the verdict.
+    if prior.summary == shown.summary
+        || prior.readings.contains(&shown.summary)
+        || shown.readings.contains(&prior.summary)
+    {
+        return false;
+    }
+    // The screen reader sorts and deduplicates alternative readings.
+    // Only a disjoint set establishes that a new command arrived.
+    shown.readings.is_empty()
+        || prior.readings.is_empty()
+        || (shown.readings.is_sorted()
+            && prior
+                .readings
+                .iter()
+                .all(|text| shown.readings.binary_search(text).is_err()))
 }
 
 /// What the client's last screen showed when it exited.
@@ -430,6 +488,8 @@ pub struct Approver {
     session_id: SessionId,
     seq: u64,
     current: Option<Pending>,
+    /// An unresolved menu hidden by a blank frame.
+    cleared: Option<ApprovalRequest>,
     /// How long a judge may take before the request is left to the person.
     judge_deadline: Duration,
     /// Layer 0 deterministic fast-allow for benign workspace operations (< 1 ms).
@@ -447,6 +507,7 @@ impl Approver {
             session_id,
             seq: 0,
             current: None,
+            cleared: None,
             judge_deadline: LEFT_STANDING,
             fast_allow: false,
             oversight: OversightLevel::Fast,
@@ -490,6 +551,22 @@ impl Approver {
         self.mode
     }
 
+    fn leave_to_person(&mut self, reason: &str, now_secs: u64) -> Option<ApprovalRecord> {
+        let pending = self.current.as_mut()?;
+        if !matches!(pending.phase, Phase::Judging | Phase::Approving) {
+            return None;
+        }
+        pending.phase = Phase::Escalated;
+        pending.confirmation = Confirmation::NotOffered;
+        pending.record = settled(
+            pending.record.clone(),
+            ApprovalState::Escalated,
+            Some(reason),
+            now_secs,
+        );
+        Some(pending.record.clone())
+    }
+
     /// Whether Vapor judges requests at all. When it does, a request on screen is not
     /// reported as waiting on the person until Vapor has left it to them.
     #[must_use]
@@ -515,7 +592,7 @@ impl Approver {
     #[must_use]
     pub fn waiting_on_person(&self) -> Option<String> {
         let pending = self.current.as_ref()?;
-        (pending.phase == Phase::Escalated).then(|| {
+        matches!(pending.phase, Phase::Escalated | Phase::EscalatedAfterInput).then(|| {
             if pending.request.shortcut.is_some() {
                 "Waiting for you to approve a subagent action"
             } else {
@@ -530,25 +607,87 @@ impl Approver {
         })
     }
 
+    /// The writer can block after the last observation. Bound every key by
+    /// the request's lifetime and, after the first confirmation, its grace.
+    pub(crate) fn key_deadline(&self) -> Option<Instant> {
+        let pending = self.current.as_ref()?;
+        if pending.phase != Phase::Approving {
+            return None;
+        }
+        let end = pending.first_seen.checked_add(LEFT_STANDING)?;
+        let answer = pending
+            .confirmation
+            .first_offer()
+            .and_then(|at| at.checked_add(self.pace.answer_grace));
+        Some(answer.map_or(end, |until| end.min(until)))
+    }
+
     /// The caller wrote the keys of the last step to the client, whole. Only then does an
     /// Enter that answers the request count as pressed; keys that were withheld or failed
     /// leave the request waiting on Vapor, which reports it withdrawn if the client exits.
     pub fn key_written(&mut self, now: Instant) {
         if let Some(pending) = self.current.as_mut()
-            && pending.enter_handed.take().is_some()
+            && matches!(pending.confirmation, Confirmation::Offered(_))
             && pending.phase == Phase::Approving
         {
             pending.phase = Phase::Pressed(now);
         }
     }
 
-    /// The person can move the pointer between display and the first
-    /// observation. Neither the decision nor a late verdict owns that choice.
-    pub(crate) fn keep_selection(&mut self, now: Instant, step: &mut ApproverStep) {
+    /// A frame arrived before the writer attempted any bytes. Let the next
+    /// reading select the key again, within the original answer deadline.
+    /// An I/O error cannot establish that zero bytes reached the client.
+    pub(crate) fn key_deferred_for_output(&mut self) {
+        if let Some(pending) = self.current.as_mut()
+            && pending.phase == Phase::Approving
+            && let Confirmation::Offered(first) = pending.confirmation
+        {
+            pending.confirmation = Confirmation::Deferred(first);
+            pending.acted_on = None;
+        }
+    }
+
+    /// A completed work frame separates menus even without an empty prompt.
+    pub(crate) fn work_resumed(&mut self) {
+        self.cleared = None;
+    }
+
+    /// An input before the next frame belongs to the request being replaced.
+    pub(crate) fn input_before_display(&mut self, now: Instant, generation: u64) {
+        if let Some(pending) = self.current.as_mut()
+            && pending
+                .menu_generation
+                .is_some_and(|seen| seen != generation)
+        {
+            pending.person_took_over(now);
+        }
+    }
+
+    /// A menu can span several requests. Any interaction blocks automation
+    /// until the menu closes. Only input on this request can answer it.
+    pub(crate) fn keep_selection(
+        &mut self,
+        now: Instant,
+        now_secs: u64,
+        input: MenuInput,
+        step: &mut ApproverStep,
+    ) {
+        let Some(pending) = self.current.as_mut() else {
+            return;
+        };
+        let first = *pending.menu_generation.get_or_insert(input.before_display);
+        if input.current == first && input.current == input.menu_start {
+            return;
+        }
         step.keys = None;
         step.judge = None;
-        if let Some(pending) = self.current.as_mut() {
+        if input.current != first {
             pending.person_took_over(now);
+        } else if let Some(record) = self.leave_to_person(
+            "You used the previous menu. Choose an answer in the terminal.",
+            now_secs,
+        ) {
+            step.records.push(record);
         }
     }
 
@@ -559,9 +698,10 @@ impl Approver {
     /// show the request, cleared or scrolled at exit, is no such evidence: in that case, as
     /// in every other, it is withdrawn. It writes no key.
     pub fn client_exited(&mut self, now_secs: u64, last: LastScreen<'_>) -> Option<ApprovalRecord> {
+        self.cleared = None;
         let done = self.current.take()?;
         let moved_on = match last {
-            LastScreen::Request(shown) => !done.request.same_request(shown),
+            LastScreen::Request(shown) => shows_new_action(&done.request, shown),
             LastScreen::Prompt => true,
             LastScreen::Neither | LastScreen::Unread => false,
         };
@@ -599,6 +739,9 @@ impl Approver {
         modes: &TermModes,
     ) -> ApproverStep {
         let mut step = ApproverStep::default();
+        if at_prompt && reading.is_none() {
+            self.cleared = None;
+        }
 
         // A pressed request that left the screen is an answer once the client shows it moved
         // on, or runs on for the answer's grace; back on screen, it is pressed again.
@@ -607,7 +750,7 @@ impl Approver {
             && let Phase::Left(left_at, pressed_at) = pending.phase
         {
             match reading {
-                Some(r) if pending.request.same_request(r) => {
+                Some(r) if !shows_new_action(&pending.request, r) => {
                     pending.phase = Phase::Pressed(pressed_at);
                 }
                 Some(_) => {}
@@ -624,7 +767,10 @@ impl Approver {
         }
 
         if let Some(pending) = self.current.as_mut()
-            && matches!(pending.phase, Phase::Judging | Phase::Approving)
+            && matches!(
+                pending.phase,
+                Phase::Judging | Phase::Approving | Phase::Escalated
+            )
             && typed_since
                 .and_then(|ago| now.checked_sub(ago))
                 .is_some_and(|at| at >= pending.first_seen)
@@ -634,14 +780,22 @@ impl Approver {
 
         // The request on screen is no longer the one being handled: settle the old one.
         let same = match (&self.current, reading) {
-            (Some(p), Some(r)) => p.request.same_request(r),
+            (Some(p), Some(r)) => !shows_new_action(&p.request, r),
             (None, None) => true,
             _ => false,
         };
         if !same {
             if let Some(done) = self.current.take() {
-                // While the frame is part-way drawn a request can vanish for a moment; the
-                // caller only passes `None` for a complete frame.
+                // A complete but blank frame withdraws the record. If the menu
+                // returns, a possible write or a handoff to the person still counts.
+                if reading.is_none()
+                    && !at_prompt
+                    && (done.request.unclear.is_none() || self.cleared.is_none())
+                    && (!matches!(done.phase, Phase::Judging | Phase::Approving)
+                        || done.confirmation != Confirmation::NotOffered)
+                {
+                    self.cleared = Some(done.request);
+                }
                 step.records.push(settled(
                     done.record,
                     settled_state(done.phase),
@@ -682,9 +836,23 @@ impl Approver {
         };
         let request = reading.expect("same request implies a reading");
         if pending.request != *request {
-            // Same request, pointer moved.
-            pending.request = request.clone();
-            pending.reading_since = now;
+            // Only pointer motion preserves the reviewed choices and readings.
+            // Keep the last complete identity across a clipped frame.
+            if pending.request.same_request(request)
+                && pending.request.readings == request.readings
+                && pending.request.approve_once == request.approve_once
+            {
+                pending.request = request.clone();
+                pending.reading_since = now;
+            } else if matches!(pending.phase, Phase::Judging | Phase::Approving) {
+                if let Some(record) = self.leave_to_person(
+                    "The request or approving choice changed. Choose an answer in the terminal.",
+                    now_secs,
+                ) {
+                    step.records.push(record);
+                }
+                return step;
+            }
         }
 
         // A request Vapor stopped acting on, still on screen long after: the person who took
@@ -696,7 +864,11 @@ impl Approver {
             _ => false,
         };
         if stalled {
-            pending.phase = Phase::Escalated;
+            pending.phase = if matches!(pending.phase, Phase::PersonTook(_)) {
+                Phase::EscalatedAfterInput
+            } else {
+                Phase::Escalated
+            };
             pending.record = settled(
                 pending.record.clone(),
                 ApprovalState::Escalated,
@@ -710,7 +882,8 @@ impl Approver {
         match pending.phase {
             Phase::Approving
                 if pending
-                    .enter_handed
+                    .confirmation
+                    .first_offer()
                     .is_some_and(|at| now.duration_since(at) >= pace.answer_grace) =>
             {
                 // The Enter was handed out but never written: the screen withheld it or the
@@ -725,6 +898,9 @@ impl Approver {
                 );
                 step.records.push(pending.record.clone());
             }
+            // A write may have reached the client even if its flush failed.
+            // Pointer motion cannot authorize another key on this request.
+            Phase::Approving if matches!(pending.confirmation, Confirmation::Offered(_)) => {}
             Phase::Approving => {
                 // spec[impl approval-request.reread]
                 let settle = pace.settle.min(APPROVAL_REDRAW_SETTLE);
@@ -743,8 +919,10 @@ impl Approver {
                     }
                 }
                 // Enter counts as pressed only once the caller has written it.
-                pending.enter_handed = (key == FolderStep::Confirm).then_some(now);
-                if key != FolderStep::Confirm {
+                if key == FolderStep::Confirm {
+                    pending.confirmation =
+                        Confirmation::Offered(pending.confirmation.first_offer().unwrap_or(now));
+                } else {
                     if pending.moves >= MAX_MOVES {
                         pending.phase = Phase::Escalated;
                         pending.record = settled(
@@ -785,10 +963,25 @@ impl Approver {
         result: Result<(Verdict, ApprovalJudge), String>,
         now_secs: u64,
     ) -> Option<ApprovalRecord> {
+        self.judged_at(approval_id, result, now_secs, Instant::now())
+    }
+
+    fn judged_at(
+        &mut self,
+        approval_id: &str,
+        result: Result<(Verdict, ApprovalJudge), String>,
+        now_secs: u64,
+        now: Instant,
+    ) -> Option<ApprovalRecord> {
         let mode = self.mode;
         let pending = self.current.as_mut()?;
         if pending.record.approval_id != approval_id || pending.phase != Phase::Judging {
             return None;
+        }
+        // spec[impl approval-request.judge.unavailable]
+        // A queued verdict can arrive before the next screen observation.
+        if now.saturating_duration_since(pending.first_seen) >= self.judge_deadline {
+            return self.leave_to_person("The judge missed its deadline.", now_secs);
         }
         let mut record = pending.record.clone();
         match result {
@@ -822,7 +1015,7 @@ impl Approver {
 
     #[allow(clippy::too_many_arguments)]
     fn open(
-        &self,
+        &mut self,
         request: &ApprovalRequest,
         now: Instant,
         now_secs: u64,
@@ -875,6 +1068,12 @@ impl Approver {
                     hard_floor_with(kind, text, &floor_facts)
                 }
             });
+        // A clipped reading cannot consume a hidden menu. Wait for a full reading.
+        let held = request.unclear.is_none()
+            && self
+                .cleared
+                .take()
+                .is_some_and(|cleared| !shows_new_action(&cleared, request));
         let (phase, judge) = match (self.mode, floor) {
             _ if facts.private_mailbox => {
                 record.rationale =
@@ -883,6 +1082,11 @@ impl Approver {
             }
             (ApprovalMode::Off, _) => {
                 record.rationale = Some("Auto-approval is off.".into());
+                (Phase::Escalated, None)
+            }
+            _ if held => {
+                record.rationale =
+                    Some("The same request returned. Choose an answer in the terminal.".into());
                 (Phase::Escalated, None)
             }
             (_, _)
@@ -940,11 +1144,12 @@ impl Approver {
                 record,
                 phase,
                 first_seen: now,
+                menu_generation: None,
                 reading_since: now,
                 acted_on: None,
                 last_sent: None,
                 moves: 0,
-                enter_handed: None,
+                confirmation: Confirmation::NotOffered,
             },
             judge,
         )
@@ -954,11 +1159,15 @@ impl Approver {
 impl Pending {
     fn person_took_over(&mut self, now: Instant) {
         let why = match self.phase {
+            Phase::Escalated => {
+                self.phase = Phase::EscalatedAfterInput;
+                return;
+            }
             Phase::Judging => "You took over while Vapor was reviewing the request.",
             Phase::Approving => "You took over before Vapor submitted the approved choice.",
             _ => return,
         };
-        self.enter_handed = None;
+        self.confirmation = Confirmation::NotOffered;
         self.record.rationale = Some(why.into());
         self.phase = Phase::PersonTook(now);
     }
@@ -968,8 +1177,8 @@ impl Pending {
 const fn settled_state(phase: Phase) -> ApprovalState {
     match phase {
         Phase::Pressed(_) | Phase::Left(..) => ApprovalState::Approved,
-        Phase::Judging | Phase::Approving => ApprovalState::Withdrawn,
-        Phase::Escalated | Phase::PersonTook(_) => ApprovalState::Answered,
+        Phase::Judging | Phase::Approving | Phase::Escalated => ApprovalState::Withdrawn,
+        Phase::EscalatedAfterInput | Phase::PersonTook(_) => ApprovalState::Answered,
     }
 }
 
@@ -1318,6 +1527,317 @@ mod tests {
     }
 
     #[test]
+    fn an_enter_deferred_for_output_can_be_sent_once_on_the_same_request() {
+        // spec[verify approval-request.reread]
+        let (mut rig, r) = approved_rig();
+        assert_eq!(rig.unwritten_at(400, Some(&r), None).keys, Some(&b"\r"[..]));
+        rig.approver.key_deferred_for_output();
+        assert_eq!(rig.at(420, Some(&r), None).keys, Some(&b"\r"[..]));
+        assert!(rig.at(440, Some(&r), None).keys.is_none());
+        let done = rig.approver.client_exited(1_001, LastScreen::Prompt);
+        assert_eq!(done.unwrap().state, ApprovalState::Approved);
+    }
+
+    #[test]
+    fn a_blank_redraw_cannot_reset_an_uncertain_enter() {
+        // spec[verify approval-request.reread]
+        let (mut rig, r) = approved_rig();
+        assert!(rig.unwritten_at(400, Some(&r), None).keys.is_some());
+        assert_eq!(
+            rig.at(420, None, None).records[0].state,
+            ApprovalState::Withdrawn
+        );
+        let back = rig.at(440, Some(&r), None);
+        assert!(back.judge.is_none() && back.keys.is_none());
+        assert_eq!(back.records.last().unwrap().state, ApprovalState::Escalated);
+        rig.prompt = true;
+        rig.at(460, None, None);
+        rig.prompt = false;
+        assert!(rig.at(480, Some(&r), None).judge.is_some());
+    }
+
+    #[test]
+    fn an_empty_editor_under_a_shortcut_does_not_end_the_menu() {
+        // spec[verify approval-request.reread]
+        let mut rig = Rig::new(ApprovalMode::Auto);
+        let mut r = request("worker needs approval for command cargo test", 0);
+        r.shortcut = Some(b"\x0b");
+        rig.prompt = true;
+        let id = rig.at(0, Some(&r), None).judge.unwrap().0;
+        approve(&mut rig, &id);
+        assert_eq!(
+            rig.unwritten_at(400, Some(&r), None).keys,
+            Some(&b"\x0b"[..])
+        );
+        rig.prompt = false;
+        rig.at(420, None, None);
+        rig.prompt = true;
+        let back = rig.at(440, Some(&r), None);
+        assert!(back.judge.is_none() && back.keys.is_none());
+        assert_eq!(back.records.last().unwrap().state, ApprovalState::Escalated);
+        rig.prompt = false;
+        rig.at(460, None, None);
+        rig.approver.work_resumed();
+        assert!(rig.at(500, Some(&r), None).judge.is_some());
+    }
+
+    #[test]
+    fn a_deferred_confirmation_can_follow_a_corrected_pointer_before_expiry() {
+        // spec[verify approval-request.reread]
+        let (mut rig, r) = approved_rig();
+        let mut moved = r.clone();
+        moved.selected = 1;
+        assert_eq!(rig.unwritten_at(400, Some(&r), None).keys, Some(&b"\r"[..]));
+        rig.approver.key_deferred_for_output();
+        assert!(rig.at(420, Some(&moved), None).keys.is_none());
+        assert_eq!(rig.at(440, Some(&moved), None).keys, Some(&b"\x1b[A"[..]));
+        assert!(rig.at(460, Some(&r), None).keys.is_none());
+        assert_eq!(rig.at(480, Some(&r), None).keys, Some(&b"\r"[..]));
+        assert!(rig.at(500, Some(&r), None).keys.is_none());
+        let done = rig
+            .approver
+            .client_exited(1_001, LastScreen::Prompt)
+            .unwrap();
+        assert_eq!(done.state, ApprovalState::Approved);
+    }
+
+    #[test]
+    fn a_redraw_that_changes_the_readings_or_approve_choice_voids_the_verdict() {
+        // spec[verify approval-request.reread]
+        for during_review in [false, true] {
+            for new_reading in [true, false] {
+                let mut rig = Rig::new(ApprovalMode::Auto);
+                let mut wrapped = request("git push origin\n+feature:refs/heads/ma\nin", 0);
+                let id = rig.at(0, Some(&wrapped), None).judge.unwrap().0;
+                if !during_review {
+                    approve(&mut rig, &id);
+                }
+                if new_reading {
+                    wrapped.readings = vec!["git push origin +feature:refs/heads/main".into()];
+                } else {
+                    wrapped.approve_once = 1;
+                }
+                let changed = rig.at(420, Some(&wrapped), None);
+                assert!(changed.judge.is_none() && changed.keys.is_none());
+                if during_review {
+                    let approval = Verdict::Approve {
+                        rationale: "Tests.".into(),
+                    };
+                    assert!(
+                        rig.approver
+                            .judged(&id, Ok((approval, judge())), 1_001)
+                            .is_none()
+                    );
+                }
+                assert!(rig.at(440, Some(&wrapped), None).keys.is_none());
+                assert_eq!(
+                    changed.records.last().unwrap().state,
+                    ApprovalState::Escalated
+                );
+                assert!(rig.approver.waiting_on_person().is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn a_pointer_redraw_cannot_retry_an_enter_with_unknown_delivery() {
+        // spec[verify approval-request.reread]
+        let (mut rig, r) = approved_rig();
+        let mut moved = r.clone();
+        moved.selected = 1;
+        assert!(r.same_request(&moved));
+        assert_eq!(rig.unwritten_at(400, Some(&r), None).keys, Some(&b"\r"[..]));
+        // A failed flush might have delivered Enter. There is no deferral.
+        let steps = [(420, &moved), (440, &moved), (460, &r), (480, &r)]
+            .map(|(ms, reading)| rig.at(ms, Some(reading), None).keys);
+        assert_eq!(steps, [None; 4]);
+        let expired = rig.at(3_400, Some(&r), None);
+        assert_eq!(expired.records[0].state, ApprovalState::Escalated);
+    }
+
+    #[test]
+    fn a_pointer_redraw_cannot_restart_the_deferred_enter_deadline() {
+        // spec[verify approval-request.reread]
+        let (mut rig, r) = approved_rig();
+        let mut moved = r.clone();
+        moved.selected = 1;
+        assert_eq!(rig.unwritten_at(400, Some(&r), None).keys, Some(&b"\r"[..]));
+        rig.approver.key_deferred_for_output();
+        assert!(rig.at(420, Some(&moved), None).keys.is_none());
+        assert_eq!(rig.at(440, Some(&moved), None).keys, Some(&b"\x1b[A"[..]));
+        assert!(rig.at(3_390, Some(&r), None).keys.is_none());
+        let expired = rig.at(3_410, Some(&r), None);
+        assert_eq!(expired.keys, None);
+        assert_eq!(expired.records[0].state, ApprovalState::Escalated);
+    }
+
+    #[test]
+    fn a_deferred_approval_keeps_its_deadline_and_waits_for_the_person_on_input() {
+        // spec[verify approval-request.reread]
+        let (mut rig, r) = approved_rig();
+        for ms in [400, 500, 1_200, 3_399] {
+            assert_eq!(rig.unwritten_at(ms, Some(&r), None).keys, Some(&b"\r"[..]));
+            rig.approver.key_deferred_for_output();
+        }
+        let expired = rig.at(3_400, Some(&r), None);
+        assert!(expired.keys.is_none());
+        assert_eq!(expired.records[0].state, ApprovalState::Escalated);
+        let (mut rig, r) = approved_rig();
+        rig.unwritten_at(400, Some(&r), None);
+        rig.approver.key_deferred_for_output();
+        assert!(rig.at(420, Some(&r), Some(5)).keys.is_none());
+        assert!(rig.at(500, Some(&r), None).keys.is_none());
+    }
+
+    #[test]
+    fn a_deferred_approval_never_follows_a_different_request() {
+        // spec[verify approval-request.reread]
+        let (mut rig, r) = approved_rig();
+        rig.unwritten_at(400, Some(&r), None);
+        rig.approver.key_deferred_for_output();
+        let other = request("cargo build", 0);
+        let replaced = rig.at(420, Some(&other), None);
+        assert!(replaced.keys.is_none());
+        assert_eq!(replaced.records[0].state, ApprovalState::Withdrawn);
+        assert!(replaced.judge.is_some());
+    }
+
+    #[test]
+    fn the_judge_must_answer_before_the_exact_deadline() {
+        // spec[verify approval-request.judge.unavailable]
+        for on_time in [true, false] {
+            let mut rig = Rig::new(ApprovalMode::Auto);
+            let limit = Duration::from_secs(5);
+            rig.approver.set_judge_deadline(limit);
+            let r = request("cargo test", 0);
+            let id = rig.at(0, Some(&r), None).judge.unwrap().0;
+            let verdict = Verdict::Approve {
+                rationale: "Tests.".into(),
+            };
+            let at = rig.start + limit - Duration::from_nanos(u64::from(on_time));
+            let record = rig
+                .approver
+                .judged_at(&id, Ok((verdict, judge())), 1_005, at);
+            assert_eq!(record.is_none(), on_time);
+            assert_eq!(rig.at(5_000, Some(&r), None).keys.is_some(), on_time);
+        }
+    }
+
+    #[test]
+    fn a_verdict_after_the_deadline_cannot_win_before_the_next_frame() {
+        // spec[verify approval-request.judge.unavailable]
+        let mut rig = Rig::new(ApprovalMode::Auto);
+        rig.approver = rig.approver.with_judge_deadline(Duration::from_secs(5));
+        rig.start = Instant::now() - Duration::from_secs(10);
+        let r = request("cargo test", 0);
+        let id = rig.at(0, Some(&r), None).judge.unwrap().0;
+        assert!(rig.at(4_000, Some(&r), None).records.is_empty());
+        let verdict = Verdict::Approve {
+            rationale: "Tests.".into(),
+        };
+        let late = rig.approver.judged(&id, Ok((verdict, judge())), 1_010);
+        assert!(rig.at(10_000, Some(&r), None).keys.is_none());
+        assert_eq!(late.unwrap().state, ApprovalState::Escalated);
+        assert!(rig.approver.waiting_on_person().is_some());
+    }
+
+    fn read_claude_command(frame: &str) -> ApprovalRequest {
+        let mut screen = vapor_vt::VtScreen::new(24, 120, 0);
+        screen.feed(frame.as_bytes());
+        vapor_vt::read_approval_request(VtProvider::ClaudeCode, &screen).unwrap()
+    }
+
+    #[test]
+    fn changing_the_wrap_cannot_authorize_another_answer() {
+        // spec[verify approval-request.reread]
+        let line = format!("echo {}", "a".repeat(107));
+        let full = read_claude_command(
+            &vapor_vt::samples::CLAUDE_COMMAND_APPROVAL
+                .replace(vapor_vt::samples::APPROVAL_COMMAND, &format!("{line}xx")),
+        );
+        let wrapped = read_claude_command(&vapor_vt::samples::CLAUDE_COMMAND_APPROVAL.replace(
+            vapor_vt::samples::APPROVAL_COMMAND,
+            &format!("{line}\r\n xx"),
+        ));
+        assert_ne!(full.summary, wrapped.summary);
+        assert!(full.unclear.is_none() && wrapped.unclear.is_none());
+        assert!(wrapped.readings.contains(&full.summary));
+        let mut other_wrap = wrapped.clone();
+        other_wrap.summary = format!("{line}x\nx");
+        other_wrap.readings = vec![full.summary.clone()];
+        for (before, after) in [
+            (&full, &wrapped),
+            (&wrapped, &full),
+            (&wrapped, &other_wrap),
+        ] {
+            let mut rig = Rig::new(ApprovalMode::Auto);
+            let id = rig.at(0, Some(before), None).judge.unwrap().0;
+            approve(&mut rig, &id);
+            assert_eq!(
+                rig.unwritten_at(400, Some(before), None).keys,
+                Some(&b"\r"[..])
+            );
+            let next = rig.at(420, Some(after), None);
+            assert!(next.keys.is_none() && next.judge.is_none());
+            assert!(rig.approver.waiting_on_person().is_some());
+            let mut distinct = request("cargo bu\nild", 0);
+            distinct.readings = vec!["cargo bu ild".into(), "cargo build".into()];
+            assert!(rig.at(440, Some(&distinct), None).judge.is_some());
+        }
+    }
+
+    #[test]
+    fn a_clipped_menu_cannot_reopen_an_uncertain_answer() {
+        // spec[verify approval-request.reread]
+        let original = vapor_vt::samples::CLAUDE_COMMAND_APPROVAL;
+        let r = read_claude_command(original);
+        let clipped = read_claude_command(&original.replace(
+            " Do you want to proceed?",
+            " One-time Yes only: preview\r\n Do you want to proceed?",
+        ));
+        assert_eq!(r.summary, clipped.summary);
+        assert!(r.unclear.is_none() && clipped.unclear.is_some());
+        let mut cut = clipped.clone();
+        cut.summary = "echo vapor-".into();
+        let mut fewer = r.clone();
+        fewer.choice_count -= 1;
+        for frame in [&clipped, &cut, &fewer] {
+            for blank in [false, true] {
+                let mut rig = Rig::new(ApprovalMode::Auto);
+                let id = rig.at(0, Some(&r), None).judge.unwrap().0;
+                approve(&mut rig, &id);
+                assert_eq!(rig.unwritten_at(400, Some(&r), None).keys, Some(&b"\r"[..]));
+                if blank {
+                    rig.at(410, None, None);
+                }
+                let middle = rig.at(420, Some(frame), None);
+                assert!(middle.keys.is_none() && middle.judge.is_none());
+                if blank {
+                    rig.at(430, None, None);
+                }
+                let back = rig.at(440, Some(&r), None);
+                assert!(back.keys.is_none() && back.judge.is_none());
+                assert!(rig.approver.waiting_on_person().is_some());
+                let other = request("cargo build", 0);
+                assert!(rig.at(460, Some(&other), None).judge.is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn an_ambiguous_last_frame_does_not_prove_an_answer() {
+        // spec[verify approval-request.reread]
+        let (mut rig, r) = approved_rig();
+        assert_eq!(rig.at(400, Some(&r), None).keys, Some(&b"\r"[..]));
+        let mut clipped = r.clone();
+        clipped.unclear = Some("clipped");
+        let done = rig
+            .approver
+            .client_exited(1_001, LastScreen::Request(&clipped));
+        assert_eq!(done.unwrap().state, ApprovalState::Withdrawn);
+    }
+
+    #[test]
     fn a_request_pressed_before_the_client_moved_on_is_settled_approved_at_the_exit() {
         let (mut rig, r) = approved_rig();
         assert_eq!(rig.at(400, Some(&r), None).keys, Some(&b"\r"[..]));
@@ -1391,6 +1911,37 @@ mod tests {
         let left = rig.at(600, None, None).records;
         assert_eq!(left.len(), 1);
         assert_eq!(left[0].state, ApprovalState::Withdrawn);
+    }
+
+    #[test]
+    fn an_escalation_does_not_turn_a_failed_write_into_a_persons_answer() {
+        // spec[verify approval-request.left-needs-you]
+        for exit in [false, true] {
+            for acted in [false, true] {
+                let (mut rig, r) = approved_rig();
+                assert_eq!(rig.unwritten_at(400, Some(&r), None).keys, Some(&b"\r"[..]));
+                assert!(rig.at(3_399, Some(&r), None).records.is_empty());
+                let late = rig.at(3_400, Some(&r), None);
+                assert_eq!(late.records[0].state, ApprovalState::Escalated);
+                assert!(rig.approver.waiting_on_person().is_some());
+                let inputs = if acted { Some(10) } else { Some(4_000) };
+                let next = rig.at(3_500, Some(&r), inputs);
+                assert!(next.keys.is_none() && next.judge.is_none());
+                let done = if exit {
+                    rig.approver
+                        .client_exited(1_004, LastScreen::Prompt)
+                        .unwrap()
+                } else {
+                    rig.at(3_600, None, None).records.remove(0)
+                };
+                let expected = if acted {
+                    ApprovalState::Answered
+                } else {
+                    ApprovalState::Withdrawn
+                };
+                assert_eq!(done.state, expected, "exit={exit}, acted={acted}");
+            }
+        }
     }
 
     #[test]
@@ -1542,6 +2093,56 @@ mod tests {
     }
 
     #[test]
+    fn a_key_on_the_previous_request_does_not_answer_the_next_one() {
+        // spec[verify approval-request.left-needs-you]
+        for mode in [ApprovalMode::Off, ApprovalMode::Auto] {
+            for second_input in [false, true] {
+                let mut rig = Rig::new(mode);
+                let first = request("first", 0);
+                let second = request("second", 0);
+                // There is no prompt or work frame between these menus. One
+                // Enter arrived after the first and before the second.
+                for (ms, req, generation) in [
+                    (10, &first, 0),
+                    (100, &second, 1),
+                    (200, &second, 1),
+                    (300, &second, 1 + u64::from(second_input)),
+                ] {
+                    let now = rig.start + Duration::from_millis(ms);
+                    rig.approver.input_before_display(now, generation);
+                    let mut step = rig.unwritten_at(ms, Some(req), None);
+                    rig.approver.keep_selection(
+                        now,
+                        1_000,
+                        MenuInput {
+                            menu_start: 0,
+                            before_display: generation,
+                            current: generation,
+                        },
+                        &mut step,
+                    );
+                    if ms == 100 {
+                        assert_eq!(step.records[0].state, ApprovalState::Answered);
+                        assert_eq!(step.records.last().unwrap().state, ApprovalState::Escalated);
+                        assert!(rig.approver.waiting_on_person().is_some());
+                    }
+                    if ms >= 100 {
+                        assert!(step.keys.is_none() && step.judge.is_none());
+                    }
+                }
+                rig.prompt = true;
+                let done = rig.at(400, None, None);
+                let expected = if second_input {
+                    ApprovalState::Answered
+                } else {
+                    ApprovalState::Withdrawn
+                };
+                assert_eq!(done.records[0].state, expected, "{mode:?}, {second_input}");
+            }
+        }
+    }
+
+    #[test]
     fn menu_input_before_the_first_observation_keeps_the_selected_choice() {
         // spec[verify approval-request.reread]
         for selected in [0, 1] {
@@ -1549,8 +2150,16 @@ mod tests {
             let r = request("cargo test", 0);
             let mut first = rig.unwritten_at(50, Some(&r), Some(5));
             let id = first.judge.as_ref().unwrap().0.clone();
-            rig.approver
-                .keep_selection(rig.start + Duration::from_millis(50), &mut first);
+            rig.approver.keep_selection(
+                rig.start + Duration::from_millis(50),
+                1_000,
+                MenuInput {
+                    menu_start: 0,
+                    before_display: 0,
+                    current: 1,
+                },
+                &mut first,
+            );
             assert!(first.keys.is_none() && first.judge.is_none());
             rig.approver.judged(
                 &id,
