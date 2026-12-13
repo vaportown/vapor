@@ -38,7 +38,13 @@ const TRAIL_WAIT_REPORT: &str = "trail session-waits";
 fn passive(command: &str) -> bool {
     matches!(
         command,
-        "telemetry" | "workflow" | "host health" | TRAIL_WAIT_REPORT
+        "telemetry"
+            | "workflow"
+            | "facts"
+            | "describe"
+            | "health"
+            | "host health"
+            | TRAIL_WAIT_REPORT
     )
 }
 
@@ -156,7 +162,7 @@ const PLUGIN: &[(&str, &str)] = &[
     ("test", "plugin test"),
     ("bundle", "plugin bundle"),
 ];
-const SESSIONS: &[(&str, &str)] = &[("rename", "sessions rename"), ("resume", "sessions resume")];
+const SESSIONS: &[(&str, &str)] = &[("resume", "sessions resume")];
 const CLOUD: &[(&str, &str)] = &[
     ("status", "cloud status"),
     ("link", "cloud link"),
@@ -180,6 +186,9 @@ pub(crate) fn command_name(args: &[String]) -> &'static str {
         "-V" | "--version" | "version" => "version",
         "tui" => "tui",
         "workflow" => "workflow",
+        "describe" => "describe",
+        "facts" => "facts",
+        "health" => "health",
         "host" if second == Some("health") => "host health",
         "trail" if crate::trail::is_wait_report(&args[1..]) => TRAIL_WAIT_REPORT,
         "trail" => "trail",
@@ -213,6 +222,13 @@ pub(crate) fn command_name(args: &[String]) -> &'static str {
 }
 
 const USAGE: &str = "usage: vapor telemetry [status|enable|disable|reset [--force]]";
+
+fn disabled_text(consent: &std::path::Path) -> String {
+    format!(
+        "Telemetry is off in {consent:?}.\n\
+A running `vapord` applies the change when it next reads the same file."
+    )
+}
 
 /// `vapor telemetry status|enable|disable|reset`.
 pub(crate) fn run(args: &[String]) -> Result<i32, String> {
@@ -251,9 +267,7 @@ pub(crate) fn run(args: &[String]) -> Result<i32, String> {
         "disable" => {
             consent::disable(&paths.consent).map_err(failed)?;
             spool::clear(&paths.state_dir);
-            println!(
-                "Telemetry is off for every Vapor app on this machine. Events not yet sent were deleted."
-            );
+            println!("{}", disabled_text(&paths.consent));
             Ok(0)
         }
         "reset" => {
@@ -324,6 +338,15 @@ fn status_text(paths: &Paths) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn telemetry_scope_names_the_consent_file_in_the_disable_message() {
+        let path = std::path::Path::new("/custom/vapor/telemetry.json");
+        let text = disabled_text(path);
+        assert!(text.contains("/custom/vapor/telemetry.json"));
+        assert!(text.contains("vapord"));
+        assert!(!text.contains("every Vapor app"));
+    }
+
     fn name(args: &[&str]) -> &'static str {
         command_name(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>())
     }
@@ -349,4 +372,10 @@ mod tests {
         assert_eq!(name(&["/Users/me/some/path"]), "unknown");
         assert_eq!(name(&["--version"]), "version");
     }
+}
+
+#[test]
+fn local_health_does_not_start_analytics_even_with_unknown_arguments() {
+    let args = ["health".to_owned(), "--invalid".to_owned()];
+    assert!(passive(command_name(&args)));
 }

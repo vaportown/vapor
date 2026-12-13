@@ -2583,12 +2583,49 @@ pub(crate) async fn non_github_landing_checks(
     }
 }
 
+pub(crate) fn gitlab_merge_squash(method: vapor_proto::MergeMethod) -> bool {
+    matches!(method, vapor_proto::MergeMethod::Squash)
+}
+
+pub(crate) fn bitbucket_cloud_merge_strategy(method: vapor_proto::MergeMethod) -> &'static str {
+    match method {
+        vapor_proto::MergeMethod::Squash => "squash",
+        vapor_proto::MergeMethod::Merge => "merge_commit",
+        vapor_proto::MergeMethod::Rebase => "fast_forward",
+    }
+}
+
+pub(crate) fn forgejo_merge_do(method: vapor_proto::MergeMethod) -> &'static str {
+    match method {
+        vapor_proto::MergeMethod::Squash => "squash",
+        vapor_proto::MergeMethod::Merge => "merge",
+        vapor_proto::MergeMethod::Rebase => "rebase",
+    }
+}
+
+pub(crate) fn azure_merge_strategy(method: vapor_proto::MergeMethod) -> &'static str {
+    match method {
+        vapor_proto::MergeMethod::Squash => "squash",
+        vapor_proto::MergeMethod::Merge => "noFastForward",
+        vapor_proto::MergeMethod::Rebase => "rebase",
+    }
+}
+
+pub(crate) fn codecommit_merge_subcommand(method: vapor_proto::MergeMethod) -> &'static str {
+    match method {
+        vapor_proto::MergeMethod::Squash => "merge-pull-request-by-squash",
+        vapor_proto::MergeMethod::Merge => "merge-pull-request-by-three-way",
+        vapor_proto::MergeMethod::Rebase => "merge-pull-request-by-fast-forward",
+    }
+}
+
 pub(crate) async fn non_github_queue_merge(
     forge: ForgeKind,
     host: &str,
     repo: &str,
     pr: u64,
     sha: &str,
+    method: vapor_proto::MergeMethod,
 ) -> Result<(), (bool, String)> {
     // Err((refused, reason)): refused = true means forge explicitly rejected (no merge queued).
     match forge {
@@ -2598,7 +2635,7 @@ pub(crate) async fn non_github_queue_merge(
             let proj = encode_segment(repo);
             let headers = gitlab_headers(&eff);
             let payload = serde_json::json!({
-                "squash": true,
+                "squash": gitlab_merge_squash(method),
                 "merge_when_pipeline_succeeds": true,
                 "sha": sha,
             })
@@ -2638,7 +2675,7 @@ pub(crate) async fn non_github_queue_merge(
                 (
                     format!("/2.0/repositories/{repo}/pullrequests/{pr}/merge"),
                     serde_json::json!({
-                        "merge_strategy": "squash",
+                        "merge_strategy": bitbucket_cloud_merge_strategy(method),
                         "close_source_branch": true,
                     })
                     .to_string(),
@@ -2667,7 +2704,7 @@ pub(crate) async fn non_github_queue_merge(
             let eff = effective_host(ForgeKind::Forgejo, host);
             let headers = forgejo_headers(&eff);
             let payload = serde_json::json!({
-                "Do": "squash",
+                "Do": forgejo_merge_do(method),
                 "head_commit_id": sha,
                 "delete_branch_after_merge": true,
             })
@@ -2725,7 +2762,7 @@ pub(crate) async fn non_github_queue_merge(
             let payload = serde_json::json!({
                 "autoCompleteSetBy": { "id": creator_id },
                 "completionOptions": {
-                    "mergeStrategy": "squash",
+                    "mergeStrategy": azure_merge_strategy(method),
                     "deleteSourceBranch": true,
                 }
             })
@@ -2778,7 +2815,7 @@ pub(crate) async fn non_github_queue_merge(
             let id = pr.to_string();
             let mut args = vec![
                 "codecommit",
-                "merge-pull-request-by-squash",
+                codecommit_merge_subcommand(method),
                 "--pull-request-id",
                 &id,
                 "--repository-name",
@@ -3138,5 +3175,47 @@ mod tests {
         let dc_view = parse_bitbucket_pr_landing_view(dc_pr).unwrap();
         assert_eq!(dc_view.head_sha, "abcdef012345");
         assert!(dc_view.conflicting);
+    }
+
+    #[test]
+    fn non_github_merge_method_mappings_cover_all_three_strategies() {
+        use vapor_proto::MergeMethod;
+        assert!(gitlab_merge_squash(MergeMethod::Squash));
+        assert!(!gitlab_merge_squash(MergeMethod::Merge));
+        assert!(!gitlab_merge_squash(MergeMethod::Rebase));
+
+        assert_eq!(
+            bitbucket_cloud_merge_strategy(MergeMethod::Squash),
+            "squash"
+        );
+        assert_eq!(
+            bitbucket_cloud_merge_strategy(MergeMethod::Merge),
+            "merge_commit"
+        );
+        assert_eq!(
+            bitbucket_cloud_merge_strategy(MergeMethod::Rebase),
+            "fast_forward"
+        );
+
+        assert_eq!(forgejo_merge_do(MergeMethod::Squash), "squash");
+        assert_eq!(forgejo_merge_do(MergeMethod::Merge), "merge");
+        assert_eq!(forgejo_merge_do(MergeMethod::Rebase), "rebase");
+
+        assert_eq!(azure_merge_strategy(MergeMethod::Squash), "squash");
+        assert_eq!(azure_merge_strategy(MergeMethod::Merge), "noFastForward");
+        assert_eq!(azure_merge_strategy(MergeMethod::Rebase), "rebase");
+
+        assert_eq!(
+            codecommit_merge_subcommand(MergeMethod::Squash),
+            "merge-pull-request-by-squash"
+        );
+        assert_eq!(
+            codecommit_merge_subcommand(MergeMethod::Merge),
+            "merge-pull-request-by-three-way"
+        );
+        assert_eq!(
+            codecommit_merge_subcommand(MergeMethod::Rebase),
+            "merge-pull-request-by-fast-forward"
+        );
     }
 }

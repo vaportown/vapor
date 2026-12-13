@@ -14,6 +14,8 @@ USAGE:
         [--no-primer] [--approvals <auto|review|off>] [args...]
   vapor agy [--session <session-id>] [--no-auto-approve] [--no-auto-continue]
         [--no-primer] [--approvals <auto|review|off>] [args...]
+      Each command starts the client you named. Run `vapor harness ls` to check
+      which harnesses are ready. A running session can switch clients at a usage limit.
       By default a wrapped session answers the client's launch question about working in
       the folder it was started in, and retries a turn that died of a transient API error.
       A Claude conversation resumed on another harness is copied to it when Claude asks,
@@ -31,15 +33,20 @@ USAGE:
       --approvals auto has a judge on one of your other harnesses decide, and allows it
       once when the judge does; review asks you, with what the judge would do; off
       asks you without a judge. Set it in ~/.config/vapor/approvals.json or VAPOR_APPROVALS.
-  vapor dispatch --choice <auto|frontier|standard|light|family> [--ultra] [--prompt-stdin] [--json] [--host <host-id>] [--project <p>] [--cwd <dir>] [-- <prompt...>]
+  vapor dispatch --choice <auto|frontier|standard|light|family> [--ultra] [--prompt-stdin] [--json] [--host <host-id>] [--request-id <id> [--check-receipt]] [--project <p>] [--cwd <dir>] [-- <prompt...>]
+  vapor dispatch --provider <claude|codex|agy> --host <host-id> --request-id <id> [--check-receipt] --prompt-stdin [--json] [--project <p>] [--cwd <dir>]
   vapor dispatch [--host <host-id>] [--project <p>] [--cwd <dir>] [--provider <claude|codex|agy>] <prompt...>
   vapor guide                             Print the reference for agents in a Vapor session
   vapor field quotes (prepare|save|search|forget) --stdin   Manage personal selections on this host
+  vapor field memory (grant|revoke|write|read) --stdin   Manage access, observations, and claims
+  vapor field memory search --stdin [--markdown]         Search exact Field revisions
   vapor field selection (prepare|confirm|status|cancel) --stdin   Review a disclosure to an existing session
+  vapor field fuel-marks (prepare|save|status|search|forget) --stdin   Manage reviewed Fuel points in Field
   vapor history prompts --query-stdin     Search private prompts on this host
   vapor history import --after SECONDS    Preview local prompt history imports
   vapor history embed --next-batch        Prepare local prompts for search by meaning
   vapor history chapters --query-stdin    Read chapters for a local session
+  vapor history session-summaries --query-stdin  Read the latest chapter and turn for local sessions
   vapor routing --help                    Choose models for your work
   vapor mission --help                    Create and steer a project Mission
   vapor event ls | show | tail | types    Read what happened on this host, in order
@@ -48,9 +55,9 @@ USAGE:
   vapor notification --help               Read and answer what needs you on this host
   vapor ask <question...>                 From a session: ask the person and wait for the answer
   vapor report <title...> [--problem]     From a session: leave the person a report
-  vapor land [<number|url>] [--no-merge]  Hand a pushed pull request to vapord to watch and merge
-  vapor msg send|reply --help             Send courteous `/btw` or main-turn messages between sessions
-  vapor prs list|track|untrack|sweep      Track and babysit internal and external pull requests
+  vapor land [<number|url>] [--no-merge]  Watch checks. Use --no-merge to leave merging to you.
+  vapor msg send|reply --help             Ask a question or reply to another session on this host
+  vapor prs list|track|untrack|sweep      Follow a review or request a reminder after it merges
   vapor forum show post/<id>              Read an attributed Forum post on its host
   vapor forum start post/<id> --json-stdin  Start a session in the confirmed Forum project
   vapor trail [ARGS...]                   Run Vapor Trail on this machine
@@ -58,15 +65,14 @@ USAGE:
   vapor sessions
   vapor fuel view --help                         Review and read a host Fuel chart
   vapor workflow list                     List bundled workflows and their pinned links
+  vapor sessions approve --help                  Read or change Vapor Approve for one session
   vapor sessions view --help                     Review sources or open a saved Sessions view
-  vapor sessions rename <session-id> <title...>  Pin a name; automatic renaming leaves it alone
   vapor sessions resume [<session-id>... | <conversation-id>... | --all]
       Resume Claude sessions lost to a crash or reboot, in their own Rex panes, where they
       stopped. With no argument, list the sessions that can be resumed.
       A Claude conversation id opens a conversation started outside Vapor in its own Rex
       pane: the newest copy any Claude harness profile or ~/.claude keeps, in the folder
       its transcript last recorded. Exit any client that runs it first.
-  vapor sessions rename <session-id> --auto      Unpin: the name follows the work again
       Set VAPOR_HOST_ID to select a paired host when two hosts advertise the same session ID.
   vapor harness ls
   vapor harness add --id <id> --provider <claude|codex|agy> --label <label> [--config-dir <dir>] [--host <host>] [--email <email>] [--browser-profile <profile>]
@@ -114,6 +120,10 @@ USAGE:
   vapor rex status
   vapor search <query> [--project <name>]
   vapor index-media <PNG, JPEG or mono 16 kHz WAV file> [--project <name>]
+  vapor describe fact [--json]              List local fact kinds and their evidence
+  vapor facts [--json]                      Find setup commands on this machine
+  vapor health [--json]                     Inspect local performance and interruptions
+  vapor health development on|off           Record local measurements or clear them
   vapor host health [--json]                Sample this machine
   vapor host health record --count N [--every-ms M]
   vapor doctor [--json]

@@ -8,7 +8,7 @@ use vapor_proto::{SlotAdviceMode, ViewNode};
 const MAX_NODES: usize = 256;
 const MAX_DEPTH: usize = 24;
 const MAX_COMMANDS: usize = 2048;
-const MAX_BYTES: usize = 128 * 1024;
+pub(super) const MAX_BYTES: usize = 128 * 1024;
 
 #[derive(Default)]
 struct Shape {

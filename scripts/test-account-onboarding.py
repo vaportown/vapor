@@ -34,14 +34,19 @@ def launch_codex(binary, home, env):
             if not chunk:
                 break
             output = (output + chunk)[-30000:]
-            if b"BOUND-PTY-OK" in output:
-                break
+            # The fixture writes its marker from the native client. The
+            # manager must then reap it, release custody, and exit. Closing
+            # the terminal at the marker sends SIGHUP during that cleanup.
+        else:
+            raise RuntimeError("Synthetic terminal did not reach EOF")
         assert b"BOUND-PTY-OK" in output, repr(output[-1000:])
     finally:
         os.close(terminal)
         deadline = time.monotonic() + 4
         while time.monotonic() < deadline:
-            if os.waitpid(pid, os.WNOHANG)[0]:
+            done, status = os.waitpid(pid, os.WNOHANG)
+            if done:
+                assert os.waitstatus_to_exitcode(status) == 0, "Managed launch did not exit successfully"
                 break
             time.sleep(0.05)
         else:
@@ -89,6 +94,8 @@ def verify(bins, home, fixture):
         first = cli("pool", "import")
         assert "harness qualify codex:managed:" in first and "another machine" in first, first
         cli("pool", "qualify", "codex:managed:" + fixture["KEY"])
+        # A qualified profile can also have a live interactive session.
+        (home / "live").touch()
         second = cli("harness", "import")
         assert "Already in the pool" in second and "another machine" in second, second
         project = home / "src" / "studio"

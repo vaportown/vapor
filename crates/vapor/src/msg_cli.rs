@@ -1,24 +1,24 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-//! `vapor msg`: courteous session-to-session messaging with `/btw` side-chat and replies.
+//! `vapor msg`: session-to-session messaging with `/btw` side-chat and replies.
 
 use crate::VaporClient;
 use std::env;
 use vapor_proto::{MessageDeliveryMode, ReplySessionMessageRequest, SendSessionMessageRequest};
 
-const HELP: &str = "Send courteous messages and replies between running Vapor sessions.
+const HELP: &str = "Ask another Vapor session on this host a question or send a reply.
 
   vapor msg send <session-id> <message...> [--mode btw|main|urgent] [--expect-reply] [--from <session-id>] [--json]
   vapor msg reply <correlation-id> <message...> [--mode btw|main] [--from <session-id>] [--json]
 
-Modes:
-  btw     Side-chat message delivered via `/btw` without interrupting an active turn (default).
-  main    Main-turn instruction queued until the session reaches a quiet idle prompt.
-  urgent  Immediate alert for blocked or broken work.
+Delivery modes
+  btw     Ask via `/btw` if supported, otherwise wait for a free main prompt (default).
+  main    Wait until the foreground turn ends and the prompt is free.
+  urgent  Flag a blocker during a turn. All modes wait while a person types or reviews a prompt.
 
 When run inside a Vapor session, --from defaults to VAPOR_SESSION_ID (or VAPOR_TASK_ID).
-Pass --expect-reply to include a correlation ID so the recipient can reply back via
+Pass --expect-reply to include a correlation ID so the recipient can answer with
 `vapor msg reply <correlation-id> <answer>`.";
 
 #[derive(Debug, Clone, PartialEq, Eq)]

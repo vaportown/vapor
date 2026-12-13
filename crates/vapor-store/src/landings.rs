@@ -28,16 +28,17 @@ pub const INBOX_COALESCED: &str = "coalesced";
 /// long. The daemon records each one again when it next starts and the session asks.
 pub const INBOX_READER_KEEP_SECS: u64 = 90 * 24 * 60 * 60;
 
-const LANDING_COLUMNS: &str = "id, host, repo, pr, url, merge, phase, head_sha, merge_sha, \
-    state_json, created, updated, next_poll, cancel_requested";
+const LANDING_COLUMNS: &str = "id, host, repo, pr, url, merge, merge_method, phase, head_sha, \
+    merge_sha, state_json, created, updated, next_poll, cancel_requested";
 
-/// Adds the `cancel_requested` column to a `landings` table and the `carrier`
-/// column to a `session_inbox` table made before them.
+/// Adds the `cancel_requested` and `merge_method` columns to a `landings` table
+/// and the `carrier` column to a `session_inbox` table made before them.
 /// Another process opening the same file may add it first, between the check and
 /// this: the column is there either way.
 pub(crate) fn migrate(conn: &SqliteConn) -> Result<(), String> {
     for column in [
         "ALTER TABLE landings ADD COLUMN cancel_requested INTEGER",
+        "ALTER TABLE landings ADD COLUMN merge_method TEXT NOT NULL DEFAULT 'squash'",
         // The message whose typed line carries this one's news: set while both
         // are claimed, so settling that message settles this one.
         "ALTER TABLE session_inbox ADD COLUMN carrier TEXT",
@@ -71,8 +72,11 @@ pub struct LandingRow {
     pub repo: String,
     pub pr: u64,
     pub url: String,
-    /// Whether to queue the merge. `false` once any registration asked to only watch.
+    /// Whether to queue the merge. `false` once any registration asked to only watch,
+    /// unless a later registration explicitly upgrades it with `upgrade_merge`.
     pub merge: bool,
+    /// Wire name of the merge strategy (`squash`, `merge`, or `rebase`).
+    pub merge_method: String,
     /// The wire name of the phase.
     pub phase: String,
     pub head_sha: Option<String>,
@@ -101,6 +105,11 @@ pub struct NewLanding<'a> {
     pub pr: u64,
     pub url: &'a str,
     pub merge: bool,
+    /// Wire name of the merge strategy (`squash`, `merge`, or `rebase`).
+    pub merge_method: &'a str,
+    /// When `true` alongside `merge: true`, upgrades a running watch-only landing
+    /// to merge mode and sets its merge strategy in place.
+    pub upgrade_merge: bool,
     pub phase: &'a str,
     pub state_json: &'a str,
     /// The session record that asked, and the wrapper session it runs as.
@@ -211,14 +220,15 @@ fn landing_row(conn: &SqliteConn, row: &SqlRow) -> Result<LandingRow, String> {
         pr: row.get_u64(3),
         url: row.get_string(4),
         merge: row.get_i64(5) != 0,
-        phase: row.get_string(6),
-        head_sha: row.get_opt_string(7),
-        merge_sha: row.get_opt_string(8),
-        state_json: row.get_string(9),
-        created: row.get_u64(10),
-        updated: row.get_u64(11),
-        next_poll: opt_u64(row, 12),
-        cancel_requested: opt_u64(row, 13),
+        merge_method: row.get_string(6),
+        phase: row.get_string(7),
+        head_sha: row.get_opt_string(8),
+        merge_sha: row.get_opt_string(9),
+        state_json: row.get_string(10),
+        created: row.get_u64(11),
+        updated: row.get_u64(12),
+        next_poll: opt_u64(row, 13),
+        cancel_requested: opt_u64(row, 14),
         sessions,
     })
 }
@@ -298,11 +308,31 @@ impl VaporStore {
             let (id, created) = match running {
                 Some(row) => {
                     let id = row.get_string(0);
-                    conn.execute(
-                        "UPDATE landings SET merge = MIN(merge, ?2), updated = ?3, next_poll = ?3 \
-                         WHERE id = ?1",
-                        &[id.as_str().into(), new.merge.into(), now.into()],
-                    )?;
+                    if new.upgrade_merge && new.merge {
+                        conn.execute(
+                            "UPDATE landings SET merge = 1, merge_method = ?2, updated = ?3, \
+                             next_poll = ?3 WHERE id = ?1",
+                            &[id.as_str().into(), new.merge_method.into(), now.into()],
+                        )?;
+                    } else if !new.merge {
+                        conn.execute(
+                            "UPDATE landings SET merge = 0, updated = ?2, next_poll = ?2 \
+                             WHERE id = ?1",
+                            &[id.as_str().into(), now.into()],
+                        )?;
+                    } else {
+                        conn.execute(
+                            "UPDATE landings SET merge = MIN(merge, ?2), \
+                             merge_method = CASE WHEN ?3 != 'squash' THEN ?3 ELSE merge_method END, \
+                             updated = ?4, next_poll = ?4 WHERE id = ?1",
+                            &[
+                                id.as_str().into(),
+                                new.merge.into(),
+                                new.merge_method.into(),
+                                now.into(),
+                            ],
+                        )?;
+                    }
                     (id, false)
                 }
                 None => {
@@ -315,8 +345,9 @@ impl VaporStore {
                         conn.execute("DELETE FROM landings WHERE id = ?1", &[old.into()])?;
                     }
                     conn.execute(
-                        "INSERT INTO landings (id, host, repo, pr, url, merge, phase, state_json, \
-                         created, updated, next_poll) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9, ?9)",
+                        "INSERT INTO landings (id, host, repo, pr, url, merge, merge_method, \
+                         phase, state_json, created, updated, next_poll) \
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?10)",
                         &[
                             new.id.into(),
                             new.host.into(),
@@ -324,6 +355,7 @@ impl VaporStore {
                             new.pr.into(),
                             new.url.into(),
                             new.merge.into(),
+                            new.merge_method.into(),
                             new.phase.into(),
                             new.state_json.into(),
                             now.into(),
@@ -771,6 +803,8 @@ mod tests {
             pr,
             url: "https://github.com/o/r/pull/84",
             merge: true,
+            merge_method: "squash",
+            upgrade_merge: false,
             phase: "checking",
             state_json: "{}",
             session: Some((session, Some("wrapper-1"))),
@@ -843,6 +877,24 @@ mod tests {
         assert_eq!(sessions, ["record-2", "record-1"]);
         // That registration asked to merge: a landing that only watches stays so.
         assert!(!row.merge);
+        // An explicit `--merge` upgrade switches the running watch-only landing to merge
+        // in place and records its merge method.
+        let upgrade = NewLanding {
+            merge: true,
+            merge_method: "rebase",
+            upgrade_merge: true,
+            ..new("ignored", 84, "record-1")
+        };
+        let (row, created) = store.landing_register(&upgrade, 135).unwrap();
+        assert!(!created);
+        assert!(row.merge);
+        assert_eq!(row.merge_method, "rebase");
+        // A plain join with default squash keeps the existing non-default merge method.
+        let (row, _) = store
+            .landing_register(&new("ignored", 84, "record-2"), 138)
+            .unwrap();
+        assert!(row.merge);
+        assert_eq!(row.merge_method, "rebase");
 
         // Another pull request, and the same one on another host, are their own.
         assert!(

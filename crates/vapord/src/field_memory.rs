@@ -13,8 +13,8 @@ use axum::{
 };
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::value::RawValue;
-use vapor_proto::field_evidence::EvidenceSearch;
-use vapor_proto::field_memory::{MemoryGrant, MemoryRead, MemoryWrite};
+use vapor_proto::field_evidence::MemoryAction;
+use vapor_proto::field_memory::MemoryGrant;
 
 pub(crate) fn person_routes() -> Router<DaemonState> {
     Router::new()
@@ -57,30 +57,27 @@ struct Revoke {
 }
 
 enum Operation {
-    Grant(MemoryGrant),
     Revoke(Revoke),
-    Write(MemoryWrite),
-    Read(MemoryRead),
-    Search(EvidenceSearch),
+    Checked(CheckedOperation),
+}
+
+// Every operation that can carry person or Mission text takes the current matcher.
+enum CheckedOperation {
+    Grant(MemoryGrant),
+    Entry(MemoryAction),
 }
 
 fn decode<T: DeserializeOwned>(body: &RawValue) -> Result<T, StatusCode> {
     serde_json::from_slice(body.get().as_bytes()).map_err(|_| StatusCode::BAD_REQUEST)
 }
 
-fn entry(op: &str, body: &RawValue) -> Result<Operation, StatusCode> {
-    match op {
-        "search" => {
-            let query: EvidenceSearch = decode(body)?;
-            if !query.valid() {
-                return Err(StatusCode::BAD_REQUEST);
-            }
-            Ok(Operation::Search(query))
-        }
-        "read" => decode(body).map(Operation::Read),
-        "write" => decode(body).map(Operation::Write),
-        _ => Err(StatusCode::NOT_FOUND),
+fn entry(op: &str, body: &RawValue) -> Result<CheckedOperation, StatusCode> {
+    if !matches!(op, "search" | "read" | "write") {
+        return Err(StatusCode::NOT_FOUND);
     }
+    MemoryAction::decode(op, body.get().as_bytes())
+        .map(CheckedOperation::Entry)
+        .ok_or(StatusCode::BAD_REQUEST)
 }
 
 async fn person(
@@ -90,9 +87,9 @@ async fn person(
 ) -> Result<Response, StatusCode> {
     let Json(body) = body.map_err(|e| e.status())?;
     let op = match uri.path().rsplit('/').next().unwrap_or_default() {
-        "grant" => Operation::Grant(decode(&body)?),
+        "grant" => Operation::Checked(CheckedOperation::Grant(decode(&body)?)),
         "revoke" => Operation::Revoke(decode(&body)?),
-        other => entry(other, &body)?,
+        other => Operation::Checked(entry(other, &body)?),
     };
     execute(state, None, op).await
 }
@@ -108,7 +105,7 @@ async fn pass(
         uri.path().rsplit('/').next().unwrap_or_default(),
         &body.request,
     )?;
-    execute(state, Some((run, body.capability)), op).await
+    execute(state, Some((run, body.capability)), Operation::Checked(op)).await
 }
 
 async fn execute(
@@ -127,35 +124,37 @@ async fn execute(
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         // Revocation must remain possible when the registered-value matcher is unavailable.
         match op {
-            Operation::Grant(g) => state.with_forum_quote_check(|check| {
-                db.grant_field_memory(host, &g, DaemonState::now_secs, check)
-                    .map(applied)
-            }),
             Operation::Revoke(r) => db
                 .revoke_field_memory(host, &r.project, &r.run_id)
                 .map(applied),
-            Operation::Write(w) => state.with_forum_quote_check(|check| {
-                Ok(
-                    Json(db.write_field_memory(host, actor, &w, DaemonState::now_secs, check)?)
-                        .into_response(),
-                )
-            }),
-            Operation::Search(q) => state.with_forum_quote_check(|check| {
-                Ok(
-                    match db.search_field_memory(host, actor, &q, DaemonState::now_secs, check)? {
-                        Some(page) => Json(page).into_response(),
-                        None => StatusCode::NOT_FOUND.into_response(),
-                    },
-                )
-            }),
-            // Serialize the admitted entry while the current registered-value policy is still held.
-            Operation::Read(r) => state.with_forum_quote_check(|check| {
-                Ok(
-                    match db.read_field_memory(host, actor, &r, DaemonState::now_secs, check)? {
-                        Some(row) => Json(row).into_response(),
-                        None => StatusCode::NOT_FOUND.into_response(),
-                    },
-                )
+            Operation::Checked(op) => state.with_forum_quote_check(|check| {
+                Ok(match op {
+                    CheckedOperation::Grant(g) => {
+                        applied(db.grant_field_memory(host, &g, DaemonState::now_secs, check)?)
+                    }
+                    CheckedOperation::Entry(MemoryAction::Write(w)) => Json(
+                        db.write_field_memory(host, actor, &w, DaemonState::now_secs, check)?,
+                    )
+                    .into_response(),
+                    CheckedOperation::Entry(MemoryAction::Search(q)) => {
+                        match db.search_field_memory(
+                            host,
+                            actor,
+                            &q,
+                            DaemonState::now_secs,
+                            check,
+                        )? {
+                            Some(page) => Json(page).into_response(),
+                            None => StatusCode::NOT_FOUND.into_response(),
+                        }
+                    }
+                    CheckedOperation::Entry(MemoryAction::Read(r)) => {
+                        match db.read_field_memory(host, actor, &r, DaemonState::now_secs, check)? {
+                            Some(row) => Json(row).into_response(),
+                            None => StatusCode::NOT_FOUND.into_response(),
+                        }
+                    }
+                })
             }),
         }
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
@@ -179,6 +178,31 @@ mod tests {
     use serde_json::{Value, json};
     use tower::ServiceExt;
     use vapor_providers::mission_receipts;
+
+    // spec[ref field.memory.access] spec[ref field.memory.record]
+    #[test]
+    fn memory_actions_match_the_cli_for_person_and_pass_requests() {
+        for case in include_str!("../../vapor-proto/fixtures/field-memory-actions.txt").lines() {
+            let (op, rest) = case.split_once(' ').unwrap();
+            let (expected, body) = rest.split_once(' ').unwrap();
+            let person: &RawValue = serde_json::from_str(body).unwrap();
+            let pass: PassRequest =
+                serde_json::from_str(&format!(r#"{{"capability":"fixture","request":{body}}}"#))
+                    .unwrap();
+            for request in [person, pass.request.as_ref()] {
+                let result = entry(op, request);
+                match expected {
+                    "ok" => assert!(result.is_ok(), "{case}"),
+                    "reject" => assert_eq!(result.err(), Some(StatusCode::BAD_REQUEST), "{case}"),
+                    _ => panic!("Unknown case {case}"),
+                }
+            }
+        }
+        for op in ["grant", "revoke", "unknown"] {
+            let body: &RawValue = serde_json::from_str("{}").unwrap();
+            assert_eq!(entry(op, body).err(), Some(StatusCode::NOT_FOUND));
+        }
+    }
 
     async fn post(
         router: &Router,

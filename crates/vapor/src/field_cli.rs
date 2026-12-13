@@ -5,7 +5,7 @@ use crate::client::{DEFAULT_DAEMON_URL, VaporClient};
 use serde::Deserialize;
 use std::io::Read;
 mod evidence;
-use vapor_proto::field_evidence::{EvidenceSearch, matches_read};
+use vapor_proto::field_evidence::{EvidenceSearch, MemoryAction, matches_read};
 use vapor_proto::field_memory::{
     MemoryEntry, MemoryRead, MemoryWrite, MemoryWriteResult, exact_reference,
 };
@@ -21,35 +21,34 @@ enum MemoryRequest {
 
 impl MemoryRequest {
     fn parse(op: &str, bytes: &[u8]) -> Result<Self, &'static str> {
-        match op {
-            "search" => {
-                let search: EvidenceSearch =
-                    serde_json::from_slice(bytes).map_err(|_| "Invalid Field search")?;
-                if search.valid() {
-                    Ok(Self::Search(search))
-                } else {
-                    Err("Invalid Field search")
-                }
-            }
-            "read" => serde_json::from_slice(bytes)
-                .map(Self::Read)
-                .map_err(|_| "Invalid Field read"),
-            "write" => serde_json::from_slice(bytes)
-                .map(Self::Write)
-                .map_err(|_| "Invalid Field write"),
-            "grant" | "revoke" => Ok(Self::Management),
-            _ => Err("Invalid Field operation"),
-        }
+        let invalid = match op {
+            "search" => "Invalid Field search",
+            "read" => "Invalid Field read",
+            "write" => "Invalid Field write",
+            "grant" | "revoke" => return Ok(Self::Management),
+            _ => return Err("Invalid Field operation"),
+        };
+        Ok(match MemoryAction::decode(op, bytes).ok_or(invalid)? {
+            MemoryAction::Read(read) => Self::Read(read),
+            MemoryAction::Search(search) => Self::Search(search),
+            MemoryAction::Write(write) => Self::Write(write),
+        })
     }
 
-    fn pass_request(&self) -> Result<(&'static str, serde_json::Value), &'static str> {
+    fn pass_request(
+        &self,
+        original: serde_json::Value,
+    ) -> Result<(&'static str, serde_json::Value), &'static str> {
         match self {
-            Self::Search(q) => serde_json::to_value(q).map(|v| ("field/search", v)),
-            Self::Read(q) => serde_json::to_value(q).map(|v| ("field/read", v)),
-            Self::Write(w) => serde_json::to_value(w).map(|v| ("field/write", v)),
-            Self::Management => return Err("Only the person manages Field memory grants"),
+            Self::Search(_) => Ok(("field/search", original)),
+            Self::Read(_) => Ok(("field/read", original)),
+            // The legacy firsthand source accepts and discards extra metadata. Forward
+            // only the typed write, preserving that behavior for earlier clients.
+            Self::Write(w) => serde_json::to_value(w)
+                .map(|value| ("field/write", value))
+                .map_err(|_| "Invalid Field request"),
+            Self::Management => Err("Only the person manages Field memory grants"),
         }
-        .map_err(|_| "Invalid Field request")
     }
 
     fn checked_reply(&self, bytes: &[u8], markdown: bool) -> Result<String, &'static str> {
@@ -108,7 +107,10 @@ impl MemoryRequest {
 mod selection;
 
 pub(crate) async fn run(args: &[String]) -> Result<i32, String> {
-    let usage = "usage: vapor field {quotes (prepare|save|search|forget) | memory (grant|revoke|write|read) | selection (prepare|confirm|status|cancel)} --stdin\n       vapor field memory search --stdin [--markdown]";
+    if args.first().is_some_and(|kind| kind == "fuel-marks") {
+        return crate::field_fuel_cli::run(&args[1..]).await;
+    }
+    let usage = "usage: vapor field {quotes (prepare|save|search|forget) | fuel-marks (prepare|save|status|search|forget) | memory (grant|revoke|write|read) | selection (prepare|confirm|status|cancel)} --stdin\n       vapor field memory search --stdin [--markdown]";
     let markdown = matches!(args,[kind,op,flag,format] if kind=="memory" && op=="search" && flag=="--stdin" && format=="--markdown");
     let args = if markdown { &args[..3] } else { args };
     let [kind, op, input] = args else {
@@ -147,15 +149,18 @@ pub(crate) async fn run(args: &[String]) -> Result<i32, String> {
         .take(32 * 1024 + 1)
         .read_to_end(&mut body)
         .map_err(|_| "Cannot read the Field request")?;
-    if body.len() > 32 * 1024 || serde_json::from_slice::<serde_json::Value>(&body).is_err() {
+    if body.len() > 32 * 1024 {
         return Err("Invalid Field request".into());
     }
+    let value: serde_json::Value =
+        serde_json::from_slice(&body).map_err(|_| "Invalid Field request")?;
     let memory = if kind == "memory" {
         Some(MemoryRequest::parse(op, &body)?)
     } else {
         None
     };
     let bytes = if let Some(home) = home {
+        drop(value);
         let client = VaporClient::new(DEFAULT_DAEMON_URL, None)?;
         client
             .actor_response(
@@ -168,7 +173,8 @@ pub(crate) async fn run(args: &[String]) -> Result<i32, String> {
             )
             .await?
     } else {
-        let (resource, value) = memory.as_ref().ok_or(usage)?.pass_request()?;
+        // The typed parse above checks the original bytes, including duplicate fields.
+        let (resource, value) = memory.as_ref().ok_or(usage)?.pass_request(value)?;
         crate::mission_checkpoint::field(resource, value).await?
     };
     if let Some(memory) = memory {
@@ -189,6 +195,41 @@ mod tests {
     fn check(op: &str, req: &Value, reply: &Value) -> Result<String, &'static str> {
         MemoryRequest::parse(op, &serde_json::to_vec(req).unwrap())?
             .checked_reply(&serde_json::to_vec(reply).unwrap(), false)
+    }
+
+    // Keep the original bytes so duplicate fields reach the same parser as in the host.
+    #[test]
+    fn memory_actions_match_the_host_before_forwarding_a_pass_request() {
+        for case in include_str!("../../vapor-proto/fixtures/field-memory-actions.txt").lines() {
+            let (op, rest) = case.split_once(' ').unwrap();
+            let (expected, body) = rest.split_once(' ').unwrap();
+            let result = MemoryRequest::parse(op, body.as_bytes());
+            match expected {
+                "ok" => {
+                    let request = serde_json::from_str(body).unwrap();
+                    let (route, _) = result.unwrap().pass_request(request).unwrap();
+                    assert_eq!(route, format!("field/{op}"), "{case}");
+                }
+                "reject" => assert_eq!(
+                    result.err(),
+                    Some(format!("Invalid Field {op}").as_str()),
+                    "{case}"
+                ),
+                _ => panic!("Unknown case {case}"),
+            }
+        }
+        assert_eq!(
+            MemoryRequest::parse("unknown", b"{}").err(),
+            Some("Invalid Field operation")
+        );
+        for op in ["grant", "revoke"] {
+            let request = MemoryRequest::parse(op, b"{}").unwrap();
+            assert!(matches!(&request, MemoryRequest::Management));
+            assert_eq!(
+                request.pass_request(json!({})),
+                Err("Only the person manages Field memory grants")
+            );
+        }
     }
 
     #[test]
@@ -215,6 +256,34 @@ mod tests {
         assert_eq!(check("read", &request, &row), Err(INVALID_REPLY));
         request["reference"] = json!("observation/blue#r2");
         assert!(check("read", &request, &row).is_ok());
+    }
+
+    #[test]
+    fn pass_queries_reject_duplicate_keys_and_unselected_metadata() {
+        for request in [
+            r#"{"project":"books","project":"other","pins":["claim/p#r1"]}"#,
+            r#"{"project":"books","pins":["claim/p#r1"],"extra":"unselected"}"#,
+            r#"{"project":"books","pins":["claim/p#r1"],"links_to":{"observation":"observation/o#r1","extra":"unselected"}}"#,
+        ] {
+            assert!(MemoryRequest::parse("search", request.as_bytes()).is_err());
+        }
+        for request in [
+            r#"{"project":"books","reference":"claim/p#r1","reference":"claim/p#r2"}"#,
+            r#"{"project":"books","reference":"claim/p#r1","extra":"unselected"}"#,
+        ] {
+            assert!(MemoryRequest::parse("read", request.as_bytes()).is_err());
+        }
+    }
+
+    #[test]
+    fn a_pass_drops_unmodeled_firsthand_write_metadata_before_transmission() {
+        let input = json!({"project":"books","scope":"one","reference":"observation/read",
+            "operation_id":"one","expected_revision":0,"body":{"kind":"observation",
+            "text":"selected","source":{"kind":"firsthand","extra":"unselected"}}});
+        let memory = MemoryRequest::parse("write", &serde_json::to_vec(&input).unwrap()).unwrap();
+        let (resource, send) = memory.pass_request(input).unwrap();
+        assert_eq!(resource, "field/write");
+        assert_eq!(send["body"]["source"], json!({"kind":"firsthand"}));
     }
 
     #[test]

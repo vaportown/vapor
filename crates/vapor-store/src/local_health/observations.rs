@@ -1,0 +1,224 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+//! Local measurements accept numbers and fixed outcomes only. Identity is a
+//! separate, installation-scoped lookup key and never part of the payload.
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Default, Clone, Copy, Debug)]
+pub struct Scope<'a> {
+    pub session: Option<&'a str>,
+    pub mission: Option<&'a str>,
+    pub harness: Option<&'a str>,
+    pub model: Option<&'a str>,
+    pub client: Option<&'a str>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AccountOutcome {
+    Verified,
+    Refused,
+    Failed,
+    Unconfirmed,
+    WrongAccount,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SwitchOutcome {
+    Continued,
+    Failed,
+    Exhausted,
+    Withdrawn,
+    Unconfirmed,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewMode {
+    Auto,
+    Review,
+    Off,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewOutcome {
+    Reviewing,
+    Approved,
+    Escalated,
+    Answered,
+    Declined,
+    Withdrawn,
+    Failed,
+}
+
+/// Why a request reached the person. No command, path, explanation, or
+/// arbitrary reason leaves the approval state machine.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewCause {
+    Disabled,
+    ReviewOnly,
+    FixedRule,
+    Unreadable,
+    JudgeAsked,
+    JudgeUnavailable,
+    JudgeTimeout,
+    DeliveryFailed,
+    ClientIgnored,
+    RepeatedRequest,
+    PersonTookOver,
+}
+
+impl ReviewOutcome {
+    /// An escalation can be correct. A failed attempt stays a failure even
+    /// after someone else answers the request. An unattempted review cannot
+    /// contribute a success to the denominator.
+    pub(super) fn technical_failure(
+        self,
+        mode: ReviewMode,
+        cause: Option<ReviewCause>,
+    ) -> Option<bool> {
+        use ReviewCause::*;
+        if mode == ReviewMode::Off || self == Self::Reviewing {
+            return None;
+        }
+        if self == Self::Failed {
+            return Some(true);
+        }
+        match cause {
+            Some(JudgeUnavailable | JudgeTimeout | DeliveryFailed | ClientIgnored) => Some(true),
+            Some(JudgeAsked | ReviewOnly) => Some(false),
+            Some(Disabled | FixedRule | Unreadable | RepeatedRequest | PersonTookOver) => None,
+            None if matches!(self, Self::Approved | Self::Declined) => Some(false),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DispatchOutcome {
+    Rejected,
+    Failed,
+    Unconfirmed,
+    Attached,
+    Output,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Purpose {
+    User,
+    System,
+    Unknown,
+}
+
+/// Bounds within which a measured event occurred. The native time
+/// source may have coarser precision than the reported duration.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Interval {
+    pub lower: u64,
+    pub upper: u64,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+// Keep the tag outside the payload. Decoding up to a full observation
+// window can go directly into each variant without a generic value tree.
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum Sample {
+    AccountChange {
+        outcome: AccountOutcome,
+        elapsed_ms: u64,
+        check_ms: Option<u64>,
+        authentication_ms: Option<u64>,
+        verification_ms: Option<u64>,
+    },
+    ClientTurn {
+        first_token_at_ms: Option<Interval>,
+        first_token_ms: Option<u64>,
+        api_ms: Option<u64>,
+        output_tokens: Option<u64>,
+    },
+    Switch {
+        outcome: SwitchOutcome,
+        elapsed_ms: u64,
+        selection_ms: Option<u64>,
+        preparation_ms: Option<u64>,
+        admission_ms: Option<u64>,
+        attempts: u64,
+    },
+    Approval {
+        outcome: ReviewOutcome,
+        mode: ReviewMode,
+        reached_person: bool,
+        #[serde(default)]
+        cause: Option<ReviewCause>,
+        review_ms: Option<u64>,
+        person_ms: Option<u64>,
+    },
+    Dispatch {
+        outcome: DispatchOutcome,
+        admission_ms: Option<u64>,
+        pane_ms: Option<u64>,
+        wrapper_ms: Option<u64>,
+        received_at_ms: Option<u64>,
+        client_to_host_ms: Option<u64>,
+        first_model_output_ms: Option<Interval>,
+    },
+    Work {
+        tool_ms: u64,
+        model_ms: u64,
+        unknown_ms: u64,
+    },
+    Generation {
+        output_tokens: u64,
+        generation_ms: u64,
+    },
+    Fuel {
+        purpose: Purpose,
+        microfuel: u64,
+    },
+}
+
+impl Sample {
+    /// Only advance a request. Replayed initial events and repeated endings
+    /// must never overwrite a decision or increase the denominator.
+    pub(super) fn stage(&self) -> (&'static str, i64) {
+        match self {
+            Self::AccountChange { .. } => ("account", 1),
+            Self::ClientTurn { .. } => ("client_turn", 1),
+            Self::Switch { outcome, .. } => (
+                "switch",
+                if *outcome == SwitchOutcome::Unconfirmed {
+                    1
+                } else {
+                    2
+                },
+            ),
+            Self::Approval { outcome, .. } => (
+                "approval",
+                match outcome {
+                    ReviewOutcome::Reviewing => 1,
+                    ReviewOutcome::Escalated => 2,
+                    _ => 3,
+                },
+            ),
+            Self::Dispatch { outcome, .. } => (
+                "dispatch",
+                match outcome {
+                    DispatchOutcome::Unconfirmed => 1,
+                    DispatchOutcome::Attached => 2,
+                    _ => 3,
+                },
+            ),
+            Self::Work { .. } => ("work", 1),
+            Self::Generation { .. } => ("generation", 1),
+            Self::Fuel { .. } => ("fuel", 1),
+        }
+    }
+}

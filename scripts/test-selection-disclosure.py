@@ -123,6 +123,41 @@ def check_namespace(parent_namespace):
         raise RuntimeError("the personal CLI fixture needs loopback alone")
 
 
+def check_person_mailbox(vapor, project, environment, host_id):
+    """Use the installed CLI at its actual person endpoint in the isolated namespace."""
+    def cli(words, payload=None, extra_env=None):
+        return subprocess.run(
+            [vapor, *words], cwd=project, env=environment | (extra_env or {}),
+            input=json.dumps(payload) if payload is not None else None,
+            capture_output=True, text=True, timeout=8,
+        )
+
+    opened = cli(["ask", "Which sample?", "--choice", "First", "--choice", "Second", "--no-wait"])
+    opened.check_returncode()
+    record = json.loads(opened.stdout)
+    binding = {"host_id": host_id}
+    form = ["notification", "form"]
+    page = cli([*form, "list", "--stdin"], binding)
+    page.check_returncode()
+    assert record["id"] in [item["id"] for item in json.loads(page.stdout)["items"]]
+    answer = [*form, "answer", record["id"], "--stdin"]
+    selection = {**binding, "request_id": "3" * 32, "seen_updated": record["updated"],
+                 "action": "choose", "value": "First"}
+    denied = cli(answer, selection, {"VAPOR_SESSION_ID": "wrapped-fixture"})
+    assert denied.returncode != 0 and not denied.stdout
+    current = cli([*form, "show", record["id"], "--stdin"], binding)
+    current.check_returncode()
+    assert json.loads(current.stdout)["resolution"] is None
+    accepted = cli(answer, selection)
+    accepted.check_returncode()
+    result = json.loads(accepted.stdout)
+    assert result["state"] == "resolved" and result["resolution"]["value"] == "First"
+    for attempt in (selection, {**selection, "request_id": "4" * 32, "value": "Second"}):
+        settled = cli(answer, attempt)
+        settled.check_returncode()
+        assert json.loads(settled.stdout) == result
+
+
 def run(directory, parent_namespace):
     person_cli = parent_namespace is not None
     if person_cli:
@@ -158,7 +193,8 @@ def run(directory, parent_namespace):
             "TMPDIR": temporary,
             "TRAIL_DB": str(home / "trail.db"),
             "VAPOR_CODEX_BIN": str(fake),
-            "VAPOR_TELEMETRY": "0",
+            "VAPOR_TELEMETRY_DISABLED": "1",
+            "DO_NOT_TRACK": "1",
         }
         command = [
             daemon,
@@ -216,6 +252,8 @@ def run(directory, parent_namespace):
             assert status == 200 and "selection-disclosure-v1" in {
                 f["name"] for f in meta["features"]
             }
+            if person_cli:
+                check_person_mailbox(vapor, project, environment, meta["host"])
             scope = {"host_id": meta["host"], "project": "demo"}
             account = {
                 "id": "codex:fixture",
@@ -383,6 +421,11 @@ def main():
                 archive.extractall(folder, filter="data")
             (directory,) = Path(folder).iterdir()
             run(directory, args.person_cli)
+
+        # The workflow can run against a checkout from before session approval.
+        # Keep the archive journeys in the checkout and share its isolated namespace.
+        approval = Path(__file__).with_name("test-session-approval.py")
+        subprocess.run([sys.executable, approval, *sys.argv[1:]], check=True)
 
 
 if __name__ == "__main__":

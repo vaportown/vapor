@@ -21,6 +21,7 @@ use vapor_search::{
 pub(crate) mod chapter_reads;
 #[path = "chapter_history.rs"]
 mod chapters;
+pub(crate) use chapters::{MissionCompletion, mission_completion};
 #[path = "summary_policy.rs"]
 pub(crate) mod summary_policy;
 
@@ -29,6 +30,7 @@ pub(crate) fn routes() -> Router<DaemonState> {
         .merge(summary_policy::routes())
         .route("/v1/history/prompts", get(read))
         .route("/v1/history/chapters", get(chapters::read))
+        .route("/v1/history/session-summaries", post(chapters::summaries))
         .route("/v1/history/apply", post(apply))
         .route("/v1/history/plan", post(plan))
         .route("/v1/history/embed", post(embed_next))
@@ -468,12 +470,26 @@ mod tests {
         );
     }
 
+    // spec[verify naming.compat.features]
     #[tokio::test]
     async fn hybrid_capability_is_advertised_on_the_local_transport_only() {
         let state = DaemonState::new(RoutingPolicy::default(), None, None);
         for (router, expected) in [
             (crate::http::router(state.clone()), true),
             (crate::http::relay_router(state.clone()), false),
+            (
+                axum::Router::new()
+                    .nest(
+                        "/v2",
+                        crate::events_v2::routes(
+                            state.clone(),
+                            crate::events_v2::HostRule::Remote,
+                            None,
+                        ),
+                    )
+                    .with_state(state.clone()),
+                false,
+            ),
         ] {
             let reply = router
                 .oneshot(
@@ -494,6 +510,22 @@ mod tests {
                 expected
             );
             assert_eq!(meta.has_feature(vapor_proto::chapters::FEATURE), expected);
+            assert_eq!(meta.has_feature("history-session-summaries-v1"), expected);
+            assert_eq!(
+                meta.has_feature(vapor_proto::session_approval::FEATURE),
+                expected
+            );
+            assert_eq!(
+                meta.features.iter().any(|feature| {
+                    feature.name == vapor_proto::session_approval::FEATURE
+                        && feature
+                            .levels
+                            .iter()
+                            .any(|level| level == "launch-choice-v1")
+                }),
+                expected
+            );
+            assert!(!meta.has_feature("rename"));
             assert_eq!(
                 meta.has_feature(vapor_proto::chapters::COMPLETION_FEATURE),
                 expected
@@ -510,32 +542,17 @@ mod tests {
             .issue("history-fixture", "wake")
             .unwrap()
             .unwrap();
+        let local = crate::http::router(state.clone());
         for (app, token, status) in [
-            (
-                crate::http::router(state.clone()),
-                "",
-                StatusCode::UNAUTHORIZED,
-            ),
-            (
-                crate::http::router(state.clone()),
-                wrapper.as_str(),
-                StatusCode::FORBIDDEN,
-            ),
-            (
-                crate::http::router(state.clone()),
-                session.as_str(),
-                StatusCode::FORBIDDEN,
-            ),
+            (local.clone(), "", StatusCode::UNAUTHORIZED),
+            (local.clone(), wrapper.as_str(), StatusCode::FORBIDDEN),
+            (local.clone(), session.as_str(), StatusCode::FORBIDDEN),
             (
                 crate::http::relay_router(state.clone()),
                 "local-test",
                 StatusCode::NOT_FOUND,
             ),
-            (
-                crate::http::router(state.clone()),
-                "local-test",
-                StatusCode::OK,
-            ),
+            (local, "local-test", StatusCode::OK),
         ] {
             let mut req = Request::builder().uri("/v1/history/prompts");
             if !token.is_empty() {

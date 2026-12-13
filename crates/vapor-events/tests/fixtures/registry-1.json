@@ -569,6 +569,18 @@
       ]
     },
     {
+      "guarantee": "observed",
+      "name": "approval.launch",
+      "producer": "The enrolled wrapper observing its active PTY",
+      "types": [
+        {
+          "class": "fact",
+          "emitted": true,
+          "name": "approval.launch.observed"
+        }
+      ]
+    },
+    {
       "guarantee": "atomic",
       "name": "notification",
       "producer": "The notification store",

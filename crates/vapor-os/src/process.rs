@@ -218,6 +218,77 @@ pub fn wait_readable(pipe: &ChildStdout, timeout: Duration) -> io::Result<bool> 
     }
 }
 
+/// Finds a named command file in one absolute search directory using metadata alone.
+/// A positive result identifies a regular file with a recognized executable form.
+/// An incomplete lookup (including a relative directory or UNC path) is unknown.
+pub fn command_file_in(dir: &std::path::Path, name: &str) -> Option<bool> {
+    if !dir.is_absolute()
+        || name.is_empty()
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+    {
+        return None;
+    }
+    #[cfg(windows)]
+    if !matches!(dir.components().next(), Some(std::path::Component::Prefix(prefix))
+        if matches!(prefix.kind(), std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_)))
+    {
+        return None;
+    }
+    #[cfg(windows)]
+    let suffixes = [".exe", ".cmd", ".bat"].as_slice();
+    #[cfg(not(windows))]
+    let suffixes = [""].as_slice();
+    let mut result = Some(false);
+    for suffix in suffixes {
+        match dir.join(format!("{name}{suffix}")).metadata() {
+            Ok(meta) if meta.is_file() && is_executable(&meta).unwrap_or(cfg!(windows)) => {
+                return Some(true);
+            }
+            Ok(_) => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) => {}
+            Err(_) => result = None,
+        }
+    }
+    result
+}
+
+/// File identity and change times for comparing two observations of a program.
+/// Package managers can preserve the size and modification time of a replacement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ProgramVersion {
+    device: u64,
+    inode: u64,
+    length: u64,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+
+/// Returns no version for a non-executable or an unsupported filesystem interface.
+pub fn program_version(metadata: &Metadata) -> Option<ProgramVersion> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        (metadata.is_file() && is_executable(metadata) == Some(true)).then(|| ProgramVersion {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            length: metadata.len(),
+            modified: (metadata.mtime(), metadata.mtime_nsec()),
+            changed: (metadata.ctime(), metadata.ctime_nsec()),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = metadata;
+        None
+    }
+}
+
 /// Whether the file `metadata` describes may be run as a program by someone. `None` where
 /// this platform has no such mark on a file.
 pub fn is_executable(metadata: &Metadata) -> Option<bool> {
@@ -263,6 +334,170 @@ pub fn footprint_bytes(pid: u32) -> Option<u64> {
         None
     }
 }
+
+/// A partial query can be retried. Once the tree or a writer changes during
+/// inspection, a fresh query cannot establish ownership for that observation.
+#[derive(Debug, PartialEq, Eq)]
+pub enum WriterScan {
+    Complete(Vec<std::path::PathBuf>),
+    Incomplete,
+    Changed,
+}
+
+impl WriterScan {
+    pub fn into_files(self) -> Option<Vec<std::path::PathBuf>> {
+        match self {
+            Self::Complete(files) => Some(files),
+            Self::Incomplete | Self::Changed => None,
+        }
+    }
+}
+
+/// Inspect a tree before the caller's retry deadline. macOS bounds the wait
+/// for native queries by that same deadline, including any time in the queue.
+pub fn tree_writer_scan(root_pid: u32, deadline: Instant) -> WriterScan {
+    if Instant::now() >= deadline {
+        return WriterScan::Incomplete;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos_writers::scan(root_pid, true, deadline)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        writable_paths(root_pid, true).map_or(WriterScan::Incomplete, WriterScan::Complete)
+    }
+}
+
+/// Files held open for writing by the process or its descendants. An incomplete
+/// query or a tree larger than 64 processes yields no ownership evidence.
+pub fn tree_writable_files(root_pid: u32) -> Option<Vec<std::path::PathBuf>> {
+    writable_paths(root_pid, true)
+}
+
+/// Writable files of this process alone. Billing attribution must not follow a
+/// tool or worker spawned from the client.
+pub fn writable_files(pid: u32) -> Option<Vec<std::path::PathBuf>> {
+    writable_paths(pid, false)
+}
+
+fn writable_paths(root_pid: u32, descendants: bool) -> Option<Vec<std::path::PathBuf>> {
+    if root_pid == 0 {
+        return Some(Vec::new());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let pids = if descendants {
+            linux_tree_pids(root_pid)?
+        } else {
+            vec![root_pid]
+        };
+        let mut out = Vec::new();
+        for pid in pids {
+            let base = std::path::PathBuf::from(format!("/proc/{pid}"));
+            let entries = std::fs::read_dir(base.join("fd")).ok()?;
+            for entry in entries {
+                let entry = entry.ok()?;
+                let flags =
+                    match std::fs::read_to_string(base.join("fdinfo").join(entry.file_name())) {
+                        Ok(flags) => flags,
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                        Err(_) => return None,
+                    };
+                let value = flags.lines().find_map(|s| s.strip_prefix("flags:"))?;
+                let bits = u64::from_str_radix(value.trim(), 8).ok()?;
+                if bits & 3 == 0 {
+                    continue;
+                }
+                let target = match std::fs::read_link(entry.path()) {
+                    Ok(target) => target,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(_) => return None,
+                };
+                if target.is_absolute() && !target.to_string_lossy().ends_with(" (deleted)") {
+                    out.push(target);
+                }
+            }
+        }
+        Some(out)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos_writers::scan(
+            root_pid,
+            descendants,
+            Instant::now() + macos_writers::MAX_WAIT,
+        )
+        .into_files()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (root_pid, descendants);
+        None
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+const MAX_TREE_PIDS: usize = 64;
+
+#[cfg(target_os = "linux")]
+fn collect_descendants(root_pid: u32, pairs: &[(u32, u32)]) -> Option<Vec<u32>> {
+    let mut tree = vec![root_pid];
+    let mut cursor = 0;
+    while cursor < tree.len() {
+        let parent = tree[cursor];
+        cursor += 1;
+        for &(pid, ppid) in pairs {
+            if ppid == parent && !tree.contains(&pid) {
+                // Truncation could hide a second writer. Inspect the last
+                // admitted node too, and retry later if the tree is too large.
+                if tree.len() >= MAX_TREE_PIDS {
+                    return None;
+                }
+                tree.push(pid);
+            }
+        }
+    }
+    Some(tree)
+}
+
+#[cfg(target_os = "linux")]
+fn linux_tree_pids(root_pid: u32) -> Option<Vec<u32>> {
+    let entries = std::fs::read_dir("/proc").ok()?;
+    let mut pairs = Vec::new();
+    for entry in entries {
+        let entry = entry.ok()?;
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|s| s.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let stat = match std::fs::read(entry.path().join("stat")) {
+            Ok(stat) => stat,
+            Err(e)
+                if e.kind() == io::ErrorKind::NotFound || e.raw_os_error() == Some(libc::ESRCH) =>
+            {
+                continue;
+            }
+            Err(_) => return None,
+        };
+        // The comm field may contain arbitrary bytes and ')' characters.
+        let end = stat.iter().rposition(|&ch| ch == b')')?;
+        let after_comm = std::str::from_utf8(&stat[end + 1..]).ok()?;
+        let ppid = after_comm
+            .split_ascii_whitespace()
+            .nth(1)?
+            .parse::<u32>()
+            .ok()?;
+        pairs.push((pid, ppid));
+    }
+    collect_descendants(root_pid, &pairs)
+}
+
+#[cfg(target_os = "macos")]
+mod macos_writers;
 
 /// The target this build runs on, as `arch-os-env` (for example
 /// `x86_64-linux-gnu`): what a measurement that depends on the compiled code, such as
@@ -512,6 +747,18 @@ fn watch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn program_version_requires_an_executable_file() {
+        let program = std::env::current_exe().unwrap();
+        let version = program_version(&program.metadata().unwrap());
+        assert_eq!(version.is_some(), cfg!(unix));
+        assert_eq!(version, program_version(&program.metadata().unwrap()));
+        assert_eq!(
+            program_version(&program.parent().unwrap().metadata().unwrap()),
+            None
+        );
+    }
 
     #[test]
     fn the_thread_cpu_clock_reads_and_never_goes_back() {
@@ -799,5 +1046,110 @@ mod tests {
         let watchdog =
             Watchdog::watch_group(i32::MAX as u32, limits, Duration::from_secs(3600)).unwrap();
         assert_eq!(watchdog.stop(), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_partial_process_tree_is_never_a_unique_writer() {
+        let children: Vec<_> = (2..=64).map(|pid| (pid, 1)).collect();
+        let at_limit = collect_descendants(1, &children);
+        assert_eq!(at_limit.unwrap().len(), 64);
+        let mut hidden = children;
+        hidden.push((65, 64));
+        let overflow = collect_descendants(1, &hidden);
+        assert!(overflow.is_none());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_writer_requires_live_writable_regular_files() {
+        use std::io::Read;
+        use std::process::Stdio;
+
+        let dir = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("vapor-os-modes-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("read"), b"").unwrap();
+        let mut child = Command::new("/bin/sh")
+            .env_clear()
+            .current_dir(&dir)
+            .args([
+                "-c",
+                "exec 3<read 4>>append 5<>both || exit 1; printf .; read line || :",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        child.stdout.as_mut().unwrap().read_exact(&mut [0]).unwrap();
+        let pid = child.id();
+        let held = writable_files(pid);
+        std::fs::hard_link(dir.join("append"), dir.join("alias")).unwrap();
+        let ambiguous = writable_files(pid);
+        let conflict = tree_writer_scan(pid, Instant::now() + Duration::from_secs(1));
+        std::fs::remove_file(dir.join("alias")).unwrap();
+        // A new file using an unlinked writer's name is not its file.
+        std::fs::remove_file(dir.join("append")).unwrap();
+        std::fs::write(dir.join("append"), b"").unwrap();
+        let replaced = writable_files(pid);
+        assert!(child.wait().unwrap().success());
+        let exited = writable_files(pid);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(ambiguous.is_none());
+        assert_eq!(conflict, WriterScan::Changed);
+        assert!(replaced.is_none());
+        assert!(exited.is_none());
+        assert_eq!(held, Some(vec![dir.join("append"), dir.join("both")]));
+    }
+
+    #[test]
+    fn tree_writable_files_finds_files_held_open_for_writing() {
+        assert_eq!(writable_files(0), Some(Vec::new()));
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            let pid = std::process::id();
+            assert_eq!(
+                (tree_writable_files(pid), writable_files(pid)),
+                (None, None)
+            );
+        }
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            use std::process::Stdio;
+
+            let path =
+                std::env::temp_dir().join(format!("vapor-os-writable-{}.tmp", std::process::id()));
+            let file = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .open(&path)
+                .unwrap();
+            let canonical = path.canonicalize().unwrap_or_else(|_| path.clone());
+            // Sibling tests start and reap helpers. Losing one during a scan of
+            // the test runner's tree correctly yields no ownership evidence.
+            // Keep this writer alive on its input pipe until both probes finish.
+            let mut writer = Command::new("/bin/cat")
+                .stdin(Stdio::piped())
+                .stdout(file)
+                .spawn()
+                .unwrap();
+            let listed = tree_writable_files(writer.id());
+            let direct = writable_files(writer.id());
+            let status = writer.wait().unwrap();
+            let _ = std::fs::remove_file(&path);
+            assert!(status.success());
+            let own = direct.expect("a direct writer");
+            assert!(own.iter().any(|p| p == &canonical || p == &path));
+            let files = listed.expect("macOS and Linux report open writable files");
+            assert!(
+                files.iter().any(|p| p == &canonical || p == &path),
+                "expected {} in {files:?}",
+                canonical.display()
+            );
+        }
     }
 }

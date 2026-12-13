@@ -240,9 +240,14 @@ impl World {
     async fn open(dir: &std::path::Path, forge: Arc<FakeForge>) -> Self {
         let state =
             DaemonState::load_or_new(RoutingPolicy::default(), Some(dir.join("pool.json")), None)
-                .unwrap()
-                .with_home_dir(dir.to_owned())
-                .with_rex_client(Arc::new(crate::RefusingRex));
+                .unwrap();
+        Self::from_state(dir, forge, state)
+    }
+
+    fn from_state(dir: &std::path::Path, forge: Arc<FakeForge>, state: DaemonState) -> Self {
+        let state = state
+            .with_home_dir(dir.to_owned())
+            .with_rex_client(Arc::new(crate::RefusingRex));
         state.set_forge(forge.clone());
         state.set_local_token(TOKEN.into());
         Self {
@@ -255,10 +260,24 @@ impl World {
         }
     }
 
+    /// Each decision gets a separate in-memory SQLite store and a home for logs.
     async fn new(label: &str) -> Self {
-        let world = Self::open(&temp_dir(label), FakeForge::new()).await;
-        world
-            .state
+        let state = DaemonState::new(RoutingPolicy::default(), None, None);
+        Self::from_state(&temp_dir(label), FakeForge::new(), state)
+            .with_account()
+            .await
+    }
+
+    /// Restart, write-failure, and log tests exercise a file-backed store.
+    async fn on_disk(label: &str) -> Self {
+        Self::open(&temp_dir(label), FakeForge::new())
+            .await
+            .with_account()
+            .await
+    }
+
+    async fn with_account(self) -> Self {
+        self.state
             .upsert_account(AccountRecord {
                 facets: Default::default(),
                 id: AccountId("claude:work".into()),
@@ -275,7 +294,7 @@ impl World {
             })
             .await
             .unwrap();
-        world
+        self
     }
 
     /// Adopts a session that runs as wrapper session `wrapper`; returns its record id.
@@ -382,6 +401,23 @@ impl World {
             .unwrap_or_default();
         files.sort();
         files
+    }
+}
+
+#[tokio::test]
+async fn single_daemon_cases_get_separate_sqlite_stores_without_a_disk_snapshot() {
+    let first = World::new("independent").await;
+    first.session("one").await;
+    let id = first.land("one").await;
+    let second = World::new("independent").await;
+    let a = first.state.vapor_store().unwrap();
+    let b = second.state.vapor_store().unwrap();
+    assert!(a.landing(&id).unwrap().is_some());
+    assert!(b.landing(&id).unwrap().is_none());
+    assert_ne!(a.event_log_id().unwrap(), b.event_log_id().unwrap());
+    for world in [&first, &second] {
+        assert!(!world.home.join("vapor.db").exists());
+        assert!(!world.home.join("pool.json").exists());
     }
 }
 
@@ -498,7 +534,7 @@ async fn registration_checks_the_request_the_session_and_the_forge() {
 
 #[tokio::test]
 async fn a_failing_check_sends_one_message_and_a_new_commit_merges_once() {
-    let mut world = World::new("lifecycle").await;
+    let mut world = World::on_disk("lifecycle").await;
     let record = world.session("w1").await;
     let id = world.land("w1").await;
 
@@ -955,6 +991,8 @@ async fn delete_ends_a_landing_and_a_new_registration_starts_another() {
                     session_id: Some(SessionId("w1".into())),
                     task_id: None,
                     merge: true,
+                    upgrade_merge: false,
+                    merge_method: vapor_proto::MergeMethod::Squash,
                     types_lines: false,
                 })
                 .unwrap(),
@@ -1209,7 +1247,7 @@ async fn a_recall_is_judged_by_the_pull_request_and_always_ends_the_landing() {
 // carries it out.
 #[tokio::test]
 async fn a_daemon_started_again_carries_out_an_accepted_cancel() {
-    let mut world = World::new("cancel-restart").await;
+    let mut world = World::on_disk("cancel-restart").await;
     let record = world.session("w1").await;
     let id = world.land("w1").await;
     world.forge.head(SHA_A, Bucket::Pass);
@@ -1241,7 +1279,7 @@ async fn a_daemon_started_again_carries_out_an_accepted_cancel() {
 // before the forge is asked.
 #[tokio::test]
 async fn a_merge_is_recorded_before_the_forge_is_asked_so_a_cancel_recalls_it() {
-    let mut world = World::new("merge-intent").await;
+    let mut world = World::on_disk("merge-intent").await;
     let record = world.session("w1").await;
     let id = world.land("w1").await;
     world.forge.head(SHA_A, Bucket::Pass);
@@ -1471,7 +1509,7 @@ async fn a_landing_says_when_its_session_never_asked_for_a_line() {
 // noted when the step is repeated, so the passing checks queue no merge.
 #[tokio::test]
 async fn a_cancel_survives_a_step_the_store_could_not_save() {
-    let mut world = World::new("cancel-save").await;
+    let mut world = World::on_disk("cancel-save").await;
     let record = world.session("w1").await;
     let id = world.land("w1").await;
     world.forge.head(SHA_A, Bucket::Pass);
@@ -1721,7 +1759,7 @@ async fn the_forge_is_read_sparingly() {
 // or ended since, keeps both.
 #[tokio::test]
 async fn landings_that_ended_a_week_ago_are_pruned_with_their_logs() {
-    let mut world = World::new("prune").await;
+    let mut world = World::on_disk("prune").await;
     let record = world.session("w1").await;
     let old = world.land("w1").await;
     world.forge.head(SHA_A, Bucket::Fail);
@@ -1989,4 +2027,84 @@ async fn a_merge_is_typed_after_a_new_registration_replaced_its_landing() {
     let (key, text) = world.claim("w1").await.unwrap();
     assert_eq!(key, format!("landing/{first}/merged"));
     assert_eq!(text, "Pull request vaportown/vapor#84 merged.");
+}
+
+#[tokio::test]
+async fn explicit_merge_upgrade_enables_merging_and_sets_method_in_place() {
+    let mut world = World::new("upgrade-merge").await;
+    world.session("w1").await;
+    world.forge.set(|a| {
+        a.required = Ok(vec!["Required".into()]);
+        a.checks = Ok(vec![check("Required", Bucket::Pass)]);
+    });
+
+    // Register watch-only first.
+    let (status, body) = world
+        .call(
+            "POST",
+            "/v1/landings",
+            Some(serde_json::json!({
+                "repo": REPO,
+                "pr": PR,
+                "url": "",
+                "session_id": "w1",
+                "merge": false,
+            })),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let reply: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(reply["created"], true);
+    assert_eq!(reply["landing"]["merge"], false);
+    let id = reply["landing"]["id"].as_str().unwrap().to_owned();
+
+    // Ticking does not queue a merge while watch-only.
+    world.tick().await;
+    assert!(world.forge.merges().is_empty());
+
+    // Plain join without upgrade_merge leaves it watch-only.
+    let (status, body) = world
+        .call(
+            "POST",
+            "/v1/landings",
+            Some(serde_json::json!({
+                "repo": REPO,
+                "pr": PR,
+                "url": "",
+                "session_id": "w1",
+                "merge": true,
+            })),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let reply: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(reply["created"], false);
+    assert_eq!(reply["landing"]["id"], id);
+    assert_eq!(reply["landing"]["merge"], false);
+
+    // Explicit upgrade_merge with rebase switches the running landing to merge in place.
+    let (status, body) = world
+        .call(
+            "POST",
+            "/v1/landings",
+            Some(serde_json::json!({
+                "repo": REPO,
+                "pr": PR,
+                "url": "",
+                "session_id": "w1",
+                "merge": true,
+                "upgrade_merge": true,
+                "merge_method": "rebase",
+            })),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let reply: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(reply["created"], false);
+    assert_eq!(reply["landing"]["id"], id);
+    assert_eq!(reply["landing"]["merge"], true);
+    assert_eq!(reply["landing"]["merge_method"], "rebase");
+
+    world.tick().await;
+    assert_eq!(world.forge.merges(), [(REPO.into(), PR, SHA_A.into())]);
 }

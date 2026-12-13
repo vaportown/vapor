@@ -61,7 +61,7 @@ fn report(state: &DaemonState, title: &str) {
 
 // Async name checks also use the blocking pool. Advance only Tokio's clock while
 // letting that pool settle; the wall deadline detects a missing retry.
-async fn until(test: impl Fn() -> bool) {
+pub(super) async fn until(test: impl Fn() -> bool) {
     let end = Instant::now() + Duration::from_secs(2);
     while !test() {
         assert!(

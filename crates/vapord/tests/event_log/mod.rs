@@ -281,22 +281,42 @@ async fn the_meta_route_lists_the_events_feature_and_the_log() {
     let (status, body) = get(addr, "/v2/meta").await;
     assert_eq!(status, 200, "{body}");
     let meta: Meta = serde_json::from_str(&body).unwrap();
-    assert_eq!(meta.features.len(), 19);
+    assert!(meta.has_feature("local-dispatch-provider-receipts-v1"));
+    let reminders = std::env::var("VAPOR_MISSION_CHECKPOINT_REMINDERS").as_deref() == Ok("1");
+    assert_eq!(meta.features.len(), 25 + usize::from(reminders));
+    assert_eq!(
+        meta.has_feature(vapor_proto::session_approval::CHECKPOINT_FEATURE),
+        reminders
+    );
+    assert!(meta.has_feature(vapor_proto::selection_effects::FUEL_FEATURE));
+    assert!(meta.has_feature(vapor_proto::session_approval::FEATURE));
+    assert!(meta.features.iter().any(|feature| {
+        feature.name == vapor_proto::session_approval::FEATURE
+            && feature
+                .levels
+                .iter()
+                .any(|level| level == "launch-choice-v1")
+    }));
+    assert!(meta.has_feature(vapor_proto::forum_claim::FEATURE));
+    assert!(meta.has_feature(vapor_proto::dispatch::DISPATCH_RECEIPTS_FEATURE));
     assert!(meta.has_feature(vapor_proto::selection_effects::FEATURE));
     assert!(meta.has_feature(vapor_notify::LOCAL_ANSWER_FEATURE));
     assert!(meta.has_feature(vapor_proto::session_views::READ_FEATURE));
     assert!(meta.has_feature(vapor_proto::session_views::SUBSCRIPTIONS_FEATURE));
     assert!(meta.has_feature(vapor_proto::fuel_views::READ_FEATURE));
+    assert!(meta.has_feature("local-field-fuel-marks-v1"));
     assert!(meta.has_feature(vapor_proto::chapters::COMPLETION_FEATURE));
     assert!(meta.has_feature("local-forum-quotes-v1"));
     assert!(meta.has_feature("local-forum-quotes-origin-session-v1"));
     assert!(meta.has_feature(vapor_proto::chapters::FEATURE));
+    assert!(meta.has_feature(vapor_proto::chapters::SUMMARIES_FEATURE));
     assert!(meta.has_feature(vapor_proto::dispatch::MODEL_SELECTION_FEATURE));
     assert!(meta.has_feature(vapor_proto::search::HISTORY_HYBRID_FEATURE));
     assert!(meta.has_feature("confirmed-session-archive"));
     assert!(meta.has_feature("events") && meta.has_feature("triggers"));
     assert!(meta.has_feature("reports") && meta.has_feature("notifications"));
-    assert!(meta.has_feature("rename") && meta.has_feature("account-discovery"));
+    assert!(!meta.has_feature("rename"));
+    assert!(meta.has_feature("account-discovery"));
     assert!(meta.has_feature("update"));
     // The update handshake: the release, its protocol range, nothing pending, and no
     // session running.
@@ -329,6 +349,16 @@ async fn the_page_guard_holds_on_every_v2_route() {
     let state = crate::refusing_state();
     state.set_local_token("local-secret".into());
     let (addr, server) = serve(state).await;
+
+    // A caller cannot bypass the host's startup choice by skipping discovery.
+    let reminder = format!(
+        "POST /v2/session-approval/mission-checkpoint HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nAuthorization: Bearer local-secret"
+    );
+    let opted_in = std::env::var("VAPOR_MISSION_CHECKPOINT_REMINDERS").as_deref() == Ok("1");
+    assert_eq!(
+        raw(addr, &reminder, "{}").await.0,
+        if opted_in { 400 } else { 404 }
+    );
 
     for path in [
         "/v2/meta",

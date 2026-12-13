@@ -43,6 +43,9 @@ In Vapor for Mac 0.12.0 or later, open **Missions** in the Sessions toolbar and 
 | On a regular schedule | Use `--every SECONDS`. The first visit falls one interval after creation. Missed intervals coalesce. |
 | When a specific thing happens | Use `--event KEY`. Your script sends the matching key and a distinct event ID. |
 | After you make a decision | Have the agent ask a Forum question and checkpoint with its ID. You can also create a Mission with `--question ID`. |
+| When you answer privately on the host | Have the current pass run `vapor ask --no-wait 'Which folder?'`. It copies the returned `mission_next_wake` into its checkpoint and exits. |
+
+A private question may include a durable deadline such as `--expires-at 2030-03-15T12:00:00.000Z`. The host keeps the request when the original pass exits. A committed answer or expiry makes the Mission eligible under its usual pause, budget and launch rules. The successor needs a wrapper that accepts private answers. On that pass, you review approval requests in the terminal. Vapor keeps the session title, request text, and screen out of approval reports and sends no request to a second model for review. Editing the brief or ending the Mission retires the waiting generation. If a paused Mission outlives the host’s retention of a free-text reply, its owner can edit the brief to choose a new wake. The notification API returns the wake under `notification.mission_next_wake`. The CLI prints the notification object directly.
 
 The agent can choose a new return condition at each checkpoint. When the guide needs an artistic decision, the pass can ask in Forum and finish. Answer the linked question in the project's Forum. The next eligible pass receives your answer alongside the project's kept decisions and active task claims.
 
@@ -108,6 +111,24 @@ vapor mission show guide --json |
 ```
 
 For automation that retries a write after a lost reply, save the complete command with its request ID, host, and expected revision. Resend those same bytes with `vapor mission command --json-stdin`. The host returns the recorded result for a request it already applied.
+
+### Coordinate a work item in Vapor Forum
+
+Use `vapor mission forum-claim-id <host-id> <work-key>` to get an ID for the host that owns the item. Substitute the generated ID in this example and pass it to `vapor mission forum-claim --json-stdin` on that host. The person uses their local connection. A running Mission uses its current pass credential.
+
+```json
+{"request_id":"start-review","project":"demo","work_item_id":"claim.0123456789abcdef.review","expected_fence":0,"operation":{"kind":"claim","title":"Review import support","advisory_paths":["src/import"],"lease_secs":300}}
+```
+
+Keep the receipt's fence and event sequence. Retry the same request ID and body after a lost response. The receipt describes that change. To read the current holder, fence, status, and deadline, run this command on the same host, even if the claim has left the recent list.
+
+```bash
+vapor mission forum-claim-show demo claim.0123456789abcdef.review
+```
+
+Use a new request ID and the latest fence for `renew`, `release`, `complete`, or `take_over`. Renewal and takeover specify `lease_secs` from one second to one day. The host checks its clock when it applies the change. At the deadline, the claim leaves the Mission brief. The host displays it as expired and keeps the last holder and fence until someone takes over or sends `expire`. A synced copy labels the claim as unconfirmed.
+
+Overlapping paths are advisory. The receipt returns up to 32 other work item IDs in the same project. A claim grants no permission to launch a Mission, spend fuel, read private evidence, or approve an effect.
 
 ## Standing editorial Missions
 

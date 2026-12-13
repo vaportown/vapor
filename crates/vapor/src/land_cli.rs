@@ -12,31 +12,36 @@ use serde_json::{Value, json};
 use std::time::Duration;
 use vapor_core::forge::{FORGE_COVERAGE_MATRIX, parse_change_request_url};
 use vapor_core::landing::valid_repo;
+use vapor_proto::MergeMethod;
 
-const HELP: &str = "Hand a pushed pull or merge request to vapord and end the turn.
+const HELP: &str = "Watch a pushed change from a Vapor session.
 
-  vapor land [<number> | <url>] [--repo <owner/name>] [--no-merge]
+  vapor land [<number> | <url>] [--repo <owner/name>] [--no-merge | --merge] [--method <squash|merge|rebase>]
   vapor land --list
   vapor land --cancel [<number> | <url>] [--repo <owner/name>]
   vapor land --forges [--json]
 
-Run it inside a Vapor session after pushing a change request, then end
-the turn. Supports GitHub (and Enterprise), GitLab (and self-managed),
-Bitbucket, Forgejo/Gitea/Codeberg, Azure DevOps, SourceHut (sr.ht), Gerrit,
-Phabricator/Phorge, Tangled, and AWS CodeCommit URLs. vapord watches the
-checks of the head commit, types one line into this session when a check fails,
-queues the squash merge when the required checks pass, and types one line when
-merged. A draft and a request labelled `hold` are watched and not merged.
---no-merge watches without merging.
+Use vapor land --no-merge to watch without requesting a merge. On a new
+landing, omitting that flag requests a merge. After approval, run
+vapor land --merge <url> with the full HTTPS URL of the reviewed change.
+Without a target, gh pr view finds the pull request for this branch.
+If two forges have the same repository path and change number, manage
+those changes on the forges. They can share one local watch.
 
-Without a number or URL, the pull request is the one `gh pr view` finds for the
-branch in this folder. --list prints this host's landings. --cancel stops
-watching and recalls the merge vapord queued. --forges prints Vapor's forge
-coverage matrix. See docs/landing.md and docs/forge-coverage.md.";
+vapord reports failures and follows new commits on the same branch. A draft
+or hold label reported by the forge prevents Vapor from requesting a merge.
+The default method is squash. Run vapor land --forges to see which hosts
+support merging. SourceHut, Phabricator, Phorge, and Tangled allow watch only.
+
+On GitHub, Vapor can merge the passing head directly when auto-merge is
+disabled or the pull request is ready for a direct merge. --list shows this
+host's landings. --cancel stops the watch and asks the forge to withdraw
+Vapor's queued auto-merge where supported. Check the forge for the outcome and
+any separate merge queue entry. See docs/landing.md and docs/forge-coverage.md.";
 
 const USE: &str = "Run `vapor land --help` for the forms.";
-const FALLBACK: &str = "Watch the checks yourself with `gh pr checks --watch`.";
-const OUTSIDE: &str = "Run `vapor land` inside a Vapor session (`vapor claude`, `vapor codex`, or `vapor agy`): vapord messages the session that ran it. Outside one, watch the checks with `gh pr checks --watch`.";
+const FALLBACK: &str = "Check the change on the forge. On GitHub, run `gh pr checks --watch`.";
+const OUTSIDE: &str = "Run `vapor land` inside a Vapor session (`vapor claude`, `vapor codex`, or `vapor agy`) so vapord can send updates. Outside a session, check the forge directly. On GitHub, run `gh pr checks --watch`.";
 
 /// The pull request an argument names.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,6 +62,8 @@ enum Plan {
         target: Option<Target>,
         repo: Option<String>,
         merge: bool,
+        upgrade_merge: bool,
+        merge_method: MergeMethod,
     },
     Help,
     Cancel {
@@ -90,13 +97,24 @@ fn number(text: &str) -> Option<u64> {
 fn parse(args: &[String]) -> Result<Plan, String> {
     let mut target = None;
     let mut repo = None;
-    let (mut merge, mut list, mut cancel, mut forges, mut json) =
-        (true, false, false, false, false);
+    let (mut no_merge, mut explicit_merge, mut list, mut cancel, mut forges, mut json) =
+        (false, false, false, false, false, false);
+    let mut merge_method: Option<MergeMethod> = None;
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         match arg.as_str() {
             "-h" | "--help" | "help" => return Ok(Plan::Help),
-            "--no-merge" => merge = false,
+            "--no-merge" => no_merge = true,
+            "--merge" => explicit_merge = true,
+            "--method" => {
+                let value = iter
+                    .next()
+                    .ok_or_else(|| format!("--method needs squash, merge, or rebase. {USE}"))?;
+                let parsed = MergeMethod::parse(value).ok_or_else(|| {
+                    format!("--method takes squash, merge, or rebase, not {value:?}. {USE}")
+                })?;
+                merge_method = Some(parsed);
+            }
             "--list" | "ls" | "list" => list = true,
             "--cancel" => cancel = true,
             "--forges" | "forges" => forges = true,
@@ -129,14 +147,21 @@ fn parse(args: &[String]) -> Result<Plan, String> {
             }
         }
     }
+    let has_merge_flags = no_merge || explicit_merge || merge_method.is_some();
     if forges {
-        if list || cancel || !merge || target.is_some() || repo.is_some() {
+        if list || cancel || has_merge_flags || target.is_some() || repo.is_some() {
             return Err(format!("--forges takes only --json. {USE}"));
         }
         return Ok(Plan::Forges { json });
     }
     if json {
         return Err(format!("--json goes with --forges. {USE}"));
+    }
+    if no_merge && explicit_merge {
+        return Err(format!("Use --merge or --no-merge, not both. {USE}"));
+    }
+    if no_merge && merge_method.is_some() {
+        return Err(format!("--method does not go with --no-merge. {USE}"));
     }
     if let (Some(Target::Url { repo: named, .. }), Some(repo)) = (&target, &repo)
         && !named.eq_ignore_ascii_case(repo)
@@ -147,16 +172,20 @@ fn parse(args: &[String]) -> Result<Plan, String> {
     }
     match (list, cancel) {
         (true, true) => Err(format!("Use --list or --cancel, not both. {USE}")),
-        (true, false) if target.is_some() || repo.is_some() || !merge => {
+        (true, false) if target.is_some() || repo.is_some() || has_merge_flags => {
             Err(format!("--list takes nothing else. {USE}"))
         }
         (true, false) => Ok(Plan::List),
-        (false, true) if !merge => Err(format!("--no-merge does not go with --cancel. {USE}")),
+        (false, true) if has_merge_flags => {
+            Err(format!("Merge flags do not go with --cancel. {USE}"))
+        }
         (false, true) => Ok(Plan::Cancel { target, repo }),
         (false, false) => Ok(Plan::Land {
             target,
             repo,
-            merge,
+            merge: !no_merge,
+            upgrade_merge: explicit_merge,
+            merge_method: merge_method.unwrap_or_default(),
         }),
     }
 }
@@ -353,6 +382,11 @@ fn line(landing: &Value) -> String {
     );
     if landing["merge"] == false {
         out.push_str("  watch only");
+    } else if let Some(method) = landing["merge_method"].as_str()
+        && method != "squash"
+    {
+        out.push_str("  ");
+        out.push_str(&terminal_safe(method));
     }
     let detail = text("detail").replace('\n', " ");
     if !detail.is_empty() {
@@ -436,40 +470,52 @@ async fn ended(client: &VaporClient, id: &str, mut left: Value) -> Value {
     left
 }
 
-/// What a cancel prints: the landing as it is left, and what became of a merge
-/// queued for it. `merging` says the landing showed a queued merge before the
-/// cancel. A daemon that recalled nothing leaves that merge on the forge, so the
-/// sentence names the command that withdraws it.
+/// Only suggest a command for the default GitHub host when the URL identifies it.
+/// A repository path can also name a project on a different forge.
+fn github_dot_com(row: &Value) -> bool {
+    row["url"]
+        .as_str()
+        .and_then(|url| parse_change_request_url(url, None).ok())
+        .is_some_and(|target| {
+            target.forge == vapor_proto::ForgeKind::GitHub && target.host == "github.com"
+        })
+}
+
+/// Report the follow-up read. A separate merge queue can outlive auto-merge.
 fn cancelled(left: &Value, merging: bool) -> String {
-    let repo = terminal_safe(left["repo"].as_str().unwrap_or(""));
-    let pr = left["pr"].as_u64().unwrap_or(0);
-    let by_hand = format!("`gh pr merge --disable-auto {pr} -R {repo}`");
+    let by_hand = if github_dot_com(left) {
+        let repo = terminal_safe(left["repo"].as_str().unwrap_or(""));
+        let pr = left["pr"].as_u64().unwrap_or(0);
+        format!("run `gh pr merge --disable-auto {pr} -R {repo}`")
+    } else {
+        "open the change on the forge and check its merge settings".to_owned()
+    };
     if running(left) {
         // Only a daemon that says it stored the cancel is said to have: one
         // from before that keeps it in memory and recalls no merge.
         let how = if left["cancelling"] == true {
-            "The cancel is stored. vapord ends the landing when its call to the forge ends, or when it next starts, and recalls a merge it queued."
+            "The cancel is stored. vapord ends the landing when its call to the forge ends or when it next starts. Check the forge for a pending merge."
         } else {
             "vapord ends the landing when its call to the forge ends."
         };
         return format!(
-            "vapord has not finished cancelling: {}\n{how} `vapor land --list` shows the result. To withdraw a queued merge yourself, run {by_hand}.",
+            "vapord has not finished cancelling: {}\n{how} `vapor land --list` shows the result. To withdraw a queued merge yourself, {by_hand}.",
             line(left)
         );
     }
     let stopped = format!("Stopped watching: {}", line(left));
     match left["merge_recall"].as_str() {
         Some("recalled") => format!(
-            "{stopped}\nThe merge vapord queued is recalled. The pull request does not merge on its own."
+            "{stopped}\nVapor found no pending auto-merge. Check the forge for a separate merge queue entry."
         ),
         Some("merged") => {
             format!("{stopped}\nThe pull request merged before the queued merge could be recalled.")
         }
         Some(_) => format!(
-            "{stopped}\nvapord could not recall the merge it queued, so the pull request can merge when its checks pass. To withdraw the merge, run {by_hand}."
+            "{stopped}\nvapord could not recall the merge it queued, so the pull request can merge when its checks pass. To withdraw it, {by_hand}."
         ),
         None if merging => format!(
-            "{stopped}\nA queued merge may remain on the pull request. To withdraw it, run {by_hand}."
+            "{stopped}\nA queued merge may remain on the pull request. To withdraw it, {by_hand}."
         ),
         None => stopped,
     }
@@ -480,21 +526,67 @@ fn cancelled(left: &Value, merging: bool) -> String {
 fn registered(reply: &Value) -> String {
     let landing = &reply["landing"];
     let url = terminal_safe(landing["url"].as_str().unwrap_or("the pull request"));
-    let first = if landing["merge"] == false {
-        format!("vapord is watching {url}. It queues no merge.")
+    let forge = parse_change_request_url(&url, None)
+        .ok()
+        .map(|target| target.forge);
+    use vapor_proto::ForgeKind;
+    let first = if matches!(
+        forge,
+        Some(ForgeKind::SourceHut | ForgeKind::Phabricator | ForgeKind::Tangled)
+    ) {
+        format!(
+            "vapord is following {url} (watch only). A maintainer must land the change outside Vapor."
+        )
+    } else if landing["merge"] == false {
+        if reply["created"] == false && forge.is_some() {
+            format!(
+                "vapord is watching {url}. It queues no merge. After approval, use `vapor land --merge <url>` with the full URL of the reviewed change."
+            )
+        } else {
+            format!("vapord is watching {url}. It queues no merge.")
+        }
+    } else if matches!(
+        forge,
+        Some(ForgeKind::Bitbucket | ForgeKind::Forgejo | ForgeKind::CodeCommit | ForgeKind::Gerrit)
+    ) {
+        format!(
+            "vapord is watching {url}. When checks pass, Vapor can submit the change directly. Cancellation cannot undo it."
+        )
+    } else if matches!(forge, Some(ForgeKind::GitLab | ForgeKind::AzureDevOps)) {
+        format!(
+            "vapord is watching {url}. When checks pass, Vapor can request automatic merging on the forge."
+        )
     } else {
-        format!("vapord is watching {url} and queues the merge when the required checks pass.")
+        match landing["merge_method"].as_str() {
+            Some("merge") => format!(
+                "vapord is watching {url} and queues a merge commit when the required checks pass."
+            ),
+            Some("rebase") => format!(
+                "vapord is watching {url} and queues a rebase merge when the required checks pass."
+            ),
+            _ => format!(
+                "vapord is watching {url} and queues the merge when the required checks pass."
+            ),
+        }
     };
     if landing["cannot_message"] == true {
+        if !github_dot_com(landing) {
+            return format!(
+                "{first}\nThis session cannot receive updates. Check the change on the forge."
+            );
+        }
         let repo = terminal_safe(landing["repo"].as_str().unwrap_or(""));
         let pr = landing["pr"].as_u64().unwrap_or(0);
         return format!(
             "{first}\nThis session cannot be messaged: its wrapper has not asked vapord for a line, and a wrapper started before Vapor 0.7.8 never does. Watch the checks yourself with `gh pr checks {pr} -R {repo} --watch --required --fail-fast`. A session started again receives the lines."
         );
     }
-    format!(
-        "{first}\nEnd your turn. A line arrives in this session if a check fails and when the pull request merges."
-    )
+    if forge == Some(ForgeKind::SourceHut) {
+        return format!(
+            "{first}\nA patchset has no build checks here. Use `vapor prs track <url>` to follow its status."
+        );
+    }
+    format!("{first}\nEnd your turn. Vapor reports a failed check or a merge in this session.")
 }
 
 /// Whether this session's wrapper said it types the lines the daemon holds for
@@ -516,8 +608,8 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
                 );
             } else {
                 println!(
-                    "{:<26} {:<16} {:<24} {:<28} SELF-HOSTED",
-                    "FORGE", "DISCOVERY", "LAND CHECKS", "MERGE & RECALL"
+                    "{:<26} {:<16} {:<24} {:<28} Self-hosted",
+                    "Forge", "Discovery", "Landing checks", "Merge and recall"
                 );
                 for row in FORGE_COVERAGE_MATRIX {
                     println!(
@@ -564,6 +656,8 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
             target,
             repo,
             merge,
+            upgrade_merge,
+            merge_method,
         } => {
             let (session, record) = identity_from_env()?;
             let failed = |reason: String| format!("{reason} {FALLBACK}");
@@ -576,6 +670,12 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
                 "url": url,
                 "merge": merge,
             });
+            if upgrade_merge {
+                body["upgrade_merge"] = true.into();
+            }
+            if !merge_method.is_squash() {
+                body["merge_method"] = merge_method.as_str().into();
+            }
             if let Some(session) = session {
                 body["session_id"] = session.into();
             }
@@ -609,6 +709,8 @@ mod tests {
             target,
             repo: repo.map(str::to_owned),
             merge,
+            upgrade_merge: false,
+            merge_method: MergeMethod::Squash,
         }
     }
 
@@ -668,13 +770,48 @@ mod tests {
             assert_eq!(plan(help).unwrap(), Plan::Help);
         }
 
+        assert_eq!(
+            plan("--merge").unwrap(),
+            Plan::Land {
+                target: None,
+                repo: None,
+                merge: true,
+                upgrade_merge: true,
+                merge_method: MergeMethod::Squash,
+            }
+        );
+        assert_eq!(
+            plan("--merge --method rebase 84").unwrap(),
+            Plan::Land {
+                target: Some(Target::Number(84)),
+                repo: None,
+                merge: true,
+                upgrade_merge: true,
+                merge_method: MergeMethod::Rebase,
+            }
+        );
+        assert_eq!(
+            plan("--method merge 84").unwrap(),
+            Plan::Land {
+                target: Some(Target::Number(84)),
+                repo: None,
+                merge: true,
+                upgrade_merge: false,
+                merge_method: MergeMethod::Merge,
+            }
+        );
+
         for bad in [
             "84 85",
             "0",
             "-1",
             "84x",
             "99999999999",
-            "--merge",
+            "--bogus",
+            "--merge --no-merge",
+            "--no-merge --method rebase",
+            "--method",
+            "--method fast-forward",
             "--repo",
             "--repo vapor",
             "--repo -x/y",
@@ -682,8 +819,14 @@ mod tests {
             "feature-branch",
             "--list 84",
             "--list --no-merge",
+            "--list --merge",
+            "--list --method merge",
             "--list --cancel",
             "--cancel --no-merge",
+            "--cancel --merge",
+            "--cancel --method rebase",
+            "--forges --merge",
+            "--forges --method squash",
             "https://github.com/a/b/pull/1 --repo c/d",
         ] {
             let err = plan(bad).unwrap_err();
@@ -839,9 +982,71 @@ mod tests {
     }
 
     #[test]
+    fn joining_a_watch_keeps_the_change_target_in_the_merge_hint() {
+        for url in [
+            "https://gitlab.com/acme/platform/api/-/merge_requests/12",
+            "https://dev.azure.com/acme/platform/_git/api/pullrequest/12",
+            "https://github.com/acme/api/pull/12",
+        ] {
+            let text = registered(&json!({
+                "created": false, "landing": {"url": url, "merge": false}
+            }));
+            assert!(text.contains(url), "{text}");
+            assert!(text.contains("`vapor land --merge <url>`"), "{text}");
+            assert!(!text.contains("`vapor land --merge`"), "{text}");
+        }
+    }
+
+    #[test]
+    fn messages_distinguish_watching_a_change_from_withdrawing_auto_merge() {
+        for url in [
+            "https://lists.sr.ht/~alice/dev/patches/77",
+            "https://reviews.example/D48210",
+            "https://tangled.org/@alice.bsky.social/vapor/pulls/17",
+        ] {
+            for merge in [false, true] {
+                let text = registered(&json!({
+                    "created": false, "landing": {"url": url, "merge": merge}
+                }));
+                assert!(text.contains("watch only"), "{text}");
+                assert!(
+                    !text.contains("--merge") && !text.contains("queues"),
+                    "{text}"
+                );
+            }
+        }
+        for url in [
+            "https://gitlab.com/acme/platform/api/-/merge_requests/12",
+            "https://git.example/team/api/pull/12",
+            "https://dev.azure.com/acme/ops/_git/api/pullrequest/12",
+            "https://codeberg.org/team/api/pulls/12",
+        ] {
+            let mut row = json!({
+                "url": url, "repo": "team/api", "pr": 12, "cannot_message": true,
+                "merge_recall": "failed", "phase": "abandoned"
+            });
+            let warning = registered(&json!({"landing": row}));
+            assert!(!warning.contains("gh pr checks"), "{warning}");
+            for phase in ["abandoned", "merging"] {
+                row["phase"] = phase.into();
+                let text = cancelled(&row, true);
+                assert!(!text.contains("gh pr merge"), "{text}");
+                assert!(text.contains("forge"), "{text}");
+            }
+        }
+        let github = json!({
+            "url": "https://github.com/team/api/pull/12", "pr": 12, "repo": "team/api",
+            "merge_recall": "recalled", "phase": "abandoned"
+        });
+        let text = cancelled(&github, true);
+        assert!(text.contains("merge queue"), "{text}");
+        assert!(!text.contains("does not merge on its own"));
+    }
+
+    #[test]
     fn a_cancel_says_what_became_of_the_queued_merge() {
         let left = |recall: Option<&str>, detail: &str| {
-            let mut left = json!({"repo": "a/b", "pr": 1, "phase": "abandoned", "detail": detail});
+            let mut left = json!({"repo": "a/b", "pr": 1, "url": "https://github.com/a/b/pull/1", "phase": "abandoned", "detail": detail});
             if let Some(recall) = recall {
                 left["merge_recall"] = recall.into();
             }
@@ -852,7 +1057,7 @@ mod tests {
         assert_eq!(
             cancelled(&left(Some("recalled"), "cancelled; merge recalled"), true),
             format!(
-                "{stopped}; merge recalled\nThe merge vapord queued is recalled. The pull request does not merge on its own."
+                "{stopped}; merge recalled\nVapor found no pending auto-merge. Check the forge for a separate merge queue entry."
             )
         );
         assert_eq!(
@@ -881,7 +1086,7 @@ mod tests {
             )
         );
         // The daemon did not end the landing within the wait.
-        let busy = json!({"repo": "a/b", "pr": 1, "phase": "merging", "cancelling": true});
+        let busy = json!({"repo": "a/b", "pr": 1, "url": "https://github.com/a/b/pull/1", "phase": "merging", "cancelling": true});
         let said = cancelled(&busy, true);
         assert!(
             said.starts_with(
@@ -891,7 +1096,7 @@ mod tests {
         );
         assert!(said.ends_with(by_hand), "{said}");
         // A daemon from before the stored cancel is not said to have stored it.
-        let older = json!({"repo": "a/b", "pr": 1, "phase": "merging"});
+        let older = json!({"repo": "a/b", "pr": 1, "url": "https://github.com/a/b/pull/1", "phase": "merging"});
         let said = cancelled(&older, true);
         assert!(
             said.starts_with(
@@ -950,10 +1155,18 @@ mod tests {
         let text = registered(&reply);
         assert_eq!(
             text,
-            "vapord is watching https://github.com/a/b/pull/1[2J and queues the merge when the required checks pass.\nEnd your turn. A line arrives in this session if a check fails and when the pull request merges."
+            "vapord is watching https://github.com/a/b/pull/1[2J and queues the merge when the required checks pass.\nEnd your turn. Vapor reports a failed check or a merge in this session."
         );
         let watch = json!({"landing": {"url": "u", "merge": false}});
         assert!(registered(&watch).starts_with("vapord is watching u. It queues no merge.\n"));
+        let joined_watch = json!({"created": false, "landing": {"url": "u", "merge": false}});
+        assert_eq!(registered(&joined_watch), registered(&watch));
+        let rebase = json!({"created": true, "landing": {
+            "url": "u", "merge": true, "merge_method": "rebase",
+        }});
+        assert!(registered(&rebase).starts_with(
+            "vapord is watching u and queues a rebase merge when the required checks pass.\n"
+        ));
 
         let landing = json!({
             "id": "l-1", "repo": "a/b", "pr": 1, "phase": "failed", "checks_passed": 2,
@@ -963,6 +1176,11 @@ mod tests {
             line(&landing),
             "a/b#1  failed  2/3 checks  watch only  build failed x"
         );
+        let rebase_line = json!({
+            "id": "l-2", "repo": "a/b", "pr": 2, "phase": "checking", "checks_passed": 1,
+            "checks_total": 3, "merge": true, "merge_method": "rebase",
+        });
+        assert_eq!(line(&rebase_line), "a/b#2  checking  1/3 checks  rebase");
     }
 
     #[test]

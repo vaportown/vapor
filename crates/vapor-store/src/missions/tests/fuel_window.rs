@@ -1,6 +1,9 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
+#[path = "selection_from_fuel.rs"]
+mod selection_from_fuel;
+
 use super::*;
 use vapor_proto::{fuel_views::*, session_views::*};
 
@@ -294,6 +297,9 @@ fn a_matching_task_id_cannot_recreate_a_retired_mission_launch() {
             .is_none()
     );
 }
+
+#[path = "fuel_field.rs"]
+mod fuel_field;
 
 #[test]
 fn restoring_the_database_alone_cannot_revive_an_unpriced_citation() {

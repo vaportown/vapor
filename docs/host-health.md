@@ -1,5 +1,7 @@
 # Local host health
 
+To compare host activity with session delays and approval outcomes, run [`vapor health`](health.md).
+
 Run `vapor host health --json` on the machine you want to observe. It returns one version 1 JSON object. `observed_at_unix_ms` timestamps the observation for comparison with session events. The sample describes activity across the whole host. A coincident spike alone cannot attribute work to a session.
 
 | Measurement | How to read it |

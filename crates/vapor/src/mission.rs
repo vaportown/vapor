@@ -30,6 +30,9 @@ const HELP: &str = "Give a project continuing attention.
   vapor mission spare <id> off
   vapor mission pool <pool-id>
   vapor mission share <pool-id> <daily-fuel> <revision> [mission-id=weight ...]
+  vapor mission forum-claim-id <host-id> <work-key>
+  vapor mission forum-claim --json-stdin
+  vapor mission forum-claim-show <project> <work-item-id>
   vapor mission checkpoint --json-stdin
   vapor mission command --json-stdin
   vapor mission start --json-stdin
@@ -54,6 +57,15 @@ fn read_input_bytes() -> Result<Vec<u8>, String> {
 
 fn read_json<T: DeserializeOwned>() -> Result<T, String> {
     serde_json::from_slice(&read_input_bytes()?).map_err(|e| format!("Invalid Mission input: {e}"))
+}
+
+fn check_claim_host(selected: Option<&str>, work_item_id: &str) -> Result<(), String> {
+    let owner = vapor_proto::forum_claim::authority(work_item_id)
+        .ok_or("Use an ID from vapor mission forum-claim-id")?;
+    if selected.is_some_and(|host| vapor_store::hlc::normalize_device_hex16(host) != owner) {
+        return Err("The selected host does not own this Forum task".into());
+    }
+    Ok(())
 }
 
 fn amount(s: &str) -> Result<i64, String> {
@@ -404,6 +416,39 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
         println!(
             "{}",
             serde_json::to_string_pretty(&pool).map_err(|e| e.to_string())?
+        );
+        return Ok(0);
+    }
+    if let ("forum-claim-id", [host_id, key]) = (cmd, tail) {
+        if host_id.trim().is_empty() || !vapor_proto::forum_claim::valid_key(key) {
+            return Err(HELP.into());
+        }
+        println!(
+            "claim.{}.{key}",
+            vapor_store::hlc::normalize_device_hex16(host_id)
+        );
+        return Ok(0);
+    }
+    if let ("forum-claim-show", [project, work_item_id]) = (cmd, tail) {
+        check_claim_host(host.as_deref(), work_item_id)?;
+        let lookup = vapor_proto::forum_claim::ClaimLookup {
+            project: project.clone(),
+            work_item_id: work_item_id.clone(),
+        };
+        let view = crate::mission_checkpoint::forum_claim_show(&client, &lookup).await?;
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&view).map_err(|e| e.to_string())?
+        );
+        return Ok(0);
+    }
+    if cmd == "forum-claim" && tail == ["--json-stdin"] {
+        let command: vapor_proto::forum_claim::ClaimCommand = read_json()?;
+        check_claim_host(host.as_deref(), &command.work_item_id)?;
+        let receipt = crate::mission_checkpoint::forum_claim(&client, &command).await?;
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&receipt).map_err(|e| e.to_string())?
         );
         return Ok(0);
     }
@@ -760,6 +805,18 @@ pub(crate) fn implicit_plan(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn forum_claim_reads_and_writes_target_the_selected_host() {
+        let item = format!(
+            "claim.{}.review",
+            vapor_store::hlc::normalize_device_hex16("desk")
+        );
+        assert!(check_claim_host(Some("desk"), &item).is_ok());
+        assert!(check_claim_host(None, &item).is_ok());
+        assert!(check_claim_host(Some("phone"), &item).is_err());
+        assert!(check_claim_host(None, "legacy").is_err());
+    }
+
     #[test]
     fn remote_selection_cannot_change_local_policy() {
         assert!(!may_edit_local_routing(

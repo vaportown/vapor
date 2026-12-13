@@ -504,14 +504,13 @@ pub async fn run_relay_session(
                     Some(Ok(Message::Text(text))) => {
                         #[derive(Deserialize)]
                         struct MessageType { #[serde(rename="type")] kind: String }
-                        if serde_json::from_str::<MessageType>(&text).is_ok_and(|m| m.kind == "sync_delta") {
+                        let kind = serde_json::from_str::<MessageType>(&text).ok().map(|m| m.kind);
+                        if kind.as_deref() == Some("sync_delta") {
                             state.sync_wake().notify_one();
                             continue;
                         }
                         // Wait for the socket before reading an authorized page for delivery.
-                        if text.len() <= 8192
-                            && let Ok(incoming) = serde_json::from_str::<paired::Incoming>(&text)
-                        {
+                        if let Some(request) = paired::Request::decode(kind.as_deref(), &text) {
                             use futures_util::Sink;
                             let deadline = Duration::from_secs(2);
                             let ready = std::future::poll_fn(|cx| {
@@ -520,7 +519,7 @@ pub async fn run_relay_session(
                             if !matches!(tokio::time::timeout(deadline, ready).await, Ok(Ok(()))) {
                                 return RelaySessionOutcome::Disconnected("paired reader stalled".into());
                             }
-                            if let Some(reply) = paired::answer(state, cfg, incoming).await {
+                            if let Some(reply) = request.answer(state, cfg).await {
                                 let sending = ws_tx.send(Message::Text(reply.into()));
                                 if !matches!(tokio::time::timeout(deadline, sending).await, Ok(Ok(()))) {
                                     return RelaySessionOutcome::Disconnected("paired reader unavailable".into());
@@ -528,7 +527,8 @@ pub async fn run_relay_session(
                             }
                             continue;
                         }
-                        if let Some(reply) = handle_incoming_text(&rpc_router, &text).await
+                        if kind.as_deref() == Some("rpc_request")
+                            && let Some(reply) = handle_incoming_text(&rpc_router, &text).await
                             && let Err(err) = ws_tx.send(Message::Text(reply.into())).await
                         {
                             return RelaySessionOutcome::Disconnected(format!("send rpc_response failed: {err}"));
@@ -748,7 +748,7 @@ pub async fn execute_rpc(
         ("GET", ["", "v2", "meta"]) | ("POST", ["", "v2", "dispatch"]) => true,
         ("POST", ["", "v1", "accounts", id, "hold" | "unhold" | "claim-reset"])
         | ("DELETE", ["", "v1", "accounts", id])
-        | ("POST", ["", "v1", "tasks", id, "focus" | "rename" | "close" | "stop"])
+        | ("POST", ["", "v1", "tasks", id, "focus" | "close" | "stop"])
         | ("DELETE", ["", "v1", "tasks", id]) => !id.is_empty(),
         _ => false,
     };
@@ -1060,6 +1060,7 @@ mod tests {
             ("POST", "/v1/plugins/reload"),
             ("POST", "/v1/leases/acquire"),
             ("POST", "/v1/tasks/id/attach"),
+            ("POST", "/v1/tasks/id/rename"),
             ("GET", "/v1/tasks/id/approvals"),
             ("POST", "/v1/missions/checkpoint"),
             ("POST", "/v1/missions/runs/run/checkpoint"),
@@ -1217,6 +1218,29 @@ mod tests {
         assert_eq!(ev_msg["event"]["type"], "task_removed");
         assert_eq!(ev_msg["event"]["task_id"], "task-99");
 
+        // spec[ref ui.relay.typed] A signed-out host owes the paired Fuel reader a
+        // typed unavailable reply. Use the next RPC as a fence for dropped frames.
+        let fuel = serde_json::json!({
+            "type": "fuel_view_read",
+            "request_id": "fuel-read",
+            "authority": {
+                "issuer": vapor_proto::session_views::PAIRED_ISSUER,
+                "audience": vapor_proto::fuel_views::PAIRED_FUEL_AUDIENCE,
+                "account_id": "owner", "host_id": "mac-relay-test",
+                "host_device_id": "desktop", "device_id": "phone"
+            },
+            "request": {
+                "query": "fuel.window", "host_id": "mac-relay-test",
+                "grant_id": format!("f-{}", "a".repeat(32))
+            }
+        });
+        let mut oversized = fuel.clone();
+        oversized["request_id"] = serde_json::json!("oversized");
+        server_cmd_tx
+            .send(format!("{oversized}{}", " ".repeat(8192)))
+            .unwrap();
+        server_cmd_tx.send(fuel.to_string()).unwrap();
+
         // 4. Send rpc_request -> GET /v1/snapshot and verify rpc_response.
         let rpc_get = serde_json::json!({
             "type": "rpc_request",
@@ -1226,6 +1250,17 @@ mod tests {
             "body": null
         });
         server_cmd_tx.send(rpc_get.to_string()).unwrap();
+
+        let fuel_reply = tokio::time::timeout(Duration::from_secs(2), observed_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            fuel_reply,
+            serde_json::json!({
+                "type": "fuel_view_result", "request_id": "fuel-read", "series": null
+            })
+        );
 
         let rpc_resp = tokio::time::timeout(Duration::from_secs(2), observed_rx.recv())
             .await
@@ -1280,6 +1315,18 @@ mod tests {
             .unwrap();
         assert_eq!(outcome, RelaySessionOutcome::Shutdown);
         server_handle.abort();
+
+        // The relay selects a host before forwarding the path and force flag.
+        let (status, body) = execute_rpc(
+            &relay_router(state.clone()),
+            "DELETE",
+            "/v1/accounts/claude%3Awork?force=true",
+            None,
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(body["removed"], true);
+        assert!(state.snapshot().await.accounts.is_empty());
     }
 
     #[tokio::test]

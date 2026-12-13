@@ -13,18 +13,44 @@ use serde_json::{Value, json};
 use std::path::PathBuf;
 use vapor_core::mission_routing::{MissionRoutingPreferences, ModelFamily};
 use vapor_proto::{
-    DispatchResponse, ProviderKind,
-    dispatch::{ModelChoice, RoutedDispatchRequest},
+    ProviderKind,
+    dispatch::{ModelChoice, RoutedDispatchRequest, RoutedDispatchResponse},
     missions::WorkClass,
 };
 
-const NO_ELIGIBLE_MODEL: &str =
-    "No ready subscription on this host offers the selected model under your routing rules.";
+const PREFERENCES_UNREADABLE: &str =
+    "Vapor couldn't read the routing preferences. Run vapor routing show on this host.";
+const PROVIDER_CONFLICT: &str =
+    "This selection conflicts with the assigned provider. Choose a model for that provider.";
+const NO_READY_HARNESS: &str =
+    "No harness is ready for this selection on this host. Check Harnesses for limits or sign-in.";
+const MODELS_UNVERIFIED: &str =
+    "Vapor couldn't verify available models on this host. Check Harnesses and retry.";
+const NO_MATCHING_MODEL: &str =
+    "Vapor found no matching model on this host. Choose another model or check Harnesses.";
+const FRONTIER_LIMIT: &str = "Frontier limits block this selection. Check usage in Harnesses or pick a model under Standard.";
+const NO_CODEX: &str = "No Codex harness is ready on this host. Check Harnesses for limits or sign-in, or choose Auto to let Vapor pick a model.";
+const NO_CLAUDE: &str = "No Claude Code harness is ready on this host. Check Harnesses for limits or sign-in, or choose Auto to let Vapor pick a model.";
+const NO_ANTIGRAVITY: &str = "No Antigravity harness is ready on this host. Check Harnesses for limits or sign-in, or choose Auto to let Vapor pick a model.";
 
 pub(crate) fn routes() -> Router<DaemonState> {
     Router::new()
         .route("/v2/dispatch", post(dispatch))
         .layer(DefaultBodyLimit::max(2 * 1024 * 1024))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum Input {
+    Prompt(RoutedDispatchRequest),
+    WithCapture {
+        capture: crate::files::capture::Capture,
+        prompt: String,
+        project: Option<String>,
+        cwd: Option<String>,
+        host_id: vapor_proto::HostId,
+        route: vapor_proto::dispatch::DispatchRoute,
+    },
 }
 
 async fn dispatch(
@@ -33,8 +59,30 @@ async fn dispatch(
     writer: Option<Extension<crate::tokens::Writer>>,
     peer: Option<Extension<ConnectInfo<crate::http::Peer>>>,
     headers: HeaderMap,
-    Json(req): Json<RoutedDispatchRequest>,
-) -> Result<Json<DispatchResponse>, (StatusCode, Json<Value>)> {
+    Json(input): Json<Input>,
+) -> Result<Json<RoutedDispatchResponse>, (StatusCode, Json<Value>)> {
+    let (mut req, capture) = match input {
+        Input::Prompt(request) => (request, None),
+        Input::WithCapture {
+            prompt,
+            project,
+            cwd,
+            host_id,
+            route,
+            capture,
+        } => (
+            RoutedDispatchRequest {
+                prompt,
+                project,
+                cwd,
+                host_id: Some(host_id),
+                route,
+                receipt: None,
+                provider: None,
+            },
+            Some(capture),
+        ),
+    };
     let refused = |status, reason: &str| (status, Json(json!({"error": reason})));
     if rule == HostRule::Relay {
         crate::events_v2::check_page_headers(rule, &Method::POST, &headers)
@@ -65,6 +113,17 @@ async fn dispatch(
             ));
         }
     }
+    // A launch receipt belongs to the person on one local host. Run the same caller
+    // checks on a receipt read and on a start, including after the session attaches.
+    if req.receipt.is_some()
+        && (!matches!(rule, HostRule::Socket | HostRule::Loopback(_))
+            || req.host_id.as_ref() != Some(state.host_id()))
+    {
+        return Err(refused(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Select the local host for this launch receipt.",
+        ));
+    }
     if let Err(reason) = vapor_core::dispatch::check_direct_prompt(&req.prompt) {
         return Err(refused(StatusCode::UNPROCESSABLE_ENTITY, &reason));
     }
@@ -74,6 +133,40 @@ async fn dispatch(
             "This host has no qualified Ultra launch mode. Turn off Ultra or select another host.",
         ));
     }
+    if let Some(capture) = capture {
+        if rule != HostRule::Relay {
+            return Err(refused(
+                StatusCode::FORBIDDEN,
+                "Attach files from a paired device.",
+            ));
+        }
+        // The generated file instruction must never stand in for the person's prompt.
+        if vapor_core::dispatch::extract_at_project(&req.prompt)
+            .1
+            .is_empty()
+        {
+            return Err(refused(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "Write a prompt before attaching a file.",
+            ));
+        }
+        // Reserve the reference before importing. No mobile path or original
+        // file name enters the prompt, task, or event log.
+        let reference = |id: &str| {
+            format!("\n\nRead the attached file on this host with `vapor files path {id}`.")
+        };
+        if req.prompt.len() + reference("f_00000000000000000000000000").len()
+            > vapor_core::dispatch::MAX_DIRECT_PROMPT_BYTES
+        {
+            return Err(refused(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "Shorten the prompt to fit the file reference.",
+            ));
+        }
+        let id = capture.import(state.clone()).await?;
+        req.prompt.push_str(&reference(id.as_str()));
+    }
+    let receipt = req.receipt.clone();
     let result = crate::spawn_background(async move { state.dispatch_routed(req).await })
         .await
         .map_err(|_| {
@@ -82,10 +175,14 @@ async fn dispatch(
                 "The host did not confirm the session start.",
             )
         })?;
-    result.map(Json).map_err(|error| match error {
+    result.map(|response| Json(RoutedDispatchResponse { task:response.task, receipt })).map_err(|error| match error {
         DispatchError::BadRequest(detail) => {
             let message = match detail.as_str() {
-                NO_ELIGIBLE_MODEL => NO_ELIGIBLE_MODEL,
+                PREFERENCES_UNREADABLE | PROVIDER_CONFLICT | NO_READY_HARNESS
+                | MODELS_UNVERIFIED | NO_MATCHING_MODEL | FRONTIER_LIMIT
+                | NO_CODEX | NO_CLAUDE | NO_ANTIGRAVITY => detail.as_str(),
+                crate::state::DISPATCH_KEY_CONFLICT => crate::state::DISPATCH_KEY_CONFLICT,
+                crate::state::REX_PREFLIGHT_FAILED => crate::state::REX_PREFLIGHT_FAILED,
                 crate::rex_client::MODEL_WRAPPER_UNAVAILABLE => crate::rex_client::MODEL_WRAPPER_UNAVAILABLE,
                 "prompt must not be empty" => "Enter a prompt.",
                 "dispatch targets a different host" => "Select the host that will run this session.",
@@ -121,28 +218,44 @@ pub(crate) async fn admit(
         .filter(|a| crate::trail::local_ready(a, state.host_id(), now))
         .collect::<Vec<_>>();
     let policy = state.policy().clone();
-    let unavailable = || DispatchError::BadRequest(NO_ELIGIBLE_MODEL.into());
+    let refuse = |reason: &str| DispatchError::BadRequest(reason.into());
     crate::blocking::run(move || {
         let prefs = match prefs {
             Some(prefs) => prefs,
             None => vapor_providers::mission_routing::load_preferences(&home)
-                .map_err(|_| unavailable())?,
+                .map_err(|_| refuse(PREFERENCES_UNREADABLE))?,
         };
         let mut order = prefs.choice_order(class, choice);
         order.retain(|family| pinned_provider.is_none_or(|p| family.provider() == p));
-        if order.is_empty() || accounts.is_empty() {
-            return Err(unavailable());
+        if order.is_empty() {
+            return Err(refuse(PROVIDER_CONFLICT));
+        }
+        if !accounts
+            .iter()
+            .any(|a| order.iter().any(|family| family.provider() == a.provider))
+        {
+            // Only an explicit family identifies one provider. Auto cannot override a pin.
+            let reason = match order.as_slice() {
+                [family] if choice != ModelChoice::Auto && pinned_provider.is_none() => {
+                    match family.provider() {
+                        ProviderKind::Codex => NO_CODEX,
+                        ProviderKind::Claude => NO_CLAUDE,
+                        ProviderKind::Antigravity => NO_ANTIGRAVITY,
+                    }
+                }
+                _ => NO_READY_HARNESS,
+            };
+            return Err(refuse(reason));
         }
         let fixed = MissionRoutingPreferences::fixed_order(order.clone());
-        let routes = vapor_providers::mission_routing::resolve_ordered(
-            &home,
-            &cwd,
-            class,
-            &accounts,
-            false,
-            Some(&fixed),
+        let routes = vapor_providers::mission_routing::resolve_for_admission(
+            &home, &cwd, class, &accounts, &fixed,
         )
-        .map_err(|_| unavailable())?;
+        .map_err(|_| refuse(MODELS_UNVERIFIED))?;
+        // spec[ref routing.explain.output] Only confirmed offers reach the Frontier check.
+        if routes.is_empty() {
+            return Err(refuse(NO_MATCHING_MODEL));
+        }
         let route = routes
             .iter()
             .find(|r| {
@@ -151,7 +264,7 @@ pub(crate) async fn admit(
                         a.id == r.account_id && vapor_core::ranking::can_use_frontier(a, &policy)
                     })
             })
-            .ok_or_else(unavailable)?;
+            .ok_or_else(|| refuse(FRONTIER_LIMIT))?;
         Ok((order, route.provider))
     })
     .await

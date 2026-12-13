@@ -2,12 +2,12 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 use super::*;
-use std::cmp::Reverse;
 use vapor_proto::field_evidence::{
     EvidenceOrder, EvidencePage, EvidenceSearch, MAX_PAGE_BYTES, PAGE_PINS,
 };
 
 impl VaporStore {
+    // spec[impl field.agents.visibility+2]
     /// Resolve only the supplied exact pins under one current authority, source and policy snapshot.
     pub fn search_field_memory(
         &self,
@@ -54,14 +54,14 @@ impl VaporStore {
                     continue;
                 };
                 if let Some(strength) = query.match_strength(&row) {
-                    candidates.push((strength, reader.valid_until.get(), row));
+                    // At most 16 candidates. Insert behind equal scores to preserve pin order.
+                    let pos = candidates.partition_point(|(prior, _, _)| *prior >= strength);
+                    candidates.insert(pos, (strength, reader.valid_until.get(), row));
                 }
             }
             let skip = if ranked {
                 let at = clock();
                 candidates.retain(|(_, deadline, _)| at < *deadline);
-                // The stable sort preserves caller pin order on ties.
-                candidates.sort_by_key(|(strength, _, _)| Reverse(*strength));
                 query.offset
             } else {
                 0

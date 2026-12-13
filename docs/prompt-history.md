@@ -26,7 +26,7 @@ This release stores one embedding generation per passage. Before publishing a re
 
 ## Import native prompts
 
-Run the command on the host that owns the sessions. The installed Vapor command locates its bundled Trail 0.6.4 reader, verifies its release checksum and checks that the running local daemon accepts the person's request. The importer uses Python 3.9 or later. On a new host, run `vapor trail sync` to index native session metadata, or run it again to discover new sessions before importing. Set the start and end of the time window in Unix seconds.
+Run the command on the host that owns the sessions. Vapor finds the bundled Trail 0.6.6 reader, verifies its release checksum, and checks that the local daemon accepts the person's request. The importer uses Python 3.9 or later. On a new host, run `vapor trail sync` to index native session metadata, or run it again to discover new sessions before importing. Set the start and end of the time window in Unix seconds.
 
 ```sh
 vapor history import --after "$START_SECONDS" --before "$END_SECONDS"
@@ -58,7 +58,9 @@ A person on the local host can authorize one completed turn and its preceding ch
 }
 ```
 
-The host reads the human prompt and final reply from the verified source, scrubs them and checks the current chapter against its original turns. A compatible Sonnet subscription needs a fresh usage observation, measured spare capacity and an exclusive lease. Other providers await qualification. The model returns a short turn summary and a revised chapter summary, including whether this turn starts a new chapter. History publishes both together after the host rechecks the sources and the predecessor revision. Forgetting the session or withdrawing a source also bars late publication. A second request using the same request ID reads the same outcome.
+The host reads the human prompt and final reply from the verified source, scrubs them, and checks the current chapter against its original turns. A compatible Sonnet subscription needs a fresh usage observation, measured spare capacity, and an exclusive lease. Other providers await qualification.
+
+One call produces the latest turn summary, a short chapter title, and a longer chapter summary. When a turn changes the objective, the same call also writes the preceding chapter’s final title and summary. History publishes the results together after the host rechecks the sources and the predecessor revision. Each chapter keeps one title and summary. A revision replaces the earlier pair in the local index. Forgetting the session or withdrawing a source also bars late publication. A second request using the same request ID reads the same outcome.
 
 The effect receipt records measured Fuel, its price basis and the model's observed outcome. The observation describes what the model inferred. An interrupted call with unknown usage keeps its reservation for reconciliation. The Mission's protected source text stays out of the effect receipt. The vendor receives the scrubbed turn and permitted context under the local person's grant.
 
@@ -94,8 +96,20 @@ That value is either null or an exchange ID with its original Unix finish time i
 An unavailable or withheld source returns `state: "unavailable"`. Clients can keep prompts, titles, and summaries out of their notifications.
 
 
-Each chapter carries its first and last turn and the summary through its last turn. The collapsed view also includes the latest summarized turn. Set `expand` to a chapter’s `first_turn` to include each turn’s short summary and canonical exchange ID. If the latest turn is inside the expanded chapter it appears once, inside `turns`. `pending_from` identifies the first turn awaiting a verified digest.
+Each chapter carries its first and last turn, the summary through its last turn, and a title when available. The latest chapter supplies the automatic session title. The collapsed view also includes the latest summarized turn. Set `expand` to a chapter’s `first_turn` to include each turn’s short summary and canonical exchange ID. If the latest turn is inside the expanded chapter it appears once, inside `turns`. `pending_from` identifies the first turn awaiting a verified digest.
 
 The `source` field identifies what the host could read. `supplied_digests` presents retained turn and chapter summaries. `indexed_activity` presents completed activity using fixed labels and counts. The host resolves the current wrapper to its native conversation. A Mission with several source segments must agree on the conversation across those segments. A changed host or wrapper returns `scope_changed`. An older session without a verified native conversation returns `source_unavailable`.
 
 Forgetting the session prevents both reading modes. Withdrawing a turn retracts its summary and all chapter updates that depend on it. The host can display an eligible earlier prefix once it verifies that prefix with Trail. Trail 0.6.1 and later verify a multi-turn text prefix in one reading of its native file. Trail 0.6.0 can verify one turn. These responses are local, person-authenticated, and carry `Cache-Control: no-store`.
+
+## Read summaries for visible sessions
+
+On a host that advertises `history-session-summaries-v1`, the person’s local client can request up to 32 visible sessions together. Build a [session summary query](../crates/vapor-proto/src/chapters.rs) with the host ID, each record ID, and its current wrapper session ID. Use `null` for a session without a wrapper.
+
+```sh
+vapor history session-summaries --query-stdin < visible-sessions.json
+```
+
+The reply echoes `host_id`. Match each entry in `sessions` by both the record ID and the wrapper session ID. Display its `chapter.title` and `chapter.summary` above `latest_turn.summary`. The host omits rows it cannot verify. Drop cached summaries for missing rows, a changed selection, or a failed request.
+
+During an authorized call, `pending_turn` can carry the scrubbed `request` and final `response`, each limited to 2,048 characters. Show that text while the helper works. A `pending_from` value alone can mean a turn is awaiting authorization. Animate progress only while the host supplies `pending_turn`.

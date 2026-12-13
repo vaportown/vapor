@@ -12,6 +12,9 @@ on:
       - '.github/workflows/shared-platform-qualification.yml'
 permissions:
   contents: read
+concurrency:
+  group: android-routing-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   android:
     name: Shared routing on the Android 35 emulator

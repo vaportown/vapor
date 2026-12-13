@@ -50,6 +50,12 @@ jobs:
           fetch-depth: 0
       - name: Check names and citations against the pinned spec
         uses: vaportown/vapor-spec@4545ec6b1b192fe811a389765d75593b23bbc619 # main 2026-12-08
+      - name: Install the verified Cumulus release
+        uses: vaportown/cumulus@d2958a3aeb61740d8a1495e13345d165a1285c2d # v0.3.0
+      - name: Check passages affected by the integration commit
+        run: cumulus check --require-reviews --summary
+      - name: Replay a documentation move and a Field evidence limit change
+        run: bash scripts/test-cumulus-field.sh
       - name: Check PR paths against the integration commit
         run: python3 scripts/test-ci-pr-scopes.py
       - id: filter
@@ -91,7 +97,7 @@ jobs:
           grep -Eq '^specs/((GroupChain|GroupRecovery|Removal|ClockSkew)[^/]*|check\.sh|tla2tools\.py)$' <<< "$DIFF" && echo "tlaheavy=true" >> "$GITHUB_OUTPUT" || echo "tlaheavy=false" >> "$GITHUB_OUTPUT"
           grep -Evq '^docs/|^$' <<< "$DIFF" && echo "code=true" >> "$GITHUB_OUTPUT" || echo "code=false" >> "$GITHUB_OUTPUT"
           grep -Eq '^(specs/|crates/vapor-core/|crates/vapor-store/src/missions|crates/vapord/src/missions|crates/vapor-proto/src/missions|\.github/workflows/ci\.yml)' <<< "$DIFF" && echo "tla=true" >> "$GITHUB_OUTPUT" || echo "tla=false" >> "$GITHUB_OUTPUT"
-          grep -Eq '^(proofs/|crates/vapor-core/|\.github/workflows/ci\.yml)' <<< "$DIFF" && echo "lean=true" >> "$GITHUB_OUTPUT" || echo "lean=false" >> "$GITHUB_OUTPUT"
+          grep -Eq '^(proofs/|crates/vapor-(core|proto)/|Cargo\.(toml|lock)$|\.github/workflows/ci\.yml)' <<< "$DIFF" && echo "lean=true" >> "$GITHUB_OUTPUT" || echo "lean=false" >> "$GITHUB_OUTPUT"
           grep -Eq '^(crates/vapor-vt/|\.github/workflows/ci\.yml)' <<< "$DIFF" && echo "kani=true" >> "$GITHUB_OUTPUT" || echo "kani=false" >> "$GITHUB_OUTPUT"
           grep -Eq '^(specs/tamarin/|\.github/workflows/ci\.yml)' <<< "$DIFF" && echo "tamarin=true" >> "$GITHUB_OUTPUT" || echo "tamarin=false" >> "$GITHUB_OUTPUT"
           grep -Eq '^(crates/(vapor|vapord|vapor-os|vapor-store|vapor-search|vapor-app-core|vapor-runtime|vapor-view|vapor-view-peers)/|Cargo\.(toml|lock)|scripts/(install\.sh|stage-runtime\.sh|test-install[^/]*\.py|test-runtime-footprint\.py|check-view-budgets\.sh|long-tests\.sh)|\.github/workflows/(ci|release)\.yml)' <<< "$DIFF" && echo "macos=true" >> "$GITHUB_OUTPUT" || echo "macos=false" >> "$GITHUB_OUTPUT"
@@ -106,7 +112,7 @@ jobs:
           RELEASE="$RELEASE"'|scripts/(check-(linux-gnu|apple-sqlite)-abi\.py|package-app-core-xcframework\.sh|test-release-archive\.py|test-install[^/]*\.py)$'
           RELEASE="$RELEASE"'|scripts/(test-install-containers\.sh|check-static-binary\.sh|check-static-perf\.sh|pull-image\.sh)$'
           RELEASE="$RELEASE"'|scripts/(test-runtime-footprint\.py|test-trail\.py|runtime-footprint-child\.c)$'
-          RELEASE="$RELEASE"'|scripts/test-(daemon-restart-guard|prompt-history-package|chapter-reader|mission-lifecycle|turn-system-mission)\.py$'
+          RELEASE="$RELEASE"'|scripts/test-(daemon-restart-guard|prompt-history-package|chapter-reader|mission-lifecycle|turn-system-mission|selection-disclosure|session-approval)\.py$'
           RELEASE="$RELEASE"'|\.github/workflows/(ci|release|release-build)\.yml$)'
           grep -Eq "$RELEASE" <<< "$DIFF" && echo "release=true" >> "$GITHUB_OUTPUT" || echo "release=false" >> "$GITHUB_OUTPUT"
 
@@ -129,6 +135,8 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Ensure system libsqlite3-dev
         run: |
           if ! dpkg -s libsqlite3-dev >/dev/null 2>&1; then
@@ -172,6 +180,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: fast-release
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Ensure system libsqlite3-dev
         run: |
           if ! dpkg -s libsqlite3-dev >/dev/null 2>&1; then
@@ -179,14 +188,52 @@ jobs:
           fi
       - name: Run release performance, wide DST, and binary size budgets
         run: bash scripts/check-budgets.sh --release
-      - name: Verify Mission recovery and spare-capacity admission
+      - name: Verify Mission recovery, spare-capacity admission, and packaged file commands
         run: |
           sh scripts/stage-runtime.sh target/release "$RUNNER_TEMP/mission-release"
           bash scripts/stage-trail.sh "$RUNNER_TEMP/mission-release"
-          python3 scripts/test-mission-lifecycle.py "$RUNNER_TEMP/mission-release"
-          python3 scripts/test-mission-shadow-plan.py "$RUNNER_TEMP/mission-release/vapor"
-      - name: Exercise packaged file commands against the local daemon
-        run: python3 scripts/test-local-file-commands.py "$RUNNER_TEMP/mission-release"
+          python3 - "$RUNNER_TEMP/mission-release" <<'PY'
+          from concurrent.futures import ThreadPoolExecutor
+          import os, subprocess, sys
+
+          rel = sys.argv[1]
+          suites = [
+              (["python3", "-u", "scripts/test-mission-lifecycle.py", rel], 240),
+              (["python3", "-u", "scripts/test-mission-shadow-plan.py", f"{rel}/vapor"], 180),
+              (["python3", "-u", "scripts/test-local-file-commands.py", rel], 180),
+          ]
+
+          def run_one(entry):
+              cmd, limit = entry
+              env = {**os.environ, "PYTHONUNBUFFERED": "1"}
+              try:
+                  p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=limit, env=env)
+                  return cmd, p.returncode, p.stdout, False
+              except subprocess.TimeoutExpired as exc:
+                  out = exc.stdout.decode(errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+                  return cmd, 124, out, True
+
+          with ThreadPoolExecutor(max_workers=len(suites)) as pool:
+              results = list(pool.map(run_one, suites))
+
+          failed = []
+          for cmd, code, out, timed_out in results:
+              if out:
+                  sys.stdout.write(out)
+                  if not out.endswith("\n"):
+                      sys.stdout.write("\n")
+              if timed_out:
+                  sys.stderr.write(f"TIMED OUT: {' '.join(cmd)}\n")
+                  failed.append((cmd, code))
+              elif code != 0:
+                  sys.stderr.write(f"FAILED (exit {code}): {' '.join(cmd)}\n")
+                  failed.append((cmd, code))
+          sys.stdout.flush()
+          sys.stderr.flush()
+          if failed:
+              cmd, code = failed[0]
+              raise subprocess.CalledProcessError(code, cmd)
+          PY
 
   local-files:
     name: Qualify local file import
@@ -200,6 +247,8 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Check the local library has no filesystem watcher dependency
         run: |
           cargo tree --locked -p vapor-files --edges normal --prefix none > "$RUNNER_TEMP/file-deps"
@@ -219,11 +268,13 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: |
           cargo test --locked --release -p vapor-store --lib mission_shadow::tests:: -- --nocapture --test-threads=1
 
-  # Two legs, each within the limit; Required reads the job's result, which
-  # fails if either leg fails, times out, or is cancelled.
+  # Three legs, each within the limit; Required reads the job's result, which
+  # fails if any leg fails, times out, or is cancelled.
   formal-tla:
     name: Formal (TLA+ model check & trace validation)
     needs: changes
@@ -233,7 +284,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [sync, mission]
+        part: [sync, sync-guards, mission]
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
@@ -242,8 +293,9 @@ jobs:
         run: |
           digest=$(python3 specs/tla2tools.py --sha256)
           echo "sha256=$digest" >> "$GITHUB_OUTPUT"
-      - name: Cache tla2tools.jar
-        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+      - name: Restore cached tla2tools.jar
+        id: tla-cache
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         with:
           path: ~/.local/share/tla2tools.jar
           key: tla2tools-${{ steps.tlc.outputs.sha256 }}
@@ -253,6 +305,12 @@ jobs:
         env:
           TLA_SET: main-${{ matrix.part }}
         run: bash specs/check.sh
+      - name: Save cached tla2tools.jar
+        if: github.ref == 'refs/heads/main' && matrix.part == 'sync' && steps.tla-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: ~/.local/share/tla2tools.jar
+          key: tla2tools-${{ steps.tlc.outputs.sha256 }}
 
   # Not required: the passing runs of the sync models at their documented
   # bounds, one job per set, on pull requests that change those models and
@@ -275,8 +333,8 @@ jobs:
         run: |
           digest=$(python3 specs/tla2tools.py --sha256)
           echo "sha256=$digest" >> "$GITHUB_OUTPUT"
-      - name: Cache tla2tools.jar
-        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+      - name: Restore cached tla2tools.jar
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         with:
           path: ~/.local/share/tla2tools.jar
           key: tla2tools-${{ steps.tlc.outputs.sha256 }}
@@ -294,13 +352,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        set: [join, group, mutants, recovery]
+        set: [join, group, mutants-join, mutants-seal, mutants-rotate, recovery]
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
           persist-credentials: false
-      - name: Cache Tamarin and Maude
-        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+      - name: Restore cached Tamarin and Maude
+        id: tamarin-cache
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         with:
           path: ~/.cache/vapor-tamarin
           key: tamarin-1.12.0-maude-3.5.1-archives
@@ -308,9 +367,15 @@ jobs:
         env:
           TAMARIN_SET: ${{ matrix.set }}
         run: bash specs/tamarin/check.sh
+      - name: Save cached Tamarin and Maude
+        if: github.ref == 'refs/heads/main' && matrix.set == 'recovery' && steps.tamarin-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: ~/.cache/vapor-tamarin
+          key: tamarin-1.12.0-maude-3.5.1-archives
 
   formal-lean:
-    name: Formal (Lean 4 proofs)
+    name: Formal (Lean 4 proofs & differential oracle)
     needs: changes
     if: needs.changes.outputs.lean == 'true'
     runs-on: ubuntu-latest
@@ -319,8 +384,13 @@ jobs:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
           persist-credentials: false
-      - name: Cache Lean toolchain and build artifacts
-        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Restore cached Lean toolchain and build artifacts
+        id: lean-cache
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         with:
           path: |
             proofs/.lake
@@ -328,17 +398,21 @@ jobs:
           key: ${{ runner.os }}-lean-${{ hashFiles('proofs/lean-toolchain', 'proofs/lakefile.*') }}
           restore-keys: |
             ${{ runner.os }}-lean-
-      - name: Install elan and verify proofs
+      - name: Install elan, audit axioms, and run differential oracle
         run: |
-          if [ -f proofs/lakefile.toml ] || [ -f proofs/lakefile.lean ]; then
-            if [ ! -x "$HOME/.elan/bin/lake" ]; then
-              curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain stable
-            fi
-            export PATH="$HOME/.elan/bin:$PATH"
-            cd proofs && lake build
-          else
-            echo "proofs/ pending"
+          if [ ! -x "$HOME/.elan/bin/lake" ]; then
+            curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
           fi
+          export PATH="$HOME/.elan/bin:$PATH"
+          bash proofs/check.sh
+      - name: Save cached Lean toolchain and build artifacts
+        if: github.ref == 'refs/heads/main' && steps.lean-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: |
+            proofs/.lake
+            ~/.elan
+          key: ${{ runner.os }}-lean-${{ hashFiles('proofs/lean-toolchain', 'proofs/lakefile.*') }}
 
   formal-kani:
     name: Formal (Kani vapor-vt bounds)
@@ -352,8 +426,11 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - name: Cache Kani verifier & CBMC
-        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Restore cached Kani verifier & CBMC
+        id: kani-cache
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         with:
           path: |
             ~/.kani
@@ -373,19 +450,34 @@ jobs:
           else
             echo "Kani harnesses pending"
           fi
+      - name: Save cached Kani verifier & CBMC
+        if: github.ref == 'refs/heads/main' && steps.kani-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: |
+            ~/.kani
+            ~/.cargo/bin/cargo-kani
+            ~/.cargo/bin/kani
+          key: ${{ runner.os }}-kani-v1
 
   macos-smoke:
     name: macOS Smoke Test
     needs: changes
     if: needs.changes.outputs.macos == 'true'
-    runs-on: macos-latest
+    runs-on: macos-latest # cost-lint: native-surface
     timeout-minutes: 15
+    env:
+      # Keep line-table backtraces while skipping per-binary dsymutil .dSYM packing.
+      CARGO_PROFILE_DEV_SPLIT_DEBUGINFO: unpacked
+      CARGO_PROFILE_TEST_SPLIT_DEBUGINFO: unpacked
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo test --workspace
       - name: Tests left out of the timed run (PTY, daemon API, daemon unit tests)
         run: bash scripts/long-tests.sh pty daemon_api vapord_lib
@@ -393,6 +485,22 @@ jobs:
         run: python3 scripts/test-install.py scripts/install.sh target/debug/vapord
       - name: Build the app core with remote view transport
         run: cargo clippy -p vapor-app-core --features view -- -D warnings
+
+  view-macos:
+    name: View transport budgets (macOS, system crypto)
+    needs: changes
+    if: needs.changes.outputs.view == 'true'
+    runs-on: macos-latest # cost-lint: native-surface
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: view-macos-release
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Measure the remote view transport and enforce its budgets
         run: bash scripts/check-view-budgets.sh
 
@@ -408,6 +516,8 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo clippy -p vapor-vocab --all-targets -- -D warnings
       - run: bash scripts/check-vocab.sh
       - name: Check the unpublished program declarations
@@ -421,7 +531,9 @@ jobs:
     if: needs.changes.outputs.client == 'true'
     strategy:
       matrix:
-        os: [ubuntu-latest, macos-15]
+        os:
+          - ubuntu-latest
+          - macos-15 # cost-lint: native-surface
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
@@ -430,6 +542,8 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo clippy -p vapor-client --all-targets --locked -- -D warnings
       - run: bash scripts/check-client.sh
 
@@ -445,6 +559,8 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo clippy -p vapor-view-peers --all-targets -- -D warnings
       - name: Run the WebRTC peer and TURN input tests and enforce their time budget
         run: bash scripts/check-view-peers.sh
@@ -463,7 +579,7 @@ jobs:
   required:
     name: Required
     if: always()
-    needs: [changes, fast, fast-release, windows, local-files, mission-shadow, formal-tla, formal-tamarin, formal-lean, formal-kani, macos-smoke, view-peers, vocab, client, release]
+    needs: [changes, fast, fast-release, windows, local-files, mission-shadow, formal-tla, formal-tamarin, formal-lean, formal-kani, macos-smoke, view-macos, view-peers, vocab, client, release]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -475,7 +591,7 @@ jobs:
           FAST_RELEASE: ${{ needs.fast-release.result }}
           WINDOWS_SCOPE: ${{ needs.changes.outputs.windows }}
           WINDOWS: ${{ needs.windows.result }}
-          SCOPED: ${{ needs.local-files.result }} ${{ needs.mission-shadow.result }} ${{ needs.formal-tla.result }} ${{ needs.formal-tamarin.result }} ${{ needs.formal-lean.result }} ${{ needs.formal-kani.result }} ${{ needs.macos-smoke.result }} ${{ needs.view-peers.result }} ${{ needs.vocab.result }} ${{ needs.client.result }} ${{ needs.release.result }}
+          SCOPED: ${{ needs.local-files.result }} ${{ needs.mission-shadow.result }} ${{ needs.formal-tla.result }} ${{ needs.formal-tamarin.result }} ${{ needs.formal-lean.result }} ${{ needs.formal-kani.result }} ${{ needs.macos-smoke.result }} ${{ needs.view-macos.result }} ${{ needs.view-peers.result }} ${{ needs.vocab.result }} ${{ needs.client.result }} ${{ needs.release.result }}
         run: |
           set -euo pipefail
           echo "changes=$CHANGES code=$CODE fast=$FAST fast_release=$FAST_RELEASE scoped=$SCOPED"
