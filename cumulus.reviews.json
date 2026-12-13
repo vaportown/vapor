@@ -2,14 +2,14 @@
   "cli.doctor": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "At 1795959 and in the verified 0.7.25 CLI, loopback services produced ok, warn, and error for normal replies, a lost snapshot, and a disconnected daemon. All three commands exited 0. The latter two omitted counts. Six doctor tests and the parser test passed. summarize_snapshot counts the four recorded readiness states.",
-    "fingerprint": "621501a413a55c34fb298ed4df66af6b6380cdfceadede03c4d09410ba63da98"
+    "evidence": "At 1795959 and in the signed CLI, loopback fixtures returned ok, warn, and error for normal, lost snapshot, and unavailable daemon replies. All exited 0. The latter two omitted counts. The README checks both the import commands and the reported statuses. Changing the doctor invocation or the offline advice reopened this claim.",
+    "fingerprint": "42f847229df4db75a7e0bd9e0d3c9220855099775a03f6111a5fd0d8016641f4"
   },
   "development.checks": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "The pinned spec lookup returned the accepted one-to-one session rule from behaviour/trail.md line 9. Cumulus 0.7.0 located the guide’s eight-observation limit and its Rust validator. The pinned vlint 0.9.1 find-session replay captured the four terminal states.",
-    "fingerprint": "d627e232c167d014e918bd7bcf5838521d32d3f759e06d6dcd840fc1af33050e"
+    "evidence": "The spec lookup returned the accepted one-to-one session rule. Cumulus 0.7.1 located the eight-observation limit and its Rust validator. The Field example withheld a changed citation and the pinned vlint 0.9.1 find-session walk saved the four named grids.",
+    "fingerprint": "d4948eac0c40714715b114b10d31a5a53472c9bab801eb081a26525c6fd88808"
   },
   "development.diagram": {
     "assessment": "supported",
@@ -20,8 +20,8 @@
   "dispatch.placement": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "At 1795959 the core dispatch and rule suite passed 28 tests including the 200-seed placement simulation. Verified the four-pane grid, numeric spill labels, and open slots before reuse. The daemon tests verified Rex exit checks after a plugin redirect and opened release then release-2 with the guide’s one-pane cap.",
-    "fingerprint": "ba82459c9310893e62fbd1d09117fc7203c70185ec2046899a931c2cbe494715"
+    "evidence": "At 1795959 the core dispatch and rule suite passed 28 tests including the 200-seed placement simulation. Verified the four-pane grid, numeric spill labels, and open slots before reuse. The daemon tests verified Rex exit checks after a plugin redirect and opened release then release-2 with the guide’s one-pane cap. The README’s api rule sets ci and Codex. An explicit Claude choice keeps that bucket.",
+    "fingerprint": "51460c126279c320992012934c3182df4854b527dce2907d2c5ca6003a221f3d"
   },
   "dispatch.provider": {
     "assessment": "supported",
@@ -68,62 +68,68 @@
   "install.directory": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "The 0.7.25 installer defaults to ~/.local/bin and honors VAPOR_INSTALL_DIR. test-install.py used the release pair and a temporary home. Repeat installation and failed staging preserved the running daemon and its lease.",
-    "fingerprint": "5b8ee63566d23694c3116c963b6cb0ea9b0f4db5e0563ad3beec63bf15fa0cb9"
+    "evidence": "The 0.7.26 installer defaults to ~/.local/bin and honors VAPOR_INSTALL_DIR. A temporary installation exercised repeat installs and the staging failure path. The running daemon and lease survived.",
+    "fingerprint": "c0365548935093c0309a5fe5d7139bc9b3ed0553653f5ac08fe6731bd40c1405"
   },
   "install.glibc": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "The GNU ABI check and installer at 1795959 require glibc 2.39 and system SQLite. The target fixture selected musl with glibc 2.36 or glibc 2.39 without SQLite and used the GNU build with a supported library. Kept the historical 0.7.3 measurement separate.",
-    "fingerprint": "c207a167125ac2df35bf1d09cc5fa535b111afef977843a4a424f988fd62c16b"
+    "evidence": "The GNU ABI check and installer at 1795959 require glibc 2.39 and system SQLite. The target fixture selected musl with glibc 2.36 or glibc 2.39 without SQLite and used the GNU build with a supported library. Kept the historical 0.7.3 measurement separate. The revised platform table matches the unknown-library fallback, older glibc, and explicit target branches in install.sh.",
+    "fingerprint": "92ac428fa7541df6bc787b72a71e580cf8a62692a99fc81a8cdce7bbc19b705e"
   },
   "install.layout": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "At b32b461 I read the root guard and tested installs inside and outside a disposable home with stand-in archives. Reinstalling changed current only in the linked layout. Both retained open file contents and recovered the previous paths after an injected rename failure. The installer target and release choice suites passed.",
-    "fingerprint": "2a33666d4b830694fc458ac5d01eb0cbb13b8e15050099611797e97a712f1207"
+    "evidence": "At b32b461 I read the root guard and tested installs inside and outside a disposable home with stand-in archives. Reinstalling changed current only in the linked layout. Both retained open file contents and recovered the previous paths after an injected rename failure. The installer target and release choice suites passed. Compared current, the receipt, file installs and user links in the two installation sections with install.sh.",
+    "fingerprint": "3adbea49ef6e183343adb9a0afa4c22b71cfc6264131d5778c12c91d580b7e79"
   },
   "install.platforms": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "The 0.7.25 release checksum list includes Apple silicon, ARM64 Linux, and x86-64 GNU and musl archives. The installer target fixture verified all four mappings. The Apple silicon install in a temporary home exercised repeat installation and recovery.",
-    "fingerprint": "64f026652f3e8f27487fb0aa4fae89617f46202fba587a9fc333a95905005dc9"
+    "evidence": "The signed 0.7.26 manifest and four archive digests cover Apple silicon, ARM64 Linux, and GNU and musl on x86-64 Linux. The installer tests cover the four target choices. The Windows instructions use a remote supported host.",
+    "fingerprint": "73e414ce1c2196b662a66fe30bde203898cfc67f536e6c916ff516674c3a4e26"
   },
   "land.cancel": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "The CLI checks its 45-second deadline before the next 500 ms pause and request. Ten daemon fixtures exercised recall, restart, and racing merges. After attempting recall the GitHub adapter reads autoMergeRequest even if the command returned an error. It does not query GitHub’s merge queue. The CLI and core cancellation tests passed.",
-    "fingerprint": "a4bfe3e78c3c25868bf6343d0d5f9e077e68b13e1c9394e7fb6ba1e324192bcd"
+    "evidence": "The CLI checks the 45-second deadline before its 500 ms pause and request. Examined cancelled and the GitHub follow-up read at 3b2c027. A separate merge queue entry can survive withdrawal. The daemon can recover an unfinished cancellation. Exercised the CLI and daemon tests for selection, recall, and failure.",
+    "fingerprint": "9a08ba15fb8afac677ff71c5bd894e71feb00440a863ca23e30923f5cb78565e"
   },
   "land.checks": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "Read required_set, ready, new_head, and poll in vapor-core/src/landing.rs at b32b461. Local reducer tests passed for a changing set, status checks alone, skipped checks alone, and a new head at 299 and 300 seconds. A conflict kept the watch active.",
-    "fingerprint": "4394af2175692b6d875f84644c54e33f9d54dec463cb9ce3dcc77d138cb19086"
+    "evidence": "Read required_set, ready, new_head, and poll in vapor-core/src/landing.rs at b32b461. Local reducer tests passed for a changing set, status checks alone, skipped checks alone, and a new head at 299 and 300 seconds. A conflict kept the watch active. The 30 core tests passed with the new forge guide. Read the adapter before applying the failure rule to a GitLab job with allow_failure. An all-skipped list differs from an empty one.",
+    "fingerprint": "eff5928102eb29a44bd1823d7e6b383ec2995863dd19c109df40f75a29eb6fbf"
   },
   "land.duration": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "The core landing test at 09db94e kept the unmerged watch at exactly 86,400 seconds and stopped it at 86,401. The deadline uses the creation time. The merged state handles later checks separately.",
-    "fingerprint": "32c9302d4262eb4a52a1a2a06e9775b692c205fa5788c55128ac01dee4c7cca2"
+    "evidence": "The core landing test at 09db94e kept the unmerged watch at exactly 86,400 seconds and stopped it at 86,401. The deadline uses the creation time. The merged state handles later checks separately. The FAQ, guide, and phases table agree on a day. The updated guide explains how delayed reports handle a superseded commit.",
+    "fingerprint": "b42d5ccb37b8d56469ad37570c8b5756837084c8cbce25a27c4157eeb1c72ea8"
   },
   "land.forges": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "On 0.7.25, land --forges --json and prs forges --json matched byte for byte across ten rows. The table distinguishes GitHub merge and recall from watch-only hosts. Reviewed the README, manual, and agent guide against the matching matrix at 1795959. Removing the first row from the listing opened a review.",
-    "fingerprint": "5862d64e499825eab3430761d618f74dc704fb5a768c29abe36fd82532279505"
+    "evidence": "Built the CLI with 3b2c027. Compared land --forges text and JSON with the guide and Rust matrix for ten families. GitHub, GitLab, and Azure support withdrawal. Three families need manual landing. Read the adapter rules for GitLab allowed failures and cancellation, Gerrit revision submission, and the repository and number key across forges. The CLI, core, and daemon landing fixtures passed.",
+    "fingerprint": "9f001ab2be9fbb96598faf92f3c956b267aa45ee1a582657d65dd2af7fcd87ad"
   },
   "land.head": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "Read observe, both merge argument builders, and queue_merge_on_host in vapord/src/landing.rs at b32b461. Local daemon tests passed for both pinned command lines, the refusal filter, required-name caching, and a fake forge moving the head between reads. The changed poll issued no merge.",
-    "fingerprint": "4b32fa4af19bd133ed257c65bc5fd9b5797591391cdbcd885a3c804924e2b774"
+    "evidence": "Read observe, both merge argument builders, and queue_merge_on_host in vapord/src/landing.rs at b32b461. Local daemon tests passed for both pinned command lines, the refusal filter, required-name caching, and a fake forge moving the head between reads. The changed poll issued no merge. The CLI and daemon tests with 3b2c027 passed. Both command paths pass --match-head-commit, including the direct retry.",
+    "fingerprint": "f83ad63824e35d7dbf7679c5e3bd9b8d09a6e927702a142d1b00f661dfa1763c"
   },
   "land.watch": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "Read the b32b461 CLI, request type, daemon, landing store, and state machine. The local parser, store registration, and watch-only reducer tests passed. --no-merge starts a watch. A regular join preserves it and --merge can upgrade it in place.",
-    "fingerprint": "e5da728c18fdef03b98052db11be44ccfa6a143141ce6a5586aa818c83a423e1"
+    "evidence": "At 3b2c027 the parser and request carry upgrade_merge only with --merge. The store, daemon, and core registration tests covered joining a watch and requesting a merge. Compared the primer, guide, README, forge commands, and shepherd guide. Edits to the seven additional instructions reopened the watch. Adjacent commands and unrelated primer changes stayed quiet.",
+    "fingerprint": "127b55fdc31e7d504a3d8a95e88e62b89d2f075359ecfdc5e97e16ce700b8496"
+  },
+  "messaging.fallback": {
+    "assessment": "supported",
+    "date": "2026-12-13",
+    "evidence": "Read can_deliver, the wrapper capability, and the inbox fallback to main_turn. The messaging tests passed for side questions, free prompts, and human activity. Compared both command help texts with the agent guide.",
+    "fingerprint": "a306652c7f4555c77a5620d605cb53852bdd24d1782a1bf9438d5a2c05612a1f"
   },
   "mission.replay": {
     "assessment": "supported",
@@ -140,14 +146,14 @@
   "pool.ranking": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "At f8a262e the Rust pool selected the started Claude harness from 1% through 89% and its untouched peer at 90% through 100%. Spread chose the reserve throughout. Both enrollment orders agreed across 400 assignments. A nearer weekly reset or lower session load could outweigh more remaining quota. A hook suggestion could not override a hold or the provider. A ready harness with no usage reading qualified.",
-    "fingerprint": "b59c639ab1854b88d0f784065dc387408b0f3da68f442b4aad9e14bfe346f597"
+    "evidence": "At f8a262e the Rust pool selected the started Claude harness from 1% through 89% and its untouched peer at 90% through 100%. Spread chose the reserve throughout. Both enrollment orders agreed across 400 assignments. A nearer weekly reset or lower session load could outweigh more remaining quota. A hook suggestion could not override a hold or the provider. A ready harness with no usage reading qualified. The README launch test at 3b2c027 confirmed both strategies around the five-hour cutoff. The local pool uses saved readings, while the example assumes daemon routing.",
+    "fingerprint": "d26c0d776ac127debd3f0f507870dc56a469c93c0bf680fe42e1a8bc191492b1"
   },
   "pro.monthly": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "On 2026-12-13 the public monthly plan returned 1,000 USD cents with interval month. The site’s content:plans check matched it to the snapshot and five references. The pricing page and monthly offer both give USD 10.",
-    "fingerprint": "f5d966cd0e2fbb6fc7ca930902f696b44dd29c944e0e076c6273dace043cef66"
+    "evidence": "Read the public billing endpoint on 2026-12-13. The monthly plan returned 1,000 USD cents with interval month. The site content:plans check matched the snapshot and five references. The README lists $10 per month.",
+    "fingerprint": "3b21e0a93e718f6f57262c3c90d4921434ec23fdc3ac81b1f5500d2f46da64cf"
   },
   "release.archive": {
     "assessment": "supported",
@@ -164,14 +170,14 @@
   "reset.background": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "At b32b461 I followed the native probe, per-harness cooldown, and VAPOR_AUTO_CLAIM_RESET setting. Five daemon tests used synthetic meters and mock providers. An exhausted harness claimed once. Short waits, missing credits, stale or ineligible readings, and opt-out prevented claims. An uncertain result blocked a retry after restart.",
-    "fingerprint": "ba3b3cead6c5afbf5bb37c5d9b1fa7ec11ce3af4f6f93ed69a3f5e340426c6a5"
+    "evidence": "At b32b461 I followed the native probe, per-harness cooldown, and VAPOR_AUTO_CLAIM_RESET setting. Five daemon tests used synthetic meters and mock providers. An exhausted harness claimed once. Short waits, missing credits, stale or ineligible readings, and opt-out prevented claims. An uncertain result blocked a retry after restart. The table distinguishes attempts from a confirmed reset.",
+    "fingerprint": "8a70b0598c49b97830a0b98bb5f28e4ea6151fa347991c5412e8f3edbec04e1a"
   },
   "reset.claude": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "At b32b461 I traced the explicit CLI request, plugin precedence, and built-in browser path. Four offline Claude transport and control tests covered offer inspection, email and page mismatches, paid controls, and a journaled submission with duplicate prevention. The reset guide distinguishes submission from restored usage.",
-    "fingerprint": "1e1594df03df5eb668d820414cd1321e4a5b13c94098db0369841ddb11a446af"
+    "evidence": "At b32b461 I traced the explicit CLI request, plugin precedence, and built-in browser path. Four offline Claude transport and control tests covered offer inspection, email and page mismatches, paid controls, and a journaled submission with duplicate prevention. The reset guide distinguishes submission from restored usage. The suite table lists the Mac route separately from Codex on Mac and Linux.",
+    "fingerprint": "5600d2ca939c40f9c65d3ccc806a11633c43b76f1023acbc7187d2eddc613806"
   },
   "reset.window": {
     "assessment": "supported",
@@ -182,32 +188,44 @@
   "rotation.handoff": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "Six focused provider tests covered build_handoff, a large rollout, private output, and source changes. Both readers keep up to 20 public turns. Codex evicts the oldest before appending. The Codex to Claude Code example used JSON without copying the native transcript. Its watermark can include the source path. The README and image caption match.",
-    "fingerprint": "62a45af98ea99e50abe3150b937ba0a714247800f2125b4e587668d9444dcd6f"
+    "evidence": "Claude Code and Codex retain up to 20 user and assistant messages combined. The window of 80 screen lines and the original path in the watermark are separate from any staged transcript. The build_handoff and oversized-record tests passed, including the Codex to Claude Code case without a copied log. Checked the README caption, table, and 2 MiB record limit against the staged Codex path and the direct Claude copy.",
+    "fingerprint": "92ee4f2c39514bccf969b6a1fe1cf81a411a33d88736ecaaf4bd189873c3b9f0"
   },
   "rotation.order": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "ReplacementAdmitted requests CheckOriginalBeforeStop. Progress, renewed quota, or leaving the limit screen can cancel the switch. The rotation property tests and the PTY test for progress during admission passed. Verified both shared guide examples and the README against the order of effects.",
-    "fingerprint": "5a840d9963a0cf70649817e733f00f8ff6ecbfd4923d8ec8d964636729b9d1fe"
+    "evidence": "ReplacementAdmitted requests CheckOriginalBeforeStop. Progress, renewed quota, or leaving the limit screen can cancel the switch. The rotation property tests and the PTY test for progress during admission passed. Verified both shared guide examples and the README against the order of effects. The README FAQ and limit example describe the recheck, including renewed access before the pane switches.",
+    "fingerprint": "5e6ba0a9957cda4756bcf33c838aa98993c0d99515c6c25ccdbba2d56b378cef"
   },
   "rotation.reset": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "At b32b461 I followed the reset callback to the second Codex usage reading and the restored branch. Three mock terminal tests kept the same harness after confirmation and refused a different session's transcript and a writer in another profile.",
-    "fingerprint": "343df66089f351433c275a3646b8c9a0ac226a1120ef762f250e6a2673d46851"
+    "evidence": "At b32b461 I followed the reset callback to the second Codex usage reading and the restored branch. Three mock terminal tests kept the same harness after confirmation and refused a different session's transcript and a writer in another profile. The reset and handoff paragraphs keep a successful claim on the original harness.",
+    "fingerprint": "d8e14a58aa4085fd2f6ba6594a52a49dfb1f177afc5fc3b18df0d134fb1bb3da"
   },
   "rotation.signals": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "On 1795959 the Antigravity parser test recognized quota errors in completed system steps. The wrapper’s fresh_limit test rejected log-based switches for Antigravity and Claude Code. is_limit_state accepts only the Claude Code and Codex screen states. Changing either decision reopened review.",
-    "fingerprint": "7bfb9557a47a67a77666c4d6956b3cefab77e143b6700da9bb54539288df899a"
+    "evidence": "On 1795959 the Antigravity parser test recognized quota errors in completed system steps. The wrapper’s fresh_limit test rejected log-based switches for Antigravity and Claude Code. is_limit_state accepts only the Claude Code and Codex screen states. Changing either decision reopened review. The revised limit example and Antigravity note match the client split.",
+    "fingerprint": "b219aa79f00e8b7190e639bf743995f76920ef5ad1091b944a087d134f163db0"
+  },
+  "routing.threshold": {
+    "assessment": "supported",
+    "date": "2026-12-13",
+    "evidence": "At 3b2c027 the README launch test and 35 ranking and lease tests passed. Both strategies select B at 90% and A at 89% when B has used 60% weekly. With a 10 fuel reserve, B took Frontier at 79% weekly and A at 80%. Linked the numeric constants to both guides. A separate edit to the recent-limit timer left this example alone.",
+    "fingerprint": "cf53cc265421c84922f0ba45b96cb8aa009998ae36eeb6121cf35c385e647efe"
   },
   "session.continuation": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "Compared the guide’s continuation text with CONTINUE_PROMPT. The retry policy starts at 15 seconds, doubles to a 30-minute ceiling, and rejects a thirteenth attempt within six hours. Three autopilot tests exercised one reply after the delay, refusal, and the matching echo required for Enter. A limit follows a different path.",
-    "fingerprint": "86dd4cb35fe552e1cad9b7d1bbcd442e50dc4bae9f0dcc969695c3f15ec198b7"
+    "evidence": "Compared the guide’s continuation text with CONTINUE_PROMPT. The retry policy starts at 15 seconds, doubles to a 30-minute ceiling, and rejects a thirteenth attempt within six hours. Three autopilot tests exercised one reply after the delay, refusal, and the matching echo required for Enter. A limit follows a different path. The launch options link leads to the opt-outs. Confirmed the retry delay and upper bound in both guides.",
+    "fingerprint": "86889a0d8a0ef4ef1f0b4a4900b44b0375c604d3fe9d240b6eb6806269d32f3c"
+  },
+  "sync.session-row": {
+    "assessment": "supported",
+    "date": "2026-12-13",
+    "evidence": "The host replaces a pinned title and drops text in the outgoing session envelope. The 14 sent_text_tests passed. Compared the local facet filters, separate blob references, the Cloud Relay guide, and the relay session-fields implementation with a live request and a saved row described separately.",
+    "fingerprint": "0e71c753e5e518949b83d24852af41a19baafa174b99214a8efc70966e197255"
   },
   "telemetry.consent": {
     "assessment": "supported",
@@ -236,8 +254,8 @@
   "terminal.replay": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "AGENTS.md names the SVG grids and shared command. vlint.journeys.json runs both Cargo test targets. session_journey.rs writes the four named SVG checkpoints through support/mod.rs, which checks VLINT_WALK_DIR before RA_WALK_DIR. The two target suites passed 51 and 14 tests. The pinned read-forum and find-session walks wrote the named grids.",
-    "fingerprint": "f6b16c90517d2478ffad2539970f23de26a2eb12eea0bdd056beccb6ddeca277"
+    "evidence": "AGENTS.md names the SVG grids and shared command. vlint.journeys.json runs both Cargo test targets. session_journey.rs writes the four named SVG checkpoints through support/mod.rs, which checks VLINT_WALK_DIR before RA_WALK_DIR. The two target suites passed 51 and 14 tests. The pinned read-forum and find-session walks wrote the named grids. Compared the shared command with the pin in AGENTS.md and the README reference after merging the forge guide.",
+    "fingerprint": "c76605247f3438af95b412399bba76adbd49e0f76ad11ad1e9818637f3ec3701"
   },
   "trail.bundle": {
     "assessment": "supported",
@@ -254,7 +272,7 @@
   "update.interval": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "The update loop waits between 12 and 24 hours after the initial check. The jitter_stays_in_range test passed at 1795959. The source cases distinguish the recurring bounds from the initial delay.",
-    "fingerprint": "55c34e260780e8ee58fdf781ed3e6114e30cd376998be89cf60d9c843dc825b8"
+    "evidence": "The update loop waits between 12 and 24 hours after the initial check. The jitter_stays_in_range test passed at 1795959. The source cases distinguish the recurring bounds from the initial delay. The guide specifies the interval after the initial check.",
+    "fingerprint": "5f3a5556d86a46f41089b4546ee6f6f6b4c84a93819cb7a1a8ca1ac76d94c639"
   }
 }

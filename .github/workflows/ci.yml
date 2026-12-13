@@ -51,7 +51,7 @@ jobs:
       - name: Check names and citations against the pinned spec
         uses: vaportown/vapor-spec@4545ec6b1b192fe811a389765d75593b23bbc619 # main 2026-12-08
       - name: Install the verified Cumulus release
-        uses: vaportown/cumulus@b884d19e71ff6d456b3a3a2b00d5d14f363adf6c # v0.7.0
+        uses: vaportown/cumulus@1326825dd00e09e6eb2b6c919ac9a562b6ace20b # v0.7.1
       - name: Check claim prose and diagram labels apart from wire names
         run: bash scripts/test-cumulus-language.sh
       - name: Check which claims each source edit affects
@@ -173,7 +173,7 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --exclude vapor-view-peers --exclude vapor-vocab --exclude vapor-client --all-targets -- -D warnings
       - name: Install the verified Cumulus release for the Field replay
-        uses: vaportown/cumulus@b884d19e71ff6d456b3a3a2b00d5d14f363adf6c # v0.7.0
+        uses: vaportown/cumulus@1326825dd00e09e6eb2b6c919ac9a562b6ace20b # v0.7.1
       - name: Exercise passage retrieval and Field permissions in memory
         run: cargo run --locked -p vapor-search --example cumulus_field
       - name: Observe logind idle inhibition and process-death cleanup

@@ -200,8 +200,8 @@
     "reset.table": {
       "kind": "document",
       "path": "README.md",
-      "before": "Automatic Codex attempts and on-demand Claude resets on Mac",
-      "after": "Automatic Codex and Claude resets on Mac",
+      "before": "Automatic Codex attempts and on-demand Claude resets",
+      "after": "Manual claims only",
       "expect": ["reset.claude", "reset.background"]
     },
     "release.arm-guide": {
@@ -291,8 +291,8 @@
     "telemetry.configuration": {
       "kind": "document",
       "path": "README.md",
-      "before": "an absolute `XDG_CONFIG_HOME`",
-      "after": "a relative `XDG_CONFIG_HOME`",
+      "before": "a process with an absolute `XDG_CONFIG_HOME`",
+      "after": "every process with any XDG_CONFIG_HOME",
       "expect": ["telemetry.consent"]
     },
     "field.zero-guide": {
@@ -347,29 +347,29 @@
     "install.unknown-host": {
       "kind": "document",
       "path": "docs/mission-delivery.md",
-      "before": "it tries GNU instead",
+      "before": "it prefers static musl",
       "after": "it stops immediately",
       "expect": ["install.glibc"]
     },
     "install.sqlite-probe": {
       "kind": "document",
       "path": "docs/mission-delivery.md",
-      "before": "if that output is empty",
-      "after": "if that output mentions SQLite",
-      "expect": ["install.glibc"]
+      "before": "and falls back to `ldd --version`",
+      "after": "and ignores ldd",
+      "expect": ["install.glibc", "install.platforms"]
     },
     "install.directory-guide": {
       "kind": "document",
       "path": "README.md",
-      "before": "`~/.local/bin` (override with `VAPOR_INSTALL_DIR`)",
-      "after": "`/usr/local/bin` (override with `VAPOR_INSTALL_DIR`)",
+      "before": "`~/.local/bin` by default",
+      "after": "`/usr/local/bin` by default",
       "expect": ["install.directory", "install.layout"]
     },
     "install.linux-guide": {
       "kind": "document",
       "path": "README.md",
-      "before": "GNU archive needs glibc 2.39",
-      "after": "GNU archive needs glibc 2.41",
+      "before": "GNU build with glibc 2.39",
+      "after": "GNU build with glibc 2.28",
       "expect": ["install.platforms", "install.glibc"]
     },
     "install.command": {
@@ -382,8 +382,8 @@
     "install.instructions": {
       "kind": "document",
       "path": "README.md",
-      "before": "Apple silicon macOS, Linux x86_64, and Linux ARM64",
-      "after": "Intel macOS and Linux",
+      "before": "For Apple silicon Macs and Linux on x86-64 or ARM64",
+      "after": "For Intel Macs",
       "expect": ["install.platforms", "install.glibc"]
     },
     "forum.fetch": {
@@ -421,7 +421,7 @@
     },
     "land.change-gerrit-merge": {
       "path": "crates/vapor-core/src/forge.rs",
-      "before": "\"Revision-pinned Submit API\"",
+      "before": "\"Submit revision, no recall\"",
       "after": "\"Manual merge\"",
       "expect": ["land.forges"]
     },
@@ -525,28 +525,19 @@
       "path": "scripts/install.sh",
       "before": "Linux/aarch64 | Linux/arm64) fits=\"aarch64-unknown-linux-musl\" ;;",
       "after": "",
-      "expect": [
-        "install.platforms",
-        "install.glibc"
-      ]
+      "expect": ["install.platforms", "install.glibc"]
     },
     "install.misroute-default": {
       "path": "scripts/install.sh",
       "before": "\"aarch64-unknown-linux-musl\" sure",
       "after": "\"x86_64-unknown-linux-musl\" sure",
-      "expect": [
-        "install.platforms",
-        "install.glibc"
-      ]
+      "expect": ["install.platforms", "install.glibc"]
     },
     "install.os-selector": {
       "path": "scripts/install.sh",
       "before": "os=\"$(uname -s)\"",
       "after": "os=Linux",
-      "expect": [
-        "install.platforms",
-        "install.glibc"
-      ]
+      "expect": ["install.platforms", "install.glibc"]
     },
     "install.static-without-sqlite": {
       "path": "scripts/install.sh",
@@ -1520,77 +1511,77 @@
       "path": "crates/vapor-proto/src/lib.rs",
       "before": "NINETY_PERCENT: Self = Self(9_000);",
       "after": "NINETY_PERCENT: Self = Self(9_500);",
-      "expect": ["pool.ranking"],
-      "expectBroken": ["pool.ranking"]
+      "expect": ["pool.ranking", "routing.threshold"],
+      "expectBroken": ["pool.ranking", "routing.threshold"]
     },
     "pool.threshold": {
       "path": "crates/vapor-core/src/ranking.rs",
       "before": "w.used >= BasisPoints::NINETY_PERCENT",
       "after": "w.used > BasisPoints::NINETY_PERCENT",
-      "expect": ["pool.ranking"],
+      "expect": ["pool.ranking", "routing.threshold"],
       "expectBroken": ["pool.ranking"]
     },
     "pool.load": {
       "path": "crates/vapor-core/src/ranking.rs",
       "before": "i128::from(active_sessions) + 1",
       "after": "1",
-      "expect": ["pool.ranking", "pool.local"],
+      "expect": ["pool.ranking", "pool.local", "routing.threshold"],
       "expectBroken": []
     },
     "pool.reset-time": {
       "path": "crates/vapor-core/src/ranking.rs",
       "before": "resets_at.saturating_sub(now_secs).min(window_secs)",
       "after": "window_secs",
-      "expect": ["pool.ranking", "pool.local"],
+      "expect": ["pool.ranking", "pool.local", "routing.threshold"],
       "expectBroken": []
     },
     "pool.primary": {
       "path": "crates/vapor-core/src/ranking.rs",
       "before": "u.weekly.as_ref().or(u.five_hour.as_ref())",
       "after": "u.five_hour.as_ref().or(u.weekly.as_ref())",
-      "expect": ["pool.ranking", "pool.local"],
+      "expect": ["pool.ranking", "pool.local", "routing.threshold"],
       "expectBroken": []
     },
     "pool.order": {
       "path": "crates/vapor-core/src/ranking.rs",
       "before": "keyed.sort_by(|(ka, _), (kb, _)| ka.cmp(kb));",
       "after": "keyed.sort_by(|(ka, _), (kb, _)| kb.cmp(ka));",
-      "expect": ["pool.ranking", "pool.local"],
+      "expect": ["pool.ranking", "pool.local", "routing.threshold"],
       "expectBroken": ["pool.ranking", "pool.local"]
     },
     "pool.ready": {
       "path": "crates/vapor-core/src/ranking.rs",
       "before": "::Ready ||",
       "after": "::Ready &&",
-      "expect": ["pool.ranking"],
+      "expect": ["pool.ranking", "routing.threshold"],
       "expectBroken": []
     },
     "pool.held": {
       "path": "crates/vapor-core/src/ranking.rs",
       "before": "&& pinned != host_id",
       "after": "&& pinned == host_id",
-      "expect": ["pool.ranking"],
+      "expect": ["pool.ranking", "routing.threshold"],
       "expectBroken": []
     },
     "pool.strategy": {
       "path": "crates/vapor-core/src/health.rs",
       "before": "DrainStrategy::Spread => false",
       "after": "DrainStrategy::Spread => true",
-      "expect": ["pool.ranking"],
+      "expect": ["pool.ranking", "routing.threshold"],
       "expectBroken": []
     },
     "pool.active-window": {
       "path": "crates/vapor-core/src/health.rs",
       "before": "w.used.0 > 0 && w.resets_at_secs",
       "after": "w.used.0 > 500 && w.resets_at_secs",
-      "expect": ["pool.ranking"],
+      "expect": ["pool.ranking", "routing.threshold"],
       "expectBroken": []
     },
     "pool.health": {
       "path": "crates/vapor-core/src/health.rs",
       "before": "pub degraded: bool,",
       "after": "pub priority: bool,",
-      "expect": ["pool.ranking"],
+      "expect": ["pool.ranking", "routing.threshold"],
       "expectBroken": []
     },
     "pool.default": {
@@ -1632,21 +1623,21 @@
       "path": "crates/vapor-core/src/lease.rs",
       "before": "if effective_policy.allow_model_fallback && effective_tier == ModelTier::Frontier",
       "after": "if effective_tier == ModelTier::Frontier",
-      "expect": ["pool.ranking", "pool.local"],
+      "expect": ["pool.ranking", "pool.local", "routing.threshold"],
       "expectBroken": []
     },
     "pool.cross-client": {
       "path": "crates/vapor-core/src/lease.rs",
       "before": "if effective_policy.allow_cross_provider {",
       "after": "if false {",
-      "expect": ["pool.ranking", "pool.local"],
+      "expect": ["pool.ranking", "pool.local", "routing.threshold"],
       "expectBroken": []
     },
     "pool.policy": {
       "path": "crates/vapor-core/src/lease.rs",
       "before": "policy.allow_cross_provider && req.allow_cross_provider",
       "after": "policy.allow_cross_provider || req.allow_cross_provider",
-      "expect": ["pool.ranking", "pool.local"],
+      "expect": ["pool.ranking", "pool.local", "routing.threshold"],
       "expectBroken": []
     },
     "pool.fallback": {
@@ -1695,7 +1686,7 @@
       "path": "crates/vapor-core/src/ranking.rs",
       "before": "const FRESH_SECS: u64 = 15 * 60;",
       "after": "const FRESH_SECS: u64 = 30 * 60;",
-      "expect": ["pool.ranking", "pool.local"],
+      "expect": ["pool.ranking", "pool.local", "routing.threshold"],
       "expectBroken": []
     },
     "pool.other-limit": {
@@ -1715,8 +1706,8 @@
     "pool.summary": {
       "kind": "document",
       "path": "README.md",
-      "before": "`vapord` weighs remaining quota",
-      "after": "`vapord` ignores remaining quota",
+      "before": "Vapor can choose the subscription",
+      "after": "Vapor never chooses a subscription",
       "expect": ["pool.ranking"]
     },
     "pool.remove-local-watch": {
@@ -1736,9 +1727,9 @@
     "pool.setup": {
       "kind": "document",
       "path": "README.md",
-      "before": "Vapor chooses an eligible Claude harness.",
-      "after": "Vapor always chooses the first Claude harness.",
-      "expect": ["pool.ranking"]
+      "before": "Start the named client on an eligible harness",
+      "after": "Start the client on a random harness",
+      "expect": ["pool.ranking", "session.continuation"]
     },
     "pool.command-list": {
       "kind": "document",
@@ -1750,16 +1741,16 @@
     "pool.rotation": {
       "kind": "document",
       "path": "README.md",
-      "before": "and skips held harnesses.",
-      "after": "and prefers held harnesses.",
+      "before": "It skips held harnesses.",
+      "after": "It includes held harnesses.",
       "expect": ["pool.ranking", "rotation.order"]
     },
     "pool.faq": {
       "kind": "document",
       "path": "README.md",
-      "before": "while it saves an untouched one for later",
-      "after": "and always starts an untouched one first",
-      "expect": ["pool.ranking"]
+      "before": "daemon ranks eligible harnesses",
+      "after": "daemon takes the first harness",
+      "expect": ["pool.ranking", "rotation.order"]
     },
     "pool.local-doc": {
       "kind": "document",
@@ -1813,22 +1804,22 @@
     "docs.forge-list": {
       "kind": "document",
       "path": "README.md",
-      "before": "`vapor land --forges` | Watch",
-      "after": "`vapor land --hosts` | Watch",
-      "expect": ["land.forges"]
+      "before": "Watch one change from a Vapor session",
+      "after": "Watch every open change",
+      "expect": ["land.forges", "land.watch"]
     },
     "docs.forge-scope": {
       "kind": "document",
       "path": "docs/landing.md",
-      "before": "Tangled are watch-only. Run",
-      "after": "Tangled allow automatic merges. Run",
+      "before": "Forge capabilities vary by host",
+      "after": "All hosts have the same features",
       "expect": ["land.forges"]
     },
     "docs.forge-table": {
       "kind": "document",
       "path": "docs/forge-coverage.md",
-      "before": "Native auto-merge + recall",
-      "after": "Watch only",
+      "before": "Submit the named revision",
+      "after": "Submit the latest revision",
       "expect": ["land.forges"]
     },
     "docs.forge-guide": {
@@ -1836,7 +1827,7 @@
       "path": "crates/vapor/src/guide.md",
       "before": "`vapor land --forges` lists",
       "after": "`vapor land --hosts` lists",
-      "expect": ["land.forges"]
+      "expect": ["land.forges", "land.watch"]
     },
     "docs.cancel-deadline": {
       "kind": "document",
@@ -1855,8 +1846,8 @@
     "docs.cancel-merge-race": {
       "kind": "document",
       "path": "docs/landing.md",
-      "before": "the daemon reports it as merged.",
-      "after": "the daemon reports it as cancelled.",
+      "before": "The change merged first.",
+      "after": "The change stayed open.",
       "expect": ["land.cancel"]
     },
     "docs.cancel-restart": {
@@ -1869,22 +1860,22 @@
     "docs.cancel-status": {
       "kind": "document",
       "path": "docs/landing.md",
-      "before": "202 if cancellation is pending",
-      "after": "200 if cancellation is pending",
+      "before": "202 if the supervisor needs to finish it",
+      "after": "404 if the supervisor needs to finish it",
       "expect": ["land.cancel"]
     },
     "docs.cancel-other-merge": {
       "kind": "document",
       "path": "crates/vapor/src/guide.md",
-      "before": "without queueing a duplicate merge or recalling it",
-      "after": "while queueing a duplicate merge and recalling it",
-      "expect": ["land.cancel"]
+      "before": "Vapor queued. Check the forge",
+      "after": "someone else queued. Check the forge",
+      "expect": ["land.cancel", "land.forges"]
     },
     "docs.watch-length": {
       "kind": "document",
       "path": "README.md",
-      "before": "an unmerged change expires after 24 hours",
-      "after": "an unmerged change expires after 12 hours",
+      "before": "The watch can run for up to 24 hours",
+      "after": "The watch lasts 72 hours",
       "expect": ["land.duration", "land.forges", "land.watch"]
     },
     "docs.watch-phase": {
@@ -1897,29 +1888,29 @@
     "docs.watch-guide": {
       "kind": "document",
       "path": "crates/vapor/src/guide.md",
-      "before": "says that Vapor stopped watching.",
-      "after": "says that Vapor keeps watching.",
+      "before": "A watch can end after 24 hours",
+      "after": "A watch lasts 48 hours",
       "expect": ["land.duration"]
     },
     "docs.handoff-output": {
       "kind": "document",
       "path": "README.md",
-      "before": "It can contain terminal output and the original transcript path.",
-      "after": "It never contains terminal output or the original transcript path.",
+      "before": "up to 80 lines of terminal output",
+      "after": "all terminal output",
       "expect": ["rotation.handoff"]
     },
     "docs.handoff-alt": {
       "kind": "document",
       "path": "README.md",
-      "before": "same pane with a handoff",
-      "after": "new tab with a handoff",
+      "before": "same pane with up to 20",
+      "after": "other pane with up to 30",
       "expect": ["rotation.handoff"]
     },
     "docs.handoff-transcript": {
       "kind": "document",
       "path": "README.md",
-      "before": "Vapor skips copying the native transcript",
-      "after": "Vapor copies the native transcript",
+      "before": "Vapor skips the native log.",
+      "after": "Vapor copies the log.",
       "expect": ["rotation.handoff"]
     },
     "docs.handoff-path": {
@@ -1932,30 +1923,30 @@
     "docs.switch-first": {
       "kind": "document",
       "path": "README.md",
-      "before": "ready before it stops the original session",
-      "after": "ready after it stops the original session",
+      "before": "ready before it stops Claude Code or Codex",
+      "after": "stopped before it starts Claude Code or Codex",
       "expect": ["rotation.handoff", "rotation.order"]
     },
     "docs.switch-cancel": {
       "kind": "document",
       "path": "README.md",
-      "before": "If the original has resumed work, Vapor cancels the switch.",
-      "after": "If the original has resumed work, Vapor completes the switch.",
+      "before": "If the original resumes work",
+      "after": "If the replacement resumes work",
       "expect": ["rotation.order"]
     },
     "docs.switch-client": {
       "kind": "document",
       "path": "README.md",
-      "before": "it keeps the session on its launch harness at that limit",
-      "after": "it switches the session to another harness at that limit",
+      "before": "Antigravity stays on its launch harness",
+      "after": "Antigravity switches at the limit",
       "expect": ["rotation.signals"]
     },
     "docs.switch-reset": {
       "kind": "document",
       "path": "README.md",
-      "before": "If the reset restores access, the session stays on the same harness.",
-      "after": "If the reset restores access, the session switches to another harness.",
-      "expect": ["rotation.order", "rotation.reset"]
+      "before": "a successful [banked reset]",
+      "after": "a failed [banked reset]",
+      "expect": ["rotation.order", "rotation.reset", "rotation.signals"]
     },
     "docs.continue-delay": {
       "kind": "document",
@@ -2086,8 +2077,8 @@
     "docs.update-interval": {
       "kind": "document",
       "path": "README.md",
-      "before": "every 12 to 24 hours, falling back",
-      "after": "every 12 to 24 hours after the first failure, falling back",
+      "before": "every 12 to 24 hours after",
+      "after": "every two hours after",
       "expect": ["update.interval"]
     },
     "docs.control-landing": {
@@ -2121,30 +2112,30 @@
     "docs.control-guide": {
       "kind": "document",
       "path": "crates/vapor/src/guide.md",
-      "before": "End your turn, unless other work remains.",
-      "after": "End your turn when the work is done.",
+      "before": "End your turn unless other work remains.",
+      "after": "Leave a note when done.",
       "expect": []
     },
     "docs.watch-only-flag": {
       "kind": "document",
       "path": "crates/vapor/src/guide.md",
-      "before": "Run `vapor land --no-merge` to have",
-      "after": "Run `vapor land --merge` to have",
-      "expect": ["land.watch"]
+      "before": "to watch the checks from this session",
+      "after": "to merge at once",
+      "expect": ["land.watch", "land.forges"]
     },
     "docs.watch-only-default": {
       "kind": "document",
       "path": "docs/landing.md",
-      "before": "watches and reports the checks and queues no merge",
-      "after": "watches and reports the checks and queues a merge",
+      "before": "omitting `--no-merge` asks Vapor",
+      "after": "omitting --no-merge never asks Vapor",
       "expect": ["land.watch"]
     },
     "docs.watch-upgrade": {
       "kind": "document",
       "path": "docs/landing.md",
-      "before": "`--merge` upgrades a running watch-only landing",
-      "after": "`--no-merge` upgrades a running watch-only landing",
-      "expect": ["land.watch"]
+      "before": "This can upgrade a watch in place",
+      "after": "This never upgrades a watch",
+      "expect": ["land.watch", "land.forges"]
     },
     "docs.watch-only-cmd": {
       "kind": "document",
@@ -2156,8 +2147,8 @@
     "docs.watch-agent": {
       "kind": "document",
       "path": "docs/landing.md",
-      "before": "tells it to run `vapor land --no-merge`",
-      "after": "tells it to run `vapor land --merge`",
+      "before": "The [primer](agents.md) points agents",
+      "after": "The primer never directs agents",
       "expect": ["land.watch"]
     },
     "docs.watch-primer": {
@@ -2184,8 +2175,8 @@
     "docs.watch-api": {
       "kind": "document",
       "path": "docs/landing.md",
-      "before": "\"merge\": true, \"upgrade_merge\": false",
-      "after": "\"merge\": true, \"upgrade_merge\": true",
+      "before": "To upgrade a watch, request a merge",
+      "after": "To upgrade a watch, avoid a merge",
       "expect": ["land.watch"]
     },
     "docs.replay-format": {
@@ -2227,14 +2218,14 @@
       "path": "crates/vapord/src/landing.rs",
       "before": "upgrade_merge: req.upgrade_merge,",
       "after": "upgrade_merge: req.merge,",
-      "expect": ["land.watch"],
+      "expect": ["land.watch", "land.forges"],
       "expectBroken": ["land.watch"]
     },
     "watch.join": {
       "path": "crates/vapor-store/src/landings.rs",
       "before": "SET merge = MIN(merge, ?2)",
       "after": "SET merge = MAX(merge, ?2)",
-      "expect": ["land.watch"],
+      "expect": ["land.watch", "land.forges"],
       "expectBroken": []
     },
     "watch.queue": {
@@ -2247,8 +2238,8 @@
     "docs.watch-readme": {
       "kind": "document",
       "path": "README.md",
-      "before": "Use `vapor land --no-merge` to receive",
-      "after": "Use `vapor land --merge` to receive",
+      "before": "Use `vapor land --no-merge` for a short watch",
+      "after": "Use vapor land for a short watch",
       "expect": ["land.duration", "land.forges", "land.watch"]
     },
     "release.gnu-runtime": {
@@ -2351,8 +2342,8 @@
     },
     "install.unknown-libc": {
       "path": "docs/mission-delivery.md",
-      "before": "or an unidentified C library",
-      "after": "or a usable SQLite library",
+      "before": "when the release lists only GNU",
+      "after": "on all older systems",
       "expect": ["install.glibc"],
       "kind": "document"
     },
@@ -2450,50 +2441,50 @@
     "docs.head-direct": {
       "kind": "document",
       "path": "docs/landing.md",
-      "before": "--<method> --match-head-commit <sha>",
-      "after": "--<method>",
+      "before": "retry once without `--auto`",
+      "after": "retry repeatedly without the head guard",
       "expect": ["land.head"]
     },
     "docs.head-moved": {
       "kind": "document",
       "path": "docs/landing.md",
-      "before": "If the head moved between reads, Vapor discards that poll.",
-      "after": "If the head moved between reads, Vapor uses the earlier results.",
-      "expect": ["land.head"]
+      "before": "If the head moved between reads, Vapor discards",
+      "after": "If the head moved between reads, Vapor trusts",
+      "expect": ["land.head", "land.checks"]
     },
     "docs.head-reads": {
       "kind": "document",
       "path": "docs/landing.md",
-      "before": "two to four `gh` calls",
-      "after": "two or three `gh` calls",
+      "before": "A poll reads the pull request",
+      "after": "A poll ignores the pull request",
       "expect": ["land.head"]
     },
     "docs.checks-cancelled": {
       "kind": "document",
       "path": "docs/landing.md",
-      "before": "No check on the head commit failed or was cancelled, required or not.",
-      "after": "No check on the head commit failed. A cancelled check counts as skipped.",
-      "expect": ["land.checks"]
+      "before": "failed or cancelled blocks a new merge request",
+      "after": "cancelled permits a merge request",
+      "expect": ["land.checks", "land.forges"]
     },
     "docs.checks-skipped": {
       "kind": "document",
       "path": "docs/landing.md",
-      "before": "Every check the repository requires passed or was skipped.",
-      "after": "Every check the repository requires passed.",
+      "before": "each named required check must pass or be skipped",
+      "after": "each named check may be pending",
       "expect": ["land.checks"]
     },
     "docs.checks-status": {
       "kind": "document",
       "path": "docs/landing.md",
-      "before": "including status checks.",
-      "after": "excluding status checks.",
+      "before": "then other checks if it found none",
+      "after": "without considering other checks",
       "expect": ["land.checks"]
     },
     "docs.checks-count": {
       "kind": "document",
       "path": "docs/landing.md",
-      "before": "two consecutive successful reads",
-      "after": "one successful read",
+      "before": "pass on two consecutive reads",
+      "after": "pass on three reads",
       "expect": ["land.checks"]
     },
     "docs.checks-empty": {
@@ -2506,8 +2497,8 @@
     "docs.checks-timeout": {
       "kind": "document",
       "path": "docs/landing.md",
-      "before": "five minutes after it first saw the head commit",
-      "after": "ten minutes after the commit was pushed",
+      "before": "sees no checks for five minutes",
+      "after": "sees no checks for an hour",
       "expect": ["land.checks"]
     },
     "docs.checks-reset": {
@@ -3116,6 +3107,206 @@
       "after": "with readonly(args.trail_db) as probe:",
       "expect": ["history.import"],
       "expectBroken": []
+    },
+    "routing.eighty-value": {
+      "path": "crates/vapor-proto/src/lib.rs",
+      "before": "pub const EIGHTY_PERCENT: Self = Self(8_000);",
+      "after": "pub const EIGHTY_PERCENT: Self = Self(7_500);",
+      "expect": ["pool.ranking", "routing.threshold"],
+      "expectBroken": ["pool.ranking", "routing.threshold"]
+    },
+    "routing.example-a": {
+      "kind": "document",
+      "path": "README.md",
+      "before": "90% | 10%",
+      "after": "90% | 77%",
+      "expect": ["routing.threshold"]
+    },
+    "routing.example-b": {
+      "kind": "document",
+      "path": "README.md",
+      "before": "20% | 60%",
+      "after": "20% | 77%",
+      "expect": ["routing.threshold"]
+    },
+    "integration.threshold": {
+      "kind": "document",
+      "path": "README.md",
+      "before": "Change A's reading to 89%",
+      "after": "Change A's reading to 90%",
+      "expect": ["routing.threshold"]
+    },
+    "integration.join": {
+      "kind": "document",
+      "path": "docs/landing.md",
+      "before": "unless you ask to upgrade it",
+      "after": "even if you ask to upgrade it",
+      "expect": ["land.watch"]
+    },
+    "integration.new": {
+      "kind": "document",
+      "path": "README.md",
+      "before": "On a new watch, omitting",
+      "after": "On a new watch, supplying",
+      "expect": ["land.forges", "land.duration", "land.watch"]
+    },
+    "integration.window": {
+      "kind": "document",
+      "path": "README.md",
+      "before": "with less weekly allowance",
+      "after": "with more weekly allowance",
+      "expect": ["pool.ranking"]
+    },
+    "integration.slot": {
+      "kind": "document",
+      "path": "README.md",
+      "before": "Each tab holds up to four",
+      "after": "Each tab holds up to six",
+      "expect": ["dispatch.placement"]
+    },
+    "integration.fallback-human": {
+      "path": "crates/vapor-core/src/messaging.rs",
+      "before": "if matches!(state, SessionDeliveryState::HumanActive) {",
+      "after": "if false {",
+      "expect": ["messaging.fallback"]
+    },
+    "integration.fallback-mode": {
+      "path": "crates/vapor-core/src/messaging.rs",
+      "before": "if supports_btw {",
+      "after": "if !supports_btw {",
+      "expect": ["messaging.fallback"]
+    },
+    "integration.fallback-doc": {
+      "kind": "document",
+      "path": "README.md",
+      "before": "the message waits for a free prompt",
+      "after": "the message always interrupts",
+      "expect": ["messaging.fallback"]
+    },
+    "integration.fallback-urgent": {
+      "kind": "document",
+      "path": "crates/vapor/src/guide.md",
+      "before": "typing or deciding",
+      "after": "asleep or deciding",
+      "expect": ["messaging.fallback"]
+    },
+    "integration.relay-title": {
+      "path": "crates/vapor-store/src/scrub.rs",
+      "before": "fields.insert(\"title_pinned\".into(), Value::Bool(false));",
+      "after": "fields.insert(\"title_pinned\".into(), Value::Bool(true));",
+      "expect": ["sync.session-row"]
+    },
+    "integration.relay-doc": {
+      "kind": "document",
+      "path": "README.md",
+      "before": "even if you pinned a title",
+      "after": "unless you pinned a title",
+      "expect": ["sync.session-row"]
+    },
+    "integration.relay-fields": {
+      "kind": "document",
+      "path": "README.md",
+      "before": "Its repository, URL, and detail are empty.",
+      "after": "Its URL is public.",
+      "expect": ["sync.session-row"]
+    },
+    "integration.forge-host": {
+      "kind": "document",
+      "path": "docs/forge-coverage.md",
+      "before": "and Azure auto-complete",
+      "after": "and CodeCommit",
+      "expect": ["land.forges"]
+    },
+    "integration.forge-gitlab": {
+      "kind": "document",
+      "path": "docs/landing.md",
+      "before": "as passing and a manual job",
+      "after": "as failing and a manual job",
+      "expect": ["land.forges", "land.checks"]
+    },
+    "integration.forge-queue": {
+      "kind": "document",
+      "path": "docs/landing.md",
+      "before": "leaves a queued pull request",
+      "after": "also removes the pull request",
+      "expect": ["land.cancel"]
+    },
+    "integration.forge-ceiling": {
+      "kind": "document",
+      "path": "docs/landing.md",
+      "before": "The last poll can finish later",
+      "after": "The last poll must finish earlier",
+      "expect": ["land.cancel"]
+    },
+    "integration.routing-setup": {
+      "kind": "document",
+      "path": "README.md",
+      "before": "Both are healthy, idle, and eligible",
+      "after": "Both are held and ineligible",
+      "expect": ["pool.ranking", "routing.threshold"]
+    },
+    "passage.doctor-invoke": {
+      "kind": "document",
+      "path": "README.md",
+      "before": "vapor harness status\nvapor doctor\n",
+      "after": "vapor harness status\nvapor --help\n",
+      "expect": ["cli.doctor"]
+    },
+    "passage.doctor-offline": {
+      "kind": "document",
+      "path": "README.md",
+      "before": "can exit successfully with the service offline",
+      "after": "fails whenever the service goes offline",
+      "expect": ["cli.doctor"]
+    },
+    "passage.watch-example": {
+      "kind": "document",
+      "path": "docs/landing.md",
+      "before": "vapor land --no-merge\nvapor land --list",
+      "after": "vapor land --merge\nvapor land --list",
+      "expect": ["land.watch"]
+    },
+    "passage.watch-other": {
+      "kind": "document",
+      "path": "docs/landing.md",
+      "before": "Watch a change on another forge",
+      "after": "Merge a change on another forge",
+      "expect": ["land.watch"]
+    },
+    "passage.watch-quote": {
+      "kind": "document",
+      "path": "docs/landing.md",
+      "before": "> After pushing from a Vapor session",
+      "after": "> Before pushing from a Vapor session",
+      "expect": ["land.watch"]
+    },
+    "passage.watch-followup": {
+      "kind": "document",
+      "path": "docs/session-messaging-and-pr-shepherd.md",
+      "before": "for the checks on a change you pushed",
+      "after": "for every future change",
+      "expect": ["land.watch"]
+    },
+    "passage.watch-forge": {
+      "kind": "document",
+      "path": "docs/forge-coverage.md",
+      "before": "to watch one change",
+      "after": "to merge the change",
+      "expect": ["land.watch"]
+    },
+    "passage.watch-url": {
+      "kind": "document",
+      "path": "docs/forge-coverage.md",
+      "before": "vapor land --no-merge \"$CHANGE_URL\"",
+      "after": "vapor land \"$CHANGE_URL\"",
+      "expect": ["land.watch"]
+    },
+    "passage.watch-review": {
+      "kind": "document",
+      "path": "README.md",
+      "before": "watches checks from a Vapor session",
+      "after": "queues a merge from a Vapor session",
+      "expect": ["land.watch", "land.forges"]
     }
   }
 }

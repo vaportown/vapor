@@ -93,20 +93,34 @@ The Mission model covers admission, competing launch claims, controller restart,
 
 The archive contains one native runtime under the names `vapor` and `vapord`. Either file can be copied and run under its public name. Cargo builds each command independently for source installations. The package keeps the plugin host in a separate executable and process. The CLI and daemon keep their own entry points, process lifetimes, and panic handling.
 
-Vapor 0.7.3 runs on x86-64 Ubuntu 24.04 with glibc 2.39 and system SQLite 3.45. The release job built and exercised the GNU archive on 24.04, then installed and exercised those same bytes on 26.04. The earlier 0.7.0 through 0.7.2 GNU archives require glibc 2.43. [Vapor 0.7.3 downloads](https://github.com/vaportown/vapor/releases/tag/v0.7.3) · [Ubuntu package checks](https://github.com/vaportown/vapor/actions/runs/47788838005)
+### Which Linux archive the installer chooses
 
-### Choosing a Linux archive
+On an x86-64 host, the distribution name alone cannot tell you which binary to install. Two machines on Ubuntu 24.04 can need different archives because one lacks the SQLite runtime library.
+
+| Linux host | Archive the installer selects |
+| --- | --- |
+| x86-64 with glibc 2.39 or later and `libsqlite3.so.0` | GNU, linked to the system libraries |
+| x86-64 with older glibc, musl, or no system SQLite library | Static musl, with SQLite included |
+| ARM64 | Static musl, with SQLite included |
 
 <!-- watch[install.glibc] -->
-On x86-64 Linux, the installer defaults to the GNU archive when it detects glibc 2.39 or later and `libsqlite3.so.0`. It selects the static musl archive for older glibc, musl, missing SQLite, or an unidentified C library. The static archive includes SQLite.
+The [installer](../scripts/install.sh) checks `getconf GNU_LIBC_VERSION` and falls back to `ldd --version`. It looks for SQLite in `ldconfig -p` and the system library directories. Set `VAPOR_TARGET` to select a build for your architecture explicitly. Forcing the GNU build on a host that lacks either library can leave you with a binary that cannot start.
 
-The installer reads `getconf GNU_LIBC_VERSION` and `ldd --version` to identify the C library. It looks for SQLite in `ldconfig -p` output or, if that output is empty, in library directories.
+The installer checks the release's `SHA256SUMS` before choosing an archive. If it cannot identify the C library, it prefers static musl and can use GNU when the release lists only GNU. If it knows the host needs musl and the release lacks that archive, it stops before replacing the installation. A download or checksum failure stops the install. [Release choice tests](../scripts/test-install-release-choice.py)
 
-The [installer](../scripts/install.sh) checks the format of `SHA256SUMS` and looks up the selected archive. Releases through 0.7.8 offered only the GNU build for x86-64 Linux. If the static build is absent and the installer detected an incompatibility, it stops before replacing any files. If it could not identify the C library, it tries GNU instead. If download retries fail or the checksum differs, the installer stops. [Installer release tests](../scripts/test-install-release-choice.py)
+For a pinned release, check the tag. Through 0.7.8, x86-64 Linux releases offered only GNU. Releases 0.7.0 through 0.7.2 require glibc 2.43. The [0.7.3 release](https://github.com/vaportown/vapor/releases/tag/v0.7.3) ran with glibc 2.39 and SQLite 3.45 on Ubuntu 24.04. The [release job](https://github.com/vaportown/vapor/actions/runs/47788838005) installed and ran the same archive on Ubuntu 26.04.
 
-In the performance tests, mostly SQLite work, the static build took about 1.2 times as long as the GNU build on three x86-64 CPU types. On one ARM64 CPU type, the two builds took about the same time. Peak memory was 52.4 to 52.5 MiB for the static build and 47.2 to 47.9 MiB for GNU. Those figures cover the benchmark run. Before SQLite had its own allocator, the x86-64 static build took about twice as long as GNU.
+### What the Linux checks measure
 
-[Release tests](../scripts/test-install-containers.sh) install the static build on Ubuntu 22.04, Debian 12, AlmaLinux 9, Alpine, and Ubuntu 24.04 without SQLite. They install the GNU build on Ubuntu 24.04 with SQLite. Each container has a read-only root and no network. The test runs `vapor trail`, starts `vapord`, and reads daemon health through the socket with `vapor daemon status`. The [static binary check](../scripts/check-static-binary.sh) rejects a musl executable that requests a program interpreter or a shared library.
+The [container test](../scripts/test-install-containers.sh) installs without a network on a read-only root. On Ubuntu 22.04, Debian 12, AlmaLinux 9, Alpine, and stock Ubuntu 24.04 without SQLite, it expects musl. Adding SQLite to Ubuntu 24.04 changes the expected archive to GNU. In each container, the test runs `vapor trail`, starts `vapord`, and calls `vapor daemon status` through the local socket. A [separate check](../scripts/check-static-binary.sh) rejects a musl executable with a program interpreter or a shared library dependency.
+
+The performance tests spend most of their time in SQLite. Treat the figures below as measurements of that workload. They do not estimate how much memory a long-running daemon retains.
+
+| Measurement | Static build compared with glibc |
+| --- | --- |
+| Elapsed time on x86-64, three runner CPU types | About 1.2 times as long. Before SQLite had its own allocator, it took about twice as long. |
+| Elapsed time on ARM64, one runner CPU type | About the same |
+| Peak memory | 52.4 to 52.5 MiB for static versus 47.2 to 47.9 MiB for glibc, a difference of 4.5 to 5.3 MiB |
 
 ### Release size limits
 
@@ -129,8 +143,6 @@ The [archive check](../scripts/runtime-sizes.py) measures extracted file sizes a
 
 <!-- claim[install.layout] -->
 For a non-root installation under your home directory, the installer links the commands through `current`. An upgrade switches `current` to a new release directory in one rename. As root or outside your home directory, the installer replaces each executable by rename.
-
-The installer locks the destination directory during publication. Running processes keep their original executable. If a rename fails or the installer catches an interruption during publication, it attempts to restore the previous paths under the lock. If restoration fails, the installer reports where it kept the previous files. After an abrupt shutdown, rerun the installer to complete the installation.
 
 The published 0.6.7 and 0.7.0 Mac archives were exercised on the same disposable project. The older daemon created a Forum thread, a reply, and a harness lease. The newer daemon read them and created a manual Mission. Starting 0.6.7 and then 0.7.0 again preserved the thread, lease, and Mission. Repeating the original create request returned its recorded result.
 

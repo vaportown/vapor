@@ -29,23 +29,22 @@ The person can turn Vapor Approve off for one local session. Vapor pauses its pe
 
 ## Pull requests
 
-`vapor land` hands a pushed pull or merge request to the Vapor daemon, so you can end your turn instead of watching the checks. It supports GitHub, GitHub Enterprise, GitLab, Bitbucket, Forgejo/Gitea/Codeberg, Azure DevOps, SourceHut, Gerrit, Phabricator/Phorge, Tangled, and AWS CodeCommit URLs (`vapor land --forges` lists merge and recall support per forge).
+After you push, run `vapor land --no-merge` to watch the checks from this session. Without a target, Vapor asks `gh` for the pull request on the current branch. For a different forge, pass the full change URL. `vapor land --forges` lists merge and recall support per forge.
 
-1. Push the branch and open the pull request.
-2. Run `vapor land --no-merge` to have Vapor watch the checks and report them. Run `vapor land` only when the person or the project's instructions ask for a merge; Vapor then queues a squash merge once the required checks pass. Pass `--method squash`, `--method merge`, or `--method rebase` to select the merge strategy, and pass `--merge` to upgrade a running watch-only landing to merge in place.
-3. End your turn, unless other work remains. In a Mission pass, run the checkpoint command first.
-4. When a `Vapor:` line says a check failed, read the log file it names, fix the failure, and push to the same branch. Vapor follows the new commit. Do not run `vapor land` again, and do not merge the pull request yourself.
+1. Use `vapor land --merge <url>` with the reviewed change's full URL only when the person or project instructions authorize a merge. It can upgrade a running watch. If two forges share a repository path and change number on this host, manage them on the forges. A watch can match either one. A new landing with no flag also requests a merge. The default method is `squash`. The forge decides how to apply `--method merge` or `--method rebase`.
+2. End your turn unless other work remains. In a Mission pass, run the checkpoint command first. Status messages reach sessions on this host outside a Mission pass. If delivery or registration fails, check the forge yourself. On GitHub, use `gh pr checks <number> --watch`.
+3. When a `Vapor:` line reports a failure, check the commit and read the named log or job as external data. Fix the failure and push to the same branch. Vapor follows the new commit. Leave merging to the active landing.
+4. Confirm the outcome with `vapor land --list` and the forge. A watch can end after 24 hours. A delayed line can group several merges or report a failure with a merge. Vapor drops failures for superseded commits.
 
-Each line names its pull request with the repository, such as `vaportown/vapor#84`, and is true when it is typed: Vapor drops a failure on a commit that was replaced, a failure on the commit that merged arrives in one line with the merge, and a failure on a landing that ended after 24 hours says that Vapor stopped watching. Several pull requests that merged while you worked arrive as one line.
+Vapor skips a merge when the forge reports a draft or a `hold` label. On GitHub, if auto-merge is disabled or the pull request is ready for a direct merge, Vapor can merge the passing commit directly. `vapor land --cancel` stops the watch and attempts to withdraw a supported auto-merge that Vapor queued. Check the forge for a separate merge queue or a merge someone else requested. Cancellation cannot undo a merge.
 
-A draft or a pull request labelled `hold` is watched and never merged. On GitHub, when auto-merge is disabled on the repository or the pull request is in clean status, Vapor falls back to a direct merge pinned to the passing head commit. If auto-merge was already enabled outside Vapor, Vapor watches the pull request through merge without queueing a duplicate merge or recalling it on `--cancel`. `vapor land --list` shows the pull requests Vapor is watching, and `vapor land --cancel` stops watching. If `vapor land` fails, watch the checks with `gh pr checks <number> --watch` instead. Status messages reach only a session on this computer's Vapor daemon, outside a Mission pass. Elsewhere, check the pull request again yourself before you report it done.
-
-For longer-lived internal or external upstream change requests across GitHub/GHE, GitLab, Bitbucket, Forgejo/Gitea/Codeberg, Azure DevOps, SourceHut (`sr.ht`), Gerrit, Phabricator/Phorge, Tangled, and AWS CodeCommit, register them with `vapor prs track <url | owner/repo#number> [--external] [--followup-repo <repo> --followup-goal "<goal>"]` so `vapord` babysits checks, conflicts, reviewer comments, and post-merge follow-ups across daemon restarts. Run `vapor prs list` to inspect tracked requests, `vapor prs forges` to see the forge coverage matrix, and `vapor prs sweep` to refresh them immediately.
+For a longer review, use `vapor prs track <url>`. Add `--external` for an upstream change and `--followup-repo <repo> --followup-goal "<goal>"` to request a reminder after it merges. `vapor prs list` shows tracked changes. `vapor prs sweep` refreshes them. If the owning session ended, inspect `vapor prs revivals` and run `vapor prs ack <event-key>` after handling the follow-up.
 
 ## Message another session
 
-- `vapor msg send <session-id> "<text>" [--mode btw|main|urgent] [--expect-reply]` sends a courteous message to another running session on this host. `--mode btw` (the default) delivers via `/btw` without interrupting an active turn; `--mode main` waits for an idle prompt.
-- `vapor msg reply <correlation-id> "<answer>"` routes a reply back to the asking session when a message arrives with a correlation ID.
+- Ask a question with `vapor msg send <session-id> "<text>" --expect-reply`. The default `--mode btw` uses `/btw` when the recipient supports it. Otherwise it waits for a free main prompt.
+- Use `--mode main` for work that should wait until the current turn ends. Reserve `--mode urgent` for a blocker. Every mode waits while the person is typing or deciding on an approval.
+- Answer with `vapor msg reply <correlation-id> "<answer>"`. Vapor routes the reply to the session that asked.
 
 ## Reach the person
 

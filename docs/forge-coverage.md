@@ -1,88 +1,113 @@
-# Forge coverage matrix
+# What Vapor can do on each Git forge
 
-Vapor supports change requests across ten git forge families in both `vapor land` (short-lived CI watch and auto-merge) and `vapor prs` (durable babysitting, reviewer alerts, revival packets, and post-merge follow-up obligations). Run `vapor prs forges` or `vapor land --forges` (add `--json` for machine-readable output) to inspect the same table directly from the CLI.
+Before asking Vapor to merge a change, look at the signal your forge sends. A green result might mean that a test passed, that a reviewer approved the change, or that the forge accepted a status from another service.
+
+```sh
+vapor land --forges
+vapor prs forges --json
+```
+
+Both commands read the [same table](../crates/vapor-core/src/forge.rs) without contacting a forge. Use [`vapor land --no-merge`](landing.md) inside a Vapor session to watch one change. Use [`vapor prs track`](session-messaging-and-pr-shepherd.md#pull-request-shepherding-vapor-prs) to follow a review across restarts, including a patch you sent upstream.
 
 ## Coverage matrix
 
-| Forge | Change request | Auth & CLI | `vapor prs` track & watch | `vapor prs` discovery | Revivals & follow-ups | `vapor land` checks | Failed log tail | Merge & recall | Self-hosted |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| **GitHub / Enterprise** | Pull request | `gh` CLI (`GH_HOST` for Enterprise) | Full | Owner & author | Full | Full | Actions job logs | Native auto-merge + recall | Full (GHE) |
-| **GitLab** | Merge request | `glab` CLI or `GITLAB_TOKEN` / `GL_TOKEN` | Full (nested subgroups) | Group & author | Full | Full (CI pipelines) | Job trace link | Auto-merge (MWPS) + recall | Full (self-managed) |
-| **Bitbucket** | Pull request | `BITBUCKET_TOKEN` or `BITBUCKET_USERNAME` + `BITBUCKET_APP_PASSWORD` | Full (Cloud REST 2.0 + DC REST 1.0) | Explicit URL / track | Full | Full (commit statuses) | Check status link | Squash merge when checks pass | Full (Data Center) |
-| **Forgejo / Gitea / Codeberg** | Pull request | `FORGEJO_TOKEN` / `GITEA_TOKEN` (optional for public repos) | Full | Explicit URL / track | Full | Full (commit statuses) | Check status link | Squash merge when checks pass | Full (any instance) |
-| **Azure DevOps Repos** | Pull request | `az` CLI or `AZURE_DEVOPS_EXT_PAT` / `AZDO_PAT` | Full | Explicit URL / track | Full | Full (PR statuses) | Check status link | Native auto-complete + recall | Full (Azure DevOps Server) |
-| **SourceHut (`sr.ht`)** | Patchset | `SRHT_TOKEN` / `SOURCEHUT_TOKEN` or `hut` CLI | Full (`lists.sr.ht` GraphQL) | Explicit URL / track | Full | Watch patchset status (`--no-merge`) | Patchset URL link | Patch apply via `hut` / `git am` (email workflow) | Full (custom `sr.ht`) |
-| **Gerrit Code Review** | Change | `GERRIT_TOKEN` or `GERRIT_USER` + `GERRIT_PASSWORD` (optional for public) | Full (REST + XSSI guard) | Owner & project query | Full | Full (Checks API + `Verified` label) | Check run link | Revision-pinned Submit API | Full (GoogleSource / any host) |
-| **Phabricator / Phorge** | Revision | `CONDUIT_TOKEN` / `PHABRICATOR_TOKEN` | Full (Conduit Differential) | Explicit URL / track | Full | Full (Harbormaster buildables) | Harbormaster build link | Local `arc land` (no server merge API) | Full (any instance) |
-| **Tangled (ATProto)** | Pull request | `TANGLED_TOKEN` (optional for public repos) | Full (XRPC / appview) | Explicit URL / track | Full | Spindle checks (watch-only) | Pull request link | Manual / knot merge | Full (custom knot/appview) |
-| **AWS CodeCommit** | Pull request | `aws` CLI (IAM / `AWS_PROFILE`) | Full (`aws codecommit`) | Explicit URL / track | Full | Approval rule evaluation | Console PR link | Squash merge via `aws` CLI | AWS commercial & GovCloud regions |
+These 10 forge families accept an explicit change URL. The last column describes what Vapor can request **when you authorize a merge**. Repository policy can refuse it.
+
+| Forge | What the landing reads | What Vapor can request |
+| --- | --- | --- |
+| GitHub and GitHub Enterprise | Pull request checks and required check names. An Actions job can supply a log excerpt. | Auto-merge pinned to the head commit. Vapor can withdraw it or [try a direct merge](landing.md#when-the-merge-is-queued) on certain refusals. |
+| GitLab | Jobs in the head pipeline, including projects in nested groups. A failed job with `allow_failure` counts as passing. | Merge when the pipeline succeeds, with the expected commit. Vapor can cancel that request. |
+| Azure Repos | Pull request statuses for the organization, project, and repository | Set auto-complete or withdraw it before the merge. |
+| Bitbucket | Pull request statuses on Cloud, commit build statuses on Data Center | Direct merge. Vapor reads the head again before sending the request. A push can race that request. |
+| Forgejo, Gitea, and Codeberg | Combined status of the head commit | Direct merge with the expected head in `head_commit_id`. |
+| Gerrit | Checks on the current revision and the Verified label | Submit the named revision. The project chooses the submit strategy. |
+| AWS CodeCommit | Approval rules for the pull request revision | Direct merge with the source commit ID. Verify CI separately. |
+| SourceHut | Patchset status on the mailing list. The adapter returns no build checks. | Watch only. The maintainer applies the patches locally with `hut` or `git am`. |
+| Phabricator and Phorge | Harbormaster builds for a Differential revision | Watch only. The maintainer can use `arc land` locally. |
+| Tangled | Spindle checks for the pull request | Watch only. The maintainer merges on the knot or in the web interface. |
+
+**For a SourceHut patchset**, use `vapor prs track`. A landing that sees no checks for five minutes can stop while the patch is under review. For other hosts, open the job or status on the forge if the failure message has no log path.
+
+**When using more than one forge**, check for matching paths and numbers. On one host, `team/api#84` on GitHub and `team/api!84` on GitLab can refer to the same [local watch](landing.md). Manage overlapping changes on each forge, even when you have both URLs.
+
+**To stop a single landing in your session**, run `vapor land --cancel`. Only GitHub auto-merge, GitLab auto-merge, and Azure auto-complete have withdrawal requests. Check the forge for the outcome. A direct merge can finish before you cancel, and disabling GitHub auto-merge leaves a separate [merge queue](landing.md#limits) entry in place.
+
+### How merge methods translate
+
+`--method` defaults to `squash`. If you need a rebase, check the last column. A fast-forward requires the target branch to be an ancestor of your head. It cannot replay your commits onto a target that has diverged.
+
+| Forge | `squash` | `merge` | `rebase` |
+| --- | --- | --- | --- |
+| GitHub | Squash | Merge commit | Rebase |
+| GitLab | Enable squash | Disable squash | Disable squash |
+| Azure Repos | Squash | No fast-forward | Rebase |
+| Bitbucket Cloud | Squash | Merge commit | Fast-forward |
+| Forgejo and Gitea | Squash | Merge | Rebase |
+| AWS CodeCommit | Squash | Three-way merge | Fast-forward |
+
+GitLab applies the project's merge method. The Bitbucket Data Center request sends `version: 0` without a strategy. Gerrit uses the project's submit rules. Bitbucket Cloud, Forgejo, and Azure requests also ask to close or delete the source branch. If you need to keep it, watch with `--no-merge` and merge on the forge yourself.
 
 ## URL and shorthand examples
 
-Pass any HTTPS change-request URL directly to `vapor land` or `vapor prs track`:
+Copy the HTTPS link to the change. With GitHub you can also pass a number to `vapor land` from the repository. For `vapor prs track`, quote shorthand that contains `!` or begins with `~` so the shell passes it through.
 
-```console
-# GitHub & GitHub Enterprise
-$ vapor prs track https://github.com/vaportown/vapor/pull/295
-$ vapor prs track https://git.corp.example/team/service/pull/12
-
-# GitLab (including nested subgroups and self-managed instances)
-$ vapor prs track https://gitlab.com/acme/platform/core/api/-/merge_requests/88
-$ vapor land https://gitlab.corp.example/acme/api/-/merge_requests/14 --no-merge
-
-# Bitbucket Cloud & Data Center
-$ vapor prs track https://bitbucket.org/myteam/backend/pull-requests/19
-$ vapor prs track https://bb.corp.example/projects/ENG/repos/payments/pull-requests/7
-
-# Forgejo, Gitea, Gogs, and Codeberg
-$ vapor prs track https://codeberg.org/alice/crate/pulls/5
-$ vapor prs track alice/tool#9 --forge forgejo --host git.selfhosted.example
-
-# Azure DevOps Repos
-$ vapor prs track https://dev.azure.com/contoso/webapp/_git/frontend/pullrequest/301
-
-# SourceHut (lists.sr.ht / src.ht)
-$ vapor prs track https://lists.sr.ht/~sircmpwn/sr.ht-dev/patches/54321
-$ vapor prs track ~alice/dev#77 --forge sr.ht
-
-# Gerrit Code Review (GoogleSource, AOSP, Wikimedia, Qt, self-hosted)
-$ vapor prs track https://go-review.googlesource.com/c/go/+/612345
-
-# Phabricator / Phorge Differential
-$ vapor prs track https://reviews.freebsd.org/D48210
-
-# Tangled (ATProto git forge)
-$ vapor prs track https://tangled.org/@alice.bsky.social/vapor/pulls/17
-
-# AWS CodeCommit
-$ vapor prs track https://us-east-1.console.aws.amazon.com/codesuite/codecommit/repositories/billing-api/pull-requests/91
+<!-- watch[land.watch] -->
+```sh
+vapor land --no-merge "$CHANGE_URL"
+vapor prs track "$CHANGE_URL" --external
 ```
+
+The following examples show the URL shapes that [Vapor parses](../crates/vapor-core/src/forge.rs). Substitute your own repository and number.
+
+| Forge | Example |
+| --- | --- |
+| GitHub Enterprise | `https://git.example/team/service/pull/12` |
+| GitLab | `https://gitlab.com/acme/platform/core/api/-/merge_requests/88` |
+| Azure Repos | `https://dev.azure.com/contoso/webapp/_git/frontend/pullrequest/301` |
+| Bitbucket Cloud | `https://bitbucket.org/myteam/backend/pull-requests/19` |
+| Bitbucket Data Center | `https://bb.example/projects/ENG/repos/payments/pull-requests/7` |
+| Forgejo | `https://codeberg.org/alice/crate/pulls/5` |
+| Gerrit | `https://review.example/c/team/api/+/32` |
+| CodeCommit | `https://us-east-1.console.aws.amazon.com/codesuite/codecommit/repositories/billing-api/pull-requests/91` |
+| SourceHut | `https://lists.sr.ht/~alice/dev/patches/77` |
+| Phorge | `https://reviews.example/D48210` |
+| Tangled | `https://tangled.org/@alice.bsky.social/vapor/pulls/17` |
+
+```sh
+vapor prs track 'acme/api!88' --forge gitlab --host gitlab.example
+vapor prs track 'alice/tool#9' --forge forgejo --host git.example
+vapor prs track '~alice/dev#77' --forge sourcehut
+```
+
+To discover open changes, use `vapor prs sweep`. On GitHub, `--discover-owner` searches an owner and `--discover-author` searches an author. GitLab uses a group and an author. For Gerrit, pass the project to `--discover-owner` and the change owner to `--discover-author`. On the other seven families, register each change explicitly.
 
 ## Authentication and host scoping
 
-`vapord` runs with the credentials available in its environment. To prevent ambient tokens from ever leaking to untrusted URL hosts, ambient environment tokens are sent **only** to each forge's default host or to self-hosted hostnames explicitly allowlisted via `VAPOR_FORGE_HOSTS` (comma-separated) or the forge-specific `*_HOST` environment variable:
+Configure access for the user running `vapord` on the machine that watches the change. A login in a different terminal can work for you while the daemon lacks the environment variable or the CLI on its `PATH`.
 
-- **GitHub / GHE:** Uses `gh` with your active `gh auth login` session. Self-hosted GitHub Enterprise instances pass `GH_HOST` automatically from the tracked URL's host.
-- **GitLab:** Uses `GITLAB_TOKEN` or `GL_TOKEN` over HTTPS REST v4 (scoped to `gitlab.com`, `GITLAB_HOST`, or `VAPOR_FORGE_HOSTS`), or falls back to `glab api` when no token is set and `glab` is installed.
-- **Bitbucket:** Uses `BITBUCKET_TOKEN` (Bearer) or `BITBUCKET_USERNAME` + `BITBUCKET_APP_PASSWORD` (Basic), scoped to `bitbucket.org`, `BITBUCKET_HOST`, or `VAPOR_FORGE_HOSTS`. Uses Cloud REST 2.0 on `bitbucket.org` and Data Center REST 1.0 on self-hosted instances.
-- **Forgejo / Gitea / Gogs / Codeberg:** Uses `FORGEJO_TOKEN` or `GITEA_TOKEN` over HTTPS REST v1 (scoped to `codeberg.org`, `FORGEJO_HOST` / `GITEA_HOST`, or `VAPOR_FORGE_HOSTS`). Public repositories can be inspected without a token.
-- **Azure DevOps:** Uses `AZURE_DEVOPS_EXT_PAT` or `AZDO_PAT` over HTTPS REST 7.1 (scoped to `dev.azure.com`, `AZURE_DEVOPS_HOST`, or `VAPOR_FORGE_HOSTS`), or falls back to `az repos pr show` when `az` is installed.
-- **SourceHut (`sr.ht`):** Uses `SRHT_TOKEN` or `SOURCEHUT_TOKEN` (Bearer) against `lists.sr.ht/query` (scoped to `lists.sr.ht`, `SRHT_HOST`, or `VAPOR_FORGE_HOSTS`).
-- **Gerrit:** Uses `GERRIT_TOKEN` (Bearer) or `GERRIT_USER` + `GERRIT_PASSWORD` (Basic) against `/a/changes/...` (scoped to `*.googlesource.com`, `GERRIT_HOST`, or `VAPOR_FORGE_HOSTS`; anonymous `/changes/...` works for public servers).
-- **Phabricator / Phorge:** Uses `CONDUIT_TOKEN` or `PHABRICATOR_TOKEN` against `/api/differential.revision.search`, `/api/harbormaster.buildable.search`, and `/api/harbormaster.build.search` (scoped to `PHABRICATOR_HOST`, `CONDUIT_HOST`, or `VAPOR_FORGE_HOSTS`).
-- **Tangled:** Uses `TANGLED_TOKEN` (Bearer) against `/xrpc/sh.tangled.repo.pull.get` (scoped to `tangled.org`, `tangled.sh`, `TANGLED_HOST`, or `VAPOR_FORGE_HOSTS`; optional for public repositories).
-- **AWS CodeCommit:** Uses the installed `aws` CLI with standard IAM credentials (`AWS_PROFILE` / instance role) and derives `--region` from the console URL.
+| Forge | What the daemon uses | Host setting for a separate installation |
+| --- | --- | --- |
+| GitHub | `gh` signed in to the target host. Use the full URL for Enterprise. | Vapor sets `GH_HOST` for the Enterprise call. |
+| GitLab | `GITLAB_TOKEN` or `GL_TOKEN`. The `glab` fallback covers GET requests only. | `GITLAB_HOST` |
+| Azure Repos | `AZURE_DEVOPS_EXT_PAT` or `AZDO_PAT`. The `az repos pr show` fallback only helps `vapor prs` inspect a pull request. | `AZURE_DEVOPS_HOST` for a compatible REST 7.1 endpoint |
+| Bitbucket | `BITBUCKET_TOKEN` as a bearer token. See the Cloud note below. | `BITBUCKET_HOST` |
+| Forgejo | `FORGEJO_TOKEN` or `GITEA_TOKEN` | `FORGEJO_HOST` or `GITEA_HOST` |
+| Gerrit | `GERRIT_TOKEN` or `GERRIT_USER` and `GERRIT_PASSWORD` | `GERRIT_HOST` |
+| CodeCommit | `aws` with access to the repository. The console URL supplies the region. | AWS regional service |
+| SourceHut | `SRHT_TOKEN` or `SOURCEHUT_TOKEN` for GraphQL. Applying a patch with `hut` is a separate step. | `SRHT_HOST` or `SOURCEHUT_HOST` |
+| Phabricator and Phorge | `CONDUIT_TOKEN` or `PHABRICATOR_TOKEN` for Conduit | Set `PHABRICATOR_HOST` or `CONDUIT_HOST`. |
+| Tangled | `TANGLED_TOKEN` for the appview | `TANGLED_HOST` |
+
+For Bitbucket Cloud, use a [credential that supports bearer authentication](https://developer.atlassian.com/cloud/bitbucket/rest/intro/). The adapter can also send Basic credentials from `BITBUCKET_USERNAME` and `BITBUCKET_APP_PASSWORD`. That variable name predates [Atlassian's retirement of app passwords](https://support.atlassian.com/bitbucket-cloud/docs/revoke-an-app-password/).
 
 ## Other forges and architectural notes
 
-- **Compatible ecosystems:** Gogs and Codeberg share the `forgejo` adapter; Phorge shares the `phabricator` adapter; GoogleSource, AOSP, Wikimedia, Eclipse, and Qt review servers share the `gerrit` adapter; `src.ht` and `sr.ht` aliases map to `sourcehut`.
-- **Non-numeric or local-only forges:** Peer-to-peer and non-numeric patch forges such as **Radicle** (40-hex OID patch identifiers over local `rad` storage) and **Fossil** (local SQLite tickets/branches) do not use numeric HTTPS change-request IDs and are not yet tracked in the numeric `tracked_prs` schema.
+The tracker identifies a change by a numeric ID. A Radicle patch identified by an object ID or a local Fossil branch needs a different representation. A server with a familiar URL pattern also needs compatible API endpoints. Test the read path with `--no-merge` before you rely on a self-hosted installation.
+
+For a worked example of a commit changing between two API calls, see [How Vapor watches a change across Git forges](https://vapor.town/blog/multi-forge-pr-shepherd-and-btw-messaging).
 
 ## Security and prompt-injection hygiene
 
-Across every forge:
-
-- Hostnames are strictly validated (DNS names only, port 443 only, no IP literals or `localhost`/`.local`/`.internal`), and resolved IP addresses are verified to be globally routable before any outbound TCP/TLS connection.
-- Ambient environment tokens are never sent to arbitrary URL hosts outside each forge's default host or explicit `VAPOR_FORGE_HOSTS` / `*_HOST` allowlist.
-- Raw comment or review bodies are never interpolated into typed agent prompts or revival prompts; reviewer alerts carry only a sanitized author handle and point the session to the forge-native command or URL to read comments as untrusted data.
-- Commit references and check names are sanitized before entering URL paths, inbox messages, or deduplication keys.
+- Prefer a forge-specific host setting. `VAPOR_FORGE_HOSTS` accepts a comma-separated list and allows the named hosts across adapters. Only include hosts you trust to receive those credentials.
+- The [built-in HTTPS client](../crates/vapord/src/forge_client.rs) checks DNS names and resolved addresses and connects on port 443. Adding a host for credentials does not make a private address reachable. External tools such as `gh` and `aws` use their own network configuration.
+- Open reviewer comments and build logs on the forge. Treat their contents as external data. A reviewer alert identifies the author and directs the session to the discussion without typing the comment body into a prompt.
