@@ -21,7 +21,7 @@ use vapor_providers::{
 };
 use vapor_search::{
     SearchIndex,
-    history::{self, DigestCommit, DigestSource, DigestState},
+    history::{self, ChapterText, DigestCommit, DigestSource, DigestState, DigestText},
 };
 use vapor_store::{
     VaporStore,
@@ -388,8 +388,13 @@ impl Job<'_> {
             request: &prompt,
             response: &answer,
         };
+        let _preview;
         let result = match self.verify_context(&record, generation, prev).await {
             Ok(()) => {
+                _preview = self
+                    .state
+                    .chapter_reads()
+                    .begin(&record, prev, &prompt, &answer);
                 self.call(&account, &route, generation, prev, quote, &input)
                     .await
             }
@@ -433,19 +438,23 @@ impl Job<'_> {
         // This lookup also withdraws indexed prose if privacy was revoked during the call.
         source(&self.path, &self.history, &self.host, &self.grant, true).await?;
         self.verify_context(&record, generation, prev).await?;
-        let short = cleaned(self.state, &digest.turn_summary).await?;
-        let chapter = cleaned(self.state, &digest.chapter_summary).await?;
+        let text = DigestText {
+            short_turn: cleaned(self.state, &digest.turn_summary).await?,
+            chapter: ChapterText {
+                title: cleaned(self.state, &digest.chapter_title).await?,
+                summary: cleaned(self.state, &digest.chapter_summary).await?,
+            },
+            finalized: match digest.finalized_chapter {
+                Some(previous) => Some(ChapterText {
+                    title: cleaned(self.state, &previous.title).await?,
+                    summary: cleaned(self.state, &previous.summary).await?,
+                }),
+                None => None,
+            },
+        };
         let host = self.host.clone();
         match history_op(&self.history, move |db| {
-            db.commit_digest(
-                &host,
-                &record,
-                generation,
-                prev,
-                digest.starts_chapter,
-                &short,
-                &chapter,
-            )
+            db.commit_digest(&host, &record, generation, prev, text)
         })
         .await?
         {

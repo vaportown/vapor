@@ -16,14 +16,19 @@ use axum::{
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
+use futures_util::{StreamExt, stream};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeMap,
     path::{Path, PathBuf},
     sync::Arc,
 };
-use vapor_proto::chapters::ChapterQuery;
+use vapor_proto::chapters::{
+    ChapterQuery, ChapterSummary, PendingTurn, SessionSummaries, SessionSummary,
+    SessionSummaryQuery, TurnSummary as Turn,
+};
 use vapor_search::{SearchIndex, history};
 use vapor_store::ChapterBinding;
 
@@ -31,16 +36,11 @@ const MAX_BYTES: u64 = 4 * 1024 * 1024;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Turn {
-    turn: u32,
-    exchange_id: String,
-    summary: String,
-}
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Chapter {
     first_turn: u32,
     last_turn: u32,
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    title: Option<String>,
     summary: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     turns: Option<Vec<Turn>>,
@@ -52,6 +52,8 @@ struct Reader {
     chapters: Vec<Chapter>,
     latest_turn: Option<Turn>,
     pending_from: Option<u32>,
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pending_turn: Option<PendingTurn>,
 }
 
 #[derive(Serialize)]
@@ -115,6 +117,7 @@ struct TrailDigest {
 
 struct Lane {
     key: Vec<SourceRevision>,
+    titles: BTreeMap<(u64, u64), String>,
     exclusions: bool,
     input: Option<Vec<u8>>,
 }
@@ -124,6 +127,7 @@ async fn lane(path: PathBuf, host: String, sid: String) -> Result<Option<Lane>, 
         if !path.try_exists().map_err(|_| ())? {
             return Ok(Some(Lane {
                 key: vec![],
+                titles: BTreeMap::new(),
                 exclusions: false,
                 input: None,
             }));
@@ -139,8 +143,16 @@ async fn lane(path: PathBuf, host: String, sid: String) -> Result<Option<Lane>, 
             return Ok(None);
         }
         let mut key = Vec::with_capacity(rows.len());
+        let mut titles = BTreeMap::new();
+        let mut first = 1;
         let mut digests = Vec::with_capacity(rows.len());
         for row in rows {
+            if row.starts_chapter {
+                first = row.turn;
+            }
+            if let Some(title) = row.chapter_title {
+                titles.insert((first, row.turn), title);
+            }
             key.push(SourceRevision {
                 exchange_id: row.exchange_id.clone(),
                 expected_revision: row.source_revision,
@@ -169,6 +181,7 @@ async fn lane(path: PathBuf, host: String, sid: String) -> Result<Option<Lane>, 
         };
         Ok(Some(Lane {
             key,
+            titles,
             exclusions,
             input,
         }))
@@ -207,6 +220,9 @@ fn witness(
         ),
     )
     .ok()?;
+    for (span, title) in &lane.titles {
+        serde_json::to_writer(&mut hash, &(span, title)).ok()?;
+    }
     // The exact bounded input also binds the digest revision, headings and text.
     hash.update(input);
     Some(hash.finalize().into())
@@ -292,19 +308,107 @@ pub(super) async fn read(
     if query.completion_only {
         return completion::read(&state, query, &selected, dir).await;
     }
+    let reader = match verified(&state, &query, &selected, dir, false).await {
+        Ok((reader, _)) => reader,
+        Err(reason) => return unavailable(reason),
+    };
+    if let Some(denied) = refusal(&state, &guard, &headers, peer) {
+        return denied;
+    }
+    let report = Report {
+        state: "ready",
+        host_id: query.host_id,
+        task_id: query.task_id,
+        session_id: selected.0.wrapper,
+        trail_session_id: selected.1,
+        reader,
+    };
+    ([(header::CACHE_CONTROL, "no-store")], Json(report)).into_response()
+}
+
+struct BatchReceipt {
+    binding: (ChapterBinding, String),
+    last_revision: u64,
+    exclusions: bool,
+    preview: Option<Arc<super::chapter_reads::Preview>>,
+}
+
+impl BatchReceipt {
+    /// A slower neighbor can leave a finished row waiting for several seconds.
+    /// Recheck its local dependencies immediately before publishing the batch.
+    fn current(&self, state: &DaemonState, index: &SearchIndex, task: &str) -> bool {
+        let host = &state.host_id().0;
+        let (bound, sid) = &self.binding;
+        let Ok(db) = state.vapor_store() else {
+            return false;
+        };
+        let Ok(Some(now)) = db.task_chapter_binding(host, task) else {
+            return false;
+        };
+        if &now != bound || track(&state.effective_home_dir(), &now).as_ref() != Some(sid) {
+            return false;
+        }
+        let Ok(Some(rows)) = index.digest_lane(host, sid) else {
+            return false;
+        };
+        rows.last().map_or(0, |turn| turn.revision) == self.last_revision
+            && index.history_session_has_exclusions(host, sid).ok() == Some(self.exclusions)
+            && self.preview.as_ref().is_none_or(|prior| {
+                state
+                    .chapter_reads()
+                    .pending(sid)
+                    .is_some_and(|now| Arc::ptr_eq(prior, &now))
+            })
+    }
+}
+
+// spec[impl session.title.not-redundant]
+fn display_title(
+    candidate: Option<String>,
+    summary: &str,
+    project: &str,
+    latest: Option<&str>,
+) -> Option<String> {
+    let distinct = |title: &String| {
+        let title = title.trim().to_lowercase();
+        !title.is_empty()
+            && title != project.trim().to_lowercase()
+            && latest.is_none_or(|turn| title != turn.trim().to_lowercase())
+    };
+    candidate
+        .filter(distinct)
+        .or_else(|| vapor_core::naming::title_from_intent(summary).filter(distinct))
+}
+
+async fn verified(
+    state: &DaemonState,
+    query: &ChapterQuery,
+    selected: &(ChapterBinding, String),
+    dir: PathBuf,
+    compact: bool,
+) -> Result<(Reader, BatchReceipt), &'static str> {
     let Some(caller) = state.chapter_reads().admit() else {
-        return unavailable("reader_busy");
+        return Err("reader_busy");
     };
     let read_lane = || lane(dir.clone(), query.host_id.clone(), selected.1.clone());
     let mut snapshot = match read_lane().await {
         Ok(Some(v)) => v,
-        Ok(None) => return unavailable("withheld"),
-        Err(()) => return unavailable("host_unavailable"),
+        Ok(None) => return Err("withheld"),
+        Err(()) => return Err("host_unavailable"),
     };
+    let preview = state.chapter_reads().pending(&selected.1).filter(|p| {
+        !snapshot.exclusions
+            && p.turn.turn as usize == snapshot.key.len() + 1
+            && p.previous == snapshot.key.last().map_or(0, |row| row.digest_revision)
+    });
+    // Grid refreshes never start a Trail process for an ordinary unindexed row.
+    if compact && snapshot.input.is_none() && preview.is_none() {
+        return Err("no_digest");
+    }
     let Some(bin) = crate::trail::executable() else {
-        return unavailable("reader_unavailable");
+        return Err("reader_unavailable");
     };
-    let key = witness(&query, &selected, &snapshot);
+    let key = witness(query, selected, &snapshot);
     let expected = if snapshot.input.is_some() {
         "supplied_digests"
     } else {
@@ -321,53 +425,197 @@ pub(super) async fn read(
             .ok()
             .filter(|reader| reader.source == expected)
     }) else {
-        return unavailable("source_unavailable");
+        return Err("source_unavailable");
     };
     if snapshot.exclusions {
         reader.pending_from = None;
     }
+    if let Some(latest) = &mut reader.latest_turn
+        && !redact(state, &mut latest.summary).await
+    {
+        return Err("withheld");
+    }
     for chapter in &mut reader.chapters {
-        if !redact(&state, &mut chapter.summary).await {
-            return unavailable("withheld");
+        let span = (u64::from(chapter.first_turn), u64::from(chapter.last_turn));
+        chapter.title = snapshot.titles.get(&span).cloned();
+        if let Some(title) = &mut chapter.title
+            && !redact(state, title).await
+        {
+            return Err("withheld");
+        }
+        if !redact(state, &mut chapter.summary).await {
+            return Err("withheld");
         }
         for turn in chapter.turns.iter_mut().flatten() {
-            if !redact(&state, &mut turn.summary).await {
-                return unavailable("withheld");
+            if !redact(state, &mut turn.summary).await {
+                return Err("withheld");
             }
         }
+        if expected == "supplied_digests" {
+            // Redact the complete source before shortening it. A shortened private
+            // value may no longer match the registered string.
+            let latest = chapter
+                .turns
+                .as_ref()
+                .and_then(|turns| turns.last())
+                .or_else(|| {
+                    reader
+                        .latest_turn
+                        .as_ref()
+                        .filter(|last| last.turn == chapter.last_turn)
+                });
+            chapter.title = display_title(
+                chapter.title.take(),
+                &chapter.summary,
+                &selected.0.project,
+                latest.map(|last| last.summary.as_str()),
+            );
+        }
     }
-    if let Some(latest) = &mut reader.latest_turn
-        && !redact(&state, &mut latest.summary).await
-    {
-        return unavailable("withheld");
+    if let Some(p) = &preview {
+        let mut turn = p.turn.clone();
+        if !redact(state, &mut turn.request).await || !redact(state, &mut turn.response).await {
+            return Err("withheld");
+        }
+        snapshot.key.push(SourceRevision {
+            exchange_id: turn.exchange_id.clone(),
+            expected_revision: p.revision.clone(),
+            digest_revision: 0,
+        });
+        reader.pending_from = Some(turn.turn);
+        reader.pending_turn = Some(turn);
     }
     if !verify(&bin, &selected.1, &snapshot.key).await {
-        return unavailable("source_unavailable");
+        return Err("source_unavailable");
     }
-    if !matches!(binding(&state,&query).await,Ok(Some(ref now)) if now==&selected) {
-        return unavailable("scope_changed");
+    if let Some(preview) = &preview {
+        snapshot.key.pop();
+        if !state
+            .chapter_reads()
+            .pending(&selected.1)
+            .is_some_and(|p| Arc::ptr_eq(&p, preview))
+        {
+            return Err("scope_changed");
+        }
+    }
+    if !matches!(binding(state,query).await,Ok(Some(ref now)) if now==selected) {
+        return Err("scope_changed");
     }
     let Ok(Some(current)) = read_lane().await else {
-        return unavailable("scope_changed");
+        return Err("scope_changed");
     };
     if current.key != snapshot.key
+        || current.titles != snapshot.titles
         || current.exclusions != snapshot.exclusions
-        || witness(&query, &selected, &current) != key
+        || witness(query, selected, &current) != key
     {
-        return unavailable("scope_changed");
+        return Err("scope_changed");
     }
+    let receipt = BatchReceipt {
+        binding: selected.clone(),
+        last_revision: snapshot.key.last().map_or(0, |row| row.digest_revision),
+        exclusions: snapshot.exclusions,
+        preview,
+    };
+    Ok((reader, receipt))
+}
+
+pub(super) async fn summaries(
+    State(state): State<DaemonState>,
+    Extension(guard): Extension<Arc<Guard>>,
+    peer: Origin,
+    headers: HeaderMap,
+    Json(query): Json<SessionSummaryQuery>,
+) -> Response {
     if let Some(denied) = refusal(&state, &guard, &headers, peer) {
         return denied;
     }
-    let report = Report {
-        state: "ready",
-        host_id: query.host_id,
-        task_id: query.task_id,
-        session_id: selected.0.wrapper,
-        trail_session_id: selected.1,
-        reader,
+    if !query.valid() {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    if query.host_id != state.host_id().0 {
+        return StatusCode::CONFLICT.into_response();
+    }
+    let Some(dir) = state.database_path().map(|db| history::path(&db)) else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
-    ([(header::CACHE_CONTROL, "no-store")], Json(report)).into_response()
+    // Share admission with detail readers. A slow row cannot block the entire grid.
+    let rows = stream::iter(query.tasks)
+        .map(|item| {
+            let state = &state;
+            let dir = dir.clone();
+            let selected = ChapterQuery {
+                host_id: query.host_id.clone(),
+                task_id: item.task_id,
+                session_id: item.session_id,
+                expand: None,
+                completion_only: false,
+            };
+            async move {
+                let binding = binding(state, &selected).await.ok()??;
+                if binding.0.wrapper != selected.session_id {
+                    return None;
+                }
+                let (mut reader, receipt) =
+                    verified(state, &selected, &binding, dir, true).await.ok()?;
+                let chapter = reader.chapters.pop()?;
+                let latest_turn = reader.latest_turn?;
+                if chapter.last_turn != latest_turn.turn {
+                    return None;
+                }
+                Some((
+                    SessionSummary {
+                        task_id: selected.task_id,
+                        session_id: selected.session_id,
+                        source: reader.source,
+                        chapter: ChapterSummary {
+                            first_turn: chapter.first_turn,
+                            last_turn: chapter.last_turn,
+                            summary: chapter.summary,
+                            title: chapter.title,
+                        },
+                        latest_turn,
+                        pending_from: reader.pending_from,
+                        pending_turn: reader.pending_turn,
+                    },
+                    receipt,
+                ))
+            }
+        })
+        .buffer_unordered(2);
+    futures_util::pin_mut!(rows);
+    let mut ready = Vec::new();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(8);
+    while let Ok(Some(row)) = tokio::time::timeout_at(deadline, rows.next()).await {
+        ready.extend(row);
+    }
+    let sessions = if ready.is_empty() {
+        Vec::new()
+    } else {
+        let state = state.clone();
+        let path = dir.clone();
+        crate::blocking::run(move || {
+            let Ok(index) = SearchIndex::open_history(&path, false) else {
+                return Vec::new();
+            };
+            ready
+                .into_iter()
+                .filter_map(|(row, receipt)| {
+                    receipt.current(&state, &index, &row.task_id).then_some(row)
+                })
+                .collect()
+        })
+        .await
+        .unwrap_or_default()
+    };
+    if let Some(denied) = refusal(&state, &guard, &headers, peer) {
+        return denied;
+    }
+    let response = SessionSummaries {
+        host_id: query.host_id.clone(),
+        sessions,
+    };
+    ([(header::CACHE_CONTROL, "no-store")], Json(response)).into_response()
 }
 
 async fn redact(state: &DaemonState, text: &mut String) -> bool {
@@ -395,6 +643,28 @@ mod tests {
     use vapor_proto::LeaseToken;
     use vapor_providers::mission_receipts::{self, Source};
 
+    // spec[verify session.title.not-redundant]
+    #[test]
+    fn a_late_session_binding_does_not_repeat_the_project_or_turn_as_its_title() {
+        let choose = |candidate: &str, summary: &str| {
+            display_title(
+                Some(candidate.to_owned()),
+                summary,
+                "guide",
+                Some("Rebuilt the guide."),
+            )
+        };
+        assert_eq!(
+            choose("Guide", "Restore the preset.").as_deref(),
+            Some("Restore the preset.")
+        );
+        assert_eq!(choose("Rebuilt the guide.", "Guide"), None);
+        assert_eq!(
+            choose("Guide preset", "Rebuilt the guide.").as_deref(),
+            Some("Guide preset")
+        );
+    }
+
     #[test]
     fn expansion_witness_binds_exact_task_source_revision_and_input() {
         let mut query = ChapterQuery {
@@ -409,10 +679,12 @@ mod tests {
                 provider: "claude".into(),
                 wrapper: Some("observed".into()),
                 native: Some("native".into()),
+                project: "Guide".into(),
             },
             "trail".into(),
         );
         let mut lane = Lane {
+            titles: BTreeMap::new(),
             key: vec![SourceRevision {
                 exchange_id: "turn".into(),
                 expected_revision: "source".into(),
@@ -422,6 +694,9 @@ mod tests {
             input: Some(b"one".to_vec()),
         };
         let original = witness(&query, &selected, &lane).unwrap();
+        lane.titles.insert((1, 1), "New title".into());
+        assert_ne!(Some(original), witness(&query, &selected, &lane));
+        lane.titles.clear();
         for changed in [
             ChapterQuery {
                 host_id: "other".into(),
@@ -503,6 +778,7 @@ mod tests {
             provider: "claude".into(),
             wrapper: Some(run.clone()),
             native: None,
+            project: "Guide".into(),
         };
         let mut source = Source {
             harness: "codex".into(),
@@ -539,7 +815,7 @@ mod tests {
         let host = state.host_id().0.clone();
         let native = "00000000-0000-4000-8000-000000000001";
         let record = serde_json::from_value(json!({"id":"focus","host_id":host,"session_id":"pane","provider":"codex",
-          "prompt":"","title":"Sample","cwd":"","project":"","rex_session":"","state":"working","headline":"",
+          "prompt":"","title":"Sample","cwd":"","project":"Guide","rex_session":"","state":"working","headline":"",
           "created_at_secs":1,"updated_at_secs":2,"facets":{vapor_proto::NATIVE_SESSION_FACET:{"provider":"codex","id":native}}})).unwrap();
         state.vapor_store().unwrap().upsert_task(&record).unwrap();
         let bound = state
@@ -549,9 +825,39 @@ mod tests {
             .unwrap()
             .unwrap();
         let sid = track(root.path(), &bound).unwrap();
+        assert_eq!(bound.project, "Guide");
         let file = history::path(&state.database_path().unwrap());
         let index = SearchIndex::open_history(&file, true).unwrap();
+        let source = history::DigestSource {
+            session_id: sid.clone(),
+            exchange_id: "exchange".into(),
+            source_revision: "revision".into(),
+            turn: 1,
+            previous_exchange_id: None,
+            member_exchange_ids: vec![],
+            started_at_secs: 0,
+            project: None,
+        };
+        let preview = state
+            .chapter_reads()
+            .begin(&source, 0, "request", "response");
+        let mut proof = BatchReceipt {
+            binding: (bound, sid.clone()),
+            last_revision: 0,
+            exclusions: false,
+            preview: state.chapter_reads().pending(&sid),
+        };
+        assert!(proof.current(&state, &index, "focus"));
+        drop(preview);
+        assert!(!proof.current(&state, &index, "focus"));
+        let _another = state
+            .chapter_reads()
+            .begin(&source, 0, "request", "response");
+        assert!(!proof.current(&state, &index, "focus"));
+        proof.preview = state.chapter_reads().pending(&sid);
+        assert!(proof.current(&state, &index, "focus"));
         index.history_forget(&host, &sid).unwrap();
+        assert!(!proof.current(&state, &index, "focus"));
         let app = crate::http::router(state.clone());
         let get = |origin: &str, session: &str, token: &str, completion: bool| {
             let uri = format!(
@@ -595,5 +901,37 @@ mod tests {
                 .status(),
             StatusCode::FORBIDDEN
         );
+        let batch = |token: &str, rows: Vec<serde_json::Value>| {
+            app.clone().oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/history/session-summaries")
+                    .header("authorization", format!("Bearer {token}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({"host_id":host,"tasks":rows}).to_string()))
+                    .unwrap(),
+            )
+        };
+        let row = json!({"task_id":"focus","session_id":"pane"});
+        assert_eq!(
+            batch(&session_token, vec![row.clone()])
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            batch("fixture-person", vec![row.clone(); 2])
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        let response = batch("fixture-person", vec![row]).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        let body: serde_json::Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(body, json!({"host_id": host, "sessions": []}));
     }
 }

@@ -26,7 +26,7 @@ use vapor_proto::{
     ClaimResetResponse, DismissTaskResponse, DispatchRequest, DispatchResponse, EmitEventRequest,
     FocusTaskResponse, HandoffReceipt, HoldAccountRequest, HostSummary, ImportAccountsResponse,
     Lease, LeaseToken, PluginInfo, PoolEvent, PoolSnapshot, ProjectInfo, RemoveAccountConflict,
-    RemoveAccountResponse, RenameTaskRequest, TaskRecord, TaskState,
+    RemoveAccountResponse, TaskRecord, TaskState,
 };
 use vapor_providers::codex_rpc::ClaimRequester;
 
@@ -196,7 +196,6 @@ fn scoped_router(
         .route("/v1/tasks/{id}/approvals", get(task_approvals))
         .route("/v1/sessions/adopt", post(adopt_session))
         .route("/v1/tasks/{id}/focus", post(focus_task))
-        .route("/v1/tasks/{id}/rename", post(rename_task))
         .route("/v1/tasks/{id}/close", post(close_task))
         .route("/v1/tasks/{id}/archive", post(archive_selected))
         .route("/v1/tasks/{id}/resume", post(resume_task))
@@ -1012,21 +1011,6 @@ async fn resume_task(
         Ok(None) => Err((StatusCode::NOT_FOUND, format!("session '{id}' not found"))),
         Err(DispatchError::BadRequest(msg)) => Err((StatusCode::CONFLICT, msg)),
         Err(DispatchError::Failed(msg)) => Err((StatusCode::BAD_GATEWAY, msg)),
-    }
-}
-
-async fn rename_task(
-    State(state): State<DaemonState>,
-    Path(id): Path<String>,
-    Json(req): Json<RenameTaskRequest>,
-) -> Result<Json<TaskRecord>, (StatusCode, String)> {
-    match state
-        .rename_task(&id, req.title.as_deref())
-        .await
-        .map_err(internal_error)?
-    {
-        Some(task) => Ok(Json(task)),
-        None => Err((StatusCode::NOT_FOUND, format!("session '{id}' not found"))),
     }
 }
 

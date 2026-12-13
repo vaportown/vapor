@@ -976,6 +976,7 @@ async fn meta(
             "local-forum-quotes-origin-session-v1",
             vapor_proto::chapters::FEATURE,
             vapor_proto::chapters::COMPLETION_FEATURE,
+            vapor_proto::chapters::SUMMARIES_FEATURE,
             vapor_proto::search::HISTORY_HYBRID_FEATURE,
         ] {
             meta.features.push(vapor_events::Feature {
@@ -987,14 +988,8 @@ async fn meta(
     for spec in &mut meta.event_types {
         spec.emitted = state.records_event_type(&spec.name);
     }
-    // What a client gates on beside the event log: renaming sessions, discovering local
-    // sign-ins, and self-update with its restart policy.
-    for name in [
-        "rename",
-        "account-discovery",
-        "update",
-        "confirmed-session-archive",
-    ] {
+    // Clients gate local sign-in discovery, self-update, and archive on these features.
+    for name in ["account-discovery", "update", "confirmed-session-archive"] {
         meta.features.push(vapor_events::Feature {
             name: name.to_owned(),
             levels: Vec::new(),

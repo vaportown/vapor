@@ -124,12 +124,9 @@ fn draft_action_hints(state: &TuiState) -> String {
 pub(crate) fn menu_items(state: &TuiState) -> Vec<(String, String)> {
     fn actions(node: &ViewNode, out: &mut Vec<(String, String)>) {
         match node {
-            ViewNode::DefaultSlot => out.push(("session.rename".into(), "Rename session".into())),
+            ViewNode::DefaultSlot => out.push(("session.open".into(), "Open session".into())),
             ViewNode::ActionButton { id, label, .. }
-                if matches!(
-                    id.as_str(),
-                    "session.open" | "session.rename" | "composer.open"
-                ) =>
+                if matches!(id.as_str(), "session.open" | "composer.open") =>
             {
                 out.push((id.clone(), label.clone()))
             }
@@ -361,7 +358,6 @@ pub fn draw(frame: &mut Frame, area: Rect, state: &TuiState) {
             let title = match mode {
                 InputMode::Search => "Search sessions",
                 InputMode::Composer => "Dispatch prompt · F2 dictate · Enter send",
-                InputMode::Rename => "Rename session · Enter to save",
                 InputMode::ContextMenu => "Session actions",
                 InputMode::Normal => unreachable!(),
             };
@@ -684,29 +680,40 @@ fn row_visual<'a>(
         })
 }
 
-fn session_lines(state: &TuiState) -> (Vec<ListItem<'_>>, Option<usize>) {
-    let mut lines = Vec::new();
-    let mut selected = None;
-    for section in &state.sessions.sections {
-        lines.push(
-            ListItem::new(section.title.as_str())
-                .style(Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)),
-        );
-        for row in &section.rows {
-            if row.selected {
-                selected = Some(lines.len());
-            }
-            let id = &row.task.id;
-            let parts = [
-                row_visual(state, row).0.to_owned(),
-                projected(state, id, S::SESSION_ROW_TITLE, &row.task.title),
-                projected(state, id, S::SESSION_ROW_BADGES, ""),
-                projected(state, id, S::SESSION_ROW_META, &row.project_label),
-                projected(state, id, S::SESSION_ROW_TRAILING_ACTIONS, ""),
-            ];
-            let hovered = state.hovered(&WidgetId::Session(row.task.id.clone()));
-            lines.push(
-                ListItem::new(
+use vapor_app_core::PresentedSessionRow;
+use vapor_proto::chapters::SessionSummary;
+
+enum SessionLine<'a> {
+    Section(&'a str),
+    Title(&'a PresentedSessionRow),
+    Turn(&'a PresentedSessionRow, &'a str, bool),
+    Activity(&'a PresentedSessionRow, &'static str),
+}
+
+impl<'a> SessionLine<'a> {
+    fn row(&self) -> Option<&'a PresentedSessionRow> {
+        match self {
+            Self::Section(_) => None,
+            Self::Title(row) | Self::Turn(row, ..) | Self::Activity(row, _) => Some(row),
+        }
+    }
+
+    fn render(&self, state: &TuiState) -> ListItem<'a> {
+        let line = match *self {
+            Self::Section(name) => Line::styled(
+                name,
+                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+            ),
+            Self::Title(row) => {
+                let id = &row.task.id;
+                let parts = [
+                    row_visual(state, row).0.to_owned(),
+                    session_title(state, &row.task, S::SESSION_ROW_TITLE),
+                    projected(state, id, S::SESSION_ROW_BADGES, ""),
+                    projected(state, id, S::SESSION_ROW_META, &row.project_label),
+                    projected(state, id, S::SESSION_ROW_TRAILING_ACTIONS, ""),
+                ];
+                Line::from(
                     parts
                         .into_iter()
                         .filter(|s| !s.is_empty())
@@ -714,30 +721,117 @@ fn session_lines(state: &TuiState) -> (Vec<ListItem<'_>>, Option<usize>) {
                         .join("  ")
                         .replace(['\n', '\r'], " "),
                 )
-                .style(if hovered {
-                    Style::default().add_modifier(Modifier::UNDERLINED)
-                } else {
-                    Style::default()
-                }),
-            );
+            }
+            Self::Turn(_, text, pending) => {
+                let mut line = summary_line(state, text, pending);
+                line.spans.insert(0, Span::raw("   "));
+                line
+            }
+            Self::Activity(_, text) => {
+                Line::styled(format!("   {text}"), Style::default().fg(ACCENT))
+            }
+        };
+        let mut style = Style::default();
+        if let Some(row) = self.row() {
+            if row.selected {
+                style = style.bg(color(surface::SELECTION));
+            }
+            if state.hovered(&WidgetId::Session(row.task.id.clone())) {
+                style = style.add_modifier(Modifier::UNDERLINED);
+            }
         }
+        ListItem::new(line).style(style)
     }
-    (lines, selected)
 }
 
-/// The same list offset is used for Unicode rows and their Kitty placements.
-fn offset(selected: Option<usize>, height: u16) -> usize {
-    selected
-        .unwrap_or(0)
-        .saturating_add(1)
-        .saturating_sub(height.saturating_sub(2) as usize)
+// spec[impl session.title.automatic]
+fn session_title(state: &TuiState, task: &vapor_proto::TaskRecord, slot: &str) -> String {
+    state
+        .session_summary(task)
+        .and_then(|summary| summary.chapter.title.as_ref())
+        .map(|title| title.replace(char::is_control, " "))
+        .unwrap_or_else(|| projected(state, &task.id, slot, &task.title))
+}
+
+fn summary_text(row: &SessionSummary) -> Option<(&str, &str, bool)> {
+    if let Some(pending) = &row.pending_turn {
+        Some((&pending.request, &pending.response, true))
+    } else if row.source == "supplied_digests" {
+        Some((&row.chapter.summary, &row.latest_turn.summary, false))
+    } else {
+        None
+    }
+}
+
+// spec[impl summary.pending.original]
+fn summary_line(state: &TuiState, text: &str, pending: bool) -> Line<'static> {
+    use unicode_segmentation::UnicodeSegmentation;
+    let text = text.replace(char::is_control, " ");
+    let Some(phase) = state.summary_phase.filter(|_| pending) else {
+        return Line::from(text);
+    };
+    // A low-contrast band moves over the preview without changing its contents or width.
+    let pos = phase % 16 * 4;
+    let mut edges = text.grapheme_indices(true);
+    let start = edges.nth(pos).map_or(text.len(), |(n, _)| n);
+    let end = edges.nth(5).map_or(text.len(), |(n, _)| n);
+    Line::from(vec![
+        Span::raw(text[..start].to_string()),
+        Span::styled(text[start..end].to_string(), Style::default().fg(ACCENT)),
+        Span::raw(text[end..].to_string()),
+    ])
+}
+
+/// Rendering, hit targets, and Kitty placements all count the same screen lines.
+// spec[impl session.grid.activity]
+fn session_lines(state: &TuiState, height: u16) -> (Vec<SessionLine<'_>>, Option<usize>, usize) {
+    let mut lines = Vec::new();
+    let mut selected = None;
+    let mut offset = 0;
+    for section in &state.sessions.sections {
+        lines.push(SessionLine::Section(&section.title));
+        for row in &section.rows {
+            let first = lines.len();
+            lines.push(SessionLine::Title(row));
+            if let Some((_, turn, pending)) =
+                state.session_summary(&row.task).and_then(summary_text)
+            {
+                lines.push(SessionLine::Turn(row, turn, pending));
+            }
+            if row.task.state == vapor_proto::TaskState::Working
+                && let Some(live) = vapor_proto::LiveActivity::from_label(&row.task.headline)
+            {
+                lines.push(SessionLine::Activity(row, live.label()));
+            }
+            if row.selected {
+                selected = Some(first);
+                offset = lines
+                    .len()
+                    .saturating_sub(usize::from(height.saturating_sub(2)))
+                    .min(first);
+                // Keep the selection visible without leaving another session's
+                // activity or turn summary above the first visible title.
+                while offset < first
+                    && matches!(
+                        lines[offset],
+                        SessionLine::Turn(..) | SessionLine::Activity(..)
+                    )
+                {
+                    offset += 1;
+                }
+            }
+        }
+    }
+    (lines, selected, offset)
 }
 
 pub(crate) fn visible_rows(
     state: &TuiState,
     screen: Rect,
 ) -> Vec<(u16, u16, &vapor_app_core::PresentedSessionRow)> {
-    if state.editor != InputMode::Normal || state.workspace != WorkspaceTab::Sessions {
+    // Session rows stay on screen under the search box. Revalidate every visible
+    // title even while the editor owns input, including when a grant is withdrawn.
+    if state.workspace != WorkspaceTab::Sessions {
         return vec![];
     }
     let [_, main, _] = crate::ui::workspace_areas(state, screen);
@@ -747,27 +841,23 @@ pub(crate) fn visible_rows(
     if rect.width < 4 || rect.height < 3 {
         return vec![];
     }
-    let mut cells = Vec::new();
-    let mut focused = None;
-    for section in &state.sessions.sections {
-        cells.push(None);
-        for row in &section.rows {
-            if row.selected {
-                focused = Some(cells.len());
-            }
-            cells.push(Some(row));
-        }
-    }
-    cells
+    let (lines, _, offset) = session_lines(state, rect.height);
+    lines
         .into_iter()
-        .skip(offset(focused, rect.height))
+        .skip(offset)
         .take(usize::from(rect.height - 2))
         .enumerate()
-        .filter_map(|(i, sha)| Some((rect.x + 2, rect.y + 2 + i as u16, sha?)))
+        .filter_map(|(i, line)| match line {
+            SessionLine::Title(row) => Some((rect.x + 2, rect.y + 2 + i as u16, row)),
+            _ => None,
+        })
         .collect()
 }
 
 pub(crate) fn visible_icons(state: &TuiState, screen: Rect) -> Vec<(u16, u16, &str)> {
+    if state.editor != InputMode::Normal {
+        return Vec::new();
+    }
     visible_rows(state, screen)
         .into_iter()
         .filter_map(|(x, y, row)| Some((x, y, row_visual(state, row).1?)))
@@ -777,7 +867,11 @@ pub(crate) fn visible_icons(state: &TuiState, screen: Rect) -> Vec<(u16, u16, &s
 fn sessions(frame: &mut Frame, area: Rect, state: &TuiState) {
     let list_area = session_list_area(area, state.detail_open);
     if let Some(rect) = list_area {
-        let (mut lines, selected) = session_lines(state);
+        let (cells, selected, offset) = session_lines(state, rect.height);
+        let mut lines = cells
+            .iter()
+            .map(|line| line.render(state))
+            .collect::<Vec<_>>();
         if lines.is_empty() {
             lines.push(ListItem::new(if state.sessions.query.is_empty() {
                 "No tracked sessions"
@@ -795,19 +889,17 @@ fn sessions(frame: &mut Frame, area: Rect, state: &TuiState) {
             .highlight_style(Style::default().bg(color(surface::SELECTION)).fg(INK));
         let mut cursor = ListState::default()
             .with_selected(selected)
-            .with_offset(offset(selected, rect.height));
+            .with_offset(offset);
         frame.render_stateful_widget(list, rect, &mut cursor);
         let inner = block("").inner(rect);
         state.record(inner, WidgetId::Sessions);
-        let visible = state
-            .sessions
-            .sections
+        for (i, line) in cells
             .iter()
-            .flat_map(|s| std::iter::once(None).chain(s.rows.iter().map(Some)))
             .skip(cursor.offset())
-            .take(usize::from(inner.height));
-        for (i, row) in visible.enumerate() {
-            if let Some(row) = row {
+            .take(usize::from(inner.height))
+            .enumerate()
+        {
+            if let Some(row) = line.row() {
                 state.record(
                     Rect::new(inner.x, inner.y + i as u16, inner.width, 1),
                     WidgetId::Session(row.task.id.clone()),
@@ -823,19 +915,32 @@ fn sessions(frame: &mut Frame, area: Rect, state: &TuiState) {
     let Some(t) = state.selected_task() else {
         return;
     };
-    let mut body = format!(
-        "{}
-{} · {}
-
-{}
-
-{}",
-        projected(state, &t.id, S::SESSION_DETAIL_HEADER_VISUAL, &t.title),
-        t.project,
-        t.provider.as_str(),
-        projected(state, &t.id, S::SESSION_DETAIL_ATTENTION_CARD, &t.headline),
-        projected(state, &t.id, S::SESSION_DETAIL_BODY_CARDS, &t.prompt)
-    );
+    let title = session_title(state, t, S::SESSION_DETAIL_HEADER_VISUAL);
+    let headline = projected(state, &t.id, S::SESSION_DETAIL_ATTENTION_CARD, &t.headline);
+    let mut body = Text::from(vec![
+        Line::styled(title, Style::default().add_modifier(Modifier::BOLD)),
+        Line::styled(
+            format!("{} · {}", t.project, t.provider.as_str()),
+            Style::default().fg(MUTED),
+        ),
+        Line::default(),
+    ]);
+    if t.state == vapor_proto::TaskState::Working
+        && vapor_proto::LiveActivity::from_label(&headline).is_some()
+    {
+        body.push_line(Line::styled(headline, Style::default().fg(ACCENT)));
+    } else {
+        body.extend(Text::from(headline));
+    }
+    let summary = state.session_summary(t).and_then(summary_text);
+    if summary.is_none() || slot(state, &t.id, S::SESSION_DETAIL_BODY_CARDS).is_some() {
+        let fallback = if summary.is_none() { &t.prompt } else { "" };
+        let content = projected(state, &t.id, S::SESSION_DETAIL_BODY_CARDS, fallback);
+        if !content.is_empty() {
+            body.push_line("");
+            body.extend(Text::from(content));
+        }
+    }
     let canvas = slot(state, &t.id, S::SESSION_DETAIL_BODY_CARDS).and_then(crate::canvas::find);
     let graphic_height = if canvas.is_some() {
         detail_area.height.saturating_sub(6).min(7)
@@ -844,8 +949,7 @@ fn sessions(frame: &mut Frame, area: Rect, state: &TuiState) {
     };
     let footer = projected(state, &t.id, S::SESSION_DETAIL_FOOTER, "");
     if !footer.is_empty() {
-        body.push('\n');
-        body.push_str(&footer);
+        body.push_line(footer);
     }
     let border = if list_area.is_none() {
         back_block(state, detail_area, "Session detail", "‹ Sessions")
@@ -858,7 +962,47 @@ fn sessions(frame: &mut Frame, area: Rect, state: &TuiState) {
         height: inner.height.saturating_sub(graphic_height),
         ..inner
     };
-    frame.render_widget(Paragraph::new(body).wrap(Wrap { trim: false }), text);
+    // spec[impl session.summary.generated+2]
+    if let Some((chapter, turn, pending)) = summary {
+        let header = (body.height() as u16).min(text.height.saturating_sub(4));
+        let available = text.height.saturating_sub(header);
+        let with_labels = available >= 4;
+        let gap = u16::from(available >= 6);
+        let chapter_line = summary_line(state, chapter, pending);
+        let first = if chapter_line.width() <= usize::from(text.width) {
+            (1 + gap + u16::from(with_labels)).min(available / 2)
+        } else {
+            available / 2
+        };
+        let [top, middle, bottom] = Layout::vertical([
+            Constraint::Length(header),
+            Constraint::Length(first),
+            Constraint::Fill(1),
+        ])
+        .areas(text);
+        frame.render_widget(Paragraph::new(body).wrap(Wrap { trim: false }), top);
+        let labels = match (pending, state.summary_phase) {
+            (true, None) => ["Request · Summarizing", "Response"],
+            (true, Some(_)) => ["Request", "Response"],
+            (false, _) => ["Chapter", "Latest turn"],
+        };
+        for (area, label, line) in [
+            (middle, labels[0], chapter_line),
+            (bottom, labels[1], summary_line(state, turn, pending)),
+        ] {
+            let mut content = Text::default();
+            if gap > 0 {
+                content.push_line("");
+            }
+            if with_labels {
+                content.push_line(Line::styled(label, Style::default().fg(MUTED)));
+            }
+            content.push_line(line);
+            frame.render_widget(Paragraph::new(content).wrap(Wrap { trim: false }), area);
+        }
+    } else {
+        frame.render_widget(Paragraph::new(body).wrap(Wrap { trim: false }), text);
+    }
     if state.editor == InputMode::Normal
         && let Some(node) = canvas
     {

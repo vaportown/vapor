@@ -65,8 +65,34 @@ def replay(binaries, home, env, socket, host, profile, seed, eventually, connect
     grant={"request_id":"digest","command":"turn.summarize","args":{"session_id":sid,"exchange_id":eid,
           "source_revision":meta["source_revision"],"context":"session_chapter_summaries","vendors":["claude"],
           "retain":"local_summaries","max_microfuel":1_000_000}}
+    with_grid=any(entry["name"]=="history-session-summaries-v1" for entry in api("GET","/v2/meta")["features"])
+    if with_grid:
+        from urllib.parse import urlencode
+        task=api("POST","/v1/sessions/adopt",{"pid":0,"host_id":host,"session_id":"digest-pane",
+            "account_id":"claude:fixture","provider":"claude","native_session_id":native,"cwd":str(home)})
+        route="/v1/history/chapters?"+urlencode({"task_id":task["id"],"host_id":host,"session_id":"digest-pane"})
+        batch_path="/v1/history/session-summaries"
+        selection={"task_id":task["id"],"session_id":"digest-pane"}
+        def visible(row=selection):
+            batch=api("POST",batch_path,{"host_id":host,"tasks":[row]})
+            assert batch["host_id"]==host
+            return batch["sessions"]
+        pause=home/"observe-first-preview"
+        pause.touch()
+        assert visible()==[]
     answer=api("POST",commands,grant)
     assert answer==api("POST",commands,grant)
+    if with_grid:
+        try:
+            eventually((home/"digest-operating-calls").exists,"The fixture helper did not start",25)
+            preview={"turn":1,"exchange_id":eid,"request":"Review the sample.","response":"Checked the sample."}
+            pending=visible()
+            assert len(pending)==1 and pending[0]["source"]=="indexed_activity",pending
+            assert pending[0]["pending_from"]==1 and pending[0]["pending_turn"]==preview,pending
+            assert api("GET",route)["pending_turn"]==preview
+            assert visible(selection|{"session_id":"rebound"})==[]
+        finally:
+            pause.unlink()
     def settled():
         effect=api("GET",f"/v2/missions/{mission}/requests/digest").get("effect") or {}
         return effect if effect.get("state") in ("ok","failed","unknown") else None
@@ -79,15 +105,17 @@ def replay(binaries, home, env, socket, host, profile, seed, eventually, connect
     assert "Checked the sample." not in json.dumps(effect)
     retained=[row for row in api("GET","/v1/history/prompts?q=sample")["items"] if row["session_id"]==sid]
     assert {row["kind"] for row in retained}=={"turn_summary","chapter_summary"},retained
-    if any(entry["name"]=="history-chapters-v1" for entry in api("GET","/v2/meta")["features"]):
-        from urllib.parse import urlencode
-        task=api("POST","/v1/sessions/adopt",{"pid":0,"host_id":host,"session_id":"digest-pane",
-            "account_id":"claude:fixture","provider":"claude","native_session_id":native,"cwd":str(home)})
-        route="/v1/history/chapters?"+urlencode({"task_id":task["id"],"host_id":host,"session_id":"digest-pane"})
+    if with_grid:
         read=api("GET",route)
         assert read["state"]=="ready" and read["source"]=="supplied_digests",read
         assert read["latest_turn"]=={"turn":1,"exchange_id":eid,"summary":"Checked the sample."},read
         assert read["chapters"][0]["summary"]=="The sample passed verification."
+        assert read["chapters"][0]["title"]=="Sample verification"
+        summaries=visible()
+        assert len(summaries)==1 and summaries[0]["chapter"]==read["chapters"][0]
+        assert summaries[0]["latest_turn"]==read["latest_turn"]
+        assert "pending_turn" not in summaries[0] and "Review the sample." not in json.dumps(summaries)
+        assert visible(selection|{"session_id":"rebound"})==[]
         # A standing local grant covers only later turns. Registering it and replaying
         # an event must never start a subscription while unattended use is unqualified.
         policy_path="/v1/history/summary-grants"
@@ -155,12 +183,13 @@ def replay(binaries, home, env, socket, host, profile, seed, eventually, connect
         assert trail(["summary-input"],{"session_id":sid,"exchange_id":second,
             "expected_revision":before["source_revision"]})["action"]=="verified"
         assert api("GET",route)=={"state":"unavailable","reason":"source_unavailable"}
+        assert visible()==[]
         follow=api("POST","/v2/missions",{"request_id":"next-chapter-journey",
             "start":{"prompt":{"text":"Verify the next description."}}})["mission"]
         second_commands=f"/v2/missions/{follow}/commands"
-        def issue(key):
+        def issue(key,exchange=second,metadata=before,allowance=1_000_000):
             req={"request_id":key,"command":"turn.summarize","args":grant["args"]|{
-                        "exchange_id":second,"source_revision":before["source_revision"]}}
+                        "exchange_id":exchange,"source_revision":metadata["source_revision"],"max_microfuel":allowance}}
             api("POST",second_commands,req)
             def result():
                 row=api("GET",f"/v2/missions/{follow}/requests/{key}").get("effect") or {}
@@ -177,6 +206,30 @@ def replay(binaries, home, env, socket, host, profile, seed, eventually, connect
             read=api("GET",route+"&expand=1")
             assert read["state"]=="ready" and read["latest_turn"] is None,read
             assert [r["exchange_id"] for r in read["chapters"][0]["turns"]]==[eid,second],read
+            assert visible()[0]["latest_turn"]["exchange_id"]==second
+            assert visible()[0]["chapter"]["title"]=="Sample rerun"
+            # The next turn changes objective. Its single response closes the preceding
+            # chapter and opens a new one, without retaining the intermediate title.
+            third_rows=json.loads(json.dumps(events))
+            third_rows[0].update(uuid="u3",timestamp="2026-10-01T12:02:01Z")
+            third_rows[0]["message"]["content"]="Draft the announcement."
+            third_rows[1].update(uuid="a3",timestamp="2026-10-01T12:02:02Z")
+            third_rows[1]["message"].update(id="m3",content=[{"type":"text","text":"Drafted the news."}])
+            source.write_text(original+"".join(json.dumps(row)+"\n" for row in third_rows))
+            trail(["sync","--claude",source])
+            third=trail(["chapters","--from-session",sid])["latest_turn"]["exchange_id"]
+            meta=trail(["summary-input"],{"session_id":sid,"exchange_id":third,"metadata_only":True})
+            # The preceding call used 0.45 of this Mission's 1 Fuel allowance.
+            boundary=issue("new-objective",third,meta,500_000)
+            assert boundary["state"]=="ok" and boundary["result"]["observation"]["starts_chapter"],boundary
+            assert (home/"digest-operating-calls").read_text().splitlines()==["1","2","3"]
+            chapters=api("GET",route)["chapters"]
+            assert chapters==[
+                {"first_turn":1,"last_turn":2,"title":"Sample verified","summary":"The sample passed twice."},
+                {"first_turn":3,"last_turn":3,"title":"Release announcement","summary":"The announcement is ready for editing."}]
+            current,=visible()
+            assert current["chapter"]==chapters[-1] and current["latest_turn"]["exchange_id"]==third
+            assert not api("GET","/v1/history/prompts?q=rerun")["items"]
             policy["grant_id"]="withdrawn-by-source"
             api("POST",policy_path,policy)
             active=policy_path+"/withdrawn-by-source"
@@ -184,9 +237,10 @@ def replay(binaries, home, env, socket, host, profile, seed, eventually, connect
             api("POST","/v1/history/apply",{"session_id":sid,"changes":[changed,changed]},expected_status=400)
             assert api("GET",active)["state"]=="awaiting_qualification"
             api("POST","/v1/history/apply",{"session_id":sid,"changes":[changed]})
+            assert all(r["latest_turn"]["exchange_id"]==eid for r in visible())
             assert api("GET",active)["state"]=="revoked"
             policy["grant_id"]="after-withdrawal"
             api("POST",policy_path,policy,expected_status=409)
             print("Verified future-only local consent, duplicate session reports, zero automatic Fuel, and withdrawal by the person or the source.")
-            print("Verified two expanded turns, a withheld call after a predecessor rewrite, and exactly two measured fixture calls across the journey.")
+            print("Verified the first preview, two expanded turns, a stale predecessor, and one call that closed a chapter and opened the next.")
     print("Verified idempotent Mission execution, a 0.45 Fuel measured receipt and locally retained source-bound summaries.")

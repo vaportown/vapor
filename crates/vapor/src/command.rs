@@ -159,11 +159,6 @@ enum Command {
         force: bool,
         dir: Option<PathBuf>,
     },
-    /// Pin a task's name, or with `title: None` return it to its automatic name.
-    TaskRename {
-        id: String,
-        title: Option<String>,
-    },
     RexStatus,
     RoutedDispatch {
         request: vapor_proto::dispatch::RoutedDispatchRequest,
@@ -301,7 +296,6 @@ where
             None => Ok(Command::Tasks),
             Some("view") => Ok(Command::SessionsView(iter.collect())),
             Some("-h" | "--help") => Ok(Command::Help),
-            Some("rename") => parse_task_rename_args(iter),
             Some("resume") => parse_session_resume_args(iter),
             Some(flag) => Err(format!("unexpected argument `{flag}` for `vapor sessions`")),
         },
@@ -716,36 +710,6 @@ where
             "unknown `daemon` subcommand `{other}` (expected: install, start, restart, stop, uninstall, status)"
         )),
     }
-}
-
-/// `vapor sessions rename <id> <title...>` pins a name; `vapor sessions rename <id> --auto`
-/// returns the session to its automatic name.
-fn parse_task_rename_args<I>(mut iter: I) -> Result<Command, String>
-where
-    I: Iterator<Item = String>,
-{
-    const USAGE: &str = "usage: vapor sessions rename <session-id> <title...> | vapor sessions rename <session-id> --auto";
-    let Some(id) = iter.next().filter(|v| !v.is_empty()) else {
-        return Err(USAGE.to_string());
-    };
-    if matches!(id.as_str(), "-h" | "--help") {
-        return Ok(Command::Help);
-    }
-    let rest: Vec<String> = iter.collect();
-    if rest.iter().any(|arg| arg == "--auto") {
-        if rest.len() > 1 {
-            return Err(format!("`--auto` takes no title ({USAGE})"));
-        }
-        return Ok(Command::TaskRename { id, title: None });
-    }
-    let title = rest.join(" ");
-    if title.trim().is_empty() {
-        return Err(format!("missing a title, or `--auto` ({USAGE})"));
-    }
-    Ok(Command::TaskRename {
-        id,
-        title: Some(title.trim().to_string()),
-    })
 }
 
 /// `vapor sessions resume [<session-id>... | <conversation-id>... | --all]`; with neither,
@@ -1298,6 +1262,7 @@ USAGE:
   vapor history import --after SECONDS    Preview local prompt history imports
   vapor history embed --next-batch        Prepare local prompts for search by meaning
   vapor history chapters --query-stdin    Read chapters for a local session
+  vapor history session-summaries --query-stdin  Read the latest chapter and turn for local sessions
   vapor routing --help                    Choose models for your work
   vapor mission --help                    Create and steer a project Mission
   vapor event ls | show | tail | types    Read what happened on this host, in order
@@ -1317,14 +1282,12 @@ USAGE:
   vapor fuel view --help                         Review and read a host Fuel chart
   vapor workflow list                     List bundled workflows and their pinned links
   vapor sessions view --help                     Review sources or open a saved Sessions view
-  vapor sessions rename <session-id> <title...>  Pin a name; automatic renaming leaves it alone
   vapor sessions resume [<session-id>... | <conversation-id>... | --all]
       Resume Claude sessions lost to a crash or reboot, in their own Rex panes, where they
       stopped. With no argument, list the sessions that can be resumed.
       A Claude conversation id opens a conversation started outside Vapor in its own Rex
       pane: the newest copy any Claude harness profile or ~/.claude keeps, in the folder
       its transcript last recorded. Exit any client that runs it first.
-  vapor sessions rename <session-id> --auto      Unpin: the name follows the work again
       Set VAPOR_HOST_ID to select a paired host when two hosts advertise the same session ID.
   vapor harness ls
   vapor harness add --id <id> --provider <claude|codex|agy> --label <label> [--config-dir <dir>] [--host <host>] [--email <email>] [--browser-profile <profile>]
@@ -1537,6 +1500,8 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                 });
                 let feed = std::cell::RefCell::new(feed.take());
                 let mission_panel = std::cell::RefCell::new(mission_panel::MissionPanel::new());
+                let summary_panel =
+                    std::cell::RefCell::new(crate::summary_panel::SummaryPanel::new());
                 let result = run_tui_with_updates(
                     config,
                     |action, state| match action {
@@ -1575,6 +1540,7 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                             }
                         },
                         Some(TuiAction::LoadVisuals(ids)) => {
+                            summary_panel.borrow_mut().start(state, &ids, &handle);
                             if let Ok(slots) = handle.block_on(client.session_slots(&ids)) {
                                 state.slots = slots;
                             }
@@ -1673,22 +1639,6 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                                 Err(err) => state.status_message = Some(err),
                             }
                         }
-                        Some(TuiAction::Rename { id, title, host }) => {
-                            match handle.block_on(client.rename_task_on_host(
-                                &id,
-                                Some(&title),
-                                host.as_deref(),
-                            )) {
-                                Ok(task) => {
-                                    state.accept_task(task);
-                                    if let Some(session) = &mut *feed.borrow_mut() {
-                                        session.after_mutation();
-                                    }
-                                    state.status_message = Some("Session renamed".into());
-                                }
-                                Err(err) => state.status_message = Some(err),
-                            }
-                        }
                         None if status.get() == FeedStatus::Active => {}
                         None => {
                             match handle.block_on(client.list_tasks()) {
@@ -1709,6 +1659,9 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                         {
                             status.set(session.drain(state, &client));
                         }
+                        summary_panel
+                            .borrow_mut()
+                            .collect(state, status.get() != FeedStatus::Denied);
                     },
                 );
                 if let Some(session) = feed.into_inner() {
@@ -2271,19 +2224,6 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                 "Edit run.sh, then check it with `vapor plugin ls` and `vapor plugin test {name}`."
             );
             reload_after_scaffold().await;
-            Ok(0)
-        }
-        Command::TaskRename { id, title } => {
-            let client = VaporClient::from_env()?;
-            let host = env::var("VAPOR_HOST_ID").ok();
-            let task = client
-                .rename_task_on_host(&id, title.as_deref(), host.as_deref())
-                .await?;
-            if task.title_pinned {
-                println!("{}: named \"{}\" (pinned)", task.id, task.title);
-            } else {
-                println!("{}: automatic name \"{}\"", task.id, task.title);
-            }
             Ok(0)
         }
         Command::PluginTest { name } => {
@@ -4002,32 +3942,16 @@ mod tests {
     }
 
     #[test]
-    fn parses_task_rename_and_plugin_scaffolding_commands() {
-        assert_eq!(
-            parse_args(vec_s(&[
-                "tasks", "rename", "task-1", "Router", "lint", "cleanup"
-            ]))
-            .unwrap(),
-            Command::TaskRename {
-                id: "task-1".into(),
-                title: Some("Router lint cleanup".into()),
+    fn sessions_never_parse_manual_titles() {
+        for collection in ["sessions", "session", "tasks", "task"] {
+            for title in ["My name", "--auto"] {
+                assert!(parse_args(vec_s(&[collection, "rename", "task-1", title])).is_err());
             }
-        );
-        assert_eq!(
-            parse_args(vec_s(&["tasks", "rename", "task-1", "--auto"])).unwrap(),
-            Command::TaskRename {
-                id: "task-1".into(),
-                title: None,
-            }
-        );
-        for bad in [
-            &["tasks", "rename"][..],
-            &["tasks", "rename", "task-1"],
-            &["tasks", "rename", "task-1", "--auto", "name"],
-        ] {
-            assert!(parse_args(vec_s(bad)).is_err(), "{bad:?}");
         }
+    }
 
+    #[test]
+    fn parses_plugin_scaffolding_commands() {
         assert_eq!(
             parse_args(vec_s(&["plugin", "reload"])).unwrap(),
             Command::PluginReload
@@ -4333,18 +4257,6 @@ mod tests {
         (&["tasks"], &["sessions"]),
         (&["tasks", "--help"], &["sessions", "--help"]),
         (&["tasks", "extra"], &["sessions", "extra"]),
-        (
-            &["tasks", "rename", "task-1", "Router", "lint"],
-            &["sessions", "rename", "task-1", "Router", "lint"],
-        ),
-        (
-            &["tasks", "rename", "task-1", "--auto"],
-            &["sessions", "rename", "task-1", "--auto"],
-        ),
-        (
-            &["tasks", "rename", "task-1"],
-            &["sessions", "rename", "task-1"],
-        ),
     ];
 
     // spec[verify naming.compat.alias]
@@ -4361,10 +4273,6 @@ mod tests {
         for (one, other) in [
             (&["harnesses", "ls"][..], &["harness", "ls"][..]),
             (&["session"], &["sessions"]),
-            (
-                &["session", "rename", "t", "--auto"],
-                &["sessions", "rename", "t", "--auto"],
-            ),
         ] {
             assert_eq!(parse_args(vec_s(one)), parse_args(vec_s(other)));
         }
@@ -4442,7 +4350,6 @@ mod tests {
         for current in [
             "vapor harness ls",
             "vapor harness import",
-            "vapor sessions rename <session-id>",
             "vapor claude [--session <session-id>]",
             "<harness-id>",
         ] {

@@ -34,6 +34,17 @@ use tokio::net::UnixStream;
 /// Default `vapord` HTTP endpoint when `VAPOR_DAEMON_URL` is unset.
 pub const DEFAULT_DAEMON_URL: &str = "http://127.0.0.1:7845";
 
+/// A scoped client must never replace its credential with the local person's.
+pub(crate) fn local_history_home(purpose: &str) -> Result<PathBuf, String> {
+    if [AUTH_TOKEN_ENV, CLOUD_TOKEN_ENV]
+        .iter()
+        .any(|key| std::env::var_os(key).is_some())
+    {
+        return Err(format!("{purpose} requires the person's local client"));
+    }
+    local_person_home(purpose)
+}
+
 pub(crate) fn local_person_home(purpose: &str) -> Result<PathBuf, String> {
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
@@ -86,6 +97,7 @@ fn actor_io_timeout(method: &str, path: &str) -> Duration {
     match (method, route) {
         // The host may take 15 seconds each to project and verify a chapter prefix.
         ("GET", "/v1/history/chapters") => Duration::from_secs(40),
+        ("POST", "/v1/history/session-summaries") => Duration::from_secs(10),
         // A cold local model can use the host's whole 60-second inference budget.
         ("POST", "/v1/history/embed") => Duration::from_secs(70),
         ("GET", "/v1/history/prompts") if query.split('&').any(|param| param == "hybrid=true") => {
@@ -1874,6 +1886,28 @@ impl VaporClient {
         Ok((response.status, response.body))
     }
 
+    pub(crate) async fn session_summaries(
+        &self,
+        query: &vapor_proto::chapters::SessionSummaryQuery,
+        home: &std::path::Path,
+    ) -> Result<vapor_proto::chapters::SessionSummaries, String> {
+        let body = serde_json::to_vec(query).map_err(|_| "Invalid session summary query")?;
+        let bytes = self
+            .actor_response(
+                "POST",
+                "/v1/history/session-summaries",
+                Some(&body),
+                None,
+                None,
+                Box::new(|| crate::trigger_cli::write_token(true, None, None, Some(home))),
+            )
+            .await?;
+        serde_json::from_slice(&bytes)
+            .ok()
+            .filter(|batch| query.accepts(batch))
+            .ok_or_else(|| "Invalid session summaries".into())
+    }
+
     /// A mission command or receipt is local and always authenticates the issuer.
     pub(crate) async fn actor_request(
         &self,
@@ -2178,54 +2212,6 @@ impl VaporClient {
         serde_json::from_slice::<vapor_proto::ResumeTaskResponse>(&resp.body)
             .map(|r| r.task)
             .map_err(|e| format!("invalid resume response from vapord: {e}"))
-    }
-
-    /// Pins `title` as a task's name, or with `None` returns it to its automatic name
-    /// (`POST /v1/tasks/{id}/rename`).
-    pub async fn rename_task(&self, id: &str, title: Option<&str>) -> Result<TaskRecord, String> {
-        self.rename_task_on_host(id, title, None).await
-    }
-
-    pub async fn rename_task_on_host(
-        &self,
-        id: &str,
-        title: Option<&str>,
-        host: Option<&str>,
-    ) -> Result<TaskRecord, String> {
-        let ep = self
-            .endpoint
-            .as_ref()
-            .ok_or_else(|| "vapord daemon not configured".to_string())?;
-        let mut path = format!("/v1/tasks/{}/rename", encode_path_segment(id));
-        if let Some(host) = host.filter(
-            |_| matches!(ep, DaemonEndpoint::Tcp { base_path, .. } if base_path == "/api/relay"),
-        ) {
-            if host.is_empty() || host.len() > 256 || host.chars().any(char::is_control) {
-                return Err("Invalid host ID".into());
-            }
-            path.push_str(if path.contains('?') {
-                "&host_id="
-            } else {
-                "?host_id="
-            });
-            path.push_str(&encode_path_segment(host));
-        }
-        let body = serde_json::to_vec(&vapor_proto::RenameTaskRequest {
-            title: title.map(ToString::to_string),
-        })
-        .map_err(|e| format!("failed to serialize rename request: {e}"))?;
-        let resp = self.req_async(ep, "POST", &path, Some(&body)).await?;
-        if resp.status == 404 {
-            return Err(format!("session `{id}` not found"));
-        }
-        if resp.status == 409 {
-            return Err("More than one host advertises this session. Set VAPOR_HOST_ID and run vapor sessions rename.".into());
-        }
-        if !(200..300).contains(&resp.status) {
-            return Err(format!("vapord {path} returned HTTP {}", resp.status));
-        }
-        serde_json::from_slice(&resp.body)
-            .map_err(|e| format!("invalid session JSON from vapord: {e}"))
     }
 
     /// Asks the daemon to scan its plugins folder again (`POST /v1/plugins/reload`) and

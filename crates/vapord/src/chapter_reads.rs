@@ -9,8 +9,35 @@ use futures_util::{
     FutureExt,
     future::{BoxFuture, Shared},
 };
+use std::sync::Arc;
 use std::{future::Future, sync::Mutex};
 use tokio::sync::{Semaphore, SemaphorePermit};
+use vapor_proto::chapters::PendingTurn;
+use vapor_search::history::DigestSource;
+
+/// This checked preview lives only while its authorized inference is in flight.
+/// A caller must also verify the source revision and host binding on every read.
+pub(super) struct Preview {
+    pub session: String,
+    pub revision: String,
+    pub previous: u64,
+    pub turn: PendingTurn,
+}
+
+pub(crate) struct Inference<'a> {
+    registry: &'a ChapterReads,
+    preview: Arc<Preview>,
+}
+
+impl Drop for Inference<'_> {
+    fn drop(&mut self) {
+        self.registry
+            .previews
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|item| !Arc::ptr_eq(item, &self.preview));
+    }
+}
 
 const MAX_READERS: usize = 8;
 pub(super) type Witness = [u8; 32];
@@ -25,6 +52,7 @@ struct Flight {
 pub(crate) struct ChapterReads {
     available: Semaphore,
     flights: Mutex<Vec<Flight>>,
+    previews: Mutex<Vec<Arc<Preview>>>,
 }
 
 impl Default for ChapterReads {
@@ -32,11 +60,50 @@ impl Default for ChapterReads {
         Self {
             available: Semaphore::new(MAX_READERS),
             flights: Mutex::default(),
+            previews: Mutex::default(),
         }
     }
 }
 
 impl ChapterReads {
+    pub(crate) fn begin(
+        &self,
+        source: &DigestSource,
+        previous: u64,
+        request: &str,
+        response: &str,
+    ) -> Inference<'_> {
+        let preview = Arc::new(Preview {
+            session: source.session_id.clone(),
+            revision: source.source_revision.clone(),
+            previous,
+            turn: PendingTurn {
+                turn: source.turn as u32,
+                exchange_id: source.exchange_id.clone(),
+                request: request.chars().take(2048).collect(),
+                response: response.chars().take(2048).collect(),
+            },
+        });
+        self.previews
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(preview.clone());
+        Inference {
+            registry: self,
+            preview,
+        }
+    }
+
+    pub(super) fn pending(&self, sid: &str) -> Option<Arc<Preview>> {
+        self.previews
+            .lock()
+            .ok()?
+            .iter()
+            .rev()
+            .find(|preview| preview.session == sid)
+            .cloned()
+    }
+
     pub(super) fn admit(&self) -> Option<Caller<'_>> {
         Some(Caller {
             reads: self,
@@ -120,6 +187,30 @@ mod tests {
         atomic::{AtomicUsize, Ordering},
     };
     use tokio::sync::Notify;
+
+    #[test]
+    fn pending_evidence_is_bounded_and_disappears_even_if_a_reader_keeps_a_reference() {
+        let reads = ChapterReads::default();
+        let source = DigestSource {
+            session_id: "chosen".into(),
+            exchange_id: "exchange".into(),
+            source_revision: "revision".into(),
+            turn: 2,
+            previous_exchange_id: Some("previous".into()),
+            member_exchange_ids: vec![],
+            started_at_secs: 0,
+            project: None,
+        };
+        let first = reads.begin(&source, 1, "request", &"測".repeat(2100));
+        assert!(reads.pending("other").is_none());
+        let retained = reads.pending("chosen").unwrap();
+        assert_eq!(retained.turn.response.chars().count(), 2048);
+        let second = reads.begin(&source, 1, "next", "done");
+        drop(first);
+        assert_eq!(reads.pending("chosen").unwrap().turn.request, "next");
+        drop(second);
+        assert!(reads.pending("chosen").is_none());
+    }
 
     #[tokio::test]
     async fn matching_inflight_reads_share_work_and_the_first_waiter_can_leave() {

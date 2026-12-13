@@ -92,10 +92,10 @@ pub const UNSENT_TASK_TEXT: &[&str] = &["prompt", "cwd", "project", "headline", 
 
 /// Empties the prompt, folder, automatic title, project, headline, terminal session
 /// names, and attention message of a `core_tasks` envelope in place, leaving every key
-/// where it was: released decoders require them. A title a person pinned is kept. Apply
-/// it to what leaves the device, never to the local record.
+/// where released decoders expect it. A queued title from an older client gets
+/// the same neutral text. Apply this only to what leaves the device.
 // spec[impl sync.never.prompt]
-// spec[impl sync.compat.released-apps]
+// spec[impl sync.compat.released-apps+2]
 pub fn blank_task_envelope(envelope: &mut Value) {
     let Some(fields) = envelope.as_object_mut() else {
         return;
@@ -110,10 +110,9 @@ pub fn blank_task_envelope(envelope: &mut Value) {
             *value = Value::Null;
         }
     }
-    if fields.get("title_pinned") != Some(&Value::Bool(true))
-        && let Some(title) = fields.get_mut("title")
-    {
-        *title = Value::String(UNKNOWN_HOST_TITLE.to_owned());
+    if fields.contains_key("title") || fields.contains_key("title_pinned") {
+        fields.insert("title".into(), Value::String(UNKNOWN_HOST_TITLE.to_owned()));
+        fields.insert("title_pinned".into(), Value::Bool(false));
     }
     if let Some(message) = fields
         .get_mut("attention")

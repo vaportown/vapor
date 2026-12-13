@@ -955,6 +955,23 @@ async fn a_request_from_inside_a_running_session_is_refused() {
         .unwrap();
     assert_eq!(res.status(), StatusCode::FORBIDDEN);
     assert!(store_of(&state).keys().unwrap().is_empty());
+    // Possession of the synthetic person credential cannot authorize a wrapped
+    // process, or an unidentified peer while a wrapper is running.
+    for peer in [Peer::Process(std::process::id()), Peer::Unknown] {
+        let summaries = axum::http::Request::post("/v1/history/session-summaries")
+            .header("content-type", "application/json")
+            .header("authorization", "Bearer t")
+            .extension(axum::extract::ConnectInfo(peer))
+            .body(Body::from(
+                json!({"host_id":state.host_id().0,"tasks":[{"task_id":"focus","session_id":"wrapper-1"}]}).to_string(),
+            ))
+            .unwrap();
+        let result = crate::http::router(state.clone())
+            .oneshot(summaries)
+            .await
+            .unwrap();
+        assert_eq!(result.status(), StatusCode::FORBIDDEN);
+    }
     let model_request = axum::http::Request::post("/v2/dispatch")
         .header("content-type", "application/json")
         .header("authorization", "Bearer t")
@@ -1294,8 +1311,8 @@ async fn redaction_pauses_and_preserves_a_restored_item_with_an_unreadable_forma
     }
 }
 
-#[tokio::test]
-async fn registered_values_stay_out_of_pinned_and_automatic_session_names() {
+#[tokio::test(start_paused = true)]
+async fn registered_values_stay_out_of_automatic_session_names() {
     let state = daemon(true).with_plugins(crate::plugins::PluginRegistry::default());
     assert!(
         person(&state, "add", add_body("forge"))
@@ -1304,46 +1321,31 @@ async fn registered_values_stay_out_of_pinned_and_automatic_session_names() {
             .is_success()
     );
     let task: vapor_proto::TaskRecord = serde_json::from_value(json!({
-        "id":"t-naming","prompt":"","title":"Initial","provider":"codex",
+        "id":"t-naming","session_id":"pane","prompt":"","title":"Initial","provider":"codex",
         "cwd":format!("/fixture/{VALUE}"),"project":"synthetic","rex_session":"",
         "state":"working","headline":"","created_at_secs":1,"updated_at_secs":1,
         "origin":"terminal","facets":{"session-art":{"source":"fixture"}}
     }))
     .unwrap();
     state.hold_tasks().upsert(task);
-    let pinned = state
-        .rename_task("t-naming", Some(&format!("Investigate {VALUE}")))
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(pinned.title, "Investigate [connection forge]");
-    assert!(pinned.title_pinned);
+    state.set_auto_rename_interval_for_test(std::time::Duration::ZERO);
     let (first, rest) = VALUE.split_at(16);
-    let after_tidy = state
-        .rename_task("t-naming", Some(&format!("{first}\u{7}{rest}")))
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(after_tidy.title, "[connection forge]");
-    // Never rewrite a facet's key into another key or persist a partially
-    // checked unpin. Removing the ambiguous extension lets the operation retry.
-    let mut ambiguous = pinned.clone();
-    ambiguous
-        .facets
-        .insert(VALUE.to_owned(), json!("name field"));
-    state.hold_tasks().upsert(ambiguous);
-    assert!(state.rename_task("t-naming", None).await.is_err());
-    let still_pinned = state.get_task("t-naming").unwrap();
-    assert!(still_pinned.title_pinned);
-    assert_eq!(still_pinned.title, pinned.title);
-    state.hold_tasks().upsert(pinned);
-    let unpinned = state.rename_task("t-naming", None).await.unwrap().unwrap();
-    assert_eq!(unpinned.title, "[connection forge]");
-    assert!(!unpinned.title_pinned);
+    for (title, expected) in [
+        (
+            format!("Investigate {VALUE}"),
+            "Investigate [connection forge]",
+        ),
+        (format!("{first}\u{7}{rest}"), "[connection forge]"),
+    ] {
+        state.emit_event(vapor_proto::PoolEvent::SessionTitle {
+            session_id: vapor_proto::SessionId("pane".into()),
+            title,
+        });
+        naming_retry::until(|| state.get_task("t-naming").unwrap().title == expected).await;
+    }
     assert_eq!(
-        unpinned.cwd,
-        format!("/fixture/{VALUE}"),
-        "the helper sees a copy"
+        state.get_task("t-naming").unwrap().cwd,
+        format!("/fixture/{VALUE}")
     );
 }
 

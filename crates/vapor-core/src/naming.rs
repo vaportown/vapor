@@ -13,8 +13,8 @@ use serde::{Deserialize, Serialize};
 /// The longest automatic title, in characters. Longer ones are cut at a word.
 pub const MAX_TITLE_CHARS: usize = 48;
 
-/// The longest title a person or a plugin may set, in characters.
-pub const MAX_PINNED_TITLE_CHARS: usize = 80;
+/// The longest title a naming plugin may supply, in characters.
+pub const MAX_PLUGIN_TITLE_CHARS: usize = 80;
 
 /// What a namer has to go on.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -117,20 +117,44 @@ pub fn clean_terminal_title(raw: &str, cwd: &str) -> Option<String> {
     Some(cut(title, MAX_TITLE_CHARS))
 }
 
-/// Tidies a title a person or a plugin chose: one line, no control characters, bounded.
+/// Tidies a title a naming plugin chose. Keep one bounded line without controls.
 /// `None` when nothing is left.
 #[must_use]
 pub fn tidy_title(raw: &str) -> Option<String> {
     let line = raw.lines().map(str::trim).find(|line| !line.is_empty())?;
     let squashed = squash(line);
-    (!squashed.is_empty()).then(|| cut(&squashed, MAX_PINNED_TITLE_CHARS))
+    (!squashed.is_empty()).then(|| cut(&squashed, MAX_PLUGIN_TITLE_CHARS))
 }
 
-/// The built-in namer (`builtin:session-namer`): the client's own window title, cleaned.
-/// `None` keeps the task's current name.
+/// Use the first meaningful line of a checked chapter or request while the model
+/// title is unavailable. Reuse the activity builder's bounded text reduction.
+#[must_use]
+pub fn title_from_intent(intent: &str) -> Option<String> {
+    let (_, text) = crate::extract_at_project(intent);
+    let line = text.lines().map(str::trim).find(|line| !line.is_empty())?;
+    let title = squash(&crate::activity::shorten_message(line));
+    let words = title
+        .split_whitespace()
+        .take(12)
+        .collect::<Vec<_>>()
+        .join(" ");
+    words
+        .chars()
+        .any(char::is_alphanumeric)
+        .then(|| cut(&words, MAX_TITLE_CHARS))
+}
+
+/// The client's current topic, then a bounded form of the request.
 #[must_use]
 pub fn builtin_session_name(signals: &NameSignals) -> Option<String> {
-    clean_terminal_title(signals.terminal_title.as_deref()?, &signals.cwd)
+    signals
+        .terminal_title
+        .as_deref()
+        .and_then(|title| clean_terminal_title(title, &signals.cwd))
+        .or_else(|| {
+            title_from_intent(&signals.prompt)
+                .filter(|title| !title.eq_ignore_ascii_case(folder_of(&signals.cwd)))
+        })
 }
 
 #[cfg(test)]
@@ -203,25 +227,33 @@ mod tests {
         );
         assert_eq!(tidy_title(" \n\t "), None);
         assert_eq!(
-            tidy_title(&"word ".repeat(40)).map(|t| t.chars().count() <= MAX_PINNED_TITLE_CHARS),
+            tidy_title(&"word ".repeat(40)).map(|t| t.chars().count() <= MAX_PLUGIN_TITLE_CHARS),
             Some(true)
         );
     }
 
     #[test]
-    fn the_built_in_namer_keeps_the_current_name_without_a_title() {
+    fn the_built_in_namer_uses_the_request_when_the_client_has_no_topic() {
         let mut signals = NameSignals {
-            prompt: "fix the router".into(),
+            prompt: "  @vapor  Fix   the router\nRun the tests.".into(),
             cwd: "/Users/dev/src/vapor".into(),
             ..NameSignals::default()
         };
-        assert_eq!(builtin_session_name(&signals), None);
+        assert_eq!(
+            builtin_session_name(&signals).as_deref(),
+            Some("Fix the router")
+        );
         signals.terminal_title = Some("Router lint cleanup".into());
         assert_eq!(
             builtin_session_name(&signals).as_deref(),
             Some("Router lint cleanup")
         );
         signals.terminal_title = Some("Claude Code".into());
+        assert_eq!(
+            builtin_session_name(&signals).as_deref(),
+            Some("Fix the router")
+        );
+        signals.prompt = "vapor".into();
         assert_eq!(builtin_session_name(&signals), None);
     }
 }

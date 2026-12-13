@@ -55,11 +55,11 @@ macOS applies a Seatbelt profile; Linux x86_64 and ARM64 require Landlock ABI 3 
 | `VAPOR_EVENT` | The event or capability this run is for, such as `task_lifecycle` or `name_task` |
 | `VAPOR_PLUGIN_DIR` | The plugin's folder |
 | `VAPOR_PLUGIN_NAME` | The plugin's name |
-| `VAPOR_DAEMON_URL` | Where the Vapor service listens. The `vapor` CLI reads it too, so `vapor sessions rename "$VAPOR_TASK_ID" ...` inside a plugin talks to the right service. |
+| `VAPOR_DAEMON_URL` | Where the Vapor service listens. Commands such as `vapor sessions` use the same service inside a plugin. |
 | `VAPOR_TASK_ID`, `VAPOR_TASK_TITLE`, `VAPOR_TASK_PROMPT`, `VAPOR_TASK_CWD`, `VAPOR_TASK_STATE`, `VAPOR_TASK_PROJECT`, `VAPOR_TASK_PROVIDER`, `VAPOR_TASK_HEADLINE` | The session, for runs about one (`task_updated`, `task_lifecycle`, `name_task`). `VAPOR_TASK_STATE` is `launching`, `working`, `waiting`, `idle`, `exited`, or `failed`. |
 | `VAPOR_TRANSITION` | For `task_lifecycle`: what changed (below) |
 | `VAPOR_TERMINAL_TITLE` | For `task_lifecycle` and `name_task`: the window title the client last set, without its status glyph |
-| `VAPOR_NAME_REASON` | For `name_task`: `created`, `terminal_title`, `idle`, or `unpinned` |
+| `VAPOR_NAME_REASON` | Why `name_task` ran (`created`, `terminal_title`, or `idle`) |
 
 A value longer than 4096 bytes (a long prompt) is cut in the environment; stdin has it whole.
 
@@ -92,13 +92,9 @@ A capability plugin receives a JSON request on stdin and returns one response li
 
 ### Naming sessions
 
-Session titles resolve in priority order:
+Vapor names sessions automatically. The local Sessions view uses the latest verified chapter title. Until a chapter is available, it shows the session's topic, the opening words of the prompt, or the working directory for an interactive session.
 
-1. **Pinned name.** Run `vapor sessions rename <session-id> "My name"`, or press `⌘R` in `Vapor.app`. Automatic naming skips pinned sessions until you run `vapor sessions rename <session-id> --auto`.
-2. **Capability namer (`name_task`).** Invoked when a session starts, updates its terminal window title, finishes a turn, or unpins its name. The built-in namer (`builtin:session-namer`) strips status glyphs, client names, and directory prefixes from the terminal title.
-3. **Initial fallback.** Uses the opening words of the prompt (or the working directory name for interactive sessions) until `name_task` returns a title.
-
-Automatic renames throttle to once every few seconds per session and update the matching Rex pane label.
+The `name_task` capability supplies that fallback when a session starts, the client changes the terminal title, or a turn finishes. The built-in namer (`builtin:session-namer`) strips status glyphs, client names, and directory prefixes. Vapor updates the matching Rex pane label at most once every few seconds per session. Private chapter text stays outside the plugin request.
 
 `name_task` gets `{"action":"name_task","reason":...,"task":{...},"signals":{"terminal_title":...,"prompt":...,"cwd":...,"headline":...,"state":...}}` on stdin.
 

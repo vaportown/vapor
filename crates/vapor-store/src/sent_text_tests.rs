@@ -111,7 +111,7 @@ fn row_hlc(db: &VaporStore, id: &str) -> HlcStamp {
     HlcStamp(rows[0].get_string(0))
 }
 
-// spec[verify sync.compat.released-apps]
+// spec[verify sync.compat.released-apps+2]
 #[test]
 fn released_task_record_decodes_blanked_envelope() {
     let fixture: Value = serde_json::from_str(FIXTURE).unwrap();
@@ -177,7 +177,6 @@ fn wire_capture_sends_no_prompt_folder_or_question() {
     db.upsert_task(&task).unwrap();
     push_all(&db, &capture);
     task.title = "mark-title renamed".into();
-    task.title_pinned = false;
     db.upsert_task(&task).unwrap();
     push_all(&db, &capture);
     task.state = TaskState::Exited;
@@ -309,19 +308,19 @@ fn large_prompt_blob_is_never_uploaded() {
 }
 
 #[test]
-fn unpinned_title_is_sent_as_session_on_another_computer() {
+fn session_titles_stay_on_the_origin() {
     let db = VaporStore::open_in_memory("mac-a").unwrap();
     db.upsert_task(&marked_task("t", "mac-a")).unwrap();
-    let mut pinned = marked_task("p", "mac-a");
-    pinned.title = "Typed".into();
-    pinned.title_pinned = true;
-    db.upsert_task(&pinned).unwrap();
-    let ops = db.pending_outbox_ops(2).unwrap();
+    let ops = db.pending_outbox_ops(1).unwrap();
     assert_eq!(ops[0].envelope["title"], "Session on another computer");
-    assert_eq!(ops[1].envelope["title"], "Typed");
+    assert_eq!(ops[0].envelope["title_pinned"], false);
+    let mut queued_pin = json!({"id":"old","title_pinned":true});
+    scrub::blank_task_envelope(&mut queued_pin);
+    assert_eq!(queued_pin["title_pinned"], false);
+    assert_eq!(queued_pin["title"], scrub::UNKNOWN_HOST_TITLE);
 }
 
-// spec[verify sync.own-record.kept]
+// spec[verify sync.own-record.kept+2]
 #[test]
 fn own_record_ignores_relay_blank_at_any_stamp() {
     let db = VaporStore::open_in_memory("mac-a").unwrap();
@@ -412,7 +411,6 @@ fn foreign_record_takes_blanks() {
     legacy.host_id = None;
     let mut seq = 0;
     for task in [&mut foreign, &mut legacy] {
-        task.title_pinned = false;
         let readable_copy = {
             seq += 1;
             let mut ch = change(seq, task, HlcStamp::format(1_000, 0, &other), 0, &[]);
@@ -508,99 +506,27 @@ fn own_headline_and_question_survive_a_resume_settled_elsewhere() {
 }
 
 #[test]
-fn own_title_ignores_the_neutral_title_even_pinned() {
+fn sessions_never_take_manually_pinned_titles_from_older_hosts() {
     let db = VaporStore::open_in_memory("mac-a").unwrap();
     let owned = marked_task("owned", "mac-a");
     db.upsert_task(&owned).unwrap();
     let other = hlc::normalize_device_hex16("mac-b");
-    let mut pinned = owned.clone();
-    pinned.title = scrub::UNKNOWN_HOST_TITLE.into();
-    pinned.title_pinned = true;
     for (seq, cols) in [(1, &[][..]), (2, &["title", "title_pinned"][..])] {
         let stamp = HlcStamp::format(9_000_000_000_000 + seq as u64, 0, &other);
-        db.apply_remote_changes(&[change(seq, &pinned, stamp, 0, cols)], 0)
-            .unwrap();
-        let kept = db.get_task("owned").unwrap().unwrap();
-        assert_eq!(
-            (kept.title.as_str(), kept.title_pinned),
-            ("mark-title", false)
-        );
+        let mut edit = change(seq, &owned, stamp, 0, cols);
+        edit.envelope["title_pinned"] = json!(true);
+        edit.envelope["title"] = json!("Typed elsewhere");
+        db.apply_remote_changes(&[edit], 0).unwrap();
+        assert_eq!(db.get_task("owned").unwrap().unwrap().title, "mark-title");
     }
-    // A title a person pinned elsewhere is taken.
-    pinned.title = "Typed elsewhere".into();
-    let stamp = HlcStamp::format(9_100_000_000_000, 0, &other);
-    db.apply_remote_changes(&[change(3, &pinned, stamp, 0, &[])], 0)
-        .unwrap();
-    let kept = db.get_task("owned").unwrap().unwrap();
+    let foreign = marked_task("foreign", "mac-b");
+    let mut edit = change(3, &foreign, HlcStamp::format(9000, 0, &other), 0, &[]);
+    edit.envelope["title"] = json!("Typed elsewhere");
+    edit.envelope["title_pinned"] = json!(true);
+    db.apply_remote_changes(&[edit], 0).unwrap();
     assert_eq!(
-        (kept.title.as_str(), kept.title_pinned),
-        ("Typed elsewhere", true)
-    );
-}
-
-#[test]
-fn unpin_on_another_device_reaches_the_owning_host() {
-    let host = VaporStore::open_in_memory("mac-a").unwrap();
-    let elsewhere = VaporStore::open_in_memory("mac-b").unwrap();
-    let task = marked_task("owned", "mac-a");
-    host.upsert_task(&task).unwrap();
-    let first = host.pending_outbox_ops(1).unwrap().remove(0);
-    let col_hlcs = serde_json::from_value(first.envelope["_col_hlcs"].clone()).unwrap();
-    elsewhere
-        .apply_remote_changes(
-            &[SyncChange {
-                server_seq: 1,
-                namespace: first.namespace,
-                table: first.table,
-                pk: first.pk,
-                op: first.op,
-                hlc: first.hlc,
-                fence: first.fence,
-                changed_cols: vec![],
-                col_hlcs,
-                envelope: first.envelope,
-                device_id: None,
-            }],
-            0,
-        )
-        .unwrap();
-    let pin_unpin = |copy: &mut TaskRecord, typed: Option<&str>, seq: i64| {
-        // Pin on the other device, as it shows the record or with a typed title, then unpin.
-        if let Some(title) = typed {
-            copy.title = title.into();
-        }
-        copy.title_pinned = true;
-        copy.updated_at_secs += 1;
-        host.apply_remote_changes(&[written_elsewhere(&elsewhere, copy, seq)], 0)
-            .unwrap();
-        let pinned = host.get_task("owned").unwrap().unwrap();
-        copy.title_pinned = false;
-        copy.updated_at_secs += 1;
-        host.apply_remote_changes(&[written_elsewhere(&elsewhere, copy, seq + 1)], 0)
-            .unwrap();
-        (pinned, host.get_task("owned").unwrap().unwrap())
-    };
-    let mut copy = elsewhere.get_task("owned").unwrap().unwrap();
-    assert_eq!(copy.title, scrub::UNKNOWN_HOST_TITLE);
-    // Pinning the neutral title changes nothing on the host; the unpin keeps its own title.
-    let (pinned, unpinned) = pin_unpin(&mut copy, None, 2);
-    assert_eq!(
-        (pinned.title.as_str(), pinned.title_pinned),
-        ("mark-title", false)
-    );
-    assert_eq!(
-        (unpinned.title.as_str(), unpinned.title_pinned),
-        ("mark-title", false)
-    );
-    // A typed pin is taken, and so is the unpin that follows: automatic naming resumes.
-    let (pinned, unpinned) = pin_unpin(&mut copy, Some("Typed on B"), 4);
-    assert_eq!(
-        (pinned.title.as_str(), pinned.title_pinned),
-        ("Typed on B", true)
-    );
-    assert_eq!(
-        (unpinned.title.as_str(), unpinned.title_pinned),
-        ("Typed on B", false)
+        db.get_task("foreign").unwrap().unwrap().title,
+        scrub::UNKNOWN_HOST_TITLE
     );
 }
 
@@ -646,15 +572,14 @@ fn any_task() -> impl Strategy<Value = TaskRecord> {
             proptest::option::of(text()),
             proptest::option::of(text()),
             proptest::option::of(text()),
-            any::<bool>(),
         ),
     )
         .prop_map(
-            |((prompt, title, cwd, project, rex, headline), (window, block, question, pinned))| {
+            |((prompt, title, cwd, project, rex, headline), (window, block, question))| {
                 let mut task = sample_task("t", &title, 1);
                 (task.prompt, task.cwd, task.project) = (prompt, cwd, project);
                 (task.rex_session, task.headline) = (rex, headline);
-                (task.rex_window, task.rex_block, task.title_pinned) = (window, block, pinned);
+                (task.rex_window, task.rex_block) = (window, block);
                 task.attention = question.map(|message| TaskAttention {
                     kind: AttentionKind::Question,
                     message,
@@ -684,11 +609,7 @@ proptest! {
         if task.attention.is_some() {
             prop_assert_eq!(&sent["attention"]["message"], "");
         }
-        let title = if task.title_pinned {
-            scrubbed["title"].clone()
-        } else {
-            json!(scrub::UNKNOWN_HOST_TITLE)
-        };
+        let title = json!(scrub::UNKNOWN_HOST_TITLE);
         prop_assert_eq!(&sent["title"], &title);
         let decoded: TaskRecord = serde_json::from_value(sent).unwrap();
         prop_assert_eq!(decoded.state, task.state);

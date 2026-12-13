@@ -3172,6 +3172,12 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         emit_osc_force(&mut host_out, state, message, &mut last_osc_status)?;
                     }
                 }
+                let status = if active.screen.frame_complete() && active.screen.drawn_since_resize()
+                {
+                    status.with_working_frame(active.provider, active.screen.grid())
+                } else {
+                    status
+                };
                 tracker.set_base(status);
             }
             // A launch question nobody is going to answer waits on the person, whatever

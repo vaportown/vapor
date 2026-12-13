@@ -29,6 +29,7 @@ pub(crate) fn routes() -> Router<DaemonState> {
         .merge(summary_policy::routes())
         .route("/v1/history/prompts", get(read))
         .route("/v1/history/chapters", get(chapters::read))
+        .route("/v1/history/session-summaries", post(chapters::summaries))
         .route("/v1/history/apply", post(apply))
         .route("/v1/history/plan", post(plan))
         .route("/v1/history/embed", post(embed_next))
@@ -494,6 +495,8 @@ mod tests {
                 expected
             );
             assert_eq!(meta.has_feature(vapor_proto::chapters::FEATURE), expected);
+            assert_eq!(meta.has_feature("history-session-summaries-v1"), expected);
+            assert!(!meta.has_feature("rename"));
             assert_eq!(
                 meta.has_feature(vapor_proto::chapters::COMPLETION_FEATURE),
                 expected
