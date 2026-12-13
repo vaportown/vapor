@@ -11,3 +11,5 @@ publish = false
 # crate (`scripts/verify-repo.sh` checks), so nothing here reaches a shipped build.
 [dependencies]
 libc = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }

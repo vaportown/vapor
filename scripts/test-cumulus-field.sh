@@ -27,10 +27,12 @@ jq --arg guide "$guide" '{
 # the citation. The adjacent grant claim gives an independent control.
 collect_chunks() {
   cumulus chunks --jsonl | jq -se --arg guide "$guide" '
-    if length != 2 or any(.[]; .path != $guide or .version != 1 or
-        (.key | length) != 64 or (.fingerprint | length) != 64) then
-      error("Expected the evidence and grant passages from the guide")
-    else INDEX(.[]; .claim) end'
+    if any(.[]; .path != $guide or .version != 1 or
+        (.key | length) != 64 or (.fingerprint | length) != 64) or
+        ([.[] | select(.claim == "field.evidence")] | length) != 1 or
+        ([.[] | select(.claim == "field.grants") | .key] | unique | length) < 3 then
+      error("Expected the evidence limit, grant instructions, and JSON example")
+    else sort_by(.startLine, .endLine, .key) end'
 }
 cumulus check --require-reviews --summary
 collect_chunks > original.json
@@ -39,10 +41,12 @@ cat "$root/$guide" >> "$guide"
 collect_chunks > moved.json
 jq -se '
   .[0] as $before | .[1] as $after |
-  all(["field.evidence", "field.grants"][];
-    . as $id | $before[$id] as $old | $after[$id] as $new |
+  ($before | length) == ($after | length) and
+  all($before | keys[];
+    . as $i | $before[$i] as $old | $after[$i] as $new |
     $old.status == "ok" and $new.status == "ok" and
-    $old.key == $new.key and $old.fingerprint == $new.fingerprint and
+    $old.claim == $new.claim and $old.key == $new.key and
+    $old.fingerprint == $new.fingerprint and $old.text == $new.text and
     $old.startLine + 2 == $new.startLine and $old.endLine + 2 == $new.endLine)
 ' original.json moved.json > /dev/null
 
@@ -55,8 +59,13 @@ cumulus check --require-reviews --summary --json > findings.json || result=$?
 test "$result" -eq 1
 jq -e 'map([.id, .status]) == [["field.evidence", "review"]]' findings.json > /dev/null
 collect_chunks > edited.json
-jq -se '.[0]["field.evidence"].key != .[1]["field.evidence"].key and
-  .[0]["field.grants"] == .[1]["field.grants"]' moved.json edited.json > /dev/null
+jq -se '
+  def grants: map(select(.claim == "field.grants"));
+  def evidence: .[] | select(.claim == "field.evidence");
+  (.[0] | evidence) as $old | (.[1] | evidence) as $new |
+  ($new.status == "review" and $old.key != $new.key and $old.text != $new.text) and
+  (.[0] | grants) == (.[1] | grants)
+' moved.json edited.json > /dev/null
 cp original.md "$guide"
 
 # The words did not move again. A higher evidence limit must invalidate only
@@ -69,10 +78,11 @@ test "$result" -eq 1
 jq -e 'map(.id) == ["field.evidence"]' findings.json > /dev/null
 collect_chunks > changed.json
 jq -se '
-  .[0] as $before | .[1] as $after |
-  $before["field.grants"] == $after["field.grants"] and
-  ($before["field.evidence"] as $a | $after["field.evidence"] as $b |
-    $b.status == "failed" and $a.fingerprint != $b.fingerprint and
-    $a.key == $b.key and $a.text == $b.text)
+  def grants: map(select(.claim == "field.grants"));
+  def evidence: .[] | select(.claim == "field.evidence");
+  (.[0] | evidence) as $a | (.[1] | evidence) as $b |
+  (.[0] | grants) == (.[1] | grants) and
+  $b.status == "failed" and $a.fingerprint != $b.fingerprint and
+  $a.key == $b.key and $a.text == $b.text
 ' moved.json changed.json > /dev/null
 echo "Verified Field citations, reusable text keys, and evidence invalidation."

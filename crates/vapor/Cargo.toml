@@ -7,7 +7,11 @@ homepage.workspace = true
 repository.workspace = true
 description = "Pool coding agent subscriptions, shepherd PRs across forges, and run Missions from the CLI."
 
+[build-dependencies]
+miniz_oxide = "0.9.1"
+
 [dependencies]
+miniz_oxide = "0.9.1"
 vapor-notify = { workspace = true }
 vapor-proto = { workspace = true }
 vapor-store = { workspace = true }

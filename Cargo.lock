@@ -4285,6 +4285,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "libc",
+ "miniz_oxide 0.9.1",
  "portable-pty",
  "serde",
  "serde_json",
@@ -4572,6 +4573,8 @@ name = "vapor-test-support"
 version = "0.7.26"
 dependencies = [
  "libc",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

@@ -1,18 +1,53 @@
-# Health
+# Read the local health report
 
-Run `vapor health` to see whether a turn is waiting on a person, a switch failed, or the host is short on resources. The host reading works with capture off. Turn on development measurements on the machine that runs your sessions to compare outcomes across builds.
+When a session pauses during a switch, check whether a replacement ever took over. On the machine that ran the session, read the report before changing any settings.
 
 ```sh
 vapor health
-vapor health development on
 vapor health --json
 ```
 
-Use a terminal outside a Vapor session to change capture on this machine. Start a session after you enable capture. For a specific investigation, pass its ID to `vapor health --session ID`. A Mission can include several sessions. Use `--mission ID` to see work linked to it. Combine `--harness ID`, `--model ID`, and `--client VERSION` to narrow the results to observations with those exact values. A request that failed before Vapor selected a harness can disappear from a filtered report. Check the installation total first.
+The [host sample](host-health.md) describes the machine while you run the command. The `development` report covers observations that Vapor saved while local capture was on. A busy CPU in the sample tells you little about a switch that happened an hour ago.
+
+## Did the session continue?
+
+In the version 1 JSON, read `development.enabled` and `development.current.observations` first. Then look at `development.current.switches`. A build can have hundreds of observations and no switches.
+
+A harness can take over before it does any work. If Vapor leaves the prompt unsent in the editor, it records a failure. If you take over typing, it records a withdrawal. After sending a prompt, [Vapor looks for work](../crates/vapor/src/swap/health.rs) in the next session status. A wait for input or an idle editor ends that check. A response to a later turn cannot confirm the switch.
+
+Suppose three sessions continued, one switch failed, and two attempts exhausted the available choices. You’ll see `25` in `development.current.switches.failure.percent`. That’s one failure in four confirmed outcomes. The two exhausted attempts matter to the people waiting. Read that count alongside the percentage.
+
+| Outcomes | `failure.denominator` | `failure.percent` |
+| --- | ---: | ---: |
+| Three continued, one failed, two exhausted | 4 | 25 |
+| Two continued, one withdrawn | 2 | 0 |
+| Two unconfirmed | 0 | `null` |
+
+The [calculation](../crates/vapor-store/src/local_health/report.rs) divides `failed` by `failed + continued`. Vapor counts `exhausted`, `withdrawn`, and `unconfirmed` separately. The same distinction applies to other figures in the report. A fraction with no denominator has a null percentage. An empty distribution has a count of zero and null statistics.
+
+## Capture an example
+
+Capture starts off. To investigate a problem you can reproduce, use a terminal outside a Vapor session on that machine.
+
+```sh
+vapor health development on
+```
+
+Start a new session, reproduce the issue, and read `vapor health --json` again. Enabling capture can’t recover observations from an earlier run. [Turning it off clears the history](#control-local-capture).
+
+Start with the report for the whole installation. Then choose a narrower view. Replace each placeholder with the value from your run.
+
+| Question | Command |
+| --- | --- |
+| What happened to one session? | `vapor health --session ID` |
+| What did Vapor measure across a Mission’s sessions? | `vapor health --mission ID` |
+| How did this combination perform? | `vapor health --harness ID --model ID --client VERSION` |
+
+Filters match exact values. A launch can fail before Vapor selects a harness. Filtering by harness would hide that failure.
 
 ## Read the evidence
 
-`vapor health --json` returns a version 1 object with a [host sample](host-health.md) and a `development` report. Check `current.observations` and the count on each measurement. An empty distribution has a count of zero and null statistics. Each fraction includes its numerator and denominator. A zero denominator gives a null percent.
+Each stage answers a different question. A wrapper can attach before the first token arrives, and a person can decline an approval after a successful review.
 
 | Question | What to inspect in `development.current` |
 | --- | --- |

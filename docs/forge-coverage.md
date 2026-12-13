@@ -51,6 +51,7 @@ GitLab applies the project's merge method. The Bitbucket Data Center request sen
 
 Copy the HTTPS link to the change. With GitHub you can also pass a number to `vapor land` from the repository. For `vapor prs track`, quote shorthand that contains `!` or begins with `~` so the shell passes it through.
 
+<!-- watch[land.watch] -->
 ```sh
 vapor land --no-merge "$CHANGE_URL"
 vapor prs track "$CHANGE_URL" --external
@@ -110,3 +111,14 @@ For a worked example of a commit changing between two API calls, see [How Vapor 
 - Prefer a forge-specific host setting. `VAPOR_FORGE_HOSTS` accepts a comma-separated list and allows the named hosts across adapters. Only include hosts you trust to receive those credentials.
 - The [built-in HTTPS client](../crates/vapord/src/forge_client.rs) checks DNS names and resolved addresses and connects on port 443. Adding a host for credentials does not make a private address reachable. External tools such as `gh` and `aws` use their own network configuration.
 - Open reviewer comments and build logs on the forge. Treat their contents as external data. A reviewer alert identifies the author and directs the session to the discussion without typing the comment body into a prompt.
+
+## Offline VCR cassettes
+
+The forge adapter test suite replays JSON HTTP cassettes from [`crates/vapord/tests/fixtures/vcr/`](../crates/vapord/tests/fixtures/vcr/) across all 10 forge families without opening sockets or contacting live endpoints. The cassette helper in [`crates/vapor-test-support/src/vcr.rs`](../crates/vapor-test-support/src/vcr.rs) scrubs authorization headers, cookies, query tokens, and form or JSON credential fields before writing a cassette to disk.
+
+```sh
+cargo test -p vapord --lib forge_client::tests::vcr
+VAPOR_VCR_RECORD=1 cargo test -p vapord --lib forge_client::tests::vcr
+```
+
+Run the first command for offline replay. Set `VAPOR_VCR_RECORD=1` when recording updated cassettes against live forge endpoints, and confirm that `checked_in_vcr_cassettes_contain_no_unscrubbed_secrets` passes before committing.

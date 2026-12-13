@@ -1,46 +1,114 @@
-# Search local prompt history
+# Find a prompt in local history
 
-The History reader finds human prompts and retained turn or chapter summaries on the computer that ran their sessions. Each result identifies its session and source exchange. Search indexes the whole admitted prompt in overlapping passages and shows an excerpt from the best match. A blank query returns the newest entries first. SQLite full-text search is the default. To also search by meaning, request `"hybrid":true` on a machine with the verified local embedding model. A direct local host advertises this request in `/v2/meta` as `history-hybrid-v1`. A result page reports whether it used vectors.
+You remember asking for a change to the release notes, but you’ve forgotten which session made it. Search the computer that ran the session. History finds imported human prompts and retained summaries. A match points back to the session and the source exchange.
+
+```sh
+printf '%s\n' '{"q":"release notes","limit":25}' | vapor history prompts --query-stdin
+```
+
+Use a person’s terminal outside a wrapped session, connected to the default local host. History refuses a scoped client or a custom `VAPOR_DAEMON_URL`, including a custom local socket. If a search returns nothing, try a blank query and check whether you’ve [imported the time period](#import-native-prompts).
+
+For a walkthrough without personal data, [read a synthetic turn](#inspect-a-completed-turn-without-sending-it-to-a-model). Search, local embeddings, and authorizing an outside model to write a summary are separate operations.
 
 ## Read a page
 
-Run the local CLI as the person who owns the host. The CLI reads a JSON object from standard input.
-
 ```sh
-echo '{"q":"release notes","limit":25}' | vapor history prompts --query-stdin
+printf '%s\n' '{"q":"","limit":5}' | vapor history prompts --query-stdin
 ```
 
-The optional fields are `project`, `after` (inclusive Unix seconds), `before` (exclusive Unix seconds), and `cursor`. Pages include `items`, `projects`, `next_cursor` and `used_vectors`. An item has `id`, `kind`, `session_id`, `project`, `started_at_secs` and `excerpt`. The project may be null. To continue, send the same query with the returned cursor. If the index or query changed, request the first page again.
+A blank query lists the newest entries first. A text query searches overlapping passages from the whole admitted prompt. A match deep in a long prompt can supply the excerpt. You get one result for that source.
+
+| Field | How to use it |
+| --- | --- |
+| `items` | Check `kind` to distinguish a prompt, turn summary, or chapter summary. Use `session_id` and `id` to identify the source. Each row includes `started_at_secs`, `excerpt`, and a `project` that can be null. |
+| `projects` | Choose a project name to send as `project` in a narrower search. |
+| `next_cursor` | If present, send it as `cursor` with the same query and filters. If the host, index revision, search mode, or page size changes, start from page one. |
+| `used_vectors` | Check this flag to see whether the host used semantic matches. |
+
+`limit` defaults to 25 and ranges from 1 to 50. A query can contain up to 512 bytes of text in `q`. The optional `after` and `before` filters take Unix seconds. A prompt at exactly `after` is included. A prompt at exactly `before` belongs to the next window.
 
 ## Search by meaning
 
-After importing, run `vapor history embed --next-batch` as the person who owns the host. Each call checks up to eight passages against the registered-secret rules and sends eligible text to the machine's local model service. The reply distinguishes completed work, unavailable models, and deferred power. Repeat until it reports `current`. Backfill requires external power and a recognized normal power profile. A foreground query can use battery power in a normal profile.
+The default search uses SQLite full-text search. To ask for related wording, such as finding “recover a corrupt file” when you search for “restore damaged data”, check for `history-hybrid-v1` in the local host’s `GET /v2/meta` response.
+
+After importing, run one batch on the local machine.
 
 ```sh
-echo '{"q":"restore damaged data","hybrid":true}' | vapor history prompts --query-stdin
+vapor history embed --next-batch
 ```
 
-The query uses vectors when every passage matching its filters has an embedding from the same verified model generation. The generation identifies the revision, tokenizer, inference library, input formats, dimensions and quantization. A changed source, a larger-than-supported corpus, unavailable inference, or incomplete coverage falls back to lexical results. Search waits for explicit local backfill when a model changes. The host stores the vectors in the private history index and removes them with their source.
+Each batch checks up to eight passages against the registered-secret rules and passes eligible text to the local model service. Read the reply. Repeat completed batches until the host reports `current`. A missing model needs attention. If the host defers work for power, connect external power and use a recognized normal power profile. Foreground search can run on battery in a normal profile.
 
-This release stores one embedding generation per passage. Before publishing a replacement model generation, verify that the previous qualified index remains queryable throughout re-embedding and that the host switches only after the replacement has full coverage. This requires retaining both generations during the transition.
+```sh
+printf '%s\n' '{"q":"restore damaged data","hybrid":true}' |
+  vapor history prompts --query-stdin
+```
+
+If `used_vectors` is false, you have lexical results. Semantic search needs a vector for every matching passage from the same verified model generation. Partial coverage, a changed source, an oversized set of passages, or unavailable inference can cause a fallback.
+
+The generation identifies the model revision, tokenizer, inference library, input formats, dimensions, and quantization. A passage has room for one generation. After a model change, run the local batches again. Search can fall back during that transition. Keeping the previous generation searchable throughout an upgrade would require retaining both until the replacement covers every passage. The host stores vectors in the private history index and removes them with the source.
 
 ## Import native prompts
 
-Run the command on the host that owns the sessions. Vapor finds the bundled Trail 0.6.6 reader, verifies its release checksum, and checks that the local daemon accepts the person's request. The importer uses Python 3.9 or later. On a new host, run `vapor trail sync` to index native session metadata, or run it again to discover new sessions before importing. Set the start and end of the time window in Unix seconds.
+<!-- claim[trail.bundle] -->
+Vapor ships with Trail 0.6.7. Run `vapor trail --version` to check the bundled reader.
+
+<!-- claim[history.import] -->
+Run the command on the host that owns the sessions. The importer verifies the reader's release checksum and checks that the local daemon accepts your request. It uses Python 3.9 or later with SQLite support for reading a write-ahead log (WAL) in read-only mode. On a new host, run `vapor trail sync` to index native session metadata, or run it again to discover new sessions before importing. Set the start and end of the time window in Unix seconds.
 
 ```sh
 vapor history import --after "$START_SECONDS" --before "$END_SECONDS"
 ```
 
-The default run counts each proposed change against existing entries and exclusions. It keeps the candidate text in memory. Read its count of eligible, suppressed and temporarily unavailable exchanges. Add `--apply` to the same command to admit eligible prompts into this host's private index. The host checks caller identity and registered secrets. Trail verifies each source before supplying a human prompt. A continued or changed source can be temporarily unavailable. Run the same command after Trail has indexed it to reconcile that exchange. Add `--refresh-changed-sources` to re-index changed sources once in the temporary metadata snapshot before retrying. The import writes at most 64 exchanges in a transaction. Repeating an interrupted import preserves committed pages and updates rewritten entries.
+The default run compares proposed changes with entries in the index and your exclusions. It keeps candidate text in memory. Read the counts of eligible, suppressed, and temporarily unavailable exchanges. Add `--apply` to the same command to admit eligible prompts into this host's private index. The host checks caller identity and registered secrets. Trail verifies each source before supplying a human prompt.
+
+<!-- watch[history.import] -->
+A continued or changed source can be temporarily unavailable. Add `--refresh-changed-sources` to index changed sources once in the temporary snapshot and retry the original exchange IDs. After a rewrite or append, run `vapor trail sync` and import again to pick up new IDs.
+
+<!-- watch[history.import] -->
+Each page contains at most 64 exchanges. If the encoded JSON exceeds 5 MiB, the importer sends smaller requests in order. The host commits each request separately. If an import stops partway through, repeat it with the same time window. The host keeps completed changes and skips matching entries.
+
+<!-- watch[history.import] -->
+When Connections is on, the host also checks each prompt and project name for secrets. Each field must fit in 64 KiB as a JSON string, including quotes and escapes. A field over this limit stops the request with HTTP 503 before the host writes it. Splitting the page cannot shrink a single field.
+
+<!-- watch[history.import] -->
+If Python cannot open the temporary index in read-only mode, use a Python build with read-only SQLite WAL support. On Apple silicon, if you have Homebrew Python installed in its default location, prefix the preview command above with `PATH="/opt/homebrew/bin:$PATH"` and a space. Check the preview before applying changes.
 
 The source-checkout helper’s `--source-counts-only` option measures the native reader's coverage when a host is awaiting an upgrade. It does not create or update a search index. The source-checkout diagnostic and the installed import command print only counts.
 
-The index lives in the owner's Vapor data directory under `prompt-history/search.db`. Keep it covered by the same private host backup policy as other local application data. The importer preserves existing files with an unknown database identity.
+The index lives in the owner's Vapor data directory under `prompt-history/search.db`. Keep it covered by the same private host backup policy as other local application data. If the importer cannot identify a database, it leaves the file untouched.
+
+## Inspect a completed turn without sending it to a model
+
+Try the [two-turn trace](https://vapor.town/blog/agent-tracing-tools) with `curl`, `jq`, and the Trail reader bundled with Vapor. This example downloads synthetic input and uses a temporary index. It asks Trail for metadata only and makes no model call.
+
+```sh
+(
+  set -eu
+  demo=$(mktemp -d)
+  sample="$demo/search-retry.jsonl"
+  index="$demo/trail.sqlite3"
+  curl -fsSL https://vapor.town/examples/search-retry.jsonl -o "$sample"
+  vapor trail --db "$index" sync --claude "$sample" > "$demo/sync.json"
+  vapor trail --db "$index" list --limit 1 |
+    jq -e --arg source "$sample" '.exchanges[0] |
+      {session_id, exchange_id: .id, metadata_only: true, source: $source}' |
+    vapor trail --db "$index" summary-input |
+    jq -e '{action, status, turn, revision_length: (.source_revision | length)}'
+)
+```
+
+```json
+{"action":"ready","status":"Completed","turn":2,"revision_length":64}
+```
+
+In the sample, the second turn retried a search. The metadata tells you which revision to review. To inspect your own turn, choose the native session and the first exchange in that turn. Send `session_id`, `exchange_id`, and `metadata_only: true` to `vapor trail summary-input`. A `ready` response includes `source_revision` without the prompt or reply. The sample also passes `source` because the trace lives outside the usual folders.
 
 ## Summarize a completed turn
 
-A person on the local host can authorize one completed turn and its preceding chapter context for a Mission. Use the pinned Trail binary's `summary-input` with `metadata_only` to obtain the canonical `session_id`, `exchange_id` and `source_revision`. Send a local, person-authenticated command to `POST /v2/missions/{mission}/commands` with a unique request ID. This example permits Claude and caps the reserved cost at one Fuel.
+**An authorized summary can send text to Claude.** The local host reads and scrubs the human prompt and final reply. The selected helper receives that turn and permitted chapter context. Review the source, vendor, and allowance before authorizing the work.
+
+On a [host with the actor enabled](mission-actor.md#inspect-the-host), a person can submit a local `POST /v2/missions/{mission}/commands`. The CLI equivalent is `vapor mission command "$mission" --json-stdin`. The template below permits Claude and reserves up to one fuel. Replace the three placeholders with the identifiers from a single verified turn. Use a new request ID for a new authorization.
 
 ```json
 {
@@ -58,58 +126,87 @@ A person on the local host can authorize one completed turn and its preceding ch
 }
 ```
 
-The host reads the human prompt and final reply from the verified source, scrubs them, and checks the current chapter against its original turns. A compatible Sonnet subscription needs a fresh usage observation, measured spare capacity, and an exclusive lease. Other providers await qualification.
+The [host](../crates/vapord/src/mission_digest.rs) checks the current chapter against the original turns. It needs an eligible Sonnet model, a fresh usage observation, measured spare capacity, and an exclusive lease. A changed revision needs fresh authorization.
 
-One call produces the latest turn summary, a short chapter title, and a longer chapter summary. When a turn changes the objective, the same call also writes the preceding chapter’s final title and summary. History publishes the results together after the host rechecks the sources and the predecessor revision. Each chapter keeps one title and summary. A revision replaces the earlier pair in the local index. Forgetting the session or withdrawing a source also bars late publication. A second request using the same request ID reads the same outcome.
+One model call produces a short turn summary, a chapter title, and a longer chapter summary. A change of objective can also finalize the preceding chapter’s title and summary. The host verifies the sources and preceding revision again, then publishes the changes together. Each chapter keeps one title and summary. A forgotten session or withdrawn source blocks late publication.
 
-The effect receipt records measured Fuel, its price basis and the model's observed outcome. The observation describes what the model inferred. An interrupted call with unknown usage keeps its reservation for reconciliation. The Mission's protected source text stays out of the effect receipt. The vendor receives the scrubbed turn and permitted context under the local person's grant.
+To recover a lost reply, [read the receipt](mission-actor.md#read-a-request-on-its-host). It records the model’s assessment, measured fuel, and price basis when available. It omits protected source text. An interruption with unknown usage leaves the reservation open for reconciliation. For a way to test the quality of these summaries, see [Evaluate turn and chapter decisions](turn-digest-evaluation.md).
 
 ## Observe future turns
 
-A local person can ask Vapor to identify future completed turns for summarization on one host. The host records an intent containing the canonical exchange ID, source revision and event sequence. This release keeps unattended dispatch awaiting qualification. Observing a turn reserves zero Fuel.
+A local person can ask a host to record which future turns qualify for a summary. Observation saves the exchange ID, source revision, and event sequence. It reserves zero fuel. The worker records an intent and stops before unattended vendor dispatch.
 
-Send `POST /v1/history/summary-grants` over the authenticated local connection. Supply `grant_id` as an idempotency key, the selected `host_id`, `record_id` and `wrapper_id`, `vendor` set to `claude`, and `retention` set to `local_summaries`. Supply an absolute `expires_at` within seven days and explicit `per_turn_microfuel`, `total_microfuel` and `turn_limit` bounds. A grant covers up to 32 eligible future turns. The effective count fits within the total allowance at the maximum cost per turn. Each worker pass checks up to eight candidate turns and persists its progress. Historical or unfinished work uses none of the allowance. The host must already be able to identify the native session. The host records the current finished-turn position and its approval time. A turn whose native start time is at or before the approval second stays outside the grant even if Trail indexes it later.
+Send a grant to `POST /v1/history/summary-grants` over the authenticated local connection. The host must be able to identify the native session. It records the approval time and the current completed-turn position. A turn that started at or before the approval second stays outside the grant, even if Trail discovers it later.
 
-A verified local session update wakes an existing Mission worker. Duplicate reports converge on one unspent intent for each eligible turn. The worker independently reads completed-turn metadata from the pinned Trail executable. Temporarily unavailable source metadata gets three attempts for that event, then waits for another update. Read the observed count and last processed event sequence with `GET /v1/history/summary-grants/{id}`. Use `DELETE` on that path to withdraw consent and its intents. Forgetting the session or suppressing an exchange withdraws the session grant as well.
+| Fields | Choice |
+| --- | --- |
+| `grant_id` | Keep one idempotency key across retries. |
+| `host_id`, `record_id`, `wrapper_id` | Use the selected host, Vapor record, and current wrapper. |
+| `vendor`, `retention` | Use `claude` and `local_summaries`. |
+| `expires_at` | An absolute Unix time in the next seven days. |
+| `per_turn_microfuel`, `total_microfuel`, `turn_limit` | Set a positive per-turn maximum, an overall allowance up to 100,000,000 microfuel, and a limit of 1 to 32 turns. |
 
-Unattended vendor dispatch still requires separate live provider qualification, a labeled short-lived Rex pane with recovery, and validation of per-subscription routing and spend. The current one-turn Mission uses a person-authorized Sonnet helper. Native app controls for standing consent and other Light model families remain to be integrated.
+With an allowance of 2,500,000 microfuel, a maximum of 1,000,000 per turn, and a turn limit of five, [the grant covers two turns](../crates/vapor-store/src/mission_effects/summary_policy.rs). A third could exceed the allowance. Historical and unfinished turns consume none of it.
+
+Each verified local session update wakes a worker. Each pass checks up to eight candidate turns and saves its position. Duplicate updates lead to one unspent intent per eligible turn. If the pinned Trail reader cannot supply metadata, the worker tries up to three times for that event and waits for another update.
+
+Use `GET /v1/history/summary-grants/{id}` for the observed count and last processed event sequence. Send `DELETE` to the same path to withdraw permission and remove the intents. Forgetting the session or suppressing an exchange also withdraws the session grant.
+
+The one-turn helper requires the person’s authorization. Unattended delivery would need verification against a live provider, recovery in a labeled short-lived Rex pane, and tests of routing and spend on each subscription. Use the local API for these grants.
 
 ## Forget a session
+
+`vapor history forget` removes a session’s prompts and derived summaries from this host’s search index and records an exclusion in the same transaction. Subsequent imports respect the exclusion. There is no command to reverse it. If that is what you intend, supply the Trail session ID.
 
 ```sh
 vapor history forget "$TRAIL_SESSION_ID"
 ```
 
-This removes that session's prompts and summaries from search and records the exclusion in the same transaction. Later imports honor it. A verified exchange exclusion removes the prompt and its derived summaries and records a local exclusion. Earlier or repeated import batches cannot re-admit that exchange. The import currently has no revisioned re-admission command. An unavailable or disconnected source preserves previously admitted entries. Original provider transcripts follow the provider's own retention policy.
+A verified exclusion for an individual exchange removes that prompt and dependent summaries. Replaying an earlier import cannot restore them. A temporarily disconnected source leaves previously admitted entries in place. The provider controls how long it keeps its original transcript.
 
 ## Read a session’s chapters
 
-Select the Vapor session on its own host. The local daemon advertises `history-chapters-v1` in `GET /v2/meta`. Pass its host, record ID, and current wrapper session ID using the [chapter query fields](../crates/vapor-proto/src/chapters.rs).
+A search result has a Trail session ID. A chapter request identifies a **Vapor record** on a host and the wrapper you selected. Use the [chapter query fields](../crates/vapor-proto/src/chapters.rs) for that record. Replace the example IDs with the three values from the same selection.
 
 ```sh
-vapor history chapters --query-stdin < selected-session.json
+printf '%s\n' '{"host_id":"desk","task_id":"record-1","session_id":"wrapper-1"}' |
+  vapor history chapters --query-stdin
 ```
 
-For a completion bell, first check for `history-turn-completion-v1` in the local host's feature list.
-Send `completion_only: true` with all three identifiers. A ready reply includes the bound Trail session and `latest_completed`.
-That value is either null or an exchange ID with its original Unix finish time in milliseconds (`ended_at_ms`).
-An unavailable or withheld source returns `state: "unavailable"`. Clients can keep prompts, titles, and summaries out of their notifications.
+Clients can discover each feature through `GET /v2/meta` on the local host.
 
+| Feature | How to read the result |
+| --- | --- |
+| `history-chapters-v1` | Each chapter has its first and last turn, a summary through the last turn, and a title if available. The latest chapter can name the session. |
+| `history-turn-completion-v1` | Add `"completion_only":true` with a current wrapper and omit `expand`. A ready result has the bound Trail session. `latest_completed` is null or names an exchange with its original finish time in Unix milliseconds, `ended_at_ms`. A bell can use that timestamp without reading the text. |
+| `history-session-summaries-v1` | Ask for the [visible rows](#read-summaries-for-visible-sessions) in one request. |
 
-Each chapter carries its first and last turn, the summary through its last turn, and a title when available. The latest chapter supplies the automatic session title. The collapsed view also includes the latest summarized turn. Set `expand` to a chapter’s `first_turn` to include each turn’s short summary and canonical exchange ID. If the latest turn is inside the expanded chapter it appears once, inside `turns`. `pending_from` identifies the first turn awaiting a verified digest.
+For a collapsed chapter, the reply also includes the latest summarized turn. Set `expand` to the chapter’s `first_turn` to read the individual short summaries and canonical exchange IDs. An expanded chapter contains the latest turn only once, under `turns`. `pending_from` marks the first turn awaiting a verified summary.
 
-The `source` field identifies what the host could read. `supplied_digests` presents retained turn and chapter summaries. `indexed_activity` presents completed activity using fixed labels and counts. The host resolves the current wrapper to its native conversation. A Mission with several source segments must agree on the conversation across those segments. A changed host or wrapper returns `scope_changed`. An older session without a verified native conversation returns `source_unavailable`.
+The host needs to match the wrapper to its native conversation. For a Mission with several source segments, those segments must agree. Read the source or reason before choosing what to display.
 
-Forgetting the session prevents both reading modes. Withdrawing a turn retracts its summary and all chapter updates that depend on it. The host can display an eligible earlier prefix once it verifies that prefix with Trail. Trail 0.6.1 and later verify a multi-turn text prefix in one reading of its native file. Trail 0.6.0 can verify one turn. These responses are local, person-authenticated, and carry `Cache-Control: no-store`.
+| Value | What it means |
+| --- | --- |
+| `supplied_digests` | The host can show retained turn and chapter summaries. |
+| `indexed_activity` | The host can show completed activity with fixed labels and counts. |
+| `scope_changed` | The host or observed wrapper changed. Refresh the selection. |
+| `source_unavailable` | The host could not verify the native conversation. Withhold the old result. |
+
+An unavailable completion check returns `state: "unavailable"`. A forgotten session is unavailable in both reading modes. Withdrawing a turn retracts its summary and dependent chapter updates. The host can show an earlier prefix after Trail verifies it. Trail 0.6.1 and later can verify several turns from the same native file in one read. Trail 0.6.0 can verify one. The host serves chapters locally to the person with `Cache-Control: no-store`.
 
 ## Read summaries for visible sessions
 
-On a host that advertises `history-session-summaries-v1`, the person’s local client can request up to 32 visible sessions together. Build a [session summary query](../crates/vapor-proto/src/chapters.rs) with the host ID, each record ID, and its current wrapper session ID. Use `null` for a session without a wrapper.
+Select 1 to 32 distinct records from one host. Use the observed wrapper ID, or `null` for a record without one. For example, this [summary query](../crates/vapor-proto/src/chapters.rs) selects two records.
 
 ```sh
-vapor history session-summaries --query-stdin < visible-sessions.json
+vapor history session-summaries --query-stdin <<'JSON'
+{"host_id":"desk","tasks":[
+  {"task_id":"record-1","session_id":"wrapper-1"},
+  {"task_id":"record-2","session_id":null}
+]}
+JSON
 ```
 
-The reply echoes `host_id`. Match each entry in `sessions` by both the record ID and the wrapper session ID. Display its `chapter.title` and `chapter.summary` above `latest_turn.summary`. The host omits rows it cannot verify. Drop cached summaries for missing rows, a changed selection, or a failed request.
+Match the returned `host_id`, then match both record and wrapper IDs in `sessions`. Display `chapter.title` and `chapter.summary` above `latest_turn.summary`. Drop cached text for any omitted row, changed selection, or failed request.
 
-During an authorized call, `pending_turn` can carry the scrubbed `request` and final `response`, each limited to 2,048 characters. Show that text while the helper works. A `pending_from` value alone can mean a turn is awaiting authorization. Animate progress only while the host supplies `pending_turn`.
+During an authorized call, `pending_turn` can include the scrubbed `request` and final `response`, each limited to 2,048 characters. Show that preview and animate progress only while `pending_turn` is present. A row with `pending_from` alone could be waiting for permission.

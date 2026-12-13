@@ -369,21 +369,7 @@ pub fn hard_floor_with(
             // Each reading only adds reasons to ask.
             // A backslash ending a line can itself be escaped or sit in a comment, where it
             // joins nothing: read the lines as they came, before joining, as well.
-            let blind = line.replace(['\'', '"'], " ");
-            let unjoined = request.replace(['\'', '"'], " ");
-            command_floor(&line, facts, 0)
-                .or_else(|| command_floor(&line.replace('\n', " "), facts, 0))
-                .or_else(|| command_floor(&line.replace('\n', ""), facts, 0))
-                .or_else(|| line.split('\n').find_map(|l| command_floor(l, facts, 0)))
-                .or_else(|| command_floor(&blind, facts, 0))
-                .or_else(|| blind.split('\n').find_map(|l| command_floor(l, facts, 0)))
-                .or_else(|| command_floor(request, facts, 0))
-                .or_else(|| request.split('\n').find_map(|l| command_floor(l, facts, 0)))
-                .or_else(|| {
-                    unjoined
-                        .split('\n')
-                        .find_map(|l| command_floor(l, facts, 0))
-                })
+            command_forms(request, &line, |form| command_floor(form, facts, 0))
         }
         ApprovalActionKind::Edit => {
             if names_secret_file(request, facts) {
@@ -1193,7 +1179,52 @@ fn open_quoting(text: &str) -> bool {
     quote.is_some() || depth > 0 || backquoted
 }
 
-/// `text` with each backslash-newline removed: the shell reads both lines as one.
+// spec[impl approval-request.floor]
+// Each call evaluates a pure rule against the same facts. Only repeat a
+// transformation when it can change the bytes passed to the rule. Preserve
+// the first match across quotes, separate lines, and continuations.
+fn command_forms(
+    request: &str,
+    line: &str,
+    mut check: impl FnMut(&str) -> Option<&'static str>,
+) -> Option<&'static str> {
+    if let Some(reason) = check(line) {
+        return Some(reason);
+    }
+    let multiline = line.contains('\n');
+    if multiline
+        && let Some(reason) = check(&line.replace('\n', " "))
+            .or_else(|| check(&line.replace('\n', "")))
+            .or_else(|| line.split('\n').find_map(&mut check))
+    {
+        return Some(reason);
+    }
+    if line.contains(['\'', '"']) {
+        let blind = line.replace(['\'', '"'], " ");
+        if let Some(reason) = check(&blind) {
+            return Some(reason);
+        }
+        if multiline && let Some(reason) = blind.split('\n').find_map(&mut check) {
+            return Some(reason);
+        }
+    }
+    if line == request {
+        return None;
+    }
+    check(request)
+        .or_else(|| request.split('\n').find_map(&mut check))
+        .or_else(|| {
+            if !request.contains(['\'', '"']) {
+                return None;
+            }
+            request
+                .replace(['\'', '"'], " ")
+                .split('\n')
+                .find_map(check)
+        })
+}
+
+/// Remove each backslash and the newline that follows it before reading the command.
 fn join_continuations(text: &str) -> String {
     text.replace("\\\r\n", "").replace("\\\n", "")
 }
@@ -2747,6 +2778,63 @@ mod tests {
 
     const CWD: &str = "/work/site";
     const HOME: Option<&str> = Some("/Users/me");
+
+    // spec[verify approval-request.floor]
+    #[test]
+    fn single_line_commands_check_each_distinct_form_once() {
+        for (text, expected) in [
+            ("cargo test", vec!["cargo test"]),
+            ("echo 'a b'", vec!["echo 'a b'", "echo  a b "]),
+            ("", vec![""]),
+        ] {
+            let mut seen = Vec::new();
+            let result = command_forms(text, &join_continuations(text), |form| {
+                seen.push(form.to_owned());
+                None
+            });
+            assert_eq!(result, None);
+            assert_eq!(seen, expected);
+        }
+    }
+
+    // spec[verify approval-request.floor]
+    proptest::proptest! {
+        #[test]
+        fn command_forms_keep_every_first_occurrence_in_order(
+            chars in proptest::collection::vec(
+                proptest::prop_oneof![
+                    proptest::sample::select(vec!['a', '\\', '\r', '\n', '\'', '"', ' ']),
+                    proptest::prelude::any::<char>()
+                ], 0..60
+            )
+        ) {
+            let raw: String = chars.into_iter().collect();
+            let line = join_continuations(&raw);
+            let blind = line.replace(['\'', '"'], " ");
+            let original = raw.replace(['\'', '"'], " ");
+            // Reference order for an arbitrary deterministic rule that stops at
+            // its first match. Repeated byte strings give it the same result.
+            let mut reference = vec![line.clone(), line.replace('\n', " "), line.replace('\n', "")];
+            reference.extend(line.split('\n').map(String::from));
+            reference.push(blind.clone());
+            reference.extend(blind.split('\n').map(String::from));
+            reference.push(raw.clone());
+            reference.extend(raw.split('\n').map(String::from));
+            reference.extend(original.split('\n').map(String::from));
+            let mut actual = Vec::new();
+            let result = command_forms(&raw, &line, |form| {
+                actual.push(form.to_owned());
+                None
+            });
+            let distinct = |mut v: Vec<String>| {
+                let mut seen = std::collections::BTreeSet::new();
+                v.retain(|item| seen.insert(item.clone()));
+                v
+            };
+            proptest::prop_assert_eq!(result, None);
+            proptest::prop_assert_eq!(distinct(actual), distinct(reference));
+        }
+    }
 
     fn floor(command: &str) -> Option<&'static str> {
         hard_floor(Command, command, CWD, HOME)
