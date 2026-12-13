@@ -25,8 +25,15 @@ pub fn device_identifier(value: &str) -> bool {
 
 impl PairedSessionAudience {
     pub fn valid(&self) -> bool {
+        self.audience == PAIRED_AUDIENCE && self.current_pair()
+    }
+
+    pub fn valid_for_fuel(&self) -> bool {
+        self.audience == crate::fuel_views::PAIRED_FUEL_AUDIENCE && self.current_pair()
+    }
+
+    fn current_pair(&self) -> bool {
         self.issuer == PAIRED_ISSUER
-            && self.audience == PAIRED_AUDIENCE
             && self.device_id != self.host_device_id
             && [
                 self.account_id.as_str(),

@@ -4,8 +4,22 @@ description = "The one place Vapor's host code asks the operating system: folder
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+homepage.workspace = true
+repository.workspace = true
 
 [features]
+# On-demand desktop host measurements, linked only by clients that read them.
+host-health = [
+    "dep:serde", "dep:cc",
+    "windows-sys/Win32_NetworkManagement_IpHelper",
+    "windows-sys/Win32_NetworkManagement_Ndis",
+    "windows-sys/Win32_Networking_WinSock",
+    "windows-sys/Win32_Storage_FileSystem",
+    "windows-sys/Win32_System_LibraryLoader",
+    "windows-sys/Win32_System_Power",
+    "windows-sys/Win32_System_Threading",
+    "windows-sys/Win32_System_WindowsProgramming",
+]
 # The store selects the native SQLite implementation through this interface.
 sqlite = ["dep:rusqlite"]
 sqlite-backup = ["sqlite", "rusqlite/backup"]
@@ -16,6 +30,7 @@ secrets = ["dep:base64", "dep:rand", "dep:sha2", "dep:zeroize"]
 test-store = ["secrets"]
 
 [dependencies]
+serde = { workspace = true, optional = true }
 rusqlite = { version = "0.41", optional = true, features = ["blob"] }
 base64 = { workspace = true, optional = true }
 rand = { workspace = true, optional = true }
@@ -38,10 +53,13 @@ landlock = "0.4.8"
 seccompiler = "0.5"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_System_SystemInformation"] }
+windows-sys = { version = "0.61", features = ["Win32_System_SystemInformation", "Win32_System_Power", "Win32_System_Threading"] }
 
 [dev-dependencies]
 base64 = { workspace = true }
 rand = { workspace = true }
 sha2 = { workspace = true }
 zeroize = { workspace = true }
+
+[build-dependencies]
+cc = { version = "1.13", optional = true }

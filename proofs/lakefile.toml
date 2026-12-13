@@ -1,6 +1,13 @@
 name = "vapor_proofs"
 version = "0.1.0"
-defaultTargets = ["VaporProofs"]
+defaultTargets = ["VaporProofs", "vapor-proofs-oracle"]
+
+[leanOptions]
+warningAsError = true
 
 [[lean_lib]]
 name = "VaporProofs"
+
+[[lean_exe]]
+name = "vapor-proofs-oracle"
+root = "Main"

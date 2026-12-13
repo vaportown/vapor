@@ -13,6 +13,7 @@ mod blocking;
 mod claude_login;
 mod connections;
 pub mod events_v2;
+mod field_memory;
 mod files;
 mod forge_client;
 mod forum_quotes;

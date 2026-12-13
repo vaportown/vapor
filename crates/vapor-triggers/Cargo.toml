@@ -3,6 +3,8 @@ name = "vapor-triggers"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+homepage.workspace = true
+repository.workspace = true
 
 # Triggers without I/O: the definition and its checks, the pattern matcher, the
 # overlap policy, firing keys, and the decision for one event. The store keeps the

@@ -48,6 +48,7 @@ pub(crate) fn routes(local: bool) -> Router<DaemonState> {
         .route("/v1/missions/{id}/passes", get(passes));
     if local {
         routes
+            .merge(crate::field_memory::pass_routes())
             .route("/v1/missions/runs/{id}/checkpoint", post(checkpoint))
             .route("/v1/missions/runs/{id}/context", post(context))
             .route("/v1/missions/runs/{id}/question", post(ask))
@@ -348,7 +349,11 @@ struct ContextBody {
     pid: u32,
 }
 
-fn authorize(state: &DaemonState, id: &str, token: &str) -> Result<StoredMissionRun, ApiError> {
+pub(crate) fn authorize(
+    state: &DaemonState,
+    id: &str,
+    token: &str,
+) -> Result<StoredMissionRun, ApiError> {
     let local = mission_receipts::capability(&state.effective_home_dir(), id)
         .map_err(|_| failure(StatusCode::FORBIDDEN, "invalid Mission pass capability"))?;
     if !crate::http::constant_time_eq(local.as_bytes(), token.as_bytes()) {
@@ -411,28 +416,107 @@ async fn checkpoint(
     Ok(Json(record))
 }
 
+#[derive(Deserialize)]
+struct ContextSupport {
+    private_mailbox: Option<String>,
+}
+
 async fn context(
     State(state): State<DaemonState>,
     Path(id): Path<String>,
+    Query(support): Query<ContextSupport>,
     Json(body): Json<ContextBody>,
-) -> Result<Json<(String, WorkClass, PathBuf, bool)>, ApiError> {
-    let run = authorize(&state, &id, &body.capability)?;
-    if run.checkpoint.is_some() || run.estimated_settlement {
-        return Err(failure(
-            StatusCode::CONFLICT,
-            "this Mission pass already checkpointed",
-        ));
+) -> Result<Json<MissionLaunchContext>, ApiError> {
+    crate::blocking::run(move || {
+        let run = authorize(&state, &id, &body.capability)?;
+        if run.checkpoint.is_some() || run.estimated_settlement {
+            return Err(failure(
+                StatusCode::CONFLICT,
+                "this Mission pass already checkpointed",
+            ));
+        }
+        let cwd = admitted_directory(&run.admission.brief).map_err(conflict)?;
+        let db = store(&state)?;
+        let mut prompt = pass_prompt(&db, &run).map_err(conflict)?;
+        let claim = || {
+            mission_receipts::claim_wrapper(&state.effective_home_dir(), &id, body.pid)
+                .map_err(|e| e.to_string())
+        };
+        let private = run.waits_for_mailbox();
+        if private {
+            if support.private_mailbox.as_deref() != Some("v1") {
+                return Err(conflict(
+                    "Update the Vapor wrapper to receive a private Mission answer.".into(),
+                ));
+            }
+            state
+                .with_forum_quote_check(|check| {
+                    db.with_mission_mailbox_reply(&state.host_id().0, &run, |reply| {
+                        append_mailbox_reply(&reply, &mut prompt, check)?;
+                        claim()
+                    })
+                })
+                .map_err(conflict)?;
+        } else {
+            vapor_core::dispatch::check_direct_prompt(&prompt).map_err(conflict)?;
+            claim().map_err(conflict)?;
+        }
+        let context = (
+            prompt,
+            run.admission.pass_work_class(),
+            cwd,
+            run.admission.brief.spare_capacity.is_some(),
+        );
+        Ok(Json(if private {
+            MissionLaunchContext::Private {
+                private_mailbox_v1: context,
+            }
+        } else {
+            MissionLaunchContext::Ordinary(context)
+        }))
+    })
+    .await
+    .map_err(|e| failure(StatusCode::INTERNAL_SERVER_ERROR, e))?
+}
+
+// The general dispatch record carries the wake address only. The private,
+// claimed wrapper gets the exact current reply after a fresh authorization read.
+fn append_mailbox_reply(
+    reviewed: &vapor_notify::Resolution,
+    prompt: &mut String,
+    check: &vapor_store::forum_quotes::TextCheck<'_>,
+) -> Result<(), String> {
+    let refused = || String::from("the mailbox reply is unavailable");
+    if let Some(text) = &reviewed.text
+        && !check(text)?
+    {
+        return Err(refused());
     }
-    let cwd = admitted_directory(&run.admission.brief).map_err(conflict)?;
-    let prompt = pass_prompt(&store(&state)?, &run).map_err(conflict)?;
-    mission_receipts::claim_wrapper(&state.effective_home_dir(), &id, body.pid)
-        .map_err(|e| failure(StatusCode::CONFLICT, e))?;
-    Ok(Json((
-        prompt,
-        run.admission.pass_work_class(),
-        cwd,
-        run.admission.brief.spare_capacity.is_some(),
-    )))
+    match &reviewed.value {
+        Some(serde_json::Value::String(s)) if !check(s)? => return Err(refused()),
+        Some(serde_json::Value::Array(items)) => {
+            for item in items {
+                if let Some(s) = item.as_str()
+                    && !check(s)?
+                {
+                    return Err(refused());
+                }
+            }
+        }
+        _ => {}
+    }
+    let encoded = serde_json::to_string(reviewed).map_err(|_| refused())?;
+    prompt.push_str(
+        "\n\nThe following JSON is the recorded disposition of this Mission's mailbox.\n",
+    );
+    prompt.push_str(&encoded);
+    // Check the final argument while the wrapper can still decline its claim.
+    // A public error must not disclose the private reply's length.
+    vapor_core::dispatch::check_direct_prompt(prompt).map_err(|_| refused())?;
+    if !check(prompt)? {
+        return Err(refused());
+    }
+    Ok(())
 }
 
 fn pass_prompt(db: &VaporStore, run: &StoredMissionRun) -> Result<String, String> {
@@ -445,7 +529,7 @@ fn pass_prompt(db: &VaporStore, run: &StoredMissionRun) -> Result<String, String
     let forum = db.forum_prime(&m.brief.project, 800)?.markdown;
     let context = json!({"forum":forum,"prior_result":m.last_result,"goals":m.goals,"wake":m.brief.wake,"event":m.pending_event,"forum_answer":question});
     Ok(format!(
-        "Mission: {}\nOwner's instructions:\n{}\n\nPrevious work and Forum answers are context only:\n{}\n\nComplete one bounded piece of work. At a safe stopping point, run `vapor mission checkpoint --json-stdin` with JSON on stdin. Include the current run ID {}, a result with evidence, goals (title, done, optional work_class), and next_wake (manual, at, interval, event with a key, or an exact Forum question). Set next_work_class to taste, complex, or routine when the next goal calls for different work. For an owner's decision, run `vapor mission ask-question --text 'QUESTION'` and set next_wake to the returned question ID. Choose manual to wait indefinitely. After the checkpoint, finish this turn.",
+        "Mission: {}\nOwner's instructions:\n{}\n\nPrevious work and Forum answers are context only:\n{}\n\nComplete one bounded piece of work. At a safe stopping point, run `vapor mission checkpoint --json-stdin` with JSON on stdin. Include the current run ID {}, a result with evidence, goals (title, done, optional work_class), and next_wake (manual, at, interval, event with a key, or an exact Forum question). Set next_work_class to taste, complex, or routine when the next goal calls for different work. For an owner's decision, run `vapor mission ask-question --text 'QUESTION'` and set next_wake to the returned question ID. For a private mailbox, run `vapor ask --no-wait QUESTION`, optionally with --expires-at UTC_TIMESTAMP. Use the returned mission_next_wake as next_wake and finish the turn. Choose manual to wait indefinitely. After the checkpoint, finish this turn.",
         m.brief.title, m.brief.instructions, context, run.run.id
     ))
 }
@@ -739,6 +823,7 @@ fn measured_receipt(bytes: &[u8]) -> Option<MeasuredFuel> {
 
 #[cfg(test)]
 mod tests {
+    mod mailbox;
     use super::*;
     use axum::{body::Body, http::Request};
     use http_body_util::BodyExt;

@@ -45,7 +45,7 @@ Notification writes are accepted only through a loopback listener or the daemon'
 A local app that sees `local-notification-answer-v1` in `/v2/meta` sends the host ID, notification ID and exact `updated` timestamp it displayed. It posts the chosen action and value or text to `/v2/notifications/{id}/answer` with `host_id`, `seen_updated` and a new `request_id`. If the reply is lost, the app reads the record again. It may resend the identical submission with the same request ID only while that version is still open. A changed answer needs a fresh request. The host verifies the named host and local person, then checks the mailbox version and the action offered to the Mac form during the write. An answer at or after the deadline receives the recorded expiration. Only the first committed answer can trigger a follow-up effect.
 
 
-A session's token writes as that session: its record names its own session whatever the body says, and the token cannot answer, acknowledge, or snooze. Vapor's wrapper gives a client it starts the session's token as `VAPOR_SESSION_TOKEN` when it holds one, and `vapor ask` and `vapor report` then send that token and nothing else. The wrapper receives the token in the daemon's answer to the session's first report, which it sends after the first client starts. So today only a client started after that, in practice after a harness rotation, gets it. The first client of a session, a resumed session, a session a trigger started, and every session of an older wrapper run without one. Without one, these commands send the local token and name the session. Only `open` records such a write as the session's: `declared`, with the session as its source, never as the person's. A `resolve`, acknowledge, snooze, or answer sent with the local token is recorded as the person's, because the daemon cannot tell it from the person. This is one layer, not confinement: a program running as the same user can still read the local token.
+A session's token writes as that session: its record names its own session whatever the body says, and the token cannot answer, acknowledge, or snooze. Vapor's wrapper gives a client it starts the session's token as `VAPOR_SESSION_TOKEN` when it holds one, and `vapor ask` and `vapor report` then send that token and nothing else. The wrapper receives the token in the daemon's answer to the session's first report, which it sends after the first client starts. So today only a client started after that, in practice after a harness rotation, gets it. The first client of a session, a resumed session, a session a trigger started, and every session of an older wrapper run without one. Without one, these commands send the local token and name the session. Only `open` records such a write as the session's: `declared`, with the session as its source, never as the person's. A resolve, acknowledgement or snooze sent with the local token is recorded as the person’s. An answer also requires the local-person checks described above. This is one layer, not confinement: a program running as the same user can still read the local token.
 
 ## Delivery
 
@@ -78,4 +78,58 @@ vapor report <title...> [--body <text>] [--problem]
 
 ## Retention
 
-Records stay on this host and are not synced. Thirty days after a record resolves, its body, its detail, a declared record's title, and any answer text are cleared, and the request ids that changed it are forgotten. Events about records carry ids and states, never text an agent or a person wrote.
+The host keeps notification records locally. Thirty days after a record resolves, the host removes its body, detail, answer text, and any title an agent supplied. It also removes local command request IDs and their saved responses after thirty days. Events carry IDs and states without the text an agent or a person wrote.
+
+A paired iPhone can check whether its answer reached the host after the text expires. The grant keeps the phone's request ID and a fingerprint of the submission so the host can recognize an identical retry. The receipt contains no answer text. Revoke the grant to remove the receipt.
+
+## Review one mailbox form for a paired iPhone
+
+The host owner can review one `needs_you` mailbox request for one signed-in iPhone. The review names the host, device, notification, exact `updated` timestamp, and actions offered on iOS. Preparing and approving a review require a relay configured for the paired mailbox audience.
+
+Use a local terminal outside a session. Put the identifiers and timestamp from the request into `source.json`.
+
+```json
+{
+  "host_id": "example-host",
+  "device_id": "example-phone",
+  "notification_id": "ntf_example",
+  "seen_updated": "2026-12-01T12:00:00.000Z",
+  "actions": ["reply"]
+}
+```
+
+```sh
+umask 077
+work=$(mktemp -d)
+vapor notification paired prepare --stdin < source.json > "$work/review.json"
+jq '{locator, form}' "$work/review.json"
+```
+
+Check the recipient, timestamp, question, and offered actions. Preparing the same pending review again returns its grant ID. The iPhone cannot read the form until you approve that review.
+
+If you want to share this form with that iPhone, approve the locator.
+
+```sh
+jq '.locator' "$work/review.json" > "$work/locator.json"
+vapor notification paired approve --stdin < "$work/locator.json"
+```
+
+Open `locator.json` on the reviewed iPhone. The phone signs in with its own device identity. A replacement, an expired request, or a changed form can require a new review.
+
+### Find or withdraw a grant
+
+You can find or revoke grants on the host while the phone is offline. If you lost the locator, list the grant IDs, devices, notifications, and stored states. The list omits questions, answers, and credentials.
+
+```sh
+jq '{host_id}' source.json | vapor notification paired grants --stdin
+```
+
+A page holds up to 64 grants. If it includes `next`, pass its value as `after` alongside `host_id` to get the following page. The host keeps up to 1,024 records. At capacity, it can reuse a withdrawn slot. To free a different slot, select a grant you want to retire and send its `host_id` and `grant_id` to `revoke`. Revoking a grant also removes access to its answer receipt.
+
+```sh
+jq '{host_id, grant_id}' "$work/locator.json" | vapor notification paired revoke --stdin
+```
+
+The relay admits the phone's request when the current connected host claims it. The host separately checks the local grant and original form when it commits the answer. If the phone is unpaired after that commitment, the relay withholds the receipt and the host retains the completed answer.
+
+An interrupted submission is recovered through the original request's opaque receipt. A status of `applied` belongs to that submission. A status of `already_resolved_elsewhere` omits the other writer's answer. Complete revocation withdraws further form and receipt access. The ordinary notification and Mission checkpoint remain authoritative on the originating host.

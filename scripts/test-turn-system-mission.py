@@ -111,14 +111,21 @@ def replay(binaries, home, env, socket, host, profile, seed, eventually, connect
         def report(identifier):
             event={"id":identifier,"type":"session.activity.changed","event":{"type":"session_status",
                 "session_id":"digest-pane","activity":"idle","attention":None,"detail":None}}
+            before=api("GET","/v2/events?limit=1")["head"]
             api("POST","/v2/events/reports",event)
             api("POST","/v2/events/reports",event)
-        report("late-index-old-turn")
-        def observed(after=0):
+            appended=api("GET",f"/v2/events?after={before}&limit=64")["events"]
+            sequence,=[row["seq"] for row in appended if row["id"]==f"report/digest-pane/{identifier}"]
+            return sequence
+        def observed(sequence):
             result=api("GET",selected)
-            return result if (result.get("last_processed_event") or result["planned_turns"])>after else None
-        old=eventually(observed,"Delayed-index event was never observed",35)
+            return result if result["last_processed_event"]>=sequence else None
+        first=report("late-index-old-turn")
+        old=eventually(lambda: observed(first),"Delayed-index event was never observed",35)
         assert old["planned_turns"]==0,"Preconsent turn indexed after the grant became eligible"
+        # Another acknowledged report advances the cursor without making a new turn eligible.
+        intervening=report("same-old-turn")
+        assert eventually(lambda: observed(intervening),"Intervening event was never observed",35)["planned_turns"]==0
         # B remains historical. New work C must fit the single allowed turn.
         from datetime import datetime, timedelta, timezone
         stamp=(datetime.now(timezone.utc)+timedelta(seconds=1)).isoformat()
@@ -136,8 +143,8 @@ def replay(binaries, home, env, socket, host, profile, seed, eventually, connect
             delayed.extend(pair)
         source.write_text(original+"".join(json.dumps(row)+"\n" for row in delayed+third))
         trail(["sync","--claude",source])
-        report("observe-2")
-        plan=eventually(lambda: observed(old["last_processed_event"]),"Trusted event did not produce a source-verified intent",35)
+        final=report("observe-2")
+        plan=eventually(lambda: observed(final),"Trusted event did not produce a source-verified intent",35)
         assert plan["state"]=="awaiting_qualification" and plan["planned_turns"]==1 and plan["reserved_microfuel"]==0,plan
         assert (home/"digest-operating-calls").read_text().splitlines()==["1"]
         withdrawn=api("DELETE",selected)

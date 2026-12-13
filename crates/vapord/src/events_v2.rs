@@ -951,6 +951,12 @@ async fn meta(
             levels: Vec::new(),
         });
     }
+    if rule == HostRule::Relay && state.database_path().is_some() {
+        meta.features.push(vapor_events::Feature {
+            name: crate::files::capture::FEATURE.into(),
+            levels: Vec::new(),
+        });
+    }
     if rule != HostRule::Remote {
         meta.features.push(vapor_events::Feature {
             name: vapor_proto::dispatch::MODEL_SELECTION_FEATURE.into(),
@@ -961,9 +967,11 @@ async fn meta(
         for name in [
             vapor_proto::selection_effects::FEATURE,
             vapor_proto::selection_effects::FUEL_FEATURE,
+            vapor_proto::dispatch::DISPATCH_RECEIPTS_FEATURE,
             vapor_proto::session_views::READ_FEATURE,
             vapor_proto::session_views::SUBSCRIPTIONS_FEATURE,
             vapor_proto::fuel_views::READ_FEATURE,
+            "local-field-fuel-marks-v1",
             vapor_notify::LOCAL_ANSWER_FEATURE,
             "local-forum-quotes-v1",
             "local-forum-quotes-origin-session-v1",

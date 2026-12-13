@@ -43,6 +43,9 @@ In Vapor for Mac 0.12.0 or later, open **Missions** in the Sessions toolbar and 
 | On a regular schedule | Use `--every SECONDS`. The first visit falls one interval after creation. Missed intervals coalesce. |
 | When a specific thing happens | Use `--event KEY`. Your script sends the matching key and a distinct event ID. |
 | After you make a decision | Have the agent ask a Forum question and checkpoint with its ID. You can also create a Mission with `--question ID`. |
+| When you answer privately on the host | Have the current pass run `vapor ask --no-wait 'Which folder?'`. It copies the returned `mission_next_wake` into its checkpoint and exits. |
+
+A private question may include a durable deadline such as `--expires-at 2030-03-15T12:00:00.000Z`. The host keeps the request when the original pass exits. A committed answer or expiry makes the Mission eligible under its usual pause, budget and launch rules. The successor needs a wrapper that accepts private answers. On that pass, you review approval requests in the terminal. Vapor keeps the session title, request text, and screen out of approval reports and sends no request to a second model for review. Editing the brief or ending the Mission retires the waiting generation. If a paused Mission outlives the host’s retention of a free-text reply, its owner can edit the brief to choose a new wake. The notification API returns the wake under `notification.mission_next_wake`. The CLI prints the notification object directly.
 
 The agent can choose a new return condition at each checkpoint. When the guide needs an artistic decision, the pass can ask in Forum and finish. Answer the linked question in the project's Forum. The next eligible pass receives your answer alongside the project's kept decisions and active task claims.
 

@@ -77,3 +77,12 @@ CREATE TRIGGER IF NOT EXISTS vapor_view_unused_capture AFTER DELETE ON _vapor_vi
     DELETE FROM _vapor_view_sources WHERE task=OLD.task AND live=0
       AND NOT EXISTS(SELECT 1 FROM _vapor_view_members WHERE task=OLD.task);
 END;
+
+-- The request stays spent even when its launch vanishes or a replica reuses the task ID.
+-- No prompt, attachment path, or response is copied into this private index.
+CREATE TABLE IF NOT EXISTS _vapor_dispatch_receipts(
+    host TEXT NOT NULL, request_id TEXT NOT NULL, fingerprint TEXT NOT NULL,
+    task TEXT NOT NULL, incarnation TEXT NOT NULL,
+    PRIMARY KEY(host, request_id)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS vapor_dispatch_by_task ON _vapor_dispatch_receipts(task);

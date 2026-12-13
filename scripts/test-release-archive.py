@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: FSL-1.1-MIT
 
 """Exercise the exact distribution archive from this checkout."""
+import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
@@ -14,10 +16,30 @@ import tempfile
 import threading
 import tomllib
 
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument(
+    "--package-only",
+    action="store_true",
+    help="verify archive layout, ABI, size budgets, versions, and isolated daemon health without repeating consumer E2E suites",
+)
+parser.add_argument("target")
+args = parser.parse_args()
+
 tag = "v" + tomllib.loads(Path("Cargo.toml").read_text())["workspace"]["package"]["version"]
-target = sys.argv[1]
+target = args.target
 archive = Path("dist") / f"vapor-{tag}-{target}.tar.gz"
 source = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True, timeout=10).strip()
+
+
+def run_isolated(entry):
+    cmd, limit = entry
+    env = {**os.environ, "PYTHONUNBUFFERED": "1"}
+    try:
+        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=limit, env=env)
+        return cmd, proc.returncode, proc.stdout, False
+    except subprocess.TimeoutExpired as exc:
+        out = exc.stdout.decode(errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+        return cmd, 124, out, True
 with tempfile.TemporaryDirectory(prefix="vapor-release-") as temporary:
     root = Path(temporary)
     extracted = root / f"vapor-{tag}-{target}"
@@ -25,7 +47,7 @@ with tempfile.TemporaryDirectory(prefix="vapor-release-") as temporary:
         members = package.getmembers()
         expected = {
             f"{extracted.name}/{name}" for name in
-            ("vapor", "vapord", "vapor-plugin-host", "vapor-trail-0.6.2", "LICENSE", "README.md", "SOURCE_COMMIT")
+            ("vapor", "vapord", "vapor-plugin-host", "vapor-trail-0.6.6", "LICENSE", "README.md", "SOURCE_COMMIT")
         }
         assert {item.name.rstrip("/") for item in members} == expected
         assert len(members) == len(expected)
@@ -42,13 +64,14 @@ with tempfile.TemporaryDirectory(prefix="vapor-release-") as temporary:
         subprocess.run([
             sys.executable, "scripts/check-apple-sqlite-abi.py", target,
             extracted / "vapor", extracted / "vapor-plugin-host",
-            "--system-helper", extracted / "vapor-trail-0.6.2",
+            "--system-helper", extracted / "vapor-trail-0.6.6",
         ], check=True, timeout=45)
-    executables = [str(extracted / name) for name in ("vapor", "vapor-plugin-host", "vapor-trail-0.6.2")]
+    executables = [str(extracted / name) for name in ("vapor", "vapor-plugin-host", "vapor-trail-0.6.6")]
     expected_help = Path("crates/vapor/tests/golden/help.txt").read_text().replace("{VERSION}", tag[1:], 1)
     actual_help = subprocess.check_output([executables[0], "--help"], text=True, timeout=10)
     assert actual_help == expected_help, "the packaged CLI commands differ from this checkout"
     if target == "x86_64-unknown-linux-gnu":
+        subprocess.run([sys.executable, "scripts/test-passive-host-health.py", str(extracted / "vapor")], check=True, timeout=20)
         subprocess.run([sys.executable, "scripts/check-linux-gnu-abi.py", *executables], check=True)
         # The static check must reject the glibc build, or it would prove nothing for musl.
         rejected = subprocess.run(["sh", "scripts/check-static-binary.sh", executables[0]], capture_output=True, text=True)
@@ -73,20 +96,48 @@ with tempfile.TemporaryDirectory(prefix="vapor-release-") as temporary:
                 print(f"check-static-binary.sh past a static `file` answer: {rejected.stderr.strip()}")
     elif target.endswith("-linux-musl"):
         subprocess.run(["sh", "scripts/check-static-binary.sh", *executables], check=True)
-    # Each CLI call has its own 12-second deadline. Allow for the full transport matrix on a hosted Mac.
-    subprocess.run(["python3", "scripts/test-daemon-restart-guard.py", str(extracted / "vapor")], check=True, timeout=120)
     subprocess.run(["python3", "scripts/runtime-sizes.py", "--archive", target, str(extracted)], check=True)
-    subprocess.run(["python3", "scripts/test-runtime-footprint.py", str(extracted)], check=True, timeout=90)
-    subprocess.run(["python3", "scripts/test-install.py", "scripts/install.sh", str(extracted / "vapord"), str(extracted / "vapor")], check=True, timeout=120)
     assert (extracted / "SOURCE_COMMIT").read_text().strip() == source
     for name in ("vapor", "vapord"):
         version = subprocess.check_output([str(extracted / name), "--version"], text=True, timeout=10).strip()
         assert version == f"{name} {tag[1:]}", version
-    assert subprocess.check_output([str(extracted / "vapor"), "trail", "--version"], text=True, timeout=10).strip() == "vapor-trail 0.6.2"
-    subprocess.run(["python3", "scripts/test-prompt-history-package.py", str(extracted)], check=True, timeout=50)
-    subprocess.run(["python3", "scripts/test-chapter-reader.py", str(extracted)], check=True, timeout=90)
-    subprocess.run(["python3", "scripts/test-trail.py", str(extracted)], check=True, timeout=50)
-    subprocess.run(["python3", "scripts/test-mission-lifecycle.py", str(extracted)], check=True, timeout=180)
+    assert subprocess.check_output([str(extracted / "vapor"), "trail", "--version"], text=True, timeout=10).strip() == "vapor-trail 0.6.6"
+    if not args.package_only:
+        # Measure process footprint before starting concurrent daemon fixtures.
+        subprocess.run(["python3", "scripts/test-runtime-footprint.py", str(extracted)], check=True, timeout=90)
+        # Each CLI call has its own 12-second deadline. Each suite uses an isolated
+        # TemporaryDirectory and private socket or ephemeral loopback port.
+        suites = []
+        if target == "x86_64-unknown-linux-gnu":
+            suites.append(([sys.executable, "scripts/test-host-health-record.py", str(extracted / "vapor")], 60))
+        suites.extend([
+            (["python3", "scripts/test-daemon-restart-guard.py", str(extracted / "vapor")], 120),
+            (["python3", "scripts/test-install.py", "scripts/install.sh", str(extracted / "vapord"), str(extracted / "vapor")], 120),
+            (["python3", "scripts/test-prompt-history-package.py", str(extracted)], 50),
+            (["python3", "scripts/test-chapter-reader.py", str(extracted)], 90),
+            (["python3", "scripts/test-trail.py", str(extracted)], 50),
+            (["python3", "scripts/test-mission-lifecycle.py", str(extracted)], 180),
+        ])
+        workers = min(4, len(suites), os.cpu_count() or 2)
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            results = list(pool.map(run_isolated, suites))
+        failed = []
+        for cmd, code, out, timed_out in results:
+            if out:
+                sys.stdout.write(out)
+                if not out.endswith("\n"):
+                    sys.stdout.write("\n")
+            if timed_out:
+                sys.stderr.write(f"TIMED OUT: {' '.join(cmd)}\n")
+                failed.append((cmd, code))
+            elif code != 0:
+                sys.stderr.write(f"FAILED (exit {code}): {' '.join(cmd)}\n")
+                failed.append((cmd, code))
+        sys.stdout.flush()
+        sys.stderr.flush()
+        if failed:
+            cmd, code = failed[0]
+            raise subprocess.CalledProcessError(code, cmd)
     plugins = root / "plugins"
     plugins.mkdir()
     sock = root / "smoke.sock"

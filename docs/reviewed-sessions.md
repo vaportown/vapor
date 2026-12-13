@@ -29,3 +29,9 @@ To withdraw one row, send its `row_id` to `vapor sessions view forget desk.json 
 The local reader opens a scoped socket. A host with only scoped HTTP support supplies timed snapshots. A host that offers neither reports the view unavailable. Each page contains at most 50 reviewed rows, with 256 per view. Terminal and native clients keep one current page per mounted view. The host rechecks the grant when locating a saved reference.
 
 A reviewed local Mission can also contribute to a [Fuel chart](reviewed-fuel.md). The person selects the sources and interval independently.
+
+### Review a Fuel window for one phone
+
+On the signed-in host, use `vapor fuel view prepare-paired SESSIONS_PROFILE DEVICE_ID --stdin` with the same row and UTC-window JSON as a local review. The response includes the device ID, grant ID, receipt, and exact preview. After reviewing those values, pass the grant ID and receipt to `vapor fuel view admit-paired SESSIONS_PROFILE DEVICE_ID LOCATOR --stdin`. Transfer the saved public locator to that phone. Run `vapor fuel view revoke LOCATOR` on the host to withdraw it.
+
+The phone SDK uses `readPairedReviewedFuel(deviceCredential:locatorJson:)` with the current device sign-in and the locator. Its result is the bounded `FuelSeries` used by the local reader. The issuing host rechecks the reviewed rows, disclosure rules, and financial values before release. The paired relay rechecks entitlement and current device membership before replying. A local Fuel profile, a Sessions locator, and a saved chart point have separate purposes. Changing or restoring a chart layout carries no charge, cached amount, or grant.

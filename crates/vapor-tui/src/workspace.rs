@@ -740,12 +740,7 @@ pub(crate) fn visible_rows(
     if state.editor != InputMode::Normal || state.workspace != WorkspaceTab::Sessions {
         return vec![];
     }
-    let [_, main, _] = Layout::vertical([
-        Constraint::Length(3),
-        Constraint::Min(6),
-        Constraint::Length(2),
-    ])
-    .areas(screen);
+    let [_, main, _] = crate::ui::workspace_areas(state, screen);
     let Some(rect) = session_list_area(main, state.detail_open) else {
         return vec![];
     };

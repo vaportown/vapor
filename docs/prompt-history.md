@@ -26,7 +26,7 @@ This release stores one embedding generation per passage. Before publishing a re
 
 ## Import native prompts
 
-Run the command on the host that owns the sessions. The installed Vapor command locates its bundled Trail 0.6.2 reader, verifies its release checksum and checks that the running local daemon accepts the person's request. The importer uses Python 3.9 or later. On a new host, run `vapor trail sync` to index native session metadata, or run it again to discover new sessions before importing. Set the start and end of the time window in Unix seconds.
+Run the command on the host that owns the sessions. Vapor finds the bundled Trail 0.6.6 reader, verifies its release checksum, and checks that the local daemon accepts the person's request. The importer uses Python 3.9 or later. On a new host, run `vapor trail sync` to index native session metadata, or run it again to discover new sessions before importing. Set the start and end of the time window in Unix seconds.
 
 ```sh
 vapor history import --after "$START_SECONDS" --before "$END_SECONDS"

@@ -3,6 +3,8 @@ name = "vapor-app-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+homepage.workspace = true
+repository.workspace = true
 
 [lib]
 crate-type = ["rlib", "staticlib"]
@@ -32,6 +34,7 @@ tokio-rustls = { workspace = true, optional = true }
 tokio-tungstenite = { workspace = true, optional = true }
 webpki-roots = { workspace = true, optional = true }
 vapor-tls = { workspace = true, optional = true }
+vapor-notify = { workspace = true }
 vapor-proto = { workspace = true }
 vapor-core = { workspace = true }
 vapor-store = { workspace = true }

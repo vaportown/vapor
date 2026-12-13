@@ -37,7 +37,7 @@
 use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
-use vapor_proto::{LandingPhase, MergeRecall, TaskLanding};
+use vapor_proto::{LandingPhase, MergeMethod, MergeRecall, TaskLanding};
 
 /// A head commit with no check after this long is never merged.
 pub const NO_CHECKS_SECS: u64 = 300;
@@ -443,6 +443,9 @@ pub struct LandingState {
     pub url: String,
     /// Whether to queue the merge. The daemon may change it between steps.
     pub merge: bool,
+    /// Merge strategy to pass to the forge when queueing a merge.
+    #[serde(default)]
+    pub merge_method: MergeMethod,
     /// Whether the forge took a merge this landing queued. The daemon sets it
     /// from what it stored when the forge answered.
     #[serde(default)]
@@ -504,6 +507,7 @@ impl LandingState {
             pr,
             url: url.to_owned(),
             merge,
+            merge_method: MergeMethod::default(),
             merge_queued: false,
             recall: None,
             recalling: false,

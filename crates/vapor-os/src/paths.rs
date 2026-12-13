@@ -208,6 +208,16 @@ pub fn config_dir() -> Option<PathBuf> {
     Folders::current().map(|f| f.config)
 }
 
+/// Default database path relative to `$HOME`: `~/.local/share/vapor/vapor.db`.
+#[must_use]
+pub fn default_vapor_db_path(home_dir: &Path) -> PathBuf {
+    home_dir
+        .join(".local")
+        .join("share")
+        .join("vapor")
+        .join("vapor.db")
+}
+
 /// Where Vapor keeps data a person would back up.
 pub fn data_dir() -> Option<PathBuf> {
     Folders::current().map(|f| f.data)

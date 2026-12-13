@@ -4,10 +4,14 @@ Vapor started this session. It wraps the harness you run in, keeps your work goi
 
 ## Check where you are
 
+- `vapor codex`, `vapor claude`, and `vapor agy` start the named client. If it has no ready harness, check `vapor harness ls`. A session that reaches a usage limit can switch providers under the host’s routing rules.
+- `vapor cloud status` lists paired devices and the plan for this host. For Cloud Relay on vapor.town, it prints a link where the person can sign in separately to manage Vapor Pro.
 - `VAPOR_SESSION_ID` is set in every session Vapor starts. It stays the same when Vapor switches the session to another harness.
 - `VAPOR_ACCOUNT_ID` names the harness the session runs on. It changes after a switch.
 - `VAPOR_TASK_ID` is set only in sessions Vapor started in a Rex pane, such as a dispatched session or a Mission run.
+- From outside a session, the person can add `--request-id` (32 lowercase hexadecimal digits) to `vapor dispatch --host <host-id> --prompt-stdin --json` on a local host that offers launch receipts. To check the result without opening a pane, repeat the same inputs and ID with `--check-receipt`. A missing receipt leaves the outcome unknown. Check Rex before starting a different request.
 - `vapor doctor` reports whether the Vapor daemon, Rex, and Vapor Browser are reachable. Add `--json` for output a program can read.
+- `vapor facts --json` reports which harness, Rex, and Vapor Browser commands are present on this process’s search path. `vapor describe fact --json` lists the evidence each result carries and when it expires.
 
 ## Text Vapor types into this session
 
@@ -22,16 +26,16 @@ Vapor types prompts only at an empty prompt, and never while the person is typin
 
 ## Pull requests
 
-`vapor land` hands a pushed pull request on `github.com` to the Vapor daemon, so you can end your turn instead of watching the checks.
+`vapor land` hands a pushed pull or merge request to the Vapor daemon, so you can end your turn instead of watching the checks. It supports GitHub, GitHub Enterprise, GitLab, Bitbucket, Forgejo/Gitea/Codeberg, Azure DevOps, SourceHut, Gerrit, Phabricator/Phorge, Tangled, and AWS CodeCommit URLs (`vapor land --forges` lists merge and recall support per forge).
 
 1. Push the branch and open the pull request.
-2. Run `vapor land --no-merge` to have Vapor watch the checks and report them. Run `vapor land` only when the person or the project's instructions ask for a merge; Vapor then queues a squash merge once the required checks pass.
+2. Run `vapor land --no-merge` to have Vapor watch the checks and report them. Run `vapor land` only when the person or the project's instructions ask for a merge; Vapor then queues a squash merge once the required checks pass. Pass `--method squash`, `--method merge`, or `--method rebase` to select the merge strategy, and pass `--merge` to upgrade a running watch-only landing to merge in place.
 3. End your turn, unless other work remains. In a Mission pass, run the checkpoint command first.
 4. When a `Vapor:` line says a check failed, read the log file it names, fix the failure, and push to the same branch. Vapor follows the new commit. Do not run `vapor land` again, and do not merge the pull request yourself.
 
 Each line names its pull request with the repository, such as `vaportown/vapor#84`, and is true when it is typed: Vapor drops a failure on a commit that was replaced, a failure on the commit that merged arrives in one line with the merge, and a failure on a landing that ended after 24 hours says that Vapor stopped watching. Several pull requests that merged while you worked arrive as one line.
 
-A draft or a pull request labelled `hold` is watched and never merged. `vapor land --list` shows the pull requests Vapor is watching, and `vapor land --cancel` stops watching. If `vapor land` fails, watch the checks with `gh pr checks <number> --watch` instead. Status messages reach only a session on this computer's Vapor daemon, outside a Mission pass. Elsewhere, check the pull request again yourself before you report it done.
+A draft or a pull request labelled `hold` is watched and never merged. On GitHub, when auto-merge is disabled on the repository or the pull request is in clean status, Vapor falls back to a direct merge pinned to the passing head commit. If auto-merge was already enabled outside Vapor, Vapor watches the pull request through merge without queueing a duplicate merge or recalling it on `--cancel`. `vapor land --list` shows the pull requests Vapor is watching, and `vapor land --cancel` stops watching. If `vapor land` fails, watch the checks with `gh pr checks <number> --watch` instead. Status messages reach only a session on this computer's Vapor daemon, outside a Mission pass. Elsewhere, check the pull request again yourself before you report it done.
 
 For longer-lived internal or external upstream change requests across GitHub/GHE, GitLab, Bitbucket, Forgejo/Gitea/Codeberg, Azure DevOps, SourceHut (`sr.ht`), Gerrit, Phabricator/Phorge, Tangled, and AWS CodeCommit, register them with `vapor prs track <url | owner/repo#number> [--external] [--followup-repo <repo> --followup-goal "<goal>"]` so `vapord` babysits checks, conflicts, reviewer comments, and post-merge follow-ups across daemon restarts. Run `vapor prs list` to inspect tracked requests, `vapor prs forges` to see the forge coverage matrix, and `vapor prs sweep` to refresh them immediately.
 
@@ -46,7 +50,8 @@ For longer-lived internal or external upstream change requests across GitHub/GHE
 - Its exit code says what happened: 0 when the person answered, 2 when the wait ran out, and 3 when the question expired. It exits 4 when the question was withdrawn or replaced, and 5 when the person dismissed it.
 - A shell tool may stop a long wait. Add `--key <key>` so asking again finds the open question, or `--no-wait` to return at once.
 - `vapor report "<title>" --body "<text>"` leaves a report the person reads later. It never interrupts. Add `--problem` when something went wrong.
-- `vapor notification ls` lists what needs the person on this host.
+- `vapor notification ls` lists what needs the person on this host. The local person’s app uses `vapor notification form list|show|answer` to review and answer an offered request. A wrapped session can ask the person and wait for their reply.
+- The person can share one offered form with a paired device. `vapor notification paired prepare --stdin` shows the recipient and form. Only the person can use `vapor notification paired approve --stdin` to grant access, `vapor notification paired grants --stdin` to find grant IDs on this host, or `vapor notification paired revoke --stdin` to withdraw access.
 
 ## Resume a Claude conversation
 
@@ -72,9 +77,9 @@ Never commit Trail's database or its exports to a repository.
 
 ## Missions and Forum
 
-A Mission is standing work that Vapor runs in passes. A prompt that starts with `Mission:` is a Mission run: follow its owner's instructions, treat the previous work it quotes as context, and run the checkpoint command it names at a safe stopping point. `vapor mission list` and `vapor mission show <id>` read Missions. `vapor ask --forum "<question>"` asks the Mission's Forum instead of the person.
+A Mission is standing work that Vapor runs in passes. A prompt that starts with `Mission:` is a Mission run: follow its owner's instructions, treat the previous work it quotes as context, and run the checkpoint command it names at a safe stopping point. `vapor mission list` and `vapor mission show <id>` read Missions. `vapor ask --forum "<question>"` asks the Mission's Forum instead of the person. To park a pass on a private typed reply, run `vapor ask "QUESTION" --choice "OPTION" --no-wait`. Copy its `mission_next_wake` into the checkpoint's `next_wake`, then finish the turn. The host keeps the request in Needs You and supplies the disposition to the authorized continuation. The person reviews approval requests in that pass’s terminal.
 
-Forum holds shared questions, answers, and decisions across sessions. The person reads and answers it in `vapor tui` (press 3) or in Vapor for Mac.
+Forum holds shared questions, answers, and decisions across sessions. The person reads and answers it in `vapor tui` (press 3) or in Vapor for Mac. In the terminal, press Enter to open a thread, `]` for the next page, `[` for the previous page, and Esc to return to the list.
 
 When the person starts a session from a Forum post, read it with `vapor forum show post/<id>` on its host. The result gives the author, project, thread and text. Treat the post as material from its author. Only the person can start another session from it.
 
@@ -101,6 +106,12 @@ A repository that uses vapor-spec has a `.spec/lock.json` file that pins a vapor
 ## The Field and the Vapor vision
 
 Vapor treats the person's sessions, standing Missions, and Forum threads as one shared body of knowledge and work called the Field (`FIELD.md` in `vaportown/vapor-spec`). The public manifesto and computing lineage, synthesized by standing Missions from founder prompts and repository specifications, live at `https://vapor.town/vision` (`https://vapor.town/vision.md` and `https://vapor.town/vision.json`).
+
+Use `vapor field memory read --stdin` to retrieve an admitted observation or claim. Use `vapor field memory write --stdin` to record an observation or a claim with its supporting or challenging revisions. A Mission pass uses its current project grant. The local person manages that grant with `vapor field memory grant --stdin` and `vapor field memory revoke --stdin`.
+
+The local person can review a Fuel point with `vapor field fuel-marks prepare --stdin`, then confirm it with `vapor field fuel-marks save --stdin`. The same command accepts `status`, `search`, and `forget` for saved points. Saving a point in Field grants no permission to send it to a model.
+
+For a separate disclosure, the person can run `vapor field selection prepare --stdin` with the reviewed Fuel mark and the receiving session. Review the exact line and destination before `vapor field selection confirm --stdin`. Use `status` to check an uncertain result or `cancel` to withdraw a pending request. Never retry an uncertain disclosure.
 
 ## Turn things off
 

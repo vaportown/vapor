@@ -464,8 +464,19 @@ impl DaemonState {
                     orders.as_ref(),
                 )
             };
-            let routes = resolve(false);
-            if !retry_refreshed || routes.as_ref().is_ok_and(|r| !r.is_empty()) {
+            if !retry_refreshed {
+                return resolve(false);
+            }
+            // A preview can predate a newly available family or a withdrawn release.
+            // Recheck before picking a provider, then retain the native update retry.
+            let prefs = match &orders {
+                Some(prefs) => prefs,
+                None => &vapor_providers::mission_routing::load_preferences(&home)?,
+            };
+            let routes = vapor_providers::mission_routing::resolve_for_admission(
+                &home, &cwd, class, &accounts, prefs,
+            );
+            if routes.as_ref().is_ok_and(|r| !r.is_empty()) {
                 return routes;
             }
             resolve(true)
@@ -497,6 +508,86 @@ mod scenario_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // spec[ref routing.router.single] A preview is advisory even for an unpinned Mission.
+    #[tokio::test]
+    async fn mission_selection_uses_the_release_available_after_preview() {
+        use vapor_proto::{AccountId, AccountReadiness, ProviderKind};
+        const HOME: &str = "VAPOR_TEST_MISSION_CATALOG_HOME";
+        let Some(root) = std::env::var_os(HOME).map(PathBuf::from) else {
+            let dir = tempfile::tempdir().unwrap();
+            vapor_test_support::write_executable(
+                dir.path().join("agy"),
+                r#"#!/bin/sh
+[ "$1" = models ] || exit 2
+if [ -f "$HOME/new" ]; then
+    printf 'gemini-11-carbon-high\tCarbon\n'
+else
+    printf 'gemini-9-neon-high\tNeon\n'
+fi
+"#,
+                0o700,
+            );
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "mission_selection_uses_the_release_available_after_preview",
+                    "--nocapture",
+                ])
+                .env("HOME", dir.path())
+                .env(HOME, dir.path())
+                .env("PATH", dir.path())
+                .env_remove("VAPOR_AGY_BIN")
+                .env_remove("OH_AGY_BIN")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout} {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        };
+        let profile = root.join(".gemini/antigravity-cli");
+        std::fs::create_dir_all(&profile).unwrap();
+        let state = DaemonState::new(Default::default(), None, None)
+            .with_home_dir(root.clone())
+            .with_plugins(crate::plugins::PluginRegistry::load_from_dir(
+                &root.join("none"),
+            ));
+        let account = AccountRecord {
+            id: AccountId("fixture".into()),
+            label: "fixture".into(),
+            provider: ProviderKind::Antigravity,
+            host_id: None,
+            pinned_host: None,
+            config_dir: Some(profile.to_string_lossy().to_string()),
+            readiness: AccountReadiness::Ready,
+            usage: None,
+            active_sessions: 0,
+            active_frontier_sessions: 0,
+            supports_images: true,
+            facets: BTreeMap::new(),
+        };
+        let chosen = async |launch| {
+            state
+                .model_routes(
+                    root.clone(),
+                    WorkClass::Taste,
+                    vec![account.clone()],
+                    launch,
+                )
+                .await
+                .unwrap()
+                .0
+                .unwrap()
+                .remove(0)
+                .model
+        };
+        assert_eq!(chosen(false).await, "gemini-9-neon-high");
+        std::fs::write(root.join("new"), "").unwrap();
+        assert_eq!(chosen(true).await, "gemini-11-carbon-high");
+    }
 
     #[test]
     fn the_switch_is_off_unless_turned_on() {

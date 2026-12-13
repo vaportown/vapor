@@ -17,6 +17,7 @@ pub(crate) enum WidgetId {
     Session(String),
     Page(String, String),
     Back,
+    KeepAwake,
     PageBody,
 }
 
@@ -128,6 +129,7 @@ impl TuiState {
                     .position(|p| p.id == *id && p.plugin_id == *owner)?;
                 self.handle_key(KeyCode::Enter)
             }
+            (WidgetId::KeepAwake, _) if left => self.handle_key(KeyCode::F(12)),
             (WidgetId::Back, _) if left => self.handle_key(KeyCode::Esc),
             (WidgetId::Tab(key), _) if left => self.handle_key(KeyCode::Char(*key)),
             _ => None,

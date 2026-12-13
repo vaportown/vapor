@@ -82,6 +82,16 @@ pub(crate) fn page_link_label() -> &'static str {
     PAGE_LINK_LABEL
 }
 
+pub(crate) fn workspace_areas(state: &TuiState, area: Rect) -> [Rect; 3] {
+    let extra = u16::from(state.keep_awake.is_some() && area.height >= 12);
+    Layout::vertical([
+        Constraint::Length(3),
+        Constraint::Min(6),
+        Constraint::Length(2 + extra),
+    ])
+    .areas(area)
+}
+
 /// Renders a complete Ratatui frame for the current [`TuiState`].
 pub fn draw_frame(frame: &mut Frame, state: &TuiState) {
     state.canvas.borrow_mut().clear_placement();
@@ -96,15 +106,7 @@ pub fn draw_frame(frame: &mut Frame, state: &TuiState) {
         area,
     );
 
-    let root = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(3),
-            Constraint::Min(6),
-            Constraint::Length(2),
-        ])
-        .split(area);
-
+    let root = workspace_areas(state, area);
     draw_header(frame, root[0], state);
     if state.workspace == vapor_app_core::WorkspaceTab::Pool {
         draw_main_split(frame, root[1], state);
@@ -508,6 +510,29 @@ fn draw_sessions_table(frame: &mut Frame, area: Rect, state: &TuiState) {
 }
 
 fn draw_footer(frame: &mut Frame, area: Rect, state: &TuiState) {
+    let area = if area.height == 3
+        && let Some(status) = state.keep_awake
+    {
+        let [switch, footer] =
+            Layout::vertical([Constraint::Length(1), Constraint::Length(2)]).areas(area);
+        let label = status.label();
+        frame.render_widget(
+            Paragraph::new(label).style(Style::default().fg(ACCENT)),
+            switch,
+        );
+        state.record(
+            Rect::new(
+                switch.x,
+                switch.y,
+                switch.width.min(label.chars().count() as u16),
+                1,
+            ),
+            crate::pointer::WidgetId::KeepAwake,
+        );
+        footer
+    } else {
+        area
+    };
     let rows = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Length(1), Constraint::Length(1)])
@@ -538,6 +563,19 @@ fn draw_footer(frame: &mut Frame, area: Rect, state: &TuiState) {
             }
             vapor_app_core::WorkspaceTab::Plugins => "j/k select page · Enter open",
             _ => "1 Sessions · 2 Pool · 3 Forum · 4 Plugins   5 Missions",
+        };
+        let paged;
+        let help = if state.workspace == vapor_app_core::WorkspaceTab::Forum {
+            let controls = match (state.forum_cursor(), state.next_forum_cursor()) {
+                (Some(_), Some(_)) => "[ previous · ] next · ",
+                (Some(_), None) => "[ previous · ",
+                (None, Some(_)) => "] next · ",
+                _ => "",
+            };
+            paged = format!("{controls}{help}");
+            &paged
+        } else {
+            help
         };
         frame.render_widget(
             Paragraph::new(if page_hyperlink(state, frame.area()).is_some() {

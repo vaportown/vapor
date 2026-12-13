@@ -94,7 +94,7 @@ fn model_limit_skips_only_the_exhausted_family_on_its_account() {
             &env.0,
             WorkClass::Taste,
             &[limited.clone(), other.clone()],
-            false,
+            Discovery::Preview,
             None,
             |name| Some(env.0.join(name)),
         )
@@ -144,7 +144,7 @@ fn account_limit_excludes_both_claude_families_until_reset() {
             &env.0,
             WorkClass::Taste,
             &[account],
-            false,
+            Discovery::Preview,
             None,
             |name| Some(env.0.join(name)),
         )
@@ -192,9 +192,15 @@ printf 'gemini-9-carbon-high\tGemini Carbon\ngemini-9-neon-low\tNeon\ngemini-9-n
     ]
     .map(|kind| env.account(kind));
     let routes = |class| {
-        resolve_using(&env.0, &env.0, class, &accounts, false, None, |name| {
-            Some(env.0.join(name))
-        })
+        resolve_using(
+            &env.0,
+            &env.0,
+            class,
+            &accounts,
+            Discovery::Preview,
+            None,
+            |name| Some(env.0.join(name)),
+        )
         .unwrap()
     };
     let chosen = routes(WorkClass::Taste);
@@ -246,7 +252,7 @@ printf 'gemini-9-carbon-high\tGemini Carbon\ngemini-9-neon-low\tNeon\ngemini-9-n
             &env.0,
             WorkClass::Complex,
             &accounts,
-            false,
+            Discovery::Preview,
             None,
             |_| panic!("invalid policy must fail before probing")
         )
@@ -313,19 +319,158 @@ proptest! {
     }
 }
 
+fn neon_routes(env: &Installation) -> Result<Vec<ModelRoute>, String> {
+    resolve_using(
+        &env.0,
+        &env.0,
+        WorkClass::Complex,
+        &[env.account(ProviderKind::Antigravity)],
+        Discovery::Preview,
+        None,
+        |name| Some(env.0.join(name)),
+    )
+}
+
+const OLD_NEON: &str = "#!/bin/sh\nprintf 'gemini-9-neon-high\\tNeon\\n'\n";
+const NEW_NEON: &str = "#!/bin/sh\nprintf 'gemini-10-neon-max\\tNeon\\n'\n";
+
+#[test]
+fn discovery_retries_an_atomic_upgrade_and_discards_the_old_answer() {
+    let env = Installation::new();
+    env.script("replacement", NEW_NEON);
+    env.script(
+        "agy",
+        &OLD_NEON.replace("printf", "/bin/mv ./replacement \"$0\" || exit 2\nprintf"),
+    );
+    let routes = neon_routes(&env).unwrap();
+    assert_eq!(routes.len(), 1);
+    assert_eq!(routes[0].model, "gemini-10-neon-max");
+}
+
+#[test]
+fn repeated_installs_and_profile_replacement_cannot_supply_a_route() {
+    let env = Installation::new();
+    let swap = |file: &str| {
+        OLD_NEON.replace(
+            "printf",
+            &format!("/bin/mv ./{file} \"$0\" || exit 2\nprintf"),
+        )
+    };
+    env.script("agy", &swap("next"));
+    env.script("next", &swap("last"));
+    env.script("last", NEW_NEON);
+    assert!(neon_routes(&env).is_err());
+    assert_eq!(neon_routes(&env).unwrap()[0].model, "gemini-10-neon-max");
+    env.script(
+        "agy",
+        &OLD_NEON.replace(
+            "printf",
+            "/bin/mv .gemini other && /bin/mkdir -p .gemini/antigravity-cli || exit 2\nprintf",
+        ),
+    );
+    assert!(neon_routes(&env).is_err());
+}
+
+#[test]
+fn admission_rechecks_the_subscription_without_running_the_updater() {
+    let env = Installation::new();
+    let account = env.account(ProviderKind::Antigravity);
+    let bin = env.script(
+        ".local/bin/agy",
+        r#"#!/bin/sh
+case "$1" in
+models)
+    if [ -e changed ]; then
+        printf 'gemini-14.10-neon-high\tNeon\ngemini-14.9-neon-max\tNeon\n'
+    else
+        printf 'gemini-9-neon-high\tNeon\n'
+    fi ;;
+*) echo "$1" >> unexpected; exit 1 ;;
+esac
+"#,
+    );
+    let resolve = |phase| {
+        resolve_using(
+            &env.0,
+            &env.0,
+            WorkClass::Complex,
+            std::slice::from_ref(&account),
+            phase,
+            None,
+            |_| Some(bin.clone()),
+        )
+        .unwrap()
+        .remove(0)
+    };
+    let first = resolve(Discovery::Preview);
+    fs::write(env.0.join("changed"), "").unwrap();
+    assert_eq!(resolve(Discovery::Preview).model, first.model);
+    let latest = resolve(Discovery::Admission);
+    assert_eq!(latest.model, "gemini-14.10-neon-high");
+    assert_eq!(resolve(Discovery::Preview).model, latest.model);
+    assert!(!env.0.join("unexpected").exists());
+    let saved: ModelRoute = serde_json::from_value(serde_json::to_value(latest).unwrap()).unwrap();
+    let mut spec = adapter_for(account.provider)
+        .build_spawn_spec(&account, ".", None, &[])
+        .unwrap();
+    assert!(saved.bind_spawn(&mut spec).is_err());
+}
+
+#[test]
+fn replacing_a_program_invalidates_the_preview_and_the_unstarted_route() {
+    let env = Installation::new();
+    let bin = env.script("agy", OLD_NEON);
+    let route = neon_routes(&env).unwrap().remove(0);
+    let mtime = bin.metadata().unwrap().modified().unwrap();
+    let replacement = env.script("replacement", &OLD_NEON.replace("9-neon", "8-neon"));
+    File::open(&replacement)
+        .unwrap()
+        .set_modified(mtime)
+        .unwrap();
+    fs::rename(replacement, bin).unwrap();
+    let a = env.account(ProviderKind::Antigravity);
+    let mut spec = adapter_for(a.provider)
+        .build_spawn_spec(&a, ".", None, &[])
+        .unwrap();
+    assert!(route.bind_spawn(&mut spec).is_err());
+    assert_eq!(neon_routes(&env).unwrap()[0].model, "gemini-8-neon-high");
+}
+
+#[test]
+fn malformed_visibility_or_native_id_cannot_promote_an_unusable_codex_row() {
+    let effort = serde_json::json!([{"reasoningEffort":"high"}]);
+    let rows = [
+        serde_json::json!({"id":"gpt-9-astra","supportedReasoningEfforts":effort}),
+        serde_json::json!({"model":"gpt-11-astra","hidden":false,"supportedReasoningEfforts":effort}),
+        serde_json::json!({"model":"gpt-12-astra","hidden":true,"supportedReasoningEfforts":effort}),
+        serde_json::json!({"model":"gpt-13-astra","hidden":"false","supportedReasoningEfforts":effort}),
+        serde_json::json!({"model":"gpt-14-astra","hidden":null,"supportedReasoningEfforts":effort}),
+        serde_json::json!({"model":null,"id":"gpt-15-astra","supportedReasoningEfforts":effort}),
+    ];
+    assert_eq!(
+        codex_offers(&rows)
+            .iter()
+            .map(|o| o.model.as_str())
+            .collect::<Vec<_>>(),
+        ["gpt-9-astra", "gpt-11-astra"]
+    );
+}
+
 #[test]
 fn registered_work_seat_binds_the_verified_identity_to_the_manager_launch_only() {
     let env = Installation::new();
     let mut seat = env.account(ProviderKind::Codex);
     seat.id = AccountId(format!("{}{}", managed_codex::PREFIX, "a".repeat(64)));
     seat.config_dir = None;
+    let node = env.script("node", "#!/bin/sh\nexit 0\n");
     let route = ModelRoute {
         account_id: seat.id.clone(),
         provider: ProviderKind::Codex,
         family: ModelFamily::Astra,
         model: "gpt-9-astra".into(),
         effort: "ultra".into(),
-        program: "/usr/bin/node".into(),
+        program: node.clone(),
+        discovered_program: Some(catalog::Program::inspect(&node).unwrap()),
         profile_key: binding_key(&seat).unwrap(),
         managed_identity: Some("b".repeat(64)),
     };
@@ -333,7 +478,7 @@ fn registered_work_seat_binds_the_verified_identity_to_the_manager_launch_only()
     seat.config_dir = Some(env.0.to_string_lossy().into_owned());
     assert!(!route.matches_account(&seat));
     let mut spec = vapor_core::contracts::SpawnSpec {
-        program: "/usr/bin/node".into(),
+        program: node.to_string_lossy().into_owned(),
         argv: vec![],
         env: vec![],
         cwd: ".".into(),
@@ -411,9 +556,15 @@ fn model_route_from_the_seeded_definition_matches_the_file_for_every_work_class(
         let scoped = class_orders(&resolve_global(&stored)).unwrap();
         for class in [WorkClass::Taste, WorkClass::Complex, WorkClass::Routine] {
             let route = |prefs: Option<&MissionRoutingPreferences>| {
-                resolve_using(&env.0, &env.0, class, &accounts, false, prefs, |name| {
-                    Some(env.0.join(name))
-                })
+                resolve_using(
+                    &env.0,
+                    &env.0,
+                    class,
+                    &accounts,
+                    Discovery::Preview,
+                    prefs,
+                    |name| Some(env.0.join(name)),
+                )
                 .unwrap()
                 .into_iter()
                 .map(|r| (r.provider, r.model, r.effort))
@@ -424,4 +575,55 @@ fn model_route_from_the_seeded_definition_matches_the_file_for_every_work_class(
             assert_eq!(route(Some(&scoped)), from_file, "{class:?}");
         }
     }
+}
+
+#[test]
+fn codex_astra_defaults_to_persistent_while_effort_order_keeps_max_and_ultra_above() {
+    assert_eq!(
+        highest(
+            [
+                "low",
+                "medium",
+                "high",
+                "xhigh",
+                "persistent",
+                "max",
+                "ultra"
+            ]
+            .iter()
+        ),
+        Some("ultra")
+    );
+    assert_eq!(
+        highest(["low", "medium", "high", "xhigh", "persistent", "max"].iter()),
+        Some("max")
+    );
+    let rows = vec![
+        serde_json::json!({
+            "model": "gpt-6.3-astra",
+            "supportedReasoningEfforts": [
+                {"reasoningEffort": "low"},
+                {"reasoningEffort": "medium"},
+                {"reasoningEffort": "high"},
+                {"reasoningEffort": "xhigh"},
+                {"reasoningEffort": "persistent"},
+                {"reasoningEffort": "max"},
+                {"reasoningEffort": "ultra"},
+            ]
+        }),
+        serde_json::json!({
+            "model": "gpt-6.2-sol",
+            "supportedReasoningEfforts": [
+                {"reasoningEffort": "low"},
+                {"reasoningEffort": "persistent"},
+                {"reasoningEffort": "max"},
+            ]
+        }),
+    ];
+    let offers = codex_offers(&rows);
+    assert_eq!(offers.len(), 2);
+    assert_eq!(offers[0].model, "gpt-6.3-astra");
+    assert_eq!(offers[0].effort, "persistent");
+    assert_eq!(offers[1].model, "gpt-6.2-sol");
+    assert_eq!(offers[1].effort, "max");
 }

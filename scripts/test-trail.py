@@ -38,6 +38,35 @@ def request(sock, method, path, body=None, expected=200):
         connection.close()
 
 
+def session_waits(vapor, root, ledger, page):
+    # Exercise both normal inputs with no pre-existing client state or telemetry overrides.
+    # Opening this empty pairing FIFO would block the offline report before Trail ran.
+    home = root / "wait-reader"
+    pairing = home / ".config/vapor/cloud.json"
+    pairing.parent.mkdir(parents=True)
+    os.mkfifo(pairing, 0o600)
+    env = {"HOME": str(home), "PATH": os.defpath, "TRAIL_DB": str(ledger)}
+    before = set(home.rglob("*"))
+    digest = hashlib.sha256(ledger.read_bytes()).digest()
+
+    def report(*args, body=None):
+        raw = subprocess.check_output([str(vapor), "trail", *args], input=body,
+                                      env=env, cwd=home, timeout=5)
+        assert b"fixture-session" not in raw and b"cargo test" not in raw
+        return json.loads(raw)
+
+    cmd = ("session-waits", "--session", "fixture-session")
+    for prefix in ((), ("--db", str(ledger)), ("--d=" + str(ledger),)):
+        result = report(*prefix, *cmd)
+        assert result["person_wait_seconds_observed"] == 7, result
+        assert result["answered_after_escalation"] == 1 and result["unknown_waits"] == 1
+    captured = report("--db=" + str(home / "unused"), *cmd, "--events-page",
+                      "--host", page["host"], "--log", page["log"], "--after", "0",
+                      body=json.dumps(page).encode())
+    assert captured["coverage"]["next"] == page["next"] and captured["person_wait_seconds_observed"] is None
+    assert set(home.rglob("*")) == before and hashlib.sha256(ledger.read_bytes()).digest() == digest
+
+
 def replay(directory):
     vapor, vapord = [directory.resolve() / x for x in ("vapor", "vapord")]
     with tempfile.TemporaryDirectory(prefix="trail-") as temporary:
@@ -115,6 +144,13 @@ for line in sys.stdin:
                 ("vapor.approval", "reviewing", "cargo test"), ("vapor.approval", "approved", "cargo test")], events
             latest, = trail("approvals", "--session", "fixture-session")
             assert (latest["state"], latest["judge"]["model"]) == ("approved", "gpt-5.4"), latest
+
+            escalated = dict(asked, approval_id="fixture-session/2", state="escalated", decided_at_secs=epoch + 2)
+            answered = dict(escalated, state="answered", decided_at_secs=epoch + 9)
+            pending = dict(escalated, approval_id="fixture-session/3")
+            subprocess.run([str(vapor), "trail", "record-approvals"], input=json.dumps([escalated, answered, pending]).encode(),
+                           stdout=subprocess.DEVNULL, env=env, check=True, timeout=15)
+            session_waits(vapor, root, Path(env["TRAIL_DB"]), request(sock, "GET", "/v2/events?after=0&limit=500"))
 
             forecast = trail("forecast", "--account", key, "--fuel", "1")
             meter, = forecast["buckets"]

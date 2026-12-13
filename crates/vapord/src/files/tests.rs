@@ -1251,3 +1251,93 @@ async fn issued_trash_preserves_live_references_requires_current_ownership_and_c
     );
     assert!(!manifest::purge_due(&mut s.db, &id, cycle.cycle, at + 40 * 86400).unwrap());
 }
+
+// spec[verify files.ingest.bytes-not-paths]
+#[tokio::test]
+async fn dispatch_capture_imports_reviewed_bytes_without_a_device_path() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let f = Fixture::new();
+    let input = b"Review this idea";
+    let capture = |data: &[u8]| {
+        serde_json::from_value::<capture::Capture>(
+            json!({"kind":"text","data": STANDARD.encode(data)}),
+        )
+        .unwrap()
+    };
+    let id = capture(input).import(f.state.clone()).await.unwrap();
+    assert_eq!(capture(input).import(f.state.clone()).await.unwrap(), id);
+    let (status, _, bytes) = fetch(
+        &f.app,
+        Method::GET,
+        &format!("/v2/files/{id}"),
+        Some("test-person"),
+        &[],
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(bytes, input);
+}
+
+#[tokio::test]
+async fn dispatch_capture_requires_a_paired_host_and_a_closed_request() {
+    let f = Fixture::new();
+    let paired = crate::http::relay_router(f.state.clone());
+    let (_, _, bytes) = fetch(&paired, Method::GET, "/v2/meta", None, &[], Body::empty()).await;
+    assert!(String::from_utf8(bytes).unwrap().contains(capture::FEATURE));
+    let mut input = json!({"host_id": f.state.host_id(), "prompt":"Read this", "route":{"choice":"auto","ultra":false},
+        "capture":{"kind":"text","data":"aGk="}});
+    let send = async |app: &Router, body: &Value, token: Option<&str>| {
+        fetch(
+            app,
+            Method::POST,
+            "/v2/dispatch",
+            token,
+            &[JSON],
+            Body::from(body.to_string()),
+        )
+        .await
+        .0
+    };
+    assert_eq!(
+        send(&f.app, &input, Some("test-person")).await,
+        StatusCode::FORBIDDEN
+    );
+    input["host_id"] = json!("other");
+    assert_eq!(send(&paired, &input, None).await, StatusCode::CONFLICT);
+    input["host_id"] = json!(f.state.host_id());
+    for prompt in ["@vapor", " @vapor:  ", "  "] {
+        input["prompt"] = json!(prompt);
+        assert_eq!(
+            send(&paired, &input, None).await,
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+    }
+    let service = Service::open(&f.state).unwrap();
+    assert!(
+        manifest::list(&service.db, &Default::default())
+            .unwrap()
+            .is_empty()
+    );
+    input["prompt"] = json!("Read this");
+    input["unexpected"] = json!(true);
+    assert_eq!(
+        send(&paired, &input, None).await,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    input.as_object_mut().unwrap().remove("unexpected");
+    for capture in [
+        Value::Null,
+        json!({"kind":"text","data":"aGk=","path":"surprise"}),
+        json!({"kind":"pdf","data":"aGk="}),
+        json!({"kind":"jpeg","data":"aGk="}),
+        json!({"kind":"text","data":"aGk"}),
+    ] {
+        input["capture"] = capture;
+        assert_eq!(
+            send(&paired, &input, None).await,
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+    }
+    assert!(f.state.list_tasks().is_empty());
+}
