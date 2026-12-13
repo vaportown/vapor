@@ -748,7 +748,7 @@ pub async fn execute_rpc(
         ("GET", ["", "v2", "meta"]) | ("POST", ["", "v2", "dispatch"]) => true,
         ("POST", ["", "v1", "accounts", id, "hold" | "unhold" | "claim-reset"])
         | ("DELETE", ["", "v1", "accounts", id])
-        | ("POST", ["", "v1", "tasks", id, "focus" | "rename" | "close" | "stop"])
+        | ("POST", ["", "v1", "tasks", id, "focus" | "close" | "stop"])
         | ("DELETE", ["", "v1", "tasks", id]) => !id.is_empty(),
         _ => false,
     };
@@ -1060,6 +1060,7 @@ mod tests {
             ("POST", "/v1/plugins/reload"),
             ("POST", "/v1/leases/acquire"),
             ("POST", "/v1/tasks/id/attach"),
+            ("POST", "/v1/tasks/id/rename"),
             ("GET", "/v1/tasks/id/approvals"),
             ("POST", "/v1/missions/checkpoint"),
             ("POST", "/v1/missions/runs/run/checkpoint"),
@@ -1314,6 +1315,18 @@ mod tests {
             .unwrap();
         assert_eq!(outcome, RelaySessionOutcome::Shutdown);
         server_handle.abort();
+
+        // The relay selects a host before forwarding the path and force flag.
+        let (status, body) = execute_rpc(
+            &relay_router(state.clone()),
+            "DELETE",
+            "/v1/accounts/claude%3Awork?force=true",
+            None,
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(body["removed"], true);
+        assert!(state.snapshot().await.accounts.is_empty());
     }
 
     #[tokio::test]

@@ -1097,6 +1097,148 @@ async fn import_accounts_is_insert_only_and_preserves_existing_state() {
 }
 
 #[tokio::test]
+async fn harness_commands_never_ignore_a_host_in_the_json_body() {
+    let home = tempfile::tempdir().unwrap();
+    let state = DaemonState::new(RoutingPolicy::default(), None, None)
+        .with_host_id(HostId("desk:2".into()))
+        .with_home_dir(home.path().to_owned());
+    // This fixture cannot redeem a reset. The final request can only remove this row.
+    state
+        .upsert_account(make_account("antigravity:a", ProviderKind::Antigravity))
+        .await
+        .unwrap();
+    let before = state.snapshot().await.accounts;
+    let events = state.subscribe();
+    let (addr, server) = spawn_test_server(state.clone()).await;
+    for field in ["reason", "until_secs"] {
+        for (method, suffix) in [
+            ("POST", "/unhold"),
+            ("POST", "/claim-reset"),
+            ("DELETE", ""),
+        ] {
+            let path = format!("/v1/accounts/antigravity:a{suffix}");
+            let body = format!(r#"{{"{field}":null}}"#);
+            let (status, _) = http_request(addr, method, &path, Some(&body)).await;
+            assert_eq!(status, 400, "{method} {suffix} {body}");
+        }
+    }
+    for (query, body, expected) in [
+        ("", r#"{"host_id":"desk:1"}"#, 412),
+        ("", r#"{"hostId":"desk:1"}"#, 412),
+        ("", r#"{"host_id":null}"#, 400),
+        ("", r#"["desk:2"]"#, 400),
+        ("", r#"{"host":"desk:2"}"#, 400),
+        ("", r#"{"host_id":"desk+2"}"#, 400),
+        ("", r#"{"hostId":{}}"#, 400),
+        ("", r#"{"hostId":"desk:2","hostId":"desk:2"}"#, 400),
+        ("", r#"{"hostId":""}"#, 400),
+        ("", r#"{"host_id":"desk:1","hostId":"desk:2"}"#, 400),
+        ("", r#"{"host_id":"desk:1","host_\u0069d":"desk:2"}"#, 400),
+        ("?host_id=desk:2", r#"{"hostId":"desk:1"}"#, 400),
+        ("?hostId=desk:2", r#"{"host_id":"desk:2"}"#, 400),
+    ] {
+        let mut statuses = Vec::new();
+        for (method, suffix) in [
+            ("POST", "/hold"),
+            ("POST", "/unhold"),
+            ("POST", "/claim-reset"),
+            ("DELETE", ""),
+        ] {
+            let path = format!("/v1/accounts/antigravity:a{suffix}{query}");
+            statuses.push(http_request(addr, method, &path, Some(body)).await.0);
+        }
+        assert_eq!(statuses, [expected; 4], "{query} {body}");
+    }
+    assert_eq!(state.snapshot().await.accounts, before);
+    assert!(events.is_empty());
+
+    let path = "/v1/accounts/antigravity:a";
+    assert_eq!(
+        http_request(
+            addr,
+            "POST",
+            &format!("{path}/hold"),
+            Some(r#"{"reason":null,"until_secs":null}"#)
+        )
+        .await
+        .0,
+        200,
+    );
+    for (method, suffix, body) in [
+        ("POST", "/hold", r#"{"hostId":"desk:2","reason":"review"}"#),
+        ("POST", "/unhold", r#"{"host_id":"desk:2"}"#),
+        ("POST", "/claim-reset", r#"{"hostId":"desk:2"}"#),
+        ("DELETE", "", r#"{"host_id":"desk:2"}"#),
+    ] {
+        let (status, response) =
+            http_request(addr, method, &format!("{path}{suffix}"), Some(body)).await;
+        assert_eq!(status, 200, "{method} {suffix} {response}");
+        if suffix == "/hold" {
+            let account: AccountRecord = serde_json::from_str(&response).unwrap();
+            assert_eq!(
+                account.readiness,
+                AccountReadiness::Held {
+                    reason: "review".into()
+                }
+            );
+        }
+    }
+    assert!(state.snapshot().await.accounts.is_empty());
+    server.abort();
+}
+
+#[tokio::test]
+async fn hold_unhold_and_claim_reset_require_the_addressed_host() {
+    let home = tempfile::tempdir().unwrap();
+    let state = DaemonState::new(RoutingPolicy::default(), None, None)
+        .with_host_id(HostId("desk:2".into()))
+        .with_home_dir(home.path().to_owned());
+    // This synthetic harness has neither a native reset nor a plugin.
+    let account = make_account("antigravity:a", ProviderKind::Antigravity);
+    state.upsert_account(account).await.unwrap();
+    let before = state.snapshot().await.accounts;
+    let events = state.subscribe();
+    let (addr, server) = spawn_test_server(state.clone()).await;
+    for (target, expected) in [
+        ("host_id=desk:1", 412),
+        ("hostId=Desk%3A2", 412),
+        ("host_id=", 400),
+        ("host_id=desk:2&hostId=desk:1", 400),
+        ("host_id=desk%FF", 400),
+    ] {
+        let mut statuses = Vec::new();
+        for action in ["hold?", "unhold?", "claim-reset?by=person&"] {
+            let path = format!("/v1/accounts/antigravity:a/{action}{target}");
+            statuses.push(http_request(addr, "POST", &path, None).await.0);
+        }
+        assert_eq!(statuses, [expected; 3], "{target}");
+    }
+    assert_eq!(state.snapshot().await.accounts, before);
+    assert!(events.is_empty());
+
+    for action in ["hold?host_id=desk%3A2", "unhold?hostId=desk:2"] {
+        let path = format!("/v1/accounts/antigravity:a/{action}");
+        assert_eq!(http_request(addr, "POST", &path, None).await.0, 200);
+    }
+    for query in [
+        "",
+        "?host_id=desk:2&by=person",
+        "?by=person&session=&host_id=desk:2",
+    ] {
+        let path = format!("/v1/accounts/antigravity:a/claim-reset{query}");
+        let (status, body) = http_request(addr, "POST", &path, None).await;
+        assert_eq!(status, 200, "{body}");
+        let claim: ClaimResetResponse = serde_json::from_str(&body).unwrap();
+        assert_eq!(claim.status, ClaimResetStatus::Unavailable);
+    }
+    for query in ["by=person&by=session", "session=&session=wrap"] {
+        let path = format!("/v1/accounts/antigravity:a/claim-reset?host_id=desk:2&{query}");
+        assert_eq!(http_request(addr, "POST", &path, None).await.0, 400);
+    }
+    server.abort();
+}
+
+#[tokio::test]
 async fn hold_unhold_and_delete_account_endpoints() {
     let dir = unique_temp_dir("hold-delete");
     let state_path = dir.join("pool.json");
@@ -1105,6 +1247,7 @@ async fn hold_unhold_and_delete_account_endpoints() {
     std::fs::write(profile_dir.join("sentinel.txt"), "do-not-delete").unwrap();
 
     let state = DaemonState::new(RoutingPolicy::default(), Some(state_path.clone()), None)
+        .with_host_id(HostId("desk:2".into()))
         .with_home_dir(dir.clone());
     let mut rx = state.subscribe();
     let (addr, handle) = spawn_test_server(state.clone()).await;
@@ -1181,7 +1324,7 @@ async fn hold_unhold_and_delete_account_endpoints() {
     // Acquire a lease on claude:a so active_sessions == 1.
     let lease_req = AcquireLeaseRequest {
         session_id: SessionId("sess-del".into()),
-        host_id: HostId("host-1".into()),
+        host_id: state.host_id().clone(),
         provider: ProviderKind::Claude,
         tier: ModelTier::Frontier,
         exclude_accounts: vec![],
@@ -1200,6 +1343,57 @@ async fn hold_unhold_and_delete_account_endpoints() {
     assert_eq!(status, 200);
     let _ = rx.recv().await; // LeaseAcquired
 
+    // A different host can serve the same address after the person confirms.
+    // Neither a stale target nor an ambiguous one can revoke a lease.
+    for (target, expected) in [
+        ("host_id=desk:1", 412),
+        ("host%5Fid=desk%3A1", 412),
+        ("hostId=Desk:2", 412),
+        ("host_id", 400),
+        ("host_id=", 400),
+        ("host_id=%20", 400),
+        ("host_id=desk:2%20", 400),
+        ("host_id=desk%3", 400),
+        ("host_id=desk%FF", 400),
+        ("host_id=desk:2&host_id=desk:2", 400),
+        ("hostId=desk:2&host%5fid=desk:1", 400),
+        ("host_id%00=desk:1", 400),
+    ] {
+        let path = format!("/v1/accounts/claude:a?{target}&force=true");
+        let (status, _) = http_request(addr, "DELETE", &path, None).await;
+        assert_eq!(status, expected, "{target}");
+    }
+    let snapshot = state.snapshot().await;
+    assert_eq!(snapshot.accounts.len(), 1);
+    assert_eq!(snapshot.leases.len(), 1);
+    assert!(rx.is_empty());
+
+    // A repeated flag cannot turn an ordinary request into a forced removal.
+    for flags in [
+        "force=false&force=true",
+        "force=true&f%6Frce=false",
+        "force=0&force=%74rue",
+    ] {
+        let path = format!("/v1/accounts/claude:a?host_id=desk:2&{flags}");
+        assert_eq!(
+            http_request(addr, "DELETE", &path, None).await.0,
+            400,
+            "{flags}"
+        );
+    }
+    assert_eq!(state.snapshot().await.leases.len(), 1);
+    assert!(rx.is_empty());
+
+    // A matching target cannot turn an encoded value into a new force spelling.
+    let (status, _) = http_request(
+        addr,
+        "DELETE",
+        "/v1/accounts/claude:a?hostId=desk:2&force=%74rue",
+        None,
+    )
+    .await;
+    assert_eq!(status, 409);
+
     // DELETE without force -> 409 Conflict with active_sessions == 1.
     let (status, body) = http_request(addr, "DELETE", "/v1/accounts/claude:a", None).await;
     assert_eq!(status, 409);
@@ -1207,9 +1401,14 @@ async fn hold_unhold_and_delete_account_endpoints() {
     assert_eq!(conflict.error, "account has active sessions");
     assert_eq!(conflict.active_sessions, 1);
 
-    // DELETE with ?force=true -> 200 OK, revokes lease, removes account, broadcasts Snapshot.
-    let (status, body) =
-        http_request(addr, "DELETE", "/v1/accounts/claude:a?force=true", None).await;
+    // A matching target and explicit force revoke the lease and remove the account.
+    let (status, body) = http_request(
+        addr,
+        "DELETE",
+        "/v1/accounts/claude:a?force=true&host_id=desk%3A2",
+        None,
+    )
+    .await;
     assert_eq!(status, 200);
     let removed: RemoveAccountResponse = serde_json::from_str(&body).expect("parse removed");
     assert!(removed.removed);
@@ -1223,6 +1422,21 @@ async fn hold_unhold_and_delete_account_endpoints() {
         ev,
         PoolEvent::Snapshot(s) if s.accounts.is_empty() && s.leases.is_empty()
     ));
+
+    // A stale target also fails on an idle account without force.
+    state.upsert_account(acc).await.unwrap();
+    let (status, _) =
+        http_request(addr, "DELETE", "/v1/accounts/claude:a?host_id=desk:1", None).await;
+    assert_eq!(status, 412);
+
+    // The CLI can omit the host and explicitly revoke an active lease.
+    state.acquire_lease(lease_req).await.unwrap().unwrap();
+    let (status, body) =
+        http_request(addr, "DELETE", "/v1/accounts/claude:a?force=true", None).await;
+    assert_eq!(status, 200);
+    let removed: RemoveAccountResponse = serde_json::from_str(&body).unwrap();
+    assert!(removed.removed);
+    assert_eq!(removed.revoked_leases, 1);
 
     // Profile directory on disk must NEVER be deleted!
     assert!(profile_dir.join("sentinel.txt").is_file());
