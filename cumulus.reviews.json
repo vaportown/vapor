@@ -14,8 +14,8 @@
   "forum.navigation": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "Four Forum session journey tests passed. In workspace_keys.rs and app.rs, 3 loads Forum, Enter selects the thread, brackets change page, and Esc clears the thread. command.rs sends the project, thread, and cursor to forum_page_at. Vapor for Mac and iOS 0.14.27 call answerForumQuestion in MainWindowView.swift and IOSForumPage.swift.",
-    "fingerprint": "7cecf5e79d286b8799e4b1d13f2cbb94be91fe63dadd6fb4bb79802faef3fb38"
+    "evidence": "In workspace_keys.rs and app.rs, 5 opens Missions, 3 loads Forum, Enter selects a thread, brackets fetch thread pages, and Esc returns. The Forum claims journey pages through deadlines and returns to the selected thread. The complete documents journey uses Tab on a whole post and restores the table at 17 columns. The compact Mission source journey switches both ways. All three passed. MainWindowView.swift and IOSForumPage.swift call answerForumQuestion. The terminal sends no answer.",
+    "fingerprint": "31b00968a14dd60932cc42ebc191520ac0ff4c72a13ed5e81b9f5fe9f5e965f7"
   },
   "install.directory": {
     "assessment": "supported",
@@ -80,7 +80,7 @@
   "terminal.replay": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "The pinned vlint 0.9.0 walk ran both terminal targets once for 16 journeys. The 110-column session list and 54-column detail, empty search, and recovery matched their assertions. All 109 SVGs matched the legacy RA_WALK_DIR output byte for byte.",
+    "evidence": "vlint 0.9.0 ran both terminal targets together across 17 journeys. The 110-column session list, 54-column detail, empty search, recovery, revised Mission brief, Forum source and reading views, and claim deadline pages passed. All 120 SVGs matched a separate RA_WALK_DIR run byte for byte.",
     "fingerprint": "55ce8594daa52a5d6eb4a3212187453a3a4ab508dde93021b47a2c2286f34d48"
   },
   "update.interval": {

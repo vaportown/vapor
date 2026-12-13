@@ -78,6 +78,7 @@ pub struct TuiState {
     pub missions: Vec<vapor_proto::missions::Mission>,
     pub mission_selection: usize,
     pub mission_detail: bool,
+    pub(crate) mission_reading: crate::document::MissionReading,
     pub mission_history: Vec<String>,
     pub mission_notice: Option<String>,
     pub mission_cursors: Vec<String>,
@@ -225,6 +226,7 @@ impl TuiState {
             missions: Vec::new(),
             mission_selection: 0,
             mission_detail: false,
+            mission_reading: Default::default(),
             mission_history: Vec::new(),
             mission_notice: Some("Loading Missions…".into()),
             mission_cursors: Vec::new(),
@@ -758,7 +760,7 @@ impl TuiState {
         self.tasks_changed();
     }
 
-    /// Parse the bounded card profile once when a page arrives, outside the draw loop.
+    /// Project only complete posts when a page arrives, outside the draw loop.
     pub fn set_forum_page(&mut self, page: Option<ViewNode>) {
         fn position(page: Option<&ViewNode>) -> Option<(&str, Option<&ForumPageCursor>)> {
             match page {
@@ -806,7 +808,7 @@ impl TuiState {
                 );
                 if let Some(old) = previous.filter(|_| same) {
                     view.offset.set(old.offset.get());
-                    view.source = old.source && view.has_panels;
+                    view.source = old.source && view.has_reading();
                 }
                 Some(view)
             }
@@ -846,13 +848,19 @@ impl TuiState {
     pub(crate) fn mission_links(&self) -> Vec<String> {
         self.missions
             .get(self.mission_selection)
-            .filter(|m| self.mission_detail && m.brief.instructions.contains("://"))
-            .map(|m| vapor_app_core::workflow_preview::links(&m.brief.instructions))
+            .filter(|_| self.mission_detail)
+            .map(crate::document::mission_links)
             .unwrap_or_default()
     }
 
     /// A refreshed Mission may withdraw or replace the brief that opened this overlay.
     pub fn recheck_mission_workflows(&mut self) {
+        if !self.mission_detail {
+            self.mission_reading.clear();
+            if self.workspace == WorkspaceTab::Missions {
+                self.page_scroll.set(0);
+            }
+        }
         if self.workspace == WorkspaceTab::Missions
             && self
                 .workflows
@@ -1066,6 +1074,17 @@ impl TuiState {
             alt: modifiers.contains(KeyModifiers::ALT),
             shift: modifiers.contains(KeyModifiers::SHIFT),
         });
+        if self.editor == InputMode::Normal {
+            let destination = match intent {
+                KeyIntent::SwitchTab(tab) => tab,
+                KeyIntent::OpenSearch | KeyIntent::OpenComposer => WorkspaceTab::Sessions,
+                _ => self.workspace,
+            };
+            if destination != self.workspace {
+                self.mission_reading.clear();
+                self.forum_view = None;
+            }
+        }
         if self.editor != InputMode::Normal {
             match intent {
                 KeyIntent::Dismiss => {
@@ -1239,7 +1258,16 @@ impl TuiState {
                 }
                 KeyIntent::Dismiss if self.workspace == WorkspaceTab::Missions => {
                     self.mission_detail = false;
+                    self.mission_history.clear();
+                    self.recheck_mission_workflows();
                     return None;
+                }
+                KeyIntent::CyclePane
+                    if self.workspace == WorkspaceTab::Missions && self.mission_detail =>
+                {
+                    let source = &self.mission_reading.source;
+                    source.set(!source.get());
+                    self.page_scroll.set(0);
                 }
                 KeyIntent::Confirm
                     if self.workspace == WorkspaceTab::Plugins && self.workspace_page.is_none() =>
@@ -1259,7 +1287,7 @@ impl TuiState {
                 }
                 KeyIntent::CyclePane
                     if self.workspace == WorkspaceTab::Forum
-                        && self.forum_view.as_ref().is_some_and(|v| v.has_panels) =>
+                        && self.forum_view.as_ref().is_some_and(|v| v.has_reading()) =>
                 {
                     let view = self.forum_view.as_mut()?;
                     view.source = !view.source;

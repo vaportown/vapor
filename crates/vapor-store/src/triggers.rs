@@ -480,14 +480,28 @@ impl VaporStore {
 
     /// Every stored trigger, by name, and the generation they were read at.
     pub fn triggers(&self) -> Result<(u64, Vec<TriggerRow>), String> {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let conn = &guard.conn;
-        let rows = conn.query(
-            &format!("SELECT {TRIGGER_COLUMNS} FROM trigger_records ORDER BY name"),
-            &[],
-        )?;
+        self.trigger_snapshot(|| {})
+    }
+
+    fn trigger_snapshot(
+        &self,
+        after_rows: impl FnOnce(),
+    ) -> Result<(u64, Vec<TriggerRow>), String> {
+        // Another connection can commit a new definition between these reads.
+        // Never let an older list pass the generation check in record_firings.
+        let (version, rows) = {
+            let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let conn = &guard.conn;
+            let _snapshot = conn.read_snapshot()?;
+            let rows = conn.query(
+                &format!("SELECT {TRIGGER_COLUMNS} FROM trigger_records ORDER BY name"),
+                &[],
+            )?;
+            after_rows();
+            (generation(conn)?, rows)
+        };
         Ok((
-            generation(conn)?,
+            version,
             rows.iter().map(decode_trigger).collect::<Result<_, _>>()?,
         ))
     }
@@ -1750,6 +1764,42 @@ mod tests {
         store.trigger_command(HOST, &disable, now(13)).unwrap();
         let row = store.trigger(&row.id).unwrap().unwrap();
         assert_eq!((row.enabled, row.revision), (false, 2));
+    }
+
+    // spec[verify trigger.fire.once]
+    #[test]
+    fn a_definition_change_during_reload_cannot_stamp_old_triggers_as_current() {
+        let dir = std::env::temp_dir().join(format!(
+            "vapor-store-definition-{}",
+            crate::mission_shadow::mint_id(1).unwrap()
+        ));
+        let path = dir.join("vapor.db");
+        let reader = VaporStore::open(&path, HOST).unwrap();
+        let writer = VaporStore::open(&path, HOST).unwrap();
+        create(&writer, "r1", "first");
+        let before = reader.trigger_generation().unwrap();
+        let cursor = reader.event_cursor(EVALUATOR, now(11)).unwrap();
+
+        // The other connection commits a trigger after the evaluator fetched
+        // the definitions and before it labels the cache with their generation.
+        let (seen, definitions) = reader
+            .trigger_snapshot(|| {
+                create(&writer, "r2", "second");
+            })
+            .unwrap();
+        assert_eq!(definitions.len(), 1);
+        assert_eq!(
+            reader.record_firings(HOST, Some(seen), Some((cursor, cursor + 1)), &[], now(12)),
+            Err(RecordError::Stale)
+        );
+        assert_eq!(seen, before);
+        assert_eq!(reader.event_cursor(EVALUATOR, now(13)).unwrap(), cursor);
+        let (next, definitions) = reader.triggers().unwrap();
+        assert_eq!(next, before + 1);
+        assert_eq!(definitions.len(), 2);
+        drop(writer);
+        drop(reader);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     // spec[verify trigger.fire.once]
