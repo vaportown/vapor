@@ -190,3 +190,23 @@ fn mission_titles_and_pass_labels_stay_on_one_line() {
         "{list}"
     );
 }
+
+// spec[verify markdown.text.invisible-shown]
+#[test]
+fn mission_notices_cannot_break_the_footer_or_change_its_direction() {
+    let mut work = mission("Run the check.");
+    work.status_message = Some("Updated Keep\nnotes\u{202e}here.".into());
+    let (detail, _) = screen(&work, 68);
+    assert!(
+        detail.contains("Updated Keep notes here.") && !detail.contains('\u{202e}'),
+        "{detail}"
+    );
+    work.handle_key(KeyCode::Esc);
+    work.missions.clear();
+    work.mission_notice = Some("Host\nStudio\u{202e}offline".into());
+    let (empty, _) = screen(&work, 68);
+    assert!(
+        empty.contains("Host Studio offline") && !empty.contains('\u{202e}'),
+        "{empty}"
+    );
+}

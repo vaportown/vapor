@@ -617,7 +617,10 @@ fn draw_footer(frame: &mut Frame, area: Rect, state: &TuiState, can_reset: bool)
             InputMode::Normal => &[],
         };
         if let Some(message) = &state.status_message {
-            frame.render_widget(Paragraph::new(message.as_str()), rows[0]);
+            frame.render_widget(
+                Paragraph::new(crate::forum_panel::clean(message, false)),
+                rows[0],
+            );
         }
         frame.render_widget(shortcuts(rows[1].width, controls), rows[1]);
         return;
@@ -633,7 +636,10 @@ fn draw_footer(frame: &mut Frame, area: Rect, state: &TuiState, can_reset: bool)
     } else if let Some(message) = &state.status_message
         && !(state.workspace == WorkspaceTab::Forum && state.forum_page().is_none())
     {
-        frame.render_widget(Paragraph::new(message.as_str()), rows[0]);
+        frame.render_widget(
+            Paragraph::new(crate::forum_panel::clean(message, false)),
+            rows[0],
+        );
     } else {
         let actions = workspace_actions(state, can_reset, area.width);
         frame.render_widget(shortcuts(rows[0].width, &actions), rows[0]);
