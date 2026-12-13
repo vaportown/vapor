@@ -2,9 +2,31 @@
 # Copyright 2026 XTE Industries LLC
 # SPDX-License-Identifier: FSL-1.1-MIT
 """Verify the packaged libraries and the merged manifest of each debug APK."""
+import struct
 import sys
 import xml.etree.ElementTree as ET
 import zipfile
+
+
+def check_library(data, abi, path):
+    # Both supported targets use little-endian ELF64. Inspect the packaged
+    # program headers, including JNA, on hosts with 4 KiB memory pages.
+    assert data[:6] == b"\x7fELF\x02\x01", path
+    assert int.from_bytes(data[18:20], "little") == {"x86_64": 62, "arm64-v8a": 183}[abi], path
+    table, = struct.unpack_from("<Q", data, 32)
+    stride, count = struct.unpack_from("<HH", data, 54)
+    segment = struct.Struct("<IIQQQQQQ")
+    assert stride == segment.size and table + stride * count <= len(data), path
+    page = 16384
+    loads = 0
+    for index in range(count):
+        kind, _, offset, address, _, _, size, alignment = segment.unpack_from(data, table + index * stride)
+        if kind == 1:  # PT_LOAD
+            assert alignment >= page and (address - offset) % page == 0, f"{path}: unaligned load"
+            loads += 1
+        elif kind == 0x6474E552:  # PT_GNU_RELRO
+            assert (address + size) % page == 0, f"{path}: unaligned RELRO end"
+    assert loads, path
 
 
 def check(manifest, apk, abi):
@@ -15,10 +37,7 @@ def check(manifest, apk, abi):
         libraries = {p for p in archive.namelist() if p.endswith(".so")}
         assert libraries == {f"lib/{abi}/lib{lib}.so" for lib in ("vapor_app_core", "jnidispatch")}
         for path in libraries:
-            with archive.open(path) as library:
-                header = library.read(20)
-            assert header[:6] == b"\x7fELF\x02\x01"
-            assert int.from_bytes(header[18:20], "little") == {"x86_64": 62, "arm64-v8a": 183}[abi]
+            check_library(archive.read(path), abi, path)
         assert b"uniffi_vapor_app_core_fn_func_native_apps" in archive.read(f"lib/{abi}/libvapor_app_core.so")
         qa = any(b"Ltown/vapor/qa/surface/" in archive.read(p) for p in archive.namelist() if p.endswith(".dex"))
         assert qa != preview

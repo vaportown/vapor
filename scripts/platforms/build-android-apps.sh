@@ -51,6 +51,7 @@ verify_apk() {
   test -s "$apk"
   unzip -tq "$apk" "lib/$abi/libvapor_app_core.so" "lib/$abi/libjnidispatch.so"
   "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify "$apk"
+  "$ANDROID_HOME/build-tools/35.0.0/zipalign" -c -P 16 4 "$apk"
   permissions=$("$ANDROID_HOME/build-tools/35.0.0/aapt" dump permissions "$apk")
   [[ "$permissions" == "package: $package" ]]
   "$ANDROID_HOME/cmdline-tools/latest/bin/apkanalyzer" manifest print "$apk" > "$work/manifest.xml"

@@ -9,8 +9,16 @@ source scripts/platforms/start-android-emulator.sh
 # spec[verify app.native.local]
 apks=target/android/x86_64
 "$adb" -s "$serial" install "$apks/vapor-apps-preview-debug.apk"
+# A home screen queries MAIN/LAUNCHER and starts the discovered component.
+# An implicit start would require an unrelated DEFAULT category.
+launcher=$(timeout 30 "$adb" -s "$serial" shell cmd package query-activities --components --user current \
+  -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -p town.vapor.apps.preview | tr -d '\r')
+case "$launcher" in
+  town.vapor.apps.preview/.Launcher|town.vapor.apps.preview/town.vapor.apps.preview.Launcher) ;;
+  *) echo "Expected one Apps launcher. Found $launcher" >&2; exit 1 ;;
+esac
 timeout 30 "$adb" -s "$serial" shell am start -W -a android.intent.action.MAIN \
-  -c android.intent.category.LAUNCHER -p town.vapor.apps.preview
+  -c android.intent.category.LAUNCHER -n "$launcher"
 python3 -I - "$adb" "$serial" <<'PY'
 import subprocess, sys, xml.etree.ElementTree as ET
 device = [sys.argv[1], "-s", sys.argv[2]]
