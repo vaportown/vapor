@@ -45,12 +45,13 @@ pub enum ApprovalKind {
     Tool,
 }
 
-/// Which Codex thread and environment displayed the request. These labels
-/// distinguish otherwise identical menus without changing the command.
+/// The thread, environment, and input destination distinguish Codex menus
+/// that display the same command. Keep them separate from the command text.
 #[derive(Clone, PartialEq, Eq)]
 pub struct CodexApprovalContext {
     pub thread: Option<String>,
     pub environment: Option<String>,
+    pub input_question: Option<String>,
     pub open_thread: bool,
 }
 
@@ -182,12 +183,13 @@ pub fn read_approval_request_lines(
     let hidden = std::iter::once(&request.summary)
         .chain(request.reason.as_ref())
         .chain(other_text)
-        .chain(
-            request
-                .codex_context
+        .chain(request.codex_context.iter().flat_map(|context| {
+            context
+                .thread
                 .iter()
-                .flat_map(|context| context.thread.iter().chain(&context.environment)),
-        )
+                .chain(&context.environment)
+                .chain(&context.input_question)
+        }))
         .any(|text| text.chars().any(hides_text));
     if hidden {
         request.unclear = Some(HIDDEN_TEXT);
@@ -1195,13 +1197,7 @@ fn codex(rows: &[&str], after_blank: &[bool], cols: usize) -> Option<ApprovalReq
     {
         unclear = Some(AMBIGUOUS);
     }
-    let codex_context = (thread.is_some() || environment.is_some() || open_thread).then_some(
-        CodexApprovalContext {
-            thread,
-            environment,
-            open_thread,
-        },
-    );
+    let mut input_question = None;
     // Each question allows once with a choice of its own.
     let mut once = "Yes, proceed";
     let mut readings = Vec::new();
@@ -1245,7 +1241,19 @@ fn codex(rows: &[&str], after_blank: &[bool], cols: usize) -> Option<ApprovalReq
                 true if clipped => (ApprovalKind::Edit, question.to_string(), field("Reason")),
                 true => return None,
             }
-        } else if starts_with_ci(question, "Would you like to send input to ") {
+        } else if let Some(target) = strip_prefix_ci(question, "Would you like to send input to ") {
+            // spec[impl approval-request.reread]
+            // The destination appears only in the question. Keep the exact question for
+            // redraws so identical keys cannot move between terminals or become a command.
+            let destination = target.strip_suffix('?').unwrap_or_default();
+            if destination.trim().is_empty()
+                || destination.chars().any(char::is_control)
+                || question.chars().count() > MAX_TEXT
+            {
+                unclear = Some(AMBIGUOUS);
+            } else {
+                input_question = Some(question.to_owned());
+            }
             // Keys typed into a running process: read as a command, so the floor sees them.
             let input = fields
                 .iter()
@@ -1340,6 +1348,14 @@ fn codex(rows: &[&str], after_blank: &[bool], cols: usize) -> Option<ApprovalReq
     if summary.is_empty() {
         return None;
     }
+    let codex_context =
+        (thread.is_some() || environment.is_some() || input_question.is_some() || open_thread)
+            .then_some(CodexApprovalContext {
+                thread,
+                environment,
+                input_question,
+                open_thread,
+            });
     Some(ApprovalRequest {
         provider: ProviderKind::Codex,
         codex_context,

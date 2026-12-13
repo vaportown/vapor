@@ -1853,6 +1853,7 @@ mod tests {
             menu.codex_context = Some(vapor_vt::CodexApprovalContext {
                 thread: Some("/root/build".into()),
                 environment: Some("local".into()),
+                input_question: None,
                 open_thread: true,
             });
             let seen = rig.checked_at(0, Some(&menu), None);
@@ -2355,32 +2356,61 @@ mod tests {
             menu("/root/build", "other", open),
             menu("/root/build", "local", ""),
         ] {
-            for pending in [true, false] {
-                let mut rig = Rig::new(ApprovalMode::Auto);
-                let id = rig.at(0, Some(&original), None).judge.unwrap().0;
-                let watching = rig.approver.watch_judgment(&id).unwrap();
-                if !pending {
-                    approve(&mut rig, &id);
-                }
-                let redraw = rig.unwritten_at(20, Some(&changed), None);
-                assert!(redraw.keys.is_none() && redraw.judge.is_none());
-                assert_eq!(
-                    rig.approver.review_cause(&id),
-                    Some(ReviewCause::Unreadable)
-                );
-                assert!(!watching());
-                if pending {
-                    let verdict = Verdict::Approve {
-                        rationale: "Tests.".into(),
-                    };
-                    assert!(
-                        rig.approver
-                            .judged(&id, Ok((verdict, judge())), 1_000)
-                            .is_none()
-                    );
-                }
-                assert!(rig.at(100, Some(&changed), None).keys.is_none());
+            assert_replacement_stops_review(&original, &changed);
+        }
+    }
+
+    // spec[verify approval-request.reread]
+    #[test]
+    fn changing_the_terminal_input_destination_stops_review() {
+        let menu = |question: &str, detail: &str| {
+            let lines = format!(
+                "  Would you like to {question}?\n\n  {detail}\n\n› 1. Yes, proceed (y)\n  2. No, and tell Codex what to do differently (esc)\n\n  Press enter to confirm or esc to cancel"
+            );
+            vapor_vt::read_approval_request_lines(
+                VtProvider::Codex,
+                &lines.lines().map(str::to_owned).collect::<Vec<_>>(),
+                96,
+            )
+            .unwrap()
+        };
+        let input = r#"Input: "cargo test""#;
+        let original = menu("send input to terminal 3", input);
+        for changed in [
+            menu("send input to terminal 4", input),
+            menu("run the following command", "$ cargo test"),
+        ] {
+            assert_replacement_stops_review(&original, &changed);
+            assert_replacement_stops_review(&changed, &original);
+        }
+    }
+
+    fn assert_replacement_stops_review(original: &ApprovalRequest, changed: &ApprovalRequest) {
+        for pending in [true, false] {
+            let mut rig = Rig::new(ApprovalMode::Auto);
+            let id = rig.at(0, Some(original), None).judge.unwrap().0;
+            let watching = rig.approver.watch_judgment(&id).unwrap();
+            if !pending {
+                approve(&mut rig, &id);
             }
+            let redraw = rig.unwritten_at(20, Some(changed), None);
+            assert!(redraw.keys.is_none() && redraw.judge.is_none());
+            assert_eq!(
+                rig.approver.review_cause(&id),
+                Some(ReviewCause::Unreadable)
+            );
+            assert!(!watching());
+            if pending {
+                let verdict = Verdict::Approve {
+                    rationale: "Tests.".into(),
+                };
+                assert!(
+                    rig.approver
+                        .judged(&id, Ok((verdict, judge())), 1_000)
+                        .is_none()
+                );
+            }
+            assert!(rig.at(100, Some(changed), None).keys.is_none());
         }
     }
 

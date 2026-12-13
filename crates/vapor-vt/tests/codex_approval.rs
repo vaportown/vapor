@@ -57,16 +57,64 @@ fn a_verdict_belongs_to_one_thread_and_environment() {
     assert_eq!(second.next_step(), FolderStep::MoveUp);
 }
 
+// spec[verify approval-request.reread]
+#[test]
+fn terminal_input_keeps_the_destination_distinct_from_a_command() {
+    for threaded in [false, true] {
+        let command = if threaded {
+            MENU.to_owned()
+        } else {
+            MENU.replace(
+                "  Thread: /root/price_check\r\n\r\n  Environment: local\r\n\r\n",
+                "",
+            )
+            .replace(" or o to open thread", "")
+        };
+        let input = command
+            .replace("run the following command?", "send input to terminal 3?")
+            .replace(
+                "$ cat fixtures/prices.txt",
+                r#"Input: "cat fixtures/prices.txt""#,
+            );
+        let first = read(&input, 96).unwrap();
+        assert_eq!(first.unclear, None);
+        assert_eq!(first.summary, "cat fixtures/prices.txt");
+        assert!(!format!("{first:?}").contains("terminal 3"));
+        assert_eq!(first, read(&narrow(&input), 48).unwrap());
+        for next in [input.replace("terminal 3", "terminal 4"), command] {
+            let other = read(&next, 96).unwrap();
+            assert_eq!(other, read(&narrow(&next), 48).unwrap());
+            assert_eq!(first.summary, other.summary);
+            assert!(!first.same_request(&other));
+            assert_ne!(first, other);
+        }
+        let oversized = input.replace("terminal 3", &"A".repeat(16_385));
+        let lines: Vec<_> = oversized.lines().map(str::to_owned).collect();
+        assert!(
+            read_approval_request_lines(Codex, &lines, 18_000).is_none_or(|r| r.unclear.is_some())
+        );
+        let moved = input.replace("› 1.", "  1.").replace("2. Yes", "› 2. Yes");
+        assert!(first.same_request(&read(&moved, 96).unwrap()));
+        for target in ["", "  ", "term\u{200b}inal 3"] {
+            let changed = input.replace("terminal 3", target);
+            assert!(read(&changed, 96).is_none_or(|r| r.unclear.is_some()));
+        }
+    }
+}
+
+fn narrow(menu: &str) -> String {
+    menu.replace(
+        "commands that start with",
+        "commands\r\n     that start with",
+    )
+    .replace("differently (esc)", "differently\r\n     (esc)")
+    .replace("cancel or o", "cancel or\r\n  o")
+}
+
 // spec[verify approval-request.detected]
 #[test]
 fn a_narrow_menu_needs_the_whole_refusal_and_key_hint() {
-    let full = MENU
-        .replace(
-            "commands that start with",
-            "commands\r\n     that start with",
-        )
-        .replace("differently (esc)", "differently\r\n     (esc)")
-        .replace("cancel or o", "cancel or\r\n  o");
+    let full = narrow(MENU);
     let request = read(&full, 48).expect("complete menu");
     assert_eq!(request, read(MENU, 96).unwrap());
     for changed in [
