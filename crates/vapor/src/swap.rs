@@ -2458,10 +2458,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         };
 
         let initial_lease = self.acquire(initial_req)?.ok_or_else(|| {
-            format!(
-                "No eligible harness for `{}`. Run `vapor harness ls` to check availability.",
-                self.config.provider.as_str()
-            )
+            let accounts = self.transport.list_accounts().unwrap_or_default();
+            no_eligible_harness_error(self.config.provider, &accounts)
         })?;
 
         let mut active = match self.spawn_for_lease(&initial_lease, true) {
@@ -6081,6 +6079,60 @@ fn unix_secs(at: SystemTime) -> u64 {
         .unwrap_or(0)
 }
 
+fn no_eligible_harness_error(
+    provider: ProviderKind,
+    accounts: &[vapor_proto::AccountRecord],
+) -> String {
+    let matching: Vec<_> = accounts.iter().filter(|a| a.provider == provider).collect();
+    if matching.is_empty() {
+        return format!(
+            "No eligible harness for `{}`. Run `vapor harness ls` to check availability.",
+            provider.as_str()
+        );
+    }
+    let mut held = 0usize;
+    let mut limited = 0usize;
+    let mut signed_out = 0usize;
+    let mut at_limit = 0usize;
+    for a in &matching {
+        match &a.readiness {
+            vapor_proto::AccountReadiness::Held { .. } => held += 1,
+            vapor_proto::AccountReadiness::Limited { .. } => limited += 1,
+            vapor_proto::AccountReadiness::SignedOut => signed_out += 1,
+            vapor_proto::AccountReadiness::Ready => {
+                if a.usage.as_ref().is_some_and(|u| {
+                    u.weekly.as_ref().is_some_and(|w| w.used.0 >= 10_000)
+                        || u.five_hour.as_ref().is_some_and(|w| w.used.0 >= 10_000)
+                }) {
+                    at_limit += 1;
+                }
+            }
+        }
+    }
+    let mut parts = Vec::new();
+    if held > 0 {
+        parts.push(format!("{held} paused"));
+    }
+    if limited + at_limit > 0 {
+        parts.push(format!("{} at limit", limited + at_limit));
+    }
+    if signed_out > 0 {
+        parts.push(format!("{signed_out} signed out"));
+    }
+    if parts.is_empty() {
+        format!(
+            "No eligible harness for `{}`. Run `vapor harness ls` to check availability.",
+            provider.as_str()
+        )
+    } else {
+        format!(
+            "No eligible harness for `{}` ({}). Run `vapor harness ls` to check availability.",
+            provider.as_str(),
+            parts.join(", ")
+        )
+    }
+}
+
 /// Test hooks on a session's key writes, kept out of the platform's test module so
 /// [`LivePty::send_keys`] reads them on every platform.
 #[cfg(test)]
@@ -8579,6 +8631,41 @@ mod tests {
         assert_eq!(
             runner.run_with_writer(Vec::new(), None).err().as_deref(),
             Some("No eligible harness for `claude`. Run `vapor harness ls` to check availability."),
+        );
+    }
+
+    #[test]
+    fn no_eligible_harness_error_summarizes_paused_limited_and_signed_out_harnesses() {
+        let mut paused = codex_account("claude:a", "a", Path::new("/fixture/a"), false);
+        paused.provider = ProviderKind::Claude;
+        paused.readiness = AccountReadiness::Held {
+            reason: "weekly limit hit".to_string(),
+        };
+        let mut at_limit = codex_account("claude:b", "b", Path::new("/fixture/b"), false);
+        at_limit.provider = ProviderKind::Claude;
+        at_limit.readiness = AccountReadiness::Ready;
+        at_limit.usage = Some(vapor_proto::UsageSnapshot {
+            observed_at_secs: 1_000,
+            five_hour: None,
+            weekly: Some(vapor_proto::QuotaWindow {
+                used: vapor_proto::BasisPoints(10_000),
+                resets_at_secs: Some(2_000),
+                window_secs: 604_800,
+            }),
+            groups: Vec::new(),
+            earned_reset_available: false,
+        });
+        let mut signed_out = codex_account("claude:c", "c", Path::new("/fixture/c"), false);
+        signed_out.provider = ProviderKind::Claude;
+        signed_out.readiness = AccountReadiness::SignedOut;
+
+        assert_eq!(
+            no_eligible_harness_error(ProviderKind::Claude, &[paused, at_limit, signed_out]),
+            "No eligible harness for `claude` (1 paused, 1 at limit, 1 signed out). Run `vapor harness ls` to check availability."
+        );
+        assert_eq!(
+            no_eligible_harness_error(ProviderKind::Codex, &[]),
+            "No eligible harness for `codex`. Run `vapor harness ls` to check availability."
         );
     }
 
