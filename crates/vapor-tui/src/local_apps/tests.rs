@@ -9,6 +9,7 @@ use proptest::prelude::*;
 use ratatui::{Terminal, backend::TestBackend, layout::Rect};
 use std::{fs, path::Path};
 use vapor_app_core::InputMode;
+use vapor_app_core::local_apps::{AppItem, AppValues};
 
 fn folder() -> tempfile::TempDir {
     tempfile::tempdir_in(vapor_os::private_file::app_test_parent().unwrap()).unwrap()
@@ -39,6 +40,7 @@ fn frame(state: &TuiState, width: u16, height: u16) -> String {
 fn keys(state: &mut TuiState, keys: &[Key]) {
     for key in keys {
         assert!(state.handle_key(*key).is_none());
+        state.wait_for_apps();
     }
 }
 
@@ -55,6 +57,140 @@ fn open(folder: &Path, name: &str) -> TuiState {
 
 fn app(state: &TuiState) -> &LocalApp {
     state.apps.as_ref().unwrap().current()
+}
+
+#[test]
+fn opening_apps_leaves_a_responsive_frame_before_accepting_the_reply() {
+    let folder = folder();
+    let mut state = state().with_local_apps(folder.path().join("local"));
+    assert!(state.handle_key(Char('6')).is_none());
+    let loading = frame(&state, 30, 12);
+    assert!(
+        loading.contains("Loading apps") && loading.contains("Esc Back"),
+        "{loading}"
+    );
+    state.handle_key(Char('n'));
+    assert!(frame(&state, 30, 12).contains("Loading apps"));
+    assert!(state.handle_key(Esc).is_none());
+    assert!(state.apps.is_none());
+    state.handle_key(Char('6'));
+    let mut recorder =
+        crate::dictation::VoiceDriver::new(Box::new(|| panic!("unexpected recorder")));
+    let actions = crate::handle_event(
+        &mut state,
+        &mut recorder,
+        Event::Key(crossterm::event::KeyEvent::new(Char('c'), Mods::CONTROL)),
+        false,
+    );
+    assert!(actions.is_empty() && state.should_quit);
+    // The test owns a temporary directory. Finish the queued open before drop.
+    state.wait_for_apps();
+}
+
+#[test]
+fn leaving_a_queued_save_discards_its_reply_but_the_next_open_sees_it() {
+    let folder = folder();
+    let mut state = open(folder.path(), "local");
+    keys(&mut state, &[Char('n')]);
+    state.apps.as_mut().unwrap().paste("Books");
+    assert!(state.handle_key(Enter).is_none());
+    let pending = frame(&state, 30, 12);
+    assert!(
+        pending.contains("Saving changes") && !pending.contains("Books"),
+        "{pending}"
+    );
+    state.handle_key(Esc);
+    state.poll_apps();
+    assert!(state.apps.is_none());
+    keys(&mut state, &[Char('6')]);
+    // The old response would take us straight to the app's items.
+    assert!(matches!(
+        state.apps.as_ref().unwrap().screen,
+        Screen::Library
+    ));
+    assert_eq!(app(&state).view.name, "Books");
+}
+
+#[test]
+fn layout_groups_and_edits_its_key_even_when_the_design_has_no_fields() {
+    let folder = folder();
+    let mut state = open(folder.path(), "local");
+    keys(&mut state, &[Char('n')]);
+    enter(&mut state, "Books");
+    let mut library_app = app(&state).clone();
+    library_app.view.fields.clear();
+    let item = |title: &str, date: &str, tag: &str, favorite| AppItem {
+        id: title.to_owned(),
+        favorite,
+        values: AppValues {
+            title: title.to_owned(),
+            date: date.to_owned(),
+            tag: tag.to_owned(),
+            ..Default::default()
+        },
+    };
+    library_app.items = vec![
+        item("South", "2026-02-01", "Coast", false),
+        item("North", "2026-02-01", "Coast", true),
+        item("West", "", "", false),
+        item("East", "2026-01-31", "Beach", false),
+    ];
+    for (layout, group, missing, input, replacement) in [
+        (
+            AppLayout::Date,
+            "2026-02-01",
+            "No date",
+            "Date",
+            "2027-02-01",
+        ),
+        (AppLayout::Tag, "Coast", "No tag", "Tag", "Mountains"),
+        (AppLayout::Author, "You", "", "", ""),
+    ] {
+        library_app.view.layout = layout;
+        let page = state.apps.as_mut().unwrap();
+        page.adopt(
+            AppsReply {
+                revision: 0,
+                focus: Some(library_app.id.clone()),
+                apps: vec![library_app.clone()],
+                file: None,
+                review: None,
+            },
+            false,
+        );
+        let screen = frame(&state, 50, 20);
+        assert!(screen.contains(group), "{screen}");
+        let mut form = Form::new(Purpose::Add, Some((app(&state), 0)));
+        if layout == AppLayout::Author {
+            assert_eq!(form.fields.len(), 1);
+            continue;
+        }
+        assert!(screen.contains(missing), "{screen}");
+        let order: Vec<_> = app(&state)
+            .items
+            .iter()
+            .map(|row| row.id.as_str())
+            .collect();
+        assert_eq!(order, ["West", "East", "North", "South"]);
+        assert_eq!(form.fields.len(), 2);
+        assert_eq!(form.fields[1].0, input);
+        form.insert("Sample").unwrap();
+        form.select(1);
+        form.insert(replacement).unwrap();
+        let Command::SaveItem { values, .. } = form.command(Some(app(&state)), 0).unwrap() else {
+            panic!("Expected an item");
+        };
+        assert_eq!(
+            if layout == AppLayout::Tag {
+                values.tag
+            } else {
+                values.date
+            },
+            replacement
+        );
+        let edit = Form::new(Purpose::EditItem, Some((app(&state), 2)));
+        assert_eq!(edit.text(1), group);
+    }
 }
 
 fn click(state: &mut TuiState, label: &str) {
@@ -77,6 +213,7 @@ fn click(state: &mut TuiState, label: &str) {
             })
             .is_none()
     );
+    state.wait_for_apps();
 }
 
 #[test]

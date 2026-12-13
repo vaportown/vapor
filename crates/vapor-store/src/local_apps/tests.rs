@@ -714,6 +714,71 @@ fn native_signed_bytes_match_independent_ed25519_and_json_stringify_vectors() {
 }
 
 #[test]
+fn interrupted_initialization_can_resume_on_list_only() {
+    for setup in [
+        "",
+        "PRAGMA journal_mode=WAL; BEGIN IMMEDIATE; CREATE TABLE signer(id INTEGER); ROLLBACK;",
+    ] {
+        let root = app_test_parent()
+            .unwrap()
+            .join(format!("vapor-library-{}", storage::id().unwrap()));
+        let (path, _) = vapor_os::private_file::prepare_app_database(&root).unwrap();
+        if !setup.is_empty() {
+            crate::sqlite_ffi::SqliteConn::open_observer(&path)
+                .unwrap()
+                .exec_batch(setup)
+                .unwrap();
+        }
+        let stale = AppsRequest {
+            revision: Some(1),
+            command: Create {
+                name: "Stale".into(),
+            },
+        };
+        let before = std::fs::read(&path).unwrap();
+        assert!(execute(&root, stale).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        let seen = list(&root);
+        let mut client = Client { root, seen };
+        assert!(client.seen.apps.is_empty());
+        client.create();
+        assert_eq!(list(&client.root).apps, client.seen.apps);
+    }
+}
+
+#[test]
+fn unversioned_foreign_or_previously_used_databases_are_never_initialized() {
+    for setup in [
+        "CREATE TABLE other(id INTEGER)",
+        "CREATE TABLE other(id INTEGER); DROP TABLE other",
+        "PRAGMA application_id=16",
+        "PRAGMA user_version=2",
+    ] {
+        let root = app_test_parent()
+            .unwrap()
+            .join(format!("vapor-library-{}", storage::id().unwrap()));
+        let (path, _) = vapor_os::private_file::prepare_app_database(&root).unwrap();
+        crate::sqlite_ffi::SqliteConn::open_observer(&path)
+            .unwrap()
+            .exec_batch(setup)
+            .unwrap();
+        let before = std::fs::read(&path).unwrap();
+        assert!(
+            execute(
+                &root,
+                AppsRequest {
+                    revision: None,
+                    command: List
+                }
+            )
+            .is_err()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[test]
 fn two_windows_can_open_a_new_library_together() {
     let root = app_test_parent()
         .unwrap()

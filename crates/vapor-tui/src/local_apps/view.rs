@@ -4,6 +4,7 @@
 use super::{
     AppDefinition, AppLayout, AppProperty, AppsPage, Key, Kind, Preview, Purpose, Screen, changed,
     form::{Form, Input, field_name},
+    item_fields,
 };
 use crate::{
     TuiState,
@@ -60,6 +61,7 @@ impl AppsPage {
     fn header(&self) -> (&str, Vec<Action>) {
         let mut keys = vec![];
         let title = match &self.screen {
+            Screen::Pending(_) => "Apps",
             Screen::Library => {
                 if self.revision.is_some() {
                     keys.extend([
@@ -224,6 +226,7 @@ impl AppsPage {
             return;
         }
         match &self.screen {
+            Screen::Pending(pending) => paragraph(frame, body, pending.label),
             Screen::Library if self.library.is_empty() => {
                 if self.revision.is_some() {
                     paragraph(
@@ -340,10 +343,14 @@ fn item_lines(item: &AppItem, design: &AppDefinition) -> Vec<Line<'static>> {
     } else {
         String::new()
     };
-    for field in &design.fields {
+    for field in item_fields(design) {
         let value = match field {
             AppField::Note => &values.note,
             AppField::Url => &values.url,
+            AppField::Date if design.layout == AppLayout::Date && values.date.is_empty() => {
+                "No date"
+            }
+            AppField::Tag if design.layout == AppLayout::Tag && values.tag.is_empty() => "No tag",
             AppField::Date => &values.date,
             AppField::Tag => &values.tag,
             AppField::Author => "You",

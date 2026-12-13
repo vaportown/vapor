@@ -33,6 +33,28 @@ pub fn id() -> Result<String> {
     random().map(|bytes| crate::hex_encode(&bytes))
 }
 
+// A first launch can stop after creating the file or enabling WAL, before
+// the transaction that creates the schema and signer commits. Only resume
+// on an untouched SQLite file, never on a damaged or foreign library.
+fn uninitialized(db: &Connection) -> Result<bool> {
+    let number = |name| {
+        db.pragma_query_value(None, name, |row| row.get::<_, i64>(0))
+            .map_err(|_| DATABASE)
+    };
+    Ok(number("user_version")? == 0
+        && number("application_id")? == 0
+        && number("schema_version")? == 0
+        && matches!(number("page_count")?, 0 | 1)
+        && number("freelist_count")? == 0
+        && db
+            .query_row(
+                "SELECT NOT EXISTS(SELECT 1 FROM main.sqlite_schema)",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|_| DATABASE)?)
+}
+
 fn initialize(db: &Connection) -> Result<()> {
     db.execute_batch(
         "
@@ -159,23 +181,31 @@ pub fn execute(directory: &Path, request: AppsRequest) -> Result<AppsReply> {
     // all subsequent commands, including those from other processes.
     static FIRST_OPEN: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let guard = FIRST_OPEN.lock().map_err(|_| DATABASE)?;
-    let (path, created) = prepare_app_database(directory).map_err(|_| DATABASE)?;
-    let _initializing = created.then_some(guard);
+    let (path, _) = prepare_app_database(directory).map_err(|_| DATABASE)?;
     let db = SqliteConn::open_observer(&path).map_err(|_| DATABASE)?;
     db.set_busy_timeout(Duration::from_secs(2))
         .map_err(|_| DATABASE)?;
-    if created {
-        db.exec_batch("PRAGMA journal_mode=WAL;")
+    let mut db = db.into_companion_connection();
+    let first_open = list && uninitialized(&db)?;
+    if first_open {
+        // Leave the guard in its original scope so it outlives the connection
+        // and SQLite's cleanup of the first journal.
+        db.execute_batch("PRAGMA journal_mode=WAL;")
             .map_err(|_| DATABASE)?;
+    } else {
+        drop(guard);
     }
     // Bound the separate version history as well as the app snapshot.
-    db.exec_batch("PRAGMA synchronous=FULL; PRAGMA secure_delete=ON; PRAGMA max_page_count=4096;")
-        .map_err(|_| DATABASE)?;
-    let mut db = db.into_companion_connection();
+    db.execute_batch(
+        "PRAGMA synchronous=FULL; PRAGMA secure_delete=ON; PRAGMA max_page_count=4096;",
+    )
+    .map_err(|_| DATABASE)?;
     let tx = db
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|_| DATABASE)?;
-    if created {
+    // A different process could have committed initialization before we
+    // acquired the write lock. Keep its signer and revision in that case.
+    if first_open && uninitialized(&tx)? {
         initialize(&tx)?;
     }
     let mut library = load(&tx)?;

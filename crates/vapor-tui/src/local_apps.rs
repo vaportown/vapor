@@ -10,6 +10,7 @@ mod form;
 #[cfg(test)]
 mod tests;
 mod view;
+mod worker;
 
 use std::{cell::Cell, path::PathBuf};
 
@@ -21,9 +22,12 @@ use vapor_app_core::local_apps::{
 use vapor_proto::portable_app::{AppDefinition, AppField, AppLayout};
 
 use form::{Form, Purpose};
+pub(crate) use worker::Worker;
+use worker::{Operation, Pending};
 
 #[derive(Clone)]
 enum Screen {
+    Pending(Pending),
     Library,
     Items,
     Form(Box<Form>),
@@ -67,6 +71,21 @@ impl std::fmt::Debug for AppsPage {
     }
 }
 
+// A layout's grouping key is visible even if it isn't a detail field.
+// Keep the stored design unchanged, including the order of its fields.
+fn item_fields(view: &AppDefinition) -> impl Iterator<Item = AppField> + '_ {
+    let group = match view.layout {
+        AppLayout::Date => Some(AppField::Date),
+        AppLayout::Tag => Some(AppField::Tag),
+        AppLayout::Author => Some(AppField::Author),
+        _ => None,
+    };
+    view.fields
+        .iter()
+        .copied()
+        .chain(group.filter(|field| !view.fields.contains(field)))
+}
+
 fn changed(app: &LocalApp) -> Vec<AppProperty> {
     let Some(base) = &app.base else { return vec![] };
     let view = &app.view;
@@ -82,8 +101,8 @@ fn changed(app: &LocalApp) -> Vec<AppProperty> {
 }
 
 impl AppsPage {
-    pub(crate) fn open(directory: PathBuf) -> Self {
-        let mut page = Self {
+    fn empty(directory: PathBuf) -> Self {
+        Self {
             directory,
             revision: None,
             library: vec![],
@@ -92,15 +111,21 @@ impl AppsPage {
             screen: Screen::Library,
             preview: None,
             notice: None,
-        };
-        if let Err(message) = page.run(Command::List) {
-            page.notice = Some(Err(message));
         }
+    }
+
+    pub(crate) fn open(directory: PathBuf, worker: &mut Worker) -> Self {
+        let mut page = Self::empty(directory);
+        worker.submit(&mut page, Operation::Run(Command::List));
         page
     }
 
     pub(crate) fn editing(&self) -> bool {
         matches!(self.screen, Screen::Form(_))
+    }
+
+    pub(crate) fn waiting(&self) -> bool {
+        matches!(self.screen, Screen::Pending(_))
     }
 
     pub(crate) fn paste(&mut self, text: &str) {
@@ -115,11 +140,12 @@ impl AppsPage {
 
     fn run(&mut self, command: Command) -> Result<(), String> {
         let list = matches!(command, Command::List);
+        let remove = matches!(command, Command::DeleteApp { .. });
         let new_item = matches!(command, Command::SaveItem { id: None, .. });
         let revision = if list { None } else { self.revision };
         let reply = execute(&self.directory, AppsRequest { revision, command })?;
         self.adopt(reply, new_item);
-        self.screen = if list || self.library.is_empty() {
+        self.screen = if list || remove || self.library.is_empty() {
             Screen::Library
         } else {
             Screen::Items
@@ -149,18 +175,12 @@ impl AppsPage {
         for app in &mut self.library {
             let layout = app.view.layout;
             app.items.sort_by(|left, right| {
-                right
-                    .favorite
-                    .cmp(&left.favorite)
-                    .then_with(|| match layout {
-                        AppLayout::Date if app.view.fields.contains(&AppField::Date) => {
-                            left.values.date.cmp(&right.values.date)
-                        }
-                        AppLayout::Tag if app.view.fields.contains(&AppField::Tag) => {
-                            left.values.tag.cmp(&right.values.tag)
-                        }
-                        _ => std::cmp::Ordering::Equal,
-                    })
+                let group = match layout {
+                    AppLayout::Date => left.values.date.cmp(&right.values.date),
+                    AppLayout::Tag => left.values.tag.cmp(&right.values.tag),
+                    _ => std::cmp::Ordering::Equal,
+                };
+                group.then_with(|| right.favorite.cmp(&left.favorite))
             });
         }
         if let Some(app) = self.library.get(self.app)
@@ -262,7 +282,7 @@ impl AppsPage {
     }
 
     // spec[impl app.revision.proposal]
-    fn review_key(&mut self, key: Key) -> Result<(), String> {
+    fn review_key(&mut self, key: Key) -> Result<Option<Operation>, String> {
         let preview = self.preview.as_mut().expect("active review");
         match key {
             Key::Tab => {
@@ -280,11 +300,11 @@ impl AppsPage {
                     file: preview.incoming.clone().unwrap_or_default(),
                     selection: preview.selection.clone(),
                 };
-                self.run(command)?;
+                return Ok(Some(Operation::Run(command)));
             }
             Key::Char(c @ '1'..='4') => {
                 let Some(field) = preview.available.get((c as u8 - b'1') as usize) else {
-                    return Ok(());
+                    return Ok(None);
                 };
                 let mut selection = preview.selection.clone().unwrap_or_default();
                 if selection.contains(field) {
@@ -298,7 +318,7 @@ impl AppsPage {
                 if preview.incoming.is_some() {
                     preview.selection = Some(selection);
                 } else {
-                    self.review(None, Some(selection))?;
+                    return Ok(Some(Operation::ReviewShare(Some(selection))));
                 }
             }
             Key::Down | Key::Char('j') | Key::PageDown => {
@@ -311,12 +331,12 @@ impl AppsPage {
             }
             _ => {}
         }
-        Ok(())
+        Ok(None)
     }
 
     fn back(&mut self) -> bool {
         self.screen = match &self.screen {
-            Screen::Library => return true,
+            Screen::Pending(_) | Screen::Library => return true,
             Screen::Items | Screen::RemoveApp => Screen::Library,
             Screen::Form(form) => match form.purpose {
                 Purpose::Create | Purpose::Open => Screen::Library,
@@ -348,7 +368,7 @@ impl AppsPage {
         Some(Key::Enter)
     }
 
-    pub(crate) fn key(&mut self, key: Key, mods: Mods) -> bool {
+    pub(crate) fn key(&mut self, key: Key, mods: Mods, worker: &mut Worker) -> bool {
         if key == Key::Esc && mods.is_empty() {
             self.notice = None;
             return self.back();
@@ -357,8 +377,10 @@ impl AppsPage {
             return false;
         }
         self.notice = None;
-        if let Err(error) = self.action(key, mods) {
-            self.notice = Some(Err(error));
+        match self.action(key, mods) {
+            Ok(Some(operation)) => worker.submit(self, operation),
+            Ok(None) => {}
+            Err(error) => self.notice = Some(Err(error)),
         }
         false
     }
@@ -371,11 +393,11 @@ impl AppsPage {
         self.screen = Screen::Form(Box::new(form));
     }
 
-    fn action(&mut self, key: Key, mods: Mods) -> Result<(), String> {
+    fn action(&mut self, key: Key, mods: Mods) -> Result<Option<Operation>, String> {
         let count = self.library.len();
         match &mut self.screen {
             Screen::Library => match key {
-                Key::Char('r') => self.run(Command::List)?,
+                Key::Char('r') => return Ok(Some(Operation::Run(Command::List))),
                 _ if self.revision.is_none() => {}
                 Key::Char('n') => self.form(Purpose::Create),
                 Key::Char('o') => self.form(Purpose::Open),
@@ -386,22 +408,15 @@ impl AppsPage {
                 Key::Char('d') if count != 0 => self.screen = Screen::RemoveApp,
                 _ => navigate(&mut self.app, count, key),
             },
-            Screen::Form(form) if key == Key::Enter && mods.is_empty() => match form.purpose {
-                Purpose::Open => {
-                    let file = files::read(form.text(0))?;
-                    self.review(Some(file), None)?;
-                }
-                Purpose::Save => {
-                    let path = form.text(0).to_owned();
-                    self.save(&path)?;
-                }
-                _ => {
-                    let command = form.command(self.library.get(self.app), self.item)?;
-                    self.run(command)?;
-                }
-            },
+            Screen::Form(form) if key == Key::Enter && mods.is_empty() => {
+                return Ok(Some(match form.purpose {
+                    Purpose::Open => Operation::ReviewFile(form.text(0).to_owned()),
+                    Purpose::Save => Operation::SaveFile(form.text(0).to_owned()),
+                    _ => Operation::Run(form.command(self.library.get(self.app), self.item)?),
+                }));
+            }
             Screen::Form(form) => form.key(key, mods)?,
-            Screen::Review => self.review_key(key)?,
+            Screen::Review => return self.review_key(key),
             Screen::Items => {
                 let app = &self.library[self.app];
                 let item = app.items.get(self.item);
@@ -411,16 +426,16 @@ impl AppsPage {
                     Key::Char('d') if item.is_some() => self.screen = Screen::RemoveItem,
                     Key::Char('f') if item.is_some() => {
                         let item = &app.items[self.item];
-                        self.run(Command::Favorite {
+                        return Ok(Some(Operation::Run(Command::Favorite {
                             app: app.id.clone(),
                             id: item.id.clone(),
                             favorite: !item.favorite,
-                        })?;
+                        })));
                     }
                     Key::Char('a') => self.form(Purpose::Edit),
-                    Key::Char('s') => self.review(None, None)?,
+                    Key::Char('s') => return Ok(Some(Operation::ReviewShare(None))),
                     Key::Char('p') if !app.mine && !changed(app).is_empty() => {
-                        self.review(None, Some(changed(app)))?;
+                        return Ok(Some(Operation::ReviewShare(Some(changed(app)))));
                     }
                     Key::Char('h') if !app.history.is_empty() => self.screen = Screen::History(0),
                     _ => navigate(&mut self.item, app.items.len(), key),
@@ -433,27 +448,26 @@ impl AppsPage {
                         app: app.id.clone(),
                         index: *index as u32,
                     };
-                    self.run(command)?;
+                    return Ok(Some(Operation::Run(command)));
                 } else {
                     navigate(index, app.history.len(), key);
                 }
             }
             Screen::RemoveApp if key == Key::Char('y') => {
-                self.run(Command::DeleteApp {
+                return Ok(Some(Operation::Run(Command::DeleteApp {
                     app: self.current().id.clone(),
-                })?;
-                self.screen = Screen::Library;
+                })));
             }
             Screen::RemoveItem if key == Key::Char('y') => {
                 let app = self.current();
-                self.run(Command::DeleteItem {
+                return Ok(Some(Operation::Run(Command::DeleteItem {
                     app: app.id.clone(),
                     id: app.items[self.item].id.clone(),
-                })?;
+                })));
             }
             _ => {}
         }
-        Ok(())
+        Ok(None)
     }
 }
 

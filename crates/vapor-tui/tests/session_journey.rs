@@ -2385,11 +2385,13 @@ fn native_apps_share_a_design_between_devices() {
         for key in text.chars().map(Char).chain([Enter]) {
             assert!(state.handle_key(key).is_none());
         }
+        state.wait_for_apps();
     };
     let mut sender = terminal("sender");
     sender.handle_key(Char('1'));
     sender.set_terminal_width(30);
     assert!(sender.handle_key(Char('6')).is_none());
+    sender.wait_for_apps();
     let empty = checkpoint(&sender, 30, "apps-empty.svg");
     assert!(
         empty.contains("n New app") && empty.contains("o Open app") && empty.contains("Esc Back"),
@@ -2414,7 +2416,9 @@ fn native_apps_share_a_design_between_devices() {
         "{design}"
     );
     sender.handle_key(Enter);
+    sender.wait_for_apps();
     sender.handle_key(Char('s'));
+    sender.wait_for_apps();
     let share = checkpoint(&sender, 80, "apps-share.svg");
     assert!(
         share.contains("Cards")
@@ -2431,6 +2435,7 @@ fn native_apps_share_a_design_between_devices() {
 
     let mut recipient = terminal("recipient");
     recipient.handle_key(Char('6'));
+    recipient.wait_for_apps();
     recipient.handle_key(Char('o'));
     type_line(&mut recipient, path.to_str().unwrap());
     let review = checkpoint(&recipient, 30, "apps-review.svg");
@@ -2440,6 +2445,7 @@ fn native_apps_share_a_design_between_devices() {
     );
     assert!(!review.contains("Private title"));
     recipient.handle_key(Char('a'));
+    recipient.wait_for_apps();
     let received = checkpoint(&recipient, 30, "apps-received.svg");
     assert!(
         received.contains("Books")

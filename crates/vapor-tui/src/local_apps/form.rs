@@ -1,7 +1,7 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-use super::{AppLayout, Command, Key, LocalApp, Mods};
+use super::{AppLayout, Command, Key, LocalApp, Mods, item_fields};
 use crate::forum_panel::clean;
 use unicode_segmentation::UnicodeSegmentation;
 use vapor_app_core::local_apps::AppValues;
@@ -77,7 +77,7 @@ impl Form {
                     AppValues::default()
                 };
                 let mut fields = vec![("Title", Input::Text(values.title))];
-                for field in &app.view.fields {
+                for field in item_fields(&app.view) {
                     let value = match field {
                         AppField::Note => &values.note,
                         AppField::Url => &values.url,
@@ -85,7 +85,7 @@ impl Form {
                         AppField::Tag => &values.tag,
                         AppField::Author => continue,
                     };
-                    fields.push((field_name(*field), text(value)));
+                    fields.push((field_name(field), text(value)));
                 }
                 fields
             }
@@ -221,11 +221,8 @@ impl Form {
         let existing = (self.purpose == Purpose::EditItem).then(|| &local.items[index]);
         let mut values = existing.map(|row| row.values.clone()).unwrap_or_default();
         values.title = self.text(0).trim().to_owned();
-        for (i, field) in local
-            .view
-            .fields
-            .iter()
-            .filter(|f| **f != AppField::Author)
+        for (i, field) in item_fields(&local.view)
+            .filter(|f| *f != AppField::Author)
             .enumerate()
         {
             let value = self.text(i + 1).to_owned();

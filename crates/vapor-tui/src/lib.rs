@@ -287,6 +287,7 @@ where
             controller.refresh(&mut state);
         }
         apply_updates(&mut state);
+        state.poll_apps();
         state.summary_phase = animate.map(|start| (start.elapsed().as_millis() / 250) as usize);
         state.voice_stall(busy.elapsed());
         if std::mem::take(&mut state.external_editor_requested)
@@ -315,6 +316,13 @@ where
             at.saturating_duration_since(Instant::now())
                 .min(config.tick_rate)
         });
+        // A worker reply cannot wake crossterm. Paint it promptly before
+        // accepting shortcuts for the new screen.
+        let wait = if state.apps.as_ref().is_some_and(|page| page.waiting()) {
+            wait.min(Duration::from_millis(50))
+        } else {
+            wait
+        };
         let mut ready = event::poll(wait)?;
         while ready && !state.should_quit {
             let event = event::read()?;

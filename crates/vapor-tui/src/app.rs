@@ -59,6 +59,7 @@ pub enum TuiAction {
 pub struct TuiState {
     pub(crate) apps_directory: Option<std::path::PathBuf>,
     pub(crate) apps: Option<crate::local_apps::AppsPage>,
+    pub(crate) apps_worker: crate::local_apps::Worker,
     pub snapshot: PoolSnapshot,
     pub(crate) keep_awake: Option<crate::keep_awake::Status>,
     pub(crate) keep_awake_request: Option<bool>,
@@ -210,6 +211,7 @@ impl TuiState {
         Self {
             apps_directory: None,
             apps: None,
+            apps_worker: Default::default(),
             snapshot,
             keep_awake: None,
             keep_awake_request: None,
@@ -986,7 +988,7 @@ impl TuiState {
         if let Some(page) = &mut self.apps {
             if key == KeyCode::Char('q') && modifiers.is_empty() && !page.editing() {
                 self.should_quit = true;
-            } else if page.key(key, modifiers) {
+            } else if page.key(key, modifiers, &mut self.apps_worker) {
                 self.apps = None;
             }
             self.frame.borrow_mut().clear();
@@ -997,7 +999,10 @@ impl TuiState {
             && key == KeyCode::Char('6')
             && let Some(directory) = &self.apps_directory
         {
-            self.apps = Some(crate::local_apps::AppsPage::open(directory.clone()));
+            self.apps = Some(crate::local_apps::AppsPage::open(
+                directory.clone(),
+                &mut self.apps_worker,
+            ));
             self.frame.borrow_mut().clear();
             return None;
         }

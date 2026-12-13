@@ -2,8 +2,8 @@
   "apps.terminal": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "Native app library and terminal workspace at base 68f2496c, 2026-12-13. The native-apps replay creates Books in a 30-column terminal, saves one private item, selects cards, reviews a signed file, and opens it empty on a second device. The workspace tests also cover session exclusion, selected edits, digest replacement, stale writes, and favorites across updates.",
-    "fingerprint": "c975604e14d930e36e1d207e183212856e266af1dfc7accca212fdc6b5a2a9c6"
+    "evidence": "Apps terminal review at 984ca3de with the worker and grouped field fixes. The native-apps journey showed a named app, a private item, and a signed file opening empty on a second device. Ten terminal tests exercised suggestions, grouped inputs, and pending commands. Store tests covered updates, favorites, and selected fields.",
+    "fingerprint": "371621df273615403863eb850e9f0f232b6ceecce0bbd29d87050b048b584a6b"
   },
   "cli.doctor": {
     "assessment": "supported",
@@ -176,14 +176,14 @@
   "release.archive": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "Run 49145990114 at 5f7ba5d0 supplied four runtime sizes and four native totals. The revised budgets match every table entry. Both archive modes call runtime-sizes.py before the optional smoke tests. All four synthetic archives passed exactly at the three limits, including the separate 6 MiB Trail limit. Each of twelve isolated one-byte overruns and two incorrect hard-link layouts failed.",
-    "fingerprint": "f5b575ea2a995773d1b8f8fcb64988162b26068e9505400db0a6fbb9d552c39d"
+    "evidence": "Native Apps CI run 49167191713. Compared all four archive target rows with budgets.json and traced full and package-only checks. With linked command names and a separate plugin host, every target passed at its exact limits and rejected each one-byte excess, including Trail.",
+    "fingerprint": "060ff271b9b5cb1c0b789e8f11baa5d18ca20ad7efa06bbf418d96ee428fc2f8"
   },
   "release.shares": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "Run 49145990114 at 5f7ba5d0 measured a CLI share of 6,851,636 bytes and a daemon share of 10,854,412 bytes. The guide and budgets give 6.75 MiB and 10.5 MiB, respectively. Linux CI calls check-budgets.sh with the release option. Synthetic inputs confirmed byte rounding for 609 valid pairs with even and odd link savings. The script rejected 198 inconsistent pairs.",
-    "fingerprint": "d8bcaeabe853835867e6333069aa31d1a84bb798151ef3843477b86995471a70"
+    "evidence": "CI run 49167191713 measured 6.787785 MiB for the CLI and 10.307163 MiB for the daemon. Verified the 7 and 10.5 MiB limits against check-budgets.sh and the guide. Staged linked commands matched both shares for link savings of 120 and 121 bytes.",
+    "fingerprint": "b8bad472a10be987908a7d808586888b9092c5f743a7b9ce1ec5e8cbfc21cec5"
   },
   "reset.background": {
     "assessment": "supported",
