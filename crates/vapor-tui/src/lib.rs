@@ -7,6 +7,7 @@ pub mod app;
 pub(crate) mod canvas;
 pub mod compose;
 mod dictation;
+mod document;
 mod external_editor;
 mod forum_panel;
 mod forum_thread;

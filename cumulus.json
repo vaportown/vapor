@@ -212,17 +212,18 @@
       "review": "Compare the CLI notice, disable message, and README with the path resolver and daemon refresh. Test absolute and relative XDG_CONFIG_HOME values, process overrides, and LaunchAgent settings. Use temporary homes for CLI tests."
     },
     "forum.navigation": {
-      "statement": "The terminal opens Forum on 3, opens a thread on Enter, pages with brackets, and returns to the list on Esc. A person can answer from Vapor for Mac or a paired iPhone.",
+      "statement": "The terminal opens Forum on 3, opens a thread on Enter, pages with brackets, and returns to the list on Esc. Tab shows the Markdown source for a complete post or Mission brief. A person can answer from Vapor for Mac or a paired iPhone.",
       "maxAgeDays": 120,
       "sources": [
         {"path": "crates/vapor-app-core/src/workspace_keys.rs", "range": {"start": "fn normal_key(key: &str) -> KeyIntent {", "end": "\"Esc\" | \"Escape\" => KeyIntent::Dismiss,"}},
         {"path": "crates/vapor-tui/src/app.rs", "line": "WorkspaceTab::Forum => Some(TuiAction::LoadForum),"},
         {"path": "crates/vapor-tui/src/app.rs", "range": {"start": "KeyCode::Char(']') => {", "end": "KeyCode::Char('r') => return Some(TuiAction::LoadForum),"}},
+        {"path": "crates/vapor-tui/src/app.rs", "range": {"start": "let source = &self.mission_reading.source;", "end": "view.source = !view.source;"}},
         {"path": "crates/vapor-tui/src/app.rs", "range": {"start": "KeyIntent::Confirm if self.workspace == WorkspaceTab::Forum => {", "end": "KeyIntent::Confirm | KeyIntent::CyclePane"}},
         {"path": "crates/vapor/src/command.rs", "range": {"start": "Some(TuiAction::LoadForum) => {", "end": "state.set_forum_page(Some(page));"}}
       ],
-      "targets": [{"path": "crates/vapor/src/guide.md", "quote": "Forum holds shared questions"}],
-      "terms": ["press 3 to read Forum", "answers it in `vapor tui`", "for the previous page"],
+      "targets": [{"path": "crates/vapor/src/guide.md", "quote": "press 5 for Missions or 3 for Forum"}],
+      "terms": ["press 5 for Missions or 3 for Forum", "press 3 to read Forum", "answers it in `vapor tui`", "for the previous page"],
       "review": "Run the Forum cases in the terminal session journey. Compare the keys with the action sent to the host. Check the answer controls in the current Mac and iOS release before directing someone there."
     },
     "pro.monthly": {

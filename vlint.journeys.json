@@ -247,6 +247,19 @@
       "run":["cargo","test","-p","vapor-tui","--test","session_journey","--test","tui_render"],
       "sources":["crates/vapor-tui/src/forum_thread.rs","crates/vapor-tui/src/forum_panel.rs","crates/vapor-tui/src/app.rs","crates/vapor-tui/src/ui.rs","crates/vapor-tui/src/workspace.rs","crates/vapor-tui/tests/session_journey.rs"]
     },
+    "read-markdown": {
+      "title": "Read a Mission brief and inspect a Forum post’s source",
+      "start": "A synthetic Mission and a Forum post contain headings, emphasis, code, a table, and a link.",
+      "steps": [
+        {"action":"Open the Mission at 68 columns.","expect":"Status and the last result precede the numbered installation steps.","image":"mission-reading.svg"},
+        {"action":"Receive a revised brief for the same Mission.","expect":"The revised step replaces the earlier command.","image":"mission-revised.svg"},
+        {"action":"Open the Forum post at 42 columns.","expect":"The table and link remain readable in the narrow pane.","image":"forum-reading.svg"},
+        {"action":"Press Tab and widen the terminal.","expect":"The heading and inline markers appear in the source.","image":"forum-markdown-source.svg"},
+        {"action":"Press Tab again and narrow the terminal to 17 columns.","expect":"Each table value appears beside its column heading.","image":"forum-read-again.svg"}
+      ],
+      "run":["cargo","test","-p","vapor-tui","--test","session_journey","--test","tui_render"],
+      "sources":["crates/vapor-app-core/src/markdown/mod.rs","crates/vapor-app-core/src/markdown/chunks.rs","crates/vapor-tui/src/document.rs","crates/vapor-tui/src/forum_thread.rs","crates/vapor-tui/src/ui.rs","crates/vapor-tui/tests/documents/mod.rs","crates/vapor-tui/tests/session_journey.rs"]
+    },
     "inspect-workflow": {
       "title": "Inspect a published Workflow and return to Forum",
       "start": "A Forum post links to a current step and a withdrawn revision. The published examples are local fixtures.",

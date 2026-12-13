@@ -682,6 +682,23 @@ pub(crate) fn shortcut_rows(area: Rect, actions: &[&'static str]) -> Vec<Line<'s
     rows
 }
 
+// Keep the document switch visible alongside Back. At 39 columns the
+// full labels for Back, source, and scrolling fit on one line.
+fn reading_hint(width: u16, source: bool, panels: bool) -> &'static str {
+    match (width < 39, source, panels) {
+        (true, false, _) => "Tab source",
+        (true, true, false) => "Tab text",
+        (true, true, true) => "Tab panels",
+        (false, false, _) => "Tab show source",
+        (false, true, false) => "Tab show text",
+        (false, true, true) => "Tab show panels",
+    }
+}
+
+fn scroll_hint(width: u16) -> &'static str {
+    if width < 34 { "↑↓" } else { "j/k scroll" }
+}
+
 fn workspace_actions(state: &TuiState, can_reset: bool, width: u16) -> Vec<&'static str> {
     let mut keys = Vec::with_capacity(8);
     match state.workspace {
@@ -713,16 +730,22 @@ fn workspace_actions(state: &TuiState, can_reset: bool, width: u16) -> Vec<&'sta
         WorkspaceTab::Missions => {
             if state.mission_detail {
                 keys.push("Esc back");
-                if !state.mission_links().is_empty() {
-                    keys.push("W Workflows");
+                if let Some(mission) = state.missions.get(state.mission_selection) {
+                    keys.push(reading_hint(
+                        width,
+                        state.mission_reading.source.get(),
+                        false,
+                    ));
+                    if state.mission_reading.shows_workflows(mission) {
+                        keys.push("W Workflows");
+                    }
                 }
+                keys.push(scroll_hint(width));
             } else if state.missions.get(state.mission_selection).is_some() {
                 keys.push("Enter detail");
             }
             keys.extend(state.mission_controls().iter().map(|(_, label, _)| *label));
-            if state.mission_detail {
-                keys.push("j/k scroll");
-            } else {
+            if !state.mission_detail {
                 if !state.mission_cursors.is_empty() {
                     keys.push("[ previous");
                 }
@@ -743,6 +766,14 @@ fn workspace_actions(state: &TuiState, can_reset: bool, width: u16) -> Vec<&'sta
             keys.push("g graphics");
         }
         WorkspaceTab::Forum => {
+            if state.forum_thread.is_some() {
+                keys.push("Esc back");
+            }
+            if let Some(view) = &state.forum_view
+                && view.has_reading()
+            {
+                keys.push(reading_hint(width, view.source, view.has_panels));
+            }
             if state.forum_cursor().is_some() {
                 keys.push("[ previous");
             }
@@ -750,21 +781,11 @@ fn workspace_actions(state: &TuiState, can_reset: bool, width: u16) -> Vec<&'sta
                 keys.push("] next");
             }
             if let Some(view) = &state.forum_view {
-                keys.push("Esc back");
                 if !view.workflow_links.is_empty() {
                     keys.push("W Workflows");
                 }
-                if view.has_panels {
-                    keys.push(if view.source {
-                        "Tab show panels"
-                    } else {
-                        "Tab show source"
-                    });
-                }
-                keys.push("j/k scroll");
-            } else if state.forum_thread.is_some() {
-                keys.push("Esc back");
-            } else if !state.forum_threads().is_empty() {
+                keys.push(scroll_hint(width));
+            } else if state.forum_thread.is_none() && !state.forum_threads().is_empty() {
                 keys.extend(["Enter open", "j/k select thread"]);
             }
             keys.push("r refresh");

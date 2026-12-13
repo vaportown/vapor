@@ -179,7 +179,20 @@ fn back_block<'a>(state: &TuiState, area: Rect, title: &'a str, label: &'a str) 
 
 /// Clamp to the final visible row after a host refresh, a resize, or repeated scrolling.
 fn draw_scrolled(frame: &mut Frame, area: Rect, state: &TuiState, text: Text<'_>) {
-    let page = crate::wrapped::Wrapped::new(text, area.width);
+    draw_wrapped(
+        frame,
+        area,
+        state,
+        crate::wrapped::Wrapped::new(text, area.width),
+    );
+}
+
+fn draw_wrapped(
+    frame: &mut Frame,
+    area: Rect,
+    state: &TuiState,
+    page: crate::wrapped::Wrapped<'_>,
+) {
     let last = page.rows.saturating_sub(usize::from(area.height));
     let skip = state.page_scroll.get().min(last);
     state.page_scroll.set(skip);
@@ -1048,10 +1061,16 @@ fn mission_status(m: &vapor_proto::missions::Mission) -> &'static str {
 }
 
 fn missions(frame: &mut Frame, area: Rect, state: &TuiState) {
+    use crate::forum_panel::clean;
     use vapor_proto::missions::MissionWake;
-    if state.mission_detail
-        && let Some(m) = state.missions.get(state.mission_selection)
-    {
+    let selected = state
+        .missions
+        .get(state.mission_selection)
+        .filter(|_| state.mission_detail);
+    if selected.is_none() {
+        state.mission_reading.clear();
+    }
+    if let Some(m) = selected {
         let next = match &m.brief.wake {
             MissionWake::Manual => "On request".to_owned(),
             MissionWake::Event { key } => format!("Event {key}"),
@@ -1062,22 +1081,31 @@ fn missions(frame: &mut Frame, area: Rect, state: &TuiState) {
             } => format!("Every {every_secs}s, next at {next_at_secs}"),
             MissionWake::Question { question_id } => format!("Forum question {question_id}"),
         };
+        let border = block("Mission");
+        let inner = border.inner(area);
+        frame.render_widget(border, area);
+        if inner.is_empty() {
+            return;
+        }
+        let (page, rows) = state.mission_reading.layout(m, inner.width);
         let mut lines = vec![
-            Line::styled(&m.brief.title, Style::default().fg(ACCENT)),
-            Line::from(m.brief.instructions.as_str()),
-            Line::from(""),
-            Line::from(format!("Project   {}  ·  {}", m.brief.project, m.host)),
+            Line::styled(clean(&m.brief.title, false), Style::default().fg(ACCENT)),
             Line::from(format!("Status    {}", mission_status(m))),
             Line::from(format!(
                 "Fuel      {:.2} available, {:.2} per day",
                 m.balance_microfuel as f64 / 1e6,
                 m.brief.daily_microfuel as f64 / 1e6
             )),
-            Line::from(format!("Return    {next}")),
+            Line::from(format!("Return    {}", clean(&next, false))),
+            Line::from(format!(
+                "Project   {}  ·  {}",
+                clean(&m.brief.project, false),
+                clean(&m.host, false)
+            )),
             Line::from(format!("Model preferences    {:?}", m.pass_work_class())),
         ];
         if let Some(pool) = &m.funding_pool {
-            lines.push(Line::from(format!("Fuel pool    {pool}")));
+            lines.push(Line::from(format!("Fuel pool    {}", clean(pool, false))));
         }
         if let Some(policy) = &m.brief.spare_capacity {
             lines.push(Line::from(format!(
@@ -1089,22 +1117,37 @@ fn missions(frame: &mut Frame, area: Rect, state: &TuiState) {
             lines.push(Line::from(format!(
                 "[{}] {}",
                 if goal.done { "x" } else { " " },
-                goal.title
+                clean(&goal.title, false)
             )));
         }
-        if let Some(result) = &m.last_result {
-            lines.push(Line::from(""));
-            lines.push(Line::from(result.as_str()));
+        let wrap = |lines| crate::wrapped::Wrapped::new(Text::from(lines), inner.width);
+        let mut content = wrap(lines);
+        let heading = |title, color| {
+            vec![
+                Line::from(""),
+                Line::styled(title, Style::default().fg(color)),
+            ]
+        };
+        let width = usize::from(inner.width);
+        if let Some(result) = &page.latest {
+            content.append(wrap(heading("Latest result", MUTED)));
+            content.indexed(result.for_width(width), &rows.latest);
+        }
+        if !page.brief.text().is_empty() {
+            content.append(wrap(heading("Instructions", MUTED)));
+            content.indexed(page.brief.for_width(width), &rows.brief);
         }
         if !state.mission_history.is_empty() {
-            lines.push(Line::from(""));
-            lines.push(Line::styled("Recent passes", Style::default().fg(ACCENT)));
-            lines.extend(state.mission_history.iter().map(|s| Line::from(s.as_str())));
+            let mut history = heading("Recent passes", ACCENT);
+            history.extend(
+                state
+                    .mission_history
+                    .iter()
+                    .map(|s| Line::from(clean(s, false))),
+            );
+            content.append(wrap(history));
         }
-        let border = block("Mission");
-        let inner = border.inner(area);
-        frame.render_widget(border, area);
-        draw_scrolled(frame, inner, state, Text::from(lines));
+        draw_wrapped(frame, inner, state, content);
         return;
     }
     if state.missions.is_empty() {
@@ -1121,10 +1164,13 @@ fn missions(frame: &mut Frame, area: Rect, state: &TuiState) {
         );
         return;
     }
-    let rows = state
-        .missions
-        .iter()
-        .map(|m| ListItem::new(format!("{}   {}", m.brief.title, mission_status(m))));
+    let rows = state.missions.iter().map(|m| {
+        ListItem::new(format!(
+            "{}   {}",
+            clean(&m.brief.title, false),
+            mission_status(m)
+        ))
+    });
     let mut selection = ListState::default().with_selected(Some(state.mission_selection));
     frame.render_stateful_widget(
         List::new(rows)
@@ -1145,10 +1191,10 @@ fn forum(frame: &mut Frame, area: Rect, state: &TuiState) {
         let visible: Vec<_> = view
             .visible(inner.width, inner.height)
             .into_iter()
-            .map(|(role, text)| match role {
-                Role::Title => Line::styled(text, Style::default().fg(ACCENT)),
-                Role::Author => Line::styled(text, Style::default().fg(MUTED)),
-                Role::Body => Line::raw(text),
+            .map(|(role, line)| match role {
+                Role::Title => line.style(Style::default().fg(ACCENT)),
+                Role::Author => line.style(Style::default().fg(MUTED)),
+                Role::Body => line,
             })
             .collect();
         frame.render_widget(Paragraph::new(visible).block(border), area);
