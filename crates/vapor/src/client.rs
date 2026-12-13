@@ -2087,6 +2087,14 @@ impl VaporClient {
         &self,
         ids: &[String],
     ) -> Result<BTreeMap<String, BTreeMap<String, vapor_proto::ViewNode>>, String> {
+        self.session_slots_for(None, ids).await
+    }
+
+    pub(crate) async fn session_slots_for(
+        &self,
+        host: Option<&str>,
+        ids: &[String],
+    ) -> Result<BTreeMap<String, BTreeMap<String, vapor_proto::ViewNode>>, String> {
         let ep = self
             .endpoint
             .as_ref()
@@ -2095,9 +2103,8 @@ impl VaporClient {
             &serde_json::json!({"ids":ids,"slots":vapor_proto::UiSlotId::SESSION_SLOTS}),
         )
         .map_err(|e| e.to_string())?;
-        let resp = self
-            .req_async(ep, "POST", "/v1/ui/session-slots", Some(&body))
-            .await?;
+        let path = session_slots_path(host);
+        let resp = self.req_async(ep, "POST", &path, Some(&body)).await?;
         if resp.status != 200 {
             return Err(format!("Session visuals returned HTTP {}", resp.status));
         }
@@ -2666,6 +2673,15 @@ fn infer_provider_from_id(id: &str) -> ProviderKind {
     } else {
         ProviderKind::Claude
     }
+}
+
+fn session_slots_path(host: Option<&str>) -> String {
+    let mut path = String::from("/v1/ui/session-slots");
+    if let Some(host) = host {
+        path.push_str("?host_id=");
+        path.push_str(&encode_path_segment(host));
+    }
+    path
 }
 
 fn workspace_page_path(
@@ -5020,6 +5036,15 @@ exit 1
 #[cfg(test)]
 mod native_page_link_tests {
     use super::*;
+
+    #[test]
+    fn host_visuals_send_one_encoded_host_or_an_unqualified_legacy_request() {
+        assert_eq!(session_slots_path(None), "/v1/ui/session-slots");
+        assert_eq!(
+            session_slots_path(Some("studio&host_id=laptop")),
+            "/v1/ui/session-slots?host_id=studio%26host_id%3Dlaptop"
+        );
+    }
 
     #[test]
     fn native_link_encodes_descriptor_and_requires_verified_local_or_remote_host() {

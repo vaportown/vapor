@@ -28,10 +28,6 @@ fn block<'a>(title: impl Into<Line<'a>>) -> Block<'a> {
         .style(Style::default().fg(INK).bg(PANEL))
 }
 
-fn slot<'a>(state: &'a TuiState, id: &str, name: &str) -> Option<&'a ViewNode> {
-    state.slots.get(id)?.get(name)
-}
-
 /// Readable terminal equivalents for the same declarative nodes used by Apple clients.
 fn caption(node: &ViewNode, default: &str) -> String {
     match node {
@@ -87,8 +83,15 @@ fn caption(node: &ViewNode, default: &str) -> String {
         ViewNode::Canvas2D { width, height, .. } => format!("▧ {width}×{height}"),
     }
 }
-fn projected(state: &TuiState, id: &str, name: &str, default: &str) -> String {
-    slot(state, id, name).map_or_else(|| default.to_owned(), |n| caption(n, default))
+fn projected(
+    state: &TuiState,
+    task: Option<&vapor_proto::TaskRecord>,
+    name: &str,
+    default: &str,
+) -> String {
+    state
+        .slot(task, name)
+        .map_or_else(|| default.to_owned(), |n| caption(n, default))
 }
 
 /// A lens may offer one of these draft-only edits. Its JavaScript never receives the draft.
@@ -108,7 +111,7 @@ pub(crate) fn draft_action_label<'a>(state: &'a TuiState, action: &str) -> Optio
             _ => None,
         }
     }
-    find(slot(state, "", S::COMPOSER_TEXT_TRANSFORMS)?, action)
+    find(state.slot(None, S::COMPOSER_TEXT_TRANSFORMS)?, action)
 }
 
 fn draft_action_hints(state: &TuiState) -> String {
@@ -139,9 +142,10 @@ pub(crate) fn menu_items(state: &TuiState) -> Vec<(String, String)> {
         }
     }
     let mut out = Vec::new();
-    let id = state.selected_task().map_or("", |t| t.id.as_str());
     actions(
-        slot(state, id, S::SESSION_ROW_CONTEXT_MENU).unwrap_or(&ViewNode::DefaultSlot),
+        state
+            .slot(state.selected_task(), S::SESSION_ROW_CONTEXT_MENU)
+            .unwrap_or(&ViewNode::DefaultSlot),
         &mut out,
     );
     if out.is_empty() {
@@ -429,9 +433,9 @@ fn composer_line(text: String, tone: crate::compose::LineTone, starts_line: bool
 
 /// The visible wrapped body plus the surrounding plugin and dictation rows.
 fn composer_text(state: &TuiState, width: u16, height: u16) -> (Text<'static>, (u16, u16)) {
-    let chips = projected(state, "", S::COMPOSER_CHIPS, "");
+    let chips = projected(state, None, S::COMPOSER_CHIPS, "");
     let hints = draft_action_hints(state);
-    let tools = projected(state, "", S::COMPOSER_TOOLS, "");
+    let tools = projected(state, None, S::COMPOSER_TOOLS, "");
     let voice = &state.voice;
     let dim = Style::default().fg(MUTED).add_modifier(Modifier::DIM);
     let mut lines = Vec::new();
@@ -652,7 +656,8 @@ fn row_visual<'a>(
             _ => None,
         }
     }
-    slot(state, &row.task.id, S::SESSION_ROW_LEADING_VISUAL)
+    state
+        .slot(Some(&row.task), S::SESSION_ROW_LEADING_VISUAL)
         .and_then(leading)
         .unwrap_or_else(|| {
             (
@@ -691,13 +696,13 @@ impl<'a> SessionLine<'a> {
                 Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
             ),
             Self::Title(row) => {
-                let id = &row.task.id;
+                let task = Some(&row.task);
                 let parts = [
                     row_visual(state, row).0.to_owned(),
                     session_title(state, &row.task, S::SESSION_ROW_TITLE),
-                    projected(state, id, S::SESSION_ROW_BADGES, ""),
-                    projected(state, id, S::SESSION_ROW_META, &row.project_label),
-                    projected(state, id, S::SESSION_ROW_TRAILING_ACTIONS, ""),
+                    projected(state, task, S::SESSION_ROW_BADGES, ""),
+                    projected(state, task, S::SESSION_ROW_META, &row.project_label),
+                    projected(state, task, S::SESSION_ROW_TRAILING_ACTIONS, ""),
                 ];
                 Line::from(
                     parts
@@ -739,7 +744,7 @@ fn session_title(state: &TuiState, task: &vapor_proto::TaskRecord, slot: &str) -
         .session_summary(task)
         .and_then(|summary| summary.chapter.title.as_ref())
         .map(|title| title.replace(char::is_control, " "))
-        .unwrap_or_else(|| projected(state, &task.id, slot, &task.title))
+        .unwrap_or_else(|| projected(state, Some(task), slot, &task.title))
 }
 
 fn live_activity(task: &vapor_proto::TaskRecord) -> &'static str {
@@ -953,28 +958,30 @@ fn sessions(frame: &mut Frame, area: Rect, state: &TuiState) {
     } else {
         body.extend(Text::from(projected(
             state,
-            &t.id,
+            Some(t),
             S::SESSION_DETAIL_ATTENTION_CARD,
             &t.headline,
         )));
     }
     let row = state.session_summary(t);
     let summary = row.and_then(summary_text);
-    if summary.is_none() || slot(state, &t.id, S::SESSION_DETAIL_BODY_CARDS).is_some() {
+    if summary.is_none() || state.slot(Some(t), S::SESSION_DETAIL_BODY_CARDS).is_some() {
         let fallback = if summary.is_none() { &t.prompt } else { "" };
-        let content = projected(state, &t.id, S::SESSION_DETAIL_BODY_CARDS, fallback);
+        let content = projected(state, Some(t), S::SESSION_DETAIL_BODY_CARDS, fallback);
         if !content.is_empty() {
             body.push_line("");
             body.extend(Text::from(content));
         }
     }
-    let canvas = slot(state, &t.id, S::SESSION_DETAIL_BODY_CARDS).and_then(crate::canvas::find);
+    let canvas = state
+        .slot(Some(t), S::SESSION_DETAIL_BODY_CARDS)
+        .and_then(crate::canvas::find);
     let graphic_height = if canvas.is_some() {
         detail_area.height.saturating_sub(6).min(7)
     } else {
         0
     };
-    let footer = projected(state, &t.id, S::SESSION_DETAIL_FOOTER, "");
+    let footer = projected(state, Some(t), S::SESSION_DETAIL_FOOTER, "");
     if !footer.is_empty() {
         body.push_line(footer);
     }

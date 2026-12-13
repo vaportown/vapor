@@ -9,7 +9,10 @@ use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::time::{Duration, Instant};
 use tokio::runtime::Handle;
 use vapor_proto::chapters::SessionSummaries;
-use vapor_tui::{TuiState, app::SummaryRead};
+use vapor_tui::{
+    TuiState,
+    app::{SummaryRead, VisibleSessions},
+};
 
 const REFRESH: Duration = Duration::from_secs(20);
 // Two normal refresh intervals. Recording pauses network reads, but the
@@ -39,11 +42,20 @@ impl SummaryPanel {
         }
     }
 
-    pub(crate) fn start(&mut self, state: &mut TuiState, ids: &[String], handle: &Handle) {
+    pub(crate) fn local_host(&self) -> Option<&str> {
+        self.local.as_ref().map(|(_, host)| host.as_str())
+    }
+
+    pub(crate) fn start(
+        &mut self,
+        state: &mut TuiState,
+        visible: &VisibleSessions,
+        handle: &Handle,
+    ) {
         let Some((home, host)) = self.local.as_ref() else {
             return;
         };
-        let Some(read) = state.summary_query(host, ids) else {
+        let Some(read) = state.summary_query(host, &visible.ids_for(Some(host))) else {
             self.clear(state);
             return;
         };
@@ -104,8 +116,9 @@ impl SummaryPanel {
         let Some((read, issued)) = &self.last else {
             return;
         };
-        // Denial clears the private generation. Pace retries independently of it.
-        if next.is_none() {
+        // Pace denial retries even though clearing this read advances its
+        // generation. An abandoned request cannot delay a different session.
+        if next.is_none() && read.is_current(state) {
             self.retry_after = Some(now + REFRESH);
         }
         if !state.apply_session_summaries(read, next) {
@@ -153,6 +166,19 @@ mod tests {
         ]);
         let read = state.summary_query("station", &["task".into()]).unwrap();
         (state, read)
+    }
+
+    #[test]
+    fn host_visuals_ignore_a_denial_after_leaving_the_original_detail() {
+        let (mut state, read) = fixture();
+        let mut panel = SummaryPanel::default();
+        let now = Instant::now();
+        let pending = panel.request(&read, now).unwrap();
+        state.clear_session_summaries();
+        let fresh = state.summary_query("station", &["task".into()]).unwrap();
+        pending.send(None).unwrap();
+        panel.collect_at(&mut state, now);
+        assert!(panel.request(&fresh, now).is_some());
     }
 
     #[test]

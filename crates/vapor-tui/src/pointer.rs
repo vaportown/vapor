@@ -131,7 +131,7 @@ impl TuiState {
                     return None;
                 }
                 if left {
-                    self.detail_open = true;
+                    self.open_session_detail();
                     None
                 } else {
                     self.handle_key(KeyCode::Char('.'))

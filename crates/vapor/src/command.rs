@@ -1509,6 +1509,7 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                 let mission_panel = std::cell::RefCell::new(mission_panel::MissionPanel::new());
                 let summary_panel =
                     std::cell::RefCell::new(crate::summary_panel::SummaryPanel::new());
+                let slot_host = env::var("VAPOR_HOST_ID").ok().filter(|s| !s.is_empty());
                 let result = run_tui_with_updates(
                     config,
                     |action, state| match action {
@@ -1546,11 +1547,21 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                                 state.status_message = Some(format!("Open URL failed: {err}"));
                             }
                         },
-                        Some(TuiAction::LoadVisuals(ids)) => {
-                            summary_panel.borrow_mut().start(state, &ids, &handle);
-                            if let Ok(slots) = handle.block_on(client.session_slots(&ids)) {
-                                state.slots = slots;
-                            }
+                        Some(TuiAction::LoadVisuals(visible)) => {
+                            let mut panel = summary_panel.borrow_mut();
+                            panel.start(state, &visible, &handle);
+                            // One host per batch. Keep the draft transform request
+                            // even when no sessions are visible in the composer.
+                            let host = slot_host.as_deref().or_else(|| {
+                                visible
+                                    .first_host()
+                                    .map(|first| panel.local_host().unwrap_or(first))
+                            });
+                            let ids = visible.ids_for(host);
+                            let slots = handle
+                                .block_on(client.session_slots_for(host, &ids))
+                                .unwrap_or_default();
+                            state.set_session_slots(host, &ids, slots);
                         }
                         Some(TuiAction::LoadIcons(shas)) => {
                             for sha in shas {
@@ -1665,6 +1676,9 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                             && let Some(session) = &mut *feed.borrow_mut()
                         {
                             status.set(session.drain(state, &client));
+                        }
+                        if status.get() == FeedStatus::Denied {
+                            state.set_session_slots(None, &[], Default::default());
                         }
                         summary_panel
                             .borrow_mut()

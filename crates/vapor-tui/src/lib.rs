@@ -338,8 +338,8 @@ where
             let size = terminal.size()?;
             let area = ratatui::layout::Rect::new(0, 0, size.width, size.height);
             if state.workspace == vapor_app_core::WorkspaceTab::Sessions {
-                let ids = state.session_refresh_ids(area);
-                on_tick_or_action(Some(TuiAction::LoadVisuals(ids)), &mut state);
+                let visible = state.visible_sessions(area);
+                on_tick_or_action(Some(TuiAction::LoadVisuals(visible)), &mut state);
             }
             if state.workspace == vapor_app_core::WorkspaceTab::Missions {
                 on_tick_or_action(Some(TuiAction::LoadMissions), &mut state);

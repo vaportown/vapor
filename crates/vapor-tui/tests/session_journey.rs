@@ -373,7 +373,9 @@ fn find_session_then_recover_generated_title_search_after_a_withdrawal() {
     }
     assert_eq!(state.editor, vapor_app_core::InputMode::Search);
     assert_eq!(state.sessions.total_matching, 2);
-    let scope = state.session_refresh_ids(ratatui::layout::Rect::new(0, 0, 110, 22));
+    let scope = state
+        .visible_sessions(ratatui::layout::Rect::new(0, 0, 110, 22))
+        .ids_for(Some("studio"));
     let read = state.summary_query("studio", &scope).unwrap();
     rows.sessions.retain(|row| {
         read.query
@@ -388,7 +390,9 @@ fn find_session_then_recover_generated_title_search_after_a_withdrawal() {
     assert!(matches.contains("Tablet south"));
     state.handle_key(KeyCode::Char('x'));
     assert_eq!(state.sessions.total_matching, 0);
-    let hidden = state.session_refresh_ids(ratatui::layout::Rect::new(0, 0, 110, 22));
+    let hidden = state
+        .visible_sessions(ratatui::layout::Rect::new(0, 0, 110, 22))
+        .ids_for(Some("studio"));
     assert!(
         hidden.is_empty(),
         "hidden session IDs stay out of plugin slots"
@@ -405,7 +409,9 @@ fn find_session_then_recover_generated_title_search_after_a_withdrawal() {
         state.handle_key(KeyCode::Char(c));
     }
     assert_eq!(state.sessions.total_matching, 1);
-    let narrowed = state.session_refresh_ids(ratatui::layout::Rect::new(0, 0, 110, 22));
+    let narrowed = state
+        .visible_sessions(ratatui::layout::Rect::new(0, 0, 110, 22))
+        .ids_for(Some("studio"));
     assert_eq!(narrowed, ["north"]);
     let read = state.summary_query("studio", &narrowed).unwrap();
     assert_eq!(read.query.tasks.len(), 2);
@@ -742,7 +748,8 @@ fn review_a_scoped_session_lens() {
         shortcut: None,
         accent_hex: None,
     };
-    state.slots.insert(
+    let mut slots = std::collections::BTreeMap::new();
+    slots.insert(
         "a".into(),
         [
             (S::SESSION_ROW_BADGES.into(), badge),
@@ -751,6 +758,7 @@ fn review_a_scoped_session_lens() {
         .into_iter()
         .collect(),
     );
+    state.set_session_slots(None, &["a".into()], slots);
     state.set_terminal_width(72);
     assert!(checkpoint(&state, 72, "lens-row.svg").contains("Build passed"));
     state.handle_key(KeyCode::Char('.'));
@@ -758,7 +766,7 @@ fn review_a_scoped_session_lens() {
     state.handle_key(KeyCode::Enter);
     assert!(checkpoint(&state, 72, "lens-detail.svg").contains("Session detail"));
     state.handle_key(KeyCode::Esc);
-    state.slots.clear();
+    state.set_session_slots(None, &[], Default::default());
     let fallback = checkpoint(&state, 72, "lens-default.svg");
     assert!(fallback.contains("Review") && !fallback.contains("Build passed"));
 }
@@ -783,11 +791,15 @@ fn approved_transform_requires_a_keypress_and_keeps_the_draft_editable() {
         shortcut: None,
         accent_hex: None,
     };
-    state
-        .slots
-        .entry(String::new())
-        .or_default()
-        .insert(UiSlotId::COMPOSER_TEXT_TRANSFORMS.into(), action);
+    state.set_session_slots(
+        None,
+        &[],
+        [(
+            String::new(),
+            [(UiSlotId::COMPOSER_TEXT_TRANSFORMS.into(), action)].into(),
+        )]
+        .into(),
+    );
     assert!(checkpoint(&state, 72, "draft-transform.svg").contains("F4 Quote lines"));
     assert!(state.handle_key(KeyCode::F(4)).is_none());
     assert_eq!(state.draft, "> one\n> two");
@@ -795,7 +807,7 @@ fn approved_transform_requires_a_keypress_and_keeps_the_draft_editable() {
     state.handle_key(KeyCode::Char('!'));
     assert_eq!(state.draft, "> one\n> two!");
     assert!(checkpoint(&state, 72, "draft-edited.svg").contains("> two!"));
-    state.slots.clear();
+    state.set_session_slots(None, &[], Default::default());
     state.handle_key(KeyCode::F(4));
     assert_eq!(state.draft, "> one\n> two!");
 }
@@ -813,7 +825,8 @@ fn plugin_canvas_raster_is_visible_and_cleared_when_leaving_detail() {
     state.set_terminal_width(72);
     state.handle_key(KeyCode::Char('1'));
     state.handle_key(KeyCode::Enter);
-    state.slots.entry("a".into()).or_default().insert(
+    let mut slot = std::collections::BTreeMap::new();
+    slot.insert(
         UiSlotId::SESSION_DETAIL_BODY_CARDS.into(),
         ViewNode::Canvas2D {
             width: 120,
@@ -857,6 +870,7 @@ fn plugin_canvas_raster_is_visible_and_cleared_when_leaving_detail() {
             ],
         },
     );
+    state.set_session_slots(None, &["a".into()], [("a".into(), slot)].into());
     assert!(checkpoint(&state, 72, "lens-chart.svg").contains('▀'));
     let screen = ratatui::layout::Rect::new(0, 0, 72, 22);
     assert!(
@@ -1148,6 +1162,186 @@ fn compact_sessions(rows: Vec<TaskRecord>) -> TuiState {
     state
 }
 
+fn host_session(host: &str) -> TaskRecord {
+    let mut row = task("shared", host, "working");
+    row.host_id = Some(vapor_proto::HostId(host.into()));
+    row.session_id = Some(vapor_proto::SessionId("wrapper".into()));
+    row
+}
+
+fn session_frame(state: &TuiState) -> String {
+    let mut view = Terminal::new(TestBackend::new(54, 22)).unwrap();
+    view.draw(|f| ui::draw_frame(f, state)).unwrap();
+    view.backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect()
+}
+
+fn install_studio_lens(state: &mut TuiState) {
+    use vapor_proto::{UiSlotId as S, ViewNode};
+    let badge = |s: &str| ViewNode::BadgePill {
+        label: s.into(),
+        accent_hex: "#ff9900".into(),
+    };
+    let action = |id: &str, label: &str| ViewNode::ActionButton {
+        id: id.into(),
+        label: label.into(),
+        shortcut: None,
+        accent_hex: None,
+    };
+    let mut slots = std::collections::BTreeMap::new();
+    slots.insert(
+        "shared".into(),
+        [
+            (S::SESSION_ROW_BADGES.into(), badge("Badge one")),
+            (S::SESSION_DETAIL_BODY_CARDS.into(), badge("Body one")),
+            (
+                S::SESSION_ROW_CONTEXT_MENU.into(),
+                action("composer.open", "Draft one"),
+            ),
+        ]
+        .into_iter()
+        .collect(),
+    );
+    slots.insert(
+        String::new(),
+        [(
+            S::COMPOSER_TEXT_TRANSFORMS.into(),
+            action("composer.quote", "Quote lines"),
+        )]
+        .into(),
+    );
+    state.set_session_slots(Some("studio"), &["shared".into()], slots);
+}
+
+// spec[verify ui.navigation.compact-detail]
+#[test]
+fn host_visuals_do_not_follow_an_id_to_another_host_or_wrapper() {
+    let row = host_session("studio");
+    let mut rebound = row.clone();
+    rebound.session_id = Some(vapor_proto::SessionId("other".into()));
+    let mut switched = row.clone();
+    switched.facets.insert(
+        vapor_proto::NATIVE_SESSION_FACET.into(),
+        serde_json::json!({"provider":"codex","id":"other","account_id":"codex:second"}),
+    );
+    for next in [host_session("laptop"), rebound, switched] {
+        let mut state = compact_sessions(vec![row.clone()]);
+        install_studio_lens(&mut state);
+        assert!(session_frame(&state).contains("Badge one"));
+        state.handle_key(KeyCode::Enter);
+        assert!(session_frame(&state).contains("Body one"));
+        state.handle_key(KeyCode::Esc);
+        state.update_tasks(vec![next]);
+        assert!(!session_frame(&state).contains("Badge one"));
+        state.handle_key(KeyCode::Char('.'));
+        assert!(!session_frame(&state).contains("Draft one"));
+        state.handle_key(KeyCode::Enter);
+        assert!(state.detail_open);
+        assert!(!session_frame(&state).contains("Body one"));
+        state.update_tasks(vec![row.clone()]);
+        assert!(!session_frame(&state).contains("Body one"));
+        assert!(!session_frame(&state).contains("Badge one"));
+        state.handle_key(KeyCode::Char('n'));
+        state.draft = "review".into();
+        state.handle_key(KeyCode::F(4));
+        assert_eq!(state.draft, "> review");
+    }
+}
+
+#[test]
+fn host_visuals_only_decorate_one_row_when_hosts_reuse_an_id() {
+    let mut local = host_session("studio");
+    local.updated_at_secs += 1;
+    let mut state = compact_sessions(vec![local, host_session("laptop")]);
+    let area = ratatui::layout::Rect::new(0, 0, 54, 22);
+    let list = state.visible_sessions(area);
+    assert_eq!(list.first_host(), Some("studio"));
+    assert_eq!(list.ids_for(Some("studio")), ["shared"]);
+    assert_eq!(list.ids_for(Some("laptop")), ["shared"]);
+    assert!(list.ids_for(None).is_empty());
+    install_studio_lens(&mut state);
+    assert_eq!(session_frame(&state).matches("Badge one").count(), 1);
+    state.handle_key(KeyCode::Enter);
+    assert!(session_frame(&state).contains("Body one"));
+    state.handle_key(KeyCode::Char('j'));
+    assert_eq!(state.selected_task().unwrap().title, "laptop");
+    let detail = state.visible_sessions(area);
+    assert_eq!(detail.first_host(), Some("laptop"));
+    assert!(detail.ids_for(Some("studio")).is_empty());
+    assert_eq!(detail.ids_for(Some("laptop")), ["shared"]);
+    assert!(!session_frame(&state).contains("Body one"));
+    state.handle_key(KeyCode::Char('.'));
+    assert!(!session_frame(&state).contains("Draft one"));
+}
+
+#[test]
+fn host_visuals_close_the_menu_if_a_refresh_replaces_its_actions() {
+    let mut state = compact_sessions(vec![host_session("studio")]);
+    install_studio_lens(&mut state);
+    state.handle_key(KeyCode::Char('.'));
+    assert!(session_frame(&state).contains("Draft one"));
+    install_studio_lens(&mut state);
+    assert_eq!(state.editor, vapor_app_core::InputMode::ContextMenu);
+    state.set_session_slots(Some("studio"), &["shared".into()], Default::default());
+    assert_eq!(state.editor, vapor_app_core::InputMode::Normal);
+    assert!(!state.detail_open);
+}
+
+// spec[verify summary.pending.original]
+#[test]
+fn host_visuals_skip_hidden_local_originals_and_late_replies() {
+    let mut local = host_session("studio");
+    local.updated_at_secs += 1;
+    let mut neighbor = host_session("studio");
+    neighbor.id = "neighbor".into();
+    neighbor.title = "Neighbor".into();
+    let rows: vapor_proto::chapters::SessionSummaries = serde_json::from_value(serde_json::json!({
+        "host_id":"studio", "sessions":[{
+            "task_id":"shared", "session_id":"wrapper", "source":"supplied_digests",
+            "chapter":{"first_turn":1,"last_turn":1,"title":"Local chapter","summary":"Local text."},
+            "latest_turn":{"turn":1,"exchange_id":"a","summary":"Local result."},
+            "pending_from":2,
+            "pending_turn":{"turn":2,"exchange_id":"b","request":"Private request.","response":"Private response."}
+        }]
+    })).unwrap();
+    for other in [host_session("laptop"), neighbor] {
+        let mut state = compact_sessions(vec![local.clone(), other.clone()]);
+        let area = ratatui::layout::Rect::new(0, 0, 54, 22);
+        state.handle_key(KeyCode::Enter);
+        let read = state
+            .summary_query(
+                "studio",
+                &state.visible_sessions(area).ids_for(Some("studio")),
+            )
+            .unwrap();
+        assert!(read.query.accepts(&rows));
+        assert!(state.apply_session_summaries(&read, Some(rows.clone())));
+        assert!(session_frame(&state).contains("Private request."));
+        state.handle_key(KeyCode::Char('j'));
+        assert_eq!(state.selected_task().unwrap().title, other.title);
+        assert!(!state.has_pending_turns());
+        assert!(!state.apply_session_summaries(&read, Some(rows.clone())));
+        assert!(!session_frame(&state).contains("Private request."));
+        let next = state.summary_query(
+            "studio",
+            &state.visible_sessions(area).ids_for(Some("studio")),
+        );
+        if other.id == "neighbor" {
+            let next = next.unwrap();
+            assert_eq!(next.query.tasks.len(), 1);
+            assert_eq!(next.query.tasks[0].task_id, "neighbor");
+        } else {
+            assert!(next.is_none());
+        }
+        state.handle_key(KeyCode::Char('k'));
+        assert!(!session_frame(&state).contains("Private request."));
+    }
+}
+
 // spec[verify ui.navigation.compact-detail]
 #[test]
 fn navigation_refresh_does_not_open_another_match_when_a_title_changes() {
@@ -1215,12 +1409,17 @@ fn navigation_refresh_does_not_load_private_views_behind_the_composer() {
     row.session_id = Some(vapor_proto::SessionId("wrapper".into()));
     let mut state = compact_sessions(vec![row]);
     let area = ratatui::layout::Rect::new(0, 0, 54, 22);
-    let ids = state.session_refresh_ids(area);
+    let ids = state.visible_sessions(area).ids_for(Some("studio"));
     assert!(state.summary_query("studio", &ids).is_some());
     state.handle_key(KeyCode::Char('n'));
     assert_eq!(state.editor, vapor_app_core::InputMode::Composer);
     assert!(!state.showing_sessions());
-    assert!(state.session_refresh_ids(area).is_empty());
+    assert!(
+        state
+            .visible_sessions(area)
+            .ids_for(Some("studio"))
+            .is_empty()
+    );
     assert!(state.summary_query("studio", &ids).is_none());
     state.handle_key(KeyCode::Esc);
     assert!(state.summary_query("studio", &ids).is_some());

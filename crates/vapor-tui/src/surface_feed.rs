@@ -104,7 +104,7 @@ impl SurfaceProjection {
                 };
                 if pool_projection::is_task_event(&event) {
                     pool_projection::apply_tasks(&mut state.tasks, event.clone(), host.as_ref())?;
-                    state.present();
+                    state.tasks_changed();
                 } else {
                     state.change_pool(|pool| {
                         pool_projection::apply(pool, event.clone(), host.as_ref())
