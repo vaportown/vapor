@@ -45,7 +45,7 @@ flowchart TD
      - **`Regular` (`>= 620pt` or `>= 100 cols`):** Two-column split (`296pt` sidebar + `1px` hairline + detail, composer, or plugin pane).
      - **`Compact` (`< 620pt` or `< 100 cols`):** Collapses into the single-column `VaporIOS` stack with custom UIKit 120 Hz `VaporSmoothScrollView`, cross-platform `VaporOverlayCoordinator` menus (zero stock `Menu` or `Picker`), and native SwiftUI `Path` SVG provider marks.
 4. **Build-time spec-to-native generation:**
-   - Runtime rendering stays deterministic at 120 Hz (`<= 8.33 ms` frame budget) using `VaporUI` and `vapor-tui` primitives, gated by `scripts/generate-surface.py --check` and replayable `ra` visual and interaction checks across Mac Regular, Mac Compact, iOS, and headless TUI.
+   - Run `python3 scripts/generate-surface.py --check` to compare the generated theme and layout definitions. Use `vlint walk find-session` to replay a terminal interaction at several widths. The [Mac project](https://github.com/vaportown/vapor-mac/blob/main/AGENTS.md) documents the Mac and iOS journeys.
 
 ---
 

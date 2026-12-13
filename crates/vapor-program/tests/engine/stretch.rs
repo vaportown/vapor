@@ -2,13 +2,11 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 //! CPU time against the meter: what a charged step costs next to a step of plain
-//! bytecode, and how the work the meter does not count grows with its operand. Both
-//! measure wall time, so both run after the timed run. Neither asserts on one sample:
-//! each time is the least of several runs (noise only adds time), and what they assert
-//! is a ratio of two times measured in the same process, so it holds on any machine.
+//! bytecode, and how the work the meter does not count grows with its operand.
+//! Each comparison uses the least of several runs. Both tests run after the timed suite.
 
 use std::io::Write;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use vapor_program::{Engine, Function, Limits, Request, Run};
 
@@ -30,10 +28,34 @@ fn program(setup: &str, work: &str) -> String {
 }
 
 /// Runs each of `sources` [`REPEATS`] times, taking turns so a burst of load on the
-/// machine falls on all of them alike, and returns for each the least wall time in
+/// machine falls on all of them alike, and returns for each the least time in
 /// seconds with its last run.
 fn least_times(sources: &[String]) -> Vec<(f64, Run)> {
     least_times_of(REPEATS, sources)
+}
+
+/// QuickJS runs synchronously on this thread. Use the engine's CPU clock so
+/// descheduling one sample cannot inflate its cost relative to another.
+fn sample_duration(wall: Duration, before: Option<Duration>, after: Option<Duration>) -> Duration {
+    match (before, after) {
+        (Some(start), Some(end)) => end - start,
+        (None, None) => wall,
+        _ => panic!("The thread CPU clock changed availability during a sample"),
+    }
+}
+
+#[test]
+fn time_while_the_engine_thread_is_descheduled_does_not_count_as_work() {
+    let before = Some(Duration::from_secs(7));
+    let after = Some(Duration::from_millis(7_050));
+    for elapsed in [50, 500, 5_000] {
+        assert_eq!(
+            sample_duration(Duration::from_millis(elapsed), before, after),
+            Duration::from_millis(50)
+        );
+    }
+    let wall = Duration::from_secs(2);
+    assert_eq!(sample_duration(wall, None, None), wall);
 }
 
 /// [`least_times`] with `repeats` runs of each.
@@ -43,12 +65,15 @@ fn least_times_of(repeats: usize, sources: &[String]) -> Vec<(f64, Run)> {
     for _ in 0..repeats {
         for (source, slot) in sources.iter().zip(best.iter_mut()) {
             let start = Instant::now();
+            let before = vapor_os::process::thread_cpu_time();
             let run = engine.run_once(&Request {
                 source,
                 function: Function::Step,
                 input: PLAIN_INPUT,
             });
-            slot.0 = slot.0.min(start.elapsed().as_secs_f64());
+            let after = vapor_os::process::thread_cpu_time();
+            let elapsed = sample_duration(start.elapsed(), before, after);
+            slot.0 = slot.0.min(elapsed.as_secs_f64());
             slot.1 = Some(run);
         }
     }
@@ -57,7 +82,7 @@ fn least_times_of(repeats: usize, sources: &[String]) -> Vec<(f64, Run)> {
         .collect()
 }
 
-/// The least wall time of a step that runs `setup` and then `work`, in seconds, and the
+/// The least time of a step that runs `setup` and then `work`, in seconds, and the
 /// meter steps it used (polls x the interval), with the run.
 fn timed(setup: &str, work: &str) -> (f64, f64, Run) {
     let (time, run) = least_times(&[program(setup, work)]).pop().unwrap();
@@ -104,6 +129,7 @@ fn rope(name: &str, bits: u32) -> String {
 #[test]
 #[ignore = "long run: scripts/long-tests.sh runs it after the timed run"]
 fn a_charged_step_costs_about_as_much_as_a_step_of_bytecode() {
+    // spec[verify program.charge.operand-length]
     const FACTOR: f64 = 4.0;
     let reference = per_step(
         "  const o = { k: 'abc' };",

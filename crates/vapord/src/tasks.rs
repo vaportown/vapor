@@ -251,6 +251,18 @@ impl TaskStore {
         self.tasks.get(id).cloned()
     }
 
+    /// The record ID is also the Rex request key. Skip every occupied ID,
+    /// including ended sessions. The database verifies the choice at insertion.
+    pub(crate) fn available_id(&self, prefix: &str, mut suffix: u64) -> String {
+        loop {
+            let id = format!("{prefix}-{suffix}");
+            if !self.tasks.contains_key(&id) {
+                return id;
+            }
+            suffix = suffix.wrapping_add(1);
+        }
+    }
+
     /// Matches the local wrapper and pane that a control request observed. A
     /// second live claimant makes the target ambiguous until one session ends.
     pub(crate) fn current_pane_owner(
@@ -796,6 +808,38 @@ mod tests {
             origin: TaskOrigin::Dispatch,
             title_pinned: false,
             facets: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn restarting_within_a_second_does_not_reuse_a_session_or_rex_key() {
+        // spec[ref writing.send.once-per-request]
+        let db = VaporStore::open_in_memory("restart").unwrap();
+        let now = 1_800_000_000;
+        let old = [
+            ("task-1800000000-1", TaskState::Launching),
+            ("task-1800000000-2", TaskState::Exited),
+            ("task-1800000000-18446744073709551615", TaskState::Failed),
+            ("resume-chat-42-1800000000-1", TaskState::Failed),
+        ];
+        for (id, state) in old {
+            db.upsert_task(&sample_task(id, now, state)).unwrap();
+        }
+        let restarted = TaskStore::from_database(&db).unwrap();
+        for (base, suffix, expected) in [
+            ("task", 1, "task-1800000000-3"),
+            ("task", u64::MAX, "task-1800000000-0"),
+            ("resume-chat-42", 1, "resume-chat-42-1800000000-2"),
+        ] {
+            let fresh = restarted.available_id(&format!("{base}-{now}"), suffix);
+            assert_eq!(fresh, expected);
+            db.upsert_task(&sample_task(&fresh, now, TaskState::Launching))
+                .unwrap();
+        }
+        let reloaded = TaskStore::from_database(&db).unwrap();
+        assert_eq!(reloaded.list().len(), 7);
+        for (id, state) in old {
+            assert_eq!(reloaded.get(id).unwrap().state, state);
         }
     }
 

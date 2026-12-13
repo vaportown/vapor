@@ -93,25 +93,37 @@ pub(crate) fn default_codex_permissions(args: &mut Vec<String>) {
     let explicit = args
         .iter()
         .take_while(|arg| arg.as_str() != "--")
-        .any(|arg| {
+        .enumerate()
+        .any(|(index, arg)| {
             let (name, value) = arg.split_once('=').unwrap_or((arg, ""));
-            let key = match name {
-                "-c" | "--config" => value.split('=').next().unwrap_or_default(),
-                _ => name.strip_prefix("-c").unwrap_or(name),
-            };
-            matches!(
-                key,
-                "approval_policy" | "sandbox_mode" | "approvals_reviewer"
-            ) || matches!(
+            if matches!(
                 name,
                 "--sandbox"
                     | "--ask-for-approval"
                     | "--profile"
                     | "--approve-for-me"
+                    | "--not-so-yolo"
                     | "--full-auto"
                     | "--dangerously-bypass-approvals-and-sandbox"
-            ) || (!name.starts_with("--")
-                && ["-s", "-a", "-p"].iter().any(|flag| name.starts_with(flag)))
+            ) || ["-s", "-a", "-p"].iter().any(|flag| name.starts_with(flag))
+            {
+                return true;
+            }
+            // Only an override following a config flag has policy meaning.
+            // A bare prompt can itself start with "sandbox_mode=".
+            let setting = match name {
+                "-c" | "--config" if arg == name => args.get(index + 1).map(String::as_str),
+                "-c" | "--config" => Some(value),
+                _ => arg.strip_prefix("-c"),
+            };
+            setting
+                .and_then(|override_| override_.split_once('='))
+                .is_some_and(|(key, _)| {
+                    matches!(
+                        key.trim().trim_matches(['"', '\'']),
+                        "approval_policy" | "sandbox_mode" | "approvals_reviewer"
+                    )
+                })
         });
     if !explicit {
         args.splice(0..0, CODEX_AUTO_REVIEW_ARGS.map(str::to_owned));

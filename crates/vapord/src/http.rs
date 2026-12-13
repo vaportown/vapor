@@ -1364,6 +1364,33 @@ mod tests {
 
     proptest::proptest! {
         #[test]
+        fn a_named_launch_never_decodes_as_an_unpinned_request(
+            name in proptest::prop_oneof![".{0,64}", "claude|codex|antigravity|agy|Codex"],
+            host in proptest::prop_oneof![".{0,32}", "[ \t]{0,4}"],
+            keyed: bool,
+            automatic: bool,
+            ultra: bool,
+        ) {
+            use vapor_proto::dispatch::RoutedDispatchRequest;
+            let mut body = serde_json::json!({
+                "prompt":"test", "provider":name, "host_id":host,
+                "route":{"choice":if automatic { "auto" } else { "astra" }, "ultra":ultra}
+            });
+            if keyed {
+                body["receipt"] = serde_json::json!({"id":"0123456789abcdef0123456789abcdef","action":"check"});
+            }
+            let parsed = serde_json::from_value::<RoutedDispatchRequest>(body);
+            let valid = matches!(name.as_str(), "claude" | "codex" | "antigravity")
+                && keyed && !host.trim().is_empty() && automatic && !ultra;
+            proptest::prop_assert_eq!(parsed.is_ok(), valid);
+            if let Ok(request) = parsed {
+                proptest::prop_assert_eq!(request.provider.unwrap().as_str(), name);
+                let encoded = serde_json::to_vec(&request).unwrap();
+                proptest::prop_assert_eq!(serde_json::from_slice::<RoutedDispatchRequest>(&encoded).unwrap(),request);
+            }
+        }
+
+        #[test]
         fn local_dispatch_keys_round_trip_exactly_or_fail(
             text in proptest::prop_oneof![".{0,70}", "[0-9a-f]{32}", "[0-9A-Fa-f]{30,34}"],
             raw in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..512)
@@ -1386,11 +1413,14 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn local_dispatch_receipts_never_repeat_a_rex_launch() {
         use serde_json::json;
-        for (lose_ack, list_error) in [
-            (false, None),
-            (true, None),
-            (false, Some("no Rex server is running")),
-            (false, Some("Rex did not answer in time")),
+        for (lose_ack, list_error, provider) in [
+            (false, None, Some("antigravity")),
+            (true, None, Some("codex")),
+            (false, None, Some("claude")),
+            (false, None, None),
+            (true, None, None),
+            (false, Some("no Rex server is running"), None),
+            (false, Some("Rex did not answer in time"), None),
         ] {
             let dir = tempfile::tempdir().unwrap();
             let (listing, listings) = channel();
@@ -1410,12 +1440,49 @@ mod tests {
                 list_error,
             }));
             let app = router_with_auth(state.clone(), Some("fixture".into()));
-            let body = json!({
+            let mut body = json!({
                 "prompt":"a private test prompt",
                 "host_id":state.host_id(),
                 "route":{"choice":"auto","ultra":false},
                 "receipt":{"id":"0123456789abcdef0123456789abcdef","action":"start"}
             });
+            if let Some(provider) = provider {
+                body["provider"] = json!(provider);
+                let mut unkeyed = body.clone();
+                unkeyed.as_object_mut().unwrap().remove("receipt");
+                assert_eq!(send_routed(app.clone(), &unkeyed, "fixture").await.0, 422);
+                let positional = json!([
+                    body["prompt"],
+                    null,
+                    null,
+                    body["host_id"],
+                    body["route"],
+                    body["receipt"],
+                    provider
+                ]);
+                assert_eq!(
+                    send_routed(app.clone(), &positional, "fixture").await.0,
+                    422
+                );
+                for (field, value) in [
+                    ("provider", json!(null)),
+                    ("provider", json!({"codex":null})),
+                    ("receipt", json!([body["receipt"]["id"], "start"])),
+                    (
+                        "receipt",
+                        json!({"id":body["receipt"]["id"],"action":{"start":null}}),
+                    ),
+                    ("route", json!(["auto", false])),
+                    ("route", json!({"choice":{"auto":null},"ultra":false})),
+                    ("provider", json!("other")),
+                    ("route", json!({"choice":"astra","ultra":false})),
+                    ("route", json!({"choice":"auto","ultra":true})),
+                ] {
+                    let mut bad = body.clone();
+                    bad[field] = value;
+                    assert_eq!(send_routed(app.clone(), &bad, "fixture").await.0, 422);
+                }
+            }
             let mut check = body.clone();
             check["receipt"]["action"] = json!("check");
             assert_eq!(send_routed(app.clone(), &body, "wrong").await.0, 401);
@@ -1475,6 +1542,22 @@ mod tests {
                 send_routed(app.clone(), &body, "fixture"),
             );
             let id = openings.try_recv().expect("Rex opened one pane");
+            if let Some(provider) = provider {
+                let tasks = state.list_tasks();
+                assert_eq!(tasks.len(), 1);
+                assert_eq!(tasks[0].provider.as_str(), provider);
+                assert_eq!(tasks[0].facets["vapor.initial_provider"], true);
+            }
+            // spec[ref writing.send.once-per-request]
+            for original in [&body, &check] {
+                let mut different = original.clone();
+                if provider.is_some() {
+                    different.as_object_mut().unwrap().remove("provider");
+                } else {
+                    different["provider"] = json!("codex");
+                }
+                assert_eq!(send_routed(app.clone(), &different, "fixture").await.0, 422);
+            }
             for (request, reply) in [
                 (&body, first),
                 (&body, second),

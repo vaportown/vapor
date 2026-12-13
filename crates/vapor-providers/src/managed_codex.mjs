@@ -714,6 +714,15 @@ function clientArgs(input) {
       argv.push(...input.slice(i));
       break;
     }
+    if (flag === "--approve-for-me" || flag === "--not-so-yolo") {
+      // Some managed clients predate this spelling. Pass the same bounded
+      // policy as Vapor's automatic mode, never a bypass flag.
+      if (reviewer || workspace || onRequest || conflictingPolicy) denied("unavailable");
+      reviewer = workspace = onRequest = true;
+      argv.push("--sandbox", "workspace-write", "--ask-for-approval", "on-request",
+        "-c", 'approvals_reviewer="auto_review"');
+      continue;
+    }
     if (switches.includes(flag)) {
       if (flag !== "--no-alt-screen" && flag !== "--search") conflictingPolicy = true;
       argv.push(flag);
@@ -735,17 +744,18 @@ function clientArgs(input) {
       if (typeof value !== "string" || !value || value.startsWith("-"))
         denied("unavailable");
       if (flag === "-c" || flag === "--config") {
-        if (value === 'approvals_reviewer="auto_review"' || value === "approvals_reviewer=auto_review")
+        if (value === 'approvals_reviewer="auto_review"' || value === "approvals_reviewer=auto_review") {
+          if (reviewer) denied("unavailable");
           reviewer = true;
-        else if (!/^(model_reasoning_effort|model_verbosity)=[a-zA-Z0-9"_-]+$/.test(value))
+        } else if (!/^(model_reasoning_effort|model_verbosity)=[a-zA-Z0-9"_-]+$/.test(value))
           denied("unavailable");
       }
       if (flag === "--sandbox" || flag === "-s") {
-        if (value === "workspace-write") workspace = true;
+        if (!workspace && value === "workspace-write") workspace = true;
         else conflictingPolicy = true;
       }
       if (flag === "--ask-for-approval" || flag === "-a") {
-        if (value === "on-request") onRequest = true;
+        if (!onRequest && value === "on-request") onRequest = true;
         else conflictingPolicy = true;
       }
       if (flag === "--model" || flag === "-m") model = value;
