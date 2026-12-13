@@ -530,6 +530,16 @@ impl Approver {
         }
     }
 
+    /// The person can move the pointer between display and the first
+    /// observation. Neither the decision nor a late verdict owns that choice.
+    pub(crate) fn keep_selection(&mut self, now: Instant, step: &mut ApproverStep) {
+        step.keys = None;
+        step.judge = None;
+        if let Some(pending) = self.current.as_mut() {
+            pending.person_took_over(now);
+        }
+    }
+
     /// Settles the request on screen when the client exits. It is settled as its leaving
     /// the screen would settle it only when `last` shows the client moved on: another
     /// request, or the client's prompt. So it is approved only if Vapor's Enter was
@@ -607,14 +617,7 @@ impl Approver {
                 .and_then(|ago| now.checked_sub(ago))
                 .is_some_and(|at| at >= pending.first_seen)
         {
-            pending.record.rationale = Some(
-                match pending.phase {
-                    Phase::Judging => "You took over while Vapor was reviewing the request.",
-                    _ => "You took over before Vapor submitted the approved choice.",
-                }
-                .into(),
-            );
-            pending.phase = Phase::PersonTook(now);
+            pending.person_took_over(now);
         }
 
         // The request on screen is no longer the one being handled: settle the old one.
@@ -933,6 +936,19 @@ impl Approver {
             },
             judge,
         )
+    }
+}
+
+impl Pending {
+    fn person_took_over(&mut self, now: Instant) {
+        let why = match self.phase {
+            Phase::Judging => "You took over while Vapor was reviewing the request.",
+            Phase::Approving => "You took over before Vapor submitted the approved choice.",
+            _ => return,
+        };
+        self.enter_handed = None;
+        self.record.rationale = Some(why.into());
+        self.phase = Phase::PersonTook(now);
     }
 }
 
@@ -1511,6 +1527,37 @@ mod tests {
         assert_eq!(rig.at(500, Some(&moved), None).keys, None);
         assert_eq!(rig.at(510, Some(&moved), None).keys, None);
         assert_eq!(rig.at(515, Some(&moved), None).keys, Some(&b"\r"[..]));
+    }
+
+    #[test]
+    fn menu_input_before_the_first_observation_keeps_the_selected_choice() {
+        // spec[verify approval-request.reread]
+        for selected in [0, 1] {
+            let mut rig = Rig::new(ApprovalMode::Auto);
+            let r = request("cargo test", 0);
+            let mut first = rig.unwritten_at(50, Some(&r), Some(5));
+            let id = first.judge.as_ref().unwrap().0.clone();
+            rig.approver
+                .keep_selection(rig.start + Duration::from_millis(50), &mut first);
+            assert!(first.keys.is_none() && first.judge.is_none());
+            rig.approver.judged(
+                &id,
+                Ok((
+                    Verdict::Approve {
+                        rationale: "fixture".into(),
+                    },
+                    judge(),
+                )),
+                1001,
+            );
+            let moved = request("cargo test", selected);
+            for tick in [200, 800, 1_600] {
+                let step = rig.at(tick, Some(&moved), Some(tick - 45));
+                assert!(step.judge.is_none() && step.keys.is_none());
+            }
+            let done = rig.at(1_700, None, Some(1_655));
+            assert_eq!(done.records[0].state, ApprovalState::Answered);
+        }
     }
 
     #[test]

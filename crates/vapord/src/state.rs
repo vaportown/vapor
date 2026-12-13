@@ -120,7 +120,6 @@ pub(crate) const PROBE_REPLY_WAIT: Duration = Duration::from_secs(30);
 const MAX_LISTED_PROJECTS: usize = 25;
 #[cfg(test)]
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
-static TASK_ID_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 /// Runtime summary returned by `GET /v1/routing`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2736,10 +2735,7 @@ impl DaemonState {
         let task_id = match (mission, keyed) {
             (Some((run, _, _)), _) => run.id.clone(),
             (None, Some(keyed)) => keyed.id.clone(),
-            (None, None) => {
-                let seq = TASK_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
-                format!("task-{now}-{seq}")
-            }
+            (None, None) => self.new_session_record_id("task", now)?,
         };
         let mut facets = keyed.map(|k| k.facets.clone()).unwrap_or_default();
         if mission.is_none() && keyed.is_none() && forum.is_none() {
@@ -3064,6 +3060,20 @@ impl DaemonState {
         self.inner.tasks.read().ok().and_then(|store| store.get(id))
     }
 
+    fn new_session_record_id(&self, base: &str, now: u64) -> Result<String, DispatchError> {
+        // The first dispatch on two hosts or across a restart can share a
+        // second. Keep the decimal wire shape without a process-local counter.
+        let mut bytes = [0; 8];
+        vapor_os::secrets::fill_random(&mut bytes)
+            .map_err(|error| DispatchError::Failed(error.to_string()))?;
+        let tasks = self
+            .inner
+            .tasks
+            .read()
+            .map_err(|_| DispatchError::Failed("task store lock poisoned".into()))?;
+        Ok(tasks.available_id(&format!("{base}-{now}"), u64::from_le_bytes(bytes)))
+    }
+
     /// Records an ordinary local dispatch whose wrapper exited before attaching.
     pub async fn task_launch_failed(&self, id: String) -> io::Result<()> {
         let state = self.clone();
@@ -3098,8 +3108,20 @@ impl DaemonState {
                     .map(str::to_owned);
                 // A failed adoption may have taken its staged copy back. A retry
                 // must discover the native source again instead of this record.
+                // A rejected launch never took over the original session.
+                // Leave one retry target, even after a host restart.
+                let parent = resume["from"].as_str().filter(|from| {
+                    task.resumes_native_conversation()
+                        && !task.has_launch_evidence()
+                        && tasks.get(from).is_some_and(|lost| {
+                            lost.resumable_conversation().is_some()
+                                && lost.resumable_conversation() == resume["id"].as_str()
+                        })
+                });
                 let retry = if let Some(native) = native {
                     native
+                } else if let Some(parent) = parent {
+                    parent.to_owned()
                 } else {
                     task.facets.insert(
                         vapor_proto::LOST_FACET.to_owned(),
@@ -3300,6 +3322,10 @@ impl DaemonState {
     /// An `id` that names no session but is a Claude conversation id opens that
     /// conversation instead ([`Self::resume_conversation`]).
     pub async fn resume_task(&self, id: &str) -> Result<Option<TaskRecord>, DispatchError> {
+        // Both the conversation ID and a lost session ID can name one launch.
+        // Keep the lookup, any transcript staging, Rex call, and settlement
+        // together so another caller cannot retire a launch in progress.
+        let _resume = self.inner.runtime.conversation_resume_lock.lock().await;
         match self.get_task(id) {
             Some(lost) => self.resume_lost(lost).await.map(Some),
             None if vapor_proto::is_conversation_id(id) => self.resume_conversation(id).await,
@@ -3307,20 +3333,44 @@ impl DaemonState {
         }
     }
 
-    async fn resume_lost(&self, lost: TaskRecord) -> Result<TaskRecord, DispatchError> {
+    async fn resume_lost(&self, mut lost: TaskRecord) -> Result<TaskRecord, DispatchError> {
         if lost.host_id.as_ref().is_some_and(|h| h != self.host_id()) {
             return Err(DispatchError::BadRequest(
                 "resume this session on its owning host".into(),
             ));
         }
-        let base = lost.id.split("-resume-").next().unwrap_or(&lost.id);
-        let new_id = format!("{base}-resume-{}", lost.updated_at_secs);
-        if let Some(resumed) = self.get_task(&new_id) {
-            return self.settle_resumed(&lost, resumed).await;
-        }
-        // Settling the lost record moves its last change, so a request after that second
-        // derives another id from it: find the session by the record it resumes.
-        if let Some(resumed) = self.session_resumed_from(&lost.id) {
+        // Follow replacements that never reached Claude. A pane can exit
+        // between Rex acknowledging it and the wrapper registering.
+        let mut replacements = self.resume_successors();
+        let first = lost.id.clone();
+        while let Some(resumed) = replacements.remove(&lost.id) {
+            if resumed.id == first {
+                return Err(DispatchError::Failed(
+                    "The saved session links form a cycle.".into(),
+                ));
+            }
+            // Only a wrapper which registers first can be fenced out after
+            // Rex reports a missing pane. An older attempt may yet attach.
+            if resumed.resumes_native_conversation() && resumed.session_id.is_none() {
+                if resumed.state == TaskState::Launching {
+                    if let Some(found) = self.reconcile_native_resume(&resumed).await? {
+                        return self.settle_resumed(&lost, found).await;
+                    }
+                    if let Some(failed) = self
+                        .get_task(&resumed.id)
+                        .filter(|t| t.resumable_conversation().is_some())
+                    {
+                        lost = failed;
+                    }
+                    break;
+                }
+                if resumed.resumable_conversation().is_some()
+                    || replacements.contains_key(&resumed.id)
+                {
+                    lost = resumed;
+                    continue;
+                }
+            }
             return self.settle_resumed(&lost, resumed).await;
         }
         let (Some(conversation), Some(account)) =
@@ -3334,11 +3384,20 @@ impl DaemonState {
                     .into(),
             ));
         };
+        let base = lost.id.split("-resume-").next().unwrap_or(&lost.id);
+        // A failed resume can have the same timestamp as its parent.
+        let new_id = self
+            .inner
+            .tasks
+            .read()
+            .map_err(|_| DispatchError::Failed("task store lock poisoned".into()))?
+            .available_id(&format!("{base}-resume"), lost.updated_at_secs);
         let native = serde_json::json!({
             "provider": ProviderKind::Claude, "id": conversation, "account_id": account,
         });
         let resume = serde_json::json!({
             "from": lost.id, "id": conversation, "account_id": account,
+            "register_before_start": true,
         });
         let record: RecordKeyed = {
             let (state, cwd) = (self.clone(), lost.cwd.clone());
@@ -3353,10 +3412,7 @@ impl DaemonState {
                     ));
                 }
                 let db = state.vapor_store().map_err(|e| e.to_string())?;
-                if db.get_task(&task.id)?.is_some() {
-                    return Ok(false);
-                }
-                db.upsert_task(task)?;
+                db.create_local_session_task(&state.host_id().0, task)?;
                 Ok(true)
             })
         };
@@ -3381,11 +3437,25 @@ impl DaemonState {
         };
         let resumed = match self.dispatch_keyed(request, None, Some(&keyed)).await {
             Ok(response) => response.task,
-            // Another request opened it first.
-            Err(err) => match self.get_task(&new_id) {
-                Some(resumed) if resumed.facets.contains_key(vapor_proto::RESUME_FACET) => resumed,
-                _ => return Err(err),
-            },
+            Err(err) => {
+                let Some(attempt) = self
+                    .get_task(&new_id)
+                    .filter(|t| self.resumes_record(t, &lost.id))
+                else {
+                    return Err(err);
+                };
+                // The wrapper can register before Rex loses the reply.
+                if !attempt.has_launch_evidence() {
+                    if matches!(&err, DispatchError::Failed(reason) if !crate::rex_client::rex_no_answer_error(reason))
+                    {
+                        self.task_launch_failed(new_id)
+                            .await
+                            .map_err(|e| DispatchError::Failed(e.to_string()))?;
+                    }
+                    return Err(err);
+                }
+                attempt
+            }
         };
         self.settle_resumed(&lost, resumed).await
     }
@@ -3482,12 +3552,21 @@ impl DaemonState {
     /// session, and one running it already is the answer, so asking again, or twice at
     /// once, opens one session.
     async fn resume_conversation(&self, id: &str) -> Result<Option<TaskRecord>, DispatchError> {
-        // Staging a transcript can change which copy discovery sees as newest. Keep
-        // the lookup, staging, and dispatch under one guard so a second request
-        // finds the session the first opened instead of adopting the staged copy.
-        let _resume = self.inner.runtime.conversation_resume_lock.lock().await;
         let tasks = self.list_tasks();
         if let Some(open) = tasks.iter().find(|t| runs_conversation(t, id)) {
+            if let Some(lost) = open
+                .facets
+                .get(vapor_proto::RESUME_FACET)
+                .and_then(|r| r["from"].as_str())
+                .and_then(|from| self.get_task(from))
+                .filter(|lost| {
+                    self.resumes_record(open, &lost.id)
+                        && (lost.resumable_conversation() == Some(id)
+                            || lost.state == TaskState::Exited)
+                })
+            {
+                return self.resume_lost(lost).await.map(Some);
+            }
             if open.state == TaskState::Launching && open.session_id.is_none() {
                 if open.resumes_native_conversation() {
                     if let Some(reconciled) = self.reconcile_native_resume(open).await? {
@@ -3537,8 +3616,7 @@ impl DaemonState {
             .get_task(&new_id)
             .is_some_and(|t| !runs_conversation(&t, id))
         {
-            let suffix = TASK_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
-            new_id = format!("{new_id}-{now}-{suffix}");
+            new_id = self.new_session_record_id(&new_id, now)?;
         }
         let native = serde_json::json!({
             "provider": ProviderKind::Claude, "id": id, "account_id": found.account.0,
@@ -3619,15 +3697,32 @@ impl DaemonState {
         adopted
     }
 
-    /// The session opened to resume the conversation of the record `lost_id`, if any.
-    fn session_resumed_from(&self, lost_id: &str) -> Option<TaskRecord> {
-        self.list_tasks().into_iter().find(|task| {
-            task.facets
+    /// Index the newest local successor once, even when several wrappers failed.
+    fn resume_successors(&self) -> HashMap<String, TaskRecord> {
+        let mut successors = HashMap::new();
+        for task in self.list_tasks() {
+            if let Some(from) = task
+                .facets
+                .get(vapor_proto::RESUME_FACET)
+                .and_then(|f| f["from"].as_str())
+                && self.resumes_record(&task, from)
+                && (task.state != TaskState::Failed || task.has_launch_evidence())
+            {
+                successors.entry(from.to_owned()).or_insert(task);
+            }
+        }
+        successors
+    }
+
+    fn resumes_record(&self, task: &TaskRecord, lost_id: &str) -> bool {
+        task.id != lost_id
+            && task.host_id.as_ref() == Some(self.host_id())
+            && task
+                .facets
                 .get(vapor_proto::RESUME_FACET)
                 .and_then(|resume| resume.get("from"))
                 .and_then(|from| from.as_str())
                 == Some(lost_id)
-        })
     }
 
     /// Lists `lost` as taken over by `resumed`, and returns `resumed`.
@@ -3636,6 +3731,11 @@ impl DaemonState {
         lost: &TaskRecord,
         resumed: TaskRecord,
     ) -> Result<TaskRecord, DispatchError> {
+        if !resumed.has_launch_evidence() || !self.resumes_record(&resumed, &lost.id) {
+            return Err(DispatchError::Failed(
+                "Rex did not confirm a resumed session".into(),
+            ));
+        }
         let note = format!("Resumed as {}", resumed.id);
         let closed = self
             .inner
@@ -6093,6 +6193,50 @@ mod tests {
             .unwrap()
             .id;
         (state, record)
+    }
+
+    #[tokio::test]
+    async fn a_resume_cannot_be_its_own_successor_or_claim_an_unrelated_session() {
+        // spec[ref writing.send.once-per-request]
+        for occupied in ["self", "unrelated", "another-host"] {
+            let (state, base) = adopted("collision").await;
+            let mut lost = state.get_task(&base).unwrap();
+            lost.state = TaskState::Failed;
+            lost.updated_at_secs = 100;
+            let mut other = lost.clone();
+            other.id = format!("{base}-resume-100");
+            match occupied {
+                "self" => lost.id.clone_from(&other.id),
+                "unrelated" => {
+                    other.facets.insert(
+                        vapor_proto::RESUME_FACET.to_owned(),
+                        serde_json::json!({"from":"elsewhere"}),
+                    );
+                }
+                _ => {
+                    other.host_id = Some(HostId("another-host".into()));
+                    other.facets.insert(
+                        vapor_proto::RESUME_FACET.to_owned(),
+                        serde_json::json!({"from":base}),
+                    );
+                }
+            }
+            {
+                let mut store = state.inner.tasks.write().unwrap();
+                store.upsert(other);
+                store.upsert(lost.clone());
+            }
+            // There is no saved conversation to launch. An ID collision alone
+            // cannot authorize closing this record as successfully resumed.
+            assert!(
+                matches!(
+                    state.resume_task(&lost.id).await,
+                    Err(DispatchError::BadRequest(_))
+                ),
+                "{occupied}"
+            );
+            assert_eq!(state.get_task(&lost.id), Some(lost));
+        }
     }
 
     #[tokio::test]

@@ -52,6 +52,7 @@ For longer-lived internal or external upstream change requests across GitHub/GHE
 - A shell tool may stop a long wait. Add `--key <key>` so asking again finds the open question, or `--no-wait` to return at once.
 - `vapor report "<title>" --body "<text>"` leaves a report the person reads later. It never interrupts. Add `--problem` when something went wrong.
 - `vapor notification ls` lists what needs the person on this host. The local person’s app uses `vapor notification form list|show|answer` to review and answer an offered request. A wrapped session can ask the person and wait for their reply.
+- The person can share one offered form with a paired device. `vapor notification paired prepare --stdin` shows the recipient and form. Only the person can use `vapor notification paired approve --stdin` to grant access, `vapor notification paired grants --stdin` to find grant IDs on this host, or `vapor notification paired revoke --stdin` to withdraw access.
 
 ## Resume a Claude conversation
 
@@ -108,6 +109,8 @@ A repository that uses vapor-spec has a `.spec/lock.json` file that pins a vapor
 Vapor treats the person's sessions, standing Missions, and Forum threads as one shared body of knowledge and work called the Field (`FIELD.md` in `vaportown/vapor-spec`). The public manifesto and computing lineage, synthesized by standing Missions from founder prompts and repository specifications, live at `https://vapor.town/vision` (`https://vapor.town/vision.md` and `https://vapor.town/vision.json`).
 
 Use `vapor field memory read --stdin` to retrieve an admitted observation or claim. Use `vapor field memory write --stdin` to record an observation or a claim with its supporting or challenging revisions. A Mission pass uses its current project grant. The local person manages that grant with `vapor field memory grant --stdin` and `vapor field memory revoke --stdin`.
+
+The local person can review a Fuel point with `vapor field fuel-marks prepare --stdin`, then confirm it with `vapor field fuel-marks save --stdin`. The same command accepts `status`, `search`, and `forget` for saved points. Saving a point in Field grants no permission to send it to a model.
 
 ## Turn things off
 

@@ -247,6 +247,81 @@ pub fn shows_draft_lines(provider: ProviderKind, lines: &[String]) -> bool {
     }
 }
 
+/// How much of the prompt is visible in the focused editor.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PromptEcho {
+    /// The entire draft matches, including all continuation lines.
+    Complete,
+    /// The visible prefix reaches the editor's right edge. The rest is unconfirmed.
+    AtEdge,
+}
+
+/// Read the draft from the client's own editor bounds. A continuation row can
+/// start with a prompt mark, and a paragraph break need not end the draft.
+#[must_use]
+pub fn prompt_echo(provider: ProviderKind, screen: &VtScreen, prompt: &str) -> Option<PromptEcho> {
+    if !settled(screen) {
+        return None;
+    }
+    let lines = screen.visible_lines();
+    let main;
+    let (rows, width, marks): (&[String], usize, &[char]) = match provider {
+        ProviderKind::Codex => {
+            main = codex_screen::draft_for_enter(lines, screen.cols())?;
+            (&main.0, main.1, &['›', '»'])
+        }
+        ProviderKind::ClaudeCode => {
+            if !shows_draft_lines(provider, &lines) {
+                return None;
+            }
+            let (top, bottom, _) = claude_screen::composer_bounds(&lines)?;
+            (
+                &lines[top + 1..bottom],
+                lines[bottom].trim_end().chars().count(),
+                &['❯', '>'],
+            )
+        }
+        ProviderKind::Antigravity => {
+            let (antigravity_screen::Composer::Draft, rows, width) =
+                antigravity_screen::composer_rows(&lines)?
+            else {
+                return None;
+            };
+            (rows, width, &['>'])
+        }
+    };
+    let (line, rest) = rows.split_first()?;
+    let first = line.trim_start().strip_prefix(marks)?;
+    let mut remaining = prompt;
+    let mut visible = 0;
+    // A wrapped row can break a word. Within a row, spaces separate words
+    // even when the client changes indentation or expands tabs.
+    for row in std::iter::once(first).chain(rest.iter().map(String::as_str)) {
+        for (index, word) in row.split_whitespace().enumerate() {
+            if index > 0 && !remaining.starts_with(char::is_whitespace) {
+                return None;
+            }
+            remaining = remaining.trim_start().strip_prefix(word)?;
+            visible += word.chars().count();
+        }
+    }
+    if visible == 0 {
+        return None;
+    }
+    if remaining.trim_start().is_empty() {
+        return Some(PromptEcho::Complete);
+    }
+    // An arbitrary prefix can be a different message, even when long. For
+    // clients that clip a paste, the last draft row must run to the edge.
+    let used: usize = rows
+        .last()?
+        .trim_end()
+        .chars()
+        .map(crate::rows::display_width)
+        .sum();
+    (visible >= 24 && used >= width.min(screen.cols())).then_some(PromptEcho::AtEdge)
+}
+
 /// Whether `screen` shows rows its client finished drawing for the current width. Inside a
 /// synchronized update or an escape sequence the screen is a mix of two frames, and after a
 /// change of width its rows are cut or padded, not redrawn. A reading of either could take

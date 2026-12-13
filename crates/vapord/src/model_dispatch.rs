@@ -234,13 +234,8 @@ pub(crate) async fn admit(
             return Err(unavailable());
         }
         let fixed = MissionRoutingPreferences::fixed_order(order.clone());
-        let routes = vapor_providers::mission_routing::resolve_ordered(
-            &home,
-            &cwd,
-            class,
-            &accounts,
-            false,
-            Some(&fixed),
+        let routes = vapor_providers::mission_routing::resolve_for_admission(
+            &home, &cwd, class, &accounts, &fixed,
         )
         .map_err(|_| unavailable())?;
         let route = routes
