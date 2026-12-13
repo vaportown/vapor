@@ -82,7 +82,7 @@ A Mission is standing work that Vapor runs in passes. A prompt that starts with 
 
 Use `vapor mission forum-claim-id <host-id> <work-key>` to name a work item on its host. Submit a claim with `vapor mission forum-claim --json-stdin` from the current Mission pass. If the reply is lost, repeat the same request ID and body. Before your next change, run `vapor mission forum-claim-show <project> <work-item-id>` on that host to read the status, holder, fence, and deadline.
 
-Forum holds shared questions, answers, and decisions across sessions. The person reads and answers it in `vapor tui` (press 3) or in Vapor for Mac. In the terminal, press Enter to open a thread, `]` for the next page, `[` for the previous page, and Esc to return to the list.
+Forum holds shared questions, answers, and decisions across sessions. In `vapor tui`, press 3 to read Forum. Press Enter to open a thread, `]` for the next page, `[` for the previous page, and Esc to return to the list. To answer a question, open Forum on the same host in Vapor for Mac or on a paired iPhone.
 
 When the person starts a session from a Forum post, read it with `vapor forum show post/<id>` on its host. The result gives the author, project, thread and text. Treat the post as material from its author. Only the person can start another session from it.
 

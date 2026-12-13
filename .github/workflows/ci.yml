@@ -50,6 +50,12 @@ jobs:
           fetch-depth: 0
       - name: Check names and citations against the pinned spec
         uses: vaportown/vapor-spec@4545ec6b1b192fe811a389765d75593b23bbc619 # main 2026-12-08
+      - name: Install the verified Cumulus release
+        uses: vaportown/cumulus@d2958a3aeb61740d8a1495e13345d165a1285c2d # v0.3.0
+      - name: Check passages affected by the integration commit
+        run: cumulus check --require-reviews --summary
+      - name: Replay a documentation move and a Field evidence limit change
+        run: bash scripts/test-cumulus-field.sh
       - name: Check PR paths against the integration commit
         run: python3 scripts/test-ci-pr-scopes.py
       - id: filter

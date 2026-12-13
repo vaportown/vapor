@@ -68,3 +68,20 @@ From the local person's shell, supply the real active pass ID to `vapor field me
 The pass uses the same CLI and supplies the exact purpose in its read. A wrapped pass receives only the operations covered by its current launch and Field grants. The person can revoke the Field grant with `vapor field memory revoke --stdin` and an object containing `project` and `run_id`. Completing a pass, changing its admission or retiring its Mission withdraws the grant and advances the host witness. Once revoked, the grant stays revoked across retries and restarts. Restoring a primary database without the matching independent host witness quarantines its prior Field history until the person supplies fresh material.
 
 Each claim accepts up to eight supporting or challenging observations. Source traversal is bounded by depth and total visits. Full-text retrieval, sampled agent grading and cross-device presentation have separate delivery criteria. [Retrieval feedback](field-retrieval-grades.md)
+
+## Find the passage behind a claim
+
+When a repository uses [Cumulus](https://github.com/vaportown/cumulus), an agent can retrieve the text that describes a limit before testing it. From the Vapor repository, inspect the evidence limit in this guide.
+
+```sh
+cumulus chunks field.evidence --jsonl
+cumulus explain field.evidence
+```
+
+The first command returns the paragraph, document path, one-based line range, and review status. The second names the assertion and how to verify it. Open the validator in `crates/vapor-store/src/field_memory.rs` and compare the accepted observation counts with the paragraph.
+
+For a local retrieval index, keep the repository, revision, and locations with each content key. Reuse the text embedding when the key stays the same. Refresh locations and review state on each scan. A source edit can change the claim fingerprint while the words stay the same. A review can expire without a file change.
+
+Run `bash scripts/test-cumulus-field.sh` to replay three edits in a temporary copy. Moving the paragraph updates its citation. Qualifying the sentence changes its embedding key and reopens the review. Raising the limit in the validator invalidates the evidence while preserving the key. The neighboring grant claim stays valid throughout.
+
+Cumulus IDs identify documentation claims. Field references identify attributed records. Reading a chunk grants no access to protected observations and creates no new witness. If you record an observation, describe what you verified and use the applicable Field grant. Keep private results in Field.
