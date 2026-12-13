@@ -260,10 +260,14 @@ impl SurfaceSession {
         if status != 0 {
             return denied_reply(status);
         }
+        let dispatch = method == "POST" && path.split('?').next() == Some("/v1/dispatch");
         tokio::select! {
             biased;
             _ = stop.changed() => Err(invalid("session stopped")),
             changed = authorization.changed() => match changed {
+                // A denial from the monitor ends access, but the host may have
+                // accepted this launch. Only its own reply can confirm a refusal.
+                Ok(()) if dispatch => Err(transport_failure("HTTP response interrupted")),
                 Ok(()) => denied_reply(*authorization.borrow()),
                 Err(_) => Err(invalid("session ended")),
             },

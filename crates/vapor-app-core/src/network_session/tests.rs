@@ -66,12 +66,16 @@ fn app() -> Router {
         .route("/v1/echo", post(|data: String| async { data }))
 }
 async fn listener() -> (String, OwnedTask<()>) {
+    serve(app()).await
+}
+
+async fn serve(router: Router) -> (String, OwnedTask<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
     (
         origin,
         OwnedTask(tokio::spawn(async move {
-            axum::serve(listener, app()).await.unwrap();
+            axum::serve(listener, router).await.unwrap();
         })),
     )
 }
@@ -279,6 +283,66 @@ async fn revocation_ends_delivery_and_session_requests_remain_denied() {
         .await
         .unwrap();
     assert_eq!(reply.status, 401);
+}
+
+// spec[verify ui.action.check-before-repeat]
+#[tokio::test]
+async fn losing_relay_access_after_dispatch_does_not_refuse_an_accepted_launch() {
+    for (status, path) in [
+        (StatusCode::UNAUTHORIZED, "/v1/dispatch"),
+        (StatusCode::PAYMENT_REQUIRED, "/v1/dispatch?host_id=mac"),
+        (StatusCode::FORBIDDEN, "/v1/dispatch"),
+    ] {
+        let accepted = Arc::new(tokio::sync::Notify::new());
+        let started = accepted.clone();
+        let router = Router::new()
+            .route(
+                "/api/relay/v1/tasks",
+                get(move || async move {
+                    started.notified().await;
+                    status
+                }),
+            )
+            .route(
+                "/api/relay/v1/dispatch",
+                post(move |body: axum::body::Bytes| async move {
+                    match body.as_ref() {
+                        b"refuse" => return status,
+                        b"launch" => {}
+                        _ => return StatusCode::INTERNAL_SERVER_ERROR,
+                    }
+                    // The host has read the launch. Lose access before the reply.
+                    accepted.notify_one();
+                    std::future::pending().await
+                }),
+            );
+        let (origin, _server) = serve(router).await;
+        let session = SurfaceSession::open(origin, true, Some("fixture".into())).unwrap();
+        let dispatch = |body: &[u8]| session.request("POST".into(), path.into(), body.to_vec(), 64);
+        // A refusal from the launch endpoint belongs to that request.
+        assert_eq!(dispatch(b"refuse").await.unwrap().status, status.as_u16());
+        let drain = async {
+            while let Some(frame) = session.next_message().await {
+                let event: Value = serde_json::from_str(&frame).unwrap();
+                if event["kind"] == "http" && event["resource"] == "tasks" {
+                    return event["status"].as_u64();
+                }
+            }
+            None
+        };
+        let (outcome, notice) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(dispatch(b"launch"), drain)
+        })
+        .await
+        .expect("relay did not interrupt the launch");
+        assert_eq!(notice, Some(u64::from(status.as_u16())));
+        assert!(session.next_message().await.is_none());
+        assert_eq!(dispatch(b"later").await.unwrap().status, status.as_u16());
+        assert!(matches!(
+            outcome,
+            Err(SurfaceError::Invalid { message }) if message == "HTTP response interrupted"
+        ));
+    }
 }
 
 #[tokio::test]
