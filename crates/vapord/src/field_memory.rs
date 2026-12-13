@@ -14,10 +14,14 @@ use axum::{
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::value::RawValue;
 use vapor_proto::field_evidence::MemoryAction;
+use vapor_proto::field_feedback::{Answer, Enrollment, Project};
 use vapor_proto::field_memory::MemoryGrant;
 
 pub(crate) fn person_routes() -> Router<DaemonState> {
     Router::new()
+        .route("/v1/field/feedback/enroll", post(person))
+        .route("/v1/field/feedback/coverage", post(person))
+        .route("/v1/field/feedback/export", post(person))
         .route("/v1/field/memory/grant", post(person))
         .route("/v1/field/memory/revoke", post(person))
         .route("/v1/field/memory/read", post(person))
@@ -27,6 +31,8 @@ pub(crate) fn person_routes() -> Router<DaemonState> {
 
 pub(crate) fn pass_routes() -> Router<DaemonState> {
     Router::new()
+        .route("/v1/missions/passes/{id}/field/offer", post(pass))
+        .route("/v1/missions/passes/{id}/field/grade", post(pass))
         .route("/v1/missions/passes/{id}/field/read", post(pass))
         .route("/v1/missions/passes/{id}/field/search", post(pass))
         .route("/v1/missions/passes/{id}/field/write", post(pass))
@@ -63,6 +69,11 @@ enum Operation {
 
 // Every operation that can carry person or Mission text takes the current matcher.
 enum CheckedOperation {
+    Enroll(Enrollment),
+    Coverage(Project),
+    Export(Project),
+    Offer(Project),
+    Grade(Answer),
     Grant(MemoryGrant),
     Entry(MemoryAction),
 }
@@ -87,6 +98,9 @@ async fn person(
 ) -> Result<Response, StatusCode> {
     let Json(body) = body.map_err(|e| e.status())?;
     let op = match uri.path().rsplit('/').next().unwrap_or_default() {
+        "enroll" => Operation::Checked(CheckedOperation::Enroll(decode(&body)?)),
+        "coverage" => Operation::Checked(CheckedOperation::Coverage(decode(&body)?)),
+        "export" => Operation::Checked(CheckedOperation::Export(decode(&body)?)),
         "grant" => Operation::Checked(CheckedOperation::Grant(decode(&body)?)),
         "revoke" => Operation::Revoke(decode(&body)?),
         other => Operation::Checked(entry(other, &body)?),
@@ -101,10 +115,11 @@ async fn pass(
     body: Result<Json<PassRequest>, JsonRejection>,
 ) -> Result<Response, StatusCode> {
     let Json(body) = body.map_err(|e| e.status())?;
-    let op = entry(
-        uri.path().rsplit('/').next().unwrap_or_default(),
-        &body.request,
-    )?;
+    let op = match uri.path().rsplit('/').next().unwrap_or_default() {
+        "offer" => CheckedOperation::Offer(decode(&body.request)?),
+        "grade" => CheckedOperation::Grade(decode(&body.request)?),
+        other => entry(other, &body.request)?,
+    };
     execute(state, Some((run, body.capability)), Operation::Checked(op)).await
 }
 
@@ -124,11 +139,66 @@ async fn execute(
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         // Revocation must remain possible when the registered-value matcher is unavailable.
         match op {
+            Operation::Checked(CheckedOperation::Enroll(e))
+                if e.mode == vapor_proto::field_feedback::Mode::Off =>
+            {
+                db.enroll_field_feedback(host, &e, DaemonState::now_secs, &|_| Ok(true))
+                    .map(applied)
+            }
             Operation::Revoke(r) => db
                 .revoke_field_memory(host, &r.project, &r.run_id)
                 .map(applied),
             Operation::Checked(op) => state.with_forum_quote_check(|check| {
                 Ok(match op {
+                    CheckedOperation::Enroll(e) => {
+                        applied(db.enroll_field_feedback(host, &e, DaemonState::now_secs, check)?)
+                    }
+                    CheckedOperation::Coverage(p) => {
+                        match db.field_feedback_coverage(
+                            host,
+                            &p.project,
+                            DaemonState::now_secs,
+                            check,
+                        )? {
+                            Some(summary) => Json(summary).into_response(),
+                            None => StatusCode::NOT_FOUND.into_response(),
+                        }
+                    }
+                    CheckedOperation::Export(p) => {
+                        match db.field_feedback_cohort(
+                            host,
+                            &p.project,
+                            DaemonState::now_secs,
+                            check,
+                        )? {
+                            Some(cohort) => Json(cohort).into_response(),
+                            None => StatusCode::NOT_FOUND.into_response(),
+                        }
+                    }
+                    CheckedOperation::Offer(p) => {
+                        match db.field_feedback_after_use(
+                            host,
+                            actor.unwrap_or_default(),
+                            &p.project,
+                            None,
+                            DaemonState::now_secs,
+                            check,
+                        )? {
+                            Some(offer) => Json(offer).into_response(),
+                            None => StatusCode::NOT_FOUND.into_response(),
+                        }
+                    }
+                    CheckedOperation::Grade(a) => {
+                        let response = db.field_feedback_after_use(
+                            host,
+                            actor.unwrap_or_default(),
+                            &a.project,
+                            Some(&a),
+                            DaemonState::now_secs,
+                            check,
+                        )?;
+                        applied(response.is_some_and(|r| r.invitation.is_some()))
+                    }
                     CheckedOperation::Grant(g) => {
                         applied(db.grant_field_memory(host, &g, DaemonState::now_secs, check)?)
                     }
@@ -379,12 +449,96 @@ mod tests {
                 .2,
             current.2
         );
+        let feedback = json!({"project":"books"});
+        let coverage = "/v1/field/feedback/coverage";
+        let enrollment = "/v1/field/feedback/enroll";
+        let offer = format!("/v1/missions/passes/{run}/field/offer");
+        let grade = format!("/v1/missions/passes/{run}/field/grade");
+        let policy = json!({"project":"books","mode":"intensive","until":now+60});
+        assert_eq!(
+            post(&app, coverage, owner, &feedback.to_string()).await.2["eligible_passes"],
+            0
+        );
+        assert_eq!(
+            post(&relay, enrollment, owner, &policy.to_string()).await.0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            post(&app, enrollment, None, &policy.to_string()).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            post(&app, enrollment, owner, &policy.to_string()).await.0,
+            StatusCode::OK
+        );
+        q["lookup_id"] = json!("a".repeat(32));
+        for offset in [0, 2, 0] {
+            q["offset"] = json!(offset);
+            assert_eq!(
+                post(&app, &search_route, None, &wrap(&cap, &q)).await.0,
+                StatusCode::OK
+            );
+        }
+        assert_eq!(
+            post(&app, &offer, None, &wrap("wrong", &feedback)).await.0,
+            StatusCode::FORBIDDEN
+        );
+        let invited = post(&app, &offer, None, &wrap(&cap, &feedback)).await.2;
+        assert_eq!(invited["invitation"]["lookup_id"], q["lookup_id"]);
+        assert_eq!(invited["invitation"]["result_count"], 1);
+        assert_eq!(
+            post(&app, &offer, None, &wrap(&cap, &feedback)).await.2,
+            invited
+        );
+        let mut judgment = json!({"project":"books","receipt_id":invited["invitation"]["receipt_id"],"response":{"kind":"grade","usefulness":"helpful","rank":2,"evidence":"supported"}});
+        assert_eq!(
+            post(&app, &grade, None, &wrap(&cap, &judgment)).await.0,
+            StatusCode::NOT_FOUND
+        );
+        judgment["response"]["rank"] = json!(1);
+        for _ in 0..2 {
+            assert_eq!(
+                post(&app, &grade, None, &wrap(&cap, &judgment)).await.2,
+                json!({"applied":true})
+            );
+        }
+        let totals = post(&app, coverage, owner, &feedback.to_string()).await.2;
+        for key in [
+            "eligible_passes",
+            "eligible_lookups",
+            "sampled",
+            "answered",
+            "returned",
+        ] {
+            assert_eq!(totals[key], 1, "{key}");
+        }
+        assert_eq!(totals["cited"], Value::Null);
+        assert_eq!(totals["grade_microfuel"], Value::Null);
         let revoke = json!({"project":"books","run_id":run});
         assert_eq!(
             post(&app, "/v1/field/memory/revoke", owner, &revoke.to_string())
                 .await
                 .2,
             json!({"applied":true})
+        );
+        assert_eq!(
+            post(&app, &grade, None, &wrap(&cap, &judgment)).await.0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            post(
+                &app,
+                enrollment,
+                owner,
+                &json!({"project":"books","mode":"off"}).to_string()
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            post(&app, coverage, owner, &feedback.to_string()).await.2["eligible_lookups"],
+            0
         );
         let withdrawal = post(&app, &search_route, None, &wrap(&cap, &q)).await;
         assert_eq!(withdrawal.0, StatusCode::NOT_FOUND);

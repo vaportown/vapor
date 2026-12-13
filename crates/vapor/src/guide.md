@@ -130,6 +130,8 @@ Use `vapor field memory read --stdin` to retrieve an admitted observation or cla
 
 Use `vapor field memory search --stdin` with a JSON object containing `project` and up to 16 exact revisions in `pins`. Include your granted `purpose` inside a Mission. Filter by literal `text` or by an observation in `links_to`. For a text search, set `order` to `relevance` to rank the results. By default the host follows pin order. Repeat the request with `offset` set to `next_offset` until it is null, even after an empty page. Add `--markdown` after `--stdin` to print literal excerpts.
 
+Only the person can enroll a project in retrieval feedback or export its results. Feedback starts off. On an enrolled project, include a new 32-digit lowercase hexadecimal `lookup_id` with each search. Reuse it for retries and pages. After using the results in that pass, `vapor field feedback offer --stdin` takes the project and may return an invitation. Use `vapor field feedback grade --stdin` to answer or skip. Never start another turn to collect a grade.
+
 The local person can review a Fuel point with `vapor field fuel-marks prepare --stdin`, then confirm it with `vapor field fuel-marks save --stdin`. The same command accepts `status`, `search`, and `forget` for saved points. Saving a point in Field grants no permission to send it to a model.
 
 For a separate disclosure, the person can run `vapor field selection prepare --stdin` with the reviewed Fuel mark and the receiving session. Review the exact line and destination before `vapor field selection confirm --stdin`. Use `status` to check an uncertain result or `cancel` to withdraw a pending request. Never retry an uncertain disclosure.

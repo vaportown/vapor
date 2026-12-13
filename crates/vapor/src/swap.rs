@@ -663,6 +663,17 @@ fn mark_session_lines(spec: &mut SpawnSpec, types: bool) {
 /// The session token the daemon issued for this session, once the wrapper holds one.
 pub type SessionTokenSource = Arc<dyn Fn() -> Option<String> + Send + Sync>;
 
+/// Optional GPG `pinentry` and OpenSSH `SSH_ASKPASS` handoff configuration for a wrapped PTY.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CredentialHandoffOptions {
+    /// Executable path invoked by OpenSSH as `SSH_ASKPASS`.
+    pub askpass_helper: PathBuf,
+    /// Local loopback socket path bound by the owning session.
+    pub socket_path: PathBuf,
+    /// When true, sets `SSH_ASKPASS_REQUIRE=force` so OpenSSH invokes the helper inside the PTY.
+    pub force_ssh_askpass: bool,
+}
+
 /// Configuration for a `PtySessionRunner` invocation.
 #[derive(Debug, Clone)]
 pub struct RunnerConfig {
@@ -711,6 +722,8 @@ pub struct RunnerConfig {
     pub continue_policy: ContinuationPolicy,
     /// How long supervision waits at each step. Shorten only for mock clients.
     pub pace: Pace,
+    /// Optional native GPG `pinentry` and `SSH_ASKPASS` handoff plumbing for child PTYs.
+    pub credential_handoff: Option<CredentialHandoffOptions>,
 }
 
 impl RunnerConfig {
@@ -759,6 +772,7 @@ impl RunnerConfig {
             native_auto_review: false,
             continue_policy: ContinuationPolicy::default(),
             pace: Pace::default(),
+            credential_handoff: None,
         }
     }
 }
@@ -935,6 +949,7 @@ impl CopyWatch {
 }
 
 impl LivePty {
+    #[allow(clippy::too_many_arguments)]
     fn spawn(
         spec: &SpawnSpec,
         account: AccountRecord,
@@ -943,6 +958,7 @@ impl LivePty {
         session_id: &SessionId,
         mission_run_id: Option<&str>,
         observe_native: bool,
+        credential_handoff: Option<&CredentialHandoffOptions>,
     ) -> Result<Self, String> {
         let TermSize { rows, cols } = size;
         let pty_system = native_pty_system();
@@ -985,6 +1001,21 @@ impl LivePty {
         }
         cmd.env("VAPOR_ACCOUNT_ID", &account.id.0);
         cmd.env(SESSION_ID_ENV, &session_id.0);
+        if let Some(handoff) = credential_handoff {
+            let env_pairs = vapor_os::credential_handoff::build_handoff_env(
+                &vapor_os::credential_handoff::HandoffEnvConfig {
+                    askpass_helper: &handoff.askpass_helper,
+                    socket_path: &handoff.socket_path,
+                    session_id: &session_id.0,
+                    gpg_tty: None,
+                    force_ssh_askpass: handoff.force_ssh_askpass,
+                },
+            )
+            .map_err(|e| format!("failed to configure credential handoff environment: {e}"))?;
+            for (k, v) in env_pairs {
+                cmd.env(k, v);
+            }
+        }
 
         let child = pair
             .slave
@@ -4613,6 +4644,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             &self.config.session_id,
             self.config.mission_run_id.as_deref(),
             self.health.enabled(),
+            self.config.credential_handoff.as_ref(),
         )?;
         // Copying a conversation from another account is part of resuming it here, and is
         // answered with the client's other launch questions.
@@ -7397,6 +7429,7 @@ mod tests {
             &SessionId("scoped-status".into()),
             None,
             false,
+            None,
         )
         .unwrap();
         let mut wire = Vec::new();
@@ -7469,6 +7502,7 @@ mod tests {
             &SessionId("pending-menu".into()),
             None,
             false,
+            None,
         )
         .unwrap();
         let _ = pty.child.wait().unwrap();
@@ -8501,6 +8535,7 @@ mod tests {
             &SessionId("refused-prompt".into()),
             None,
             false,
+            None,
         )
         .expect("spawn the stand-in client");
         // Any key write from here on fails and leaves this file behind.
@@ -10445,5 +10480,65 @@ esac
             "a profile directory does not prove that this client owns the recording"
         );
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn live_pty_spawn_injects_credential_handoff_env_when_configured() {
+        if !Path::new("/usr/bin/env").exists() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let account = codex_account("codex:fixture", "codex:fixture", dir.path(), false);
+        let spec = SpawnSpec {
+            program: "/usr/bin/env".into(),
+            argv: Vec::new(),
+            env: Vec::new(),
+            cwd: dir.path().to_string_lossy().into_owned(),
+            initial_prompt_via_queue: false,
+        };
+        let handoff = CredentialHandoffOptions {
+            askpass_helper: dir.path().join("vapor-askpass"),
+            socket_path: dir.path().join("handoff.sock"),
+            force_ssh_askpass: true,
+        };
+        let mut pty = LivePty::spawn(
+            &spec,
+            account,
+            ProviderKind::Codex,
+            TermSize { rows: 24, cols: 80 },
+            &SessionId("sess-handoff-401".into()),
+            None,
+            false,
+            Some(&handoff),
+        )
+        .unwrap();
+        let mut wire = Vec::new();
+        while let PtyEvent::Output(chunk) = pty.rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+            wire.extend(chunk);
+        }
+        pty.kill_and_reap();
+        let output = String::from_utf8_lossy(&wire);
+        assert!(output.contains(&format!(
+            "{}={}",
+            vapor_os::credential_handoff::SSH_ASKPASS_ENV,
+            handoff.askpass_helper.display()
+        )));
+        assert!(output.contains(&format!(
+            "{}=force",
+            vapor_os::credential_handoff::SSH_ASKPASS_REQUIRE_ENV
+        )));
+        assert!(output.contains(&format!(
+            "{}={}",
+            vapor_os::credential_handoff::HANDOFF_SOCKET_ENV,
+            handoff.socket_path.display()
+        )));
+        assert!(output.contains(&format!(
+            "{}=sess-handoff-401",
+            vapor_os::credential_handoff::HANDOFF_SESSION_ENV
+        )));
+        assert!(output.contains(&format!(
+            "{}=vapor-handoff:sess-handoff-401",
+            vapor_os::credential_handoff::PINENTRY_USER_DATA_ENV
+        )));
     }
 }

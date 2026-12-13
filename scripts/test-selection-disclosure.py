@@ -426,6 +426,9 @@ def main():
         # Keep the archive journeys in the checkout and share its isolated namespace.
         approval = Path(__file__).with_name("test-session-approval.py")
         subprocess.run([sys.executable, approval, *sys.argv[1:]], check=True)
+        if args.person_cli is not None:
+            feedback = Path(__file__).with_name("test-field-feedback-package.py")
+            subprocess.run([sys.executable, feedback, str(package), str(args.person_cli)], check=True)
 
 
 if __name__ == "__main__":

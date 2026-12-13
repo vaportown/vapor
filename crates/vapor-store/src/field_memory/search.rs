@@ -20,6 +20,7 @@ impl VaporStore {
         if !query.valid() {
             return Ok(None);
         }
+        let started = std::time::Instant::now();
         self.field_transaction(host, None, |db| {
             let now = clock();
             expire(db, now)?;
@@ -80,7 +81,27 @@ impl VaporStore {
             if wire.len() > MAX_PAGE_BYTES || !safe(&wire, check)? || clock() >= delivery_deadline {
                 return Ok(None);
             }
+            if reader.run.is_some() && feedback::installed(db).unwrap_or(false) {
+                let elapsed_ms = started.elapsed().as_millis().min(86_400_000) as u64;
+                if db.exec_batch("SAVEPOINT field_feedback_observe").is_ok() {
+                    if feedback::observe(&reader, query, &page, delivery_deadline, elapsed_ms)
+                        .is_err()
+                    {
+                        db.exec_batch("ROLLBACK TO field_feedback_observe")?;
+                        // Feedback storage may be unavailable while the actual read is healthy.
+                        // Only existing rows are marked, without creating a new enrollment.
+                        let _ = db.execute_cached("UPDATE _field_feedback_policy SET observer_failed=1 WHERE project=?1 AND observer_failed=0", &[reader.project.into()]);
+                        let _ = feedback::invalidate(db,reader.project,reader.run.unwrap_or_default());
+                    }
+                    db.exec_batch("RELEASE field_feedback_observe")?;
+                }
+                if clock() >= delivery_deadline {
+                    // Never count a result that the host refused at the handoff.
+                    return Err(EXPIRED.into());
+                }
+            }
             Ok(Some(page))
         })
+        .or_else(|err| if err == EXPIRED { Ok(None) } else { Err(err) })
     }
 }

@@ -1181,6 +1181,160 @@
       "after": "",
       "expect": ["dispatch.provider"]
     },
+    "placement.bucket-table": {
+      "path": "crates/vapor-core/src/routing_config.rs",
+      "before": "if name == \"buckets\" {",
+      "after": "if name == \"bucket\" {",
+      "expect": ["dispatch.placement"],
+      "expectBroken": ["dispatch.placement"]
+    },
+    "placement.bucket-value": {
+      "path": "crates/vapor-core/src/routing_config.rs",
+      "before": "let keywords = value.into_string_array(&key, line)?;",
+      "after": "let keywords = Vec::new();",
+      "expect": ["dispatch.placement"],
+      "expectBroken": []
+    },
+    "placement.bucket-section": {
+      "path": "crates/vapor-core/src/routing_config.rs",
+      "before": "section = Section::Buckets;",
+      "after": "section = Section::Root;",
+      "expect": ["dispatch.placement"],
+      "expectBroken": ["dispatch.placement"]
+    },
+    "dispatch.rule-table": {
+      "path": "crates/vapor-core/src/routing_config.rs",
+      "before": "if name == \"rules\" {",
+      "after": "if name == \"rule\" {",
+      "expect": ["dispatch.placement", "dispatch.provider"],
+      "expectBroken": ["dispatch.placement", "dispatch.provider"]
+    },
+    "dispatch.rule-section": {
+      "path": "crates/vapor-core/src/routing_config.rs",
+      "before": "section = Section::Rule;",
+      "after": "section = Section::Root;",
+      "expect": ["dispatch.placement", "dispatch.provider"],
+      "expectBroken": ["dispatch.placement", "dispatch.provider"]
+    },
+    "dispatch.rule-project": {
+      "path": "crates/vapor-core/src/routing_config.rs",
+      "before": "\"project\" => rule.project = Some(value.into_string(&key, line)?),",
+      "after": "\"projects\" => rule.project = Some(value.into_string(&key, line)?),",
+      "expect": ["dispatch.placement", "dispatch.provider"],
+      "expectBroken": ["dispatch.placement", "dispatch.provider"]
+    },
+    "dispatch.rule-directory": {
+      "path": "crates/vapor-core/src/routing_config.rs",
+      "before": "\"cwd_prefix\" => {",
+      "after": "\"workdir\" => {",
+      "expect": ["dispatch.placement", "dispatch.provider"],
+      "expectBroken": []
+    },
+    "dispatch.rule-prompt": {
+      "path": "crates/vapor-core/src/routing_config.rs",
+      "before": "\"prompt_contains\" => {",
+      "after": "\"requires_words\" => {",
+      "expect": ["dispatch.placement", "dispatch.provider"],
+      "expectBroken": ["dispatch.placement", "dispatch.provider"]
+    },
+    "dispatch.rule-prompt-binding": {
+      "path": "crates/vapor-core/src/routing_config.rs",
+      "before": "rule.prompt_contains = value.into_string_array(&key, line)?;",
+      "after": "rule.prompt_contains = Vec::new();",
+      "expect": ["dispatch.placement", "dispatch.provider"],
+      "expectBroken": ["dispatch.placement"]
+    },
+    "placement.root-cap-name": {
+      "path": "crates/vapor-core/src/routing_config.rs",
+      "before": "\"max_panes_per_window\" => {\n                                config.max_panes_per_window =",
+      "after": "\"max_panes\" => {\n                                config.max_panes_per_window =",
+      "expect": ["dispatch.placement"],
+      "expectBroken": []
+    },
+    "placement.read-rule-cap": {
+      "path": "crates/vapor-core/src/routing_config.rs",
+      "before": "rule.max_panes_per_window = Some(value.into_usize(&key, line)?);",
+      "after": "rule.max_panes_per_window = Some(4);",
+      "expect": ["dispatch.placement"],
+      "expectBroken": ["dispatch.placement"]
+    },
+    "placement.read-root-cap": {
+      "path": "crates/vapor-core/src/routing_config.rs",
+      "before": "config.max_panes_per_window = Some(value.into_usize(&key, line)?);",
+      "after": "config.max_panes_per_window = Some(4);",
+      "expect": ["dispatch.placement"],
+      "expectBroken": ["dispatch.placement"]
+    },
+    "placement.rule-cap-name": {
+      "path": "crates/vapor-core/src/routing_config.rs",
+      "before": "\"max_panes_per_window\" => {\n                                    rule.max_panes_per_window =",
+      "after": "\"max_panes\" => {\n                                    rule.max_panes_per_window =",
+      "expect": ["dispatch.placement"],
+      "expectBroken": ["dispatch.placement"]
+    },
+    "control.routing-unrelated": {
+      "path": "crates/vapor-core/src/routing_config.rs",
+      "before": "\"set_session\" => {",
+      "after": "\"session_name\" => {",
+      "expect": [],
+      "expectBroken": []
+    },
+    "docs.bucket-table": {
+      "kind": "document",
+      "path": "docs/programmable-routing.md",
+      "before": "\n[buckets]\n",
+      "after": "\n[bucket]\n",
+      "expect": ["dispatch.placement"]
+    },
+    "docs.bucket-terms": {
+      "kind": "document",
+      "path": "docs/programmable-routing.md",
+      "before": "release = [\"release\", \"deploy\"]",
+      "after": "release = [\"publish\"]",
+      "expect": ["dispatch.placement"]
+    },
+    "control.bucket-spacing": {
+      "kind": "document",
+      "path": "docs/programmable-routing.md",
+      "before": "\n\n[buckets]\n",
+      "after": "\n\n\n[buckets]\n",
+      "expect": []
+    },
+    "docs.guide-rule-table": {
+      "kind": "document",
+      "path": "docs/programmable-routing.md",
+      "before": "\n[[rules]]\nproject = \"my-app\"",
+      "after": "\n[[route]]\nproject = \"my-app\"",
+      "expect": ["dispatch.placement", "dispatch.provider"]
+    },
+    "docs.readme-rule-table": {
+      "kind": "document",
+      "path": "README.md",
+      "before": "\n[[rules]]\nproject = \"api\"",
+      "after": "\n[[route]]\nproject = \"api\"",
+      "expect": ["dispatch.placement", "dispatch.provider"]
+    },
+    "docs.readme-rule-matcher": {
+      "kind": "document",
+      "path": "README.md",
+      "before": "prompt_contains = [\"test\", \"lint\"]",
+      "after": "prompt_contains = [\"docs\"]",
+      "expect": ["dispatch.placement", "dispatch.provider"]
+    },
+    "docs.readme-rule-window": {
+      "kind": "document",
+      "path": "README.md",
+      "before": "set_window = \"ci\"",
+      "after": "set_window = \"ops\"",
+      "expect": ["dispatch.placement", "dispatch.provider"]
+    },
+    "control.readme-rule-spacing": {
+      "kind": "document",
+      "path": "README.md",
+      "before": "\n\n[[rules]]\nproject = \"api\"",
+      "after": "\n\n\n[[rules]]\nproject = \"api\"",
+      "expect": []
+    },
     "placement.default-cap": {
       "path": "crates/vapor-core/src/dispatch.rs",
       "before": "pub const DEFAULT_MAX_PANES_PER_WINDOW: usize = 4;",
@@ -1816,8 +1970,8 @@
     },
     "field.ranked-example": {
       "path": "crates/vapor-search/examples/cumulus_field.rs",
-      "before": "query.order = EvidenceOrder::Relevance;",
-      "after": "query.order = EvidenceOrder::Pins;",
+      "before": "query.order = EvidenceOrder::Relevance;\n    query.offset = 0;",
+      "after": "query.order = EvidenceOrder::Pins;\n    query.offset = 0;",
       "expect": ["field.search"],
       "expectBroken": []
     },
@@ -1858,9 +2012,23 @@
     },
     "field.delivery-expiry": {
       "path": "crates/vapor-store/src/field_memory/search.rs",
-      "before": "clock() >= delivery_deadline",
-      "after": "clock() > delivery_deadline",
+      "before": "|| clock() >= delivery_deadline",
+      "after": "|| clock() > delivery_deadline",
       "expect": ["field.search"],
+      "expectBroken": []
+    },
+    "field.feedback-expiry": {
+      "path": "crates/vapor-store/src/field_memory/search.rs",
+      "before": "if clock() >= delivery_deadline",
+      "after": "if clock() > delivery_deadline",
+      "expect": ["field.search"],
+      "expectBroken": []
+    },
+    "field.control-search-comment": {
+      "path": "crates/vapor-store/src/field_memory/search.rs",
+      "before": "Resolve only the supplied exact pins",
+      "after": "Resolve only the requested exact pins",
+      "expect": [],
       "expectBroken": []
     },
     "field.wrong-purpose": {
@@ -2754,14 +2922,14 @@
     },
     "release.gnu-runtime": {
       "path": "budgets.json",
-      "before": "\"imageMiB\": 16.75",
-      "after": "\"imageMiB\": 17.0",
+      "before": "\"imageMiB\": 17.0",
+      "after": "\"imageMiB\": 17.25",
       "expect": ["release.archive"],
       "expectBroken": ["release.archive"]
     },
     "release.musl-total": {
       "path": "budgets.json",
-      "before": "\"executablesMiB\": 25.5",
+      "before": "\"executablesMiB\": 25.75",
       "after": "\"executablesMiB\": 26.0",
       "expect": ["release.archive"],
       "expectBroken": ["release.archive"]
@@ -2796,7 +2964,7 @@
     },
     "release.cli-share": {
       "path": "budgets.json",
-      "before": "\"vapor_bin_mb\": {\n      \"max\": 6.5",
+      "before": "\"vapor_bin_mb\": {\n      \"max\": 6.75",
       "after": "\"vapor_bin_mb\": {\n      \"max\": 7.0",
       "expect": ["release.shares"],
       "expectBroken": ["release.shares"]
@@ -3964,6 +4132,202 @@
       "after": "Verified citation offsets, reusable text keys",
       "expect": [],
       "expectBroken": []
+    },
+    "field.score-need-text": {
+      "path": "crates/vapor-proto/src/field_evidence.rs",
+      "before": "self.order != EvidenceOrder::Relevance || self.text.is_some()",
+      "after": "self.order == EvidenceOrder::Relevance || self.text.is_some()",
+      "expect": ["field.search"],
+      "expectBroken": []
+    },
+    "field.score-whole": {
+      "path": "crates/vapor-proto/src/field_evidence.rs",
+      "before": "whole |= folded == needle;",
+      "after": "whole |= folded.contains(&needle);",
+      "expect": ["field.search"],
+      "expectBroken": []
+    },
+    "field.score-count": {
+      "path": "crates/vapor-proto/src/field_evidence.rs",
+      "before": "count += folded.matches(&needle).count();",
+      "after": "count = 1;",
+      "expect": ["field.search"],
+      "expectBroken": []
+    },
+    "field.score-pin-order": {
+      "path": "crates/vapor-proto/src/field_evidence.rs",
+      "before": "let key = (Reverse(strength), pin);",
+      "after": "let key = (Reverse(strength), 0);",
+      "expect": ["field.search"],
+      "expectBroken": []
+    },
+    "field.score-admit": {
+      "path": "crates/vapor-proto/src/field_evidence.rs",
+      "before": "ordered && matches_read(&self.read(&row.receipt.reference), row)",
+      "after": "ordered",
+      "expect": ["field.search"],
+      "expectBroken": ["field.search"]
+    },
+    "field.score-default": {
+      "path": "crates/vapor-proto/src/field_evidence.rs",
+      "before": "#[default]\n    Pins,",
+      "after": "Pins,",
+      "expect": ["field.search"],
+      "expectBroken": []
+    },
+    "field.score-default-wire": {
+      "path": "crates/vapor-proto/src/field_evidence.rs",
+      "before": "#[serde(default, skip_serializing_if = \"EvidenceOrder::is_pins\")]",
+      "after": "#[serde(default)]",
+      "expect": ["field.search"],
+      "expectBroken": []
+    },
+    "field.score-input-bounds": {
+      "path": "crates/vapor-store/src/field_memory/search.rs",
+      "before": "&query.pins[query.offset..query.next_offset().unwrap_or(query.pins.len())]",
+      "after": "&query.pins",
+      "expect": ["field.search"],
+      "expectBroken": []
+    },
+    "field.score-visible": {
+      "path": "crates/vapor-store/src/field_memory/search.rs",
+      "before": "candidates.retain(|(_, deadline, _)| at < *deadline);",
+      "after": "candidates.retain(|_| true);",
+      "expect": ["field.search"],
+      "expectBroken": []
+    },
+    "field.score-stable": {
+      "path": "crates/vapor-store/src/field_memory/search.rs",
+      "before": "*prior >= strength",
+      "after": "*prior > strength",
+      "expect": ["field.search"],
+      "expectBroken": []
+    },
+    "field.score-limit": {
+      "path": "crates/vapor-store/src/field_memory/search.rs",
+      "before": "take(skip + PAGE_PINS)",
+      "after": "take(PAGE_PINS)",
+      "expect": ["field.search"],
+      "expectBroken": []
+    },
+    "field.score-position": {
+      "path": "crates/vapor/src/field_cli/evidence.rs",
+      "before": "EvidenceOrder::Relevance => \"ranked offset\"",
+      "after": "EvidenceOrder::Relevance => \"input offset\"",
+      "expect": ["field.search"],
+      "expectBroken": []
+    },
+    "field.score-continue": {
+      "path": "crates/vapor/src/field_cli/evidence.rs",
+      "before": "writeln!(out, \"\\nContinue at {position} {offset}.\").unwrap();",
+      "after": "writeln!(out, \"\\nContinue.\").unwrap();",
+      "expect": ["field.search"],
+      "expectBroken": ["field.search"]
+    },
+    "field.score-mode": {
+      "path": "crates/vapor-search/examples/cumulus_field.rs",
+      "before": "order: EvidenceOrder::Pins,",
+      "after": "order: EvidenceOrder::Relevance,",
+      "expect": ["field.search"],
+      "expectBroken": []
+    },
+    "field.score-tie": {
+      "path": "crates/vapor-search/examples/cumulus_field.rs",
+      "before": "assert_eq!(tied.rows[0].receipt, first);",
+      "after": "assert_eq!(tied.rows[0].receipt, claim);",
+      "expect": ["field.search"],
+      "expectBroken": []
+    },
+    "field.score-guide": {
+      "path": "docs/field-memory.md",
+      "before": "A whole-field literal match comes first",
+      "after": "The most recent record comes first",
+      "expect": ["field.search"],
+      "kind": "document"
+    },
+    "field.score-offset": {
+      "path": "docs/field-memory.md",
+      "before": "The continuation depends only on the number of supplied pins",
+      "after": "The continuation counts only visible matches",
+      "expect": ["field.search"],
+      "kind": "document"
+    },
+    "field.score-doc-mode": {
+      "path": "docs/field-memory.md",
+      "before": "the same filter puts the claim on the first page",
+      "after": "the same filter omits the claim",
+      "expect": ["field.search"],
+      "kind": "document"
+    },
+    "field.score-pins-optional": {
+      "path": "docs/field-memory.md",
+      "before": "The default order remains `pins`.",
+      "after": "Relevance is the default order.",
+      "expect": ["field.search"],
+      "kind": "document"
+    },
+    "field.score-help": {
+      "path": "crates/vapor/src/guide.md",
+      "before": "By default the host follows pin order.",
+      "after": "The host always ranks the matches.",
+      "expect": ["field.search"],
+      "kind": "document"
+    },
+    "field.score-sibling": {
+      "path": "docs/field-memory.md",
+      "before": "how to grade retrievals",
+      "after": "how to compare retrievals",
+      "expect": [],
+      "kind": "document"
+    },
+    "field.score-spelling": {
+      "path": "crates/vapor-proto/src/field_evidence.rs",
+      "before": "#[serde(rename_all = \"snake_case\")]",
+      "after": "#[serde(rename_all = \"UPPERCASE\")]",
+      "expect": ["field.search"],
+      "expectBroken": ["field.search"]
+    },
+    "field.score-skip": {
+      "path": "crates/vapor-proto/src/field_evidence.rs",
+      "before": "*self == Self::Pins",
+      "after": "*self == Self::Relevance",
+      "expect": ["field.search"],
+      "expectBroken": ["field.search"]
+    },
+    "field.score-project": {
+      "path": "crates/vapor-proto/src/field_evidence.rs",
+      "before": "kind && row.project == query.project",
+      "after": "kind && row.project != query.project",
+      "expect": ["field.search"],
+      "expectBroken": []
+    },
+    "field.score-sequence": {
+      "path": "crates/vapor-proto/src/field_evidence.rs",
+      "before": "row.receipt.sequence <= s",
+      "after": "row.receipt.sequence < s",
+      "expect": ["field.search"],
+      "expectBroken": []
+    },
+    "field.score-time": {
+      "path": "crates/vapor-proto/src/field_evidence.rs",
+      "before": "row.effective_at.is_some_and(|e| e <= t)",
+      "after": "row.effective_at.is_some_and(|e| e >= t)",
+      "expect": ["field.search"],
+      "expectBroken": []
+    },
+    "field.score-witness": {
+      "path": "crates/vapor-store/src/field_memory.rs",
+      "before": "if current != entry.witnesses {\n            return Ok(None);",
+      "after": "if current != entry.witnesses {\n            return Ok(Some(entry));",
+      "expect": ["field.search"],
+      "expectBroken": []
+    },
+    "field.score-text-check": {
+      "path": "crates/vapor-store/src/field_memory.rs",
+      "before": "Ok(scrub_text_secrets(text).1 == 0 && check(text)?)",
+      "after": "Ok(scrub_text_secrets(text).1 == 0)",
+      "expect": ["field.search"],
+      "expectBroken": ["field.search"]
     }
   }
 }

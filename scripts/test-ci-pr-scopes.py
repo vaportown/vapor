@@ -123,6 +123,14 @@ class IntegrationScopes(unittest.TestCase):
         self.add("scripts/test-session-approval.py", "fixture change")
         self.assertEqual(self.scopes(*self.integrate()), {"code", "release"})
 
+    def test_field_feedback_fixture_alone_qualifies_the_release_archives(self):
+        self.add("scripts/test-field-feedback-package.py", "fixture change")
+        self.assertEqual(self.scopes(*self.integrate()), {"code", "release"})
+
+    def test_field_retrieval_scorer_alone_qualifies_the_release_archives(self):
+        self.add("scripts/eval-field-retrieval.py", "scorer change")
+        self.assertEqual(self.scopes(*self.integrate()), {"code", "release"})
+
     def test_no_change_in_the_merged_tree_skips_pr_gates(self):
         self.add("crates/vapor-vt/src/base.rs", "base-only")
         self.add("specs/GroupChainOther.cfg", "base-only")

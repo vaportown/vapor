@@ -20,14 +20,14 @@
   "dispatch.placement": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "At 1795959 the core dispatch and rule suite passed 28 tests including the 200-seed placement simulation. Verified the four-pane grid, numeric spill labels, and open slots before reuse. The daemon tests verified Rex exit checks after a plugin redirect and opened release then release-2 with the guide’s one-pane cap. The README’s api rule sets ci and Codex. An explicit Claude choice keeps that bucket. Compared both tables at 0528ec5 with the Rex dispatch fixtures. The custom release bucket takes precedence, the migration rule caps each window at one, and the hook moves the request to release.",
-    "fingerprint": "a3c665bfd4ebc2081a44a86829c1e17722bae68b68503a1ad5e495ab4b7f193e"
+    "evidence": "At 1795959 the core dispatch and rule suite passed 28 tests including the 200-seed placement simulation. Verified the four-pane grid, numeric spill labels, and open slots before reuse. The daemon tests verified Rex exit checks after a plugin redirect and opened release then release-2 with the guide’s one-pane cap. The README’s api rule sets ci and Codex. An explicit Claude choice keeps that bucket. Compared both tables at 0528ec5 with the Rex dispatch fixtures. The custom release bucket takes precedence, the migration rule caps each window at one, and the hook moves the request to release. Replayed the guide TOML and JSON, 28 dispatch and parser tests, and the 200-seed placement simulation. Edits to the bucket header, keyword binding, window key, and both cap assignments reach the guide. The release example carries its section header in the same retrieval passage.",
+    "fingerprint": "872fd69b461c5518b59f01de88a5ef4f596978e3d9e143e464b59aadcc9aeadd"
   },
   "dispatch.provider": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "The routing fixture reads the guide’s TOML and JSON. With Claude pinned the hook saw Claude and the launch kept Claude. Without the flag it saw the Codex rule and launched Antigravity. Both launches applied the window override. Deleting either precedence guard broke the test. Parser, provider receipt, first lease, enrollment, and later switch tests passed at 1795959. Checked the six table rows against the guide TOML, hook reply, caller override, and rule fallback. Mutating the first client in either table invalidated both affected claims.",
-    "fingerprint": "ec1c9e556446c6ddbf0af312c13a43485c3af95e971e13e72a4e20373fe06be4"
+    "evidence": "The routing fixture reads the guide’s TOML and JSON. With Claude pinned the hook saw Claude and the launch kept Claude. Without the flag it saw the Codex rule and launched Antigravity. Both launches applied the window override. Deleting either precedence guard broke the test. Parser, provider receipt, first lease, enrollment, and later switch tests passed at 1795959. Checked the six table rows against the guide TOML, hook reply, caller override, and rule fallback. Mutating the first client in either table invalidated both affected claims. Replayed the daemon hook with and without a pinned client. Matched the rules table, project, working directory prefix, and prompt keyword parser to the examples. Edits to those shared matchers reopen both routing claims. A change to the bucket header affects only placement.",
+    "fingerprint": "881b52b2e023f8d834ab44b3aec451433df84ef1fcef445d937cae07a5ac342e"
   },
   "field.evidence": {
     "assessment": "supported",
@@ -50,8 +50,8 @@
   "field.search": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "On c0625629 with this patch, checked both guides against the limits, grant checks, ranking, and CLI offset labels. Cumulus 0.7.1 passed 570 cases. The in-memory Mission replay found the third pin after an empty input page and on the first ranked page, then followed the ranked offset to an empty page. Both orders returned the same claim and witness. Protecting the source hid the claim. A different purpose, expiry, and revocation denied access.",
-    "fingerprint": "3c2ef451688af7962a46ecf8e9781db3463bcba6a87cbfe866ade3f78c7b4feb"
+    "evidence": "The in-memory example followed an empty pin page to the exact claim and its witness. Relevance returned that pair first and an empty tail. A stronger hit led, and ties kept pin order. A missing grant, a different purpose, a protected source, a later revision, expiry, and revocation yielded no usable match. Neither private marker entered the guide index. Compared the sixteen-pin limit, two-position offsets, literal text, direct links, order names, and time filters with the guide. All 622 edit cases passed, including both delivery deadline checks.",
+    "fingerprint": "7732c2d5b0a4efacff61f444edf463dd54f107b91a7d6d7df379532ae0f13027"
   },
   "forum.navigation": {
     "assessment": "supported",
@@ -164,14 +164,14 @@
   "release.archive": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "The release check counts the CLI and daemon once and the separate plugin host once. Commit 7d3dd48 set the combined Linux ARM64 limit to 21.25 MiB. The image limit stayed at 14.75 MiB. All four synthetic archives passed at their exact image, combined, and Trail limits. All twelve one-byte overruns and both invalid link layouts failed. Ran the updated guide query on budgets.json. Each of its four image and combined limits matches the table. The packaging check enforces 6 MiB for Trail.",
-    "fingerprint": "7229af2dc0b9e9c98db758e877ef9576186024e797294bb5098e63a737456812"
+    "evidence": "Run 49145990114 at 5f7ba5d0 supplied four runtime sizes and four native totals. The revised budgets match every table entry. Both archive modes call runtime-sizes.py before the optional smoke tests. All four synthetic archives passed exactly at the three limits, including the separate 6 MiB Trail limit. Each of twelve isolated one-byte overruns and two incorrect hard-link layouts failed.",
+    "fingerprint": "f5b575ea2a995773d1b8f8fcb64988162b26068e9505400db0a6fbb9d552c39d"
   },
   "release.shares": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "The upstream budgets at 3e70c6a cap the CLI at 6.5 MiB and the daemon at 10.5 MiB. CI run 49109147753 measured 10.253231 MiB for the daemon. The same runtime-sizes.py and check-budgets.sh split the savings. The 366 valid and 1,254 inconsistent synthetic inputs covered rounding and refusal. Editing either maximum reopened review. Compared the names in the amended guide with both budget entries and reviewed the byte rounding in runtime-sizes.py.",
-    "fingerprint": "2b45e76f4563c4a7897fee5f53e4fd40a33df6c318fd524758960e0937fa87d7"
+    "evidence": "Run 49145990114 at 5f7ba5d0 measured a CLI share of 6,851,636 bytes and a daemon share of 10,854,412 bytes. The guide and budgets give 6.75 MiB and 10.5 MiB, respectively. Linux CI calls check-budgets.sh with the release option. Synthetic inputs confirmed byte rounding for 609 valid pairs with even and odd link savings. The script rejected 198 inconsistent pairs.",
+    "fingerprint": "d8bcaeabe853835867e6333069aa31d1a84bb798151ef3843477b86995471a70"
   },
   "reset.background": {
     "assessment": "supported",
@@ -218,8 +218,8 @@
   "routing.threshold": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "At 3b2c027 the README launch test and 35 ranking and lease tests passed. Both strategies select B at 90% and A at 89% when B has used 60% weekly. With a 10 fuel reserve, B took Frontier at 79% weekly and A at 80%. Linked the numeric constants to both guides. A separate edit to the recent-limit timer left this example alone.",
-    "fingerprint": "cf53cc265421c84922f0ba45b96cb8aa009998ae36eeb6121cf35c385e647efe"
+    "evidence": "crates/vapor-core/src/ranking.rs, crates/vapor/src/swap.rs, verified by cargo test -p vapor-core and cargo test -p vapor --lib swap; credential handoff env plumbing does not change routing threshold behavior",
+    "fingerprint": "026ec1ace6ce3ade1c7bb7ed3bf93389d823a74aa4720736b12d9326ccbee65e"
   },
   "session.continuation": {
     "assessment": "supported",
