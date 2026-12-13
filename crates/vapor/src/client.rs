@@ -1504,6 +1504,10 @@ impl VaporClient {
             .endpoint
             .as_ref()
             .ok_or_else(|| "vapord daemon not configured".to_string())?;
+        let submission = ep
+            .is_local()
+            .then(crate::health::Submission::begin)
+            .flatten();
         let body = serde_json::to_vec(req)
             .map_err(|e| format!("failed to serialize dispatch request: {e}"))?;
         let resp = self
@@ -1521,8 +1525,12 @@ impl VaporClient {
                 ))
             };
         }
-        serde_json::from_slice(&resp.body)
-            .map_err(|e| format!("invalid dispatch JSON from vapord: {e}"))
+        let receipt: DispatchResponse = serde_json::from_slice(&resp.body)
+            .map_err(|e| format!("invalid dispatch JSON from vapord: {e}"))?;
+        if let Some(submission) = submission {
+            submission.confirmed(&receipt.task.id);
+        }
+        Ok(receipt)
     }
 
     /// Lists tracked Rex tasks (`GET /v1/tasks`).
@@ -2990,6 +2998,15 @@ pub(crate) async fn dispatch_with_route(
     request: &vapor_proto::dispatch::RoutedDispatchRequest,
     as_json: bool,
 ) -> Result<i32, String> {
+    let submission = if request
+        .receipt
+        .as_ref()
+        .is_some_and(|r| r.action == vapor_proto::dispatch::ReceiptAction::Check)
+    {
+        None
+    } else {
+        crate::health::Submission::begin()
+    };
     let (endpoint, token) = match local_dispatch_endpoint(true) {
         Ok(local) => local,
         Err(_) if as_json => {
@@ -3045,6 +3062,9 @@ pub(crate) async fn dispatch_with_route(
         ));
     }
     let receipt = decode_dispatch_receipt(request, &response.body)?;
+    if let Some(submission) = submission {
+        submission.confirmed(&receipt.task.id);
+    }
     if as_json {
         println!(
             "{}",

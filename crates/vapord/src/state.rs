@@ -4,6 +4,7 @@
 //! Shared daemon state, atomic JSON persistence, lease reaper, and reset-hook dispatch.
 
 pub(crate) mod archive;
+mod health;
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -424,6 +425,7 @@ fn lifecycle_transitions(
 }
 
 struct RuntimeNotes {
+    health: health::Health,
     file_upload_slots: Arc<tokio::sync::Semaphore>,
     chapter_reads: crate::prompt_history::chapter_reads::ChapterReads,
     account_import_lock: Mutex<()>,
@@ -501,6 +503,7 @@ struct RecentRexSessions {
 impl Default for RuntimeNotes {
     fn default() -> Self {
         Self {
+            health: health::Health::default(),
             native_login: RwLock::default(),
             claude_logins: crate::claude_login::LoginNotes::default(),
             slot_switches: crate::slot_switch::SlotSwitchNotes::default(),
@@ -2355,6 +2358,38 @@ impl DaemonState {
         forum: Option<&vapor_proto::ForumDispatchRequest>,
         route: Option<RoutedLaunch>,
     ) -> Result<DispatchResponse, DispatchError> {
+        let start = !matches!(
+            route
+                .as_ref()
+                .and_then(|r| r.receipt.as_ref())
+                .map(|(_, action)| action),
+            Some(vapor_proto::dispatch::ReceiptAction::Check)
+        );
+        let mut observe = self
+            .inner
+            .runtime
+            .health
+            .dispatch(mission.map(|(run, _, _)| run.mission_id.as_str()), start);
+        let result = self
+            .dispatch_observed(req, mission, keyed, forum, route, &mut observe)
+            .await;
+        observe.returned(result.as_ref().err());
+        result
+    }
+
+    async fn dispatch_observed(
+        &self,
+        req: DispatchRequest,
+        mission: Option<(
+            &vapor_proto::missions::MissionRun,
+            vapor_proto::missions::WorkClass,
+            Option<&crate::scoped_settings::Snapshot>,
+        )>,
+        keyed: Option<&Keyed>,
+        forum: Option<&vapor_proto::ForumDispatchRequest>,
+        route: Option<RoutedLaunch>,
+        observe: &mut health::Dispatch<'_>,
+    ) -> Result<DispatchResponse, DispatchError> {
         if req
             .host_id
             .as_ref()
@@ -2391,6 +2426,7 @@ impl DaemonState {
                     return Err(DispatchError::BadRequest(DISPATCH_KEY_CONFLICT.into()));
                 }
                 DispatchLookup::Confirmed(task) if task.prompt == req.prompt => {
+                    observe.replay();
                     return Ok(DispatchResponse { task: *task });
                 }
                 _ => return Err(DispatchError::Failed("No confirmed launch receipt.".into())),
@@ -2799,6 +2835,7 @@ impl DaemonState {
                 .map_err(|_| DispatchError::Failed("task store lock poisoned".into()))?
                 .refresh_synced(&task_id, Some(initial_record.clone()));
         }
+        observe.spawning(&task_id);
         let plan_for_spawn = plan.clone();
         let task_id_for_spawn = task_id.clone();
         let native_resume = initial_record.resumes_native_conversation();
@@ -2827,8 +2864,12 @@ impl DaemonState {
                 Ok(spawned)
             }
         });
+        if spawn_result.is_err() && needs_claim {
+            observe.lost_confirmation();
+        }
         match spawn_result {
             Ok(spawned) => {
+                observe.pane();
                 if let Some((run, _, _)) = mission
                     && let Some(block) = &spawned.block_id
                 {
@@ -3052,6 +3093,7 @@ impl DaemonState {
             db.upsert_task(&task).map_err(io::Error::other)?;
             tasks.refresh_synced(&id, Some(task.clone()));
             drop(tasks);
+            state.inner.runtime.health.failed(&id);
             state.publish_if_present(task);
             Ok(())
         })
@@ -3102,6 +3144,7 @@ impl DaemonState {
         .map_err(io::Error::other)??;
 
         if let Some(ref task) = updated {
+            self.inner.runtime.health.attached(task);
             self.persist_tasks().await?;
             self.publish_if_present(task.clone());
         }

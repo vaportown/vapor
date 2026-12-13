@@ -1,0 +1,677 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+//! Observe an ordinary wrapper at its existing state transitions. Never keep
+//! a screen, command, prompt, path, or decision text in a measurement.
+
+use super::{PromptDelivery, RunnerConfig, WalkOutcome};
+use crate::approvals::ApprovalMode;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use vapor_proto::{ApprovalState, LiveActivity, PoolEvent, SessionActivity};
+use vapor_store::local_health::{
+    Observer, ReviewCause, ReviewMode, ReviewOutcome, Sample, Scope, SwitchOutcome,
+};
+
+fn ms(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+#[derive(Clone, Default)]
+pub(super) struct Health(Option<Arc<Mutex<Session>>>);
+
+impl Health {
+    pub(super) fn start(config: &RunnerConfig, task: Option<&str>) -> Self {
+        if config.private_mailbox {
+            return Self::default();
+        }
+        let id = config.session_id.0.clone();
+        let Some(observer) = Observer::for_session(id.clone()) else {
+            return Self::default();
+        };
+        let mode = match config.approvals.mode {
+            ApprovalMode::Auto => ReviewMode::Auto,
+            ApprovalMode::Review => ReviewMode::Review,
+            ApprovalMode::Off => ReviewMode::Off,
+        };
+        Self(Some(Arc::new(Mutex::new(Session {
+            observer,
+            launch: task
+                .filter(|_| {
+                    config.resume.is_none()
+                        && config.extra_args.is_empty()
+                        && config
+                            .initial_prompt
+                            .as_ref()
+                            .is_some_and(|s| !s.is_empty())
+                })
+                .map(str::to_owned),
+            id,
+            mode,
+            model: None,
+            harness: None,
+            work: Work::default(),
+            review: None,
+            sequence: 0,
+            pending: None,
+        }))))
+    }
+
+    fn with(&self, f: impl FnOnce(&mut Session)) {
+        if let Some(inner) = &self.0
+            && let Ok(mut state) = inner.lock()
+        {
+            f(&mut state);
+        }
+    }
+
+    pub(super) fn native(
+        &self,
+        initial: vapor_proto::LeaseToken,
+    ) -> Option<crate::health::NativeTiming> {
+        let mut state = self.0.as_ref()?.lock().ok()?;
+        Some(crate::health::NativeTiming::new(
+            state.observer.permit(),
+            state.launch.take().map(|id| (initial, id)),
+        ))
+    }
+
+    pub(super) fn enabled(&self) -> bool {
+        self.0.is_some()
+    }
+
+    pub(super) fn model(&self, model: Option<&str>) {
+        self.with(|state| state.model = model.map(String::from));
+    }
+
+    pub(super) fn intervention(&self, request: &str, reason: ReviewCause) {
+        self.with(|state| {
+            if let Some((id, review)) = &mut state.review
+                && id == request
+            {
+                review.cause = Some(reason);
+            }
+        });
+    }
+
+    pub(super) fn event(&self, event: &PoolEvent) {
+        self.with(|state| state.observe(event, Instant::now()));
+    }
+
+    pub(super) fn before_status(&self, input: u64) {
+        // The next status may already belong to text typed after the handoff.
+        self.with(|session| {
+            if session.pending.as_ref().is_some_and(|p| p.input != input) {
+                session.pending = None;
+            }
+        });
+    }
+
+    pub(super) fn switching(&self, input: u64) -> Switch<'_> {
+        let mut origin = None;
+        self.with(|state| {
+            state.activity(None, Instant::now());
+            state.pending = None;
+            state.sequence = state.sequence.saturating_add(1);
+            // Compare failures and successes against the same source. A successful
+            // handoff changes the active harness before the prompt is delivered.
+            origin = Some(SwitchOrigin {
+                key: format!("{}/{}", state.id, state.sequence),
+                harness: state.harness.clone(),
+                model: state.model.clone(),
+            });
+        });
+        Switch {
+            origin,
+            health: self,
+            input,
+            time: SwitchTime::new(Instant::now()),
+            complete: false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Activity {
+    Tool,
+    Model,
+    Other,
+}
+
+impl Activity {
+    fn observed(detail: Option<&str>) -> Self {
+        match detail.and_then(LiveActivity::from_label) {
+            Some(LiveActivity::Thinking) => Self::Model,
+            Some(
+                LiveActivity::ReadingFiles
+                | LiveActivity::EditingFiles
+                | LiveActivity::RunningCommands
+                | LiveActivity::Searching
+                | LiveActivity::CallingTools,
+            ) => Self::Tool,
+            None | Some(LiveActivity::Working) => Self::Other,
+        }
+    }
+}
+
+#[derive(Default)]
+struct Work(Option<(Activity, Instant)>);
+
+impl Work {
+    fn transition(&mut self, next: Option<Activity>, at: Instant) -> Option<Sample> {
+        if self.0.map(|(kind, _)| kind) == next {
+            return None;
+        }
+        let (before, start) = std::mem::replace(&mut self.0, next.map(|k| (k, at)))?;
+        let elapsed = ms(at.saturating_duration_since(start));
+        if elapsed == 0 {
+            return None;
+        }
+        Some(Sample::Work {
+            tool_ms: if before == Activity::Tool { elapsed } else { 0 },
+            model_ms: if before == Activity::Model {
+                elapsed
+            } else {
+                0
+            },
+            unknown_ms: if before == Activity::Other {
+                elapsed
+            } else {
+                0
+            },
+        })
+    }
+}
+
+#[derive(Default)]
+struct Review {
+    cause: Option<ReviewCause>,
+    started: Option<Instant>,
+    escalated: Option<Instant>,
+}
+
+impl Review {
+    fn sample(&mut self, state: ApprovalState, mode: ReviewMode, now: Instant) -> Sample {
+        let outcome = match state {
+            ApprovalState::Reviewing => {
+                self.started.get_or_insert(now);
+                ReviewOutcome::Reviewing
+            }
+            ApprovalState::Approved => ReviewOutcome::Approved,
+            ApprovalState::Escalated => {
+                self.escalated.get_or_insert(now);
+                ReviewOutcome::Escalated
+            }
+            ApprovalState::Answered => ReviewOutcome::Answered,
+            ApprovalState::Withdrawn => ReviewOutcome::Withdrawn,
+        };
+        let reached_person = self.escalated.is_some() || state == ApprovalState::Answered;
+        let review_ms = self.started.and_then(|start| {
+            let decision = self
+                .escalated
+                .or_else(|| (state == ApprovalState::Approved).then_some(now))?;
+            Some(ms(decision.saturating_duration_since(start)))
+        });
+        let person_ms = self
+            .escalated
+            .filter(|_| state == ApprovalState::Answered)
+            .map(|time| ms(now.saturating_duration_since(time)));
+        Sample::Approval {
+            outcome,
+            mode,
+            reached_person,
+            cause: self.cause.or_else(|| {
+                (state == ApprovalState::Answered && self.escalated.is_none())
+                    .then_some(ReviewCause::PersonTookOver)
+            }),
+            review_ms,
+            person_ms,
+        }
+    }
+}
+
+struct Session {
+    observer: Observer,
+    launch: Option<String>,
+    id: String,
+    mode: ReviewMode,
+    model: Option<String>,
+    harness: Option<String>,
+    work: Work,
+    review: Option<(String, Review)>,
+    sequence: u64,
+    pending: Option<Continuation>,
+}
+
+struct SwitchOrigin {
+    key: String,
+    harness: Option<String>,
+    model: Option<String>,
+}
+
+struct Continuation {
+    timing: SwitchTime,
+    input: u64,
+    origin: SwitchOrigin,
+}
+
+impl Session {
+    fn send(&self, sample: Sample, id: Option<&str>, harness: Option<&str>, model: Option<&str>) {
+        self.observer.record(
+            Scope {
+                harness,
+                model,
+                ..Scope::default()
+            },
+            sample,
+            id,
+        );
+    }
+
+    fn activity(&mut self, next: Option<Activity>, now: Instant) {
+        if let Some(sample) = self.work.transition(next, now) {
+            self.send(sample, None, self.harness.as_deref(), self.model.as_deref());
+        }
+    }
+
+    fn observe(&mut self, event: &PoolEvent, now: Instant) {
+        match event {
+            PoolEvent::SessionStarted { account_id, .. } => {
+                self.harness = Some(account_id.0.clone())
+            }
+            PoolEvent::HandoffCommitted(receipt) => {
+                self.activity(None, now);
+                self.harness = Some(receipt.to_account.0.clone());
+                self.model = None;
+            }
+            PoolEvent::SessionStatus {
+                activity, detail, ..
+            } => {
+                let working = *activity == SessionActivity::Working && self.review.is_none();
+                // A wait or an idle editor ends the confirmation window. A later
+                // turn must never convert that unresolved switch into a success.
+                if let Some(Continuation {
+                    timing,
+                    origin:
+                        SwitchOrigin {
+                            key,
+                            harness,
+                            model,
+                        },
+                    ..
+                }) = self.pending.take()
+                    && working
+                {
+                    self.send(
+                        timing.sample(SwitchOutcome::Continued, now),
+                        Some(&key),
+                        harness.as_deref(),
+                        model.as_deref(),
+                    );
+                }
+                self.activity(working.then(|| Activity::observed(detail.as_deref())), now);
+            }
+            PoolEvent::ApprovalUpdated(record) => {
+                self.activity(None, now);
+                if self
+                    .review
+                    .as_ref()
+                    .is_none_or(|(id, _)| id != &record.approval_id)
+                {
+                    self.review = Some((record.approval_id.clone(), Review::default()));
+                }
+                if let Some((_, review)) = &mut self.review {
+                    let sample = review.sample(record.state, self.mode, now);
+                    self.send(
+                        sample,
+                        Some(&record.approval_id),
+                        Some(&record.account_id.0),
+                        self.model.as_deref(),
+                    );
+                }
+                if record.state.is_final() {
+                    self.review = None;
+                }
+            }
+            PoolEvent::SessionEnded { .. } | PoolEvent::LimitHit { .. } => {
+                self.pending = None;
+                self.activity(None, now);
+            }
+            _ => {}
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Stage {
+    Selection,
+    Preparation,
+    Admission,
+    Other,
+}
+
+#[derive(Clone, Copy)]
+struct SwitchTime {
+    started: Instant,
+    since: Instant,
+    stage: Stage,
+    selection: Option<Duration>,
+    preparation: Option<Duration>,
+    admission: Option<Duration>,
+    attempts: u64,
+    failed: bool,
+    delivered: bool,
+    interrupted: Option<SwitchOutcome>,
+}
+
+impl SwitchTime {
+    fn new(now: Instant) -> Self {
+        Self {
+            started: now,
+            since: now,
+            stage: Stage::Other,
+            selection: None,
+            preparation: None,
+            admission: None,
+            attempts: 0,
+            failed: false,
+            delivered: false,
+            interrupted: None,
+        }
+    }
+
+    fn change(&mut self, next: Stage, now: Instant) {
+        let elapsed = now.saturating_duration_since(self.since);
+        let stage = std::mem::replace(&mut self.stage, next);
+        self.since = now;
+        let bucket = match stage {
+            Stage::Selection => &mut self.selection,
+            Stage::Preparation => &mut self.preparation,
+            Stage::Admission => &mut self.admission,
+            Stage::Other => return,
+        };
+        *bucket = Some(bucket.unwrap_or_default().saturating_add(elapsed));
+    }
+
+    fn delivery(&mut self, delivery: PromptDelivery) {
+        self.interrupted = match delivery {
+            PromptDelivery::Sent { .. } => {
+                self.delivered = true;
+                None
+            }
+            PromptDelivery::PersonTook { .. } | PromptDelivery::EditorChanged { .. } => {
+                Some(SwitchOutcome::Withdrawn)
+            }
+            PromptDelivery::LeftInEditor => Some(SwitchOutcome::Failed),
+            PromptDelivery::Unconfirmed
+            | PromptDelivery::PaidAfterEnter
+            | PromptDelivery::Withheld { .. }
+            | PromptDelivery::Limited(_)
+            | PromptDelivery::Refused(_) => Some(SwitchOutcome::Unconfirmed),
+        };
+    }
+
+    fn outcome(self, result: &WalkOutcome) -> (SwitchOutcome, bool) {
+        match result {
+            WalkOutcome::Exhausted if self.failed => (SwitchOutcome::Failed, false),
+            WalkOutcome::Exhausted => (SwitchOutcome::Exhausted, false),
+            WalkOutcome::Withdrawn => (SwitchOutcome::Withdrawn, false),
+            WalkOutcome::Committed => (
+                self.interrupted.unwrap_or(SwitchOutcome::Unconfirmed),
+                self.delivered && self.interrupted.is_none(),
+            ),
+        }
+    }
+
+    fn sample(self, outcome: SwitchOutcome, now: Instant) -> Sample {
+        Sample::Switch {
+            outcome,
+            elapsed_ms: ms(now.saturating_duration_since(self.started)),
+            selection_ms: self.selection.map(ms),
+            preparation_ms: self.preparation.map(ms),
+            admission_ms: self.admission.map(ms),
+            attempts: self.attempts,
+        }
+    }
+}
+
+pub(super) struct Switch<'a> {
+    origin: Option<SwitchOrigin>,
+    health: &'a Health,
+    input: u64,
+    time: SwitchTime,
+    complete: bool,
+}
+
+impl Switch<'_> {
+    pub(super) fn selecting(&mut self) {
+        self.time.change(Stage::Selection, Instant::now());
+    }
+    pub(super) fn preparing(&mut self) {
+        self.time.attempts += 1;
+        self.time.change(Stage::Preparation, Instant::now());
+    }
+    pub(super) fn admitting(&mut self) {
+        self.time.change(Stage::Admission, Instant::now());
+    }
+    pub(super) fn admitted_or_declined(&mut self) {
+        self.time.change(Stage::Other, Instant::now());
+    }
+    pub(super) fn delivery(&mut self, delivery: PromptDelivery) {
+        self.time.delivery(delivery);
+    }
+    pub(super) fn failed(&mut self) {
+        self.time.failed = true;
+    }
+    pub(super) fn finish(mut self, result: &WalkOutcome) {
+        self.complete = true;
+        let (outcome, pending) = self.time.outcome(result);
+        self.save(outcome, pending);
+    }
+
+    fn save(&mut self, outcome: SwitchOutcome, pending: bool) {
+        let now = Instant::now();
+        self.time.change(Stage::Other, now);
+        let Some(origin) = self.origin.take() else {
+            return;
+        };
+        self.health.with(|session| {
+            session.send(
+                self.time.sample(outcome, now),
+                Some(&origin.key),
+                origin.harness.as_deref(),
+                origin.model.as_deref(),
+            );
+            if pending {
+                session.pending = Some(Continuation {
+                    input: self.input,
+                    timing: self.time,
+                    origin,
+                });
+            }
+        });
+    }
+}
+
+impl Drop for Switch<'_> {
+    fn drop(&mut self) {
+        if !self.complete {
+            self.save(SwitchOutcome::Failed, false);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn observe_delivery(
+        input: u64,
+        events: &[SessionActivity],
+    ) -> vapor_store::local_health::Switches {
+        use vapor_store::local_health::Development;
+        let directory = tempfile::tempdir().unwrap();
+        let store = Development::in_state(directory.path());
+        store.configure(true).unwrap();
+        let health = Health(Some(Arc::new(Mutex::new(Session {
+            observer: store.observe("synthetic".into()).unwrap(),
+            launch: None,
+            id: "synthetic".into(),
+            mode: ReviewMode::Auto,
+            model: None,
+            harness: None,
+            work: Work::default(),
+            review: None,
+            sequence: 0,
+            pending: None,
+        }))));
+        health.with(|session| {
+            session.harness = Some("from".into());
+            session.model = Some("original".into());
+        });
+        let mut switching = health.switching(7);
+        // The committed lease is visible by the time delivery returns.
+        health.with(|session| {
+            session.harness = Some("to".into());
+            session.model = Some("next".into());
+        });
+        switching.delivery(PromptDelivery::Sent { enters: 1 });
+        switching.finish(&WalkOutcome::Committed);
+        health.before_status(input);
+        for &activity in events {
+            health.event(&PoolEvent::SessionStatus {
+                session_id: vapor_proto::SessionId("synthetic".into()),
+                activity,
+                attention: None,
+                detail: None,
+            });
+        }
+        drop(health);
+        let switches = |harness, model| {
+            store
+                .report(Scope {
+                    harness: Some(harness),
+                    model: Some(model),
+                    ..Scope::default()
+                })
+                .unwrap()
+                .current
+                .switches
+        };
+        let target = switches("to", "next");
+        assert_eq!((target.continued, target.unconfirmed), (0, 0));
+        switches("from", "original")
+    }
+
+    #[test]
+    fn a_later_turn_cannot_confirm_an_interrupted_switch() {
+        use SessionActivity::*;
+        let changed = observe_delivery(8, &[Working]);
+        assert_eq!((changed.continued, changed.unconfirmed), (0, 1));
+        let direct = observe_delivery(7, &[Working, Idle, Working]);
+        assert_eq!((direct.continued, direct.unconfirmed), (1, 0));
+        for ended in [Idle, NeedsYou] {
+            let interrupted = observe_delivery(7, &[ended, Working]);
+            assert_eq!((interrupted.continued, interrupted.unconfirmed), (0, 1));
+        }
+    }
+
+    #[test]
+    fn a_started_client_is_unconfirmed_until_a_subsequent_work_signal() {
+        let start = Instant::now();
+        let mut timing = SwitchTime::new(start);
+        timing.change(Stage::Selection, start);
+        timing.change(Stage::Preparation, start + Duration::from_millis(30));
+        timing.change(Stage::Admission, start + Duration::from_millis(85));
+        timing.change(Stage::Other, start + Duration::from_millis(104));
+        assert_eq!(
+            timing.outcome(&WalkOutcome::Committed),
+            (SwitchOutcome::Unconfirmed, false)
+        );
+        timing.delivery(PromptDelivery::Sent { enters: 1 });
+        assert_eq!(
+            timing.outcome(&WalkOutcome::Committed),
+            (SwitchOutcome::Unconfirmed, true)
+        );
+        assert!(matches!(
+            timing.sample(SwitchOutcome::Continued, start + Duration::from_millis(170)),
+            Sample::Switch {
+                elapsed_ms: 170,
+                selection_ms: Some(30),
+                preparation_ms: Some(55),
+                admission_ms: Some(19),
+                ..
+            }
+        ));
+        timing.delivery(PromptDelivery::LeftInEditor);
+        assert_eq!(
+            timing.outcome(&WalkOutcome::Committed),
+            (SwitchOutcome::Failed, false)
+        );
+        timing.delivery(PromptDelivery::PersonTook { typed: false });
+        assert_eq!(
+            timing.outcome(&WalkOutcome::Committed),
+            (SwitchOutcome::Withdrawn, false)
+        );
+    }
+
+    #[test]
+    fn model_tool_and_unknown_work_exclude_idle_intervals() {
+        let start = Instant::now();
+        let mut work = Work::default();
+        let at = |ms| start + Duration::from_millis(ms);
+        assert!(
+            work.transition(Some(Activity::observed(Some("Thinking"))), start)
+                .is_none()
+        );
+        assert!(work.transition(Some(Activity::Model), at(10)).is_none());
+        assert!(matches!(
+            work.transition(Some(Activity::observed(Some("Searching"))), at(40)),
+            Some(Sample::Work { model_ms: 40, .. })
+        ));
+        assert!(matches!(
+            work.transition(None, at(140)),
+            Some(Sample::Work { tool_ms: 100, .. })
+        ));
+        assert!(
+            work.transition(
+                Some(Activity::observed(Some("not a known marker"))),
+                at(500)
+            )
+            .is_none()
+        );
+        assert!(matches!(
+            work.transition(None, at(510)),
+            Some(Sample::Work { unknown_ms: 10, .. })
+        ));
+    }
+
+    #[test]
+    fn a_persons_wait_is_separate_from_automatic_review_latency() {
+        let start = Instant::now();
+        let mut review = Review::default();
+        review.sample(ApprovalState::Reviewing, ReviewMode::Auto, start);
+        review.cause = Some(ReviewCause::JudgeUnavailable);
+        review.sample(
+            ApprovalState::Escalated,
+            ReviewMode::Auto,
+            start + Duration::from_millis(20),
+        );
+        let done = review.sample(
+            ApprovalState::Answered,
+            ReviewMode::Auto,
+            start + Duration::from_millis(820),
+        );
+        assert!(matches!(
+            done,
+            Sample::Approval {
+                outcome: ReviewOutcome::Answered,
+                cause: Some(ReviewCause::JudgeUnavailable),
+                reached_person: true,
+                review_ms: Some(20),
+                person_ms: Some(800),
+                ..
+            }
+        ));
+    }
+}

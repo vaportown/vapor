@@ -38,7 +38,13 @@ const TRAIL_WAIT_REPORT: &str = "trail session-waits";
 fn passive(command: &str) -> bool {
     matches!(
         command,
-        "telemetry" | "workflow" | "facts" | "describe" | "host health" | TRAIL_WAIT_REPORT
+        "telemetry"
+            | "workflow"
+            | "facts"
+            | "describe"
+            | "health"
+            | "host health"
+            | TRAIL_WAIT_REPORT
     )
 }
 
@@ -182,6 +188,7 @@ pub(crate) fn command_name(args: &[String]) -> &'static str {
         "workflow" => "workflow",
         "describe" => "describe",
         "facts" => "facts",
+        "health" => "health",
         "host" if second == Some("health") => "host health",
         "trail" if crate::trail::is_wait_report(&args[1..]) => TRAIL_WAIT_REPORT,
         "trail" => "trail",
@@ -365,4 +372,10 @@ mod tests {
         assert_eq!(name(&["/Users/me/some/path"]), "unknown");
         assert_eq!(name(&["--version"]), "version");
     }
+}
+
+#[test]
+fn local_health_does_not_start_analytics_even_with_unknown_arguments() {
+    let args = ["health".to_owned(), "--invalid".to_owned()];
+    assert!(passive(command_name(&args)));
 }

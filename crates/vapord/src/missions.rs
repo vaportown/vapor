@@ -472,6 +472,9 @@ async fn context(
                 private_mailbox_v1: context,
             }
         } else {
+            if let Some(permit) = state.development_permit() {
+                permit.admitted_run(&id, &run.admission.id);
+            }
             MissionLaunchContext::Ordinary(context)
         }))
     })
@@ -674,6 +677,7 @@ impl DaemonState {
             return Ok(());
         }
         let actual = measured(&home, &r.run).await;
+        let charge = actual.as_ref().map(MeasuredFuel::amount);
         let host = host.clone();
         let db = db.clone();
         let run = r.clone();
@@ -695,6 +699,25 @@ impl DaemonState {
             }
             Ok::<_,String>(())
         }).await.map_err(|err|err.to_string())??;
+        if let Some(microfuel) = charge
+            && r.actual_microfuel.is_none()
+            && !r.waits_for_mailbox()
+            && let Some(permit) = self.development_permit()
+        {
+            use vapor_store::local_health::{Purpose, Sample, Scope};
+            permit.record(
+                Scope {
+                    session: Some(&r.run.id),
+                    mission: Some(&r.run.mission_id),
+                    ..Scope::default()
+                },
+                Sample::Fuel {
+                    purpose: Purpose::User,
+                    microfuel,
+                },
+                Some(&format!("run/{}", r.run.id)),
+            );
+        }
         Ok(())
     }
 

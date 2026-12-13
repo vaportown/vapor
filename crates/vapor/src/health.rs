@@ -1,0 +1,348 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+//! A local snapshot. Reading it never attaches a daemon, changes a route,
+//! runs a client, or authorizes a paid task.
+
+mod native;
+pub(crate) use native::NativeTiming;
+
+use serde::Serialize;
+use std::fmt::Write;
+use vapor_os::host_health::HostHealth;
+use vapor_store::local_health::{Development, Distribution, Fraction, Report, Scope};
+
+const USAGE: &str = "usage: vapor health [--json] [--session ID] [--mission ID] [--harness ID] [--model ID] [--client VERSION] | development on|off";
+
+/// Start at the local client's submission boundary. No timing field
+/// enters the HTTP request. The host and client share one private store.
+pub(crate) struct Submission {
+    permit: vapor_store::local_health::Permit,
+    start: std::time::Instant,
+    submitted_ms: u64,
+}
+
+fn wall_ms() -> Option<u64> {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_millis()
+        .try_into()
+        .ok()
+}
+
+impl Submission {
+    pub(crate) fn begin() -> Option<Self> {
+        let start = std::time::Instant::now();
+        let submitted_ms = wall_ms()?;
+        let permit = Development::local()?.permit()?;
+        Some(Self {
+            permit,
+            start,
+            submitted_ms,
+        })
+    }
+
+    pub(crate) fn confirmed(self, task: &str) {
+        // Reject crossed clocks instead of attributing their skew to the
+        // network. The resulting observation never changes the launch.
+        if let Some(wall) = wall_ms().and_then(|now| now.checked_sub(self.submitted_ms))
+            && u128::from(wall).abs_diff(self.start.elapsed().as_millis()) <= 25
+        {
+            self.permit.record_submission(task, self.submitted_ms);
+        }
+    }
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Filters {
+    json: bool,
+    session: Option<String>,
+    mission: Option<String>,
+    harness: Option<String>,
+    model: Option<String>,
+    client: Option<String>,
+}
+
+impl Filters {
+    fn scope(&self) -> Scope<'_> {
+        Scope {
+            session: self.session.as_deref(),
+            mission: self.mission.as_deref(),
+            harness: self.harness.as_deref(),
+            model: self.model.as_deref(),
+            client: self.client.as_deref(),
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Request {
+    Development(bool),
+    Show(Filters),
+}
+
+impl Request {
+    pub(crate) fn parse(mut args: impl Iterator<Item = String>) -> Result<Self, String> {
+        let mut filters = Filters::default();
+        while let Some(flag) = args.next() {
+            let slot = match flag.as_str() {
+                "development" if filters == Filters::default() => {
+                    return match (args.next().as_deref(), args.next()) {
+                        (Some("on"), None) => Ok(Self::Development(true)),
+                        (Some("off"), None) => Ok(Self::Development(false)),
+                        _ => Err(USAGE.into()),
+                    };
+                }
+                "--json" if !filters.json => {
+                    filters.json = true;
+                    continue;
+                }
+                "--session" => &mut filters.session,
+                "--mission" => &mut filters.mission,
+                "--harness" => &mut filters.harness,
+                "--model" => &mut filters.model,
+                "--client" => &mut filters.client,
+                _ => return Err(USAGE.into()),
+            };
+            if slot.is_some() {
+                return Err(USAGE.into());
+            }
+            let value = args
+                .next()
+                .filter(|s| !s.trim().is_empty() && !s.starts_with('-') && s.len() <= 512)
+                .ok_or(USAGE)?;
+            *slot = Some(value);
+        }
+        Ok(Self::Show(filters))
+    }
+
+    pub(crate) fn run(self) -> Result<i32, String> {
+        let health = Development::local().ok_or("Cannot find the local Vapor state folder")?;
+        match self {
+            Self::Development(enabled) => {
+                health.configure(enabled)?;
+                if enabled {
+                    println!(
+                        "Development measurements are on for this installation. Vapor keeps up to 8,192 observations for seven days on this machine."
+                    );
+                } else {
+                    println!(
+                        "Development measurements are off. Vapor cleared the local observation history."
+                    );
+                }
+            }
+            Self::Show(filters) => {
+                let snapshot = Snapshot {
+                    version: 1,
+                    host: vapor_os::host_health::sample(),
+                    development: health.report(filters.scope())?,
+                };
+                if filters.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&snapshot)
+                            .map_err(|_| "Cannot encode local Health")?
+                    );
+                } else {
+                    print!("{}", snapshot.text());
+                }
+            }
+        }
+        Ok(0)
+    }
+}
+
+#[derive(Serialize)]
+struct Snapshot {
+    version: u8,
+    host: Option<HostHealth>,
+    development: Report,
+}
+
+fn percent(value: &Fraction) -> String {
+    value.percent.map_or_else(
+        || "unavailable".to_owned(),
+        |p| format!("{p:.1}% ({} of {})", value.numerator, value.denominator),
+    )
+}
+
+fn latency(value: &Distribution) -> String {
+    match (value.p50, value.p95) {
+        (Some(p50), Some(p95)) => {
+            format!("{p50} ms median, {p95} ms p95 ({} samples)", value.count)
+        }
+        _ => "unavailable".to_owned(),
+    }
+}
+
+fn bounded_latency(lower: &Distribution, upper: &Distribution) -> String {
+    match (lower.p50, upper.p50, lower.p95, upper.p95) {
+        (Some(a), Some(b), Some(c), Some(d)) if lower.count == upper.count => format!(
+            "{a} to {b} ms median, {c} to {d} ms p95 ({} samples)",
+            lower.count
+        ),
+        _ => "unavailable".to_owned(),
+    }
+}
+
+impl Snapshot {
+    fn text(&self) -> String {
+        let mut text = String::new();
+        let current = &self.development.current;
+        let approvals = &current.approvals;
+        let switches = &current.switches;
+        let dispatches = &current.dispatches;
+        let _ = writeln!(text, "Health  {}", current.build);
+        if approvals.waiting > 0 {
+            let _ = writeln!(
+                text,
+                "Last seen waiting for a person  {} requests",
+                approvals.waiting
+            );
+        }
+        let failed = switches.failed + dispatches.failed + approvals.failed;
+        if failed > 0 {
+            let _ = writeln!(
+                text,
+                "Failures  {} switches, {} dispatches, {} approvals",
+                switches.failed, dispatches.failed, approvals.failed
+            );
+        }
+        if let Some(host) = &self.host {
+            let mut readings = Vec::new();
+            if let Some(cpu) = host.cpu_busy_basis_points {
+                readings.push(format!("{:.1}% CPU", f64::from(cpu) / 100.0));
+            }
+            if let Some(available) = host.memory_available_bytes.or(host.memory_free_bytes) {
+                readings.push(format!(
+                    "{:.1} GiB memory available",
+                    available as f64 / 1073741824.0
+                ));
+            }
+            if let Some(disk) = &host.vapor_data_filesystem {
+                readings.push(format!(
+                    "{:.1} GiB disk free for Vapor",
+                    disk.space.available_bytes as f64 / 1073741824.0
+                ));
+            }
+            if !readings.is_empty() {
+                let _ = writeln!(text, "Host  {}", readings.join(", "));
+            }
+        } else {
+            let _ = writeln!(text, "Host measurements unavailable");
+        }
+        if !self.development.enabled {
+            let _ = writeln!(
+                text,
+                "Local development measurements are off. Run `vapor health development on` to record timings and outcomes on this machine."
+            );
+            return text;
+        }
+        if let Some(older) = &self.development.previous {
+            let _ = writeln!(
+                text,
+                "Other build  {} ({} observations, reported separately with --json)",
+                older.build, older.observations
+            );
+        }
+        if current.observations == 0 {
+            let _ = writeln!(
+                text,
+                "No matching observations for this build in the last seven days."
+            );
+            return text;
+        }
+        let _ = writeln!(
+            text,
+            "Last seven days  {} matching observations",
+            current.observations
+        );
+        let _ = writeln!(
+            text,
+            "Autonomy  {} automatic decisions without a person",
+            percent(&approvals.autonomy)
+        );
+        let _ = writeln!(
+            text,
+            "Approvals  {} reached a person, {} answered, {} withdrawn",
+            approvals.reached_person, approvals.answered, approvals.withdrawn
+        );
+        let _ = writeln!(text, "Review time  {}", latency(&approvals.review_ms));
+        let _ = writeln!(
+            text,
+            "Working time  {} tools, {} model, {} ms unclassified",
+            percent(&current.work.tool_share),
+            percent(&current.work.model_share),
+            current.work.unknown_ms
+        );
+        let _ = writeln!(
+            text,
+            "Switches  {} failed, {} unconfirmed, {} out of options",
+            percent(&switches.failure),
+            switches.unconfirmed,
+            switches.exhausted
+        );
+        let _ = writeln!(
+            text,
+            "Time to continue  {}",
+            latency(&switches.continued_ms)
+        );
+        let _ = writeln!(
+            text,
+            "Dispatches  {} failed, {} unconfirmed, {} rejected",
+            percent(&dispatches.failure),
+            dispatches.unconfirmed,
+            dispatches.rejected
+        );
+        let _ = writeln!(
+            text,
+            "Host receipt to first token  {}",
+            bounded_latency(
+                &dispatches.first_model_output_lower_ms,
+                &dispatches.first_model_output_upper_ms
+            )
+        );
+        for (name, rate) in [
+            ("Message output", &current.output.tokens_per_second),
+            (
+                "API request output",
+                &current.output.effective_api_tokens_per_second,
+            ),
+        ] {
+            if let (Some(min), Some(mean), Some(max)) = (rate.min, rate.mean, rate.max) {
+                let _ = writeln!(
+                    text,
+                    "{name}  {mean:.1} tokens/s average, {min} to {max} ({} samples)",
+                    rate.count
+                );
+            }
+        }
+        let _ = writeln!(
+            text,
+            "System fuel  {} of classified fuel, {} microfuel unclassified",
+            percent(&current.fuel.system_share_of_classified),
+            current.fuel.unknown_microfuel
+        );
+        text
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_evidence_does_not_look_like_a_zero_rate() {
+        assert_eq!(latency(&Distribution::default()), "unavailable");
+        assert_eq!(percent(&Fraction::default()), "unavailable");
+        assert_eq!(
+            percent(&Fraction {
+                numerator: 0,
+                denominator: 3,
+                percent: Some(0.0)
+            }),
+            "0.0% (0 of 3)"
+        );
+    }
+}

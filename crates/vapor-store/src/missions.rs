@@ -47,6 +47,11 @@ pub struct MeasuredFuel {
 }
 
 impl MeasuredFuel {
+    pub fn amount(&self) -> u64 {
+        // The constructor rejects negative receipts.
+        self.microfuel as u64
+    }
+
     /// Accept catalog identifiers as opaque, printable names across Trail versions.
     pub fn new(microfuel: i64, price_basis: Option<String>) -> Result<Self, String> {
         if microfuel < 0 {

@@ -62,6 +62,43 @@ fn lock<T>(m: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+struct AccountChange<'a> {
+    target: &'a str,
+    permit: Option<vapor_store::local_health::Permit>,
+    outcome: vapor_store::local_health::AccountOutcome,
+    start: std::time::Instant,
+    authentication: Option<std::time::Instant>,
+    verification: Option<std::time::Instant>,
+}
+
+impl Drop for AccountChange<'_> {
+    fn drop(&mut self) {
+        use vapor_store::local_health::{Sample, Scope};
+        let Some(permit) = &self.permit else { return };
+        let end = std::time::Instant::now();
+        let ms = |a: std::time::Instant, b: std::time::Instant| {
+            u64::try_from(b.saturating_duration_since(a).as_millis()).unwrap_or(u64::MAX)
+        };
+        let sample = Sample::AccountChange {
+            outcome: self.outcome,
+            elapsed_ms: ms(self.start, end),
+            check_ms: Some(ms(self.start, self.authentication.unwrap_or(end))),
+            authentication_ms: self
+                .authentication
+                .map(|a| ms(a, self.verification.unwrap_or(end))),
+            verification_ms: self.verification.map(|a| ms(a, end)),
+        };
+        permit.record(
+            Scope {
+                harness: Some(self.target),
+                ..Scope::default()
+            },
+            sample,
+            None,
+        );
+    }
+}
+
 struct SlotSwitchGuard {
     state: DaemonState,
     provider: ProviderKind,
@@ -412,6 +449,15 @@ impl DaemonState {
             + Sync
             + 'static,
     {
+        use vapor_store::local_health::AccountOutcome;
+        let mut change = AccountChange {
+            target: &target_id.0,
+            permit: self.development_permit(),
+            outcome: AccountOutcome::Refused,
+            start: std::time::Instant::now(),
+            authentication: None,
+            verification: None,
+        };
         let now = Self::now_secs();
         let snapshot = self.snapshot().await;
         let Some(target) = snapshot
@@ -534,6 +580,7 @@ impl DaemonState {
                     )),
                 });
             }
+            change.outcome = AccountOutcome::Failed;
             let mut changed = Vec::new();
             if let Some(ref prev) = previous
                 && prev.id != target.id
@@ -574,6 +621,7 @@ impl DaemonState {
 
         let home = self.effective_home_dir();
         let label = target.label.clone();
+        change.authentication = Some(std::time::Instant::now());
         let expected_for_worker = expected_email.clone();
         let profile_for_worker = browser_profile.clone();
         let state_for_cancel = self.clone();
@@ -697,8 +745,14 @@ impl DaemonState {
         }
 
         // Verify the active slot identity matches the target email.
+        change.verification = Some(std::time::Instant::now());
         let observed = (observe_email)().await;
         if observed.as_deref() != Some(expected_email.as_str()) {
+            change.outcome = if observed.is_some() {
+                AccountOutcome::WrongAccount
+            } else {
+                AccountOutcome::Unconfirmed
+            };
             let reason = match observed {
                 Some(found) => {
                     format!("Antigravity signed in as `{found}` instead of `{expected_email}`.")
@@ -812,6 +866,7 @@ impl DaemonState {
             self.emit_event(PoolEvent::AccountUpdated(row));
         }
 
+        change.outcome = AccountOutcome::Verified;
         Ok(SwitchSlotResponse {
             account_id: target.id,
             provider: target.provider,

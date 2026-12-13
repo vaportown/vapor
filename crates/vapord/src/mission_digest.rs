@@ -388,6 +388,7 @@ impl Job<'_> {
             request: &prompt,
             response: &answer,
         };
+        let observations = self.state.development_permit();
         let result = match self.verify_context(&record, generation, prev).await {
             Ok(()) => {
                 self.state
@@ -433,6 +434,37 @@ impl Job<'_> {
         .unwrap_or(false);
         if !charged {
             return Err("usage");
+        }
+        if let Some(permit) = observations {
+            use vapor_store::local_health::{Purpose, Sample, Scope};
+            let scope = Scope {
+                session: Some(&self.grant.session_id),
+                mission: Some(&self.effect.mission),
+                harness: Some(&account.id.0),
+                model: Some(&route.model),
+                client: None,
+            };
+            let operation = format!("digest/{}/{}", self.effect.mission, self.effect.key);
+            permit.record(
+                scope,
+                Sample::Fuel {
+                    purpose: Purpose::System,
+                    microfuel: amount,
+                },
+                Some(&operation),
+            );
+            if let Some(api_ms) = attempt.api_ms {
+                permit.record(
+                    scope,
+                    Sample::ClientTurn {
+                        first_token_at_ms: None,
+                        api_ms: Some(api_ms),
+                        output_tokens: Some(usage.output_tokens),
+                        first_token_ms: None,
+                    },
+                    Some(&operation),
+                );
+            }
         }
         if amount > self.grant.max_microfuel {
             return Err("budget");

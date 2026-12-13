@@ -1,0 +1,445 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+use super::observations::*;
+use serde::Serialize;
+
+#[derive(Debug, Default, Serialize)]
+pub struct Fraction {
+    pub numerator: u64,
+    pub denominator: u64,
+    pub percent: Option<f64>,
+}
+
+impl Fraction {
+    fn of(numerator: u64, denominator: u64) -> Self {
+        Self {
+            numerator,
+            denominator,
+            percent: (denominator > 0).then(|| 100.0 * numerator as f64 / denominator as f64),
+        }
+    }
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct Distribution {
+    pub count: usize,
+    pub min: Option<u64>,
+    pub mean: Option<f64>,
+    pub p50: Option<u64>,
+    pub p95: Option<u64>,
+    pub max: Option<u64>,
+}
+
+impl Distribution {
+    fn summarize(mut values: Vec<u64>) -> Self {
+        let count = values.len();
+        if count == 0 {
+            return Self::default();
+        }
+        values.sort_unstable();
+        let rank = |percent: usize| values[(count * percent).div_ceil(100) - 1];
+        let sum: u128 = values.iter().map(|&x| u128::from(x)).sum();
+        Self {
+            count,
+            min: values.first().copied(),
+            mean: Some(sum as f64 / count as f64),
+            p50: Some(rank(50)),
+            p95: Some(rank(95)),
+            max: values.last().copied(),
+        }
+    }
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct Accounts {
+    pub verified: u64,
+    pub refused: u64,
+    pub unconfirmed: u64,
+    pub failed: u64,
+    pub wrong_account: u64,
+    pub failure: Fraction,
+    pub verified_ms: Distribution,
+    pub failed_ms: Distribution,
+    pub check_ms: Distribution,
+    pub authentication_ms: Distribution,
+    pub verification_ms: Distribution,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct Switches {
+    pub continued: u64,
+    pub failed: u64,
+    pub exhausted: u64,
+    pub withdrawn: u64,
+    pub unconfirmed: u64,
+    pub failure: Fraction,
+    pub continued_ms: Distribution,
+    pub failed_ms: Distribution,
+    pub selection_ms: Distribution,
+    pub preparation_ms: Distribution,
+    pub admission_ms: Distribution,
+    pub attempts: Distribution,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct Approvals {
+    pub auto: u64,
+    pub review: u64,
+    pub off: u64,
+    pub reviewing: u64,
+    pub approved: u64,
+    pub waiting: u64,
+    pub answered: u64,
+    pub declined: u64,
+    pub withdrawn: u64,
+    pub failed: u64,
+    pub reached_person: u64,
+    pub causes: std::collections::BTreeMap<ReviewCause, u64>,
+    pub autonomy: Fraction,
+    pub technical_failure: Fraction,
+    pub review_ms: Distribution,
+    pub person_ms: Distribution,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct Dispatches {
+    pub attached: u64,
+    pub output: u64,
+    pub rejected: u64,
+    pub failed: u64,
+    pub unconfirmed: u64,
+    pub failure: Fraction,
+    pub admission_ms: Distribution,
+    pub pane_ms: Distribution,
+    pub wrapper_ms: Distribution,
+    pub client_to_host_ms: Distribution,
+    pub submit_to_output_lower_ms: Distribution,
+    pub submit_to_output_upper_ms: Distribution,
+    pub first_model_output_lower_ms: Distribution,
+    pub first_model_output_upper_ms: Distribution,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct Work {
+    pub tool_ms: u64,
+    pub model_ms: u64,
+    pub unknown_ms: u64,
+    pub tool_share: Fraction,
+    pub model_share: Fraction,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct Output {
+    pub first_token_ms: Distribution,
+    pub effective_api_tokens_per_second: Distribution,
+    pub tokens_per_second: Distribution,
+    pub output_tokens: u64,
+    pub generation_ms: u64,
+    pub unusable: u64,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct Fuel {
+    pub user_microfuel: u64,
+    pub system_microfuel: u64,
+    pub unknown_microfuel: u64,
+    pub system_share_of_classified: Fraction,
+    pub coverage: Fraction,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct Window {
+    pub build: String,
+    pub observations: usize,
+    pub oldest_at_secs: Option<u64>,
+    pub newest_at_secs: Option<u64>,
+    pub switches: Switches,
+    pub account_changes: Accounts,
+    pub approvals: Approvals,
+    pub dispatches: Dispatches,
+    pub work: Work,
+    pub output: Output,
+    pub fuel: Fuel,
+}
+
+#[derive(Default)]
+struct Series {
+    verified: Vec<u64>,
+    account_failed: Vec<u64>,
+    check: Vec<u64>,
+    authentication: Vec<u64>,
+    verification: Vec<u64>,
+    first_token: Vec<u64>,
+    api: Vec<u64>,
+    continued: Vec<u64>,
+    failed: Vec<u64>,
+    selection: Vec<u64>,
+    preparation: Vec<u64>,
+    admission: Vec<u64>,
+    attempts: Vec<u64>,
+    review: Vec<u64>,
+    person: Vec<u64>,
+    admission_dispatch: Vec<u64>,
+    pane: Vec<u64>,
+    wrapper: Vec<u64>,
+    client_to_host: Vec<u64>,
+    submit_to_output_lower: Vec<u64>,
+    submit_to_output_upper: Vec<u64>,
+    first_output_lower: Vec<u64>,
+    first_output_upper: Vec<u64>,
+    tokens: Vec<u64>,
+    automatic: u64,
+    interrupted: u64,
+    attempted: u64,
+}
+
+fn rate(tokens: u64, time_ms: u64) -> Option<u64> {
+    if tokens == 0 || time_ms == 0 {
+        return None;
+    }
+    let value = (u128::from(tokens) * 1000 + u128::from(time_ms / 2)) / u128::from(time_ms);
+    u64::try_from(value).ok()
+}
+
+impl Window {
+    pub(super) fn from_rows(build: &str, rows: impl Iterator<Item = (u64, Sample)>) -> Self {
+        let mut window = Self {
+            build: build.into(),
+            ..Self::default()
+        };
+        let mut series = Series::default();
+        for (time, sample) in rows {
+            window.oldest_at_secs = Some(window.oldest_at_secs.unwrap_or(time).min(time));
+            window.newest_at_secs = Some(window.newest_at_secs.unwrap_or(time).max(time));
+            window.observations += 1;
+            window.observe(sample, &mut series);
+        }
+        window.finish(series);
+        window
+    }
+
+    fn observe(&mut self, sample: Sample, series: &mut Series) {
+        match sample {
+            Sample::AccountChange {
+                outcome,
+                elapsed_ms,
+                check_ms,
+                authentication_ms,
+                verification_ms,
+            } => {
+                let account = &mut self.account_changes;
+                match outcome {
+                    AccountOutcome::Verified => {
+                        account.verified += 1;
+                        series.verified.push(elapsed_ms);
+                    }
+                    AccountOutcome::Failed => {
+                        account.failed += 1;
+                        series.account_failed.push(elapsed_ms);
+                    }
+                    AccountOutcome::WrongAccount => {
+                        account.wrong_account += 1;
+                        series.account_failed.push(elapsed_ms);
+                    }
+                    AccountOutcome::Refused => account.refused += 1,
+                    AccountOutcome::Unconfirmed => account.unconfirmed += 1,
+                }
+                series.check.extend(check_ms);
+                series.authentication.extend(authentication_ms);
+                series.verification.extend(verification_ms);
+            }
+            Sample::ClientTurn {
+                first_token_ms,
+                api_ms,
+                output_tokens,
+                ..
+            } => {
+                series.first_token.extend(first_token_ms);
+                if let Some(rate) = output_tokens
+                    .zip(api_ms)
+                    .and_then(|(tokens, time)| rate(tokens, time))
+                {
+                    series.api.push(rate);
+                }
+            }
+            Sample::Switch {
+                outcome,
+                elapsed_ms,
+                selection_ms,
+                preparation_ms,
+                admission_ms,
+                attempts,
+            } => {
+                let switches = &mut self.switches;
+                match outcome {
+                    SwitchOutcome::Continued => {
+                        switches.continued += 1;
+                        series.continued.push(elapsed_ms);
+                    }
+                    SwitchOutcome::Failed => {
+                        switches.failed += 1;
+                        series.failed.push(elapsed_ms);
+                    }
+                    SwitchOutcome::Withdrawn => switches.withdrawn += 1,
+                    SwitchOutcome::Exhausted => switches.exhausted += 1,
+                    SwitchOutcome::Unconfirmed => switches.unconfirmed += 1,
+                }
+                series.selection.extend(selection_ms);
+                series.preparation.extend(preparation_ms);
+                series.admission.extend(admission_ms);
+                series.attempts.push(attempts);
+            }
+            Sample::Approval {
+                outcome,
+                mode,
+                reached_person,
+                cause,
+                review_ms,
+                person_ms,
+            } => {
+                let approvals = &mut self.approvals;
+                match mode {
+                    ReviewMode::Auto => {
+                        approvals.auto += 1;
+                        series.automatic += u64::from(outcome == ReviewOutcome::Approved);
+                        series.interrupted += u64::from(reached_person);
+                    }
+                    ReviewMode::Review => approvals.review += 1,
+                    ReviewMode::Off => approvals.off += 1,
+                }
+                approvals.reached_person += u64::from(reached_person);
+                if reached_person && let Some(why) = cause {
+                    *approvals.causes.entry(why).or_default() += 1;
+                }
+                if let Some(failure) = outcome.technical_failure(mode, cause) {
+                    series.attempted += 1;
+                    approvals.failed += u64::from(failure);
+                }
+                match outcome {
+                    ReviewOutcome::Reviewing => approvals.reviewing += 1,
+                    ReviewOutcome::Approved => approvals.approved += 1,
+                    ReviewOutcome::Escalated => approvals.waiting += 1,
+                    ReviewOutcome::Answered => approvals.answered += 1,
+                    ReviewOutcome::Declined => approvals.declined += 1,
+                    ReviewOutcome::Withdrawn => approvals.withdrawn += 1,
+                    ReviewOutcome::Failed => {}
+                }
+                series.review.extend(review_ms);
+                series.person.extend(person_ms);
+            }
+            Sample::Dispatch {
+                outcome,
+                admission_ms,
+                pane_ms,
+                wrapper_ms,
+                first_model_output_ms,
+                client_to_host_ms,
+                ..
+            } => {
+                let dispatches = &mut self.dispatches;
+                match outcome {
+                    DispatchOutcome::Rejected => dispatches.rejected += 1,
+                    DispatchOutcome::Failed => dispatches.failed += 1,
+                    DispatchOutcome::Unconfirmed => dispatches.unconfirmed += 1,
+                    DispatchOutcome::Attached => dispatches.attached += 1,
+                    DispatchOutcome::Output => dispatches.output += 1,
+                }
+                series.admission_dispatch.extend(admission_ms);
+                series.pane.extend(pane_ms);
+                series.wrapper.extend(wrapper_ms);
+                series.client_to_host.extend(client_to_host_ms);
+                if let Some(bounds) = first_model_output_ms {
+                    if let Some(delta) = client_to_host_ms
+                        && let Some(upper) = delta.checked_add(bounds.upper)
+                        && let Some(lower) = delta.checked_add(bounds.lower)
+                    {
+                        series.submit_to_output_lower.push(lower);
+                        series.submit_to_output_upper.push(upper);
+                    }
+                    series.first_output_lower.push(bounds.lower);
+                    series.first_output_upper.push(bounds.upper);
+                }
+            }
+            Sample::Work {
+                tool_ms,
+                model_ms,
+                unknown_ms,
+            } => {
+                let work = &mut self.work;
+                work.tool_ms = work.tool_ms.saturating_add(tool_ms);
+                work.model_ms = work.model_ms.saturating_add(model_ms);
+                work.unknown_ms = work.unknown_ms.saturating_add(unknown_ms);
+            }
+            Sample::Generation {
+                output_tokens,
+                generation_ms,
+            } => {
+                let output = &mut self.output;
+                let Some(per_second) = rate(output_tokens, generation_ms) else {
+                    output.unusable += 1;
+                    return;
+                };
+                series.tokens.push(per_second);
+                output.output_tokens = output.output_tokens.saturating_add(output_tokens);
+                output.generation_ms = output.generation_ms.saturating_add(generation_ms);
+            }
+            Sample::Fuel { purpose, microfuel } => {
+                let total = match purpose {
+                    Purpose::User => &mut self.fuel.user_microfuel,
+                    Purpose::System => &mut self.fuel.system_microfuel,
+                    Purpose::Unknown => &mut self.fuel.unknown_microfuel,
+                };
+                *total = total.saturating_add(microfuel);
+            }
+        }
+    }
+
+    fn finish(&mut self, series: Series) {
+        let acc = &mut self.account_changes;
+        let failure = acc.failed + acc.wrong_account;
+        acc.failure = Fraction::of(failure, acc.verified + failure);
+        acc.verified_ms = Distribution::summarize(series.verified);
+        acc.failed_ms = Distribution::summarize(series.account_failed);
+        acc.check_ms = Distribution::summarize(series.check);
+        acc.authentication_ms = Distribution::summarize(series.authentication);
+        acc.verification_ms = Distribution::summarize(series.verification);
+        self.output.first_token_ms = Distribution::summarize(series.first_token);
+        self.output.effective_api_tokens_per_second = Distribution::summarize(series.api);
+        let s = &mut self.switches;
+        s.failure = Fraction::of(s.failed, s.failed + s.continued);
+        s.continued_ms = Distribution::summarize(series.continued);
+        s.failed_ms = Distribution::summarize(series.failed);
+        s.selection_ms = Distribution::summarize(series.selection);
+        s.preparation_ms = Distribution::summarize(series.preparation);
+        s.admission_ms = Distribution::summarize(series.admission);
+        s.attempts = Distribution::summarize(series.attempts);
+        let a = &mut self.approvals;
+        a.autonomy = Fraction::of(series.automatic, series.automatic + series.interrupted);
+        a.technical_failure = Fraction::of(a.failed, series.attempted);
+        a.review_ms = Distribution::summarize(series.review);
+        a.person_ms = Distribution::summarize(series.person);
+        let d = &mut self.dispatches;
+        d.failure = Fraction::of(d.failed, d.attached + d.output + d.failed);
+        d.admission_ms = Distribution::summarize(series.admission_dispatch);
+        d.pane_ms = Distribution::summarize(series.pane);
+        d.wrapper_ms = Distribution::summarize(series.wrapper);
+        d.client_to_host_ms = Distribution::summarize(series.client_to_host);
+        d.submit_to_output_lower_ms = Distribution::summarize(series.submit_to_output_lower);
+        d.submit_to_output_upper_ms = Distribution::summarize(series.submit_to_output_upper);
+        d.first_model_output_lower_ms = Distribution::summarize(series.first_output_lower);
+        d.first_model_output_upper_ms = Distribution::summarize(series.first_output_upper);
+        let w = &mut self.work;
+        let work = w
+            .tool_ms
+            .saturating_add(w.model_ms)
+            .saturating_add(w.unknown_ms);
+        w.tool_share = Fraction::of(w.tool_ms, work);
+        w.model_share = Fraction::of(w.model_ms, work);
+        self.output.tokens_per_second = Distribution::summarize(series.tokens);
+        let f = &mut self.fuel;
+        let classified = f.user_microfuel.saturating_add(f.system_microfuel);
+        f.system_share_of_classified = Fraction::of(f.system_microfuel, classified);
+        f.coverage = Fraction::of(classified, classified.saturating_add(f.unknown_microfuel));
+    }
+}
