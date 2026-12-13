@@ -54,10 +54,20 @@ For longer-lived internal or external upstream change requests across GitHub/GHE
 - `vapor notification ls` lists what needs the person on this host. The local person’s app uses `vapor notification form list|show|answer` to review and answer an offered request. A wrapped session can ask the person and wait for their reply.
 - The person can share one offered form with a paired device. `vapor notification paired prepare --stdin` shows the recipient and form. Only the person can use `vapor notification paired approve --stdin` to grant access, `vapor notification paired grants --stdin` to find grant IDs on this host, or `vapor notification paired revoke --stdin` to withdraw access.
 
+## Session summaries
+
+Vapor names each session automatically. The title follows the latest chapter. The person's local client uses `vapor history session-summaries --query-stdin` to read verified chapters and latest turns. A wrapped session cannot read that private history.
+
 ## Resume a Claude conversation
 
 - `vapor sessions resume` lists Claude sessions lost to a crash or reboot. `vapor sessions resume <session-id>` opens one again in its own Rex pane, where its conversation stopped.
 - `vapor sessions resume <conversation-id>` opens a Claude conversation started outside Vapor, such as one run with `claude --resume`, in its own Rex pane under Vapor. Vapor takes the newest copy from the profile of any Claude harness or from `~/.claude`, and opens it in the folder its transcript last recorded. Exit any client that runs the conversation first. Run it only when the person asks, because it starts a session on one of their harnesses.
+
+## Health
+
+Run `vapor health` for this machine's readings and the current build's observed outcomes. Add `--json` for distributions and a separate comparison window. Restrict measurements with `--session ID`, `--mission ID`, `--harness ID`, `--model ID`, or `--client VERSION`. A missing observation means the client or build supplied no evidence.
+
+Development measurements stay on this machine. Only the person can change capture from a terminal outside a Vapor session. `vapor health development on` enables capture for new sessions. `vapor health development off` stops capture and clears the local measurements.
 
 ## Trails and fuel
 

@@ -374,6 +374,24 @@ impl SqliteConn {
         .map_err(text)
     }
 
+    /// Observation writers must never queue behind a lock held by the workload.
+    /// Only the explicit opt-in command creates this database or configures WAL.
+    pub(crate) fn open_observer(path: &Path) -> Result<Self, String> {
+        sqlite_init();
+        let db = Self(
+            Connection::open_with_flags(
+                path,
+                OpenFlags::SQLITE_OPEN_READ_WRITE
+                    | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                    | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+            )
+            .map_err(text)?,
+        );
+        db.set_busy_timeout(std::time::Duration::ZERO)?;
+        db.exec_batch("PRAGMA synchronous=NORMAL; PRAGMA trusted_schema=OFF;")?;
+        Ok(db)
+    }
+
     pub fn open_file(path: &Path) -> Result<Self, String> {
         sqlite_init();
         let parent = path.parent().filter(|p| !p.as_os_str().is_empty());

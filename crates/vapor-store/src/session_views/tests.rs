@@ -555,7 +555,7 @@ fn a_replica_cannot_supply_or_replace_a_local_launch_attachment() {
     };
     assert_eq!(record.session_id, local.session_id);
     assert_eq!(record.rex_block, None);
-    assert_eq!(record.title, "Reviewed 2");
+    assert_eq!(record.title, local.title);
 }
 
 #[test]

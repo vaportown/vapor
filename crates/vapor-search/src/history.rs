@@ -6,7 +6,7 @@
 
 mod digests;
 pub mod vectors;
-pub use digests::{DigestCommit, DigestSource, DigestState, DigestTurn};
+pub use digests::{ChapterText, DigestCommit, DigestSource, DigestState, DigestText, DigestTurn};
 
 use crate::{Document, QueryVector, SearchError, SearchIndex, source};
 use serde::{Deserialize, Serialize};
@@ -235,6 +235,7 @@ impl SearchIndex {
         conn.exec_batch("PRAGMA secure_delete=ON;")
             .map_err(SearchError::from_index)?;
         let features = crate::create(&conn)?;
+        digests::discard_checkpoints(&conn).map_err(SearchError::from_index)?;
         Ok(Self {
             conn,
             path: Some(path.into()),
@@ -325,7 +326,7 @@ impl SearchIndex {
                         continue;
                     }
                     changed +=
-                        apply_change(conn, host, &batch.session_id, &project, change, persist)?;
+                        apply_change(conn, host, &batch.session_id, &project, change, "", persist)?;
                 }
                 if persist && changed > 0 {
                     bump(conn)?;
@@ -526,6 +527,7 @@ fn apply_change(
     session: &str,
     project: &str,
     change: Change,
+    title: &str,
     persist: bool,
 ) -> Result<usize, String> {
     let exchange = match &change {
@@ -584,14 +586,16 @@ fn apply_change(
             }
             let doc = key(kind, session, &exchange_id, host);
             let at_ms = started_at_secs * 1000;
+            let title = scrub(title);
             let digest = format!("{:x}", Sha256::digest(text.as_bytes()));
             let existing = conn.query_cached(
-                "SELECT 1 FROM docs WHERE doc=?1 AND project=?2 AND at_ms=?3 AND source_version=?4",
+                "SELECT 1 FROM docs WHERE doc=?1 AND project=?2 AND at_ms=?3 AND source_version=?4 AND title=?5",
                 &[
                     doc.as_str().into(),
                     project.into(),
                     at_ms.into(),
                     digest.as_str().into(),
+                    title.as_str().into(),
                 ],
             )?;
             if !existing.is_empty() {
@@ -620,7 +624,11 @@ fn apply_change(
                     class,
                     project: project.into(),
                     at_ms,
-                    title: String::new(),
+                    title: if ordinal == 0 {
+                        title.clone()
+                    } else {
+                        String::new()
+                    },
                     text: passage,
                     facts: Vec::new(),
                     vector: None,

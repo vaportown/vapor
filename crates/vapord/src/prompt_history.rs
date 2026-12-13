@@ -29,6 +29,7 @@ pub(crate) fn routes() -> Router<DaemonState> {
         .merge(summary_policy::routes())
         .route("/v1/history/prompts", get(read))
         .route("/v1/history/chapters", get(chapters::read))
+        .route("/v1/history/session-summaries", post(chapters::summaries))
         .route("/v1/history/apply", post(apply))
         .route("/v1/history/plan", post(plan))
         .route("/v1/history/embed", post(embed_next))
@@ -494,6 +495,8 @@ mod tests {
                 expected
             );
             assert_eq!(meta.has_feature(vapor_proto::chapters::FEATURE), expected);
+            assert_eq!(meta.has_feature("history-session-summaries-v1"), expected);
+            assert!(!meta.has_feature("rename"));
             assert_eq!(
                 meta.has_feature(vapor_proto::chapters::COMPLETION_FEATURE),
                 expected
@@ -510,32 +513,17 @@ mod tests {
             .issue("history-fixture", "wake")
             .unwrap()
             .unwrap();
+        let local = crate::http::router(state.clone());
         for (app, token, status) in [
-            (
-                crate::http::router(state.clone()),
-                "",
-                StatusCode::UNAUTHORIZED,
-            ),
-            (
-                crate::http::router(state.clone()),
-                wrapper.as_str(),
-                StatusCode::FORBIDDEN,
-            ),
-            (
-                crate::http::router(state.clone()),
-                session.as_str(),
-                StatusCode::FORBIDDEN,
-            ),
+            (local.clone(), "", StatusCode::UNAUTHORIZED),
+            (local.clone(), wrapper.as_str(), StatusCode::FORBIDDEN),
+            (local.clone(), session.as_str(), StatusCode::FORBIDDEN),
             (
                 crate::http::relay_router(state.clone()),
                 "local-test",
                 StatusCode::NOT_FOUND,
             ),
-            (
-                crate::http::router(state.clone()),
-                "local-test",
-                StatusCode::OK,
-            ),
+            (local, "local-test", StatusCode::OK),
         ] {
             let mut req = Request::builder().uri("/v1/history/prompts");
             if !token.is_empty() {

@@ -26,7 +26,7 @@ use vapor_proto::{
     ClaimResetResponse, DismissTaskResponse, DispatchRequest, DispatchResponse, EmitEventRequest,
     FocusTaskResponse, HandoffReceipt, HoldAccountRequest, HostSummary, ImportAccountsResponse,
     Lease, LeaseToken, PluginInfo, PoolEvent, PoolSnapshot, ProjectInfo, RemoveAccountConflict,
-    RemoveAccountResponse, RenameTaskRequest, TaskRecord, TaskState,
+    RemoveAccountResponse, TaskRecord, TaskState,
 };
 use vapor_providers::codex_rpc::ClaimRequester;
 
@@ -196,7 +196,6 @@ fn scoped_router(
         .route("/v1/tasks/{id}/approvals", get(task_approvals))
         .route("/v1/sessions/adopt", post(adopt_session))
         .route("/v1/tasks/{id}/focus", post(focus_task))
-        .route("/v1/tasks/{id}/rename", post(rename_task))
         .route("/v1/tasks/{id}/close", post(close_task))
         .route("/v1/tasks/{id}/archive", post(archive_selected))
         .route("/v1/tasks/{id}/resume", post(resume_task))
@@ -1017,21 +1016,6 @@ async fn resume_task(
     }
 }
 
-async fn rename_task(
-    State(state): State<DaemonState>,
-    Path(id): Path<String>,
-    Json(req): Json<RenameTaskRequest>,
-) -> Result<Json<TaskRecord>, (StatusCode, String)> {
-    match state
-        .rename_task(&id, req.title.as_deref())
-        .await
-        .map_err(internal_error)?
-    {
-        Some(task) => Ok(Json(task)),
-        None => Err((StatusCode::NOT_FOUND, format!("session '{id}' not found"))),
-    }
-}
-
 fn task_control_error(err: crate::state::TaskControlError) -> (StatusCode, String) {
     use crate::state::TaskControlError;
     match err {
@@ -1230,7 +1214,7 @@ mod tests {
         listing: Mutex<Sender<()>>,
         answer: Mutex<Receiver<()>>,
         opened: Mutex<Sender<String>>,
-        lose_ack: bool,
+        block: Result<Option<&'static str>, &'static str>,
         list_error: Option<&'static str>,
     }
 
@@ -1253,13 +1237,10 @@ mod tests {
             _: ProviderKind,
         ) -> Result<RexSpawnResult, String> {
             let _ = self.opened.lock().unwrap().send(task_id.to_string());
-            if self.lose_ack {
-                return Err("Rex did not return a receipt".into());
-            }
             Ok(RexSpawnResult {
                 session_id: "session:1".into(),
                 window_id: Some("window:1".into()),
-                block_id: Some("block:1".into()),
+                block_id: self.block?.map(String::from),
             })
         }
         fn create_window(
@@ -1412,6 +1393,120 @@ mod tests {
         }
     }
 
+    async fn observe_legacy_dispatch(
+        block: Result<Option<&'static str>, &'static str>,
+    ) -> (
+        tempfile::TempDir,
+        DaemonState,
+        vapor_store::local_health::Development,
+        String,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let (listing, _) = channel();
+        let (_, answer) = channel();
+        let (opened, openings) = channel();
+        let state = DaemonState::new(
+            Default::default(),
+            Some(dir.path().join("state.json")),
+            None,
+        )
+        .with_home_dir(dir.path().to_owned())
+        .with_rex_client(Arc::new(GatedRex {
+            listing: Mutex::new(listing),
+            answer: Mutex::new(answer),
+            opened: Mutex::new(opened),
+            block,
+            list_error: None,
+        }));
+        state.skip_auto_name_for_test();
+        let local = vapor_store::local_health::Development::in_state(dir.path());
+        local.configure(true).unwrap();
+        state.local_health(Some(local.clone()));
+        let (status, _) = send_dispatch(
+            router_with_auth(state.clone(), Some("fixture".into())),
+            "/v1/dispatch",
+            &serde_json::json!({"prompt":"test launch","provider":"codex"}),
+            "fixture",
+        )
+        .await;
+        assert_eq!(status, if block.is_err() { 502 } else { 200 });
+        let id = openings.try_recv().unwrap();
+        assert!(openings.try_recv().is_err());
+        (dir, state, local, id)
+    }
+
+    fn local_wrapper(state: &DaemonState) -> vapor_proto::AttachTaskRequest {
+        vapor_proto::AttachTaskRequest {
+            native_session_id: None,
+            pid: std::process::id(),
+            host_id: Some(state.host_id().clone()),
+            session_id: vapor_proto::SessionId("local-wrapper".into()),
+            account_id: vapor_proto::AccountId("codex:fixture".into()),
+            rex_block: Some("block:1".into()),
+        }
+    }
+
+    // spec[verify health.delivery.outcomes]
+    #[tokio::test]
+    async fn legacy_dispatch_health_needs_a_local_wrapper_for_attachment() {
+        let (_dir, state, local, id) = observe_legacy_dispatch(Ok(Some("block:1"))).await;
+        let attach = local_wrapper(&state);
+        for (host, pid, session) in [
+            (
+                Some(vapor_proto::HostId("other".into())),
+                attach.pid,
+                "peer",
+            ),
+            (None, attach.pid, "unknown"),
+            (attach.host_id.clone(), 0, "missing-pid"),
+            (attach.host_id.clone(), attach.pid, ""),
+        ] {
+            let mut unverified = attach.clone();
+            unverified.host_id = host;
+            unverified.pid = pid;
+            unverified.session_id = vapor_proto::SessionId(session.into());
+            // Legacy registration remains available. It cannot prove local delivery.
+            state.attach_task(&id, unverified).await.unwrap().unwrap();
+            let d = local.report(Default::default()).unwrap().current.dispatches;
+            assert_eq!((d.unconfirmed, d.attached), (1, 0), "{session:?}");
+        }
+        state.attach_task(&id, attach).await.unwrap().unwrap();
+        let d = local.report(Default::default()).unwrap().current.dispatches;
+        assert_eq!((d.unconfirmed, d.attached, d.pane_ms.count), (0, 1, 1));
+    }
+
+    // spec[verify health.delivery.outcomes]
+    #[tokio::test]
+    async fn legacy_dispatch_health_distinguishes_missing_ack_from_launch_failure() {
+        let (_dir, state, local, id) =
+            observe_legacy_dispatch(Err("Rex did not answer in time")).await;
+        let d = local.report(Default::default()).unwrap().current.dispatches;
+        assert_eq!((d.unconfirmed, d.failed), (1, 0));
+        state
+            .attach_task(&id, local_wrapper(&state))
+            .await
+            .unwrap()
+            .unwrap();
+        let d = local.report(Default::default()).unwrap().current.dispatches;
+        assert_eq!((d.unconfirmed, d.failed, d.attached), (0, 0, 1));
+        let (_dir, _, local, _) = observe_legacy_dispatch(Err("failed to run rex")).await;
+        let d = local.report(Default::default()).unwrap().current.dispatches;
+        assert_eq!((d.unconfirmed, d.failed), (0, 1));
+    }
+
+    // spec[verify health.sample.evidence]
+    #[tokio::test]
+    async fn legacy_dispatch_health_omits_pane_time_without_a_confirmed_block() {
+        let (_dir, state, local, id) = observe_legacy_dispatch(Ok(None)).await;
+        state
+            .attach_task(&id, local_wrapper(&state))
+            .await
+            .unwrap()
+            .unwrap();
+        let d = local.report(Default::default()).unwrap().current.dispatches;
+        assert_eq!((d.attached, d.pane_ms.count), (1, 0));
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn local_dispatch_receipts_never_repeat_a_rex_launch() {
         use serde_json::json;
@@ -1438,9 +1533,14 @@ mod tests {
                 listing: Mutex::new(listing),
                 answer: Mutex::new(answer),
                 opened: Mutex::new(opened),
-                lose_ack,
+                block: if lose_ack {
+                    Err("Rex did not return a receipt")
+                } else {
+                    Ok(Some("block:1"))
+                },
                 list_error,
             }));
+            state.skip_auto_name_for_test();
             let app = router_with_auth(state.clone(), Some("fixture".into()));
             let mut body = json!({
                 "prompt":"a private test prompt",
@@ -1539,10 +1639,31 @@ mod tests {
                 assert!(state.list_tasks().is_empty());
                 continue;
             }
+            // spec[verify health.sample.evidence]
+            let local = vapor_store::local_health::Development::in_state(dir.path());
+            if lose_ack {
+                local.configure(true).unwrap();
+                state.local_health(Some(local.clone()));
+            }
             let (first, second) = tokio::join!(
                 send_routed(app.clone(), &body, "fixture"),
                 send_routed(app.clone(), &body, "fixture"),
             );
+            if lose_ack {
+                let window = local.report(Default::default()).unwrap().current;
+                assert_eq!(
+                    window.dispatches.unconfirmed,
+                    1,
+                    "provider={provider:?} statuses=({},{}) observations={} failed={} attached={} rejected={}",
+                    first.0,
+                    second.0,
+                    window.observations,
+                    window.dispatches.failed,
+                    window.dispatches.attached,
+                    window.dispatches.rejected,
+                );
+                assert_eq!(window.observations, 1, "replay counted as a new attempt");
+            }
             let id = openings.try_recv().expect("Rex opened one pane");
             if let Some(provider) = provider {
                 let tasks = state.list_tasks();
@@ -1653,7 +1774,7 @@ mod tests {
                 listing: Mutex::new(listing),
                 answer: Mutex::new(answer),
                 opened: Mutex::new(opened),
-                lose_ack: false,
+                block: Ok(Some("block:1")),
                 list_error: None,
             }));
         let mut events = state.subscribe();
@@ -1722,7 +1843,7 @@ mod tests {
                 listing: Mutex::new(listing),
                 answer: Mutex::new(answer),
                 opened: Mutex::new(opened),
-                lose_ack: false,
+                block: Ok(Some("block:1")),
                 list_error: None,
             }));
 
@@ -1767,7 +1888,7 @@ mod tests {
                 listing: Mutex::new(listing),
                 answer: Mutex::new(answer),
                 opened: Mutex::new(opened),
-                lose_ack: false,
+                block: Ok(Some("block:1")),
                 list_error: None,
             }));
 

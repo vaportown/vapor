@@ -423,7 +423,6 @@ mod tests {
             model: None,
             attention: None,
             origin: TaskOrigin::Dispatch,
-            title_pinned: false,
             facets: BTreeMap::new(),
         }
     }
@@ -674,6 +673,34 @@ mod tests {
             0x02, 0x07, 0x01, 0x01, b'w', 0x01, b'f', 0x00, 0x00, // 1 import -> forbidden!
         ];
         assert!(WasmComputeInstance::instantiate(&wasm_with_import).is_err());
+    }
+
+    #[test]
+    fn navigation_refresh_selects_one_session_even_if_hosts_reuse_an_id() {
+        let mut a = mk_task("same", "First", TaskState::Working, 110);
+        let mut b = mk_task("same", "Second", TaskState::Working, 100);
+        a.host_id = Some(vapor_proto::HostId("studio".into()));
+        b.host_id = Some(vapor_proto::HostId("laptop".into()));
+        let mut browser = SessionBrowser::new();
+        let initial = browser.present(&[a.clone(), b.clone()], ViewportClass::Compact);
+        assert_eq!(
+            initial.sections[0]
+                .rows
+                .iter()
+                .filter(|r| r.selected)
+                .count(),
+            1
+        );
+        assert!(initial.sections[0].rows[0].selected);
+        browser.move_in_view(&initial, 1);
+        let moved = browser.present(&[a.clone(), b.clone()], ViewportClass::Compact);
+        assert!(!moved.sections[0].rows[0].selected);
+        assert!(moved.sections[0].rows[1].selected);
+        b.updated_at_secs = 120;
+        let refreshed = browser.present(&[a, b.clone()], ViewportClass::Compact);
+        assert!(refreshed.sections[0].rows[0].selected);
+        assert_eq!(refreshed.sections[0].rows[0].task, b);
+        assert!(!refreshed.sections[0].rows[1].selected);
     }
 
     #[test]

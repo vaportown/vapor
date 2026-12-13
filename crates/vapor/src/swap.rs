@@ -4,6 +4,7 @@
 //! In-place PTY swap engine (`PtySessionRunner`) driving `portable-pty`,
 //! `vapor-vt`, `vapor-core::InPlaceRotation`, and `vapor-providers`.
 
+mod health;
 mod program_status;
 use program_status::ReportedStatuses;
 
@@ -45,7 +46,7 @@ use vapor_vt::{
     shows_draft,
 };
 
-use crate::approvals::{ApprovalSettings, Approver, LastScreen, SessionFacts};
+use crate::approvals::{ApprovalSettings, Approver, LastScreen, MenuInput, SessionFacts};
 use crate::autopilot::{
     AccountCopier, Continuation, ContinueAction, FolderAnswerer, INBOX_PERSON_QUIET_MS, Inbox,
     InboxAction, Observed, Pace, Status, StatusTracker, TermModes,
@@ -853,11 +854,12 @@ impl LivePty {
         spec: &SpawnSpec,
         account: AccountRecord,
         provider: ProviderKind,
-        rows: u16,
-        cols: u16,
+        size: TermSize,
         session_id: &SessionId,
         mission_run_id: Option<&str>,
+        observe_native: bool,
     ) -> Result<Self, String> {
+        let TermSize { rows, cols } = size;
         let pty_system = native_pty_system();
         let pair = pty_system
             .openpty(PtySize {
@@ -870,7 +872,8 @@ impl LivePty {
 
         let mut cmd = CommandBuilder::new(&spec.program);
         let collect = (vapor_providers::trail::executable_path().is_ok()
-            || mission_run_id.is_some())
+            || mission_run_id.is_some()
+            || (observe_native && provider == ProviderKind::Codex))
             && (crate::trail::local_subscription(spec, provider)
                 || (mission_run_id.is_some() && provider == ProviderKind::Antigravity));
         // Every Claude launch gets a conversation id it can be resumed by, unless its
@@ -961,6 +964,7 @@ impl LivePty {
                 .zip(account.config_dir.as_ref())
                 .and_then(|(pid, profile)| {
                     Some(crate::trail::NativeSource {
+                        harness: account.id.0.clone(),
                         mission_run_id: mission_run_id.map(str::to_owned),
                         bin: spec.program.clone(),
                         profile_key: vapor_providers::trail::profile_key(Path::new(profile))?,
@@ -1231,6 +1235,35 @@ impl LivePty {
     }
 
     fn send_keys_if(&self, bytes: &[u8], allowed: impl FnOnce() -> bool) -> io::Result<bool> {
+        self.send_keys_or_defer(bytes, allowed, || {})
+    }
+
+    fn send_approval_key(
+        &self,
+        key: &[u8],
+        allowed: impl FnOnce() -> bool,
+        approver: &mut Approver,
+    ) {
+        // Retry only a key withheld for unread output. A failed write may
+        // already have sent Enter to the client.
+        let Some(deadline) = approver.key_deadline() else {
+            return;
+        };
+        if let Ok(true) = self.send_keys_or_defer(
+            key,
+            || allowed() && Instant::now() < deadline,
+            || approver.key_deferred_for_output(),
+        ) {
+            approver.key_written(Instant::now());
+        }
+    }
+
+    fn send_keys_or_defer(
+        &self,
+        bytes: &[u8],
+        allowed: impl FnOnce() -> bool,
+        unread_output: impl FnOnce(),
+    ) -> io::Result<bool> {
         #[cfg(test)]
         if let Some(failed) = key_hooks::KEYS_FAIL.with(|path| path.borrow().clone()) {
             let _ = std::fs::write(failed, b"");
@@ -1244,7 +1277,16 @@ impl LivePty {
         }
         // A completed read can precede its channel notification. Check it
         // under the writer lock, after the caller's input and policy guards.
-        if !self.write_bytes_if(bytes, || allowed() && self.output_current())? {
+        if !self.write_bytes_if(bytes, || {
+            if !allowed() || self.eof_seen {
+                return false;
+            }
+            if !self.output_current() {
+                unread_output();
+                return false;
+            }
+            true
+        })? {
             return Ok(false);
         }
         #[cfg(test)]
@@ -1874,6 +1916,21 @@ fn resolve_session_oversight(
             vapor_core::approval::OversightLevel::Fast
         };
     }
+    let Ok(last_arg_model) = model_argument(extra_args) else {
+        return vapor_core::approval::OversightLevel::Elevated;
+    };
+    // `extra_args` appear after `--model <config_model>` on the spawned command line, so
+    // an explicit model in `extra_args` overrides `config_model`.
+    let active_model = last_arg_model.or(config_model);
+    if active_model.is_none() && config_tier == ModelTier::Hydrogen {
+        return vapor_core::approval::OversightLevel::Elevated;
+    }
+    vapor_core::approval::oversight_for_model(active_model)
+}
+
+/// An unknown local model provider must keep the elevated oversight floor.
+/// Share argument precedence with the model dimension in Health.
+fn model_argument(extra_args: &[String]) -> Result<Option<&str>, ()> {
     let mut last_arg_model: Option<&str> = None;
     let mut i = 0;
     while let Some(arg) = extra_args.get(i) {
@@ -1881,7 +1938,7 @@ fn resolve_session_oversight(
             break;
         }
         if arg == "--oss" || arg == "--local-provider" || arg.starts_with("--local-provider=") {
-            return vapor_core::approval::OversightLevel::Elevated;
+            return Err(());
         }
         if matches!(arg.as_str(), "--model" | "-m") {
             if let Some(val) = extra_args.get(i + 1) {
@@ -1902,7 +1959,7 @@ fn resolve_session_oversight(
                     if key == "model_provider" {
                         let provider = val.to_ascii_lowercase();
                         if !matches!(provider.as_str(), "openai" | "anthropic" | "google") {
-                            return vapor_core::approval::OversightLevel::Elevated;
+                            return Err(());
                         }
                     } else if key == "model" && !val.is_empty() {
                         last_arg_model = Some(val);
@@ -1919,7 +1976,7 @@ fn resolve_session_oversight(
             if key == "model_provider" {
                 let provider = val.to_ascii_lowercase();
                 if !matches!(provider.as_str(), "openai" | "anthropic" | "google") {
-                    return vapor_core::approval::OversightLevel::Elevated;
+                    return Err(());
                 }
             } else if key == "model" && !val.is_empty() {
                 last_arg_model = Some(val);
@@ -1927,13 +1984,7 @@ fn resolve_session_oversight(
         }
         i += 1;
     }
-    // `extra_args` appear after `--model <config_model>` on the spawned command line, so
-    // an explicit model in `extra_args` overrides `config_model`.
-    let active_model = last_arg_model.or(config_model);
-    if active_model.is_none() && config_tier == ModelTier::Hydrogen {
-        return vapor_core::approval::OversightLevel::Elevated;
-    }
-    vapor_core::approval::oversight_for_model(active_model)
+    Ok(last_arg_model)
 }
 
 struct InboxAtExit<'a> {
@@ -1997,6 +2048,7 @@ impl ConversationCarry {
 /// Runs a provider CLI inside a `portable-pty` pair and performs seamless in-place
 /// account rotations whenever the VT screen classifier detects a usage limit.
 pub struct PtySessionRunner<T: PoolTransport> {
+    health: health::Health,
     config: RunnerConfig,
     mission_route: RefCell<Option<ModelRoute>>,
     /// Why the switch under way began, for its receipt.
@@ -2039,6 +2091,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         };
         Self {
             config,
+            health: health::Health::default(),
             mission_route: RefCell::new(None),
             switch_reason: RefCell::new(None),
             switch_misses: RefCell::new(Vec::new()),
@@ -2164,7 +2217,16 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
     where
         F: Fn(PoolEvent) + Send + Sync + 'static,
     {
-        self.on_event = Some(Arc::new(f));
+        let health = self.health.clone();
+        self.on_event = Some(Arc::new(move |event| {
+            health.event(&event);
+            f(event);
+        }));
+        self
+    }
+
+    pub(crate) fn with_development_health(mut self, task: Option<&str>) -> Self {
+        self.health = health::Health::start(&self.config, task);
         self
     }
 
@@ -2390,6 +2452,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             initial_lease.token,
             self.config.session_id.clone(),
             active.trail_source.clone(),
+            self.health.native(initial_lease.token),
         );
 
         let mut rotation = InPlaceRotation::new(Some(initial_lease));
@@ -2427,6 +2490,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             active.started,
             self.config.pace,
         );
+        let mut refresh_work = false;
         let mut tracker = StatusTracker::new(
             self.config.session_id.clone(),
             Instant::now(),
@@ -2456,6 +2520,14 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     .borrow()
                     .as_ref()
                     .map(|r| r.model.clone());
+                self.health.model(routed.as_deref().or_else(|| {
+                    if active_provider != self.config.provider {
+                        return None;
+                    }
+                    model_argument(&self.config.extra_args)
+                        .ok()?
+                        .or(self.config.model.as_deref())
+                }));
                 resolve_session_oversight(
                     self.config.provider,
                     active_provider,
@@ -2567,9 +2639,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 },
                 Ok,
             );
+            let before_selection = router.selection();
             match output {
                 Ok(PtyEvent::Output(chunk)) => {
-                    let before_selection = router.selection();
                     let before_display = router.input_generation();
                     host_out
                         .write_all(&chunk)
@@ -3076,7 +3148,14 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             // is not read: a request does not leave the screen while it is redrawn.
             while let Ok((approval_id, result)) = judged_rx.try_recv() {
                 if let Some(record) = approver.judged(&approval_id, result, now_secs()) {
-                    self.report_approval(record, &active, &mut host_out, &mut last_osc_status)?;
+                    refresh_work |= record.state.is_final();
+                    self.report_approval(
+                        record,
+                        &approver,
+                        &active,
+                        &mut host_out,
+                        &mut last_osc_status,
+                    )?;
                 }
             }
             if view.folder_question.is_none()
@@ -3085,28 +3164,38 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 && active.screen.frame_complete()
                 && active.screen.drawn_since_resize()
             {
+                let stamp = now_secs();
+                // Attribute input at the boundary between frames. Rounding a
+                // timestamp to milliseconds can join two adjacent requests.
+                approver.input_before_display(now, before_selection.generation);
                 let mut step = approver.observe(
                     now,
-                    now_secs(),
+                    stamp,
                     view.approval.as_ref(),
                     view.at_empty_prompt,
                     now.duration_since(active.last_change),
-                    typed_ago,
+                    None,
                     active.provider,
                     &active.account.id,
                     &facts,
                     || active.screen.tail_text(40),
                     &active.modes,
                 );
-                if !selection.current() {
-                    approver.keep_selection(now, &mut step);
+                if view.approval.is_none() && at_work(view.classification) {
+                    approver.work_resumed();
                 }
-                // An Enter counts as pressed only once it is written whole: one the screen
-                // withheld or the write lost is not an answer the client could have taken.
-                if let Some(key) = step.keys
-                    && let Ok(true) = active.send_keys_if(key, || selection.current())
-                {
-                    approver.key_written(now);
+                approver.keep_selection(
+                    now,
+                    stamp,
+                    MenuInput {
+                        menu_start: selection.generation,
+                        before_display: before_selection.generation,
+                        current: router.selection().generation,
+                    },
+                    &mut step,
+                );
+                if let Some(key) = step.keys {
+                    active.send_approval_key(key, || selection.current(), &mut approver);
                 }
                 if let Some((approval_id, prompt)) = step.judge {
                     let transport = Arc::clone(&self.transport);
@@ -3139,7 +3228,14 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     });
                 }
                 for record in step.records {
-                    self.report_approval(record, &active, &mut host_out, &mut last_osc_status)?;
+                    refresh_work |= record.state.is_final();
+                    self.report_approval(
+                        record,
+                        &approver,
+                        &active,
+                        &mut host_out,
+                        &mut last_osc_status,
+                    )?;
                 }
             }
             let answering =
@@ -3148,8 +3244,12 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             let had_blocked_handoff = active.blocked_handoff.is_some();
             if std::mem::take(&mut active.screen_reset) {
                 tracker.forget_base();
+                self.health.refresh_activity(&tracker);
+                refresh_work = true;
             }
-            if let Some(status) = active.supervision_status(&view) {
+            let supervision = active.supervision_status(&view);
+            let fresh_status = supervision.is_some();
+            if let Some(status) = supervision {
                 if had_blocked_handoff {
                     if let Some(blocked) = &active.blocked_handoff {
                         // The forwarded bytes can contain a native Idle status even while the
@@ -3172,6 +3272,12 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         emit_osc_force(&mut host_out, state, message, &mut last_osc_status)?;
                     }
                 }
+                let status = if active.screen.frame_complete() && active.screen.drawn_since_resize()
+                {
+                    status.with_working_frame(active.provider, active.screen.grid())
+                } else {
+                    status
+                };
                 tracker.set_base(status);
             }
             // A launch question nobody is going to answer waits on the person, whatever
@@ -3381,7 +3487,24 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             }
 
             if let Some(event) = tracker.poll(now, now_secs(), answering) {
+                refresh_work = false;
+                if self.health.enabled()
+                    && active.provider == ProviderKind::Codex
+                    && matches!(
+                        &event,
+                        PoolEvent::SessionStatus {
+                            activity: vapor_proto::SessionActivity::Idle,
+                            ..
+                        }
+                    )
+                {
+                    heartbeat.turn_completed();
+                }
+                self.health.before_status(router.input_generation());
                 self.emit_event(event);
+            } else if refresh_work && fresh_status {
+                refresh_work = false;
+                self.health.refresh_activity(&tracker);
             }
             if let Some(title) = titles
                 .take_due(now)
@@ -3405,7 +3528,13 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         );
         if let Some(record) = approver.client_exited(now_secs(), last_screen) {
             // The daemon hears of it even if the host terminal is gone.
-            let _ = self.report_approval(record, &active, &mut host_out, &mut last_osc_status);
+            let _ = self.report_approval(
+                record,
+                &approver,
+                &active,
+                &mut host_out,
+                &mut last_osc_status,
+            );
         }
         // A title the client set shortly before it exited is its last name.
         if let Some(title) = titles.take_last().filter(|_| !self.config.private_mailbox) {
@@ -3479,6 +3608,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         router: &InputRouter,
         evidence: WalkEvidence<'_>,
     ) -> Result<WalkOutcome, String> {
+        let mut timing = self.health.switching(evidence.input_at_detection);
         let mut queue: VecDeque<RotationEffect> = initial_effects.into();
         let mut outcome = WalkOutcome::Exhausted;
         let mut retargeted_at = None;
@@ -3508,6 +3638,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 }
 
                 RotationEffect::RequestReplacementLease { mut exclude } => {
+                    timing.selecting();
                     let tried = exclude.clone();
                     for id in self.still_limited(now_secs()) {
                         if !exclude.contains(&id) {
@@ -3538,9 +3669,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             queue.extend(next);
                         }
                         Ok(Some(new_lease)) => {
+                            timing.preparing();
                             let target_account = match self.find_account(&new_lease.account_id) {
                                 Ok(acc) => acc,
                                 Err(err) => {
+                                    timing.failed();
                                     let _ = self.transport.release_lease(new_lease.token);
                                     let (next, _) =
                                         rotation.step(RotationInput::NoAccountAvailable {
@@ -3607,6 +3740,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             queue.extend(next);
                         }
                         Err(err) => {
+                            timing.failed();
                             let (next, _) = rotation.step(RotationInput::NoAccountAvailable {
                                 now_secs: now_secs(),
                                 reason: err,
@@ -3636,6 +3770,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     };
 
                     let replacement_folders = allowed_folders(rep.provider, &self.config.cwd);
+                    timing.admitting();
                     let admission = wait_for_replacement_admission(
                         &mut rep,
                         self.config.admission_timeout,
@@ -3646,6 +3781,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             self.config.pace,
                         ),
                     );
+                    timing.admitted_or_declined();
                     if matches!(admission, AdmissionResult::Limited(_)) {
                         self.note_limited(&rep.account);
                     }
@@ -3839,6 +3975,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             self.config.answer_status_query,
                             || router.input_generation() != evidence.input_at_detection,
                         )?;
+                        timing.delivery(delivery);
                         if let Some(mut blocked) = delivery.blocked(
                             &active.account.label,
                             active.screen.frame_complete() && offers_paid_usage(&active.screen),
@@ -3911,6 +4048,15 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 last_osc_status,
             )?;
         }
+        if self
+            .switch_misses
+            .borrow()
+            .iter()
+            .any(|(_, miss)| *miss == SwitchMiss::DidNotStart)
+        {
+            timing.failed();
+        }
+        timing.finish(&outcome);
         Ok(outcome)
     }
 
@@ -4141,10 +4287,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             &spec,
             account,
             lease.provider,
-            self.size.get().rows,
-            self.size.get().cols,
+            self.size.get(),
             &self.config.session_id,
             self.config.mission_run_id.as_deref(),
+            self.health.enabled(),
         )?;
         // Copying a conversation from another account is part of resuming it here, and is
         // answered with the client's other launch questions.
@@ -4210,10 +4356,16 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
     fn report_approval<W: Write>(
         &self,
         record: vapor_proto::ApprovalRecord,
+        approver: &Approver,
         active: &LivePty,
         host_out: &mut W,
         last_osc_status: &mut Option<ProgramStatus>,
     ) -> Result<(), String> {
+        if record.state == ApprovalState::Escalated
+            && let Some(cause) = approver.review_cause(&record.approval_id)
+        {
+            self.health.intervention(&record.approval_id, cause);
+        }
         // The daemon is told first: a host terminal that is gone must not keep the record
         // from it.
         self.emit_event(PoolEvent::ApprovalUpdated(record.clone()));
@@ -5080,6 +5232,7 @@ struct LeaseHeartbeat {
 struct HeartbeatState {
     source: Option<crate::trail::NativeSource>,
     conversation: Option<(LeaseToken, u32, String)>,
+    turn_completed: bool,
     token: Option<LeaseToken>,
     stop: bool,
 }
@@ -5122,6 +5275,7 @@ impl LeaseHeartbeat {
         token: LeaseToken,
         session: SessionId,
         source: Option<crate::trail::NativeSource>,
+        health: Option<crate::health::NativeTiming>,
     ) -> Self {
         let mission = source.as_ref().is_some_and(|s| s.mission_run_id.is_some());
         let shared = Arc::new((
@@ -5129,11 +5283,12 @@ impl LeaseHeartbeat {
                 token: Some(token),
                 source,
                 conversation: None,
+                turn_completed: false,
                 stop: false,
             }),
             Condvar::new(),
         ));
-        let mut tracker = crate::trail::Tracker::new();
+        let mut tracker = crate::trail::Tracker::new(health);
         if mission || tracker.is_some() {
             let trail_state = Arc::clone(&shared);
             let trail_client = Arc::clone(&transport);
@@ -5147,6 +5302,7 @@ impl LeaseHeartbeat {
                     if state.stop {
                         return;
                     }
+                    state.turn_completed = false;
                     let token = state.token;
                     let source = state.source.clone();
                     drop(state);
@@ -5183,14 +5339,37 @@ impl LeaseHeartbeat {
                     if relocked.token == token {
                         relocked.conversation = conversation;
                     }
-                    let Ok((next, _)) =
-                        wake.wait_timeout_while(relocked, Duration::from_secs(15), |s| {
-                            !s.stop && s.token == token
-                        })
-                    else {
-                        return;
-                    };
-                    state = next;
+                    // Short turns request one extra timing read between the
+                    // same periodic endpoints. Neither this wake nor its I/O
+                    // restarts the 15 s interval or the renewal clock.
+                    let deadline = Instant::now() + Duration::from_secs(15);
+                    loop {
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        let Ok((mut next, _)) = wake.wait_timeout_while(relocked, remaining, |s| {
+                            !s.stop && s.token == token && !s.turn_completed
+                        }) else {
+                            return;
+                        };
+                        if next.stop || next.token != token || Instant::now() >= deadline {
+                            state = next;
+                            break;
+                        }
+                        next.turn_completed = false;
+                        let source = next.source.clone();
+                        drop(next);
+                        if let (Some(tracker), Some(token), Some(source)) =
+                            (tracker.as_mut(), token, source)
+                        {
+                            tracker.sample_completed_turn(
+                                trail_client.as_ref(),
+                                token,
+                                &session,
+                                &source,
+                            );
+                        }
+                        let Ok(current) = lock.lock() else { return };
+                        relocked = current;
+                    }
                 }
             });
         }
@@ -5226,12 +5405,26 @@ impl LeaseHeartbeat {
         self.shared.0.lock().ok()?.conversation_for(active, pid)
     }
 
+    /// Coalesce idle notifications, leaving all provider I/O on the sampler.
+    fn turn_completed(&self) {
+        if let Ok(mut state) = self.shared.0.lock()
+            && !state.stop
+            && !state.turn_completed
+            && state.token.is_some()
+            && state.source.is_some()
+        {
+            state.turn_completed = true;
+            self.shared.1.notify_all();
+        }
+    }
+
     /// Renew `token` from now on (the lease changes on every account switch).
     fn follow(&self, token: Option<LeaseToken>, source: Option<crate::trail::NativeSource>) {
         if let Ok(mut state) = self.shared.0.lock() {
             state.token = token;
             state.source = source;
             state.conversation = None;
+            state.turn_completed = false;
             self.shared.1.notify_all();
         }
     }
@@ -5774,6 +5967,7 @@ mod tests {
             source: None,
             token: Some(LeaseToken(1)),
             conversation: Some((LeaseToken(1), 23, "verified".into())),
+            turn_completed: false,
             stop: false,
         };
         assert_eq!(
@@ -6310,7 +6504,14 @@ mod tests {
         let seen = Arc::clone(&states);
         let mut config = RunnerConfig::new(ProviderKind::Claude, dir.to_string_lossy().as_ref());
         config.cols = 200;
-        config.pace = Pace::default().faster(10);
+        // Shorten the pauses before input. The client confirms or exits on
+        // a pipe or PTY signal. Scheduling a subprocess to handle that signal
+        // must not itself turn a withdrawal into a review timeout.
+        let pace = Pace::default();
+        config.pace = Pace {
+            answer_grace: pace.answer_grace,
+            ..pace.faster(10)
+        };
         config.approvals.mode = crate::approvals::ApprovalMode::Auto;
         let result = PtySessionRunner::new(config, store)
             .with_spawn_customizer(move |_, mut spec| {
@@ -6710,10 +6911,10 @@ mod tests {
             &spec,
             account,
             ProviderKind::Codex,
-            24,
-            80,
+            TermSize { rows: 24, cols: 80 },
             &SessionId("scoped-status".into()),
             None,
+            false,
         )
         .unwrap();
         let mut wire = Vec::new();
@@ -6779,10 +6980,13 @@ mod tests {
             &spec,
             account,
             ProviderKind::Claude,
-            24,
-            100,
+            TermSize {
+                rows: 24,
+                cols: 100,
+            },
             &SessionId("pending-menu".into()),
             None,
+            false,
         )
         .unwrap();
         let _ = pty.child.wait().unwrap();
@@ -6836,6 +7040,92 @@ mod tests {
             assert_eq!(written.text().is_empty(), !typed);
             assert_eq!(outcome, PromptDelivery::Withheld { typed });
         }
+    }
+
+    struct FlushFails(BufWriter);
+
+    impl Write for FlushFails {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.write(bytes)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Err(io::Error::other("fixture failed to flush"))
+        }
+    }
+
+    #[test]
+    fn a_failed_approval_flush_never_writes_again_on_a_redrawn_menu() {
+        // spec[verify approval-request.reread]
+        use crate::approvals::ApprovalMode;
+        let (mut pty, _reader, written, _) = idle_handoff_client();
+        pty.writer = Arc::new(Mutex::new(Box::new(FlushFails(written.clone()))));
+        let mut approver = Approver::new(
+            ApprovalMode::Auto,
+            SessionId("fixture".into()),
+            Pace::default(),
+        );
+        let first = vapor_vt::samples::CLAUDE_COMMAND_APPROVAL;
+        let moved = first.replace("❯ 1.", "  1.").replace("  2.", "❯ 2.");
+        let start = Instant::now();
+        for (ms, frame, selected) in [
+            (0, first, 0),
+            (400, first, 0),
+            (420, moved.as_str(), 1),
+            (440, moved.as_str(), 1),
+            (460, first, 0),
+            (480, first, 0),
+            (3_400, first, 0),
+        ] {
+            pty.draw(frame.as_bytes());
+            let view = ScreenView::read(&pty);
+            let request = view.approval.as_ref().unwrap();
+            assert_eq!(request.selected, selected);
+            let now = start + Duration::from_millis(ms);
+            let step = sample_step(&mut approver, &pty, now);
+            if let Some((id, prompt)) = step.judge {
+                assert_eq!(ms, 0);
+                assert!(approver.judged(&id, approves(&prompt), 1_000).is_none());
+            }
+            if let Some(key) = step.keys {
+                pty.send_approval_key(key, || true, &mut approver);
+            }
+        }
+        assert_eq!(written.text(), "\r");
+        assert!(approver.waiting_on_person().is_some());
+        let done = approver.client_exited(1_005, LastScreen::Prompt).unwrap();
+        assert_eq!(done.state, ApprovalState::Withdrawn);
+    }
+
+    #[test]
+    fn only_unread_output_can_defer_an_approval_key_before_the_write() {
+        // spec[verify approval-request.reread]
+        let (mut pty, reader, written, _) = idle_handoff_client();
+        pty.draw(vapor_vt::samples::CLAUDE_COMMAND_APPROVAL.as_bytes());
+        let do_not_retry = || panic!("only a read before any write can defer the key");
+        pty.writer = Arc::new(Mutex::new(Box::new(FlushFails(written.clone()))));
+        assert!(
+            pty.send_keys_or_defer(b"\r", || true, do_not_retry)
+                .is_err()
+        );
+        assert_eq!(written.text(), "\r");
+        reader.reads.fetch_add(1, Ordering::Release);
+        assert!(
+            !pty.send_keys_or_defer(b"\r", || false, do_not_retry)
+                .unwrap()
+        );
+        let mut deferred = false;
+        assert!(
+            !pty.send_keys_or_defer(b"\r", || true, || deferred = true)
+                .unwrap()
+        );
+        assert!(deferred);
+        pty.eof_seen = true;
+        assert!(
+            !pty.send_keys_or_defer(b"\r", || true, do_not_retry)
+                .unwrap()
+        );
+        assert_eq!(written.text(), "\r");
     }
 
     #[test]
@@ -6944,6 +7234,101 @@ mod tests {
                 assert_eq!(router.enters(), 0);
             }
         }
+    }
+
+    fn sample_step(
+        approver: &mut Approver,
+        pty: &LivePty,
+        when: Instant,
+    ) -> crate::approvals::ApproverStep {
+        let view = ScreenView::read(pty);
+        approver.observe(
+            when,
+            1_000,
+            view.approval.as_ref(),
+            view.at_empty_prompt,
+            Duration::from_millis(50),
+            None,
+            pty.provider,
+            &pty.account.id,
+            &SessionFacts::default(),
+            || pty.screen.tail_text(40),
+            &pty.modes,
+        )
+    }
+
+    fn approved_sample(pty: &mut LivePty, start: Instant, pace: Pace) -> Approver {
+        use crate::approvals::ApprovalMode;
+        pty.draw(vapor_vt::samples::CLAUDE_COMMAND_APPROVAL.as_bytes());
+        let mut approver = Approver::new(ApprovalMode::Auto, SessionId("fixture".into()), pace);
+        let (id, prompt) = sample_step(&mut approver, pty, start).judge.unwrap();
+        assert!(approver.judged(&id, approves(&prompt), 1_000).is_none());
+        approver
+    }
+
+    #[test]
+    fn an_expired_confirmation_never_reaches_the_writer() {
+        // spec[verify approval-request.reread]
+        for deferred in [false, true] {
+            let (mut pty, _reader, written, _) = idle_handoff_client();
+            let start = Instant::now() - Duration::from_secs(10);
+            let mut approver = approved_sample(&mut pty, start, Pace::default());
+            let offered = start + Duration::from_millis(400);
+            let first = sample_step(&mut approver, &pty, offered).keys.unwrap();
+            assert_eq!(first, b"\r");
+            let key = if deferred {
+                approver.key_deferred_for_output();
+                let selected = start + Duration::from_millis(3_399);
+                sample_step(&mut approver, &pty, selected).keys.unwrap()
+            } else {
+                first
+            };
+            // The frame was on time. The writer became available too late.
+            pty.send_approval_key(key, || true, &mut approver);
+            assert!(written.text().is_empty());
+            let expired = sample_step(&mut approver, &pty, Instant::now());
+            assert_eq!(expired.records[0].state, ApprovalState::Escalated);
+            assert!(expired.keys.is_none());
+        }
+    }
+
+    #[test]
+    fn an_empty_redraw_before_the_approval_write_keeps_one_answer() {
+        // spec[verify approval-request.reread]
+        let (mut pty, reader, written, _) = idle_handoff_client();
+        let start = Instant::now();
+        let mut approver = approved_sample(&mut pty, start, Pace::default().faster(5));
+        let request = ScreenView::read(&pty).approval.unwrap();
+        let router = InputRouter::new(Arc::clone(&pty.writer));
+        let selection = router.selection();
+        for frame in 1..=3 {
+            let when = start + Duration::from_millis(frame * 50);
+            assert_eq!(ScreenView::read(&pty).approval.as_ref(), Some(&request));
+            let step = sample_step(&mut approver, &pty, when);
+            assert!(step.records.is_empty() && step.judge.is_none());
+            if frame == 3 {
+                assert!(step.keys.is_none());
+                break;
+            }
+            assert_eq!(step.keys, Some(&b"\r"[..]));
+            pty.send_approval_key(
+                step.keys.unwrap(),
+                || {
+                    assert!(pty.writer.try_lock().is_err());
+                    if frame == 1 {
+                        reader
+                            .send(PtyEvent::Output(b"\x1b[?2026h\x1b[?2026l".to_vec()))
+                            .unwrap();
+                    }
+                    selection.current()
+                },
+                &mut approver,
+            );
+            assert_eq!(written.text(), if frame == 1 { "" } else { "\r" });
+            assert!(pty.drain_before_key(&mut io::sink(), false).unwrap());
+        }
+        let done = approver.client_exited(1_001, LastScreen::Prompt).unwrap();
+        assert_eq!(done.state, ApprovalState::Approved);
     }
 
     #[test]
@@ -7494,10 +7879,10 @@ mod tests {
             &spec,
             account,
             ProviderKind::Antigravity,
-            24,
-            80,
+            TermSize { rows: 24, cols: 80 },
             &SessionId("refused-prompt".into()),
             None,
+            false,
         )
         .expect("spawn the stand-in client");
         // Any key write from here on fails and leaves this file behind.

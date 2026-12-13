@@ -522,7 +522,10 @@ echo '{"kind":"final","text":"the build"}'"#;
             });
             let notice = state.voice.notice.clone().unwrap();
             assert!(notice.contains(line), "{notice}");
-            assert!(notice.ends_with("Voice is off; F2 tries again."));
+            assert!(
+                notice.ends_with("Voice is off. F2 tries again."),
+                "{notice}"
+            );
             assert_eq!(state.voice.mode, VoiceMode::Off, "Space types spaces again");
             if script.contains("so far") {
                 assert_eq!(state.draft, "so far", "words heard before the failure stay");

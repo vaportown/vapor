@@ -6,6 +6,7 @@
 mod command;
 mod compat;
 mod mission_panel;
+mod summary_panel;
 pub use command::run_from_env;
 
 pub mod approvals;
@@ -20,6 +21,7 @@ mod field_cli;
 mod field_fuel_cli;
 mod file_cli;
 mod fuel_view;
+mod health;
 mod history_cli;
 mod host_facts;
 mod host_health;

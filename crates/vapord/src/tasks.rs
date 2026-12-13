@@ -390,7 +390,7 @@ impl TaskStore {
         Some(task.clone())
     }
 
-    /// The name that adoption would publish, including a retained or pinned title.
+    /// Adoption keeps the automatic topic of the same wrapper.
     pub(crate) fn adoption_title(&self, req: &AdoptSessionRequest) -> String {
         self.tasks
             .values()
@@ -481,7 +481,6 @@ impl TaskStore {
             model: None,
             attention: None,
             origin: TaskOrigin::Terminal,
-            title_pinned: false,
             facets: BTreeMap::new(),
         };
         let mut task = task;
@@ -806,7 +805,6 @@ mod tests {
             model: None,
             attention: None,
             origin: TaskOrigin::Dispatch,
-            title_pinned: false,
             facets: BTreeMap::new(),
         }
     }

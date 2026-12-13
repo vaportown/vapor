@@ -62,6 +62,59 @@ fn lock<T>(m: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+struct AccountChange<'a> {
+    target: &'a str,
+    permit: Option<vapor_store::local_health::Permit>,
+    outcome: vapor_store::local_health::AccountOutcome,
+    start: std::time::Instant,
+    authentication: Option<std::time::Instant>,
+    verification: Option<std::time::Instant>,
+    authenticated_at: Option<std::time::Instant>,
+    observed_at: Option<std::time::Instant>,
+}
+
+impl AccountChange<'_> {
+    fn sample(&self, end: std::time::Instant) -> vapor_store::local_health::Sample {
+        use vapor_store::local_health::Sample;
+        let ms = |a: std::time::Instant, b: std::time::Instant| {
+            u64::try_from(b.saturating_duration_since(a).as_millis()).unwrap_or(u64::MAX)
+        };
+        Sample::AccountChange {
+            outcome: self.outcome,
+            elapsed_ms: ms(self.start, end),
+            check_ms: Some(ms(self.start, self.authentication.unwrap_or(end))),
+            authentication_ms: self
+                .authentication
+                .map(|a| ms(a, self.authenticated_at.unwrap_or(end))),
+            verification_ms: self
+                .verification
+                .map(|a| ms(a, self.observed_at.unwrap_or(end))),
+        }
+    }
+}
+
+impl Drop for AccountChange<'_> {
+    fn drop(&mut self) {
+        use vapor_store::local_health::Scope;
+        let Some(permit) = self.permit.take() else {
+            return;
+        };
+        let end = std::time::Instant::now();
+        let sample = self.sample(end);
+        let target = self.target.to_owned();
+        crate::blocking::on_drop(move || {
+            permit.record(
+                Scope {
+                    harness: Some(&target),
+                    ..Scope::default()
+                },
+                sample,
+                None,
+            )
+        });
+    }
+}
+
 struct SlotSwitchGuard {
     state: DaemonState,
     provider: ProviderKind,
@@ -412,6 +465,17 @@ impl DaemonState {
             + Sync
             + 'static,
     {
+        use vapor_store::local_health::AccountOutcome;
+        let mut change = AccountChange {
+            target: &target_id.0,
+            permit: self.begin_observation().await,
+            outcome: AccountOutcome::Refused,
+            start: std::time::Instant::now(),
+            authentication: None,
+            verification: None,
+            authenticated_at: None,
+            observed_at: None,
+        };
         let now = Self::now_secs();
         let snapshot = self.snapshot().await;
         let Some(target) = snapshot
@@ -534,6 +598,7 @@ impl DaemonState {
                     )),
                 });
             }
+            change.outcome = AccountOutcome::Failed;
             let mut changed = Vec::new();
             if let Some(ref prev) = previous
                 && prev.id != target.id
@@ -574,6 +639,7 @@ impl DaemonState {
 
         let home = self.effective_home_dir();
         let label = target.label.clone();
+        change.authentication = Some(std::time::Instant::now());
         let expected_for_worker = expected_email.clone();
         let profile_for_worker = browser_profile.clone();
         let state_for_cancel = self.clone();
@@ -606,6 +672,7 @@ impl DaemonState {
         .await
         .map_err(|err| format!("slot switch worker failed: {err}"));
 
+        change.authenticated_at = Some(std::time::Instant::now());
         let failure_and_signed_out = match switch_outcome {
             Ok(Ok(())) => None,
             Ok(Err((failure, signed_out))) => Some((failure, signed_out)),
@@ -697,8 +764,15 @@ impl DaemonState {
         }
 
         // Verify the active slot identity matches the target email.
+        change.verification = Some(std::time::Instant::now());
         let observed = (observe_email)().await;
+        change.observed_at = Some(std::time::Instant::now());
         if observed.as_deref() != Some(expected_email.as_str()) {
+            change.outcome = if observed.is_some() {
+                AccountOutcome::WrongAccount
+            } else {
+                AccountOutcome::Unconfirmed
+            };
             let reason = match observed {
                 Some(found) => {
                     format!("Antigravity signed in as `{found}` instead of `{expected_email}`.")
@@ -812,6 +886,7 @@ impl DaemonState {
             self.emit_event(PoolEvent::AccountUpdated(row));
         }
 
+        change.outcome = AccountOutcome::Verified;
         Ok(SwitchSlotResponse {
             account_id: target.id,
             provider: target.provider,
@@ -830,6 +905,48 @@ mod tests {
     use vapor_proto::{
         AcquireLeaseRequest, BasisPoints, HostId, ModelTier, QuotaWindow, SessionId, UsageSnapshot,
     };
+
+    // spec[verify health.sample.evidence]
+    #[test]
+    fn switching_stages_stop_at_the_driver_and_probe_replies() {
+        use vapor_store::local_health::{AccountOutcome, Sample};
+        let start = std::time::Instant::now();
+        let at = |n| start + std::time::Duration::from_millis(n);
+        let mut attempt = AccountChange {
+            target: "fixture",
+            permit: None,
+            start,
+            outcome: AccountOutcome::Failed,
+            authentication: Some(at(10)),
+            authenticated_at: Some(at(43)),
+            verification: None,
+            observed_at: None,
+        };
+        // Restoring the ledger and notifying the owner are part of the total.
+        assert_eq!(
+            attempt.sample(at(150)),
+            Sample::AccountChange {
+                outcome: AccountOutcome::Failed,
+                elapsed_ms: 150,
+                check_ms: Some(10),
+                authentication_ms: Some(33),
+                verification_ms: None,
+            }
+        );
+        attempt.outcome = AccountOutcome::Verified;
+        attempt.verification = Some(at(45));
+        attempt.observed_at = Some(at(54));
+        assert_eq!(
+            attempt.sample(at(110)),
+            Sample::AccountChange {
+                outcome: AccountOutcome::Verified,
+                elapsed_ms: 110,
+                check_ms: Some(10),
+                authentication_ms: Some(33),
+                verification_ms: Some(9),
+            }
+        );
+    }
 
     struct FakeDriver {
         sign_outs: AtomicUsize,

@@ -514,6 +514,43 @@ mod unix_e2e {
         }
     }
 
+    // spec[verify health.development.local]
+    fn real_pty_health_capture_changes_require_the_persons_client() {
+        let home = unique_temp_dir("health-owner");
+        let health =
+            vapor_store::local_health::Development::in_state(&home.join(".local/state/vapor"));
+        let run = |action: &str, marker: Option<&str>| {
+            let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_vapor"));
+            cmd.current_dir(&*home)
+                .env_clear()
+                .env("HOME", &*home)
+                .env("PATH", "/usr/bin:/bin")
+                .args(["health", "development", action]);
+            if let Some(key) = marker {
+                cmd.env(key, "fixture");
+            }
+            cmd.output().unwrap()
+        };
+        for (action, enabled) in [("on", true), ("off", false)] {
+            for marker in [
+                "VAPOR_SESSION_TOKEN",
+                "VAPOR_SESSION_ID",
+                "VAPOR_TASK_ID",
+                "VAPOR_ACCOUNT_ID",
+            ] {
+                let output = run(action, Some(marker));
+                assert!(
+                    !output.status.success(),
+                    "{marker} changed capture to {action}"
+                );
+                assert!(String::from_utf8_lossy(&output.stderr).contains("person's local client"));
+                assert_ne!(health.report(Default::default()).unwrap().enabled, enabled);
+            }
+            assert!(run(action, None).status.success());
+            assert_eq!(health.report(Default::default()).unwrap().enabled, enabled);
+        }
+    }
+
     // spec[ref session.rotation.at-limit]
     // A named command starts on that provider. Rotation belongs to a running session.
     fn real_pty_named_command_never_starts_another_provider() {
@@ -1366,27 +1403,30 @@ mod unix_e2e {
         );
         let script_b = dir.join("mock_claude_b.sh");
         // Consume the first Enter before painting the draft. Only a later Enter on its
-        // own submits the late-painted draft.
+        // own submits the late-painted draft. Read and draw in one client
+        // process so each PTY read does not start a shell pipeline while
+        // the runner waits for the redraw.
         write_executable_script(
             &script_b,
             &format!(
                 "#!/bin/sh\n\
                  {WATCHDOG}\n\
                  stty raw -echo\n\
-                 cat '{idle}'\n\
-                 first=''\n\
-                 while :; do\n\
-                   c=$(dd bs=65536 count=1 2>/dev/null | od -An -tx1 | tr -d ' \\n')\n\
-                   [ -z \"$c\" ] && exit 3\n\
-                   [ -z \"$first\" ] && first=$(printf %.12s \"$c\")\n\
-                   case $c in *0d) break;; esac\n\
-                 done\n\
-                 cat '{draft}'\n\
-                 retry=$(dd bs=65536 count=1 2>/dev/null | od -An -tx1 | tr -d ' \\n')\n\
-                 [ \"$retry\" = 0d ] || exit 4\n\
-                 stty sane\n\
-                 printf \"\\033[2J\\033[HSENT_HANDOFF first=%s\\r\\n\" \"$first\"\n\
-                 cat '{working}'\n\
+                 perl -e '\n\
+                   $| = 1;\n\
+                   sub frame {{ open my $f, \"<\", shift or die; local $/; return scalar <$f> }}\n\
+                   my ($idle, $draft, $working) = map {{ frame($_) }} @ARGV;\n\
+                   print $idle;\n\
+                   my $text = \"\";\n\
+                   until ($text =~ /\\r\\z/) {{\n\
+                     sysread(STDIN, my $chunk, 65536) or exit 3;\n\
+                     $text .= $chunk;\n\
+                   }}\n\
+                   print $draft;\n\
+                   sysread(STDIN, my $retry, 65536) or exit 4;\n\
+                   exit 4 unless $retry eq \"\\r\";\n\
+                   print \"\\033[2J\\033[HSENT_HANDOFF first=\", unpack(\"H12\", $text), \"\\r\\n\", $working;\n\
+                 ' '{idle}' '{draft}' '{working}' || exit $?\n\
                  exit 0\n"
             ),
         );
@@ -4494,6 +4534,7 @@ mod unix_e2e {
     /// order, so the list runs from slowest to fastest: a long test started last would
     /// keep the binary running after the others finish.
     pub(crate) const TRIALS: &[crate::harness::Trial] = trials![
+        real_pty_health_capture_changes_require_the_persons_client,
         real_pty_named_command_never_starts_another_provider,
         real_pty_refuses_a_fork_named_by_something_else_than_a_session_id,
         real_pty_rotates_in_place_on_usage_limit_and_delivers_handoff,

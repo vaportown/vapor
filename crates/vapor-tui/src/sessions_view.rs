@@ -2,7 +2,10 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 //! A terminal view of the rows a dedicated Sessions reader may display.
-use crate::{TerminalGuard, ui::color};
+use crate::{
+    TerminalGuard,
+    ui::{color, shortcut_rows},
+};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::{
     Frame, Terminal,
@@ -17,7 +20,8 @@ pub use vapor_app_core::sessions_table::SessionsTable;
 use vapor_proto::{
     TaskState,
     session_views::{
-        PAGE_SIZE, SessionViewMode, SessionViewResult, SessionViewRow, SessionViewTarget,
+        MAX_MEMBERS, PAGE_SIZE, SessionViewMode, SessionViewResult, SessionViewRow,
+        SessionViewTarget,
     },
     surface,
 };
@@ -58,7 +62,10 @@ impl SessionsPanel {
                 total,
                 offset,
                 ..
-            }) => {
+            }) if usize::from(total) <= MAX_MEMBERS
+                && (offset == 0 || offset < total)
+                && rows.len() == usize::from(total.saturating_sub(offset)).min(PAGE_SIZE) =>
+            {
                 let selected = self
                     .focus
                     .as_ref()
@@ -108,7 +115,7 @@ impl SessionsPanel {
     fn save(&mut self) {
         if let Some(row) = self.table.selected().and_then(|i| self.rows.get(i)) {
             self.saved = Some((row.id.clone(), row.revision.clone()));
-            self.message = "Row reference saved in this view.";
+            self.message = "Row saved in this view.";
         }
     }
 
@@ -136,15 +143,74 @@ impl SessionsPanel {
         if send(control) {
             self.reopening = reopening;
             self.clear("Loading sessions…");
+        } else {
+            self.message = "Could not load. Try again.";
         }
     }
 
+    fn can_page_down(&self) -> bool {
+        usize::from(self.offset) + PAGE_SIZE < usize::from(self.total)
+    }
+
+    /// Apply one reader command. Navigation requests carry only a page or an exact saved revision.
+    pub fn key(
+        &mut self,
+        key: KeyCode,
+        mut navigate: impl FnMut(SessionsNavigation) -> bool,
+    ) -> bool {
+        match key {
+            KeyCode::Char('q') | KeyCode::Esc => return true,
+            KeyCode::Down | KeyCode::Char('j') => self.step(true),
+            KeyCode::Up | KeyCode::Char('k') => self.step(false),
+            KeyCode::Char('s') => self.save(),
+            KeyCode::Char('r') if self.ready => {
+                if let Some((id, revision)) = self.saved.clone() {
+                    self.navigate(
+                        SessionsNavigation::Locate(SessionViewTarget { id, revision }),
+                        &mut navigate,
+                    );
+                }
+            }
+            KeyCode::PageDown if self.can_page_down() => {
+                self.navigate(
+                    SessionsNavigation::Page(self.offset + PAGE_SIZE as u16),
+                    &mut navigate,
+                );
+            }
+            KeyCode::PageUp if self.offset > 0 => {
+                self.navigate(
+                    SessionsNavigation::Page(self.offset.saturating_sub(PAGE_SIZE as u16)),
+                    &mut navigate,
+                );
+            }
+            _ => {}
+        }
+        false
+    }
+
     pub fn draw(&mut self, frame: &mut Frame<'_>, layout: &SessionsTable) {
+        let mut actions = vec!["q Close"];
+        if !self.rows.is_empty() {
+            actions.push("↑↓ Select");
+        }
+        if self.table.selected().is_some() {
+            actions.push("s Save");
+        }
+        if self.ready && self.saved.is_some() {
+            actions.push("r Reopen");
+        }
+        if self.offset > 0 {
+            actions.push("PgUp previous");
+        }
+        if self.can_page_down() {
+            actions.push("PgDn next");
+        }
+        let hints = shortcut_rows(frame.area(), &actions);
         let [title, body, message, controls] = Layout::vertical([
             Constraint::Length(1),
             Constraint::Min(0),
             Constraint::Length(1),
-            Constraint::Length(1),
+            Constraint::Length(hints.len() as u16),
         ])
         .areas(frame.area());
         let heading = if self.ready && self.total > 0 {
@@ -166,6 +232,11 @@ impl SessionsPanel {
             ),
             title,
         );
+        frame.render_widget(Paragraph::new(hints), controls);
+        if self.rows.is_empty() {
+            frame.render_widget(Paragraph::new(self.message), body.union(message));
+            return;
+        }
         let capacity = if body.width < 28 {
             1
         } else {
@@ -211,15 +282,6 @@ impl SessionsPanel {
             .highlight_symbol("› ");
         frame.render_stateful_widget(table, body, &mut self.table);
         frame.render_widget(Paragraph::new(self.message), message);
-        let keys = if controls.width >= 64 {
-            "↑↓ Select   s Save row   r Reopen   PgUp/PgDn Page   q Close"
-        } else {
-            "↑↓ Select  s Save  r Reopen  q Close"
-        };
-        frame.render_widget(
-            Paragraph::new(keys).style(Style::new().fg(color(surface::MUTED))),
-            controls,
-        );
     }
 }
 
@@ -251,33 +313,10 @@ pub fn run(
         match event::read()? {
             Event::Resize(..) => redraw = true,
             Event::Key(key) if key.kind != KeyEventKind::Release => {
-                match key.code {
-                    KeyCode::Char('q') | KeyCode::Esc => break,
-                    KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => break,
-                    KeyCode::Down | KeyCode::Char('j') => state.step(true),
-                    KeyCode::Up | KeyCode::Char('k') => state.step(false),
-                    KeyCode::Char('s') => state.save(),
-                    KeyCode::Char('r') if state.ready => {
-                        if let Some((id, revision)) = state.saved.clone() {
-                            state.navigate(
-                                SessionsNavigation::Locate(SessionViewTarget { id, revision }),
-                                &mut navigate,
-                            );
-                        }
-                    }
-                    KeyCode::PageDown if state.offset + (PAGE_SIZE as u16) < state.total => {
-                        state.navigate(
-                            SessionsNavigation::Page(state.offset + PAGE_SIZE as u16),
-                            &mut navigate,
-                        );
-                    }
-                    KeyCode::PageUp if state.offset > 0 => {
-                        state.navigate(
-                            SessionsNavigation::Page(state.offset.saturating_sub(PAGE_SIZE as u16)),
-                            &mut navigate,
-                        );
-                    }
-                    _ => continue,
+                if (key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL))
+                    || state.key(key.code, &mut navigate)
+                {
+                    break;
                 }
                 redraw = true;
             }
@@ -342,6 +381,30 @@ mod tests {
             .map(|c| c.symbol())
             .collect::<String>();
         assert!(text.contains("Beta") && !text.contains("Changed") && !text.contains("Alpha"));
+    }
+
+    #[test]
+    fn failed_navigation_retains_the_authorized_page_and_reports_retry() {
+        let mut view = SessionsPanel::default();
+        update(&mut view, vec![row("one", "First", "r1")]);
+        view.navigate(SessionsNavigation::Page(50), &mut |_| false);
+        assert!(view.ready && view.rows.len() == 1);
+        assert!(view.message.contains("Try again"));
+    }
+
+    #[test]
+    fn an_impossible_page_range_cannot_paint_a_row_or_wrap_its_counter() {
+        let mut view = SessionsPanel::default();
+        let value = SessionViewResult::Snapshot {
+            cursor: "fixture".into(),
+            previous: None,
+            offset: u16::MAX,
+            total: u16::MAX,
+            rows: vec![row("one", "Outside range", "r1")],
+            reset: false,
+        };
+        view.update(&serde_json::to_string(&value).unwrap());
+        assert!(!view.ready && view.rows.is_empty());
     }
     proptest::proptest! {
         #![proptest_config(proptest::test_runner::Config::with_cases(32))]

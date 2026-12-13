@@ -92,7 +92,6 @@ pub fn session_state(task: &TaskRecord) -> Value {
         "tier": task.tier.as_ref().map(snake),
         "model": task.model.as_deref(),
         "needs_you": task.attention.as_ref().map(|a| snake(&a.kind)),
-        "title_pinned": task.title_pinned,
         "created_at": task.created_at_secs,
         "updated_at": task.updated_at_secs,
     })

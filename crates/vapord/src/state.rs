@@ -4,6 +4,7 @@
 //! Shared daemon state, atomic JSON persistence, lease reaper, and reset-hook dispatch.
 
 pub(crate) mod archive;
+mod health;
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -325,9 +326,6 @@ struct NamingNote {
     last_auto_rename: Option<Instant>,
     /// A rename is already waiting for [`AUTO_RENAME_INTERVAL`] to pass.
     flush_scheduled: bool,
-    /// Monotonic counter bumped on every manual pin/unpin so a slow unpin plugin cannot
-    /// overwrite a pin or rename that arrived while it was running.
-    rename_epoch: u64,
     /// Most recent automatic evaluation, including a newer terminal-title signal.
     auto_generation: u64,
     art_generation: u64,
@@ -338,14 +336,14 @@ struct NamingNote {
 #[derive(Debug, Clone)]
 struct PendingNameRetry {
     timer: Arc<()>,
-    epoch: (u64, u64),
+    epoch: u64,
     reason: &'static str,
 }
 
 impl NamingNote {
     /// Return a new timer only if no existing timer can run this evaluation.
-    fn queue_retry(&mut self, epoch: (u64, u64), reason: &'static str) -> Option<Arc<()>> {
-        if (self.rename_epoch, self.auto_generation) != epoch {
+    fn queue_retry(&mut self, epoch: u64, reason: &'static str) -> Option<Arc<()>> {
+        if self.auto_generation != epoch {
             return None;
         }
         if let Some(pending) = &mut self.name_retry {
@@ -367,7 +365,7 @@ impl NamingNote {
         let pending = self
             .name_retry
             .take_if(|pending| Arc::ptr_eq(&pending.timer, timer))?;
-        (pending.epoch == (self.rename_epoch, self.auto_generation)).then_some(pending.reason)
+        (pending.epoch == self.auto_generation).then_some(pending.reason)
     }
 }
 
@@ -427,6 +425,7 @@ fn lifecycle_transitions(
 }
 
 struct RuntimeNotes {
+    health: health::Health,
     file_upload_slots: Arc<tokio::sync::Semaphore>,
     chapter_reads: crate::prompt_history::chapter_reads::ChapterReads,
     account_import_lock: Mutex<()>,
@@ -454,6 +453,8 @@ struct RuntimeNotes {
     seen: StdMutex<HashMap<String, SeenTask>>,
     /// The least time between two automatic renames of one task, in milliseconds.
     auto_rename_interval_ms: AtomicU64,
+    #[cfg(test)]
+    skip_auto_name: std::sync::atomic::AtomicBool,
     /// Serializes Rex pane relabelling so rapid renames always apply in order.
     relabel_lock: Mutex<()>,
     auto_claim_reset: std::sync::atomic::AtomicBool,
@@ -504,6 +505,7 @@ struct RecentRexSessions {
 impl Default for RuntimeNotes {
     fn default() -> Self {
         Self {
+            health: health::Health::default(),
             native_login: RwLock::default(),
             claude_logins: crate::claude_login::LoginNotes::default(),
             slot_switches: crate::slot_switch::SlotSwitchNotes::default(),
@@ -524,6 +526,8 @@ impl Default for RuntimeNotes {
             naming: StdMutex::default(),
             seen: StdMutex::default(),
             auto_rename_interval_ms: AtomicU64::new(AUTO_RENAME_INTERVAL.as_millis() as u64),
+            #[cfg(test)]
+            skip_auto_name: false.into(),
             relabel_lock: Mutex::new(()),
             auto_claim_reset: crate::auto_claim::enabled(
                 std::env::var("VAPOR_AUTO_CLAIM_RESET").ok().as_deref(),
@@ -556,7 +560,7 @@ impl Default for RuntimeNotes {
 #[derive(Serialize, Deserialize)]
 struct NameTaskPluginRequest<'a> {
     action: Cow<'a, str>,
-    /// Why a name is asked for now: created, terminal_title, idle or unpinned.
+    /// A session starts, reports a terminal title, or finishes a turn.
     reason: Cow<'a, str>,
     task: Cow<'a, TaskRecord>,
     signals: Cow<'a, NameSignals>,
@@ -1506,7 +1510,6 @@ impl DaemonState {
         // Ask on creation and turn completion. Restoration and remote updates never schedule
         // model work for another host's session.
         if transitions.iter().any(|t| matches!(*t, "created" | "idle"))
-            && !task.title_pinned
             && task.host_id.as_ref().is_none_or(|id| id == self.host_id())
             && (!task.prompt.trim().is_empty()
                 || self
@@ -1579,13 +1582,17 @@ impl DaemonState {
             }
             Err(_) => false,
         };
-        if changed && !task.title_pinned {
+        if changed {
             self.schedule_auto_name(task.id, "terminal_title", Duration::ZERO);
         }
     }
 
     /// Names `task_id` automatically after `delay`, off the caller's path.
     fn schedule_auto_name(&self, task_id: String, reason: &'static str, delay: Duration) {
+        #[cfg(test)]
+        if self.inner.runtime.skip_auto_name.load(Ordering::Relaxed) {
+            return;
+        }
         if tokio::runtime::Handle::try_current().is_err() {
             return;
         }
@@ -1637,10 +1644,7 @@ impl DaemonState {
         } else {
             None
         };
-        let mut answer = self.name_from_helpers(&request, context).await?;
-        if reason == "unpinned" && answer.title.is_none() {
-            answer.title = Some(base_title(&request.task));
-        }
+        let answer = self.name_from_helpers(&request, context).await?;
         if self.connections_on() {
             let data = self
                 .checked_name_data(serde_json::to_value(answer)?)
@@ -1666,6 +1670,20 @@ impl DaemonState {
         let task = request.task.as_ref();
         let signals = request.signals.as_ref();
         let reason = request.reason.as_ref();
+        let normalized = task.title.is_empty() || task.title == base_title(task);
+        let native = signals
+            .terminal_title
+            .as_deref()
+            .and_then(|title| vapor_core::clean_terminal_title(title, &signals.cwd));
+        // Idle events and empty terminal reports must not replace a more specific
+        // topic with the opening request.
+        let fallback = || {
+            if normalized {
+                builtin_session_name(signals)
+            } else {
+                native.clone()
+            }
+        };
         // Preserve the checked field order in the actual hook input.
         let payload = match &checked_context {
             Some(context) => serde_json::to_string(context),
@@ -1749,10 +1767,8 @@ impl DaemonState {
             if let Ok(mut answer) = result {
                 if answer.use_local_title
                     && !signals.prompt.trim().is_empty()
-                    && builtin_session_name(signals).is_none()
-                    && (reason == "unpinned"
-                        || task.title.is_empty()
-                        || task.title == base_title(task))
+                    && native.is_none()
+                    && normalized
                 {
                     let socket = self.effective_home_dir().join(".local/state/vapor/ml.sock");
                     if let Some(raw) =
@@ -1767,23 +1783,17 @@ impl DaemonState {
                         }
                     }
                 }
-                answer.title = answer.title.or_else(|| builtin_session_name(signals));
+                answer.title = answer.title.or_else(fallback);
                 return Ok(answer);
             }
         }
         Ok(NameTaskOutput {
-            title: builtin_session_name(signals),
+            title: fallback(),
             ..Default::default()
         })
     }
 
-    fn defer_auto_name(
-        &self,
-        task_id: &str,
-        reason: &'static str,
-        epoch: (u64, u64),
-        delay: Duration,
-    ) {
+    fn defer_auto_name(&self, task_id: &str, reason: &'static str, epoch: u64, delay: Duration) {
         let timer = {
             let mut notes = self
                 .inner
@@ -1811,9 +1821,7 @@ impl DaemonState {
         });
     }
 
-    /// Renames a task to follow its work, unless a person pinned its name. At most one
-    /// automatic rename per task every [`AUTO_RENAME_INTERVAL`]; a change that comes sooner
-    /// is applied when the interval is up.
+    /// Apply the newest automatic name once per [`AUTO_RENAME_INTERVAL`].
     async fn auto_name_task(
         &self,
         task_id: &str,
@@ -1834,9 +1842,6 @@ impl DaemonState {
                 };
                 reason = latest_reason;
             }
-            if task.title_pinned {
-                return;
-            }
             if retry.is_none()
                 && let Some(last) = note.last_auto_rename
             {
@@ -1856,7 +1861,7 @@ impl DaemonState {
                 }
             }
             note.auto_generation = note.auto_generation.wrapping_add(1);
-            (note.rename_epoch, note.auto_generation)
+            note.auto_generation
         };
         let answer = match self.propose_task_name(&task, reason).await {
             Ok(answer) => answer,
@@ -1880,10 +1885,7 @@ impl DaemonState {
             let Some(note) = notes.get_mut(task_id) else {
                 return;
             };
-            if current.title_pinned
-                || (note.rename_epoch, note.auto_generation) != epoch
-                || current.title != task.title
-            {
+            if note.auto_generation != epoch || current.title != task.title {
                 return;
             }
             let changed_title = answer
@@ -2058,81 +2060,6 @@ impl DaemonState {
             }
         })
         .await;
-    }
-
-    /// Pins `title` as the task's name, or with `None` (or a blank title) unpins it and
-    /// returns the task to its automatic name. `Ok(None)` when there is no such task.
-    pub async fn rename_task(
-        &self,
-        id: &str,
-        title: Option<&str>,
-    ) -> io::Result<Option<TaskRecord>> {
-        let Some(task) = self.get_task(id) else {
-            return Ok(None);
-        };
-        let epoch = {
-            let mut notes = self
-                .inner
-                .runtime
-                .naming
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let note = notes.entry(id.to_string()).or_default();
-            note.rename_epoch = note.rename_epoch.wrapping_add(1);
-            note.rename_epoch
-        };
-        let pinned = match title {
-            Some(text) if self.connections_on() => self.checked_tidy_name(text.to_owned()).await?,
-            _ => title.and_then(tidy_title),
-        };
-        let answer = match &pinned {
-            Some(title) => NameTaskOutput {
-                title: Some(title.clone()),
-                ..Default::default()
-            },
-            None => {
-                let mut unpinned = task.clone();
-                unpinned.title_pinned = false;
-                self.propose_task_name(&unpinned, "unpinned").await?
-            }
-        };
-        let renamed = {
-            let mut store = self
-                .inner
-                .tasks
-                .write()
-                .map_err(|_| io::Error::other("task store lock poisoned"))?;
-            let Some(mut current) = store.get(id) else {
-                return Ok(None);
-            };
-            let latest_epoch = self
-                .inner
-                .runtime
-                .naming
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(id)
-                .map(|n| n.rename_epoch);
-            if latest_epoch != Some(epoch) {
-                return Ok(Some(current));
-            }
-            if let Some(title) = answer.title {
-                current.title = title;
-            }
-            current.facets.extend(answer.facets);
-            current.title_pinned = pinned.is_some();
-            current.updated_at_secs = Self::now_secs();
-            store.upsert(current.clone());
-            current
-        };
-        self.before_session_publish(&renamed.id);
-        // The rename was written. If the record was removed since, only the publish and
-        // the follow-up work are skipped; the caller still gets the record as written.
-        if self.publish_if_present(renamed.clone()) {
-            let needs_art = !renamed.facets.contains_key("session-art");
-            self.after_rename(renamed.clone(), needs_art, true).await;
-        }
-        Ok(Some(renamed))
     }
 
     /// Marks the panes of finished dispatched tasks in `(session_id, base_window)` as free to
@@ -2439,6 +2366,39 @@ impl DaemonState {
         forum: Option<&vapor_proto::ForumDispatchRequest>,
         route: Option<RoutedLaunch>,
     ) -> Result<DispatchResponse, DispatchError> {
+        let start = !matches!(
+            route
+                .as_ref()
+                .and_then(|r| r.receipt.as_ref())
+                .map(|(_, action)| action),
+            Some(vapor_proto::dispatch::ReceiptAction::Check)
+        );
+        let mut observe = self
+            .inner
+            .runtime
+            .health
+            .dispatch(mission.map(|(run, _, _)| run.mission_id.as_str()), start)
+            .await;
+        let result = self
+            .dispatch_observed(req, mission, keyed, forum, route, &mut observe)
+            .await;
+        observe.returned(result.as_ref().err()).await;
+        result
+    }
+
+    async fn dispatch_observed(
+        &self,
+        req: DispatchRequest,
+        mission: Option<(
+            &vapor_proto::missions::MissionRun,
+            vapor_proto::missions::WorkClass,
+            Option<&crate::scoped_settings::Snapshot>,
+        )>,
+        keyed: Option<&Keyed>,
+        forum: Option<&vapor_proto::ForumDispatchRequest>,
+        route: Option<RoutedLaunch>,
+        observe: &mut health::Dispatch<'_>,
+    ) -> Result<DispatchResponse, DispatchError> {
         if req
             .host_id
             .as_ref()
@@ -2475,9 +2435,17 @@ impl DaemonState {
                     return Err(DispatchError::BadRequest(DISPATCH_KEY_CONFLICT.into()));
                 }
                 DispatchLookup::Confirmed(task) if task.prompt == req.prompt => {
+                    observe.replay();
                     return Ok(DispatchResponse { task: *task });
                 }
-                _ => return Err(DispatchError::Failed("No confirmed launch receipt.".into())),
+                DispatchLookup::Unconfirmed
+                | DispatchLookup::Confirmed(_)
+                | DispatchLookup::Missing => {
+                    // A retry of a reservation is not a second launch.
+                    // A missing receipt can reach here only on a lookup.
+                    observe.replay();
+                    return Err(DispatchError::Failed("No confirmed launch receipt.".into()));
+                }
             }
         }
         let validated_cwd = match req.cwd.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -2829,7 +2797,6 @@ impl DaemonState {
             model: None,
             attention: None,
             origin: TaskOrigin::Dispatch,
-            title_pinned: false,
             facets,
         };
 
@@ -2884,6 +2851,7 @@ impl DaemonState {
                 .map_err(|_| DispatchError::Failed("task store lock poisoned".into()))?
                 .refresh_synced(&task_id, Some(initial_record.clone()));
         }
+        observe.spawning(&task_id);
         let plan_for_spawn = plan.clone();
         let task_id_for_spawn = task_id.clone();
         let native_resume = initial_record.resumes_native_conversation();
@@ -2912,6 +2880,7 @@ impl DaemonState {
                 Ok(spawned)
             }
         });
+        observe.rex_reply(&spawn_result, &plan, needs_claim);
         match spawn_result {
             Ok(spawned) => {
                 if let Some((run, _, _)) = mission
@@ -3137,6 +3106,7 @@ impl DaemonState {
             db.upsert_task(&task).map_err(io::Error::other)?;
             tasks.refresh_synced(&id, Some(task.clone()));
             drop(tasks);
+            state.inner.runtime.health.failed(&id);
             state.publish_if_present(task);
             Ok(())
         })
@@ -3169,9 +3139,10 @@ impl DaemonState {
                 .tasks
                 .write()
                 .map_err(|_| io::Error::other("task store lock poisoned"))?;
-            if (req.host_id.as_ref() != Some(state.host_id())
-                || req.pid == 0
-                || !vapor_proto::dispatch::usable_launch_id(&req.session_id.0))
+            let local_wrapper = req.host_id.as_ref() == Some(state.host_id())
+                && req.pid != 0
+                && vapor_proto::dispatch::usable_launch_id(&req.session_id.0);
+            if !local_wrapper
                 && db
                     .requires_local_attachment(&id)
                     .map_err(io::Error::other)?
@@ -3181,7 +3152,14 @@ impl DaemonState {
             if req.host_id.as_ref().is_none_or(|h| h == state.host_id()) {
                 store.allow_pane_registration(req.rex_block.as_deref(), Some(&id))?;
             }
-            Ok(store.attach(&id, &req, Some(state.host_id()), active_tier, now))
+            let attached = store.attach(&id, &req, Some(state.host_id()), active_tier, now);
+            drop(store);
+            // Older launches allow remote registration. It does not prove a
+            // local wrapper started on this host.
+            if local_wrapper && let Some(task) = &attached {
+                state.inner.runtime.health.attached(task);
+            }
+            Ok(attached)
         })
         .await
         .map_err(io::Error::other)??;
@@ -5572,6 +5550,15 @@ impl DaemonState {
         .await
     }
 
+    /// Keep short-lived launch fixtures from starting a detached naming helper.
+    #[cfg(test)]
+    pub(crate) fn skip_auto_name_for_test(&self) {
+        self.inner
+            .runtime
+            .skip_auto_name
+            .store(true, Ordering::Relaxed);
+    }
+
     /// Shortens the pause between automatic renames, so tests need not wait for it.
     #[doc(hidden)]
     pub fn set_auto_rename_interval_for_test(&self, interval: Duration) {
@@ -6019,21 +6006,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_name_retry_coalesces_new_signals_and_cannot_outlive_a_pin_or_task() {
+    fn a_name_retry_coalesces_new_signals_and_cannot_outlive_a_newer_signal_or_task() {
         let mut note = NamingNote::default();
-        let timer = note.queue_retry((0, 0), "created").unwrap();
+        let timer = note.queue_retry(0, "created").unwrap();
         note.auto_generation = 1;
-        assert!(note.queue_retry((0, 1), "terminal_title").is_none());
+        assert!(note.queue_retry(1, "terminal_title").is_none());
         // A late failure from the first request must not replace the newer reason.
-        assert!(note.queue_retry((0, 0), "created").is_none());
+        assert!(note.queue_retry(0, "created").is_none());
         assert_eq!(note.take_retry(&timer), Some("terminal_title"));
 
-        let old = note.queue_retry((0, 1), "idle").unwrap();
-        note.rename_epoch = 1;
+        let old = note.queue_retry(1, "idle").unwrap();
+        note.auto_generation = 2;
         assert_eq!(note.take_retry(&old), None);
 
         let mut replacement = NamingNote::default();
-        let current = replacement.queue_retry((0, 0), "created").unwrap();
+        let current = replacement.queue_retry(0, "created").unwrap();
         assert_eq!(replacement.take_retry(&old), None);
         assert_eq!(replacement.take_retry(&current), Some("created"));
     }
@@ -6321,28 +6308,6 @@ mod tests {
         );
         assert_eq!(state.event_log().session_record("window-1"), None);
         assert_eq!(state.event_log().session_count(), 0);
-    }
-
-    // A rename is written, then the record is removed before the publish. The caller
-    // still gets the record as written; only the publish is skipped.
-    #[tokio::test]
-    async fn a_rename_whose_record_is_removed_before_its_publish_still_answers() {
-        let (state, record) = adopted("window-2").await;
-        let mut rx = state.subscribe();
-        remove_in_the_window(&state);
-        let renamed = state
-            .rename_task(&record, Some("a new name"))
-            .await
-            .unwrap()
-            .expect("the rename was written");
-        assert_eq!(renamed.title, "a new name");
-        let mut heard = Vec::new();
-        while let Ok(event) = rx.try_recv() {
-            if let PoolEvent::TaskUpdated(task) = event {
-                heard.push(task.id);
-            }
-        }
-        assert!(heard.is_empty(), "{heard:?}");
     }
 
     #[tokio::test]
