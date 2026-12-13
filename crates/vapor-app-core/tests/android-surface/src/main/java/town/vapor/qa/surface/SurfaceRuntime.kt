@@ -25,8 +25,9 @@ class SurfaceRuntime : Instrumentation() {
             check(Process.myUid() == targetContext.applicationInfo.uid)
             verifySession()
             verifyReplica()
+            verifyApps()
             finish(Activity.RESULT_OK, Bundle().apply {
-                putString("vapor_checks", "session,typed-error,unpaired-forum,sqlite-reopen")
+                putString("vapor_checks", "session,typed-error,unpaired-forum,sqlite-reopen,apps")
             })
         } catch (failure: Throwable) {
             finish(Activity.RESULT_CANCELED, Bundle().apply {

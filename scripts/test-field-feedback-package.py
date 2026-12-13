@@ -13,6 +13,46 @@ import tempfile
 import time
 
 
+# spec[verify app.install.binding]
+def check_app(tools, home, env, own, other):
+    """Render identical pins from two homes with the signed app fixture."""
+    def field(*args, data=None, **context):
+        return subprocess.run([tools / "vapor", "field", *args], cwd=home, env=env | context,
+                              input=json.dumps(data) if data is not None else "", text=True,
+                              capture_output=True, timeout=8)
+
+    query = {"project": "reading", "pins": ["observation/first#r1"]}
+    for key, text in [("first", own), ("second", "Unselected note")]:
+        entry = {"project": query["project"], "scope": "reading", "operation_id": key,
+                 "reference": f"observation/{key}", "expected_revision": 0,
+                 "body": {"kind": "observation", "text": text, "source": {"kind": "firsthand"}}}
+        write = field("memory", "write", "--stdin", data=entry)
+        write.check_returncode()
+        assert json.loads(write.stdout)["receipt"]["reference"] == f"observation/{key}#r1"
+
+    fixture = Path(__file__).resolve().parents[1] / "crates/vapor-proto/fixtures/portable-app-v1.json"
+    versions = json.loads(fixture.read_bytes())
+    path = home / "reading.vapor-app.json"
+    search = ["memory", "search", "--stdin", "--app", path, "--digest"]
+    for key in ("release", "update"):
+        app = versions[key]
+        path.write_bytes(json.dumps(app, separators=(",", ":"), ensure_ascii=False).encode())
+        preview = field("app", "inspect", path)
+        preview.check_returncode()
+        assert app["digest"] in preview.stdout and app["publisher"] in preview.stdout
+        assert own not in preview.stdout and other not in preview.stdout
+        if key == "update":
+            stale = field(*search, versions["release"]["digest"], data=query)
+            assert stale.returncode != 0 and not stale.stdout and "reviewed digest" in stale.stderr
+        denied = field(*search, app["digest"], data=query, VAPOR_SESSION_ID="wrapped-fixture")
+        assert denied.returncode != 0 and not denied.stdout
+        result = field(*search, app["digest"], data=query)
+        result.check_returncode()
+        assert query["pins"][0] in result.stdout and own in result.stdout
+        assert other not in result.stdout and "Unselected note" not in result.stdout
+        assert ("Group by author" in result.stdout) == (key == "update")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("archive", type=Path)
@@ -23,15 +63,22 @@ def main():
     devices = {row.split(":")[0].strip() for row in Path("/proc/net/dev").read_text().splitlines()[2:]}
     if devices != {"lo"}:
         raise RuntimeError("Only the fixture loopback may exist")
+    with tempfile.TemporaryDirectory(prefix="vapor-field-package-") as stage:
+        with tarfile.open(args.archive) as archive:
+            archive.extractall(stage, filter="data")
+        (tools,) = Path(stage).iterdir()
+        for name, own, other in [("north", "Harbor note", "Valley note"), ("south", "Valley note", "Harbor note")]:
+            exercise(tools, name, own, other)
+        print("Both packaged hosts showed their own selected revision in both signed app versions.")
+
+
+def exercise(tools, name, own, other):
     with tempfile.TemporaryDirectory(prefix="vapor-feedback-") as directory:
         home = Path(directory)
         config = home / ".config" / "vapor"
         config.mkdir(parents=True, mode=0o700)
-        (config / "host-id").write_text("feedback-fixture\n")
+        (config / "host-id").write_text(f"feedback-{name}\n")
         (config / "host-id").chmod(0o600)
-        with tarfile.open(args.archive) as archive:
-            archive.extractall(home / "package", filter="data")
-        (tools,) = (home / "package").iterdir()
         env = {"HOME": directory, "TMPDIR": directory, "PATH": os.defpath, "VAPOR_TELEMETRY_DISABLED": "1", "DO_NOT_TRACK": "1"}
         host = subprocess.Popen([tools / "vapord", "--state", config / "pool.json", "--probe-interval-secs", "0"],
                                 env=env, cwd=home, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -64,6 +111,7 @@ def main():
             assert json.loads(scores.stdout)["eligible"] == 0
             assert run("enroll", {**project, "mode": "off"}).returncode == 0
             assert run("export", project).returncode != 0
+            check_app(tools, home, env, own, other)
         finally:
             host.terminate()
             try:

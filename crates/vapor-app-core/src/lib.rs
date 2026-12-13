@@ -15,6 +15,7 @@ pub mod ffi;
 #[cfg(feature = "plugins")]
 pub mod forum_page;
 pub mod icons;
+pub mod local_apps;
 pub mod markdown;
 #[cfg(feature = "native-session")]
 pub mod network_session;

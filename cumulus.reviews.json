@@ -1,4 +1,10 @@
 {
+  "apps.terminal": {
+    "assessment": "supported",
+    "date": "2026-12-13",
+    "evidence": "Apps terminal review at 984ca3de with the worker and grouped field fixes. The native-apps journey showed a named app, a private item, and a signed file opening empty on a second device. Ten terminal tests exercised suggestions, grouped inputs, and pending commands. Store tests covered updates, favorites, and selected fields.",
+    "fingerprint": "371621df273615403863eb850e9f0f232b6ceecce0bbd29d87050b048b584a6b"
+  },
   "cli.doctor": {
     "assessment": "supported",
     "date": "2026-12-13",
@@ -44,8 +50,8 @@
   "field.portable-app": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "On c38f5c6c with field_cli/portable.rs and the v1 fixture, all 15 Field CLI tests passed. Two in-memory stores rendered different notes at the same revision and hid protected evidence under both versions. The tests reject another project and a file without reuse permission and preserve continuation offsets. The CLI inspected two browser exports, matched both SHA-256 digests and publisher keys, and refused an altered label and incorrect digest. The replay and both document edits passed with Cumulus 0.7.1.",
-    "fingerprint": "c260476ac5f12911e44988a5f4f2234c0fd6003f61f66223667b5820949c0680"
+    "evidence": "Shared file verification on 68f2496c with the native library, 2026-12-13. The store exposes the same release checks to the local app reader. The workspace tests inspect samples, reject a changed field, signature, or digest, and deny reuse without permission. Two stores render only their authorized pins and reject an unrequested page.",
+    "fingerprint": "f94c154dd01786b20202e9813c8ecdb735d17dde7c575ca41139d9907eaa53f6"
   },
   "field.replay": {
     "assessment": "supported",
@@ -170,14 +176,14 @@
   "release.archive": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "Run 49145990114 at 5f7ba5d0 supplied four runtime sizes and four native totals. The revised budgets match every table entry. Both archive modes call runtime-sizes.py before the optional smoke tests. All four synthetic archives passed exactly at the three limits, including the separate 6 MiB Trail limit. Each of twelve isolated one-byte overruns and two incorrect hard-link layouts failed.",
-    "fingerprint": "f5b575ea2a995773d1b8f8fcb64988162b26068e9505400db0a6fbb9d552c39d"
+    "evidence": "Native Apps CI run 49167191713. Compared all four archive target rows with budgets.json and traced full and package-only checks. With linked command names and a separate plugin host, every target passed at its exact limits and rejected each one-byte excess, including Trail.",
+    "fingerprint": "060ff271b9b5cb1c0b789e8f11baa5d18ca20ad7efa06bbf418d96ee428fc2f8"
   },
   "release.shares": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "Run 49145990114 at 5f7ba5d0 measured a CLI share of 6,851,636 bytes and a daemon share of 10,854,412 bytes. The guide and budgets give 6.75 MiB and 10.5 MiB, respectively. Linux CI calls check-budgets.sh with the release option. Synthetic inputs confirmed byte rounding for 609 valid pairs with even and odd link savings. The script rejected 198 inconsistent pairs.",
-    "fingerprint": "d8bcaeabe853835867e6333069aa31d1a84bb798151ef3843477b86995471a70"
+    "evidence": "CI run 49167191713 measured 6.787785 MiB for the CLI and 10.307163 MiB for the daemon. Verified the 7 and 10.5 MiB limits against check-budgets.sh and the guide. Staged linked commands matched both shares for link savings of 120 and 121 bytes.",
+    "fingerprint": "b8bad472a10be987908a7d808586888b9092c5f743a7b9ce1ec5e8cbfc21cec5"
   },
   "reset.background": {
     "assessment": "supported",
