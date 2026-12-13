@@ -176,11 +176,12 @@ fn start() -> Result<Writer, String> {
     let (request_in, requests) = std::io::pipe().map_err(|e| format!("pipe: {e}"))?;
     let (answers, answer_out) = std::io::pipe().map_err(|e| format!("pipe: {e}"))?;
     let (keep_in, keep_out) = (request_in.as_raw_fd(), answer_out.as_raw_fd());
+    let last = fallback_last();
     // SAFETY: the child calls only async-signal-safe functions (close, dup2, open, read,
     // write, fchmod, rename, unlink, _exit) and allocates nothing, so forking a threaded process is sound.
     match unsafe { libc::fork() } {
         -1 => Err(format!("fork: {}", std::io::Error::last_os_error())),
-        0 => unsafe { serve(keep_in, keep_out) },
+        0 => unsafe { serve(keep_in, keep_out, last) },
         pid => Ok(Writer {
             requests,
             answers,
@@ -191,7 +192,7 @@ fn start() -> Result<Writer, String> {
 
 /// The writer process: it keeps only its two pipe ends, so it holds nothing another test
 /// waits on, then writes each requested file until its input closes.
-unsafe fn serve(input: RawFd, output: RawFd) -> ! {
+unsafe fn serve(input: RawFd, output: RawFd, last: RawFd) -> ! {
     unsafe {
         let null = libc::open(c"/dev/null".as_ptr(), libc::O_RDWR);
         for fd in 0..3 {
@@ -199,7 +200,7 @@ unsafe fn serve(input: RawFd, output: RawFd) -> ! {
                 libc::dup2(null, fd);
             }
         }
-        close_all_but(input, output, null);
+        close_all_but(input, output, null, last);
         let mut path = [0u8; PATH_MAX + 1];
         let mut partial = [0u8; PATH_MAX + PARTIAL.len() + 1];
         let mut source = [0u8; PATH_MAX + 1];
@@ -321,35 +322,69 @@ unsafe fn write_all(fd: RawFd, mut buf: &[u8]) -> bool {
     true
 }
 
+/// Keep other tests' descriptors out of a fixture after exec. The child's
+/// error pipe must remain open until exec so spawn can report a failure.
+pub fn inherit_only_stdio(command: &mut std::process::Command) {
+    use std::os::unix::process::CommandExt;
+
+    // Resolve the fallback limit before the fork. The callback must not call sysconf.
+    let last = fallback_last();
+    // SAFETY: after fork, use only close_range or fcntl in the child.
+    unsafe {
+        command.pre_exec(move || {
+            close_range(3, RawFd::MAX, Close::OnExec, last);
+            Ok(())
+        });
+    }
+}
+
+enum Close {
+    Immediately,
+    OnExec,
+}
+
+// Bound the number of calls on systems without a range syscall.
+fn fallback_last() -> RawFd {
+    // SAFETY: sysconf takes a constant and does not dereference pointers.
+    match unsafe { libc::sysconf(libc::_SC_OPEN_MAX) } {
+        limit @ 1..=65_536 => limit as RawFd - 1,
+        _ => 65_535,
+    }
+}
+
 /// Closes every descriptor from 3 up except the ones kept.
-unsafe fn close_all_but(a: RawFd, b: RawFd, c: RawFd) {
+unsafe fn close_all_but(a: RawFd, b: RawFd, c: RawFd, last: RawFd) {
     let mut keep = [a, b, c];
     keep.sort_unstable();
     let mut from = 3;
     for fd in keep {
         if fd >= from {
-            unsafe { close_range(from, fd - 1) };
+            unsafe { close_range(from, fd - 1, Close::Immediately, last) };
             from = fd + 1;
         }
     }
-    unsafe { close_range(from, RawFd::MAX) };
+    unsafe { close_range(from, RawFd::MAX, Close::Immediately, last) };
 }
 
-unsafe fn close_range(first: RawFd, last: RawFd) {
+unsafe fn close_range(first: RawFd, last: RawFd, when: Close, fallback: RawFd) {
     if first > last {
         return;
     }
     #[cfg(target_os = "linux")]
-    if unsafe { libc::syscall(libc::SYS_close_range, first as u32, last as u32, 0u32) } == 0 {
-        return;
+    {
+        let flags = match when {
+            Close::Immediately => 0,
+            Close::OnExec => libc::CLOSE_RANGE_CLOEXEC,
+        };
+        if unsafe { libc::syscall(libc::SYS_close_range, first as u32, last as u32, flags) } == 0 {
+            return;
+        }
     }
-    let mut limit = unsafe { libc::sysconf(libc::_SC_OPEN_MAX) };
-    if !(0..=65_536).contains(&limit) {
-        limit = 65_536;
-    }
-    let end = last.min(limit as RawFd - 1);
-    for fd in first..=end {
-        unsafe { libc::close(fd) };
+    for fd in first..=last.min(fallback) {
+        match when {
+            Close::Immediately => unsafe { libc::close(fd) },
+            Close::OnExec => unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) },
+        };
     }
 }
 
