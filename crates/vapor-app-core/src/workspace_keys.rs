@@ -11,7 +11,6 @@ fn normal_key(key: &str) -> KeyIntent {
         "Tab" => KeyIntent::CyclePane,
         "/" => KeyIntent::OpenSearch,
         "n" => KeyIntent::OpenComposer,
-        "r" => KeyIntent::RenameSelected,
         "." => KeyIntent::OpenContextMenu,
         "p" => KeyIntent::ProbePool,
         "g" => KeyIntent::ToggleGraphics,
@@ -26,7 +25,6 @@ fn meta_key(key: &str) -> KeyIntent {
     match key {
         "k" => KeyIntent::OpenSearch,
         "n" => KeyIntent::OpenComposer,
-        "r" => KeyIntent::RenameSelected,
         "1" => KeyIntent::SwitchTab(WorkspaceTab::Sessions),
         "2" => KeyIntent::SwitchTab(WorkspaceTab::Pool),
         "3" => KeyIntent::SwitchTab(WorkspaceTab::Forum),

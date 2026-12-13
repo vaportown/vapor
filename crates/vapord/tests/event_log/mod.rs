@@ -294,12 +294,14 @@ async fn the_meta_route_lists_the_events_feature_and_the_log() {
     assert!(meta.has_feature("local-forum-quotes-v1"));
     assert!(meta.has_feature("local-forum-quotes-origin-session-v1"));
     assert!(meta.has_feature(vapor_proto::chapters::FEATURE));
+    assert!(meta.has_feature(vapor_proto::chapters::SUMMARIES_FEATURE));
     assert!(meta.has_feature(vapor_proto::dispatch::MODEL_SELECTION_FEATURE));
     assert!(meta.has_feature(vapor_proto::search::HISTORY_HYBRID_FEATURE));
     assert!(meta.has_feature("confirmed-session-archive"));
     assert!(meta.has_feature("events") && meta.has_feature("triggers"));
     assert!(meta.has_feature("reports") && meta.has_feature("notifications"));
-    assert!(meta.has_feature("rename") && meta.has_feature("account-discovery"));
+    assert!(!meta.has_feature("rename"));
+    assert!(meta.has_feature("account-discovery"));
     assert!(meta.has_feature("update"));
     // The update handshake: the release, its protocol range, nothing pending, and no
     // session running.

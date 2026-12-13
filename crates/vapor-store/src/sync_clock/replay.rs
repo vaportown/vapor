@@ -5,9 +5,9 @@
 //! sync peer or the person can observe after each step: the ops a push would send, the
 //! replicated rows, the parked rows, the clock, the watermark, and each step's report or
 //! error. `released-replay.txt` holds the dump the released code produced for it, with one
-//! change since: the pushed session records carry their prompt, folder, automatic title,
-//! project, headline, and terminal session names empty (`scrub::blank_task_envelope`); every
-//! replicated row and report is as released. To regenerate it, run this module's `replay` with
+//! change to the pushed session records. The prompt, folder, project, headline, and terminal
+//! session names are empty. Each title is neutral with an inactive pin flag
+//! (`scrub::blank_task_envelope`). Every replicated row and report is as released. To regenerate it, run this module's `replay` with
 //! `apply_remote_changes` as the pull step and write the returned text to that file.
 use crate::tests::sample_task;
 use crate::{ApplySyncReport, VaporStore};

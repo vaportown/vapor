@@ -226,41 +226,334 @@ fn find_session_then_recover_from_empty_search() {
     // A failed dispatch retains the editable prompt and never retries on a refresh.
     assert_eq!(state.draft, "Build");
     state.handle_key(KeyCode::Esc);
-    state.handle_key(KeyCode::Char('r'));
-    let target = state.selected_task().unwrap().id.clone();
-    state.update_tasks(vec![task("x", "New session", "waiting")]);
-    assert!(
-        matches!(state.handle_key(KeyCode::Enter),Some(TuiAction::Rename{id,..}) if id == target)
-    );
 }
 
+// spec[verify session.summary.generated+2] spec[verify summary.pending.original]
+// spec[verify session.grid.activity]
 #[test]
-fn rename_stays_pinned_to_the_host_selected_before_another_snapshot() {
+fn find_session_then_recover_the_current_chapter_after_a_wrapper_change() {
     let mut state = TuiState::new(
         Default::default(),
         GraphicsMode::UnicodeTruecolor,
         "rex",
-        "relay",
+        "local",
     );
-    let mut first = task("shared", "From studio", "working");
-    first.host_id = Some(vapor_proto::HostId("studio".into()));
-    let mut second = first.clone();
-    second.host_id = Some(vapor_proto::HostId("laptop".into()));
-    state.update_tasks(vec![first.clone()]);
+    let mut sample = task("a", "Check the preset", "working");
+    sample.host_id = Some(vapor_proto::HostId("studio".into()));
+    sample.session_id = Some(vapor_proto::SessionId("old".into()));
+    sample.headline = "Reading files".into();
+    state.update_tasks(vec![sample.clone()]);
+    state.handle_key(KeyCode::Char('1'));
+    let startup = checkpoint(&state, 54, "summary-working.svg");
+    assert!(startup.contains("Check the preset"));
+    assert!(startup.contains("Reading files"));
+    let ids = vec!["a".into(), "a".into(), "other".into()];
+    assert!(state.summary_query("neighbor", &ids).is_none());
+    let read = state.summary_query("studio", &ids).unwrap();
+    assert_eq!(read.query.tasks.len(), 1);
+    assert_eq!(read.query.tasks[0].session_id.as_deref(), Some("old"));
+    let mut rows: vapor_proto::chapters::SessionSummaries =
+        serde_json::from_value(serde_json::json!({
+            "host_id":"studio",
+            "sessions":[{
+                "task_id":"a", "session_id":"old", "source":"supplied_digests",
+                "chapter":{"first_turn":1,"last_turn":2,"title":"Tablet preset","summary":"Check both screen sizes."},
+                "latest_turn":{"turn":2,"exchange_id":"b","summary":"Width verified."},
+                "pending_from":3,
+                "pending_turn":{"turn":3,"exchange_id":"c","request":"Try portrait.","response":"Portrait preview fits."}
+            }]
+        })).unwrap();
+    assert!(read.query.accepts(&rows));
+    let mut stale = rows.clone();
+    stale.sessions[0].session_id = None;
+    assert!(!read.query.accepts(&stale));
+    state.apply_session_summaries(&read, Some(rows.clone()));
+    let pending = checkpoint(&state, 110, "summary-pending.svg");
+    assert!(pending.contains("Try portrait."));
+    assert!(pending.contains("Portrait preview fits."));
+    assert!(pending.contains("Summarizing"));
+    assert_eq!(pending.matches("Width verified.").count(), 2);
+    assert!(pending.contains("Reading files"));
+    assert!(pending.contains("Check both screen sizes."));
+    assert!(pending.find("Check both screen sizes.") < pending.rfind("Width verified."));
+    assert!(pending.rfind("Width verified.") < pending.find("Try portrait."));
+    state.handle_key(KeyCode::Enter);
+    let mut compact = Terminal::new(TestBackend::new(54, 13)).unwrap();
+    compact.draw(|frame| ui::draw_frame(frame, &state)).unwrap();
+    let short = compact
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect::<String>();
+    assert!(short.contains("Try portrait."));
+    assert!(short.contains("Portrait preview fits."));
+    state.handle_key(KeyCode::Esc);
+    rows.sessions[0].pending_turn = None;
+    rows.sessions[0].pending_from = None;
+    state.apply_session_summaries(&read, Some(rows.clone()));
+    let ready = checkpoint(&state, 110, "summary-ready.svg");
+    assert!(ready.contains("Tablet preset"));
+    assert!(ready.contains("Check both screen sizes."));
+    assert_eq!(ready.matches("Width verified.").count(), 2);
+    assert!(ready.find("Check both screen sizes.") < ready.rfind("Width verified."));
+    let chapter_line = ready
+        .lines()
+        .position(|line| line.contains("Check both screen sizes."))
+        .unwrap();
+    assert!(
+        ready
+            .lines()
+            .skip(chapter_line + 1)
+            .take(3)
+            .any(|line| line.contains("Width verified."))
+    );
+    assert!(ready.contains("Latest turn"));
+    assert!(!ready.contains("Try portrait."));
+    assert!(!ready.contains("Summarizing"));
+    state.handle_key(KeyCode::Char('/'));
+    for c in "tablet".chars() {
+        state.handle_key(KeyCode::Char(c));
+    }
+    state.handle_key(KeyCode::Enter);
+    assert_eq!(state.sessions.total_matching, 1);
+    assert_eq!(state.selected_task().unwrap().title, "Check the preset");
+    state.handle_key(KeyCode::Esc);
+    sample.session_id = Some(vapor_proto::SessionId("new".into()));
+    sample.headline = "Editing files".into();
+    state.update_tasks(vec![sample]);
+    state.apply_session_summaries(&read, Some(rows));
+    let next = checkpoint(&state, 54, "summary-rebound.svg");
+    assert!(next.contains("Check the preset"));
+    assert!(next.contains("Editing files"));
+    assert!(!next.contains("Reading files"));
+    assert!(!next.contains("Tablet preset"));
+    assert!(!next.contains("Width verified."));
+}
+
+// spec[verify session.grid.activity]
+#[test]
+fn find_session_then_recover_the_top_row_after_scrolling_past_a_live_session() {
+    let mut state = TuiState::new(
+        Default::default(),
+        GraphicsMode::UnicodeTruecolor,
+        "rex",
+        "local",
+    );
+    state.update_tasks(
+        (1..=12)
+            .map(|n| {
+                let mut row = task(&format!("p{n}"), &format!("Read part {n}"), "working");
+                row.headline = "Reading files".into();
+                row
+            })
+            .collect(),
+    );
+    state.handle_key(KeyCode::Char('1'));
+    for _ in 0..10 {
+        state.handle_key(KeyCode::Down);
+    }
+    let scrolled = checkpoint(&state, 54, "summary-scroll.svg");
+    let first_title = scrolled.find("Read part").unwrap();
+    let first_activity = scrolled.find("Reading files").unwrap();
+    assert!(first_title < first_activity, "{scrolled}");
+    assert!(scrolled.contains(&state.selected_task().unwrap().title));
+}
+
+#[test]
+fn find_session_then_recover_unknown_working_headlines_do_not_become_activity() {
+    let mut state = TuiState::new(
+        Default::default(),
+        GraphicsMode::UnicodeTruecolor,
+        "rex",
+        "local",
+    );
+    let mut row = task("a", "Inspect the release", "working");
+    row.headline = "Private tool argument".into();
+    state.update_tasks(vec![row]);
+    state.handle_key(KeyCode::Char('1'));
+    let frame = checkpoint(&state, 110, "summary-legacy.svg");
+    assert!(!frame.contains("Private tool argument"));
+    assert!(frame.matches("Working").count() >= 3);
+}
+
+#[test]
+fn find_session_then_recover_generated_title_search_after_a_withdrawal() {
+    let mut state = TuiState::new(
+        Default::default(),
+        GraphicsMode::UnicodeTruecolor,
+        "rex",
+        "local",
+    );
+    let mut tasks = Vec::new();
+    let mut rows = vapor_proto::chapters::SessionSummaries {
+        host_id: "studio".into(),
+        sessions: Vec::new(),
+    };
+    for id in ["north", "south"] {
+        let mut sample = task(id, "Original request", "idle");
+        sample.host_id = Some(vapor_proto::HostId("studio".into()));
+        sample.session_id = Some(vapor_proto::SessionId(id.into()));
+        tasks.push(sample);
+        rows.sessions.push(serde_json::from_value(serde_json::json!({
+            "task_id":id,"session_id":id,"source":"supplied_digests",
+            "chapter":{"first_turn":1,"last_turn":1,"title":format!("Tablet {id}"),"summary":"Review both sizes."},
+            "latest_turn":{"turn":1,"exchange_id":id,"summary":"Checked layout."}
+        })).unwrap());
+    }
+    state.update_tasks(tasks);
+    let read = state
+        .summary_query("studio", &["north".into(), "south".into()])
+        .unwrap();
+    state.apply_session_summaries(&read, Some(rows.clone()));
+    state.handle_key(KeyCode::Char('/'));
+    for c in "tablet".chars() {
+        state.handle_key(KeyCode::Char(c));
+    }
+    assert_eq!(state.editor, vapor_app_core::InputMode::Search);
+    assert_eq!(state.sessions.total_matching, 2);
+    let scope = state.session_refresh_ids(ratatui::layout::Rect::new(0, 0, 110, 22));
+    let read = state.summary_query("studio", &scope).unwrap();
+    rows.sessions.retain(|row| {
+        read.query
+            .tasks
+            .iter()
+            .any(|item| item.task_id == row.task_id)
+    });
+    state.apply_session_summaries(&read, Some(rows.clone()));
+    assert_eq!(state.sessions.total_matching, 2);
+    let matches = checkpoint(&state, 110, "search-titles.svg");
+    assert!(matches.contains("Tablet north"));
+    assert!(matches.contains("Tablet south"));
+    state.handle_key(KeyCode::Char('x'));
+    assert_eq!(state.sessions.total_matching, 0);
+    let hidden = state.session_refresh_ids(ratatui::layout::Rect::new(0, 0, 110, 22));
+    assert!(
+        hidden.is_empty(),
+        "hidden session IDs stay out of plugin slots"
+    );
+    let read = state
+        .summary_query("studio", &hidden)
+        .expect("recheck the prior local titles");
+    assert_eq!(read.query.tasks.len(), 2);
+    state.apply_session_summaries(&read, Some(rows.clone()));
+    assert_eq!(state.sessions.total_matching, 0);
+    state.handle_key(KeyCode::Backspace);
+    assert_eq!(state.sessions.total_matching, 2);
+    for c in " nor".chars() {
+        state.handle_key(KeyCode::Char(c));
+    }
+    assert_eq!(state.sessions.total_matching, 1);
+    let narrowed = state.session_refresh_ids(ratatui::layout::Rect::new(0, 0, 110, 22));
+    assert_eq!(narrowed, ["north"]);
+    let read = state.summary_query("studio", &narrowed).unwrap();
+    assert_eq!(read.query.tasks.len(), 2);
+    state.apply_session_summaries(&read, Some(rows.clone()));
+    for _ in " nor".chars() {
+        state.handle_key(KeyCode::Backspace);
+    }
+    assert_eq!(state.sessions.total_matching, 2);
+    let previous = rows.clone();
+    rows.sessions.retain(|row| row.task_id == "south");
+    state.apply_session_summaries(&read, Some(rows));
+    state.apply_session_summaries(&read, Some(previous));
+    assert_eq!(state.sessions.total_matching, 1);
+    let remaining = checkpoint(&state, 110, "search-withdrawal.svg");
+    assert!(!remaining.contains("Tablet north"));
+    assert!(remaining.contains("Tablet south"));
+    state.clear_session_summaries();
+    assert_eq!(state.sessions.total_matching, 0);
+}
+
+#[test]
+fn find_session_then_recover_after_a_native_conversation_changes_under_the_same_wrapper() {
+    let mut state = TuiState::new(
+        Default::default(),
+        GraphicsMode::UnicodeTruecolor,
+        "rex",
+        "local",
+    );
+    let mut task = task("owner", "Original request", "working");
+    task.host_id = Some(vapor_proto::HostId("studio".into()));
+    task.session_id = Some(vapor_proto::SessionId("wrapper".into()));
+    task.facets.insert(
+        vapor_proto::NATIVE_SESSION_FACET.into(),
+        serde_json::json!({"provider":"codex","id":"original","account_id":"codex:first"}),
+    );
+    let rows: vapor_proto::chapters::SessionSummaries =
+        serde_json::from_value(serde_json::json!({
+            "host_id":"studio",
+            "sessions":[{
+                "task_id":"owner","session_id":"wrapper","source":"supplied_digests",
+                "chapter":{"first_turn":1,"last_turn":1,"title":"Old chapter","summary":"Private chapter."},
+                "latest_turn":{"turn":1,"exchange_id":"a","summary":"Previous result."},
+                "pending_from":2,
+                "pending_turn":{"turn":2,"exchange_id":"b","request":"Private request.","response":"Private response."}
+            }]
+        })).unwrap();
+    state.handle_key(KeyCode::Char('1'));
+    for change in ["native", "withdraw", "provider", "account", "recreate"] {
+        state.update_tasks(vec![task.clone()]);
+        let selection = state
+            .summary_query("studio", &["owner".to_owned()])
+            .unwrap();
+        assert!(selection.query.accepts(&rows));
+        state.apply_session_summaries(&selection, Some(rows.clone()));
+        let get_text = |state: &TuiState| {
+            let mut view = Terminal::new(TestBackend::new(110, 22)).unwrap();
+            view.draw(|f| ui::draw_frame(f, state)).unwrap();
+            view.backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|c| c.symbol())
+                .collect::<String>()
+        };
+        assert!(get_text(&state).contains("Private request."));
+        let mut replacement = task.clone();
+        match change {
+            "native" => {
+                replacement
+                    .facets
+                    .get_mut(vapor_proto::NATIVE_SESSION_FACET)
+                    .unwrap()["id"] = "replacement".into()
+            }
+            "withdraw" => replacement.facets.clear(),
+            "provider" => replacement.provider = vapor_proto::ProviderKind::Claude,
+            "account" => {
+                replacement.account_id = Some(vapor_proto::AccountId("codex:second".into()))
+            }
+            _ => replacement.created_at_secs += 1,
+        }
+        state.update_tasks(vec![replacement]);
+        assert!(!get_text(&state).contains("Old chapter"), "{change}");
+        assert!(!get_text(&state).contains("Private response."), "{change}");
+        state.update_tasks(vec![task.clone()]);
+        let current = state
+            .summary_query("studio", &["owner".to_owned()])
+            .unwrap();
+        assert!(current != selection, "{change}");
+        state.apply_session_summaries(&selection, Some(rows.clone()));
+        assert!(!get_text(&state).contains("Private request."), "{change}");
+    }
+}
+
+// spec[verify session.title.automatic]
+#[test]
+fn find_session_then_recover_the_context_menu_without_a_title_editor() {
+    let mut state = TuiState::new(
+        Default::default(),
+        GraphicsMode::UnicodeTruecolor,
+        "rex",
+        "local",
+    );
+    state.update_tasks(vec![task("a", "Guide repair", "working")]);
     state.handle_key(KeyCode::Char('1'));
     state.handle_key(KeyCode::Char('r'));
-    state.update_tasks(vec![second.clone(), first.clone()]);
-    assert!(
-        matches!(state.handle_key(KeyCode::Enter), Some(TuiAction::Rename { host: Some(host), id, .. }) if id == "shared" && host == "studio")
-    );
-    state.handle_key(KeyCode::Esc);
-    state.handle_key(KeyCode::Char('r'));
-    assert!(
-        state
-            .status_message
-            .as_deref()
-            .is_some_and(|s| s.contains("Multiple hosts"))
-    );
+    assert_eq!(state.editor, vapor_app_core::presenter::InputMode::Normal);
+    state.handle_key(KeyCode::Char('.'));
+    assert!(!checkpoint(&state, 54, "automatic-title.svg").contains("Rename session"));
 }
 
 fn key(state: &mut TuiState, code: KeyCode, at: Instant) -> Option<TuiAction> {
@@ -708,9 +1001,9 @@ fn choose_with_pointer_and_recover_in_a_compact_terminal() {
     state.handle_mouse(mouse(
         M::Down(MouseButton::Left),
         5,
-        row(&menu, "Rename session"),
+        row(&menu, "Open session"),
     ));
-    assert_eq!(state.editor, InputMode::Rename);
+    assert!(state.detail_open);
     state.handle_key(KeyCode::Esc);
     state.handle_key(KeyCode::Char('n'));
     state.paste_draft("Build\r\nReview \x1bchanges");

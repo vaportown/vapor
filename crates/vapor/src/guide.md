@@ -54,6 +54,10 @@ For longer-lived internal or external upstream change requests across GitHub/GHE
 - `vapor notification ls` lists what needs the person on this host. The local person’s app uses `vapor notification form list|show|answer` to review and answer an offered request. A wrapped session can ask the person and wait for their reply.
 - The person can share one offered form with a paired device. `vapor notification paired prepare --stdin` shows the recipient and form. Only the person can use `vapor notification paired approve --stdin` to grant access, `vapor notification paired grants --stdin` to find grant IDs on this host, or `vapor notification paired revoke --stdin` to withdraw access.
 
+## Session summaries
+
+Vapor names each session automatically. The title follows the latest chapter. The person's local client uses `vapor history session-summaries --query-stdin` to read verified chapters and latest turns. A wrapped session cannot read that private history.
+
 ## Resume a Claude conversation
 
 - `vapor sessions resume` lists Claude sessions lost to a crash or reboot. `vapor sessions resume <session-id>` opens one again in its own Rex pane, where its conversation stopped.

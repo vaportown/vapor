@@ -196,7 +196,7 @@ This table describes the main branch. Run `vapor --help` to see the commands in 
 | `vapor harness claim-reset <harness-id>` | Claim an available free quota reset on a harness. |
 | `vapor dispatch [--project <p>] [--cwd <dir>] [--provider <claude\|codex\|agy>] <prompt>` | Dispatch a session into a dedicated Rex pane (requires Rex). |
 | `vapor sessions` | List dispatched and interactive sessions with their current state. |
-| `vapor sessions rename <session-id> <name>` · `rename <session-id> --auto` | Pin a custom session name, or restore automatic title tracking. |
+| `vapor history session-summaries --query-stdin` | Read verified chapter titles, chapter summaries, and latest turns for up to 32 local sessions as the person on this host. |
 | `vapor sessions resume` · `resume <session-id>...` · `resume --all` | List Claude sessions lost to a crash or reboot, or reopen them in their own Rex panes where their conversations stopped, on any ready Claude harness. |
 | `vapor sessions resume <conversation-id>` | Open a Claude conversation started outside Vapor in its own Rex pane, from the newest copy in any Claude harness profile or `~/.claude`, in the folder its transcript last recorded. |
 | `vapor plugin ls` · `vapor plugin reload` · `vapor plugin test <name>` | List installed plugins and built-ins, reload `~/.config/vapor/plugins/`, or test a plugin with a sample event. |

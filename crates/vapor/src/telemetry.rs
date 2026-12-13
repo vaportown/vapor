@@ -156,7 +156,7 @@ const PLUGIN: &[(&str, &str)] = &[
     ("test", "plugin test"),
     ("bundle", "plugin bundle"),
 ];
-const SESSIONS: &[(&str, &str)] = &[("rename", "sessions rename"), ("resume", "sessions resume")];
+const SESSIONS: &[(&str, &str)] = &[("resume", "sessions resume")];
 const CLOUD: &[(&str, &str)] = &[
     ("status", "cloud status"),
     ("link", "cloud link"),

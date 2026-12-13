@@ -1,5 +1,5 @@
 {
-  "about": "Session records as they leave a host: the prompt, folder, automatic title, project, headline, terminal session names, and attention message are empty, and every key a released decoder requires is present. `required` lists the keys the released Rust TaskRecord (no serde default) and the released Swift TaskRecord and TaskAttention (decode, not decodeIfPresent) require. `record` is the envelope a host builds from its own record; `sent` is what leaves the host. An unpinned title is always sent as \"Session on another computer\".",
+  "about": "A host sends a session record with an empty prompt, folder, project, headline, terminal session names, and attention message. The title reads \"Session on another computer\" and the pin flag is false. The required fields support released Rust and Swift decoders. Each record shows the original envelope and sent shows its outgoing copy.",
   "required": {
     "task": ["id", "prompt", "title", "provider", "cwd", "project", "rex_session", "state", "headline", "created_at_secs", "updated_at_secs"],
     "attention": ["kind", "message", "since_secs"]
@@ -33,6 +33,7 @@
         "id": "task-auto",
         "prompt": "",
         "title": "Session on another computer",
+        "title_pinned": false,
         "provider": "claude",
         "cwd": "",
         "project": "",
@@ -53,7 +54,7 @@
       }
     },
     {
-      "name": "pinned title and no terminal window",
+      "name": "legacy title and no terminal window",
       "record": {
         "id": "task-pinned",
         "prompt": "write the release notes",
@@ -78,7 +79,7 @@
       "sent": {
         "id": "task-pinned",
         "prompt": "",
-        "title": "Release notes",
+        "title": "Session on another computer",
         "provider": "codex",
         "cwd": "",
         "project": "",
@@ -94,7 +95,7 @@
         "updated_at_secs": 1765000100,
         "host_id": "host-studio",
         "origin": "terminal",
-        "title_pinned": true
+        "title_pinned": false
       }
     },
     {
@@ -121,6 +122,7 @@
         "id": "task-unnamed",
         "prompt": "",
         "title": "Session on another computer",
+        "title_pinned": false,
         "provider": "antigravity",
         "cwd": "",
         "project": "",

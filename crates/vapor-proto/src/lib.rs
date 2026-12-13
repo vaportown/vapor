@@ -562,6 +562,46 @@ pub enum SessionActivity {
     NeedsYou,
 }
 
+/// Fixed, public working states. Unknown work carries no inference timing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LiveActivity {
+    Working,
+    Thinking,
+    ReadingFiles,
+    EditingFiles,
+    RunningCommands,
+    Searching,
+    CallingTools,
+}
+
+impl LiveActivity {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Working => "Working",
+            Self::Thinking => "Thinking",
+            Self::ReadingFiles => "Reading files",
+            Self::EditingFiles => "Editing files",
+            Self::RunningCommands => "Running commands",
+            Self::Searching => "Searching",
+            Self::CallingTools => "Calling tools",
+        }
+    }
+
+    pub fn from_label(label: &str) -> Option<Self> {
+        [
+            Self::Working,
+            Self::Thinking,
+            Self::ReadingFiles,
+            Self::EditingFiles,
+            Self::RunningCommands,
+            Self::Searching,
+            Self::CallingTools,
+        ]
+        .into_iter()
+        .find(|activity| activity.label() == label)
+    }
+}
+
 /// How a task came to be tracked.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -612,9 +652,6 @@ pub struct TaskRecord {
     pub attention: Option<TaskAttention>,
     #[serde(default, skip_serializing_if = "TaskOrigin::is_dispatch")]
     pub origin: TaskOrigin,
-    /// A person chose `title`: automatic renaming leaves it alone until it is unpinned.
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub title_pinned: bool,
     /// Open extension facets bag (`namespace -> json`), omitted on the wire when empty.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub facets: BTreeMap<String, serde_json::Value>,
@@ -965,14 +1002,6 @@ impl InboxSettle {
     /// The wrapper typed the message and left it for the person to submit. The session
     /// has not received it.
     pub const LEFT_IN_EDITOR: &'static str = "left_in_editor";
-}
-
-/// Request payload for `POST /v1/tasks/{id}/rename`. A title pins that name; `null` (or an
-/// empty one) unpins it and returns the task to its automatic name.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct RenameTaskRequest {
-    #[serde(default)]
-    pub title: Option<String>,
 }
 
 /// Request payload for `POST /v1/dispatch`.
@@ -2135,9 +2164,6 @@ mod tests {
         focus_task_response: FocusTaskResponse,
         project_info: ProjectInfo,
         pool_events: BTreeMap<String, PoolEvent>,
-        renamed_task_record: TaskRecord,
-        rename_task_request: RenameTaskRequest,
-        unpin_task_request: RenameTaskRequest,
         plugin_infos: Vec<PluginInfo>,
     }
 
@@ -2313,14 +2339,12 @@ mod tests {
             model: None,
             attention: None,
             origin: TaskOrigin::Dispatch,
-            title_pinned: false,
             facets: BTreeMap::new(),
         };
 
         let dispatch_response = DispatchResponse {
             task: task_record.clone(),
         };
-        let task_record_for_rename = task_record.clone();
 
         let focus_task_response = FocusTaskResponse {
             focused_block: true,
@@ -2459,15 +2483,6 @@ mod tests {
             focus_task_response,
             project_info,
             pool_events,
-            renamed_task_record: TaskRecord {
-                title: "Router lint cleanup".to_string(),
-                title_pinned: true,
-                ..task_record_for_rename
-            },
-            rename_task_request: RenameTaskRequest {
-                title: Some("Router lint cleanup".to_string()),
-            },
-            unpin_task_request: RenameTaskRequest { title: None },
             plugin_infos: vec![
                 PluginInfo {
                     name: "builtin:session-namer".to_string(),
