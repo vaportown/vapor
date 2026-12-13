@@ -3908,6 +3908,153 @@
       "after": "Verified citation offsets, reusable text keys",
       "expect": [],
       "expectBroken": []
+    },
+    "field.score-need-text": {
+      "path": "crates/vapor-proto/src/field_evidence.rs",
+      "before": "self.order != EvidenceOrder::Relevance || self.text.is_some()",
+      "after": "self.order == EvidenceOrder::Relevance || self.text.is_some()",
+      "expect": ["field.search"],
+      "expectBroken": []
+    },
+    "field.score-whole": {
+      "path": "crates/vapor-proto/src/field_evidence.rs",
+      "before": "whole |= folded == needle;",
+      "after": "whole |= folded.contains(&needle);",
+      "expect": ["field.search"],
+      "expectBroken": []
+    },
+    "field.score-count": {
+      "path": "crates/vapor-proto/src/field_evidence.rs",
+      "before": "count += folded.matches(&needle).count();",
+      "after": "count = 1;",
+      "expect": ["field.search"],
+      "expectBroken": []
+    },
+    "field.score-pin-order": {
+      "path": "crates/vapor-proto/src/field_evidence.rs",
+      "before": "let key = (Reverse(strength), pin);",
+      "after": "let key = (Reverse(strength), 0);",
+      "expect": ["field.search"],
+      "expectBroken": []
+    },
+    "field.score-admit": {
+      "path": "crates/vapor-proto/src/field_evidence.rs",
+      "before": "ordered && matches_read(&self.read(&row.receipt.reference), row)",
+      "after": "ordered",
+      "expect": ["field.search"],
+      "expectBroken": ["field.search"]
+    },
+    "field.score-default": {
+      "path": "crates/vapor-proto/src/field_evidence.rs",
+      "before": "#[default]\n    Pins,",
+      "after": "Pins,",
+      "expect": ["field.search"],
+      "expectBroken": []
+    },
+    "field.score-default-wire": {
+      "path": "crates/vapor-proto/src/field_evidence.rs",
+      "before": "#[serde(default, skip_serializing_if = \"EvidenceOrder::is_pins\")]",
+      "after": "#[serde(default)]",
+      "expect": ["field.search"],
+      "expectBroken": []
+    },
+    "field.score-input-bounds": {
+      "path": "crates/vapor-store/src/field_memory/search.rs",
+      "before": "&query.pins[query.offset..query.next_offset().unwrap_or(query.pins.len())]",
+      "after": "&query.pins",
+      "expect": ["field.search"],
+      "expectBroken": []
+    },
+    "field.score-visible": {
+      "path": "crates/vapor-store/src/field_memory/search.rs",
+      "before": "candidates.retain(|(_, deadline, _)| at < *deadline);",
+      "after": "candidates.retain(|_| true);",
+      "expect": ["field.search"],
+      "expectBroken": []
+    },
+    "field.score-stable": {
+      "path": "crates/vapor-store/src/field_memory/search.rs",
+      "before": "*prior >= strength",
+      "after": "*prior > strength",
+      "expect": ["field.search"],
+      "expectBroken": []
+    },
+    "field.score-limit": {
+      "path": "crates/vapor-store/src/field_memory/search.rs",
+      "before": "take(skip + PAGE_PINS)",
+      "after": "take(PAGE_PINS)",
+      "expect": ["field.search"],
+      "expectBroken": []
+    },
+    "field.score-position": {
+      "path": "crates/vapor/src/field_cli/evidence.rs",
+      "before": "EvidenceOrder::Relevance => \"ranked offset\"",
+      "after": "EvidenceOrder::Relevance => \"input offset\"",
+      "expect": ["field.search"],
+      "expectBroken": []
+    },
+    "field.score-continue": {
+      "path": "crates/vapor/src/field_cli/evidence.rs",
+      "before": "writeln!(out, \"\\nContinue at {position} {offset}.\").unwrap();",
+      "after": "writeln!(out, \"\\nContinue.\").unwrap();",
+      "expect": ["field.search"],
+      "expectBroken": ["field.search"]
+    },
+    "field.score-mode": {
+      "path": "crates/vapor-search/examples/cumulus_field.rs",
+      "before": "order: EvidenceOrder::Pins,",
+      "after": "order: EvidenceOrder::Relevance,",
+      "expect": ["field.search"],
+      "expectBroken": []
+    },
+    "field.score-tie": {
+      "path": "crates/vapor-search/examples/cumulus_field.rs",
+      "before": "assert_eq!(tied.rows[0].receipt, first);",
+      "after": "assert_eq!(tied.rows[0].receipt, claim);",
+      "expect": ["field.search"],
+      "expectBroken": []
+    },
+    "field.score-guide": {
+      "path": "docs/field-memory.md",
+      "before": "A whole-field literal match comes first",
+      "after": "The most recent record comes first",
+      "expect": ["field.search"],
+      "kind": "document"
+    },
+    "field.score-offset": {
+      "path": "docs/field-memory.md",
+      "before": "The continuation depends only on the number of supplied pins",
+      "after": "The continuation counts only visible matches",
+      "expect": ["field.search"],
+      "kind": "document"
+    },
+    "field.score-doc-mode": {
+      "path": "docs/field-memory.md",
+      "before": "the same filter puts the claim on the first page",
+      "after": "the same filter omits the claim",
+      "expect": ["field.search"],
+      "kind": "document"
+    },
+    "field.score-pins-optional": {
+      "path": "docs/field-memory.md",
+      "before": "The default order remains `pins`.",
+      "after": "Relevance is the default order.",
+      "expect": ["field.search"],
+      "kind": "document"
+    },
+    "field.score-help": {
+      "path": "crates/vapor/src/guide.md",
+      "before": "By default the host follows pin order.",
+      "after": "The host always ranks the matches.",
+      "expect": ["field.search"],
+      "kind": "document"
+    },
+    "field.score-sibling": {
+      "path": "docs/field-memory.md",
+      "before": "how to grade retrievals",
+      "after": "how to compare retrievals",
+      "expect": [],
+      "kind": "document"
     }
   }
 }

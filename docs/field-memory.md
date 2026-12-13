@@ -144,7 +144,7 @@ cargo run --locked -p vapor-search --example cumulus_field
 
 The example uses a temporary guide and in-memory databases. After a delay changes from 60 to 90 seconds, keyword and vector searches find the old wording for repair. The example withholds citations until the review passes.
 
-The host maps the guide claim to exact Field revisions. A read-only Mission pass can retrieve the original observation and the claim it supports. A later revision stays private. Protecting the observation also hides the linked claim. The guide index contains no Field text. A search hit grants no access and creates no witness.
+The host maps the guide claim to exact Field revisions. A read-only Mission pass can retrieve the original observation and the claim it supports. A later revision stays private. Protecting the observation also hides the linked claim. In pin order, the example follows an empty first page to the matching claim. With relevance ordering, the same filter puts the claim on the first page. The guide index contains no Field text. A search hit grants no access and creates no witness.
 
 ## Search reviewed evidence
 

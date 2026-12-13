@@ -14,7 +14,7 @@ use std::{
     process::{Command, Output},
 };
 use vapor_proto::{
-    field_evidence::{EvidenceLink, EvidenceSearch},
+    field_evidence::{EvidenceLink, EvidenceOrder, EvidenceSearch},
     field_memory::*,
     missions::*,
     search::{DataClass, DocKind, QueryClass, Retriever, SearchQuery},
@@ -303,7 +303,7 @@ fn field(guide: &Guide, revoke: bool) {
         "review",
         "claim/resume",
         MemoryBody::Claim {
-            proposition: "resume-delay".into(),
+            proposition: "resume-delay-60".into(),
             statement: "The synthetic run took 60 seconds.".into(),
             evidence: vec![MemoryEdge {
                 observation: first.reference.clone(),
@@ -352,6 +352,7 @@ fn field(guide: &Guide, revoke: bool) {
     let mut query = EvidenceSearch {
         project: PROJECT.into(),
         pins: pins_for(guide.find("Falcon")[0]).unwrap(),
+        order: EvidenceOrder::Pins,
         purpose: Some(PURPOSE.into()),
         known_through: None,
         effective_at: None,
@@ -375,7 +376,26 @@ fn field(guide: &Guide, revoke: bool) {
     assert_eq!(page.rows[0].receipt, first);
     assert_eq!(page.rows[0].witnesses.len(), 1);
 
+    // Relevance considers every admitted pin before paging. The claim mentions
+    // 60 twice, once in each field. A tie preserves the original pin order.
+    query.order = EvidenceOrder::Relevance;
+    assert!(!query.valid());
+    query.text = Some("60".into());
+    let ranked = lookup(&query, 103, false).unwrap();
+    assert_eq!(ranked.rows.len(), 2);
+    assert_eq!(ranked.rows[0].receipt, claim);
+    assert_eq!(ranked.rows[1].receipt, first);
+    assert!(lookup(&query, 103, true).unwrap().rows.is_empty());
+    query.text = Some("60 SECONDS".into());
+    let tied = lookup(&query, 103, false).unwrap();
+    assert_eq!(tied.rows.len(), 2);
+    assert_eq!(tied.rows[0].receipt, first);
+    assert_eq!(tied.rows[1].receipt, claim);
+    query.text = Some("Latercanary".into());
+    assert!(lookup(&query, 103, false).unwrap().rows.is_empty());
+
     // The filter skips both observations. Follow the offset even on an empty page.
+    query.order = EvidenceOrder::Pins;
     query.text = Some("RESUME".into());
     query.links_to = Some(EvidenceLink {
         observation: first.reference.clone(),
@@ -390,6 +410,16 @@ fn field(guide: &Guide, revoke: bool) {
     assert_eq!(matched.rows[0].receipt, claim);
     assert_eq!(matched.rows[0].witnesses, page.rows[0].witnesses);
 
+    // The same filter in relevance order puts the claim on the first page.
+    // Continuation reflects the pin count, so the last page can be empty.
+    query.order = EvidenceOrder::Relevance;
+    query.offset = 0;
+    let found = lookup(&query, 105, false).unwrap();
+    assert_eq!(found.rows, matched.rows);
+    query.offset = found.next_offset.unwrap();
+    let last = lookup(&query, 105, false).unwrap();
+    assert!(last.rows.is_empty() && last.next_offset.is_none());
+    query.order = EvidenceOrder::Pins;
     query.links_to.as_mut().unwrap().observation = later.reference;
     assert!(lookup(&query, 105, false).unwrap().rows.is_empty());
     query.links_to.as_mut().unwrap().observation = first.reference;

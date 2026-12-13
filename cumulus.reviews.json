@@ -50,8 +50,8 @@
   "field.search": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "Vapor f8a262e and the candidate example. Compared the CLI, daemon, pin filters, disclosure checks, and guide. The in-memory Mission replay followed an empty page to the claim with one witness. A later revision, a protected source, a different purpose, revocation, and disclosure expiry prevented access. The 0528ec5 guide pins two revisions. Direct support yields the claim and filtering for challenge yields no row. The Rust code pages by two input positions, caps pins at sixteen, and continues across an empty page.",
-    "fingerprint": "2fae787a37217a7ec0fb6ee95686141de4753a71c02063183831cf64fbc8e9bf"
+    "evidence": "Ran the Cumulus retrieval example against the Field implementation at c062562. In pin order the first page was empty. Relevance put the matching claim on the first page and returned an empty continuation. Repeated matches ranked ahead of a single match, and ties kept pin order. A protected premise, later revision, wrong purpose, expiry, and revocation withheld access. The store and protocol tests covered pin bounds, whole fields, and direct links.",
+    "fingerprint": "30c62c69d9fdfa4dbdc894b9b18495141f6149e716ad30e685cdac320559acbb"
   },
   "forum.navigation": {
     "assessment": "supported",
