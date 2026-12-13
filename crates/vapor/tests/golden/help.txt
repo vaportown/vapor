@@ -130,6 +130,7 @@ USAGE:
   vapor telemetry [status | enable | disable | reset]
       Usage data and crash reports, on by default in release builds after a one-time
       notice. Off with `vapor telemetry disable`, DO_NOT_TRACK=1, or CI. See README.
+  vapor completions <bash|zsh|fish>         Print shell completion script for bash, zsh, or fish
   vapor --help | --version
 
 ENVIRONMENT:
