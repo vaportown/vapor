@@ -108,7 +108,7 @@ impl Document {
         &self.text
     }
 
-    fn push(&mut self, text: &str, style: Style) {
+    pub(crate) fn push(&mut self, text: &str, style: Style) {
         if text.is_empty() {
             return;
         }

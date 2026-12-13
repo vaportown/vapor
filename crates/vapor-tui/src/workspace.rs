@@ -1185,55 +1185,117 @@ fn missions(frame: &mut Frame, area: Rect, state: &TuiState) {
 /// Reading a long Forum index is separate from choosing a thread for Enter.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ForumIndexScroll {
-    pub(crate) reading: bool,
+    pub(crate) reading: std::cell::Cell<bool>,
+    /// A positional fallback after refresh must be visible before Enter can open it.
+    pub(crate) can_open: std::cell::Cell<bool>,
     offset: std::cell::Cell<usize>,
-    height: std::cell::Cell<usize>,
+    page_step: std::cell::Cell<usize>,
+    layout: std::cell::RefCell<Option<ForumIndexLayout>>,
 }
 
 impl ForumIndexScroll {
+    pub(crate) fn invalidate(&mut self) {
+        *self.layout.get_mut() = None;
+        self.page_step.set(0);
+    }
+
+    pub(crate) fn scrollable(&self) -> bool {
+        self.page_step.get() > 0
+    }
+
     pub(crate) fn handle(&mut self, key: crossterm::event::KeyCode) -> bool {
         use crossterm::event::KeyCode;
         let top = self.offset.get();
-        let step = self.height.get().saturating_sub(1).max(1);
+        let step = self.page_step.get();
+        if step == 0 {
+            return false;
+        }
         let next = match key {
             KeyCode::Home => 0,
             KeyCode::End => usize::MAX,
             KeyCode::PageUp => top.saturating_sub(step),
             KeyCode::PageDown => top.saturating_add(step),
-            KeyCode::Up | KeyCode::Char('k') if self.reading => top.saturating_sub(1),
-            KeyCode::Down | KeyCode::Char('j') if self.reading => top.saturating_add(1),
-            KeyCode::Esc if self.reading => {
-                self.reading = false;
-                return true;
-            }
-            KeyCode::Enter if self.reading => return true,
+            KeyCode::Up | KeyCode::Char('k') if self.reading.get() => top.saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j') if self.reading.get() => top.saturating_add(1),
             _ => return false,
         };
-        self.reading = true;
+        self.reading.set(true);
         self.offset.set(next);
         true
     }
 }
 
-fn forum_lines<'a>(lines: &mut Vec<ListItem<'a>>, text: &'a str, width: usize, style: Style) {
-    if text.is_ascii() && text.len() <= width && !text.contains('\n') {
-        lines.push(ListItem::new(text).style(style));
-        return;
+/// A refresh or a resize changes line breaks. Moving the selection only
+/// needs the row offset of one thread and the visible slice of the document.
+#[derive(Clone, Debug, Default)]
+struct ForumIndexLayout {
+    width: usize,
+    text: crate::document::Document,
+    starts: Vec<usize>,
+    threads: Vec<std::ops::Range<usize>>,
+}
+
+impl ForumIndexLayout {
+    fn line(&mut self, value: &str, style: Style) -> usize {
+        if !self.text.text().is_empty() {
+            self.text.push("\n", Style::default());
+        }
+        let start = self.text.text().len();
+        self.text
+            .push(&crate::forum_panel::clean(value, true), style);
+        start
     }
-    let starts = crate::document::row_starts(text, width);
-    for (index, start) in starts.iter().enumerate() {
-        let end = starts.get(index + 1).copied().unwrap_or(text.len());
-        lines.push(ListItem::new(text[*start..end].trim_end_matches('\n')).style(style));
+
+    fn new(sections: &[vapor_proto::ViewSection], width: usize) -> Self {
+        let mut layout = Self {
+            width,
+            ..Self::default()
+        };
+        let muted = Style::default().fg(MUTED);
+        for section in sections.iter().filter(|s| !s.items.is_empty()) {
+            let title = match (section.id.as_str(), section.title.as_str()) {
+                ("kept_decisions", "Kept Decisions") => "Kept decisions",
+                ("open_questions", "Open Questions") => "Open questions",
+                ("fenced_tasks", "Active Fenced Claims") => "Active claims",
+                (_, title) => title,
+            };
+            layout.line(title, Style::default().fg(ACCENT));
+            for item in &section.items {
+                let start = layout.line(&item.title, Style::default());
+                if let Some(details) = item.subtitle.as_deref().filter(|s| !s.trim().is_empty()) {
+                    if matches!(
+                        section.id.as_str(),
+                        "fenced_tasks" | "reported_claims" | "expired_claims"
+                    ) && Line::from(details).width() > width
+                    {
+                        for part in details.split(" · ") {
+                            layout.line(part, muted);
+                        }
+                    } else {
+                        layout.line(details, muted);
+                    }
+                }
+                if section.id == "threads" {
+                    layout.threads.push(start..layout.text.text().len());
+                }
+            }
+        }
+        layout.starts = crate::document::row_starts(layout.text.text(), width);
+        // Convert byte ranges to rows once. Reveal the title together
+        // with its author whenever the pair fits in the viewport.
+        for range in &mut layout.threads {
+            range.start = layout.starts.partition_point(|start| *start < range.start);
+            range.end = layout.starts.partition_point(|start| *start <= range.end);
+        }
+        layout
     }
 }
 
 fn forum(frame: &mut Frame, area: Rect, state: &TuiState) {
-    let mut lines = Vec::new();
-    let mut selected = None;
+    let border = block("");
+    let inner = border.inner(area);
     if let Some(view) = &state.forum_view {
         use crate::forum_thread::Role;
-        let border = block("Forum");
-        let inner = border.inner(area);
         let visible: Vec<_> = view
             .visible(inner.width, inner.height)
             .into_iter()
@@ -1246,73 +1308,63 @@ fn forum(frame: &mut Frame, area: Rect, state: &TuiState) {
         frame.render_widget(Paragraph::new(visible).block(border), area);
         return;
     }
-    match state.forum_page() {
-        Some(ViewNode::SectionList { sections }) => {
-            for section in sections {
-                lines
-                    .push(ListItem::new(section.title.as_str()).style(Style::default().fg(ACCENT)));
-                for (i, item) in section.items.iter().enumerate() {
-                    if section.id == "threads" && i == state.forum_selection {
-                        selected = Some(lines.len());
-                    }
-                    if matches!(
-                        section.id.as_str(),
-                        "fenced_tasks" | "reported_claims" | "expired_claims"
-                    ) {
-                        let width = usize::from(area.width.saturating_sub(2).max(1));
-                        forum_lines(&mut lines, &item.title, width, Style::default());
-                        if let Some(details) = &item.subtitle {
-                            let style = Style::default().fg(MUTED);
-                            if Line::from(details.as_str()).width() <= width {
-                                lines.push(ListItem::new(details.as_str()).style(style));
-                            } else {
-                                for part in details.split(" · ") {
-                                    forum_lines(&mut lines, part, width, style);
-                                }
-                            }
-                        }
-                    } else {
-                        lines.push(ListItem::new(item.title.as_str()));
-                    }
-                }
-            }
-            if state.forum_threads().is_empty() {
-                lines.push(ListItem::new("No threads"));
-            }
-        }
-        _ => {
-            let message = state
-                .status_message
-                .as_deref()
-                .unwrap_or("Forum is unavailable");
-            frame.render_widget(
-                Paragraph::new(message)
-                    .block(block("Forum"))
-                    .wrap(Wrap { trim: true }),
-                area,
-            );
-            return;
-        }
-    }
-    let scroll = &state.forum_index;
-    let height = usize::from(area.height.saturating_sub(2));
-    scroll.height.set(height);
-    if scroll.reading {
-        let top = scroll.offset.get().min(lines.len().saturating_sub(height));
-        scroll.offset.set(top);
+    let Some(ViewNode::SectionList { sections }) = state.forum_page() else {
+        let message = state
+            .status_message
+            .as_deref()
+            .unwrap_or("Forum is unavailable");
         frame.render_widget(
-            List::new(lines.into_iter().skip(top).take(height)).block(block("Forum")),
+            Paragraph::new(crate::forum_panel::clean(message, true))
+                .block(border)
+                .wrap(Wrap { trim: true }),
+            area,
+        );
+        return;
+    };
+    if !state.forum_has_items() {
+        frame.render_widget(
+            Paragraph::new("No threads yet\n\nAgents share questions, decisions, and updates here in the Field.")
+                .block(border)
+                .wrap(Wrap { trim: true }),
             area,
         );
         return;
     }
-    let mut selection = ListState::default().with_selected(selected);
+
+    let scroll = &state.forum_index;
+    let width = usize::from(inner.width.max(1));
+    let height = usize::from(inner.height);
+    let mut cache = scroll.layout.borrow_mut();
+    if cache.as_ref().is_none_or(|layout| layout.width != width) {
+        *cache = Some(ForumIndexLayout::new(sections, width));
+    }
+    let layout = cache.as_ref().expect("Forum layout initialized");
+    let count = layout.starts.len();
+    if height > 0 && count > height {
+        scroll.page_step.set(height.saturating_sub(1).max(1));
+    } else {
+        scroll.page_step.set(0);
+        scroll.reading.set(false);
+    }
+    let mut top = scroll.offset.get().min(count.saturating_sub(height));
+    let mut selected = None;
+    if !scroll.reading.get()
+        && height > 0
+        && let Some(rows) = layout.threads.get(state.forum_selection)
+    {
+        top = top.clamp(rows.end.saturating_sub(height).min(rows.start), rows.start);
+        selected = Some(rows.start - top);
+        scroll.can_open.set(inner.width > 0);
+    }
+    scroll.offset.set(top);
+    let visible = (top..count)
+        .take(height)
+        .map(|row| ListItem::new(layout.text.row(&layout.starts, row)));
     frame.render_stateful_widget(
-        List::new(lines)
-            .block(block("Forum"))
+        List::new(visible)
+            .block(border)
             .highlight_style(Style::default().add_modifier(Modifier::REVERSED)),
         area,
-        &mut selection,
+        &mut ListState::default().with_selected(selected),
     );
-    scroll.offset.set(selection.offset());
 }

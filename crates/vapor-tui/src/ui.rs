@@ -180,6 +180,14 @@ pub fn render_kitty_overlay(state: &TuiState, area: Rect) -> Option<String> {
 fn draw_header(frame: &mut Frame, area: Rect, state: &TuiState) {
     if state.workspace != WorkspaceTab::Pool {
         let mut text = format!(" VAPOR   {}", state.workspace.label());
+        if state.workspace == WorkspaceTab::Forum {
+            text.push_str(" · ");
+            if state.forum_project().is_empty() {
+                text.push_str("All projects");
+            } else {
+                text.push_str(&crate::forum_panel::clean(state.forum_project(), false));
+            }
+        }
         if state.workspace == WorkspaceTab::Sessions && !state.tasks.is_empty() {
             let total = state.tasks.len();
             let count = if state.sessions.query.is_empty() {
@@ -791,17 +799,24 @@ fn workspace_actions(state: &TuiState, can_reset: bool, width: u16) -> Vec<&'sta
                     keys.push("W Workflows");
                 }
                 keys.push(scroll_hint(width));
-            } else if state.forum_thread.is_none() && state.forum_index.reading {
-                keys.extend(["Esc threads", "j/k scroll", "PgUp/PgDn page"]);
-            } else if state.forum_thread.is_none() && !state.forum_threads().is_empty() {
-                keys.extend(["Enter open", "PgUp/PgDn read", "j/k select thread"]);
-            } else if state.forum_thread.is_none()
-                && matches!(
-                    state.forum_page(),
-                    Some(vapor_proto::ViewNode::SectionList { .. })
-                )
-            {
-                keys.push("PgUp/PgDn read");
+            } else if state.forum_thread.is_none() && state.forum_index.reading.get() {
+                let back = if state.forum_threads().is_empty() {
+                    "Esc list"
+                } else {
+                    "Esc threads"
+                };
+                keys.extend([back, "j/k scroll", "PgUp/PgDn page"]);
+            } else if state.forum_thread.is_none() {
+                let threads = state.forum_threads().len();
+                if threads > 0 {
+                    keys.push("Enter open");
+                }
+                if state.forum_index.scrollable() {
+                    keys.push("PgUp/PgDn read");
+                }
+                if threads > 1 {
+                    keys.push("j/k select thread");
+                }
             }
             keys.push("r refresh");
         }

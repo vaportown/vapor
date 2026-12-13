@@ -216,10 +216,11 @@
       "maxAgeDays": 120,
       "sources": [
         {"path": "crates/vapor-app-core/src/workspace_keys.rs", "range": {"start": "fn normal_key(key: &str) -> KeyIntent {", "end": "\"Esc\" | \"Escape\" => KeyIntent::Dismiss,"}},
-        {"path": "crates/vapor-tui/src/app.rs", "line": "WorkspaceTab::Forum => Some(TuiAction::LoadForum),"},
+        {"path": "crates/vapor-tui/src/app.rs", "range": {"start": "fn enter_forum(&mut self) {", "end": "pub(crate) fn forum_has_items(&self) -> bool {"}},
+        {"path": "crates/vapor-tui/src/app.rs", "range": {"start": "KeyIntent::SwitchTab(tab) => {", "end": "WorkspaceTab::Missions => Some(TuiAction::LoadMissions),"}},
         {"path": "crates/vapor-tui/src/app.rs", "range": {"start": "KeyCode::Char(']') => {", "end": "KeyCode::Char('r') => return Some(TuiAction::LoadForum),"}},
         {"path": "crates/vapor-tui/src/app.rs", "range": {"start": "let source = &self.mission_reading.source;", "end": "view.source = !view.source;"}},
-        {"path": "crates/vapor-tui/src/app.rs", "range": {"start": "KeyIntent::Confirm if self.workspace == WorkspaceTab::Forum => {", "end": "KeyIntent::Confirm | KeyIntent::CyclePane"}},
+        {"path": "crates/vapor-tui/src/app.rs", "range": {"start": "if self.workspace == WorkspaceTab::Forum && self.forum_index.can_open.get() =>", "end": "KeyIntent::Confirm | KeyIntent::CyclePane"}},
         {"path": "crates/vapor/src/command.rs", "range": {"start": "Some(TuiAction::LoadForum) => {", "end": "state.set_forum_page(Some(page));"}}
       ],
       "targets": [{"path": "crates/vapor/src/guide.md", "quote": "press 5 for Missions or 3 for Forum"}],

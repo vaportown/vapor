@@ -68,6 +68,7 @@ pub struct TuiState {
     pub(crate) composer_width: std::cell::Cell<u16>,
     pub detail_open: bool,
     pub(crate) detail_reader: crate::session_detail::Reader,
+    forum_project: String,
     forum: Option<ViewNode>,
     pub(crate) forum_view: Option<crate::forum_thread::ThreadView>,
     pub(crate) workflows: Option<crate::workflow_view::LinkedWorkflows>,
@@ -216,6 +217,7 @@ impl TuiState {
             composer_width: std::cell::Cell::new(70),
             detail_open: false,
             detail_reader: Default::default(),
+            forum_project: String::new(),
             forum: None,
             forum_view: None,
             workflows: None,
@@ -760,6 +762,34 @@ impl TuiState {
         self.tasks_changed();
     }
 
+    /// Keep navigation and refresh on the project shown in the header. A session
+    /// update may move the selection behind Forum while a person reads a thread.
+    pub fn forum_project(&self) -> &str {
+        &self.forum_project
+    }
+
+    fn enter_forum(&mut self) {
+        let project = self
+            .selected_task()
+            .map_or("", |task| task.project.as_str());
+        let project = if project.trim().is_empty() || project == "*" {
+            ""
+        } else {
+            project
+        };
+        if self.forum_project != project {
+            self.forum_project = project.to_owned();
+            self.forum_thread = None;
+            self.forum_cursors.clear();
+            self.forum_selection = 0;
+            self.set_forum_page(None);
+        }
+    }
+
+    pub(crate) fn forum_has_items(&self) -> bool {
+        matches!(&self.forum, Some(ViewNode::SectionList { sections }) if sections.iter().any(|s| !s.items.is_empty()))
+    }
+
     /// Project only complete posts when a page arrives, outside the draw loop.
     pub fn set_forum_page(&mut self, page: Option<ViewNode>) {
         fn position(page: Option<&ViewNode>) -> Option<(&str, Option<&ForumPageCursor>)> {
@@ -783,9 +813,12 @@ impl TuiState {
                 .iter()
                 .find(|s| s.id == "threads")
                 .map_or(&[][..], |s| s.items.as_slice());
-            self.forum_selection = selected
-                .and_then(|id| threads.iter().position(|item| &item.id == id))
-                .unwrap_or_else(|| self.forum_selection.min(threads.len().saturating_sub(1)));
+            let same_thread =
+                selected.and_then(|id| threads.iter().position(|item| &item.id == id));
+            self.forum_selection = same_thread.unwrap_or_else(|| {
+                self.forum_index.can_open.set(false);
+                self.forum_selection.min(threads.len().saturating_sub(1))
+            });
             self.forum_thread = None;
             self.forum_cursors.clear();
         }
@@ -814,7 +847,10 @@ impl TuiState {
             }
             _ => None,
         };
-        if !matches!(page, Some(ViewNode::SectionList { .. })) {
+        self.forum = page;
+        if self.forum_has_items() {
+            self.forum_index.invalidate();
+        } else {
             self.forum_index = Default::default();
         }
         if self.workspace == WorkspaceTab::Forum
@@ -827,7 +863,6 @@ impl TuiState {
         {
             self.workflows = None;
         }
-        self.forum = page;
     }
 
     /// The footer and reducer use the same set of actions for each host revision.
@@ -1003,9 +1038,7 @@ impl TuiState {
                 KeyCode::Char('r') => return Some(TuiAction::LoadForum),
                 _ => {}
             }
-            if self.forum_thread.is_none()
-                && matches!(self.forum, Some(ViewNode::SectionList { .. }))
-                && self.forum_index.handle(key)
+            if self.forum_thread.is_none() && self.forum_has_items() && self.forum_index.handle(key)
             {
                 return None;
             }
@@ -1171,12 +1204,20 @@ impl TuiState {
             KeyIntent::SwitchTab(tab) => {
                 self.detail_reader.clear();
                 self.status_message = None;
-                self.forum_index.reading = false;
+                let entering = self.workspace != tab;
+                if entering {
+                    self.forum_index.reading.set(false);
+                }
                 self.workspace = tab;
                 self.workspace_page = None;
                 self.page_scroll.set(0);
                 return match tab {
-                    WorkspaceTab::Forum => Some(TuiAction::LoadForum),
+                    WorkspaceTab::Forum => {
+                        if entering {
+                            self.enter_forum();
+                        }
+                        Some(TuiAction::LoadForum)
+                    }
                     WorkspaceTab::Missions => Some(TuiAction::LoadMissions),
                     WorkspaceTab::Plugins => Some(TuiAction::LoadPlugins),
                     _ => None,
@@ -1202,6 +1243,18 @@ impl TuiState {
                 return None;
             }
             _ => {}
+        }
+        if self.workspace == WorkspaceTab::Forum && self.forum_index.reading.get() {
+            // A refresh can invalidate pagination between two buffered
+            // keypresses. Apply the reading guard to modified keys too.
+            match intent {
+                KeyIntent::Confirm | KeyIntent::SelectNext | KeyIntent::SelectPrev => return None,
+                KeyIntent::Dismiss => {
+                    self.forum_index.reading.set(false);
+                    return None;
+                }
+                _ => {}
+            }
         }
         if self.workspace != WorkspaceTab::Pool {
             match intent {
@@ -1293,7 +1346,9 @@ impl TuiState {
                     view.source = !view.source;
                     view.offset.set(0);
                 }
-                KeyIntent::Confirm if self.workspace == WorkspaceTab::Forum => {
+                KeyIntent::Confirm
+                    if self.workspace == WorkspaceTab::Forum && self.forum_index.can_open.get() =>
+                {
                     self.forum_thread =
                         Some(self.forum_threads().get(self.forum_selection)?.id.clone());
                     self.forum_cursors.clear();
