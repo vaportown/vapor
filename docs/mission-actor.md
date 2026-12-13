@@ -1,102 +1,252 @@
-# The mission actor
+# Find out whether a Mission command ran
 
-The daemon can keep a host-local mission for each session in shadow mode. The default is off. Set `VAPOR_KERNEL=shadow`, or write `{"kernel":"shadow"}` in `~/.config/vapor/kernel.json`, to enable bookkeeping at the next daemon start. Shadow mode runs child bookkeeping only. Use the explicit `on` level to enable local journaled actions and authenticated command routes. A daemon restart reads the selected level.
+A guide editor asks a Mission to save the name of a preset. The host accepts the command, then the connection drops. After a restart, the editor sends it again and gets `queued`. Has the host queued the same change twice?
 
-Run `vapor mission migrate --plan --implicit` to inspect local session membership before enabling the switch. It reports existing stays, v1 passes, sessions that need an implicit mission and dangling v1 references. Startup repair handles eligible records in batches of up to 500. The session record and its first mission stay commit together on new launches. A resumed session keeps its logical child and gets the next generation. The original stay retains its generation so late events cannot settle the continuation.
+Run the [receipt example](../examples/mission-receipt.py) from the repository root on macOS or Linux. It uses Python 3, a temporary home, and two successive runs of `vapord`. It starts no agent and discards the store when it exits.
 
-`vapor doctor` reports missing membership in shadow mode. Existing v1 missions stay on their released path. The shadow tables remain local, outside the session facet bag, event log and sync outbox. Setting the switch to `off` stops shadow work at the next daemon start.
+```sh
+cargo build --locked -p vapor -p vapord
+python3 examples/mission-receipt.py "${CARGO_TARGET_DIR:-target}/debug"
+```
 
-At level `on`, `POST /v2/missions` creates an actor with an optional first start. `POST /v2/missions/{id}/commands` admits a command, and `GET /v2/missions/{id}/requests/{request_id}` returns the submitting identity's receipt. Read a creation receipt under `root`. A caller can resend the same request id and arguments to recover its first answer. Reusing the id with different arguments returns a conflict. A full command lane returns 429.
+```text
+Admission queued
+Receipt done fx=1:2.0 ok
+Replay queued
+Changed arguments rejected with HTTP 409
+Original receipt unchanged
+```
 
-The executor uses the local keyed dispatcher and the wrapper's durable inbox. A session launch accepts an inline prompt, a project, an absolute working directory, a harness and a logical child name. Unsupported launch constraints are refused. A prompt with an uncertain outcome opens a passive problem notification. The executor observes its existing receipt and leaves the action unrepeated. Session identities can read their own receipts. Session-issued actions depend on the later grant supply.
+**The reply records admission. The receipt records progress.** Repeating a request returns the original reply, even after the change has taken effect. Look up the request to decide what to do next.
 
-A person can submit a scoped table read and retrieve its recorded result after a browser or host restart. [Browser Mission commands and invoice fixture](browser-missions.md)
+The example creates a Mission with the request ID `guide-check`. It then submits this command under that Mission.
 
-The following sections describe the full actor design, including later supervision, rule, program and grant slices.
+```json
+{
+  "request_id": "choose-preset",
+  "command": "state.set@1",
+  "args": {"path": "/preset", "value": "Lantern"}
+}
+```
 
-A mission is one unit of work that Vapor runs for you: it starts sessions, watches them, reacts to what they do, and asks you when it cannot decide. The mission actor is the part that makes this survive a crash. Every reason for a mission to act is written down before anything acts on it, every action is written down before it touches anything, and every result is written down with what follows from it, so a daemon that stops at any point and starts again carries on without doing anything twice and without losing anything.
+Only the Mission’s own state changes. The example reads the receipt, restarts the daemon on the same store, and submits the same request again. When it substitutes `Felt` for `Lantern` under that ID, the host refuses the change. The original receipt survives both retries.
+
+For a Mission that watches for releases and starts an agent, see [Give a project a Mission](missions.md). This page covers the local actor API, its storage protocol, and the parts of the design you can exercise in [kernel tests](#verification).
+
+## Inspect the host
+
+The [migration plan](../crates/vapor/src/mission.rs) reads the local store without starting a daemon or creating a host identity. You can run it with the actor turned off.
+
+```sh
+vapor mission migrate --plan --implicit
+```
+
+An empty home returns the following plan.
+
+```json
+{"sessions":0,"with_stay":0,"v1_passes":0,"to_create":0,"anomalies":[]}
+```
+
+A **stay** records when a session belonged to a Mission. Compare the session count with sessions that have a stay, passes from version 1, and sessions that need an implicit Mission. Look in `anomalies` for dangling references before changing the configuration.
+
+[`vapord` reads the level](../crates/vapor-store/src/mission_shadow.rs) at startup. `VAPOR_KERNEL` takes precedence over the `kernel` key in `~/.config/vapor/kernel.json`. For example, `{"kernel":"shadow"}` enables bookkeeping on the next start if the variable is unset.
+
+| Level | What runs on the host |
+| --- | --- |
+| `off` (default) | The host skips actor bookkeeping. Version 1 Missions use their usual path at all three levels. |
+| `shadow` | The daemon records child membership. Use `vapor doctor` to find gaps. The local tables stay outside session metadata, the event log, and the sync outbox. |
+| `on` | The daemon also accepts authenticated actor commands and executes journaled effects. The example selects this level for its temporary host. |
+
+Startup repair visits at most 500 rows per batch. On a new launch, the session and first stay commit together. A native resume keeps the logical child name and raises its generation. The old stay keeps its original generation, so a late exit from the old process cannot settle the new start.
+
+## Read a request on its host
+
+Use the same identity and machine that submitted the request. For the example above, these are the equivalent lookups on that host, with `mission` set to the ID returned by `start`. The script performs both inside its temporary environment.
+
+```sh
+vapor mission request root guide-check
+vapor mission request "$mission" choose-preset
+```
+
+Creation belongs to `root`. Each subsequent command belongs to the Mission it targets. In this example, creation completed without a session launch, so its receipt has `effect: null`. The preset command returned this receipt.
+
+```json
+{
+  "entry": "done",
+  "step": 2,
+  "effect": {"key":"fx=1:2.0","state":"ok","reason":null,"result":{}}
+}
+```
+
+First read `entry`. A pending entry may have no step or effect. A completed step can have an outside effect waiting for a result. Read `effect.state` before relying on `effect.result`. [The invoice example](browser-missions.md#recovery) follows a browser read across a lost reply.
+
+| Local CLI | Authenticated route |
+| --- | --- |
+| `vapor mission start --json-stdin` | `POST /v2/missions` creates an actor and optionally requests a session start. |
+| `vapor mission command ID --json-stdin` | `POST /v2/missions/{id}/commands` admits a command. |
+| `vapor mission request ID REQUEST_ID` | `GET /v2/missions/{id}/requests/{request_id}` retrieves a receipt for this issuer. |
+
+The [routes](../crates/vapord/src/mission_commands.rs) limit the request body to 64 KiB. [Admission](../crates/vapor-store/src/mission_effects/admission.rs) limits serialized command arguments to 16 KiB and checks the command and its issuer. The Mission, issuer, and request ID identify one submission. An ID used by someone else gives you no access to their receipt.
+
+| Response | What to check |
+| --- | --- |
+| `403 grant` | A person can submit the preset change. A session can read its own receipts, but the host refuses new session-issued commands. Even a person cannot issue every command in the kernel catalogue. |
+| `404 mission` or `404 request` | Check the host, level, Mission ID, and submitting identity. Use `root` for creation. |
+| `409 request_reused` | The arguments changed. Read the first receipt. Use another ID only if you intend another action. |
+| `409 claim_lost` or `409 ended` | The host lost the claim or the Mission ended. Check ownership and status before planning any work. |
+| `422 invalid` | Check the operation, version, argument object, and size. |
+| `429 rate` | The ordinary mailbox lane is full. Retry the same request after it drains. |
+
+A session launch accepts an inline prompt, project, absolute working directory, harness, and logical child name. The executor refuses unsupported constraints. Dispatch uses a stable key. A wrapper receives a prompt through its durable inbox. When delivery is uncertain, the executor records a problem notification and watches the receipt without sending the prompt again.
 
 ## The pieces
 
-- **The state record.** One row per mission: its parent, whether it is kept or ephemeral (a quick prompt), its status (`active`, `paused`, `ending`, `ended`), a revision that rises with each step (by more than one when the step also writes an answer, which raises it too), and the state its rules keep.
-- **The mailbox.** One ordered inbox per mission. A child starting, pausing, or exiting, a timer firing, a result arriving, an answer to a question, a command from you: each is an entry first. Your own commands (pause, resume, end) go on a control lane that is read before everything else; a paused mission reads only that lane.
-- **Who an entry is from.** Each entry's issuer is set when it is admitted, from the path it arrived by: you, a session, a client program with its own token, a rule of the root mission, or the kernel itself. Nothing in an entry's content can change it, and no handler can set it. A command acts with its issuer's authority and no more. A command or control entry is keyed by its mission, its issuer, and its request id, so a retry finds only its own issuer's earlier answer and one issuer's id never blocks or reveals another's.
-- **The journal.** One row per step and one row per effect, beside the state record. Recovery reads it to finish or classify effects; no step reads it to decide.
-- **Children.** Sessions and child missions, each a named child of exactly one mission. A child keeps its name when a native resume gives its session a new record, so its restart count follows it. Each start of a child raises its generation number, and nothing resets it; reports from an older generation are refused.
+The rest of this page describes the [kernel](../crates/vapor-kernel/src/lib.rs). Its tests cover more cases than the host API exposes, including supervision, decisions by rules or a manager, and grants. The [JavaScript engine](programs.md) runs separately in library tests.
+
+| Record | What it preserves |
+| --- | --- |
+| Mission | Parent, lifetime (kept or ephemeral), state for rules, status (`active`, `paused`, `ending`, or `ended`), and revision. |
+| Mailbox | Ordered entries for child events, commands, questions, answers, results, and timers. Pause, resume, and end take priority in the control lane. A paused Mission reads only that lane. |
+| Issuer | The admission path identifies a person, session, client, root rule, or the kernel. Entry text and handlers cannot change that identity. |
+| Journal | One row per step and per effect. Recovery uses it to finish or classify work. A handler reads its input and state to decide what to do. |
+| Child | A named session or child Mission with one parent. A native resume keeps the name and restart history. Each start raises the generation, even if a name returns after a move. |
 
 ## The step
 
-A step takes one mailbox entry and the mission's state, and returns a new state and a list of effects. It is prepared outside the store's lock and committed in one transaction: the new state and revision, the consumed entry, one step row, the child rows it changed, and one row per effect. Every transaction that writes a row a step reads (a move, the start and result of an effect, an answer, a timer, a hand-over) raises the mission's revision, and the commit writes only if the revision is still the one the step was prepared against. Otherwise it writes nothing and the step is prepared again. A crash before the commit leaves all of it undone and the entry waiting; the step runs again from the same state and entry and gives the same effects under the same keys.
+The example’s second step consumes the preset request. A handler prepares the new state and effects outside the store lock. The commit succeeds only if the Mission’s revision matches what the handler read.
 
-An effect's key is its position and the mission's claim: effect `i` of step `n` under claim `c` is `c:n.i`, and its full address is `mission/<id>#fx=c:n.i`, for example `mission/<id>#fx=1:41.0`. The claim is the number of the mission's current claim by a host; it is 1 until a mission can move. A step is identified by its mission, claim, and step number, and a child mission's id is derived from the address of the effect that started it, so two hosts that start from the same state mint different children. Code that carries effects out passes that address on as its own idempotency key, so a repeat is a no-op. An effect may also carry a `once` key ("start a fix session once per pull request"); the claim is written when the effect starts, never when it is refused, and it is kept for the life of the mission.
+A move, an answer, a timer, a handover, or the start or result of an effect can invalidate that read. The commit then writes nothing and the handler prepares again. A successful transaction consumes the entry and writes the state, revision, step, changed children, and all effect rows together. A step that records an answer can raise the revision more than once. A crash before commit leaves the entry available with its original state.
 
-Vapor tests what a step's handlers ask for before writing it: an effect outside the mission's grants (every field of a grant counts: command family, scope, harness, folder, expiry), a start while the mission is not active, a start under the name of a child that is still live, a start of a prompt or child whose earlier start is unknown, a reference to a value the entry does not have. Each of these fails that one effect, with its reason, and the step commits. The kernel stamps each effect with the stage that asked for it (a rule, the program, the manager), and the effect is checked against what the mission holds. A mission holds at most 32 grants and sits at most four levels below the root.
+Read `fx=1:2.0` as host claim 1, step 2, effect 0. Its full address is `mission/<id>#fx=1:2.0`. An executor can use that address to identify a retry. It also determines the ID of a child Mission created by that effect. Different host claims yield different addresses. A separate `once` key can limit an action to one start per pull request, for example. It lasts for the Mission’s lifetime and takes effect when the action starts. A refusal leaves the key free.
+
+The kernel records which stage proposed each effect and checks the Mission’s grants. All the constraints matter, including command family, scope, harness, folder, and expiry. A Mission can hold up to 32 grants and sit up to four levels below the root.
+
+An invalid effect fails with its reason and the rest of the step can commit. Examples include starting while inactive, reusing a live child’s name, referring to missing input, or starting a child or prompt whose earlier outcome is unknown.
 
 ## The journal protocol
 
-Effects that stay in the store (set state, set a timer, ask a question) run inside the step's transaction and are `ok` or `failed` when it commits. Effects that reach outside (start a session, type a prompt, stop a session, call a model) go through three writes:
+The preset change stays in the store. Its result commits with the step, as do local timers and questions. An effect outside the store, such as launching a session or sending a prompt, crosses three transaction boundaries.
 
-1. **Planned.** The step's transaction writes the row.
-2. **Started.** In one short transaction, the loop writes the row `started` before anything outside is touched. The same transaction tests again what may have changed since the step: the session is this mission's child, the mission is active for a start, no earlier effect of the same command on the same subject is unknown, and the `once` key is free.
-3. **Result.** The executor's answer is written with the entry that tells the mission, in one transaction. When a session's own report has already settled its start, the executor's later answer is refused as already settled, and the executor treats that as success.
+1. **Plan the work.** The step writes an effect row. Recovery can find an action that never started.
+2. **Record the start.** Before touching the outside system, a transaction checks membership, status, conflicting unknown results, and the `once` key again. It writes `started` for an admitted effect.
+3. **Record the result.** The executor’s answer and any resulting mailbox entry commit together. A session’s own start or exit report can settle its start first. The later executor reply then finds the outcome recorded.
 
 ## The three results
 
-| Result | Meaning | What follows |
+| Result | Evidence | What happens next |
 | --- | --- | --- |
-| `ok` | It happened, and the executor can tell exactly. | An entry when the step asked for one. |
-| `failed` | It did not happen and can no longer happen, or it happened and failed in a way the command names. | An entry; the mission's rules decide what to do. Nothing is retried by Vapor. |
-| `unknown` | The executor cannot tell. | An entry and a question to you. Never retried by Vapor. |
+| `ok` | The executor can confirm the outcome. | A result entry arrives if the step requested one. |
+| `failed` | The action cannot happen, or the command reports a defined failure. | An entry lets the Mission choose a response. The executor does not repeat the action. |
+| `unknown` | The executor lacks enough evidence. | The Mission blocks the same command on the same subject while the outcome is unresolved. |
 
-`failed` needs a fence. "Not taken yet" is not enough while another process can take the request later: the executor cancels the queued request by a conditional update in the same transaction, and writes `failed` only if the cancel changed a row. If a wrapper claimed it first, the result is `unknown`.
+Suppose the daemon stops after it queues a prompt. If recovery can cancel the unclaimed row in the same transaction, the wrapper cannot take it later. The result can be `failed`. If the wrapper claimed the row first, delivery may have happened. Recovery records `unknown`. Renaming the request cannot make a second delivery safe.
 
-While an effect is unknown, the mission cannot start the same command on the same subject: the same session, the same child name, or the same prompt under another name. Only "it happened", "it did not", or your "retry" lifts that. "It did not" and "retry" are yours alone for any command that is not safe to repeat; a rule may say only "it happened" or "leave it unknown". Stopping a session is the one command that is safe to repeat. A result can turn unknown after its mission ended, when an effect the mission started is observed later: the question then is yours and a record only, and it offers no retry, since nothing can start again for an ended mission. An effect sent with a `once` key offers no retry either: a retry under the same key could only be refused as a duplicate, so "it did not" lets the mission plan again under a new key.
+The kernel models three ways to resolve uncertainty. A confirmed action settles as having happened. For an action unsafe to repeat, only a person can say it did not happen or ask to retry. A rule may confirm that it happened or leave it unknown. Stopping a session is safe to repeat.
+
+An effect with a `once` key offers no retry under that key. After a person rules out delivery, the Mission can plan again with another key. A late outcome question for an ended Mission goes to the person for the record and can never start new work.
 
 ## Questions to you
 
-A question (a Decision) goes through stages in order: the mission's rules, its program, its manager, then you. A stage answers only if the mission holds the right to decide that kind of question when the answer is written. A stage that refuses or has nothing to say passes the question on at once, so you are never locked out, and a paused or ending mission passes its questions to you. Some choices are yours alone: nothing a rule, a program, a manager, or a session sends can make them. A question has its own id; when its session moves to another mission it is withdrawn there and asked again in the new mission under a new id, from its first stage.
+In the kernel model, a Decision visits the Mission’s rules, program, manager, and finally the person. Each stage needs the relevant grant when it records an answer. A stage with no answer passes the question on immediately. Paused and ending Missions pass questions to the person, as do choices reserved for a person.
+
+If the session moves, the old Mission withdraws its question. The new Mission gives it a fresh ID and starts at the first stage. An answer addressed to the old ID cannot settle it.
 
 ## The vocabulary
 
-The crate holds vocabulary 1's catalogue as data: each command with its version, class, grant family, subject, arguments, its own failure reasons, who may issue it, and whether the kernel carries it out yet; the reasons every command shares; the outcome classes; the issuer kinds (the person, an agent's session, a client, and a mission's own rules, program, and manager); the Decision kinds with each choice's person-only flag; and the permission modes. `crates/vapor-kernel/tests/fixtures/vocabulary-1.json` is generated from that data, and a test fails when the two differ. `crates/vapor-events/tests/fixtures/registry-1.json` is the event registry, generated and checked the same way.
+Look up a command in [vocabulary 1](../crates/vapor-kernel/tests/fixtures/vocabulary-1.json). The catalogue records the version, command class, grant family, subject, arguments, failure reasons, allowed issuers, and implementation status. It also lists shared outcomes, choices for each Decision, and permission modes. Tests regenerate the catalogue from [its Rust definitions](../crates/vapor-kernel/src/vocabulary.rs) and compare it with the fixture. The [event registry](../crates/vapor-events/tests/fixtures/registry-1.json) has a separate comparison.
 
-- **Who may issue each command** is a column per issuer kind, and every arrival is admitted by one check that reads it. A command outside its issuer's column is refused `grant`, and a handler's effect outside its stage's column fails `grant` when it is planned. A control entry (pause, resume, end, reopen, a definition move, a grant change) from anyone but you or the kernel is refused `person_only`. Child, timer, result, and question entries arrive only from the router or the kernel, and a message only from the kernel or a rule of the root mission. A rule of the root mission commands only the root mission: its `command` entry into any other mission is refused `grant`, and it reaches another mission by a message. The router delivers what happened and never a command or a control entry; the kernel's own issuer, for its retries and ends, has no public constructor. A refused arrival writes nothing. A command may name its version (`state.set@1`); any other spelling of a version, or a version the kernel does not serve, is refused `version`, and a command with an unknown name or no readable intent is refused `invalid`.
-- **Entries named but not built** (withdrawing a question, a session's check report, which is a logged report rather than an effect, keeping and splitting missions, the request routes, and anything a client may do, which waits for client grants) are refused `not_built`, so nothing half-works.
-- **Permission modes** are `ask`, `reviewed`, and `full_auto`, narrowest first, and `harness`, which counts as the widest and appears only alone. A list must narrow from left to right; no mode named means `ask`. These are words and their checks only.
-- A child start may name the **template** it takes apart from its own name, so each attempt can have its own name.
+The **kernel** and the **host API** answer different questions. For example, the kernel catalogue reserves `mission.create`, `mission.command`, and `request.read`. The host implements the [HTTP requests above](#read-a-request-on-its-host) using its own admission and storage code. To see what the command route accepts, check [the host’s list](../crates/vapor-store/src/mission_effects/admission.rs) and the issuer column together. A person may issue `state.set@1` but gets `403` for `mission.finish@1`.
+
+| Kernel refusal | What it means |
+| --- | --- |
+| `invalid` or `version` | The kernel cannot read the intent or recognize the name, or the version is malformed or unsupported. Use a name such as `state.set@1`. |
+| `grant` | The issuer cannot issue that command. A handler proposing an effect outside its stage’s authority fails the same check. |
+| `person_only` | A control entry such as pause, resume, end, reopen, a definition change, or a grant change requires a person or the kernel. |
+| `not_built` | The vocabulary names an operation the kernel refuses, such as withdrawing a question, reporting a check, keeping or splitting a Mission, or acting under client grants. |
+
+Admission writes nothing when it refuses an entry. The router and kernel can supply child, timer, result, and question entries. The router cannot supply a command or control. A root rule can command only the root and reaches other Missions by message. Only the kernel or a root rule can issue messages. The kernel’s internal issuer for retries and endings has no public constructor.
+
+A permission list narrows from left to right. For example, `full_auto`, `reviewed`, `ask` narrows at each step. The default is `ask`. The widest mode, `harness`, may appear only on its own. These are validation rules. An accepted list grants no rights by itself.
 
 ## Clocks
 
-Every call takes the time from its caller, as two clocks: awake time, which stops while the machine sleeps, and calendar time. Supervision runs on awake time: the end's two timers, the lost child's hand-over, and restart windows. Calendar time is for a question's deadline, a mission's own timers, and grant expiries.
+If a laptop sleeps for an hour, should the Mission spend that hour waiting for a process to stop? The caller gives the kernel two clocks.
 
-## Children and the end of a mission
+| Clock | Advances during sleep? | Uses |
+| --- | --- | --- |
+| Awake time | No | Restart windows, both shutdown timers, and handover of a lost child |
+| Calendar time | Yes | Question deadlines, Mission timers, and grant expiry |
 
-Each child row names its session from the moment its start is planned, so a start still in flight when the mission ends is still found and stopped. A child that fails may be restarted only when its mission is kept and active, it was started to be restarted, and it has had fewer than its limit of restarts (three by default) in its window (an hour of awake time by default, opened at the first restart). A mission that is not kept never restarts a child. A child's generation number rises with each start and is never reset, even when its name is reused after the child moved away; reports from an older generation are refused. A start is in flight while it is planned, or started and not yet reported by its session; the step that consumes the session's own report (started or exited) writes the start's result `ok`, and the executor's later answer finds it written. At most one start of a name is in flight.
+## Children and the end of a Mission
 
-A child reported lost is never restarted until its old process is observed gone, and no question offers to restart it. In an active mission the kernel stops it and waits two minutes of awake time; if it is still lost then, it is handed to the root supervisor.
+A parent records the session ID as soon as it plans a child’s start. Ending the Mission can then find that child even before launch completes. A name can have only one start in flight. A child’s name can differ from its template so separate attempts can use the same template.
 
-A session moves between missions only when the move names the parent it expects and the target is active or paused; a move into a mission that is ending or ended is refused, and the refusal changes nothing. The source may be ending. A move carries the child's waiting entries and is never refused because the child has events outstanding. In the move's transaction, the child's pending and held entries in the old mission move to the target with their keys, generations, and log sequences, and the target consumes them in log order before anything about the child that arrives later. The child's stay in the target begins at its first logged event the router has not yet passed, or at the move's own event if there is none, so every event not yet routed goes to the target. The kernel timers about the child go with it in the same transaction: a lost child's hand-over timer, armed or already fired and waiting, becomes the target's, so the mission that now holds a lost child hands it to the root supervisor on time. A carried entry or timer whose key the target already holds refuses the move (`NameTaken`) rather than replacing the target's. The old mission gets only the `child.left` entry, written by the router when it reaches the move's event. A step the old mission prepared on an entry that a move then carried away writes nothing. So from the move's commit the old mission no longer lists the child, and the target lists it and acts on what the old mission had not: an exit routed but not yet stepped is stepped by the target, which restarts a failed child if it is kept. This is the hand-over to the root supervisor, done between two live missions.
+**Failure and loss require different responses.** A failed child can restart only in an active, kept Mission, with restart enabled and capacity in its restart window. The default is three restarts in an hour of awake time starting with the first restart. An ephemeral Mission never restarts a child.
 
-When a mission ends, its planned starts fail, it stops its children, and it waits; a child that has not exited after two minutes is handed to the root supervisor under the name `<mission id>/<child name>`, with any entries about it that were still waiting, so no child runs under an ended mission. Entries about children that already exited are closed by the end, in the same transaction, as done with the reason `ended`; the root never steps, so it is never given them. A mission ends only when no entry about its children is waiting. It ends with its open questions withdrawn, so a late answer changes nothing. An ephemeral mission ends when its last child exits and no entry about its children waits, whatever its rules say, and one whose first start was refused or failed ends `failed` with the reason.
+A lost process might be running. The kernel waits for evidence of exit before it permits a restart. An active Mission asks the process to stop. After two awake minutes without resolution, the root supervisor takes responsibility. A question about a lost child never offers a restart.
+
+### Move a child with an exit in flight
+
+Suppose the router has delivered an exit to Mission A, but A has not processed it when the child moves to Mission B. **B handles the exit.** The move invalidates any step A prepared for that entry. B can restart the failed child if its policy permits.
+
+1. The move names the parent it expects. The source can be ending. The target must be active or paused. A mismatch leaves both Missions unchanged.
+2. One transaction moves pending and held entries with their keys, generations, and log sequences. B processes them in log order ahead of later arrivals for that child. A lost child’s handover timer moves too, whether armed or fired and waiting. A key collision in B refuses the move with `NameTaken`.
+3. The new stay starts at the first logged event the router has yet to deliver, or at the move event if none is waiting. Unrouted events go to B. When the router reaches the move event, it emits `child.left` for A and `child.joined` for B. A receives no later work for that child.
+
+### End a Mission
+
+Ending fails planned starts and asks children to stop. After two awake minutes, the root supervisor takes children that have yet to exit, together with their waiting entries. Their names become `<mission id>/<child name>`.
+
+The end transaction closes entries for children that exited with reason `ended`. Root never steps those entries. The parent can end only when no child entry waits and no child runs under it. It withdraws open questions, so a late answer cannot restart work.
+
+An ephemeral Mission ends when its last child exits and the child entries drain, even if a rule asks for more work. If the first start failed or was refused, it ends with `failed` and the reason.
 
 ## Verification
 
-What is tested, and nothing more:
+Run the protocol tests, the store tests, and the simulator separately to see what each one covers.
 
-- Each rule has a scenario test, and a mutation check turns each of the 63 rules off alone and requires some scenario to fail.
-- An interleaving test prepares a step, runs another operation, then commits, for every pair of 21 operations from three starting states, and checks the invariants after the commit and once everything is at rest. With the conditional commit turned off, it fails.
-- A property test runs random sequences of those operations over two missions, kept or not, and checks the same invariants after each: revisions never fall, one live parent per session, every child row has a session, generations never fall, no live child under an ended mission, at most one start of a name in flight, no restart in a mission that is not kept, no start planned in an ending mission, one record per question and re-open, no question held by a stage that cannot answer, and no entry waiting in an ended mission.
-- Property tests check that grant containment is a partial order and that `meet` stays within both sides; that a permission list the check accepts narrows and stays within any ceiling it is clipped to; that a person-only choice is taken at the person stage only, whatever the kind and the `decide` grant; and that admission follows the who-may-issue column for every command and issuer kind.
+```sh
+cargo test -p vapor-kernel --lib
+cargo test -p vapor-store mission_shadow::
+cargo test -p vapor-store mission_effects::
+cargo test -p vapord mission_routes_keep_the_recorded_issuer_on_commands_replays_and_reads
+cargo test -p vapor-sim --test dst_suite kernel_sim::
+```
 
-- A seeded simulation in `vapor-sim` (`src/kernel`) drives the kernel's transactions over a store model. The simulated store is the kernel's own in-memory tables, with the executor's request rows, the arrival path of each entry, fuel, and a lock per mission beside them; a crash drops the daemon's memory, and recovery reads those tables again. Crash recovery through a written and re-read store is shown only when the store slice lands. Its scheduler interleaves every transaction with every other. Its executor fails, hangs past its deadline, answers twice, answers for a key it does not hold, or cannot tell; wrappers lose their connection; the calendar moves apart from awake time, both ways; and the daemon crashes before and after each kind of transaction, then recovers from the stored rows alone.
-- After every transaction it checks the invariants above and these: each effect is carried out at most once and only after its row is written, a failed row's request can no longer be taken, an unknown start leaves its child starting until it is observed, a child runs as one process at a time, every running process has a row, at most one start of a name is in flight (planned, or started and not yet reported), supervision timers run on awake time, no entry about a child is dropped at the end, root holds entries only about children handed to it, only the person's path answers for the person, issuers reload from their stored arrival path, fuel never goes below zero, a commit writes only over the rows its step read, after three stale commits a step taken under the mission's lock commits, a control entry is stepped before any normal one, every routed `needs_you` report becomes an entry of its own, a rule of root's command into a mission other than root (sent now and then on purpose) is refused `grant` with nothing written (`RootRuleCommandsOnlyRoot`), a move succeeds only from the parent it names, `child.left` and `child.joined` exist only once the router has passed the move's event (`LeftWhenRouted`), and a question its handlers were asked and did not answer passes to you. A move carries every waiting entry about the child to the target, with its key and log sequence, in log order; after it, the old mission receives nothing about the child but `child.left`; and no step consumes an entry about a child its mission does not hold (`MoveCarriesEntries`). No kernel timer about a child, armed or fired and waiting, sits in a mission other than the one that holds the child (`ChildTimersWithHolder`); a scheduler action cuts a running child's connection, has it reported lost, and moves it once its mission has armed the hand-over timer. Half the simulated moves pick a child with an event not yet routed or an entry not yet stepped, and some follow a burst of reports from the child. At rest: every effect is settled, a mission that is not kept and has nothing left has ended, and no session that exited and said so is shown running.
-- An ended mission's open questions are withdrawn, with one exemption the check names: an outcome question opened after the end, which must be yours and offer no retry.
-- Three checks restate the code rather than the design, and so cannot catch a mistake the code and the check share: the restart window and limit (`RestartBound`), the refusal while an effect is unknown (`UnknownPendingRefused`, which calls the kernel's own test), and the table checks the crate's own tests use.
-- Twenty-six rules, each turned off alone in a kernel variant, make a pinned seed of the simulation fail a named invariant: fourteen in the timed run and twelve more in the release run. The same seed gives the same trace, byte for byte, and `specs/validate_trace.py` checks the traces action by action, as far as a trace shows them, against a restatement of the mission models in Python (TLC does not run on the traces).
-- The timed test run uses five crash seeds that between them crash at every crash point, and one seed per timed rule. The crash seeds also cover decisions answered by a rule, by the person, and by a deadline at both the rules and person stages. The release run, after the timed one, checks thousands of seeds, a crash at every boundary of three whole runs, every pinned rule, every other rule turned off over 300 seeds, and the traces.
-- Not yet reached by any simulated seed, so caught only by the kernel's scenarios: the prompt rules (`PromptIsASubject`, `PromptBlocksContinue`), `LogicalChild`, `GenerationFloor`, `NoRestartOnUnknown`, `ReportFence` (no wrapper of an older generation reports late), `DecideGrant` (every simulated mission holds the grant its handlers use), `MoveFailsPlanned` (masked by the executor's own re-check), and `HeldGrants` and `RecheckOnApply` (no self-change is simulated).
+- [Kernel scenarios](../crates/vapor-kernel/src/tests/) turn each of the 63 rules off individually and require a scenario to fail. A compile-fail test on [`Admission`](../crates/vapor-kernel/src/mailbox.rs) guards its production constructor. The simulator enables a fixture through a build feature.
+- [Interleavings](../crates/vapor-kernel/src/tests/interleave.rs) try every pair of 21 operations from three starting states. They prepare a step, run the other operation, and attempt the commit. An unconditional commit fails this test. Random sequences over two kept or ephemeral Missions check the same invariants.
+- Property tests check grant containment as a partial order, that `meet` stays within both grants, and that a permission list narrows under its ceiling. They check person-only decisions and admission for each command and issuer.
+- [Shadow tests](../crates/vapor-store/src/mission_shadow_tests.rs) use temporary SQLite stores for startup repair, migration, and replays. [Effect tests](../crates/vapor-store/src/mission_effects/tests.rs) cover reservation rollback, prompt recovery, and late receipts. The [route test](../crates/vapord/src/mission_commands.rs) checks identity at submission, replay, and lookup.
 
-Not simulated: a real store or executor, the daemon's loop, the rule interpreter, programs, and managers (a fixed handler stands in for all three), and imports beyond the revision raise they make. A compile-fail test on `Admission` guards the production constructor. The simulator uses an admission fixture enabled by its build feature.
+### Crash and recovery tests
 
-The [mission lease model](../specs/README.md#6-one-running-host-for-a-kept-mission-missionclaimleasetla-missionclaimchaintla) checks that a kept mission runs unattended on one computer at a time under its stated clock and lease assumptions. A person's explicit “start now” overrides the wait.
+The [simulator](../crates/vapor-sim/src/kernel/) uses in-memory tables, request rows, issuer paths, fuel, and a lock per Mission. A simulated crash discards the daemon’s memory. Recovery sees only stored rows. The scheduler can interrupt each kind of transaction before and after the write. It separates the two clocks, disconnects wrappers, and simulates an executor that fails, hangs, answers twice, answers for another key, or reports uncertainty.
+
+| Area | What the tests look for |
+| --- | --- |
+| Progress | Revisions and generations never fall. A stale commit changes nothing. After three losses a step with the Mission lock commits. Control precedes ordinary work. |
+| Execution | Each effect runs at most once in the simulation, after its row exists. A failed request cannot be taken later. An unknown start leaves its child starting until observed. Simulated fuel stays nonnegative. |
+| Children | One live parent per session, one process per running child, one start in flight per name, and a session for each child row. An ephemeral Mission never restarts a child. An ending Mission never plans a start. |
+| Moves | Only the named source releases the child. The target receives the waiting entries in order and owns the timers. A Mission cannot consume entries for another parent’s child. The router emits move notifications at the log boundary. |
+| Authority | The stored path restores each issuer. Root rules cannot command other Missions. Only the person’s path supplies a person’s answer. Each routed `needs_you` report gets its own entry. |
+| Decisions | One record per question or reopening. A stage cannot hold a question it lacks authority to answer. Unanswered questions pass to the person. An outcome question opened after a Mission ends belongs to the person and offers no retry. |
+| Shutdown | Supervision timers count awake time. No child entry disappears. Only handed-over children leave entries with root. An ended Mission holds no live child or waiting entry. At rest, effects settle, empty ephemeral Missions end, and reported exits disappear from the running set. |
+
+[The simulation suite](../crates/vapor-sim/tests/kernel_sim/mod.rs) targets moves with work in flight, including a lost child with its handover timer armed. Five seeds cover the timed crash points and decisions answered by a rule, a person, or a deadline. A repeated seed must produce the same trace byte for byte.
+
+Use the release build for the wider run.
+
+```sh
+cargo test -p vapor-sim --release --test dst_suite kernel_sim::kernel_wide_run -- --exact --nocapture
+```
+
+It runs 2,000 seeds and crashes at every transaction boundary of three complete runs. Disabling one of 26 selected rules must break its named invariant at a pinned seed. Fourteen run in the timed suite and twelve more in release. For each remaining rule, the release run searches up to 300 seeds and reports what it catches. [The Python validator](../specs/validate_trace.py) checks the visible actions against a separate description of the models. It does not run TLC on the traces.
+
+### Limits of the evidence
+
+The simulator uses a fixed handler in place of the rule interpreter, programs, and managers. It models imports through revision changes alone. The host loop, SQLite persistence, and calls to outside systems need separate tests. Three checks share logic with the implementation and can miss the same mistake as the code. These are the restart window and limit (`RestartBound`), the check for pending uncertainty (`UnknownPendingRefused`), and the kernel table checks.
+
+Keep the scenarios for prompts, logical child identity, generation floors, late reports, restarts with uncertain outcomes, missing decision grants, moves that invalidate planned effects, and grant changes at application time. A simulated executor’s second check can hide a missed refusal. The standard simulated Missions also give handlers the grants they ask for.
+
+The [Mission lease model](../specs/README.md#6-one-running-host-for-a-kept-mission-missionclaimleasetla-missionclaimchaintla) checks that a kept Mission runs unattended on one computer at a time under its clock and lease assumptions. A person can choose `start now` to override the wait.
 <!-- spec[verify claim.one-holder] -->

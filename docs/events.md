@@ -1,19 +1,38 @@
-# The event log
+# Trace a session or a decision in the event log
 
-`vapord` records what happens on a host as events in one ordered log in `vapor.db`. Each event has a position (`seq`), and a reader that keeps the last position it saw can stop, restart, or lose its connection and pick up where it left off.
+Did someone see a question, or did they answer it? Look for two event types on the host where the question came from.
 
-```console
-$ vapor event ls --type session.
-     412  2026-12-07T21:04:11.120Z  session.started             session/7f2c9a               internal
-     413  2026-12-07T21:04:11.131Z  session.updated             session/7f2c9a               internal
-$ vapor event show 412
-$ vapor event tail --type harness.
-$ vapor event types
+```sh
+vapor event ls --type notification.
 ```
+
+Here are four rows from [the notification exercise](notifications.md#try-a-question-you-can-answer-yourself), with an example ID and the timestamps and trust marks omitted.
+
+```text
+ 7  notification.acknowledged  notification/ntf_0123456789abcdef
+ 8  notification.snoozed       notification/ntf_0123456789abcdef
+ 9  notification.answered      notification/ntf_0123456789abcdef
+10  notification.resolved      notification/ntf_0123456789abcdef
+```
+
+The last column ties four events to one question. Position 9 records an answer. A resolution on its own could also mean the question expired or the asker withdrew it. To see the decision text, open the notification on the host.
+
+## Read the next page
+
+`vapord` keeps one ordered log per host in `vapor.db`. Each event has a position called `seq`. Substitute a position from your own output.
+
+```sh
+vapor event show 9
+vapor event ls --after 9 --limit 2
+```
+
+The second command starts after position 9, so the first event in this example is the resolution at 10. Save the last position you processed together with the log’s identity. Another machine can have an unrelated event at the same position.
+
+Use `vapor event types` to see the event names this host understands. For an exact match use `--type session.ended`. A trailing dot selects a family. For example, `vapor event tail --type harness.` follows changes to subscriptions. To test whether a rule would act on an earlier event, pass its position to [`vapor trigger test`](triggers.md#test-a-trigger-before-enabling-it).
 
 ## What an event holds
 
-Every event has the same envelope:
+Here is a session start as it appears in the log. The two timestamps distinguish when the wrapper started the session from when the host recorded it.
 
 ```json
 {
@@ -21,7 +40,7 @@ Every event has the same envelope:
   "id": "report/sess-01/w1f2a-17e3c9d2a4b5c6d7-1",
   "source": "daemon",
   "type": "session.started",
-  "time": "2026-12-07T21:04:11.120Z",
+  "time": "2026-12-07T21:04:11.000Z",
   "received": "2026-12-07T21:04:11.131Z",
   "host": "h_41aa",
   "subject": "session/7f2c9a",
@@ -34,88 +53,179 @@ Every event has the same envelope:
 }
 ```
 
-- `subject` names what the event is about as `<kind>/<id>`: `session/<id>`, `harness/<id>`, or `lease/<token>`. A session's id is the id of its session record, the id the session list shows. The wrapper that runs a session reports its own id for it; the daemon files the report under the session record and keeps the wrapper's id in `data.wrapper_session`. A report for a wrapper session that has no record yet has the subject `wrapper-session/<id>`.
-- `id` is the event's identity within its `source`. The daemon numbers its own events by position. A wrapper report carries `report/<wrapper session>/<report id>`, so a report the wrapper sends twice is recorded once. The daemon keeps a report's id for 30 days, as long as the log keeps events, and never while the log holds the event; other producers' ids outlive retention.
-- `trust` says how the event reached the log, and the daemon sets it. `internal` means `vapord` observed the change itself, or a report reached it on `POST /v2/events/reports` with the local token or a wrapper token (see [tokens](#tokens)). `legacy` means it arrived through `POST /v1/events/emit`, which any local program can call. The session record update a report causes directly carries the report's mark and names it in `cause`. Later work the daemon does on its own, such as naming the session or waking a Mission, is recorded as `internal`.
-- `cause` is the position of the event that led to this one, when there is one. The events of a session a trigger started name the firing's `trigger.fired` event when nothing else caused them, one level deeper than it, so they lead back to the trigger. Only the session's stored record says a trigger started it.
-- `data` holds ids, states, counts, and times. It never holds prompt text, session titles, attention messages, working folders, transcript paths, harness labels, or model output. Released clients and plugins receive those through the v1 socket and plugin payloads, in the same bytes as before.
+### Identify the session
 
-`GET /v2/meta` lists every registered type with its family, whether it is a `fact` or a `state` report, and when the daemon records it relative to the change. Types marked "not emitted yet" are reserved for later producers. `open_families` lists the families whose names are open, today `user.`, with their class and guarantee.
+At position `412`, `subject` is `session/7f2c9a`. Look up `7f2c9a` in the session list. The wrapper calls the same run `sess-01`. You can follow that name in `data.wrapper_session` even if a report arrived before the daemon had a session record. An early report uses `wrapper-session/<id>` as its subject.
 
-## Today's events
+Other subjects follow the same `<kind>/<id>` convention. A harness change can refer to `harness/<id>` and a lease to `lease/<token>`.
 
-| Type | When |
+### Distinguish a retry from a second event
+
+The pair `(source, id)` identifies an event. The daemon numbers its own events by position. A wrapper report uses `report/<wrapper session>/<report id>`. If the wrapper sends the same report twice, one event goes in the log.
+
+Vapor keeps a wrapper report ID for 30 days and for at least as long as its event remains in the database. IDs from other producers survive event retention.
+
+### Follow a chain of events
+
+Look up `cause` as a position in this log. If a trigger launched a session and nothing more specific caused the event, `cause` points to `trigger.fired` and `depth` is one greater than the firing's depth. The daemon gets the trigger association from the session's stored record.
+
+The daemon assigns `trust`. Here is how to interpret it.
+
+| Mark | Origin |
 | --- | --- |
-| `session.started`, `session.ended` | A wrapper reports a session starting or ending |
-| `session.updated`, `session.removed` | A session record changes or is removed |
-| `session.activity.changed`, `session.titled` | A wrapper reports activity or a new window title (the title itself is not recorded) |
-| `session.switch.committed` | A session switched harness at a usage limit |
-| `session.native.copied` | Vapor had Claude Code copy a session's native session, started under another login, to the login of the harness it moved to. `outcome` is `continued` for the copy the session runs on. On a harness a switch passed over, it is `removed` when Vapor took back a copy nothing used, and `kept` when it could not show that; `kept` also marks a copy a forking launch made under an id other than the fork's, which the session does not follow. `placement_kept` records the native session Vapor placed on a harness for a launch to resume, left there with any older copy it moved aside because Vapor could not show the placement was unchanged and still copied elsewhere; `from_id` names it. `to_id` is missing when the wrapper could not find the copy's id (within 10 minutes for a copy the session runs on). Holds the native session ids and the harness, never the login |
-| `harness.updated`, `harness.removed`, `harness.usage.observed` | A harness changes, is removed, or reports usage |
-| `harness.limit.reached`, `harness.reset_eligible` | A harness hit a limit, or has a reset to claim |
-| `harness.lease.acquired`, `harness.lease.released` | A session takes or returns a harness lease |
-| `trigger.created`, `trigger.updated`, `trigger.removed` | A trigger is written, changed, enabled, disabled, or removed |
-| `trigger.fired`, `trigger.suppressed` | A trigger fires or is held back. See [triggers](triggers.md) |
-| `trigger.action.finished`, `trigger.action.failed` | A trigger's command ended, or failed, timed out, was stopped, or left a result that cannot be known; or a trigger's `start` started a session, did not, or cannot know whether it did. Holds the outcome and exit status, never the command's output, or the session's id and the outcome, never the prompt |
-| `user.<name>` | A trigger's `emit` action records it. The `user.` family is open: any well-formed name under it is a type |
-| `forum.post.changed` | A Forum question gets an answer, on this host or from another device, while `vapord` runs with `VAPOR_FORUM_WAKE_BY_EVENT=1`. Off by default; `/v2/meta` marks the type emitted only with the switch on |
+| `internal` | The daemon observed the change, or it accepted a report on `POST /v2/events/reports` with the person's or wrapper's [token](#tokens) |
+| `legacy` | A local program sent the event to `POST /v1/events/emit`. Triggers ignore these by default |
 
-A Forum question's event is recorded in the transaction that writes the answer, so the log never holds one without the other. Its subject is `post/<id>`, and its id is a hash of the question's id and the clock the answer left on it, the same however the change reached this host. Its data names the post, its kind, the state before and after (`open`, `answered`, or `null` when unknown), and the Mission the question belongs to, when there is one. An event `vapord` records at start, for an answer an older build or a run with the switch off wrote, carries `"reconciled": true`. The question, the answer, and who wrote either stay out:
+A report can cause the session record to change. That change points to the report and inherits its trust mark. If the daemon later names the session or wakes a Mission independently, that work gets its own `internal` mark.
+
+The log carries IDs, states, counts, and times. To inspect a prompt, title, attention message, working directory, transcript path, harness label, or model output, look in the appropriate client. The log leaves those details out. The v1 socket and plugin payloads have their own formats and can contain text.
+
+## Event types
+
+For the list on your host, run `vapor event types` or read `event_types` in `GET /v2/meta`. Each entry has a family, a class (`fact` or `state`), a recording guarantee, and an `emitted` flag. A reserved name with `emitted: false` can appear in the registry without producing any rows. Check `open_families` for names you can define.
+
+| Type | When to look for it |
+| --- | --- |
+| `session.started`, `session.ended` | A wrapper reports the start or end of a session |
+| `session.updated`, `session.removed` | A session record changes or disappears |
+| `session.activity.changed`, `session.titled` | A wrapper reports activity or a window title change. The title stays out of the log |
+| `session.switch.committed` | A session changes harness at a usage limit |
+| `session.native.copied` | Claude Code copies a native session between logins. Check [the copy outcome](#which-copy-did-the-session-use) |
+| `approval.requested`, `approval.decided` | A wrapper reports a request for approval or its outcome |
+| `approval.launch.observed` | The host records a phase of a launch choice. Inspect `phase` before concluding that the client acted |
+| `harness.updated`, `harness.removed`, `harness.usage.observed` | A harness changes, disappears, or reports usage |
+| `harness.limit.reached`, `harness.reset_eligible` | A harness hits a limit or has a reset to claim |
+| `harness.lease.acquired`, `harness.lease.released` | A session takes or returns a harness lease |
+| `mission.started`, `mission.ending`, `mission.ended`, `mission.moved` | The [Mission actor](mission-actor.md) starts, begins or finishes ending a Mission, or moves it |
+| `file.added`, `file.available`, `file.trashed`, `file.restored`, `file.removed` | A file enters the library, becomes available, goes to the trash, returns, or leaves the library |
+| `files.purge.paused`, `files.quota.changed` | The host pauses file removal or changes its storage quota |
+| `notification.opened`, `notification.updated`, `notification.delivered` | The host opens, changes, or delivers a notification |
+| `notification.acknowledged`, `notification.snoozed`, `notification.reminded` | Someone marks a record seen, pauses reminders, or the host issues a reminder |
+| `notification.answered`, `notification.resolved` | The host accepts an answer or closes the record. An answer can produce both events |
+| `trigger.created`, `trigger.updated`, `trigger.removed` | Someone adds, edits, enables, disables, or removes a trigger |
+| `trigger.fired`, `trigger.suppressed` | A trigger fires or a limit holds it back. See [triggers](triggers.md) |
+| `trigger.action.finished`, `trigger.action.failed` | A command or session launch returns an outcome. Look for the exit status or session ID. A timeout or uncertain result can count as failure. Command output and prompts stay out |
+| `user.<name>` | A trigger runs `emit`. You can choose any valid name under `user.` |
+| `forum.post.changed` | A Forum question gets an answer on this host or another device with [event-based wake enabled](#did-the-forum-answer-reach-this-host) |
+
+### Which copy did the session use?
+
+When a session changes Claude Code logins, a copy can exist on a harness the switch passed over. Read `outcome` on `session.native.copied` to tell which copy the wrapper followed.
+
+| Outcome | What happened |
+| --- | --- |
+| `continued` | The session ran on this copy |
+| `removed` | Vapor removed an unused copy on a harness it passed over |
+| `kept` | Vapor couldn't establish that the copy was its own and unused, or the launch created a fork under another ID. The session didn't continue on this copy |
+| `placement_kept` | The launch failed or passed over the harness. Vapor couldn't establish that the file it placed there was unchanged and also available elsewhere. The file and any older copy it moved aside remain on that harness |
+
+The event identifies the harness and native sessions without naming the login. `from_id` names the source or the session placed for a resume. `to_id` can be null when the wrapper couldn't find the new ID. For a copy the session uses, the wrapper allows up to ten minutes for that lookup.
+
+### Did the Forum answer reach this host?
+
+Start `vapord` with `VAPOR_FORUM_WAKE_BY_EVENT=1` to turn on this event. The default is off. Check `emitted` for `forum.post.changed` on the host you're reading.
+
+While enabled, the daemon writes the answer and event in the same transaction. The subject is `post/<id>`. The ID comes from the question's ID and the answer's clock, so the same answer gets the same ID regardless of how it arrived. Here is the data for a question belonging to a Mission.
 
 ```json
 {"post": "post/q-7f2c9a", "kind": "question", "from_state": "open", "to_state": "answered", "mission": "guide"}
 ```
 
-Session and harness state lives in `pool.json` and the session table, outside the database transaction that records an event. When `vapord` starts it compares the state it loaded with the last `session.updated` or `harness.updated` the log holds for each one, and records a correcting event with `"reconciled": true` for each difference, all in one transaction. A harness's session counts are not part of that state: leases change them, and the lease events record it.
+A state can be `null` when unknown. This record omits names and message text. An answer written by an earlier build or while the switch was off can appear at startup with `"reconciled": true`.
 
-When `vapor.db` is busy, held by another program or by the daemon's own work waiting on one, `vapord` waits at most 50 ms in all to record an event and then sends the broadcast without it. The 50 ms covers looking up whether a trigger started the event's session, and the append. It starts once the session table has taken the change and the event has its place among other publishes. It does not cover four other waits on `vapor.db` on the way to a broadcast, which can hold it while the database is busy: the session table's wait for a save of it, the session's notification record, the lookup of a Mission run when a Mission's session ends, and the report route's check for a report it already recorded. `/v2/meta` reports how many events the log lost this way since the daemon started (`log.lost`) and when the latest was lost. A wrapper report counts once, from its first failed write until a repeat records it, however often its repeats fail; one held past the 256 the daemon keeps and then applied again counts again.
+### What if a live update is missing from the log?
+
+Read `log.lost` and `log.last_lost` in `GET /v2/meta`. A busy database can delay the log while live readers get the update. The count covers this daemon run. A wrapper report that fails repeatedly counts once while the daemon remembers it. If a later retry succeeds, you can find the event in the log. A report evicted from the [retry buffer](#how-the-wrapper-reports-a-session) can count again.
+
+The daemon allows 50 ms for the trigger lookup and event append combined. The clock starts after the session table accepts the change and the event has its turn to publish. Four other operations can delay delivery outside that allowance.
+
+- Wait for a save of the session table.
+- Update the session's notification.
+- Find the Mission run when its session ends.
+- Check whether a report has already reached the log.
+
+The session table and `pool.json` can change outside the log transaction. On startup, `vapord` compares loaded sessions and harnesses with their last recorded states. It writes corrections together with `"reconciled": true`. Lease events track changes in session counts separately.
 
 ## Reading the log over HTTP
 
-| Route | Purpose |
+| Route | What you get |
 | --- | --- |
-| `GET /v2/meta` | The features this daemon serves (`events`, `triggers`, and `reports`, each from the build that added it), the log's identity, latest position, and lost count, and the type registry |
-| `GET /v2/events?after=SEQ` | One page of events after a position. Also takes `limit` (1 to 500), `type` (exact, or a prefix ending in `.`), `subject`, and `wait` (up to 25 seconds for a new event) |
-| `GET /v2/events/stream?after=SEQ` | A WebSocket that sends a `hello` frame, replays events after a position, and then sends each new one |
+| `GET /v2/meta` | Feature list, type registry, log identity, latest position, and loss counters |
+| `GET /v2/events?after=SEQ` | A page of events after a position. Filter by `subject` or `type` (exact name or prefix ending in `.`). Set `limit` from 1 to 500 and `wait` up to 25 seconds |
+| `GET /v2/events/stream?after=SEQ` | A WebSocket that sends `hello`, replays events after the position, and follows new events |
 
-A page carries `next`, the position to ask after next, `head`, the latest position, and `log`, the identity of the log. The identity changes only when `vapor.db` is made again; a reader that sees it change holds a position from the old log and starts again from 0, as `vapor event tail` does. A client learns that a daemon serves the log from the `events` feature in `/v2/meta`. A daemon older than the log answers 404 there. When `vapord` shuts down, open page waits return and streams close.
+1. Look for `events` in the features on `/v2/meta`. A daemon that predates this endpoint returns 404.
+2. Request a page starting at `after=0`. Process the events and save `log` with `next`. Request `after=<next>` to continue. Use `head` to see how far the log has advanced.
+3. If `log` changes, the database has changed. Start at zero again, as `vapor event tail` does. Shutdown ends page waits and closes streams.
+4. If a page includes a `gap`, record the missing range before processing the remaining events. Fetching the same page again won't recover them.
 
-The log keeps events for 30 days and at most 250,000 of them, removing the oldest first. A reader whose position is older than what remains receives a `gap` with the first and last removed positions, then the events after it. The newest state event of each harness and session stays in the database below that point, where no page reads it, so the comparison at start has something to compare with.
+The log retains at most 250,000 events for up to 30 days, oldest out first. The newest state event for each harness and session can survive below the cutoff for the startup comparison. Those rows stay out of pages.
 
 ## How the wrapper reports a session
 
-`vapor claude`, `vapor codex`, and `vapor agy` tell `vapord` when the session starts, changes activity, gets a title, switches harness, reaches a limit, copies a native session to another login, and ends. A daemon that lists the `reports` feature in `/v2/meta` takes these on `POST /v2/events/reports`:
+The wrappers for `vapor claude`, `vapor codex`, and `vapor agy` report starts, activity, titles, approvals, limits, switches, native copies, and exits. Look for the `reports` feature on `/v2/meta`. Here's the body for `POST /v2/events/reports` that corresponds to the [session start](#what-an-event-holds).
 
 ```json
-{"id": "w1f2a-17e3c9d2a4b5c6d7-1", "type": "session.started", "event": {"type": "session_started", "session_id": "sess-01", ...}}
+{
+  "id": "w1f2a-17e3c9d2a4b5c6d7-1",
+  "type": "session.started",
+  "event": {
+    "type": "session_started",
+    "session_id": "sess-01",
+    "account_id": "claude:work",
+    "provider": "claude",
+    "cwd": "/src/example",
+    "started_at_secs": 1796677451
+  }
+}
 ```
 
-`event` is the same v1 event the wrapper sends to `POST /v1/events/emit`, so a report changes the session list and reaches v1 subscribers and plugins in the same bytes. `type` names the log event it is recorded as. `id` is 1 to 64 letters, digits, `-`, `_`, `.`, or `:`; a report with an id the session already used changes nothing and is answered as the first was. The body is at most 64 KiB.
+The outer `type` names the log event. The inner `event` is the v1 payload that updates the session list and reaches v1 subscribers and plugins. Compare the working directory here with the fields in the log. A report fits within 64 KiB. Use 1 to 64 ASCII letters, digits, or `-`, `_`, `.`, and `:` in its ID.
 
-A report is answered once the log holds its event. When the store does not take the event in time, the daemon answers 503, and the wrapper sends the same report again; the session list change and the broadcast are made once, and the repeat only records the event. The daemon keeps up to 256 such reports in memory for their repeats: a repeat after a daemon restart, or after more than 256 others were held, is applied again, so its session list change and broadcast happen a second time. When the store cannot say whether it holds a report, the daemon answers 503 and applies nothing. Either way the wrapper sends a report answered 503 twice more at most and then drops it, without sending it through v1.
+### When to expect a retry
 
-A daemon that answers 404 on `/v2/meta` predates the route, and the wrapper reports through v1 as before. A daemon whose `/v2/meta` registry does not list a report's type gets no report of that type, since neither of its routes could read it. When a newer daemon refuses a report, the wrapper prints a line of its own once, naming the status code, never the daemon's words, and sends that report through v1; it prints four such lines at most. When the connection fails at once or the daemon answers 503, the wrapper sends the same report again, twice at most, and then drops it rather than send it through v1, where it would be recorded a second time. A report or `/v2/meta` request that times out is not sent again, so a daemon that hangs costs a report one timeout, as v1 does, and after a `/v2/meta` timeout the wrapper reports through v1 for 30 seconds before it asks again.
+A successful response means the log holds the event. Reuse the report ID for a retry of that report in the same wrapper session. A new ID can apply the change twice.
+
+| Observation | What the wrapper does |
+| --- | --- |
+| `/v2/meta` returns 404 or omits `reports` | Use `POST /v1/events/emit` |
+| A registry lacks the report type | Skip the report because neither route understands it |
+| `/v2/meta` times out | Use v1 for 30 seconds before checking again |
+| The report returns 401 | Discard the stale wrapper credential and retry once with the person's credential |
+| A report gets a 404 or another refusal below 500 after any credential retry | Explain the status and fall back to v1. The wrapper writes its own text, once per reason and up to four warnings per process |
+| Immediate connection failure or 503 | Retry the same report at most twice, then drop it. Sending it over v1 could record it twice |
+| Report timeout or another server error | Drop the report without retrying |
+
+A 503 can happen at two points. If the store can't tell whether it already holds the event, the daemon applies nothing. If the log write fails **after** the session list changed and subscribers received the event, the daemon can finish the log write on retry without repeating those effects.
+
+That second path depends on an in-memory buffer for up to 256 reports. A daemon restart or eviction can cause a retry to update the session list and broadcast again. Don't count broadcasts to measure session starts.
 
 ## Tokens
 
-Every `/v2` request that changes state sends `Authorization: Bearer <token>`. Three tokens exist at this version:
+For v2 event reports and trigger writes, the daemon identifies the writer through `Authorization: Bearer <token>`. Use the CLI to send requests. It handles the credentials.
 
-| Token | Who holds it | What it may do |
-| --- | --- | --- |
-| Local token | Your own programs: the `vapor` CLI and the wrapper read it from `~/.local/share/vapor/local-token`, beside `vapor.db` | Acts as you: writes triggers, and sends any report for any session, recorded `internal`. `vapord` writes a new one at each start, in a file only your user can read |
-| Wrapper token | The wrapper of one session, in its memory only | Sends that session's reports, and nothing else. A report for another session is refused with 403 |
-| Session token | Issued with the wrapper token for the agent inside the session | Nothing yet: the daemon refuses it on reports and trigger writes with 403 and the reason |
+| Writer | Scope |
+| --- | --- |
+| Person | Can write triggers and report for any session. The daemon marks accepted reports `internal` |
+| Wrapper | Can report only for its own session. Another session's report or a trigger write gets 403 |
+| Session | Cannot report lifecycle events or write triggers. Can [ask a question and withdraw its own request](notifications.md#routes). Answering requires the person |
 
-The wrapper sends its first report with the local token, and the answer carries the session's wrapper token and session token; later reports carry the wrapper token. Only the first report sent with the local token for a session that has no pair, and a repeat of that same report, is answered with them; any other report sent with the local token is applied and answered without tokens. The tokens live in the daemon's memory, never on disk, until the daemon restarts or drops the pair to make room past 1,024 sessions, not until the session ends. The wrapper never passes its token to the agent or writes it anywhere. When `vapord` restarts it forgets them, refuses the wrapper token with 401, and the wrapper sends the report again with the new local token, which returns a new pair. A daemon started with `--auth-token` takes that token on every route, so with `VAPOR_AUTH_TOKEN` set the wrapper reports with it instead.
+The first report normally uses the person's local token. If the session has no token pair, the response gives the wrapper one credential for reporting and another for the session. A retry of that first report can recover the pair. Other reports sent with the person's credential get no pair while this one exists.
 
-A report sent with the local token is yours, and is recorded `internal`, whatever its kind and session. So any program that can read the local token file can report for any session and fire triggers on it, as it can by writing a trigger. The wrapper token narrows a wrapper to its own session.
+- **Wrapper credential.** The wrapper keeps it in memory and uses it for later reports. It never passes this credential to the client.
+- **Session credential.** The first client is already running when the response arrives. A client launched later, for example after a harness switch, can receive `VAPOR_SESSION_TOKEN`. A nested wrapper with that variable set uses v1 for reports and tells you why.
+- **Lifetime.** The daemon keeps up to 1,024 pairs in memory. Ending a session does not immediately remove its pair. A restart forgets all pairs. At capacity, the daemon evicts the least recently used pair.
 
-This version does not pass the session token to the agent's process. When `VAPOR_SESSION_TOKEN` is set, the CLI sends it and never reads the local token, and a wrapper started there reports through v1 and says so. An agent runs as your user and could read the local token file, as it can run any command you can; the tokens give each writer its scope on the normal path, not protection from a program that sets out to act as you.
+### Where local credentials apply
 
-The CLI and the wrapper send the local token only to the configured local address, a loopback port or a Unix socket, never to a daemon named by a network address, and never send a cloud token to the daemon. Every user of the machine shares the loopback ports: a program that takes the daemon's port while `vapord` is stopped receives the local token, which stops working when `vapord` next starts and writes a new one. A daemon started with `--socket` in a folder only you can write is not open to this. A daemon run with a non-default state path keeps its token beside its own database, where they do not look, so their writes to it need `VAPOR_AUTH_TOKEN`, and the wrapper reports to it through v1.
+At startup `vapord` writes a new local token beside `vapor.db`. The default file is `~/.local/share/vapor/local-token`, readable only by its owner. A program running under your user can act with your authority. Treat commands and plugins you run as that user accordingly.
+
+The CLI and wrapper send the local token only to a configured loopback address or Unix socket. They keep cloud credentials separate. Other users of the machine share loopback ports. While the daemon is stopped a different listener could receive a credential that expires on restart. On a shared machine, use `--socket` in a directory only you can write.
+
+If the daemon uses a different database folder, the clients won't find its local token at the default path. A daemon configured with `--auth-token` accepts the matching `VAPOR_AUTH_TOKEN`. Without a usable reporting credential the wrapper can fall back to v1.
 
 ## Requests from web pages
 
-Every `/v2` route refuses a request that carries an `Origin` header, a `Sec-Fetch-Site` other than `none`, or a `Host` other than the loopback address and the daemon's port, so a web page cannot read the log even when its name resolves to `127.0.0.1`. Requests that change state must also send `Content-Type: application/json`, which a page cannot send without a preflight that no route grants, and one of the [tokens](#tokens). A page holds none of them and cannot reach a route even with one. The [trigger](triggers.md) routes and the report route are the `/v2` routes that change state. The v1 routes keep the rules released clients depend on.
+On a loopback listener, v2 checks `Host` against a loopback name and the daemon's port. A request carrying `Origin`, or `Sec-Fetch-Site` with a value other than `none`, is refused. POST, PUT, and PATCH requests also require `Content-Type: application/json`. The daemon does not grant a browser preflight for these writes.
 
-The log is not readable through Cloud Relay. `/v2/meta` is.
+Use the local client for the event log. Cloud Relay can serve `/v2/meta`, but it does not expose the log or allow these writes. The v1 routes have separate access rules.

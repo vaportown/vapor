@@ -1,24 +1,44 @@
-# Voice in the terminal prompt
+# Dictate a prompt in the terminal
 
-`vapor tui` takes dictation in its prompt through Vapor for Mac. Speech becomes text on this Mac: the app's recorder turns it into words, and the words go into the prompt each time listening pauses. Nothing is sent until you press Enter.
+On a Mac with Vapor for Mac installed, dictate into the prompt in `vapor tui`. The app transcribes on this Mac. You can correct the words before sending them.
+
+```sh
+vapor tui
+```
+
+1. In the Sessions view, press **n** to open the prompt.
+2. Press **F2**, allow microphone access if prompted, and speak. Look for `● Listening` and a timer.
+3. Press **F2** again. The row changes to `▶ Resume F2 · Paused` and Vapor inserts the words into your draft.
+4. Edit the draft. Press **Enter** to send it, or **Esc** to close the paused prompt and keep your words for later.
+
+Over SSH, on another operating system, or without the app, `/voice` in the Vapor prompt explains why dictation is unavailable. Space keeps typing spaces.
 
 ## Keys
 
-- **F2** works in every mode. Press it to listen, and press it again to pause. Where the terminal reports key releases, holding F2 is push-to-talk.
-- **`/voice hold`** lets you hold Space to talk. A short press still types a space. When the terminal reports no key releases, Vapor recognizes a hold by how a key repeat begins: the system's first-repeat delay, then four repeats at a steady rate. Taps, even very regular ones, and keyboard macros have no such delay, so they type. A hold removes the spaces it typed, and if it heard nothing, every one of them comes back. If a terminal never shows a steady repeat, Space keeps typing, and Vapor says once that F2 or `/voice tap` works there.
-- **`/voice tap`** starts listening with Space on an empty prompt, and the next Space pauses. When the prompt has text, Space types a space and F2 continues dictating.
-- **`/voice off`** turns Space back into an ordinary key. `/voice` alone switches voice on in the last mode, or off. The setting lasts until you quit.
+| When you want to | Use |
+| --- | --- |
+| Start or pause in any mode | Press **F2**. In a terminal that reports key releases, you can also hold it to talk. |
+| Dictate while holding Space | Enter `/voice hold`. A tap types a space. |
+| Start with a tap on an empty prompt | Enter `/voice tap`. Space starts listening and a second Space pauses it. When there’s text, Space types a space and F2 resumes. |
+| Use Space only for typing | Enter `/voice off`. F2 remains available. |
+| Return to your last Space mode or switch it off | Enter `/voice`. The setting lasts until you quit. |
 
-While listening, the row under the prompt shows `● Listening 0:42`. When listening pauses, it shows `▶ Resume F2 · Paused 0:42`. Typing, Escape, and Ctrl-C pause and keep the words heard so far. Enter while listening waits for the last words, puts them in, and then sends. Anything typed after that Enter waits in the next prompt. One Ctrl-Z removes the most recent dictated words. Escape on a paused draft that holds dictated words closes the prompt and keeps the draft for when it opens again; Ctrl-U clears the whole draft. Each recording stops after two minutes. F2 continues it with a new piece. One prompt holds at most 64 KiB of dictated text, and the prompt says when it stops accepting more.
+## Edit a recording
 
-The first time, macOS asks whether your terminal app may use the microphone. Starting… waits up to a minute for that answer, and after 10 seconds the row says that it is probably waiting for it.
+Typing, **Esc**, and **Ctrl+C** pause a recording and keep the words so far. **Ctrl+Z** removes the most recent dictated passage. **Ctrl+U** clears the entire draft.
 
-When the terminal interface is busy drawing or loading, the time it was blocked does not count toward a released Space, but it can keep listening at most one second longer than the key was held.
+**Enter while listening sends the prompt.** Vapor waits for the final words and includes them. Anything you type after Enter starts the next draft. To read the transcription before you send, pause with F2 first.
 
-Quitting, closing the terminal, or stopping `vapor tui` while it listens closes the recorder's input first and gives it a moment to finish, so it can put away its temporary recording. Its last words go into the prompt and are never sent. A recorder that has not finished after 1.5 seconds is stopped.
+Each recording lasts at most two minutes. Press F2 to continue with another recording in the same prompt. Vapor accepts up to 64 KiB of dictated text per prompt and tells you when it reaches that limit.
 
-Voice needs Vapor for Mac on the same computer. Over SSH, on other systems, or without the app, `/voice` says why in one line and Space types as usual.
+## If the microphone or Space seems unresponsive
+
+- **Starting…** can wait up to a minute for macOS to grant your terminal microphone access. After ten seconds, Vapor suggests checking the permission dialog.
+- **Space keeps typing.** Some terminals omit key releases. Vapor looks for the initial repeat delay and four steady repeats before it treats Space as held. If the terminal doesn’t produce that pattern, use F2 or `/voice tap`. Vapor removes the temporary spaces on a hold and restores them if it hears nothing.
+- **Listening continues briefly.** While the interface is busy, time spent drawing or loading doesn’t count toward the release delay. Recording can extend up to one second beyond the hold.
+
+Closing the terminal or quitting `vapor tui` during a recording closes the recorder’s input and gives it up to 1.5 seconds to finish and put away its temporary recording. Vapor won’t send the final words.
 
 ## How this differs from Claude Code
 
-Claude Code has its own `/voice` command. Its documentation says that "Voice dictation streams your recorded audio to Anthropic's servers for transcription" ([Claude Code voice dictation](https://code.claude.com/docs/en/voice-dictation), read on 2026-12-09). Vapor's prompt transcribes on this Mac instead. In Vapor, Escape pauses and keeps your words, and a draft with dictated words stays when the prompt closes.
+Check which prompt is open before typing `/voice`. In Vapor’s terminal prompt the Mac app handles transcription. Inside Claude Code, [Claude Code’s dictation service](https://code.claude.com/docs/en/voice-dictation) sends recorded audio to Anthropic for transcription. Once you submit a Vapor draft, the selected agent receives the text.

@@ -1,9 +1,10 @@
 {
   "names": {
-    "account": 18,
-    "task": 39
+    "account": 17,
+    "task": 30
   },
   "verified": [
+    "event.envelope.identity",
     "naming.compat.alias",
     "naming.compat.help",
     "naming.compat.older-config"

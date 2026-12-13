@@ -8,14 +8,14 @@
   "field.evidence": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "At eb003b0, valid_body accepts one to eight supporting or challenging observations. Raising the upper bound to nine in a disposable copy flagged only the evidence passage, even with the previous expression in a comment.",
-    "fingerprint": "6fdec9254bb3f35ded68397ef354b931e58b3df31878b64b24b2f21c1e568227"
+    "evidence": "Compared valid_body with the 0.7.26 storage contract. It accepts one through eight observations in a single list covering support and challenge. A disposable store accepted the guide’s request with one and eight observations, rejected zero and nine, and found one claim on the support filter and none on the challenge filter.",
+    "fingerprint": "6c7bf130ee27823ae2f568bb748be9e3b1342044f80b7a39be07b0d67c68b131"
   },
   "field.grants": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "At eb003b0, the grant validator rejects more than 32 writes. The conditional update in field_memory/write.rs requires used below max_writes, so a zero grant cannot add a revision. The local Field capability and grant test passed.",
-    "fingerprint": "f21ef8bfd9c568b8d14c80558d3fdf7cc787e1d5ec205490f4e44b267ae0ec4d"
+    "evidence": "Reviewed grant_field_memory and the conditional write counter. The validator refuses max_writes above 32. A write consumes a place only while used is below the grant limit, so zero grants no writes. The isolated Field pass test exercised the read-only grant and the limit without using a personal store.",
+    "fingerprint": "3607f064b316df8c8f1e48e0d46b6e5b42534dd5157a5950e1431f23276ccef2"
   },
   "forum.navigation": {
     "assessment": "supported",
