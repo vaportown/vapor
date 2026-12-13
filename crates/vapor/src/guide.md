@@ -130,6 +130,8 @@ Use `vapor field memory read --stdin` to retrieve an admitted observation or cla
 
 The local person can review a Fuel point with `vapor field fuel-marks prepare --stdin`, then confirm it with `vapor field fuel-marks save --stdin`. The same command accepts `status`, `search`, and `forget` for saved points. Saving a point in Field grants no permission to send it to a model.
 
+For a separate disclosure, the person can run `vapor field selection prepare --stdin` with the reviewed Fuel mark and the receiving session. Review the exact line and destination before `vapor field selection confirm --stdin`. Use `status` to check an uncertain result or `cancel` to withdraw a pending request. Never retry an uncertain disclosure.
+
 ## Turn things off
 
 - `vapor claude --no-primer` (or `codex`, `agy`), or `VAPOR_PRIMER=0`, starts a session without the short Vapor note. A resumed Claude Code conversation keeps the system prompt it started with, so the note stays in a conversation that began with it.

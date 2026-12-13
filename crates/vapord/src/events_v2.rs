@@ -971,6 +971,7 @@ async fn meta(
     if matches!(rule, HostRule::Socket | HostRule::Loopback(_)) {
         for name in [
             vapor_proto::selection_effects::FEATURE,
+            vapor_proto::selection_effects::FUEL_FEATURE,
             vapor_proto::session_approval::FEATURE,
             vapor_proto::dispatch::DISPATCH_RECEIPTS_FEATURE,
             vapor_proto::dispatch::PROVIDER_RECEIPTS_FEATURE,
