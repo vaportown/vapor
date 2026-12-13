@@ -60,7 +60,7 @@
     "review.minimum": {
       "kind": "document",
       "path": "AGENTS.md",
-      "before": "cumulus) 0.7 or later",
+      "before": "cumulus) 0.10 or later",
       "after": "cumulus) 0.5 or later",
       "expect": ["review.passages"]
     },
@@ -140,6 +140,27 @@
       "before": "include edited passages and reviews that have come due",
       "after": "include only source edits",
       "expect": ["review.passages"]
+    },
+    "review.probe": {
+      "kind": "document",
+      "path": "AGENTS.md",
+      "before": "--after 'can’t read the withdrawal list for a beta release' --json",
+      "after": "--after 'can’t read the withdrawal list for a beta release' --summary",
+      "expect": ["review.passages"]
+    },
+    "review.warning": {
+      "kind": "document",
+      "path": "README.md",
+      "before": "can’t read the withdrawal list",
+      "after": "can’t read the withdrawal list for a beta release",
+      "expect": ["update.rollback"]
+    },
+    "review.warning-source": {
+      "path": "README.md",
+      "before": "can’t read the withdrawal list",
+      "after": "can’t read the withdrawal list for a beta release",
+      "expect": [],
+      "expectBroken": []
     },
     "review.example": {
       "kind": "document",
