@@ -4,6 +4,8 @@
 //! Shared daemon state, atomic JSON persistence, lease reaper, and reset-hook dispatch.
 
 pub(crate) mod archive;
+#[cfg(test)]
+mod codex_reset_tests;
 mod health;
 
 use std::borrow::Cow;
@@ -585,6 +587,14 @@ fn base_title(task: &TaskRecord) -> String {
 /// retrying it without appending a log row or changing the accepted decision.
 #[derive(Debug)]
 pub(crate) struct ApprovalReplay;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MeterUpdate {
+    Enrollment,
+    Readiness,
+    Probe,
+    Reset,
+}
 
 struct DaemonStateInner {
     plugins: Arc<PluginRegistry>,
@@ -4214,8 +4224,8 @@ impl DaemonState {
 
     /// Inserts or updates an account, persists state, and broadcasts `PoolEvent::AccountUpdated`.
     ///
-    /// If `earned_reset_available` is true on the account's usage snapshot, also triggers
-    /// `trigger_reset_hook` (broadcasting `PoolEvent::ResetEligible` and spawning the hook if set).
+    /// A current enrollment with a reset offer also emits `PoolEvent::ResetEligible`
+    /// and starts the configured reset hook.
     pub async fn upsert_account(&self, mut account: AccountRecord) -> io::Result<AccountRecord> {
         // Full account edits may contain a stale view; only the scoped facet endpoint owns
         // general facets, while daemon-validated exclusive-slot metadata stays on the record.
@@ -4225,7 +4235,7 @@ impl DaemonState {
             meta.apply_to_record(&mut account);
         }
         let account_id = account.id.clone();
-        let mut stored = {
+        let (mut stored, revision) = {
             let mut ledger = self.inner.ledger.write().await;
             // Preserve previously stored exclusive-slot metadata if the edit omitted it.
             if vapor_proto::ExclusiveSlotMeta::from_record(&account).is_none()
@@ -4235,24 +4245,23 @@ impl DaemonState {
                 meta.apply_to_record(&mut account);
             }
             ledger.upsert_account(account);
-            ledger
+            let stored = ledger
                 .get_account(&account_id)
                 .cloned()
-                .expect("account was just upserted")
+                .expect("account was just upserted");
+            let revision = ledger
+                .account_revision(&account_id)
+                .expect("enrolled harness");
+            (stored, revision)
         };
 
         self.persist().await?;
         self.populate_account_facets(&mut stored).await;
-        self.emit_event(PoolEvent::AccountUpdated(stored.clone()));
+        self.publish_meter(&stored, revision, MeterUpdate::Enrollment, |event| {
+            self.emit_event(event)
+        })
+        .await;
         self.mission_accounts_changed();
-
-        if stored
-            .usage
-            .as_ref()
-            .is_some_and(|u| u.earned_reset_available)
-        {
-            self.trigger_reset_hook(stored.id.clone(), stored.provider, None);
-        }
 
         Ok(stored)
     }
@@ -4605,8 +4614,12 @@ impl DaemonState {
     }
 
     /// Records an automatic attempt unless one is already inside the cooldown.
-    pub(crate) async fn begin_auto_claim(&self, id: &AccountId, now: u64) -> bool {
+    pub(crate) async fn begin_auto_claim(&self, id: &AccountId, revision: u64, now: u64) -> bool {
         let mut claims = self.inner.runtime.auto_claims.lock().await;
+        let ledger = self.inner.ledger.read().await;
+        if ledger.account_revision(id) != Some(revision) {
+            return false;
+        }
         let cooldown = vapor_providers::codex_rpc::AUTO_CLAIM_COOLDOWN_SECS;
         if claims
             .get(id)
@@ -4692,6 +4705,72 @@ impl DaemonState {
             Joined::Finished => Ok(true),
             Joined::StillRunning => Ok(false),
             Joined::Failed(why) => Err(io::Error::other(why)),
+        }
+    }
+
+    async fn meter_current(
+        &self,
+        id: &AccountId,
+        revision: u64,
+        usage: &vapor_proto::UsageSnapshot,
+    ) -> bool {
+        let ledger = self.inner.ledger.read().await;
+        ledger.account_revision(id) == Some(revision)
+            && ledger.get_account(id).and_then(|row| row.usage.as_ref()) == Some(usage)
+    }
+
+    // spec[impl harness.identity.not-fungible]
+    // Persistence and Trail can yield after the meter is stored. Recheck after
+    // each callback and release the ledger before calling any subscriber.
+    async fn publish_meter(
+        &self,
+        captured: &AccountRecord,
+        revision: u64,
+        source: MeterUpdate,
+        mut emit: impl FnMut(PoolEvent),
+    ) {
+        let stored = {
+            let ledger = self.inner.ledger.read().await;
+            if ledger.account_revision(&captured.id) != Some(revision) {
+                return;
+            }
+            let row = ledger.get_account(&captured.id).expect("enrolled harness");
+            // A reset replaces the captured meter. A probe offers its own sample only.
+            if source != MeterUpdate::Reset && row.usage != captured.usage {
+                return;
+            }
+            let mut row = row.clone();
+            if source == MeterUpdate::Enrollment {
+                // Scoped facets come from the store after persistence. Keep current lease counts.
+                row.facets.clone_from(&captured.facets);
+            }
+            row
+        };
+        emit(PoolEvent::AccountUpdated(stored.clone()));
+        if source == MeterUpdate::Readiness {
+            return;
+        }
+        let Some(usage) = stored.usage else { return };
+        if source != MeterUpdate::Enrollment {
+            if !self.meter_current(&stored.id, revision, &usage).await {
+                return;
+            }
+            emit(PoolEvent::UsageObserved {
+                account_id: stored.id.clone(),
+                provider: stored.provider,
+                usage: usage.clone(),
+            });
+        }
+        if matches!(source, MeterUpdate::Probe | MeterUpdate::Enrollment)
+            && usage.earned_reset_available
+            && self.meter_current(&stored.id, revision, &usage).await
+        {
+            emit(PoolEvent::ResetEligible {
+                account_id: stored.id.clone(),
+                provider: stored.provider,
+                claim_url: None,
+            });
+            self.spawn_reset_hook(stored.id, stored.provider, None, Some((revision, usage)));
         }
     }
 
@@ -4806,9 +4885,6 @@ impl DaemonState {
                         .then(|| ledger.observe_account_readiness(&account.id, account.readiness))
                         .flatten();
                     let fresh = account.usage.is_some();
-                    if native {
-                        native_codex.push(account.id.clone());
-                    }
                     if let Some(usage) = account.usage {
                         updated = ledger.update_account_usage(&account.id, usage);
                     } else if clear {
@@ -4816,6 +4892,9 @@ impl DaemonState {
                     }
                     if let Some(row) = updated {
                         let version = ledger.account_revision(&row.id).expect("enrolled account");
+                        if native {
+                            native_codex.push((row.id.clone(), version));
+                        }
                         stored.push((row, identity, fresh, version));
                     }
                 }
@@ -4831,24 +4910,13 @@ impl DaemonState {
                 {
                     bindings.insert(stored.id.clone(), binding);
                 }
-                self.emit_event(PoolEvent::AccountUpdated(stored.clone()));
-                if !fresh {
-                    continue;
-                }
-                if let Some(usage) = stored.usage.clone() {
-                    self.emit_event(PoolEvent::UsageObserved {
-                        account_id: stored.id.clone(),
-                        provider: stored.provider,
-                        usage,
-                    });
-                }
-                if stored
-                    .usage
-                    .as_ref()
-                    .is_some_and(|u| u.earned_reset_available)
-                {
-                    self.trigger_reset_hook(stored.id.clone(), stored.provider, None);
-                }
+                let source = if fresh {
+                    MeterUpdate::Probe
+                } else {
+                    MeterUpdate::Readiness
+                };
+                self.publish_meter(&stored, revision, source, |event| self.emit_event(event))
+                    .await;
             }
             self.maybe_auto_switch_exclusive_slot(now).await;
         }
@@ -4995,28 +5063,46 @@ impl DaemonState {
         crate::trail::advise(&accounts, &bindings, self.host_id(), kind, now, fuel, model).await
     }
 
+    // spec[impl harness.identity.not-fungible]
+    async fn codex_claim_current(
+        &self,
+        id: &AccountId,
+        revision: u64,
+        requester: vapor_providers::codex_rpc::ClaimRequester,
+    ) -> bool {
+        let hostname = local_hostname();
+        let ledger = self.inner.ledger.read().await;
+        ledger.account_revision(id) == Some(revision)
+            && ledger.get_account(id).is_some_and(|row| {
+                row.provider == ProviderKind::Codex
+                    && vapor_providers::host_identity::local_enrollment(
+                        row,
+                        Some(self.host_id()),
+                        &hostname,
+                    )
+                    && (requester == vapor_providers::codex_rpc::ClaimRequester::Person
+                        || !vapor_core::ranking::operator_hold(&row.readiness))
+            })
+    }
+
     /// The native Codex claim, journaled beside the pool state. It starts no follow-up
     /// probe, so the probe pass can call it.
     pub(crate) async fn claim_codex_reset(
         &self,
         account: AccountRecord,
+        revision: u64,
         codex_bin: &str,
         requester: vapor_providers::codex_rpc::ClaimRequester,
     ) -> io::Result<ClaimResetResponse> {
-        if requester == vapor_providers::codex_rpc::ClaimRequester::Unattended
-            && self
-                .inner
-                .ledger
-                .read()
-                .await
-                .get_account(&account.id)
-                .is_none_or(|row| vapor_core::ranking::operator_hold(&row.readiness))
+        if !self
+            .codex_claim_current(&account.id, revision, requester)
+            .await
         {
             return Ok(ClaimResetResponse {
                 account_id: account.id,
                 provider: account.provider,
                 status: ClaimResetStatus::Unavailable,
-                reason: Some("The harness is held or has been removed".into()),
+                reason: Some("Check that the harness belongs to this host and is available, then refresh usage.".into()),
                 reason_code: None,
                 claim_url: None,
                 source: "pool".into(),
@@ -5073,40 +5159,64 @@ impl DaemonState {
         .await
         .map_err(io::Error::other)?;
 
+        self.finish_codex_reset(account, revision, outcome).await
+    }
+
+    async fn finish_codex_reset(
+        &self,
+        account: AccountRecord,
+        revision: u64,
+        outcome: Result<vapor_providers::codex_rpc::CodexClaimOutcome, String>,
+    ) -> io::Result<ClaimResetResponse> {
         match outcome {
             Ok(claim) => {
                 if claim.status == ClaimResetStatus::Restored {
-                    let stored = {
+                    // The provider has confirmed the original reset. Keep its journal entry,
+                    // but never let a replacement harness use that confirmation.
+                    let reason = "Codex confirmed the reset, but the harness changed. \
+                                  Refresh usage without claiming another reset.";
+                    let changed = || ClaimResetResponse {
+                        account_id: account.id.clone(),
+                        provider: account.provider,
+                        status: ClaimResetStatus::Unavailable,
+                        reason: Some(reason.into()),
+                        reason_code: None,
+                        claim_url: None,
+                        source: "native:codex".into(),
+                    };
+                    let committed = {
                         let mut ledger = self.inner.ledger.write().await;
+                        if ledger.account_revision(&account.id) != Some(revision) {
+                            return Ok(changed());
+                        }
                         let mut updated = ledger
                             .get_account(&account.id)
                             .cloned()
-                            .unwrap_or_else(|| account.clone());
+                            .expect("enrolled harness");
                         if let Some(usage) = claim.updated_usage {
                             updated.usage = Some(usage);
                         }
-                        // A timed hold, or a hold placed while the claim ran,
-                        // stays in force.
-                        let new_hold = vapor_core::ranking::operator_hold(&updated.readiness)
-                            && updated.readiness != account.readiness;
-                        if !new_hold && !vapor_core::ranking::timed_hold(&updated.readiness) {
+                        // Even a repeated hold advances the revision. Keep a timed hold
+                        // already present when the person requested the reset.
+                        if !vapor_core::ranking::timed_hold(&updated.readiness) {
                             updated.readiness = AccountReadiness::Ready;
                         }
                         ledger.upsert_account(updated);
+                        ledger.confirm_account_quota_reset(&account.id);
                         ledger
-                            .confirm_account_quota_reset(&account.id)
-                            .or_else(|| ledger.get_account(&account.id).cloned())
-                            .expect("account was just upserted")
+                            .account_revision(&account.id)
+                            .expect("enrolled harness")
                     };
 
                     self.persist().await?;
-                    self.emit_event(PoolEvent::AccountUpdated(stored.clone()));
-                    if let Some(usage) = stored.usage.clone() {
-                        self.emit_event(PoolEvent::UsageObserved {
-                            account_id: stored.id.clone(),
-                            provider: stored.provider,
-                            usage,
-                        });
+                    self.publish_meter(&account, committed, MeterUpdate::Reset, |event| {
+                        self.emit_event(event);
+                    })
+                    .await;
+                    if self.inner.ledger.read().await.account_revision(&account.id)
+                        != Some(committed)
+                    {
+                        return Ok(changed());
                     }
                 }
 
@@ -5147,7 +5257,7 @@ impl DaemonState {
             )
         };
 
-        let Some(account) = account else {
+        let (Some(account), Some(revision)) = (account, revision) else {
             let inferred_provider = if account_id.0.starts_with("codex:") {
                 ProviderKind::Codex
             } else if account_id.0.starts_with("antigravity:") {
@@ -5168,7 +5278,9 @@ impl DaemonState {
 
         if account.provider == ProviderKind::Codex {
             let bin = crate::probe::resolve_codex_bin();
-            return self.claim_codex_reset(account, &bin, requester).await;
+            return self
+                .claim_codex_reset(account, revision, &bin, requester)
+                .await;
         }
 
         let capability = format!("claim_reset:{}", account.provider.as_str());
@@ -5284,7 +5396,7 @@ impl DaemonState {
                     source: "native:claude-browser".into(),
                 });
             };
-            if self.inner.ledger.read().await.account_revision(account_id) != revision {
+            if self.inner.ledger.read().await.account_revision(account_id) != Some(revision) {
                 return Err(io::Error::new(
                     io::ErrorKind::WouldBlock,
                     "Account changed during reset verification",
@@ -5766,6 +5878,16 @@ impl DaemonState {
             claim_url: claim_url.clone(),
         });
 
+        self.spawn_reset_hook(account_id, provider, claim_url, None);
+    }
+
+    fn spawn_reset_hook(
+        &self,
+        account_id: AccountId,
+        provider: ProviderKind,
+        claim_url: Option<String>,
+        observed: Option<(u64, vapor_proto::UsageSnapshot)>,
+    ) {
         let Some(cmd) = self.inner.reset_hook.clone() else {
             return;
         };
@@ -5774,7 +5896,14 @@ impl DaemonState {
             return;
         }
 
+        let state = self.clone();
         spawn_background(async move {
+            if let Some((revision, usage)) = observed
+                && !state.meter_current(&account_id, revision, &usage).await
+            {
+                return;
+            }
+            drop(state);
             #[cfg(unix)]
             let mut command = {
                 let mut c = tokio::process::Command::new("sh");
