@@ -4,7 +4,7 @@
 
 # Build the phone-facing API and generate Kotlin from the target library's metadata.
 set -euo pipefail
-: "${RUNNER_TEMP:?}" "${ANDROID_HOME:?}" "${VAPOR_UNIFFI_BINDGEN:?}"
+: "${RUNNER_TEMP:?}" "${ANDROID_HOME:?}"
 target=${1:-aarch64-linux-android}
 ndk=27.2.12479018
 "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$ndk"
@@ -18,7 +18,16 @@ env_target=${target//-/_}
 export "CC_$env_target=$bin/${target}28-clang"
 export "AR_$env_target=$bin/llvm-ar"
 export "CARGO_TARGET_${env_target^^}_LINKER=$bin/${target}28-clang"
-out=$(mktemp -d "$RUNNER_TEMP/vapor-android-surface.XXXXXXXX")
+if [[ -n "${2:-}" ]]; then
+  out=$2
+  mkdir "$out"
+else
+  out=$(mktemp -d "$RUNNER_TEMP/vapor-android-surface.XXXXXXXX")
+fi
+if [[ -z "${VAPOR_UNIFFI_BINDGEN:-}" ]]; then
+  cargo install --locked --version 0.33.0 --features cli --bin uniffi-bindgen --root "$out/uniffi" uniffi
+  VAPOR_UNIFFI_BINDGEN=$out/uniffi/bin/uniffi-bindgen
+fi
 args=(--locked --target "$target" -p vapor-app-core --no-default-features --features surface)
 cargo tree "${args[@]}" --edges normal --format '{p}' > "$out/dependencies"
 if grep -E '(rquickjs|wasmi|oxc_[a-z_]+) v[0-9]' "$out/dependencies"; then
@@ -26,7 +35,9 @@ if grep -E '(rquickjs|wasmi|oxc_[a-z_]+) v[0-9]' "$out/dependencies"; then
   exit 1
 fi
 # UniFFI 0.33 reads the ELF symbol table. Keep it until the bindings have been generated.
-CARGO_PROFILE_RELEASE_STRIP=none cargo rustc "${args[@]}" --release --lib --crate-type cdylib
+# NDK r27 needs both flags for phones with 16 KiB pages, including the RELRO boundary.
+CARGO_PROFILE_RELEASE_STRIP=none cargo rustc "${args[@]}" --release --lib --crate-type cdylib -- \
+  -C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,-z,common-page-size=16384
 library="${CARGO_TARGET_DIR:-target}/$target/release/libvapor_app_core.so"
 "$bin/llvm-readelf" --file-header "$library" > "$out/header"
 grep "Machine:.*$machine" "$out/header"
@@ -57,5 +68,6 @@ grep -F 'uniffi_vapor_app_core_fn_method_surfacereplica_forum' "$out/exports"
 grep -F 'uniffi_vapor_app_core_fn_func_native_apps' "$out/exports"
 wc -c "$out/libvapor_app_core.so" "$out/consumer.jar"
 if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
-  printf 'kotlin=%s\nlibrary=%s\n' "$out/kotlin" "$out/libvapor_app_core.so" >> "$GITHUB_OUTPUT"
+  printf 'kotlin=%s\nlibrary=%s\ndirectory=%s\nbindgen=%s\n' \
+    "$out/kotlin" "$out/libvapor_app_core.so" "$out" "$VAPOR_UNIFFI_BINDGEN" >> "$GITHUB_OUTPUT"
 fi

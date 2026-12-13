@@ -5,18 +5,30 @@ plugins {
     id 'org.jetbrains.kotlin.android' version '2.2.20'
 }
 android {
-    namespace 'town.vapor.qa.surface'
+    namespace 'town.vapor.apps'
     compileSdk 36
     defaultConfig {
-        applicationId 'town.vapor.qa.surface'
         minSdk 28
         targetSdk 35
-        ndk { abiFilters 'x86_64' }
+        ndk { abiFilters providers.gradleProperty('abi').get() }
+    }
+    flavorDimensions += 'edition'
+    productFlavors {
+        preview {
+            dimension 'edition'
+            applicationId 'town.vapor.apps.preview'
+        }
+        fixture {
+            dimension 'edition'
+            applicationId 'town.vapor.qa.surface'
+        }
     }
     sourceSets.main {
+        java.srcDir 'town'
         java.srcDir providers.gradleProperty('bindings').get()
         jniLibs.srcDir providers.gradleProperty('nativeLibs').get()
     }
+    sourceSets.fixture.setRoot '../tests/android-surface/src/main'
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_17
         targetCompatibility JavaVersion.VERSION_17

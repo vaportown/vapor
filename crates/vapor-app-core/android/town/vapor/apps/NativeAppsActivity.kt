@@ -5,10 +5,18 @@ package town.vapor.apps
 import android.app.Activity
 import android.content.ActivityNotFoundException
 import android.content.Intent
+import android.content.res.ColorStateList
 import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.RippleDrawable
 import android.os.Build
 import android.os.Bundle
 import android.text.InputType
+import android.text.SpannableString
+import android.text.Spanned
+import android.text.style.ForegroundColorSpan
+import android.text.style.RelativeSizeSpan
+import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowInsets
@@ -23,9 +31,18 @@ import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import java.util.concurrent.Executors
+import kotlin.math.roundToInt
 import org.json.JSONArray
 import org.json.JSONObject
 import uniffi.vapor_app_core.SurfaceException
+
+// Match the name in the reviewed design, including a proposal's selected edits.
+internal fun appFilename(name: String, version: Long, proposal: Boolean): String {
+    val words = name.replace(Regex("[^\\p{L}\\p{M}\\p{N}]+"), "-").trim('-')
+    val stem = words.takeIf { it.isNotEmpty() && it.toByteArray().size <= 140 } ?: "App"
+    val kind = if (proposal) "vapor-proposal" else "vapor-app"
+    return "$stem-v$version.$kind.json"
+}
 
 /** Embed as a non-exported activity. No login, network, or device storage permission. */
 class NativeAppsActivity : Activity() {
@@ -33,6 +50,7 @@ class NativeAppsActivity : Activity() {
     private val library by lazy { AppLibrary(noBackupFilesDir) }
     private var snapshot = JSONObject()
     private lateinit var page: LinearLayout
+    private lateinit var retry: Button
     private var busy = false
     private var back: (() -> Unit)? = null
     private var outgoing: String? = null
@@ -84,6 +102,7 @@ class NativeAppsActivity : Activity() {
                             is SurfaceException.Unavailable -> error.detail
                             else -> "Could not read or save the app. Try another file."
                         }
+                        retry.visibility = View.VISIBLE
                         notifyUser(message)
                     }
                     val resultAction = pickerResult
@@ -104,24 +123,25 @@ class NativeAppsActivity : Activity() {
 
     private fun reload() {
         screen("Apps", null)
-        button("Reload", ::reload)
         update(command("list"), ::home)
     }
 
     private fun home() {
         screen("Apps", null)
-        button("New app") {
+        text("Saved on this device.")
+        val actions = actionPair()
+        button("New app", Style.Primary, actions) {
             screen("New app", ::home)
             val name = input("App name")
-            button("Create app") { update(command("create").put("name", name.text.toString().trim())) }
+            button("Create app", Style.Primary) {
+                update(command("create").put("name", name.text.toString().trim()))
+            }
             name.requestFocus()
         }
-        button("Open app") { chooseFile() }
+        button("Open app", parent = actions) { chooseFile() }
         snapshot.rows("apps").forEach { app ->
-            button(app.getJSONObject("view").getString("name")) { showApp(app) }
+            entry(app.getJSONObject("view").getString("name")) { showApp(app) }
         }
-        text("Saved on this device.")
-        button("Reload", ::reload)
     }
 
     private fun showFocus() {
@@ -133,16 +153,17 @@ class NativeAppsActivity : Activity() {
         val view = app.getJSONObject("view")
         val id = app.getString("id")
         screen(view.getString("name"), ::home)
-        button("Add " + view.getString("itemLabel").replaceFirstChar { it.lowercaseChar() }) {
+        button("Add " + view.getString("itemLabel").replaceFirstChar { it.lowercaseChar() }, Style.Primary) {
             editItem(app, null)
         }
-        button("Share") { share(id, null) }
-        button("Edit app") { editApp(app) }
+        val actions = actionPair()
+        button("Share", parent = actions) { share(id, null) }
+        button("Edit app", parent = actions) { editApp(app) }
         if (!app.getBoolean("mine") && app.edits().isNotEmpty()) {
             button("Suggest edits") {
                 screen("Suggest edits", { showApp(app) })
                 val selected = choices(app.edits(), view, emptyList())
-                button("Review") { share(id, selected()) }
+                button("Review", Style.Primary) { share(id, selected()) }
             }
         }
         val fields = view.names("fields")
@@ -169,7 +190,16 @@ class NativeAppsActivity : Activity() {
                     }
                 }
                 val separator = if (order == "cards") "\n" else " · "
-                button(label.joinToString(separator)) { editItem(app, row) }
+                val item = SpannableString(label.joinToString(separator))
+                if (row.getBoolean("favorite")) {
+                    item.setSpan(ForegroundColorSpan(getColor(R.color.accent)), 0, 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                }
+                if (label.size > 1) {
+                    val start = label.first().length
+                    item.setSpan(ForegroundColorSpan(getColor(R.color.muted)), start, item.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    item.setSpan(RelativeSizeSpan(0.9f), start, item.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                }
+                entry(item, card = order == "cards") { editItem(app, row) }
             }
         }
     }
@@ -185,7 +215,7 @@ class NativeAppsActivity : Activity() {
             val hint = if (key == "date") "Date (YYYY-MM-DD)" else describe(key)
             input(hint, values.optString(key), key == "note")
         }
-        button("Save") {
+        button("Save", Style.Primary) {
             inputs.forEach { (key, box) -> values.put(key, box.text.toString().trim()) }
             update(command("save_item", id).put("id", item?.getString("id")).put("values", values))
         }
@@ -194,7 +224,7 @@ class NativeAppsActivity : Activity() {
             button(if (favorite) "Remove favorite" else "Favorite") {
                 update(command("favorite", id).put("id", item.getString("id")).put("favorite", !favorite))
             }
-            button("Delete item") {
+            button("Delete item", Style.Delete) {
                 confirm("Delete this item?", { editItem(app, item) }) {
                     update(command("delete_item", id).put("id", item.getString("id")))
                 }
@@ -215,8 +245,10 @@ class NativeAppsActivity : Activity() {
             options.addView(RadioButton(this).apply {
                 this.id = View.generateViewId()
                 text = layout(value)
+                minHeight = dp(48)
+                textSize = 16f
                 isChecked = value == view.getString("layout")
-            })
+            }, ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         }
         page.addView(options)
         text("Show", bold = true)
@@ -228,12 +260,12 @@ class NativeAppsActivity : Activity() {
             .put("itemLabel", item.text.toString().trim())
             .put("fields", JSONArray(controls.filterValues { it.isChecked }.keys.toList()))
             .put("layout", layouts[options.indexOfChild(options.findViewById<RadioButton>(options.checkedRadioButtonId))])
-        button("Save") { update(command("edit", id).put("source", design().toString())) }
+        button("Save", Style.Primary) { update(command("edit", id).put("source", design().toString())) }
         button("Edit source") {
             screen("Edit source", { editApp(app) })
             val source = input("Design", design().toString(2), true)
             source.typeface = Typeface.MONOSPACE
-            button("Save") { update(command("edit", id).put("source", source.text.toString())) }
+            button("Save", Style.Primary) { update(command("edit", id).put("source", source.text.toString())) }
         }
         val history = app.rows("history")
         if (history.isNotEmpty()) button("History") {
@@ -243,7 +275,7 @@ class NativeAppsActivity : Activity() {
                 button("Restore design") { update(command("restore", id).put("index", index)) }
             }
         }
-        button("Delete app") {
+        button("Delete app", Style.Delete) {
             confirm("Delete this app and its items from this device?", { editApp(app) }) {
                 update(command("delete_app", id), ::home)
             }
@@ -252,8 +284,8 @@ class NativeAppsActivity : Activity() {
 
     private fun confirm(title: String, cancel: () -> Unit, remove: () -> Unit) {
         screen(title, cancel)
-        button("Cancel", cancel)
-        button("Delete", remove)
+        button("Cancel", action = cancel)
+        button("Delete", Style.Delete, action = remove)
     }
 
     private fun share(id: String, selection: List<String>?) {
@@ -297,13 +329,13 @@ class NativeAppsActivity : Activity() {
         val changes = info.names("changes")
         val chosen = if (kind == "proposal") choices(changes, view, conflicts) else null
         if (chosen == null) changes.forEach { text(describe(it) + " · " + view.describeChange(it)) }
-        button(confirm) {
+        button(confirm, Style.Primary) {
             if (file != null) {
                 update(command("open").put("file", file).withSelection(chosen?.invoke()))
             } else {
                 update(command("share", info.getString("app")).withSelection(proposal)) {
                     outgoing = snapshot.getString("file")
-                    val name = view.getString("id") + if (proposal == null) ".vapor-app.json" else ".vapor-proposal.json"
+                    val name = appFilename(view.getString("name"), view.getLong("version"), kind == "suggest")
                     showFocus()
                     saveFile(name)
                 }
@@ -376,10 +408,10 @@ class NativeAppsActivity : Activity() {
 
     private fun screen(title: String, previous: (() -> Unit)?) {
         back = previous
-        val margin = (20 * resources.displayMetrics.density).toInt()
         page = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(margin, margin, margin, margin)
+            val margin = dp(maxOf(22, (resources.configuration.screenWidthDp - 580) / 2))
+            setPadding(margin, dp(if (previous == null) 30 else 8), margin, dp(32))
         }
         setContentView(ScrollView(this).apply {
             addView(page)
@@ -391,35 +423,122 @@ class NativeAppsActivity : Activity() {
                 }
             }
         })
-        if (previous != null) button("Back", previous)
-        text(title, bold = true, heading = true)
+        if (previous != null) {
+            button("Back", Style.Back, action = previous).apply {
+                setCompoundDrawablesRelativeWithIntrinsicBounds(R.drawable.back, 0, 0, 0)
+                compoundDrawablePadding = dp(4)
+            }
+        }
+        page.addView(TextView(this).apply {
+            text = title
+            textSize = 28f
+            setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
+            setTextColor(getColor(R.color.paper))
+            isAccessibilityHeading = true
+            if (previous == null) {
+                setCompoundDrawablesRelativeWithIntrinsicBounds(R.drawable.apps, 0, 0, 0)
+                compoundDrawablePadding = dp(12)
+            }
+            setPadding(0, dp(4), 0, dp(10))
+        })
+        retry = button("Reload", action = ::reload).apply { visibility = View.GONE }
     }
 
-    private fun text(content: String, bold: Boolean = false, heading: Boolean = false, code: Boolean = false) {
+    private fun dp(value: Int) = (value * resources.displayMetrics.density).roundToInt()
+
+    private fun text(content: String, bold: Boolean = false, code: Boolean = false) {
         page.addView(TextView(this).apply {
             text = content
-            textSize = if (heading) 26f else if (code) 13f else 16f
+            textSize = if (code) 14f else 16f
+            setTextColor(getColor(if (bold || code) R.color.paper else R.color.muted))
             if (bold) setTypeface(typeface, Typeface.BOLD)
             if (code) {
                 typeface = Typeface.MONOSPACE
                 setTextIsSelectable(true)
             }
-            isAccessibilityHeading = heading
-            setPadding(0, 12, 0, 12)
+            isAccessibilityHeading = bold
+            setLineSpacing(dp(3).toFloat(), 1f)
+            setPadding(0, dp(if (bold) 20 else 4), 0, dp(8))
         })
     }
 
-    private fun button(label: String, action: () -> Unit) {
-        page.addView(Button(this).apply {
-            text = label
-            isAllCaps = false
-            setOnClickListener { if (!busy) action() }
-        }, ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+    // Keep both short actions together when each one fits at the current text size.
+    private fun actionPair(): LinearLayout {
+        val config = resources.configuration
+        if (config.screenWidthDp < 320 * config.fontScale) return page
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            page.addView(this)
+        }
+    }
+
+    private enum class Style { Primary, Secondary, Back, Delete, Row, Card }
+
+    private fun entry(label: CharSequence, card: Boolean = false, action: () -> Unit) {
+        button(label, if (card) Style.Card else Style.Row, action = action).apply {
+            setCompoundDrawablesRelativeWithIntrinsicBounds(0, 0, R.drawable.next, 0)
+            compoundDrawablePadding = dp(14)
+        }
+        if (!card) page.addView(View(this).apply { setBackgroundColor(getColor(R.color.hairline)) },
+            ViewGroup.LayoutParams.MATCH_PARENT, dp(1))
+    }
+
+    private fun button(
+        label: CharSequence,
+        style: Style = Style.Secondary,
+        parent: LinearLayout = page,
+        action: () -> Unit
+    ) = Button(this).apply {
+        val leading = style == Style.Row || style == Style.Card || style == Style.Back
+        val fill = when (style) {
+            Style.Primary -> R.color.paper
+            Style.Secondary -> R.color.selection
+            Style.Card -> R.color.field
+            else -> R.color.panel
+        }
+        text = label
+        isAllCaps = false
+        setSingleLine(false)
+        ellipsize = null
+        textSize = if (style == Style.Back) 15f else 16f
+        setTextColor(getColor(when (style) {
+            Style.Primary -> R.color.panel
+            Style.Delete -> R.color.accent
+            else -> R.color.paper
+        }))
+        gravity = if (leading) Gravity.START or Gravity.CENTER_VERTICAL else Gravity.CENTER
+        val surface = GradientDrawable().apply {
+            cornerRadius = dp(10).toFloat()
+            setColor(getColor(fill))
+        }
+        val ripple = if (style == Style.Primary) 0x30000000 else 0x24ffffff
+        background = RippleDrawable(ColorStateList.valueOf(ripple), surface, null)
+        stateListAnimator = null
+        elevation = 0f
+        minHeight = dp(if (style == Style.Row || style == Style.Card) 60 else 48)
+        minWidth = dp(48)
+        val horizontal = dp(if (style == Style.Row || style == Style.Back) 0 else 16)
+        setPadding(horizontal, dp(12), horizontal, dp(12))
+        setOnClickListener { if (!busy) action() }
+        val width = when {
+            style == Style.Back -> ViewGroup.LayoutParams.WRAP_CONTENT
+            parent === page -> ViewGroup.LayoutParams.MATCH_PARENT
+            else -> 0
+        }
+        parent.addView(this, LinearLayout.LayoutParams(width, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            topMargin = dp(if (style == Style.Back) 0 else 10)
+            if (width == 0) {
+                weight = 1f
+                if (parent.childCount > 0) marginStart = dp(10)
+            }
+        })
     }
 
     private fun checkBox(label: String, checked: Boolean) =
         CheckBox(this).apply {
             text = label
+            textSize = 16f
+            minHeight = dp(48)
             isChecked = checked
             page.addView(this)
         }
@@ -428,11 +547,16 @@ class NativeAppsActivity : Activity() {
         EditText(this).apply {
             hint = label
             contentDescription = label
+            minHeight = dp(52)
+            textSize = 16f
+            setTextColor(getColor(R.color.paper))
+            setHintTextColor(getColor(R.color.muted))
             setText(value)
             if (multiline) {
                 inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
                 minLines = 3
             } else setSingleLine()
+            if (value.isNotEmpty()) this@NativeAppsActivity.text(label)
             page.addView(this)
         }
 

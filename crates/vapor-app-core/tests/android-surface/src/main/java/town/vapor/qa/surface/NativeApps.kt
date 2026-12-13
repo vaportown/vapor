@@ -18,12 +18,17 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import town.vapor.apps.AppLibrary
 import town.vapor.apps.NativeAppsActivity
+import town.vapor.apps.appFilename
 import town.vapor.apps.command
 import town.vapor.apps.rows
 import uniffi.vapor_app_core.SurfaceException
 
 // spec[verify app.native.local]
 internal fun Instrumentation.verifyApps() {
+    check(appFilename("Night trains", 2L, false) == "Night-trains-v2.vapor-app.json")
+    check(appFilename("../Café: Notes", 3L, true) == "Café-Notes-v3.vapor-proposal.json")
+    check(appFilename(".../", 4L, false) == "App-v4.vapor-app.json")
+    check(appFilename("日".repeat(47), 5L, false) == "App-v5.vapor-app.json")
     val context = targetContext
     val intent = Intent(context, NativeAppsActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
     val activity = startActivitySync(intent)

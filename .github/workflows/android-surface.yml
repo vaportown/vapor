@@ -14,6 +14,8 @@ on:
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'scripts/platforms/build-android-surface.sh'
+      - 'scripts/platforms/build-android-apps.sh'
+      - 'scripts/platforms/check-android-apps.py'
       - 'scripts/platforms/start-android-emulator.sh'
       - 'scripts/platforms/run-android-surface.sh'
       - '.github/workflows/android-surface.yml'
@@ -37,15 +39,12 @@ jobs:
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           targets: aarch64-linux-android, x86_64-linux-android
-      - name: Install binding generator and compile-time JNA
+      - name: Install compile-time JNA
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y libjna-java
-          cargo install --locked --version 0.33.0 --features cli --bin uniffi-bindgen --root "$RUNNER_TEMP/uniffi" uniffi
       - name: Link the Android library, generate its Kotlin bindings and compile the consumer
         id: bindings
-        env:
-          VAPOR_UNIFFI_BINDGEN: ${{ runner.temp }}/uniffi/bin/uniffi-bindgen
         run: bash scripts/platforms/build-android-surface.sh
       - name: Keep the checked Kotlin sources
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -57,12 +56,14 @@ jobs:
       - name: Link the emulator library and generate its own bindings
         id: emulator
         env:
-          VAPOR_UNIFFI_BINDGEN: ${{ runner.temp }}/uniffi/bin/uniffi-bindgen
+          VAPOR_UNIFFI_BINDGEN: ${{ steps.bindings.outputs.bindgen }}
         run: bash scripts/platforms/build-android-surface.sh x86_64-linux-android
-      - name: Build and run the app-private session and SQLite fixture
+      - name: Package the phone and emulator previews and the separate fixture
         env:
-          VAPOR_BINDINGS: ${{ steps.emulator.outputs.kotlin }}
-          VAPOR_LIBRARY: ${{ steps.emulator.outputs.library }}
+          PHONE: ${{ steps.bindings.outputs.directory }}
+          EMULATOR: ${{ steps.emulator.outputs.directory }}
+        run: bash scripts/platforms/build-android-apps.sh "$PHONE" "$EMULATOR"
+      - name: Launch Apps and run the app-private session and SQLite fixture
         run: |
           sudo setfacl -m "u:$(id -un):rw" /dev/kvm
           bash scripts/platforms/run-android-surface.sh
