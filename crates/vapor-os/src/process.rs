@@ -335,6 +335,40 @@ pub fn footprint_bytes(pid: u32) -> Option<u64> {
     }
 }
 
+/// A partial query can be retried. Once the tree or a writer changes during
+/// inspection, a fresh query cannot establish ownership for that observation.
+#[derive(Debug, PartialEq, Eq)]
+pub enum WriterScan {
+    Complete(Vec<std::path::PathBuf>),
+    Incomplete,
+    Changed,
+}
+
+impl WriterScan {
+    pub fn into_files(self) -> Option<Vec<std::path::PathBuf>> {
+        match self {
+            Self::Complete(files) => Some(files),
+            Self::Incomplete | Self::Changed => None,
+        }
+    }
+}
+
+/// Inspect a tree before the caller's retry deadline. macOS bounds the wait
+/// for native queries by that same deadline, including any time in the queue.
+pub fn tree_writer_scan(root_pid: u32, deadline: Instant) -> WriterScan {
+    if Instant::now() >= deadline {
+        return WriterScan::Incomplete;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos_writers::scan(root_pid, true, deadline)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        writable_paths(root_pid, true).map_or(WriterScan::Incomplete, WriterScan::Complete)
+    }
+}
+
 /// Files held open for writing by the process or its descendants. An incomplete
 /// query or a tree larger than 64 processes yields no ownership evidence.
 pub fn tree_writable_files(root_pid: u32) -> Option<Vec<std::path::PathBuf>> {
@@ -389,51 +423,12 @@ fn writable_paths(root_pid: u32, descendants: bool) -> Option<Vec<std::path::Pat
     }
     #[cfg(target_os = "macos")]
     {
-        use std::os::unix::ffi::OsStrExt;
-        let pids = if descendants {
-            macos_tree_pids(root_pid)?
-        } else {
-            vec![root_pid]
-        };
-        let joined = pids
-            .iter()
-            .map(u32::to_string)
-            .collect::<Vec<_>>()
-            .join(",");
-        let started = Instant::now();
-        let out = crate::command_output::capture(
-            Command::new("/usr/sbin/lsof").args(["-nP", "-w", "-b", "-a", "-p", &joined, "-F0fan"]),
-            8 * 1024 * 1024,
-            || started.elapsed() >= Duration::from_secs(2),
+        macos_writers::scan(
+            root_pid,
+            descendants,
+            Instant::now() + macos_writers::MAX_WAIT,
         )
-        .ok()?;
-        if !out.status.success() {
-            return None;
-        }
-        let mut pending = pids;
-        let mut write = false;
-        let mut result = Vec::new();
-        for field in out.stdout.split(|&b| b == 0) {
-            let field = field.strip_prefix(b"\n").unwrap_or(field);
-            match field.first() {
-                Some(b'p') => {
-                    let pid = std::str::from_utf8(&field[1..]).ok()?.parse::<u32>().ok()?;
-                    pending.retain(|&p| p != pid);
-                    write = false;
-                }
-                Some(b'f') => write = false,
-                Some(b'a') => write = matches!(&field[1..], b"w" | b"u"),
-                Some(b'n') if write => {
-                    let candidate =
-                        std::path::PathBuf::from(std::ffi::OsStr::from_bytes(&field[1..]));
-                    if candidate.is_absolute() {
-                        result.push(candidate);
-                    }
-                }
-                _ => {}
-            }
-        }
-        pending.is_empty().then_some(result)
+        .into_files()
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
@@ -443,8 +438,10 @@ fn writable_paths(root_pid: u32, descendants: bool) -> Option<Vec<std::path::Pat
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+const MAX_TREE_PIDS: usize = 64;
+
+#[cfg(target_os = "linux")]
 fn collect_descendants(root_pid: u32, pairs: &[(u32, u32)]) -> Option<Vec<u32>> {
-    const MAX_TREE_PIDS: usize = 64;
     let mut tree = vec![root_pid];
     let mut cursor = 0;
     while cursor < tree.len() {
@@ -500,32 +497,7 @@ fn linux_tree_pids(root_pid: u32) -> Option<Vec<u32>> {
 }
 
 #[cfg(target_os = "macos")]
-fn macos_tree_pids(root_pid: u32) -> Option<Vec<u32>> {
-    let started = Instant::now();
-    let out = crate::command_output::capture(
-        Command::new("/bin/ps").args(["-ax", "-o", "pid=,ppid="]),
-        4 * 1024 * 1024,
-        || started.elapsed() >= Duration::from_secs(2),
-    )
-    .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
-    let mut pairs = Vec::new();
-    for line in text.lines() {
-        let mut parts = line.split_whitespace();
-        let pid = parts.next()?.parse::<u32>().ok()?;
-        let ppid = parts.next()?.parse::<u32>().ok()?;
-        pairs.push((pid, ppid));
-    }
-    // A tree rooted at this process includes the ps helper itself. Keep
-    // descendants of exited parents, then omit only processes known to have
-    // exited. Asking lsof for even one dead pid can fail the entire query.
-    let mut tree = collect_descendants(root_pid, &pairs)?;
-    tree.retain(|&pid| pid == root_pid || is_alive(pid) != Some(false));
-    Some(tree)
-}
+mod macos_writers;
 
 /// The target this build runs on, as `arch-os-env` (for example
 /// `x86_64-linux-gnu`): what a measurement that depends on the compiled code, such as
@@ -1076,7 +1048,7 @@ mod tests {
         assert_eq!(watchdog.stop(), None);
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_partial_process_tree_is_never_a_unique_writer() {
         let children: Vec<_> = (2..=64).map(|pid| (pid, 1)).collect();
@@ -1086,6 +1058,51 @@ mod tests {
         hidden.push((65, 64));
         let overflow = collect_descendants(1, &hidden);
         assert!(overflow.is_none());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_writer_requires_live_writable_regular_files() {
+        use std::io::Read;
+        use std::process::Stdio;
+
+        let dir = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("vapor-os-modes-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("read"), b"").unwrap();
+        let mut child = Command::new("/bin/sh")
+            .env_clear()
+            .current_dir(&dir)
+            .args([
+                "-c",
+                "exec 3<read 4>>append 5<>both || exit 1; printf .; read line || :",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        child.stdout.as_mut().unwrap().read_exact(&mut [0]).unwrap();
+        let pid = child.id();
+        let held = writable_files(pid);
+        std::fs::hard_link(dir.join("append"), dir.join("alias")).unwrap();
+        let ambiguous = writable_files(pid);
+        let conflict = tree_writer_scan(pid, Instant::now() + Duration::from_secs(1));
+        std::fs::remove_file(dir.join("alias")).unwrap();
+        // A new file using an unlinked writer's name is not its file.
+        std::fs::remove_file(dir.join("append")).unwrap();
+        std::fs::write(dir.join("append"), b"").unwrap();
+        let replaced = writable_files(pid);
+        assert!(child.wait().unwrap().success());
+        let exited = writable_files(pid);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(ambiguous.is_none());
+        assert_eq!(conflict, WriterScan::Changed);
+        assert!(replaced.is_none());
+        assert!(exited.is_none());
+        assert_eq!(held, Some(vec![dir.join("append"), dir.join("both")]));
     }
 
     #[test]
