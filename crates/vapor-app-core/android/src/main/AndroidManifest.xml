@@ -2,8 +2,8 @@
 <!-- Copyright 2026 XTE Industries LLC
      SPDX-License-Identifier: FSL-1.1-MIT -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
-    <application android:allowBackup="false">
+    <application android:allowBackup="false" android:theme="@style/VaporApps">
         <activity android:name="town.vapor.apps.NativeAppsActivity"
-            android:exported="false" android:theme="@android:style/Theme.Material.Light.NoActionBar" />
+            android:exported="false" android:windowSoftInputMode="adjustResize" />
     </application>
 </manifest>
