@@ -80,7 +80,7 @@
   "terminal.replay": {
     "assessment": "supported",
     "date": "2026-12-13",
-    "evidence": "The vlint 0.9.0 walk used both terminal targets once for 17 journeys. The 110-column session list, 54-column detail, empty search, recovery, revised Mission brief, and Forum post in source and reading views matched their assertions. All 114 SVGs matched the RA_WALK_DIR run byte for byte.",
+    "evidence": "vlint 0.9.0 ran both terminal targets together across 17 journeys. The 110-column session list, 54-column detail, empty search, recovery, revised Mission brief, Forum source and reading views, and claim deadline pages passed. All 120 SVGs matched a separate RA_WALK_DIR run byte for byte.",
     "fingerprint": "55ce8594daa52a5d6eb4a3212187453a3a4ab508dde93021b47a2c2286f34d48"
   },
   "update.interval": {
