@@ -13,6 +13,8 @@ pub(crate) enum WidgetId {
     Sessions,
     MenuItem(usize),
     Tab(char),
+    AppKey(KeyCode),
+    AppRow(usize),
     Pages,
     Session(Option<vapor_proto::HostId>, String),
     DetailBody,
@@ -72,6 +74,16 @@ impl TuiState {
             return None;
         }
         let left = event.kind == MouseEventKind::Down(MouseButton::Left);
+        if let Some(page) = &mut self.apps {
+            let key = match (target, event.kind) {
+                (Some(WidgetId::AppKey(key)), _) if left => key,
+                (Some(WidgetId::AppRow(index)), _) if left => page.select(index)?,
+                (_, MouseEventKind::ScrollUp) => KeyCode::Up,
+                (_, MouseEventKind::ScrollDown) => KeyCode::Down,
+                _ => return None,
+            };
+            return self.handle_key(key);
+        }
         if self.editor != InputMode::Normal {
             if self.editor == InputMode::ContextMenu {
                 match (target, event.kind) {

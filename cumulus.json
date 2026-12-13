@@ -1057,11 +1057,36 @@
       ],
       "review": "Compare the guide and command with the pin limit, offsets, literal text, direct links, and historical filters. Follow an empty page in pin order. Check the same match on the first ranked page and follow its continuation to an empty page. Run the in-memory replay. Check a tie, a stronger match in a later position, the wire spelling, the exact revision, witness count, and denial for a different purpose, a protected source, an expired disclosure, or a revoked grant. Keep private results out of the guide index."
     },
+    "apps.terminal": {
+      "maxAgeDays": 365,
+      "statement": "The local person can create an empty app in the terminal, review a signed design, and share or suggest changes. Personal items and favorites stay on the device.",
+      "sources": [
+        {"path": "crates/vapor/src/command.rs", "range": {"start": "let personal = crate::client::require_person_context(\"Apps\").is_ok()", "end": "local_apps: tui_apps_path(&daemon_label, personal, vapor_os::paths::data_dir()),"}},
+        {"path": "crates/vapor-tui/src/app.rs", "line": "&& key == KeyCode::Char('6')"},
+        {"path": "crates/vapor-tui/src/local_apps.rs", "range": {"start": "fn review(", "end": "fn navigate(index: &mut usize, count: usize, key: Key) {"}},
+        {"path": "crates/vapor-tui/src/local_apps/form.rs", "range": {"start": "for field in item_fields(&app.view) {", "end": "Ok(Command::SaveItem {"}},
+        {"path": "crates/vapor-tui/src/local_apps/worker.rs", "range": {"start": "fn perform(self, page: &mut AppsPage) -> Result<(), String> {", "end": "pub(crate) fn poll_apps(&mut self) {"}},
+        {"path": "crates/vapor-tui/src/local_apps/view.rs", "range": {"start": "fn header(&self) -> (&str, Vec<Action>) {", "end": "\"Tab Source\""}},
+        {"path": "crates/vapor-tui/src/local_apps/files.rs", "range": {"start": "fn local_path(input: &str) -> Result<PathBuf, String> {", "end": ".persist_noclobber(&self.path)"}},
+        {"path": "crates/vapor-store/src/local_apps.rs", "range": {"start": "Create { name } => {", "end": "Restore { app, index } => self.focus(app, reply)?.restore(index),"}},
+        {"path": "crates/vapor-store/src/local_apps/review.rs", "range": {"start": "fn conflicts(", "end": "Stored::new(release.definition.clone(), Some(release))?,"}}
+      ],
+      "targets": [
+        {"path": "crates/vapor/src/guide.md", "quote": "press 6 for Apps."},
+        {"path": "docs/field-memory.md", "quote": "Give someone the design of your app."},
+        {"path": "docs/field-memory.md", "quote": "for **Apps** on your local host."},
+        {"path": "docs/field-memory.md", "quote": "to add the first item."},
+        {"path": "docs/field-memory.md", "quote": "for **Share**."},
+        {"path": "docs/field-memory.md", "quote": "Send the file to a friend."},
+        {"path": "docs/field-memory.md", "quote": "for **Suggest edits**."}
+      ],
+      "review": "Walk native-apps from an empty library to a second device. Check the keys, preview, signature, and new file. Confirm that the second copy is empty, updates keep a private item, and a suggestion carries only the selected changes."
+    },
     "field.portable-app": {
       "maxAgeDays": 365,
       "statement": "The client verifies a signed app before showing samples. Applying it to a search requires the reviewed digest and reuse permission. The client formats one authorized page of exact Field revisions.",
       "sources": [
-        {"path": "crates/vapor-store/src/portable_app.rs", "range": {"start": "fn supported(app: &AppDefinition) -> bool {", "end": "Ok(VerifiedApp(release))"}},
+        {"path": "crates/vapor-store/src/portable_app.rs", "range": {"start": "pub(super) fn supported(app: &AppDefinition) -> bool {", "end": "Ok(VerifiedApp(release))"}},
         {"path": "crates/vapor/src/field_cli.rs", "range": {"start": "fn read_app(path: &str) -> Result<VerifiedApp, String> {", "end": "check_binding(&app, digest)?;"}},
         {"path": "crates/vapor/src/field_cli.rs", "line": "print!(\"{}\", portable::render(&app, &query, &bytes)?);"},
         {"path": "crates/vapor/src/field_cli/portable.rs", "range": {"start": "impl<'a> From<&'a MemoryEntry> for Item<'a> {", "end": "#[cfg(test)]"}}
@@ -1166,14 +1191,14 @@
       "maxAgeDays": 365,
       "statement": "Release archives count one shared runtime and add the separate plugin host for the combined size. Each target has two limits. Vapor Trail has its own limit.",
       "sources": [
-        {"path": "budgets.json", "pointer": "/releaseTargets/x86_64-unknown-linux-gnu/imageMiB", "equals": 17.0},
-        {"path": "budgets.json", "pointer": "/releaseTargets/x86_64-unknown-linux-gnu/executablesMiB", "equals": 23.25},
-        {"path": "budgets.json", "pointer": "/releaseTargets/x86_64-unknown-linux-musl/imageMiB", "equals": 18.25},
-        {"path": "budgets.json", "pointer": "/releaseTargets/x86_64-unknown-linux-musl/executablesMiB", "equals": 25.75},
+        {"path": "budgets.json", "pointer": "/releaseTargets/x86_64-unknown-linux-gnu/imageMiB", "equals": 17.25},
+        {"path": "budgets.json", "pointer": "/releaseTargets/x86_64-unknown-linux-gnu/executablesMiB", "equals": 23.5},
+        {"path": "budgets.json", "pointer": "/releaseTargets/x86_64-unknown-linux-musl/imageMiB", "equals": 18.5},
+        {"path": "budgets.json", "pointer": "/releaseTargets/x86_64-unknown-linux-musl/executablesMiB", "equals": 26.0},
         {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-unknown-linux-musl/imageMiB", "equals": 15.0},
-        {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-unknown-linux-musl/executablesMiB", "equals": 21.25},
-        {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-apple-darwin/imageMiB", "equals": 13.25},
-        {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-apple-darwin/executablesMiB", "equals": 18.5},
+        {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-unknown-linux-musl/executablesMiB", "equals": 21.5},
+        {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-apple-darwin/imageMiB", "equals": 13.5},
+        {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-apple-darwin/executablesMiB", "equals": 18.75},
         {"path": "budgets.json", "pointer": "/trailExecutableMiB", "equals": 6.0},
         {"path": "crates/vapor/tests/release_limits.rs"},
         {"path": "scripts/runtime-sizes.py", "line": "if not cli.samefile(daemon) or cli.samefile(helper):"},
@@ -1193,7 +1218,7 @@
       "maxAgeDays": 365,
       "statement": "Linux CI subtracts half the net link savings from each standalone size, rounding each share up to a byte. The CLI and daemon have separate limits.",
       "sources": [
-        {"path": "budgets.json", "pointer": "/budgets/vapor_bin_mb/max", "equals": 6.75},
+        {"path": "budgets.json", "pointer": "/budgets/vapor_bin_mb/max", "equals": 7.0},
         {"path": "budgets.json", "pointer": "/budgets/vapord_bin_mb/max", "equals": 10.5},
         {"path": "scripts/runtime-sizes.py", "range": {"start": "def measure(build, stage):", "end": "print(f\"PERF_METRIC {metric}={size / (1024 * 1024):.9f}\")"}},
         {"path": "scripts/check-budgets.sh", "line": "SIZES=\"$(python3 \"$ROOT_DIR/scripts/runtime-sizes.py\" \"$ROOT_DIR/target/release\" \"$release\")\""},

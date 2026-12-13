@@ -174,6 +174,22 @@ Ranked pages return up to two records. Each request checks at most sixteen exact
 
 For a sample of many lookups, see [how to grade retrievals](field-retrieval-grades.md).
 
+## Share an app
+
+Give someone the design of your app. Your items and favorites stay on your device.
+
+```sh
+vapor tui
+```
+
+1. Press `6` for **Apps** on your local host. Press `n` for **New app**, type a name, and press Enter.
+2. Press `n` to add the first item. Enter a title and press Enter. To change the design, press `a` for **Edit app**.
+3. Press `s` for **Share**. Review the design and who can reuse it. Press Tab for the source. Press Enter and save to a new file, such as `reading-list.vapor-app.json`.
+
+Send the file to a friend. They press `6`, then `o` for **Open app**, enter the file path, and review the design. Pressing `a` for **Add app** gives them an empty copy. The file grants no access to either person’s machine or harnesses.
+
+Your friend can edit their copy and press `p` for **Suggest edits**. They choose which edits to send. Open their suggestion with `o` and choose which changes to keep. Press `s` in your app to share the next version. Your friend can accept the update and keep their items and personal edits. Press `h` to see previous designs.
+
 ## View selected revisions with an app
 
 Preview a signed app file with sample records. Find the publisher key and SHA-256 digest above the sample.
