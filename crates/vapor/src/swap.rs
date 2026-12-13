@@ -4570,11 +4570,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         host_out: &mut W,
         last_osc_status: &mut Option<ProgramStatus>,
     ) -> Result<(), String> {
-        if record.state == ApprovalState::Escalated
-            && let Some(cause) = approver.review_cause(&record.approval_id)
-        {
-            self.health.intervention(&record.approval_id, cause);
-        }
+        self.health.approval_context(&record, approver);
         // The daemon is told first: a host terminal that is gone must not keep the record
         // from it.
         self.emit_event(PoolEvent::ApprovalUpdated(record.clone()));
