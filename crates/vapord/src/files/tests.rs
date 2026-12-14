@@ -1848,17 +1848,21 @@ async fn service_open_fast_path_matches_journal_schema_and_preserves_tamper_chec
         probe.execute_batch(include_str!("journal.sql")).unwrap();
         let mut stmt = probe
             .prepare(
-                "SELECT name FROM sqlite_master
+                "SELECT type, name FROM sqlite_master
                  WHERE name='file_standalone_key' OR name LIKE 'local_%'
                  ORDER BY name",
             )
             .unwrap();
-        let actual: Vec<String> = stmt
-            .query_map([], |r| r.get(0))
+        let actual: Vec<(String, String)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
             .unwrap()
             .map(Result::unwrap)
             .collect();
-        assert_eq!(actual, service::REQUIRED_JOURNAL_OBJECTS);
+        let expected: Vec<(String, String)> = service::REQUIRED_JOURNAL_OBJECTS
+            .iter()
+            .map(|(t, n)| ((*t).into(), (*n).into()))
+            .collect();
+        assert_eq!(actual, expected);
     }
 
     let f = Fixture::new();

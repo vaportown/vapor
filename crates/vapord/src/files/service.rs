@@ -13,57 +13,62 @@ pub(super) struct Service {
     pub(super) delivery: vapor_os::object_dir::ObjectDir,
 }
 
-pub(super) const REQUIRED_JOURNAL_OBJECTS: &[&str] = &[
-    "file_standalone_key",
-    "local_file_acknowledged",
-    "local_file_audit",
-    "local_file_due_by_subject",
-    "local_file_grant",
-    "local_file_intent",
-    "local_file_paused",
-    "local_file_pending",
-    "local_file_quota_notice",
-    "local_file_removed",
-    "local_file_restored",
-    "local_file_resumed",
-    "local_file_trashed",
-    "local_file_version",
-    "local_version_file_holder_delete",
-    "local_version_file_holder_insert",
-    "local_version_file_holder_update",
-    "local_version_file_manifest_delete",
-    "local_version_file_manifest_insert",
-    "local_version_file_manifest_update",
-    "local_version_file_pin_delete",
-    "local_version_file_pin_insert",
-    "local_version_file_trash_update",
+pub(super) const REQUIRED_JOURNAL_OBJECTS: &[(&str, &str)] = &[
+    ("table", "file_standalone_key"),
+    ("trigger", "local_file_acknowledged"),
+    ("table", "local_file_audit"),
+    ("index", "local_file_due_by_subject"),
+    ("table", "local_file_grant"),
+    ("table", "local_file_intent"),
+    ("trigger", "local_file_paused"),
+    ("index", "local_file_pending"),
+    ("table", "local_file_quota_notice"),
+    ("trigger", "local_file_removed"),
+    ("trigger", "local_file_restored"),
+    ("trigger", "local_file_resumed"),
+    ("trigger", "local_file_trashed"),
+    ("table", "local_file_version"),
+    ("trigger", "local_version_file_holder_delete"),
+    ("trigger", "local_version_file_holder_insert"),
+    ("trigger", "local_version_file_holder_update"),
+    ("trigger", "local_version_file_manifest_delete"),
+    ("trigger", "local_version_file_manifest_insert"),
+    ("trigger", "local_version_file_manifest_update"),
+    ("trigger", "local_version_file_pin_delete"),
+    ("trigger", "local_version_file_pin_insert"),
+    ("trigger", "local_version_file_trash_update"),
 ];
 
-const JOURNAL_READY_SQL: &str = "SELECT COUNT(*) FROM sqlite_master WHERE name IN (
-    'file_standalone_key',
-    'local_file_acknowledged',
-    'local_file_audit',
-    'local_file_due_by_subject',
-    'local_file_grant',
-    'local_file_intent',
-    'local_file_paused',
-    'local_file_pending',
-    'local_file_quota_notice',
-    'local_file_removed',
-    'local_file_restored',
-    'local_file_resumed',
-    'local_file_trashed',
-    'local_file_version',
-    'local_version_file_holder_delete',
-    'local_version_file_holder_insert',
-    'local_version_file_holder_update',
-    'local_version_file_manifest_delete',
-    'local_version_file_manifest_insert',
-    'local_version_file_manifest_update',
-    'local_version_file_pin_delete',
-    'local_version_file_pin_insert',
-    'local_version_file_trash_update'
-)";
+const JOURNAL_READY_SQL: &str = "SELECT COUNT(*) FROM sqlite_master WHERE
+    (type = 'table' AND name IN (
+        'file_standalone_key',
+        'local_file_audit',
+        'local_file_grant',
+        'local_file_intent',
+        'local_file_quota_notice',
+        'local_file_version'
+    ))
+    OR (type = 'index' AND name IN (
+        'local_file_due_by_subject',
+        'local_file_pending'
+    ))
+    OR (type = 'trigger' AND name IN (
+        'local_file_acknowledged',
+        'local_file_paused',
+        'local_file_removed',
+        'local_file_restored',
+        'local_file_resumed',
+        'local_file_trashed',
+        'local_version_file_holder_delete',
+        'local_version_file_holder_insert',
+        'local_version_file_holder_update',
+        'local_version_file_manifest_delete',
+        'local_version_file_manifest_insert',
+        'local_version_file_manifest_update',
+        'local_version_file_pin_delete',
+        'local_version_file_pin_insert',
+        'local_version_file_trash_update'
+    ))";
 
 pub(super) fn sql(e: impl std::fmt::Display) -> io::Error {
     io::Error::other(e.to_string())
@@ -119,10 +124,11 @@ impl Service {
         let mut db = SqliteConn::open_file(&path)
             .map_err(sql)?
             .into_companion_connection();
-        let files = vapor_os::object_dir::ObjectDir::open(dir, "files")?;
-        if let Some(key) = try_open_ready(&db)? {
-            let library = Library::open(dir, &mut db, key)?;
-            let delivery = files.child("delivery".as_ref())?;
+        if let Some(files) = vapor_os::object_dir::ObjectDir::open_existing(dir, "files")?
+            && let Some(delivery) = files.child_existing("delivery".as_ref())?
+            && let Some(key) = try_open_ready(&db)?
+            && let Some(library) = Library::try_open_existing(dir, &db, key)?
+        {
             return Ok(Self {
                 db,
                 library,
@@ -130,6 +136,7 @@ impl Service {
                 delivery,
             });
         }
+        let files = vapor_os::object_dir::ObjectDir::open(dir, "files")?;
         let key = {
             let _lock = files.lock()?;
             let tx = db
@@ -177,14 +184,15 @@ impl Service {
             key
         };
         let library = Library::open(dir, &mut db, key)?;
+        let delivery = files.child("delivery".as_ref())?;
         {
+            let _lock = files.lock()?;
             let tx = db
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(sql)?;
             tx.execute_batch(include_str!("journal.sql")).map_err(sql)?;
             tx.commit().map_err(sql)?;
         }
-        let delivery = files.child("delivery".as_ref())?;
         Ok(Self {
             db,
             library,

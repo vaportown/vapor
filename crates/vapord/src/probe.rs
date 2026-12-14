@@ -1251,6 +1251,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    #[ignore = "after the timed run: starts a mock agy script (scripts/long-tests.sh)"]
     async fn a_global_agy_meter_cannot_be_copied_to_multiple_accounts() {
         let home = unique_temp_dir("ambiguous-agy");
         let script = home.join("agy");
@@ -1280,6 +1281,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    #[ignore = "after the timed run: starts a mock agy script (scripts/long-tests.sh)"]
     async fn probes_antigravity_via_agy_usage_json() {
         let home = unique_temp_dir("agy-probe");
         let script = home.join("fake-agy");
@@ -1771,6 +1773,7 @@ fi
 
     #[cfg(unix)]
     #[tokio::test]
+    #[ignore = "after the timed run: starts mock CLI and app-server scripts (scripts/long-tests.sh)"]
     async fn probes_native_claude_and_codex_with_json_fallback() {
         let home = unique_temp_dir("native-probe");
         let vapor_cfg = home.join(".config/vapor");

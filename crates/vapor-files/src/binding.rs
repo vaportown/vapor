@@ -11,45 +11,48 @@ use ring::{
 };
 use std::io::{self, Read, Write};
 use vapor_os::{
-    object_dir::read_only,
+    object_dir::{is_read_only, read_only},
     rusqlite::{Connection, OptionalExtension, TransactionBehavior},
 };
 
 pub(crate) struct Binding([u8; 64]);
 
-const REQUIRED_SCHEMA_OBJECTS: &[&str] = &[
-    "file_admission",
-    "file_admission_by_actor",
-    "file_by_holder",
-    "file_holder",
-    "file_library_binding",
-    "file_manifest",
-    "file_manifest_digest",
-    "file_manifest_listing",
-    "file_pause_member",
-    "file_pin",
-    "file_purge_pause",
-    "file_retention_rule",
-    "file_trash",
-    "file_trash_recent",
+const REQUIRED_SCHEMA_OBJECTS: &[(&str, &str)] = &[
+    ("table", "file_admission"),
+    ("index", "file_admission_by_actor"),
+    ("index", "file_by_holder"),
+    ("table", "file_holder"),
+    ("table", "file_library_binding"),
+    ("table", "file_manifest"),
+    ("index", "file_manifest_digest"),
+    ("index", "file_manifest_listing"),
+    ("table", "file_pause_member"),
+    ("table", "file_pin"),
+    ("table", "file_purge_pause"),
+    ("table", "file_retention_rule"),
+    ("table", "file_trash"),
+    ("index", "file_trash_recent"),
 ];
 
-const SCHEMA_READY_SQL: &str = "SELECT COUNT(*) FROM sqlite_master WHERE name IN (
-    'file_admission',
-    'file_admission_by_actor',
-    'file_by_holder',
-    'file_holder',
-    'file_library_binding',
-    'file_manifest',
-    'file_manifest_digest',
-    'file_manifest_listing',
-    'file_pause_member',
-    'file_pin',
-    'file_purge_pause',
-    'file_retention_rule',
-    'file_trash',
-    'file_trash_recent'
-)";
+const SCHEMA_READY_SQL: &str = "SELECT COUNT(*) FROM sqlite_master WHERE
+    (type = 'table' AND name IN (
+        'file_admission',
+        'file_holder',
+        'file_library_binding',
+        'file_manifest',
+        'file_pause_member',
+        'file_pin',
+        'file_purge_pause',
+        'file_retention_rule',
+        'file_trash'
+    ))
+    OR (type = 'index' AND name IN (
+        'file_admission_by_actor',
+        'file_by_holder',
+        'file_manifest_digest',
+        'file_manifest_listing',
+        'file_trash_recent'
+    ))";
 
 fn mismatch() -> io::Error {
     io::Error::new(
@@ -69,10 +72,26 @@ fn database_binding(db: &Connection) -> io::Result<Option<Vec<u8>>> {
     .optional()
     .map_err(sql)
 }
+fn read_existing_disk_binding(objects: &Objects) -> io::Result<Option<Vec<u8>>> {
+    match objects.files.read("library-id".as_ref()) {
+        Ok(file) => {
+            if !is_read_only(&file)? {
+                return Ok(None);
+            }
+            let mut buf = Vec::new();
+            file.take(65).read_to_end(&mut buf)?;
+            Ok(Some(buf))
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
+}
 fn read_disk_binding(objects: &Objects) -> io::Result<Option<Vec<u8>>> {
     match objects.files.read("library-id".as_ref()) {
         Ok(file) => {
-            read_only(&file)?;
+            if read_only(&file)? {
+                file.sync_all()?;
+            }
             let mut buf = Vec::new();
             file.take(65).read_to_end(&mut buf)?;
             Ok(Some(buf))
@@ -103,7 +122,7 @@ impl Binding {
             Err(mismatch())
         }
     }
-    fn try_open_existing(
+    pub(crate) fn try_open_existing(
         objects: &Objects,
         db: &Connection,
         key: &[u8; 32],
@@ -131,7 +150,7 @@ impl Binding {
             };
             before
         };
-        let Some(disk) = read_disk_binding(objects)? else {
+        let Some(disk) = read_existing_disk_binding(objects)? else {
             return Ok(None);
         };
         if before != disk {
@@ -214,18 +233,24 @@ mod tests {
         let bound = Binding::open(&objects, &mut db, &key).unwrap();
         bound.check(&db).unwrap();
 
-        let names: Vec<String> = {
+        let actual: Vec<(String, String)> = {
             let mut stmt = db
                 .prepare(
-                    "SELECT name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY name",
+                    "SELECT type, name FROM sqlite_master
+                     WHERE name NOT LIKE 'sqlite_%'
+                     ORDER BY name",
                 )
                 .unwrap();
-            stmt.query_map([], |r| r.get(0))
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
                 .unwrap()
                 .map(Result::unwrap)
                 .collect()
         };
-        assert_eq!(names, REQUIRED_SCHEMA_OBJECTS);
+        let expected: Vec<(String, String)> = REQUIRED_SCHEMA_OBJECTS
+            .iter()
+            .map(|(t, n)| ((*t).into(), (*n).into()))
+            .collect();
+        assert_eq!(actual, expected);
         let count: i64 = db.query_row(SCHEMA_READY_SQL, [], |r| r.get(0)).unwrap();
         assert_eq!(count, REQUIRED_SCHEMA_OBJECTS.len() as i64);
 

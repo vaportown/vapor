@@ -48,6 +48,27 @@ impl Objects {
             files,
         })
     }
+    pub fn open_existing(data_dir: &Path) -> io::Result<Option<Self>> {
+        let Some(files) = ObjectDir::open_existing(data_dir, "files")? else {
+            return Ok(None);
+        };
+        let Some(objects) = files.child_existing("objects".as_ref())? else {
+            return Ok(None);
+        };
+        let Some(incoming) = files.child_existing("incoming".as_ref())? else {
+            return Ok(None);
+        };
+        let Some(unknown) = files.child_existing("unknown".as_ref())? else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            root: data_dir.join("files/objects"),
+            objects,
+            incoming: Arc::new(incoming),
+            unknown,
+            files,
+        }))
+    }
     /// Stage a bounded byte stream. The database writer selects the final path and
     /// commits the manifest only after publish has made the complete object durable.
     pub fn ingest(&self, reader: impl Read, key: &[u8; 32], cap: u64) -> io::Result<Staged> {
@@ -85,9 +106,14 @@ impl Objects {
         mime: &str,
         expected_bytes: u64,
     ) -> io::Result<(File, PathBuf)> {
-        let (bucket, leaf) = self.location(digest, mime)?;
+        let (bucket, leaf) = match self.existing_location(digest, mime)? {
+            Some(pair) => pair,
+            None => self.location(digest, mime)?,
+        };
         let mut file = bucket.read(leaf.as_ref())?;
-        read_only(&file)?;
+        if read_only(&file)? {
+            file.sync_all()?;
+        }
         if file.metadata()?.len() != expected_bytes
             || !matches_digest(&mut file, digest, expected_bytes)?
         {
@@ -110,7 +136,7 @@ impl Objects {
         self.unknown.sync()?;
         source.sync()
     }
-    fn location(&self, digest: &str, mime: &str) -> io::Result<(ObjectDir, String)> {
+    fn check_digest_leaf(digest: &str, mime: &str) -> io::Result<String> {
         if digest.len() != 64
             || !digest
                 .bytes()
@@ -122,10 +148,22 @@ impl Objects {
             ));
         }
         let ext = extension(mime);
-        Ok((
-            self.objects.child(digest[..2].as_ref())?,
-            format!("{digest}.{ext}"),
-        ))
+        Ok(format!("{digest}.{ext}"))
+    }
+    fn existing_location(
+        &self,
+        digest: &str,
+        mime: &str,
+    ) -> io::Result<Option<(ObjectDir, String)>> {
+        let leaf = Self::check_digest_leaf(digest, mime)?;
+        Ok(self
+            .objects
+            .child_existing(digest[..2].as_ref())?
+            .map(|bucket| (bucket, leaf)))
+    }
+    fn location(&self, digest: &str, mime: &str) -> io::Result<(ObjectDir, String)> {
+        let leaf = Self::check_digest_leaf(digest, mime)?;
+        Ok((self.objects.child(digest[..2].as_ref())?, leaf))
     }
 }
 
