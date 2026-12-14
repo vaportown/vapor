@@ -51,14 +51,14 @@ jobs:
       - name: Check names and citations against the pinned spec
         uses: vaportown/vapor-spec@4545ec6b1b192fe811a389765d75593b23bbc619 # main 2026-12-08
       - name: Install the verified Cumulus release
-        uses: vaportown/cumulus@e8c89aa43fce460f4b4edba1c39fe33a9004172b # v0.14.0
+        uses: vaportown/cumulus@43c55711116632afcaa6f7d65463e7020d6dd1f5 # v0.15.0
       - name: Check claim prose and diagram labels apart from wire names
         run: bash scripts/test-cumulus-language.sh
       - name: Find passages that lost their last claim
         if: github.event_name == 'pull_request'
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
-        run: cumulus coverage --since "$BASE" --fail-on-loss
+        run: cumulus coverage --since "$BASE" --fail-on-loss --fail-on-exclusion
       - name: Check which claims each source edit affects
         run: cumulus test
       - name: Check passages affected by the integration commit
@@ -179,7 +179,7 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --exclude vapor-view-peers --exclude vapor-vocab --exclude vapor-client --all-targets -- -D warnings
       - name: Install the verified Cumulus release for the Field replay
-        uses: vaportown/cumulus@e8c89aa43fce460f4b4edba1c39fe33a9004172b # v0.14.0
+        uses: vaportown/cumulus@43c55711116632afcaa6f7d65463e7020d6dd1f5 # v0.15.0
       - name: Exercise passage retrieval and Field permissions in memory
         run: cargo run --locked -p vapor-search --example cumulus_field
       - name: Observe logind idle inhibition and process-death cleanup

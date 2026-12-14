@@ -152,13 +152,13 @@ Claude Code, Codex, and Antigravity follow the same delivery workflow for change
 
 ## Review documentation with Cumulus
 
-Use [Cumulus](https://github.com/vaportown/cumulus) 0.14 or later to compare the spec pin and find passages that need review in the README, manuals, and agent guide. Install the native CLI with `brew install vaportown/tap/cumulus`. Run these commands from this directory, replacing `origin/main` with the pull request base if it differs.
+Use [Cumulus](https://github.com/vaportown/cumulus) 0.15 or later to compare the spec pin and find passages that need review in the README, manuals, and agent guide. Install the native CLI with `brew install vaportown/tap/cumulus`. Run these commands from this directory, replacing `origin/main` with the pull request base if it differs.
 
 <!-- watch[review.passages] -->
 ```sh
 cumulus affected --since origin/main --selectors
 cumulus test
-cumulus coverage --since origin/main --fail-on-loss
+cumulus coverage --since origin/main --fail-on-loss --fail-on-exclusion
 cumulus candidates --uncovered
 cumulus check --require-reviews --since origin/main --summary
 ```
@@ -167,7 +167,7 @@ cumulus check --require-reviews --since origin/main --summary
 Start with `affected` to include edited passages and reviews that have come due. Add `--changes-only` to isolate changed sources and their dependents. A review can have no source findings when only the wording changes. The required check can fail on a missing or expired review outside your diff.
 
 <!-- watch[review.passages] -->
-Stage new Markdown files before comparing coverage. The `*.md` pattern includes tracked files in nested directories. When a guide moves, inspect both ends of each gap and any path listed in `unregistered`. A rename can appear there with no gap. Move the selector with the passage and repeat the comparison. Check repeated text against the diff and read rewrites for changes in meaning. On pull requests the coverage step fails when surviving words lose their last claim.
+Stage new Markdown files before comparing coverage. The `*.md` pattern includes tracked files in nested directories. When a guide moves, inspect both ends of each gap and any path listed in `unregistered`. On pull requests the coverage step fails when surviving words lose their last claim. It also flags a file that leaves the registry at the same path or through an unambiguous staged move with identical contents. Register the destination, move the selector, and update paths in the edit cases. Review the diff for deletions, edited moves, and repeated text. They can appear in `unregistered` without failing the check.
 
 Try narrowing the rollback warning in memory.
 
