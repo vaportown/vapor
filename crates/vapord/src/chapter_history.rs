@@ -734,7 +734,13 @@ pub(super) async fn summaries(
             };
             async move {
                 let binding = binding(state, &selected).await.ok()??;
-                if binding.0.wrapper != selected.session_id {
+                // A wrapper can move to another conversation before its task update arrives.
+                if binding.0.wrapper != selected.session_id
+                    || item
+                        .trail_session_id
+                        .as_ref()
+                        .is_some_and(|trail| *trail != binding.1)
+                {
                     return None;
                 }
                 let (mut reader, receipt) =
@@ -744,6 +750,7 @@ pub(super) async fn summaries(
                 let row = SessionSummary {
                     task_id: selected.task_id,
                     session_id: selected.session_id,
+                    trail_session_id: item.trail_session_id,
                     source: reader.source,
                     chapter: ChapterSummary {
                         first_turn: chapter.first_turn,
@@ -1208,6 +1215,22 @@ mod tests {
                 .status(),
             StatusCode::BAD_REQUEST
         );
+        let mut malformed = row.clone();
+        malformed["trail_session_id"] = json!("codex:bad");
+        assert_eq!(
+            batch("fixture-person", vec![malformed])
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        let mut changed = row.clone();
+        changed["trail_session_id"] = json!("codex:be091036101ef54cb90cfb22");
+        let reply = batch("fixture-person", vec![changed]).await.unwrap();
+        assert_eq!(reply.status(), StatusCode::OK);
+        let body: serde_json::Value =
+            serde_json::from_slice(&to_bytes(reply.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(body, json!({"host_id": host, "sessions": []}));
         let response = batch("fixture-person", vec![row]).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");

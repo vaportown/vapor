@@ -994,6 +994,7 @@ async fn meta(
             vapor_proto::chapters::FEATURE,
             vapor_proto::chapters::COMPLETION_FEATURE,
             vapor_proto::chapters::SUMMARIES_FEATURE,
+            vapor_proto::chapters::BOUND_SUMMARIES_FEATURE,
             vapor_proto::search::HISTORY_HYBRID_FEATURE,
         ] {
             // spec[impl naming.compat.features]
