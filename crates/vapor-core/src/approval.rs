@@ -18,6 +18,8 @@
 //! external effects on the person's own projects; leave to the person what is destructive,
 //! off the task, or uncertain.
 
+use std::borrow::Cow;
+
 use serde::{Deserialize, Serialize};
 use vapor_proto::ApprovalActionKind;
 
@@ -2165,9 +2167,27 @@ fn moves_branch(words: &[String]) -> bool {
     }) || git && rebases_another
 }
 
+fn command_separator(ch: char) -> bool {
+    matches!(ch, ';' | '&' | '|' | '\n' | '(' | ')' | '`')
+}
+
+// spec[impl approval-request.floor]
 /// The commands of a command line, split at `;`, `&&`, `||`, `|`, `&`, newlines and
 /// substitutions. The `&` of a redirection such as `2>&1` or `&>` does not split.
-fn segments(command: &str) -> Vec<String> {
+fn segments(command: &str) -> Vec<Cow<'_, str>> {
+    // A long wrapped command can have 1,024 joined readings. Without a
+    // separator, the scanner only copies the text, including quotes and escapes.
+    if !command.contains(command_separator) {
+        return if command.trim().is_empty() {
+            Vec::new()
+        } else {
+            vec![Cow::Borrowed(command)]
+        };
+    }
+    scan_segments(command)
+}
+
+fn scan_segments(command: &str) -> Vec<Cow<'_, str>> {
     let mut out = Vec::new();
     let mut current = String::new();
     let mut quote: Option<char> = None;
@@ -2201,7 +2221,7 @@ fn segments(command: &str) -> Vec<String> {
             {
                 current.push(ch);
             }
-            None if matches!(ch, ';' | '&' | '|' | '\n' | '(' | ')' | '`') => {
+            None if command_separator(ch) => {
                 // What a substitution prints is not known: leave a `$` in its place.
                 if ch == '`' {
                     in_backquotes = !in_backquotes;
@@ -2210,7 +2230,7 @@ fn segments(command: &str) -> Vec<String> {
                     }
                 }
                 if !current.trim().is_empty() {
-                    out.push(std::mem::take(&mut current));
+                    out.push(Cow::Owned(std::mem::take(&mut current)));
                 }
                 current.clear();
             }
@@ -2218,13 +2238,20 @@ fn segments(command: &str) -> Vec<String> {
         }
     }
     if !current.trim().is_empty() {
-        out.push(current);
+        out.push(Cow::Owned(current));
     }
     out
 }
 
 /// Words of one command, with quotes removed.
 fn words(segment: &str) -> Vec<String> {
+    if !segment.contains(['\'', '"', '\\']) {
+        return segment.split_whitespace().map(str::to_owned).collect();
+    }
+    scan_words(segment)
+}
+
+fn scan_words(segment: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut current = String::new();
     let mut quote: Option<char> = None;
@@ -2781,6 +2808,22 @@ mod tests {
 
     // spec[verify approval-request.floor]
     #[test]
+    fn an_unsplit_command_borrows_the_reading() {
+        for command in [
+            "cat notes.txt",
+            "  printf 'one two'  ",
+            "echo a\\ b",
+            "wc 文書",
+        ] {
+            let parts = segments(command);
+            assert_eq!(parts, [command]);
+            assert!(matches!(parts[0], Cow::Borrowed(_)));
+        }
+        assert!(segments(" \t\u{2003}").is_empty());
+    }
+
+    // spec[verify approval-request.floor]
+    #[test]
     fn single_line_commands_check_each_distinct_form_once() {
         for (text, expected) in [
             ("cargo test", vec!["cargo test"]),
@@ -2799,6 +2842,27 @@ mod tests {
 
     // spec[verify approval-request.floor]
     proptest::proptest! {
+        #[test]
+        fn direct_readings_match_the_shell_scanners(
+            chars in proptest::collection::vec(
+                proptest::prop_oneof![
+                    proptest::sample::select(vec!['a', ' ', '\t', '\n', '\r', '\u{2003}', '\\',
+                        '\'', '"', '`', '&', ';', '|', '<', '>', '(', ')']),
+                    proptest::prelude::any::<char>()
+                ], 0..64
+            )
+        ) {
+            let input: String = chars.into_iter().collect();
+            let unsplit: String = input.chars().filter(|&ch| !command_separator(ch)).collect();
+            for text in [&input, &unsplit] {
+                let parts = segments(text);
+                proptest::prop_assert_eq!(&parts, &scan_segments(text));
+                for part in parts {
+                    proptest::prop_assert_eq!(words(&part), scan_words(&part));
+                }
+            }
+        }
+
         #[test]
         fn command_forms_keep_every_first_occurrence_in_order(
             chars in proptest::collection::vec(
