@@ -151,6 +151,9 @@ pub(crate) fn menu_items(state: &TuiState) -> Vec<(String, String)> {
     if out.is_empty() {
         actions(&ViewNode::DefaultSlot, &mut out);
     }
+    if state.may_read_chapters() {
+        out.push(("session.chapters".into(), "Read chapters".into()));
+    }
     out
 }
 
@@ -846,7 +849,7 @@ pub(crate) fn visible_rows(
 ) -> Vec<(u16, u16, &vapor_app_core::PresentedSessionRow)> {
     // Session rows stay on screen under the search box. Revalidate every visible
     // title even while the editor owns input, including when a grant is withdrawn.
-    if state.workspace != WorkspaceTab::Sessions {
+    if state.workspace != WorkspaceTab::Sessions || state.chapters.is_some() {
         return vec![];
     }
     let [_, main, _] = crate::ui::workspace_areas(state, screen);
@@ -1031,6 +1034,7 @@ fn sessions(frame: &mut Frame, area: Rect, state: &TuiState) {
             latest: (labels[1], summary_line(state, turn, pending)),
         }
     });
+    let body = crate::wrapped::Wrapped::new(body, text.width);
     crate::session_detail::draw(frame, state, text, inner.bottom(), body, sections);
     if state.editor == InputMode::Normal
         && let Some(node) = canvas

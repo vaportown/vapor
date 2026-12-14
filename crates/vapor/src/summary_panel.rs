@@ -5,10 +5,11 @@
 
 use crate::client::{DEFAULT_DAEMON_URL, VaporClient, local_history_home};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::time::{Duration, Instant};
-use tokio::runtime::Handle;
-use vapor_proto::chapters::SessionSummaries;
+use tokio::{runtime::Handle, sync::oneshot};
+use vapor_proto::chapters::{ChapterQuery, SessionSummaries};
 use vapor_tui::{
     TuiState,
     app::{SummaryRead, VisibleSessions},
@@ -19,9 +20,42 @@ const REFRESH: Duration = Duration::from_secs(20);
 // terminal keeps collecting replies before painting each frame.
 const PREVIEW: Duration = Duration::from_secs(4);
 
+struct ChapterRead {
+    request: Arc<ChapterQuery>,
+    answer: oneshot::Receiver<Option<serde_json::Value>>,
+}
+
+impl ChapterRead {
+    fn start(
+        request: Arc<ChapterQuery>,
+        client: VaporClient,
+        home: PathBuf,
+        handle: &Handle,
+    ) -> Self {
+        let (mut tx, answer) = oneshot::channel();
+        let query = request.clone();
+        handle.spawn(async move {
+            let read = async {
+                let body = serde_json::to_value(&*query).ok()?;
+                crate::history_cli::read(&client, &home, "chapters", body)
+                    .await
+                    .ok()
+            };
+            // Leaving the reader drops its receiver and cancels this request.
+            tokio::select! {
+                biased;
+                _ = tx.closed() => {},
+                reply = read => { let _ = tx.send(reply); }
+            }
+        });
+        Self { request, answer }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct SummaryPanel {
     local: Option<(PathBuf, String)>,
+    chapters: Option<ChapterRead>,
     pending: Option<Receiver<Option<SessionSummaries>>>,
     last: Option<(SummaryRead, Instant)>,
     preview_until: Option<Instant>,
@@ -44,6 +78,48 @@ impl SummaryPanel {
 
     pub(crate) fn local_host(&self) -> Option<&str> {
         self.local.as_ref().map(|(_, host)| host.as_str())
+    }
+
+    pub(crate) fn read_chapters(&mut self, state: &mut TuiState, handle: &Handle) {
+        let Some(request) = state.pending_chapters().cloned() else {
+            return;
+        };
+        if self
+            .chapters
+            .as_ref()
+            .is_some_and(|old| Arc::ptr_eq(&request, &old.request))
+        {
+            return;
+        }
+        let Some((home, _)) = self
+            .local
+            .as_ref()
+            .filter(|(_, host)| *host == request.host_id)
+        else {
+            state.finish_chapters(&request, None);
+            return;
+        };
+        let Ok(client) = VaporClient::new(DEFAULT_DAEMON_URL, None) else {
+            state.finish_chapters(&request, None);
+            return;
+        };
+        self.chapters = Some(ChapterRead::start(request, client, home.clone(), handle));
+    }
+
+    fn collect_chapters(&mut self, state: &mut TuiState) {
+        let Some(read) = &mut self.chapters else {
+            return;
+        };
+        if let Some(request) = state.pending_chapters()
+            && Arc::ptr_eq(request, &read.request)
+        {
+            let answer = match read.answer.try_recv() {
+                Err(oneshot::error::TryRecvError::Empty) => return,
+                other => other.ok().flatten(),
+            };
+            state.finish_chapters(&read.request, answer);
+        }
+        self.chapters = None;
     }
 
     pub(crate) fn start(
@@ -97,6 +173,7 @@ impl SummaryPanel {
             return;
         }
         self.collect_at(state, Instant::now());
+        self.collect_chapters(state);
     }
 
     fn collect_at(&mut self, state: &mut TuiState, now: Instant) {
@@ -137,6 +214,7 @@ impl SummaryPanel {
     }
 
     fn clear(&mut self, state: &mut TuiState) {
+        self.chapters = None;
         self.pending = None;
         self.preview_until = None;
         self.last = None;
@@ -147,6 +225,84 @@ impl SummaryPanel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // spec[verify session.timeline.chapter-reader]
+    #[tokio::test]
+    async fn chapter_adapter_uses_the_local_person_and_rejects_a_denied_body() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let home = tempfile::tempdir().unwrap();
+        let token = crate::client::local_token_path(home.path());
+        std::fs::create_dir_all(token.parent().unwrap()).unwrap();
+        std::fs::write(token, "fixture-person").unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        for (status, allowed) in [("200 OK", true), ("403 Forbidden", false)] {
+            let request = Arc::new(ChapterQuery {
+                host_id: "desk".into(),
+                task_id: "task@one".into(),
+                session_id: Some("wrap".into()),
+                expand: Some(3),
+                completion_only: false,
+            });
+            let call = ChapterRead::start(
+                request,
+                VaporClient::new(&url, None).unwrap(),
+                home.path().to_owned(),
+                &Handle::current(),
+            );
+            let answer = serde_json::json!({"state":"ready", "chapters":[]});
+            let received = tokio::time::timeout(Duration::from_secs(10), async {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut bytes = Vec::new();
+                while !bytes.ends_with(b"\r\n\r\n") {
+                    bytes.push(stream.read_u8().await.unwrap());
+                }
+                let headers = String::from_utf8(bytes).unwrap();
+                let path = headers
+                    .lines()
+                    .next()
+                    .unwrap()
+                    .strip_prefix("GET /v1/history/chapters?")
+                    .unwrap()
+                    .strip_suffix(" HTTP/1.1")
+                    .unwrap();
+                let mut query: Vec<_> = path.split('&').collect();
+                query.sort_unstable();
+                assert_eq!(
+                    query,
+                    [
+                        "expand=3",
+                        "host_id=desk",
+                        "session_id=wrap",
+                        "task_id=task%40one"
+                    ]
+                );
+                assert!(
+                    headers
+                        .lines()
+                        .any(|line| line == "Authorization: Bearer fixture-person")
+                );
+                assert!(!headers.to_lowercase().contains("vapor-acting-session:"));
+                let body = answer.to_string();
+                stream
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 {status}\r\nContent-Length: {}\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+                drop(stream);
+                call.answer.await.unwrap()
+            })
+            .await
+            .unwrap();
+            assert_eq!(received, allowed.then_some(answer));
+        }
+    }
 
     fn fixture() -> (TuiState, SummaryRead) {
         let mut state = TuiState::new(

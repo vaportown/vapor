@@ -2455,3 +2455,405 @@ fn native_apps_share_a_design_between_devices() {
     );
     assert!(!received.contains("Private title"));
 }
+
+// spec[verify session.timeline.chapter-reader]
+#[test]
+fn find_session_then_recover_chapters() {
+    let (mut state, _) = chapter_session();
+    state.set_terminal_width(40);
+    state.handle_key(KeyCode::Char('.'));
+    let menu = checkpoint(&state, 40, "chapter-menu.svg");
+    assert!(menu.contains("Read chapters"), "{menu}");
+    state.handle_key(KeyCode::Down);
+    assert_eq!(
+        state.handle_key(KeyCode::Enter),
+        Some(TuiAction::ReadChapters)
+    );
+    let current = state.pending_chapters().unwrap().clone();
+    assert!(current.expand.is_none() && !current.completion_only);
+    assert!(state.handle_key(KeyCode::Enter).is_none());
+    assert!(state.finish_chapters(&current, Some(chapter_response())));
+    let latest = checkpoint(&state, 40, "chapter-current.svg");
+    assert!(
+        latest.contains("Two columns") && latest.contains("The columns fit."),
+        "{latest}"
+    );
+    assert!(latest.find("Compared both").unwrap() < latest.find("The columns").unwrap());
+    assert!(!latest.contains("Short-lived"));
+    // A mouse and a keyboard use the same chapter commands.
+    let earlier = latest
+        .lines()
+        .enumerate()
+        .find_map(|(y, line)| {
+            line.find("← earlier")
+                .map(|x| (line[..x].chars().count(), y))
+        })
+        .unwrap();
+    assert!(
+        state
+            .handle_mouse(crossterm::event::MouseEvent {
+                kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+                column: earlier.0 as u16,
+                row: earlier.1 as u16,
+                modifiers: crossterm::event::KeyModifiers::NONE,
+            })
+            .is_none()
+    );
+    assert_eq!(
+        state.handle_key(KeyCode::Enter),
+        Some(TuiAction::ReadChapters)
+    );
+    let earlier = state.pending_chapters().unwrap().clone();
+    assert_eq!(earlier.expand, Some(1));
+    let mut history = chapter_response();
+    history["chapters"][0]["turns"] = serde_json::json!([
+        {"turn":1,"exchange_id":"a","summary":"Moved the search field."},
+        {"turn":2,"exchange_id":"b","summary":"Verified the narrow screen."}
+    ]);
+    assert!(state.finish_chapters(&earlier, Some(history)));
+    state.set_terminal_width(110);
+    let expanded = checkpoint(&state, 110, "chapter-earlier.svg");
+    assert!(
+        expanded.contains("Phone layout") && expanded.contains("Moved the search field."),
+        "{expanded}"
+    );
+    assert!(expanded.find("Moved the").unwrap() < expanded.find("Verified the").unwrap());
+    assert!(state.handle_key(KeyCode::Enter).is_none());
+    state.handle_key(KeyCode::Right);
+    assert_eq!(
+        state.handle_key(KeyCode::Enter),
+        Some(TuiAction::ReadChapters)
+    );
+    let latest = state.pending_chapters().unwrap().clone();
+    assert_eq!(latest.expand, Some(3));
+    let mut history = chapter_response();
+    history["chapters"][1]["turns"] = serde_json::json!([
+        {"turn":3,"exchange_id":"c","summary":"Measured the margins."},
+        history["latest_turn"]
+    ]);
+    history["latest_turn"] = serde_json::Value::Null;
+    assert!(state.finish_chapters(&latest, Some(history)));
+    let latest = checkpoint(&state, 110, "chapter-latest.svg");
+    assert!(latest.contains("Measured the margins."));
+    assert_eq!(latest.matches("The columns fit.").count(), 1);
+    state.handle_key(KeyCode::Esc);
+    assert_eq!(state.selected_task().unwrap().id, "a");
+    assert!(state.pending_chapters().is_none());
+}
+
+fn chapter_response() -> serde_json::Value {
+    serde_json::json!({
+        "state":"ready","host_id":"desk","task_id":"a","session_id":"wrap",
+        "source":"supplied_digests","trail_session_id":"codex:22635b11502532f4bbc60355",
+        "chapters":[
+            {"first_turn":1,"last_turn":2,"title":"Phone layout","summary":"Tested the phone layout."},
+            {"first_turn":3,"last_turn":4,"title":"Two columns","summary":"Compared both tablet sizes."}
+        ],
+        "latest_turn":{"turn":4,"exchange_id":"d","summary":"The columns fit."},
+        "pending_from":5,
+        "pending_turn":{"turn":5,"request":"Short-lived request","response":"Short-lived response","exchange_id":"e"}
+    })
+}
+
+fn start_chapters(state: &mut TuiState) -> std::sync::Arc<vapor_proto::chapters::ChapterQuery> {
+    state.handle_key(KeyCode::Char('.'));
+    state.handle_key(KeyCode::Down);
+    assert_eq!(
+        state.handle_key(KeyCode::Enter),
+        Some(TuiAction::ReadChapters)
+    );
+    state.pending_chapters().unwrap().clone()
+}
+
+#[test]
+fn chapter_reads_end_with_the_selected_conversation_or_permission() {
+    let (mut state, read) = chapter_session();
+    let sample = state.selected_task().unwrap().clone();
+    let abandoned = start_chapters(&mut state);
+    state.handle_key(KeyCode::Esc);
+    let current = start_chapters(&mut state);
+    assert!(!state.finish_chapters(&abandoned, Some(chapter_response())));
+    assert!(state.pending_chapters().is_some());
+    let mut other = sample.clone();
+    other.facets.insert(
+        vapor_proto::NATIVE_SESSION_FACET.to_owned(),
+        serde_json::json!({"provider":"codex","id":"other"}),
+    );
+    state.update_tasks(vec![other]);
+    state.update_tasks(vec![sample]);
+    assert!(state.pending_chapters().is_none());
+    assert!(!state.finish_chapters(&current, Some(chapter_response())));
+    assert!(!state.apply_session_summaries(&read, None));
+    let read = state.summary_query("desk", &["a".into()]).unwrap();
+    let current = start_chapters(&mut state);
+    assert!(!state.apply_session_summaries(&read, None));
+    assert!(!state.finish_chapters(&current, Some(chapter_response())));
+    state.handle_key(KeyCode::Char('.'));
+    state.handle_key(KeyCode::Down);
+    assert!(state.handle_key(KeyCode::Enter).is_none());
+    assert!(state.pending_chapters().is_none());
+}
+
+fn chapter_session() -> (TuiState, vapor_tui::app::SummaryRead) {
+    let mut state = TuiState::new(
+        Default::default(),
+        GraphicsMode::UnicodeTruecolor,
+        "rex",
+        "local",
+    );
+    let mut sample = task("a", "Review the layout", "working");
+    sample.host_id = Some(vapor_proto::HostId("desk".into()));
+    sample.session_id = Some(vapor_proto::SessionId("wrap".into()));
+    sample.facets.insert(
+        vapor_proto::NATIVE_SESSION_FACET.into(),
+        serde_json::json!({"provider":"codex","id":"11111111-1111-1111-1111-111111111111"}),
+    );
+    state.update_tasks(vec![sample]);
+    state.handle_key(KeyCode::Char('1'));
+    state.set_terminal_width(32);
+    let request = state.summary_query("desk", &["a".into()]).unwrap();
+    (state, request)
+}
+
+fn chapter_frame(state: &TuiState) -> String {
+    let mut terminal = Terminal::new(TestBackend::new(32, 10)).unwrap();
+    terminal.draw(|f| ui::draw_frame(f, state)).unwrap();
+    terminal
+        .backend()
+        .buffer()
+        .content
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect()
+}
+
+#[test]
+fn chapter_denial_discards_the_old_list_and_invalidates_its_in_flight_reply() {
+    let (mut state, read) = chapter_session();
+    let batch=vapor_proto::chapters::SessionSummaries {
+        host_id:"desk".into(),
+        sessions:vec![serde_json::from_value(serde_json::json!({
+            "task_id":"a","session_id":"wrap","source":"supplied_digests",
+            "chapter": {"first_turn":1,"last_turn":1,"title":"Private result","summary":"Keep on this host."},
+            "latest_turn":{"turn":1,"exchange_id":"a","summary":"Private turn"}
+        })).unwrap()]
+    };
+    assert!(state.apply_session_summaries(&read, Some(batch.clone())));
+    let req = start_chapters(&mut state);
+    assert!(state.finish_chapters(&req, None));
+    state.handle_key(KeyCode::Esc);
+    assert!(!chapter_frame(&state).contains("Private result"));
+    assert!(!state.apply_session_summaries(&read, Some(batch)));
+}
+
+#[test]
+fn chapter_retry_checks_identity_and_structure_then_wraps_the_entire_turn() {
+    let (mut state, _) = chapter_session();
+    let mut req = start_chapters(&mut state);
+    for pointer in [
+        "/task_id",
+        "/session_id",
+        "/host_id",
+        "/source",
+        "/state",
+        "/trail_session_id",
+        "/chapters/1/first_turn",
+        "/latest_turn/turn",
+    ] {
+        let mut bad = chapter_response();
+        let field = bad.pointer_mut(pointer).unwrap();
+        *field = if field.is_string() {
+            serde_json::json!("")
+        } else {
+            serde_json::json!(2)
+        };
+        assert!(state.finish_chapters(&req, Some(bad)));
+        let text = chapter_frame(&state);
+        assert!(
+            !text.contains("Two columns") && text.contains("Enter retry"),
+            "{text}"
+        );
+        assert_eq!(
+            state.handle_key(KeyCode::Enter),
+            Some(TuiAction::ReadChapters)
+        );
+        req = state.pending_chapters().unwrap().clone();
+    }
+    let mut long = chapter_response();
+    long["latest_turn"]["summary"] =
+        serde_json::json!(format!("\x1b[31m{}end marker", "phone screen ".repeat(33)));
+    assert!(state.finish_chapters(&req, Some(long)));
+    let first = chapter_frame(&state);
+    assert!(
+        !first.contains('\x1b') && first.contains("PgDn more"),
+        "{first}"
+    );
+    state.handle_key(KeyCode::End);
+    let last = chapter_frame(&state);
+    assert!(
+        !last.contains('\x1b') && last.contains("end marker"),
+        "{last}"
+    );
+    assert_eq!(
+        state.handle_key(KeyCode::Enter),
+        Some(TuiAction::ReadChapters)
+    );
+    let expansion = state.pending_chapters().unwrap().clone();
+    assert!(state.finish_chapters(&expansion, Some(chapter_response())));
+    assert!(chapter_frame(&state).contains("Enter retry"));
+}
+
+fn chapter_batch() -> vapor_proto::chapters::SessionSummaries {
+    let detail = chapter_response();
+    serde_json::from_value(serde_json::json!({
+        "host_id":"desk","sessions":[{
+            "task_id":"a","session_id":"wrap","source":"supplied_digests",
+            "chapter":detail["chapters"][1],"latest_turn":detail["latest_turn"]
+        }]
+    }))
+    .unwrap()
+}
+
+#[test]
+fn chapter_first_reply_must_match_the_observed_native_session() {
+    let (mut state, _) = chapter_session();
+    let request = start_chapters(&mut state);
+    let mut changed = chapter_response();
+    // A different conversation can take the same host, task, and wrapper before a feed update.
+    changed["trail_session_id"] = serde_json::json!("codex:be091036101ef54cb90cfb22");
+    assert!(state.finish_chapters(&request, Some(changed)));
+    assert!(chapter_frame(&state).contains("Enter retry"));
+}
+
+#[test]
+fn chapter_mission_receipts_can_bind_a_session_without_a_native_facet() {
+    let (mut state, _) = chapter_session();
+    let mut task = state.selected_task().unwrap().clone();
+    task.facets.remove(vapor_proto::NATIVE_SESSION_FACET);
+    task.session_id = Some(vapor_proto::SessionId(
+        "mission-0123456789abcdef0123456789abcdef".into(),
+    ));
+    state.update_tasks(vec![task]);
+    state.summary_query("desk", &["a".into()]).unwrap();
+    let missing = start_chapters(&mut state);
+    assert!(state.finish_chapters(
+        &missing,
+        Some(serde_json::json!({
+            "state":"unavailable","reason":"source_unavailable"
+        }))
+    ));
+    assert!(chapter_frame(&state).contains("Enter retry"));
+    assert_eq!(
+        state.handle_key(KeyCode::Enter),
+        Some(TuiAction::ReadChapters)
+    );
+    let request = state.pending_chapters().unwrap().clone();
+    let mut reply = chapter_response();
+    reply["session_id"] = serde_json::json!("mission-0123456789abcdef0123456789abcdef");
+    assert!(state.finish_chapters(&request, Some(reply)));
+    assert!(chapter_frame(&state).contains("Two columns"));
+}
+
+#[test]
+fn chapter_first_compact_batch_can_withdraw_digests_but_omit_indexed_activity() {
+    for source in ["indexed_activity", "supplied_digests"] {
+        let (mut state, read) = chapter_session();
+        let request = start_chapters(&mut state);
+        let mut detail = chapter_response();
+        detail["source"] = serde_json::json!(source);
+        assert!(state.finish_chapters(&request, Some(detail)));
+        assert!(chapter_frame(&state).contains("Two columns"));
+        let mut empty = chapter_batch();
+        empty.sessions.clear();
+        assert!(state.apply_session_summaries(&read, Some(empty)));
+        assert_eq!(
+            chapter_frame(&state).contains("Two columns"),
+            source == "indexed_activity"
+        );
+    }
+}
+
+#[test]
+fn chapter_new_compact_summary_supersedes_displayed_text_or_in_flight_reads() {
+    for stage in ["initial", "displayed", "expanding"] {
+        let (mut state, read) = chapter_session();
+        let mut request = start_chapters(&mut state);
+        if stage != "initial" {
+            assert!(state.finish_chapters(&request, Some(chapter_response())));
+            assert!(state.apply_session_summaries(&read, Some(chapter_batch())));
+            assert!(chapter_frame(&state).contains("Chapter 2 of 2"));
+        }
+        let mut reply = chapter_response();
+        if stage == "expanding" {
+            state.handle_key(KeyCode::Left);
+            assert_eq!(
+                state.handle_key(KeyCode::Enter),
+                Some(TuiAction::ReadChapters)
+            );
+            request = state.pending_chapters().unwrap().clone();
+            reply["chapters"][0]["turns"] = serde_json::json!([
+                {"turn":1,"exchange_id":"a","summary":"Old turn one."},
+                {"turn":2,"exchange_id":"b","summary":"Old turn two."}
+            ]);
+        }
+        let mut fresh = chapter_batch();
+        if stage == "expanding" {
+            fresh.sessions[0].latest_turn.exchange_id = "revised".into();
+        } else {
+            fresh.sessions[0].chapter.title = Some("Revised layout".into());
+        }
+        assert!(state.apply_session_summaries(&read, Some(fresh)));
+        if stage != "displayed" {
+            state.finish_chapters(&request, Some(reply));
+        }
+        let frame = chapter_frame(&state);
+        assert!(
+            !frame.contains("Chapter ") && !frame.contains("Old turn"),
+            "{stage}: {frame}"
+        );
+    }
+}
+
+#[test]
+fn chapter_menu_requires_a_usable_reference_before_reading() {
+    for (wrapper, provider, id, offered) in [
+        (
+            "wrap",
+            "codex",
+            "11111111-1111-1111-1111-111111111111",
+            true,
+        ),
+        (
+            "wrap",
+            "claude",
+            "11111111-1111-1111-1111-111111111111",
+            false,
+        ),
+        ("wrap", "codex", "invalid", false),
+        ("wrap", "", "", false),
+        ("mission-invalid", "", "", false),
+        ("mission-0123456789abcdef0123456789abcdef", "", "", true),
+    ] {
+        let (mut state, _) = chapter_session();
+        let mut task = state.selected_task().unwrap().clone();
+        task.session_id = Some(vapor_proto::SessionId(wrapper.into()));
+        task.facets.remove(vapor_proto::NATIVE_SESSION_FACET);
+        if !id.is_empty() {
+            task.facets.insert(
+                vapor_proto::NATIVE_SESSION_FACET.into(),
+                serde_json::json!({"provider":provider,"id":id}),
+            );
+        }
+        state.update_tasks(vec![task]);
+        state.summary_query("desk", &["a".into()]).unwrap();
+        state.handle_key(KeyCode::Char('.'));
+        let menu = chapter_frame(&state);
+        assert!(menu.contains("Open session"), "{menu}");
+        assert_eq!(
+            menu.contains("Read chapters"),
+            offered,
+            "{wrapper} {provider} {id} {menu}"
+        );
+        assert!(state.pending_chapters().is_none());
+    }
+}

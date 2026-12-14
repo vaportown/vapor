@@ -76,15 +76,14 @@ impl Reader {
     }
 }
 
-struct Part {
-    paragraph: Wrapped<'static>,
+struct Part<'a> {
+    paragraph: Wrapped<'a>,
     rows: usize,
     preview: usize,
 }
 
-impl Part {
-    fn new(body: Text<'static>, width: u16) -> Self {
-        let paragraph = Wrapped::new(body, width);
+impl<'a> Part<'a> {
+    fn new(paragraph: Wrapped<'a>) -> Self {
         let rows = paragraph.rows;
         Self {
             paragraph,
@@ -96,7 +95,7 @@ impl Part {
 
 // Preserve a line of each text in the initial view. Omit labels on the shortest
 // terminals and leave the complete text in the same order for scrolling.
-fn pair(lines: [(&'static str, Line<'static>); 2], width: u16, space: usize) -> [Part; 2] {
+fn pair(lines: [(&'static str, Line<'static>); 2], width: u16, space: usize) -> [Part<'static>; 2] {
     let [mut first, mut second] = lines.map(|(label, line)| {
         let mut text = Text::default();
         if space >= 6 {
@@ -106,7 +105,7 @@ fn pair(lines: [(&'static str, Line<'static>); 2], width: u16, space: usize) -> 
             text.push_line(Line::styled(label, Style::new().fg(color(surface::MUTED))));
         }
         text.push_line(line);
-        Part::new(text, width)
+        Part::new(Wrapped::new(text, width))
     });
     let split = (space / 2).max(space.saturating_sub(second.rows));
     first.preview = first.rows.min(split);
@@ -114,8 +113,8 @@ fn pair(lines: [(&'static str, Line<'static>); 2], width: u16, space: usize) -> 
     [first, second]
 }
 
-fn parts(body: Text<'static>, sections: Option<Sections>, area: Rect) -> Vec<Part> {
-    let mut header = Part::new(body, area.width);
+fn parts(body: Wrapped<'_>, sections: Option<Sections>, area: Rect) -> Vec<Part<'_>> {
+    let mut header = Part::new(body);
     let Some(sections) = sections else {
         return vec![header];
     };
@@ -157,7 +156,7 @@ pub(crate) fn draw(
     state: &TuiState,
     area: Rect,
     border_y: u16,
-    body: Text<'static>,
+    body: Wrapped<'_>,
     sections: Option<Sections>,
 ) {
     if area.is_empty() {
@@ -284,7 +283,7 @@ mod tests {
                     state,
                     Rect::new(1, 0, width - 2, rows),
                     rows,
-                    Text::from("Original title\nReading files"),
+                    Wrapped::new(Text::from("Original title\nReading files"), width - 2),
                     Some(detail),
                 );
             })

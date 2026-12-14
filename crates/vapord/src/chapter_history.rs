@@ -94,14 +94,7 @@ fn track(home: &Path, binding: &ChapterBinding) -> Option<String> {
         }
     }
     let (provider, native) = bound?;
-    if !matches!(provider.as_str(), "claude" | "codex" | "antigravity")
-        || !vapor_proto::is_conversation_id(&native)
-    {
-        return None;
-    }
-    let hash = Sha256::digest(format!("{provider}:{native}").as_bytes());
-    let hex = format!("{hash:x}");
-    Some(format!("{provider}:{}", &hex[..24]))
+    vapor_app_core::presenter::trail_session_id(&provider, &native)
 }
 
 #[derive(Serialize)]

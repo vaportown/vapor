@@ -3,6 +3,8 @@
 
 //! TUI state model, pane navigation, and keybinding actions.
 
+pub(crate) mod chapters;
+
 use crossterm::event::{KeyCode, KeyModifiers};
 use std::collections::BTreeMap;
 use vapor_app_core::{
@@ -30,6 +32,7 @@ pub enum ActivePane {
 pub enum TuiAction {
     /// Request an immediate quota probe across the pool.
     ProbeNow,
+    ReadChapters,
     LoadForum,
     LoadMissions,
     MissionHistory {
@@ -70,6 +73,7 @@ pub struct TuiState {
     pub(crate) external_editor_requested: bool,
     pub(crate) composer_width: std::cell::Cell<u16>,
     pub detail_open: bool,
+    pub(crate) chapters: Option<Box<chapters::Reader>>,
     pub(crate) detail_reader: crate::session_detail::Reader,
     forum_project: String,
     forum: Option<ViewNode>,
@@ -222,6 +226,7 @@ impl TuiState {
             external_editor_requested: false,
             composer_width: std::cell::Cell::new(70),
             detail_open: false,
+            chapters: None,
             detail_reader: Default::default(),
             forum_project: String::new(),
             forum: None,
@@ -395,6 +400,7 @@ impl TuiState {
         }
         self.detail_open &= requested.is_some_and(|task| self.browser.is_selected(task));
         self.sessions = next;
+        self.check_chapters();
         if changed {
             self.restrict_detail();
         }
@@ -548,7 +554,10 @@ impl TuiState {
         let prior = self
             .summary_sources
             .iter()
-            .filter(|_| self.editor == InputMode::Search)
+            .filter(|_| {
+                self.editor == InputMode::Search
+                    || (self.chapters.is_some() && !self.browser.query().is_empty())
+            })
             .map(|source| &source.task_id);
         for id in visible.iter().chain(prior) {
             if tasks.iter().any(|row| row.task_id == *id) {
@@ -580,6 +589,7 @@ impl TuiState {
         if self.summary_sources != sources {
             self.summary_generation = self.summary_generation.wrapping_add(1);
             self.summary_sources = sources;
+            self.check_chapters();
         }
         Some(SummaryRead {
             query,
@@ -611,6 +621,7 @@ impl TuiState {
         }) {
             self.summary_generation = self.summary_generation.wrapping_add(1);
         }
+        self.refresh_chapters(&next);
         let next = Some(next);
         if self.summaries != next {
             self.summaries = next;
@@ -638,6 +649,7 @@ impl TuiState {
     }
 
     pub fn clear_session_summaries(&mut self) {
+        self.close_chapters();
         if !self.summary_sources.is_empty() {
             self.summary_generation = self.summary_generation.wrapping_add(1);
             self.summary_sources.clear();
@@ -979,6 +991,13 @@ impl TuiState {
         key: KeyCode,
         modifiers: KeyModifiers,
     ) -> Option<TuiAction> {
+        if self.chapters.is_some() {
+            return if modifiers.is_empty() {
+                self.chapter_key(key)
+            } else {
+                None
+            };
+        }
         if let Some(open) = &mut self.workflows {
             if open.key(key) {
                 self.workflows = None;
@@ -1184,6 +1203,7 @@ impl TuiState {
                             .get(self.menu_selection)
                             .map(|(id, _)| id.as_str())
                         {
+                            Some("session.chapters") => return self.open_chapters(),
                             Some("session.open") => {
                                 self.editor = InputMode::Normal;
                                 self.open_session_detail();

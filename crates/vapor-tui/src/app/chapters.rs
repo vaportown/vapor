@@ -1,0 +1,464 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+//! Read one selected conversation. The list's automatic refresh never requests its history.
+
+use super::{SessionSource, TuiAction, TuiState};
+use crate::{
+    document::{Document, row_starts, source_text},
+    pointer::WidgetId,
+    ui::{color, shortcut_rows_with_targets},
+    wrapped::Wrapped,
+};
+use crossterm::event::KeyCode as Key;
+use ratatui::{
+    Frame,
+    layout::{Constraint, Layout},
+    style::Style,
+    widgets::Paragraph,
+};
+use serde::Deserialize;
+use std::{cell::RefCell, sync::Arc};
+use vapor_proto::{
+    chapters::{ChapterQuery, ChapterSummary, SessionSummaries, TurnSummary},
+    surface,
+};
+
+#[derive(Clone, Deserialize)]
+struct Chapter {
+    #[serde(flatten)]
+    info: ChapterSummary,
+    turns: Option<Vec<TurnSummary>>,
+}
+
+// Pending originals belong to the short-lived grid preview. Never keep them in the reader.
+#[derive(Clone, Deserialize)]
+struct History {
+    state: String,
+    host_id: String,
+    task_id: String,
+    session_id: Option<String>,
+    trail_session_id: String,
+    source: String,
+    chapters: Vec<Chapter>,
+    latest_turn: Option<TurnSummary>,
+}
+
+fn valid(text: &str, limit: usize) -> bool {
+    !text.trim().is_empty() && text.chars().count() <= limit
+}
+
+impl SessionSource {
+    fn has_chapter_reference(&self) -> bool {
+        // A Mission pass can bind the native conversation through receipts.
+        // Only the daemon can attest to those files, after an explicit request.
+        let pass = self
+            .wrapper
+            .as_ref()
+            .and_then(|id| id.0.strip_prefix("mission-"));
+        if pass.is_some_and(|id| id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit())) {
+            return false;
+        }
+        self.native.as_ref().map_or(pass.is_some(), |native| {
+            native["provider"] == self.provider.as_str()
+                && native["id"]
+                    .as_str()
+                    .is_some_and(vapor_proto::is_conversation_id)
+        })
+    }
+}
+
+impl History {
+    fn read(
+        value: serde_json::Value,
+        query: &ChapterQuery,
+        source: &SessionSource,
+        prior: Option<&Self>,
+    ) -> Option<Self> {
+        let history: Self = serde_json::from_value(value).ok()?;
+        let provider = source.provider.as_str();
+        let trail = &history.trail_session_id;
+        if let Some(previous) = prior {
+            if previous.trail_session_id != *trail {
+                return None;
+            }
+        } else if let Some(native) = &source.native {
+            if vapor_app_core::presenter::trail_session_id(provider, native["id"].as_str()?)?
+                != *trail
+            {
+                return None;
+            }
+        } else {
+            // Only a Mission can supply the missing native binding through its receipts.
+            let (kind, hash) = trail.split_once(':')?;
+            if kind != provider || hash.len() != 24 || !hash.bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                return None;
+            }
+        }
+        history.accepts(query).then_some(history)
+    }
+
+    /// A compact refresh omits ordinary indexed activity. Pending previews expire
+    /// independently and cannot change the identity of a completed chapter.
+    fn matches(&self, batch: &SessionSummaries) -> bool {
+        let Some(row) = batch.sessions.iter().find(|r| r.task_id == self.task_id) else {
+            return self.source == "indexed_activity" || self.chapters.is_empty();
+        };
+        self.chapters.last().is_some_and(|current| {
+            row.source == self.source
+                && row.chapter == current.info
+                && Some(&row.latest_turn)
+                    == current
+                        .turns
+                        .as_ref()
+                        .and_then(|t| t.last())
+                        .or(self.latest_turn.as_ref())
+        })
+    }
+
+    fn accepts(&self, query: &ChapterQuery) -> bool {
+        let turn = |row: &TurnSummary, n| {
+            row.turn == n && !row.exchange_id.is_empty() && valid(&row.summary, 512)
+        };
+        if self.state != "ready"
+            || self.host_id != query.host_id
+            || self.task_id != query.task_id
+            || self.session_id != query.session_id
+            || !matches!(
+                self.source.as_str(),
+                "supplied_digests" | "indexed_activity"
+            )
+        {
+            return false;
+        }
+        let mut previous = 0;
+        let mut expanded = None;
+        for chapter in &self.chapters {
+            let c = &chapter.info;
+            if c.first_turn != previous + 1
+                || c.last_turn < c.first_turn
+                || c.last_turn > 8192
+                || !valid(&c.summary, 2048)
+                || c.title.as_ref().is_some_and(|s| !valid(s, 96))
+            {
+                return false;
+            }
+            if let Some(turns) = &chapter.turns
+                && (expanded.replace(c.first_turn).is_some()
+                    || turns.len() != (c.last_turn - previous) as usize
+                    || !turns
+                        .iter()
+                        .enumerate()
+                        .all(|(i, t)| turn(t, c.first_turn + i as u32)))
+            {
+                return false;
+            }
+            previous = c.last_turn;
+        }
+        expanded == query.expand
+            && match self.chapters.last() {
+                Some(c) if c.turns.is_none() => {
+                    self.latest_turn.as_ref().is_some_and(|t| turn(t, previous))
+                }
+                _ => self.latest_turn.is_none(),
+            }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct Reader {
+    selected: SessionSource,
+    pending: Option<Arc<ChapterQuery>>,
+    saw_batch: bool,
+    history: Option<History>,
+    index: usize,
+    page: Document,
+    rows: RefCell<(u16, Vec<usize>)>,
+}
+
+impl std::fmt::Debug for Reader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Reader").finish_non_exhaustive()
+    }
+}
+
+// spec[impl session.timeline.chapter-reader]
+impl TuiState {
+    fn chapter_source(&self) -> Option<&SessionSource> {
+        if !self.showing_sessions() {
+            return None;
+        }
+        let task = self.selected_task()?;
+        let mut matches = self
+            .tasks
+            .iter()
+            .filter(|t| t.host_id == task.host_id && t.id == task.id);
+        let only = matches.next()?;
+        if matches.next().is_some() {
+            return None;
+        }
+        self.summary_sources
+            .iter()
+            .find(|s| s.matches(task) && s.matches(only) && s.has_chapter_reference())
+    }
+
+    pub(crate) fn may_read_chapters(&self) -> bool {
+        self.chapter_source().is_some()
+    }
+
+    pub(super) fn open_chapters(&mut self) -> Option<TuiAction> {
+        let selected = self.chapter_source()?.clone();
+        self.editor = vapor_app_core::InputMode::Normal;
+        self.chapters = Some(Box::new(Reader {
+            selected,
+            pending: None,
+            saw_batch: false,
+            history: None,
+            index: 0,
+            page: Default::default(),
+            rows: Default::default(),
+        }));
+        self.chapter_key(Key::Enter)
+    }
+
+    pub(super) fn close_chapters(&mut self) {
+        if self.chapters.take().is_some() {
+            self.detail_reader.clear();
+            self.frame.borrow_mut().clear();
+        }
+    }
+
+    pub(super) fn check_chapters(&mut self) {
+        if let Some(open) = &self.chapters
+            && Some(&open.selected) != self.chapter_source()
+        {
+            self.close_chapters();
+        }
+    }
+
+    pub(super) fn refresh_chapters(&mut self, next: &SessionSummaries) {
+        if let Some(open) = self.chapters.as_mut() {
+            open.saw_batch = true;
+            if open.history.as_ref().is_some_and(|h| !h.matches(next)) {
+                self.close_chapters();
+            }
+        }
+    }
+
+    pub fn pending_chapters(&self) -> Option<&Arc<ChapterQuery>> {
+        self.chapters.as_ref()?.pending.as_ref()
+    }
+
+    pub fn finish_chapters(
+        &mut self,
+        request: &Arc<ChapterQuery>,
+        reply: Option<serde_json::Value>,
+    ) -> bool {
+        self.check_chapters();
+        let Some(open) = self.chapters.as_mut() else {
+            return false;
+        };
+        let Some(pending) = &open.pending else {
+            return false;
+        };
+        if !Arc::ptr_eq(pending, request) {
+            return false;
+        }
+        open.pending = None;
+        open.history = reply
+            .and_then(|body| History::read(body, request, &open.selected, open.history.as_ref()));
+        open.index = 0;
+        if let Some(history) = &open.history {
+            if open.saw_batch
+                && self
+                    .summaries
+                    .as_ref()
+                    .is_some_and(|batch| !history.matches(batch))
+            {
+                self.close_chapters();
+                return false;
+            }
+            open.index = history
+                .chapters
+                .iter()
+                .position(|c| c.turns.is_some())
+                .unwrap_or_else(|| history.chapters.len().saturating_sub(1));
+        }
+        open.layout();
+        self.detail_reader.clear();
+        self.frame.borrow_mut().clear();
+        if open.history.is_none() {
+            // A denied detail must not uncover its old title or a late preview on Back.
+            self.summary_generation = self.summary_generation.wrapping_add(1);
+            if self.summaries.take().is_some() && !self.browser.query().is_empty() {
+                self.present();
+            }
+        }
+        true
+    }
+
+    pub(super) fn chapter_key(&mut self, key: Key) -> Option<TuiAction> {
+        if key == Key::Esc {
+            self.close_chapters();
+            return None;
+        }
+        if key == Key::Char('q') {
+            self.should_quit = true;
+            return None;
+        }
+        if self.detail_reader.key(key) {
+            return None;
+        }
+        let open = self.chapters.as_mut()?;
+        if open.pending.is_some() {
+            return None;
+        }
+        match key {
+            Key::Left if open.index > 0 => open.index -= 1,
+            Key::Right if open.index + 1 < open.count() => open.index += 1,
+            Key::Enter => open.toggle(),
+            _ => return None,
+        }
+        self.detail_reader.clear();
+        self.frame.borrow_mut().clear();
+        open.layout();
+        open.pending.as_ref().map(|_| TuiAction::ReadChapters)
+    }
+}
+
+impl Reader {
+    fn count(&self) -> usize {
+        self.history.as_ref().map_or(0, |h| h.chapters.len())
+    }
+
+    fn toggle(&mut self) {
+        let mut expand = None;
+        if let Some(h) = &mut self.history
+            && let Some(c) = h.chapters.get_mut(self.index)
+        {
+            if let Some(mut turns) = c.turns.take() {
+                // An expanded current chapter carries the latest turn in its list.
+                if self.index + 1 == h.chapters.len() {
+                    h.latest_turn = turns.pop();
+                }
+                return;
+            }
+            expand = Some(c.info.first_turn);
+        }
+        let s = &self.selected;
+        self.saw_batch = false;
+        self.pending = Some(Arc::new(ChapterQuery {
+            host_id: s.host.as_ref().map(|h| h.0.clone()).unwrap_or_default(),
+            task_id: s.task_id.clone(),
+            session_id: s.wrapper.as_ref().map(|w| w.0.clone()),
+            expand,
+            completion_only: false,
+        }));
+    }
+
+    fn layout(&mut self) {
+        let accent = Style::new().fg(color(surface::ACCENT));
+        self.page = Document::default();
+        self.rows = Default::default();
+        if self.pending.is_some() {
+            self.page.push("Reading chapters", accent);
+            return;
+        }
+        let Some(history) = &self.history else {
+            self.page.push("Chapters unavailable.", accent);
+            return;
+        };
+        let Some(chapter) = history.chapters.get(self.index) else {
+            self.page.push("No saved chapters.", accent);
+            return;
+        };
+        let number = self.index + 1;
+        let count = history.chapters.len();
+        let current = number == count;
+        let role = if current { " · Current" } else { "" };
+        self.page
+            .push(&format!("Chapter {number} of {count}{role}\n"), accent);
+        if history.source == "indexed_activity" {
+            self.page.push("Indexed activity\n", accent);
+        }
+        if let Some(title) = &chapter.info.title {
+            self.page.push(&source_text(title), accent);
+            self.page.push("\n", accent);
+        }
+        self.page
+            .push(&source_text(&chapter.info.summary), Style::default());
+        let latest = if current {
+            history.latest_turn.as_slice()
+        } else {
+            &[]
+        };
+        let turns = chapter.turns.as_deref().unwrap_or(latest);
+        for turn in turns {
+            let label = if current && turn.turn == chapter.info.last_turn {
+                "Latest turn"
+            } else {
+                "Turn"
+            };
+            self.page
+                .push(&format!("\n\n{label} {}\n", turn.turn), accent);
+            self.page
+                .push(&source_text(&turn.summary), Style::default());
+        }
+    }
+
+    pub(crate) fn draw(&self, frame: &mut Frame, state: &TuiState) {
+        let area = frame.area();
+        if area.is_empty() {
+            return;
+        }
+        let mut actions = vec![("Esc back", Key::Esc)];
+        if self.pending.is_none() {
+            let current = self
+                .history
+                .as_ref()
+                .and_then(|h| h.chapters.get(self.index));
+            let enter = match current {
+                None => "Enter retry",
+                Some(c) if c.turns.is_some() => "Enter collapse",
+                Some(_) => "Enter turns",
+            };
+            actions.push((enter, Key::Enter));
+            if self.index > 0 {
+                actions.push(("← earlier", Key::Left));
+            }
+            if self.index + 1 < self.count() {
+                actions.push(("→ newer", Key::Right));
+            }
+        }
+        let mut targets = Vec::new();
+        let labels = actions.iter().map(|a| a.0).collect::<Vec<_>>();
+        let hints = shortcut_rows_with_targets(
+            area.width,
+            (area.height / 3).clamp(1, 3),
+            &labels,
+            |i, rect| targets.push((rect, actions[i].1)),
+        );
+        let [body, border, footer] = Layout::vertical([
+            Constraint::Min(1),
+            Constraint::Length(1),
+            Constraint::Length(hints.len() as u16),
+        ])
+        .areas(area);
+        for (mut rect, key) in targets {
+            rect.y = rect.y.saturating_add(footer.y);
+            state.record(rect.intersection(footer), WidgetId::DetailPage(key));
+        }
+        frame.render_widget(Paragraph::new(hints), footer);
+        if body.is_empty() {
+            return;
+        }
+        let mut cache = self.rows.borrow_mut();
+        if cache.0 != body.width {
+            *cache = (body.width, row_starts(self.page.text(), body.width.into()));
+        }
+        let mut text = Wrapped::new(Default::default(), body.width);
+        text.indexed(&self.page, &cache.1);
+        crate::session_detail::draw(frame, state, body, border.y, text, None);
+    }
+}

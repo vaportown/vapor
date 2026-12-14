@@ -135,6 +135,43 @@ pub struct SessionPresentation {
     pub sections: Vec<PresentedSessionSection>,
 }
 
+/// Trail keys one conversation by its provider and native UUID. A wrapper can be reused.
+#[must_use]
+pub fn trail_session_id(provider: &str, native: &str) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    if !matches!(provider, "claude" | "codex" | "antigravity")
+        || !vapor_proto::is_conversation_id(native)
+    {
+        return None;
+    }
+    let hash = Sha256::digest(format!("{provider}:{native}").as_bytes());
+    let hex = format!("{hash:x}");
+    Some(format!("{provider}:{}", &hex[..24]))
+}
+
+#[test]
+fn trail_ids_bind_the_provider_and_native_conversation() {
+    let native = "11111111-1111-1111-1111-111111111111";
+    assert_eq!(
+        trail_session_id("codex", native).as_deref(),
+        Some("codex:22635b11502532f4bbc60355")
+    );
+    assert_eq!(
+        trail_session_id("claude", native).as_deref(),
+        Some("claude:82ad9c90e8efc1122ff0194a")
+    );
+    assert_eq!(
+        trail_session_id("antigravity", native).as_deref(),
+        Some("antigravity:ae0a806e592265ccb592c316")
+    );
+    assert_eq!(
+        trail_session_id("codex", "22222222-2222-2222-2222-222222222222").as_deref(),
+        Some("codex:be091036101ef54cb90cfb22")
+    );
+    assert_eq!(trail_session_id("other", native), None);
+    assert_eq!(trail_session_id("codex", "bad"), None);
+}
+
 /// Stateful `SessionBrowser` providing multi-word search and selection stability across live updates.
 #[derive(Debug, Clone, Default)]
 pub struct SessionBrowser {
