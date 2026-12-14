@@ -35,17 +35,35 @@
     "evidence": "The routing fixture reads the guide’s TOML and JSON. With Claude pinned the hook saw Claude and the launch kept Claude. Without the flag it saw the Codex rule and launched Antigravity. Both launches applied the window override. Deleting either precedence guard broke the test. Parser, provider receipt, first lease, enrollment, and later switch tests passed at 1795959. Checked the six table rows against the guide TOML, hook reply, caller override, and rule fallback. Mutating the first client in either table invalidated both affected claims. Replayed the daemon hook with and without a pinned client. Matched the rules table, project, working directory prefix, and prompt keyword parser to the examples. Edits to those shared matchers reopen both routing claims. A change to the bucket header affects only placement.",
     "fingerprint": "881b52b2e023f8d834ab44b3aec451433df84ef1fcef445d937cae07a5ac342e"
   },
+  "field.coverage": {
+    "assessment": "supported",
+    "date": "2026-12-14",
+    "evidence": "Seven synthetic lookups gave four offers, two answers, and one decline. Citation, outcome, and cost stayed null. Grade acceptance stopped exactly at the window, disclosure, or 24-hour deadline. In six temporary stores only an aggregate survived finalization. It expired at 30 days. Off erased active or final state. A seventeenth window failed. After 32 lookups per pass, 512 passes, or 4,096 lookups, another search succeeded but blocked export.",
+    "fingerprint": "32c08480a9f8fbb76fa428298ca1bb4935d7bb838fe6f1059d4f5765d1475e1c"
+  },
   "field.enrollment": {
     "assessment": "supported",
     "date": "2026-12-14",
-    "evidence": "At a4945c8 the CLI and daemon limited enrollment and export to the local person. A temporary Rust store offered no invitation before enrollment. It accepted 14 days and rejected one second more. The same window could be retried. Changing the deadline required a stop. Search rejected uppercase and incorrectly sized lookup IDs. An identical page retry preserved its invitation.",
-    "fingerprint": "8da0da1805a11858d6bf2af2a9114b665d06832614fe6a948594de5c9c25a35c"
+    "evidence": "The local person can enroll and export. A Mission pass can request an invitation. The temporary store offered none before enrollment. It accepted 14 days and refused one second more. A retry kept the seed. A mode change required a stop. The code targets one in 100 standard passes. Of two selected standard passes in separate projects on one UTC day, only the first got an offer. A selected pass got one the next day. A same-day intensive pass also got an offer. Without a stop, a different window opened only at summary expiry.",
+    "fingerprint": "7652bd701b01c458e999b6b16116b4c466a0b06e77b802b98eec782a5d88ecab"
   },
   "field.evidence": {
     "assessment": "supported",
     "date": "2026-12-13",
     "evidence": "Compared valid_body with the 0.7.26 storage contract. It accepts one through eight observations in a single list covering support and challenge. A disposable store accepted the guide’s request with one and eight observations, rejected zero and nine, and found one claim on the support filter and none on the challenge filter. The merged example ties a synthesis claim to a saved observation. The one-to-eight bound in the store applies to both types of link combined.",
     "fingerprint": "2b063b7cf9dbccacd212484d7777417dfdeee2c2fcd2d7699b29e773d650d613"
+  },
+  "field.export": {
+    "assessment": "supported",
+    "date": "2026-12-14",
+    "evidence": "An active intensive window exported zero receipts. A second page alone appeared in an export without an offer. Standard, expired, mixed, unkeyed, incomplete, and capacity-limited windows failed. Grades or declines stopped the sampler with exit 2. The guide replay selected all four actual offers and one interrupted pass from seven receipts. Scoring the unchanged original gave two answers, one decline, and one usable grade. A changed receipt failed. The version 1 fixture scored four receipts. Both reports showed three, from four offers less two answers plus one unsure on the host and five sampled less two answers in the scorer.",
+    "fingerprint": "e104cbfb3e4cac1b9ae992d0912062aaffb03fa7981f2ab537454f488c05116a"
+  },
+  "field.grades": {
+    "assessment": "supported",
+    "date": "2026-12-14",
+    "evidence": "Five synthetic passes made seven lookups and repeated their first pages. A retry returned the same invitation. One helpful grade, an identical retry, a skip, and an unchecked answer succeeded. Conflicts, a foreign pass, a forged rank, a revoked grant, and expired maps failed. After a withdrawal, the exact prior revision remained readable at the original sequence and the host accepted its grade.",
+    "fingerprint": "e0474f8e252f19c7f5a71d01c8117fd021b099c39004cd618ee3adb20fc9619c"
   },
   "field.grants": {
     "assessment": "supported",
