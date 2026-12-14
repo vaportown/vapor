@@ -184,6 +184,15 @@ pub struct Interval {
     pub upper: u64,
 }
 
+/// Only durations. Never store call IDs, names, arguments, or results.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct TurnClock {
+    pub tool_ms: u64,
+    pub overlap_ms: u64,
+    pub turn_ms: u64,
+}
+
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 // Keep the tag outside the payload. Decoding up to a full observation
 // window can go directly into each variant without a generic value tree.
@@ -239,6 +248,9 @@ pub enum Sample {
     Generation {
         output_tokens: u64,
         generation_ms: u64,
+        // Keep the strict v1 payload readable by older clients.
+        #[serde(skip)]
+        clock: Option<TurnClock>,
     },
     Fuel {
         purpose: Purpose,
