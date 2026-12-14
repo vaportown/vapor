@@ -973,6 +973,13 @@ fn fence(line: &str) -> Option<(u8, usize, &str)> {
     (len >= 3).then(|| (marker, len, &trimmed[len..]))
 }
 
+pub(crate) fn has_attachments(body: &str) -> bool {
+    body.contains("](att:")
+        && decorations(body)
+            .into_iter()
+            .any(|token| token.kind != Kind::Fold && body[token.span].contains("](att:"))
+}
+
 fn decorations(body: &str) -> Vec<Token> {
     let mut tokens = Vec::new();
     let mut open = None;
