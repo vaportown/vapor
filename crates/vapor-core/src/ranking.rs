@@ -193,6 +193,49 @@ pub fn account_limit(account: &AccountRecord, now_secs: u64) -> bool {
 /// state lifts by itself at its reset.
 pub const LIMIT_SEEN: &str = "Usage limit reached in a session";
 
+/// Why Vapor set a harness `Limited` after its meter reported 100% usage. The state lifts by
+/// itself at its reset or when a fresher meter reading reports room.
+pub const METER_LIMIT: &str = "Usage limit reached";
+
+fn window_limit_until(window: &QuotaWindow, observed: u64, now: u64) -> Option<u64> {
+    const FALLBACK_SECS: u64 = 15 * 60;
+    window_limited(window, observed, now).then(|| {
+        window
+            .resets_at_secs
+            .unwrap_or_else(|| observed.saturating_add(FALLBACK_SECS))
+    })
+}
+
+/// When a full meter stops blocking this harness (`Some(until)`), or `None` when its meters
+/// still leave room.
+pub fn account_limit_until(account: &AccountRecord, now_secs: u64) -> Option<u64> {
+    let usage = account.usage.as_ref()?;
+    let until = |window| window_limit_until(window, usage.observed_at_secs, now_secs);
+    if account.provider == ProviderKind::Antigravity && !usage.groups.is_empty() {
+        // Antigravity summarizes its most constrained group in the top-level fields. The
+        // harness is blocked only while every group has at least one full window, and
+        // unblocks as soon as the earliest blocked group resets.
+        let mut earliest_group_unblock: Option<u64> = None;
+        for group in &usage.groups {
+            let group_unblock = group
+                .five_hour
+                .iter()
+                .chain(&group.weekly)
+                .filter_map(until)
+                .max()?;
+            earliest_group_unblock =
+                Some(earliest_group_unblock.map_or(group_unblock, |cur| cur.min(group_unblock)));
+        }
+        return earliest_group_unblock;
+    }
+    usage
+        .five_hour
+        .iter()
+        .chain(&usage.weekly)
+        .filter_map(until)
+        .max()
+}
+
 /// What starts the reason of a hold placed until a time (`vapor harness hold --until`).
 /// The hold lifts by itself then.
 pub const HELD_UNTIL: &str = "Held until ";
@@ -226,15 +269,17 @@ pub fn timed_hold(readiness: &AccountReadiness) -> bool {
 /// How long a limit seen in a session holds a harness when no meter names a reset.
 const LIMIT_SEEN_SECS: u64 = 3_600;
 
-/// When a `Limited` state that Vapor set lifts by itself: a limit seen in a session, or a
-/// hold placed until a time. `None` for any other state, which lifts only when its owner
-/// lifts it.
+/// When a `Limited` state that Vapor set lifts by itself: a meter-reported limit, a limit
+/// seen in a session, or a hold placed until a time. `None` for any other state, which lifts
+/// only when its owner lifts it.
 pub fn lifts_at(readiness: &AccountReadiness) -> Option<u64> {
     match readiness {
         AccountReadiness::Limited {
             resets_at_secs: Some(at),
             reason,
-        } if reason == LIMIT_SEEN || reason.starts_with(HELD_UNTIL) => Some(*at),
+        } if reason == LIMIT_SEEN || reason == METER_LIMIT || reason.starts_with(HELD_UNTIL) => {
+            Some(*at)
+        }
         _ => None,
     }
 }
@@ -492,6 +537,75 @@ mod tests {
                 reason: LIMIT_SEEN.into()
             }),
             Some(9)
+        );
+    }
+
+    #[test]
+    fn account_limit_until_tracks_reset_deadlines_fallbacks_and_antigravity_groups() {
+        use vapor_proto::{QuotaGroup, QuotaWindow, UsageSnapshot};
+        let window = |used: u16, at: Option<u64>| QuotaWindow {
+            used: BasisPoints(used),
+            resets_at_secs: at,
+            window_secs: 18_000,
+        };
+        let mut claude = make_account("claude:a", ProviderKind::Claude);
+        assert_eq!(account_limit_until(&claude, 100), None);
+
+        // Full 5h and weekly windows block until the latest full reset; without a named
+        // reset, a fresh 100% reading blocks until `observed_at_secs + 900`.
+        claude.usage = Some(UsageSnapshot {
+            observed_at_secs: 100,
+            five_hour: Some(window(10_000, Some(2_000))),
+            weekly: Some(window(10_000, Some(80_000))),
+            groups: vec![],
+            earned_reset_available: false,
+        });
+        assert_eq!(account_limit_until(&claude, 150), Some(80_000));
+        assert_eq!(account_limit_until(&claude, 80_000), None);
+
+        claude.usage = Some(UsageSnapshot {
+            observed_at_secs: 100,
+            five_hour: Some(window(10_000, None)),
+            weekly: None,
+            groups: vec![],
+            earned_reset_available: false,
+        });
+        assert_eq!(account_limit_until(&claude, 200), Some(1_000));
+        assert_eq!(account_limit_until(&claude, 1_001), None);
+
+        // Antigravity unblocks as soon as ANY group unblocks, and is not blocked when one
+        // group still has capacity.
+        let mut agy = make_account("antigravity:a", ProviderKind::Antigravity);
+        agy.usage = Some(UsageSnapshot {
+            observed_at_secs: 100,
+            five_hour: Some(window(10_000, Some(90_000))),
+            weekly: None,
+            groups: vec![
+                QuotaGroup {
+                    name: "gemini".into(),
+                    models: vec!["gemini-3.1-pro-high".into()],
+                    five_hour: Some(window(8_000, Some(2_000))),
+                    weekly: None,
+                },
+                QuotaGroup {
+                    name: "3p".into(),
+                    models: vec!["claude-sonnet-4-6".into()],
+                    five_hour: Some(window(10_000, Some(90_000))),
+                    weekly: None,
+                },
+            ],
+            earned_reset_available: false,
+        });
+        assert_eq!(account_limit_until(&agy, 150), None);
+
+        agy.usage.as_mut().unwrap().groups[0].five_hour = Some(window(10_000, Some(2_500)));
+        assert_eq!(account_limit_until(&agy, 150), Some(2_500));
+        assert_eq!(
+            lifts_at(&AccountReadiness::Limited {
+                resets_at_secs: Some(2_500),
+                reason: METER_LIMIT.into(),
+            }),
+            Some(2_500)
         );
     }
 

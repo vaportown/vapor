@@ -187,10 +187,16 @@ pub fn run(
     input: &Input<'_>,
 ) -> Result<Attempt, &'static str> {
     let model = route.model.as_str();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
     if route.family != ModelFamily::Sonnet
         || !route.matches_account(account)
         || account.provider != ProviderKind::Claude
         || account.readiness != AccountReadiness::Ready
+        || vapor_core::ranking::account_limit(account, now)
+        || crate::claude_usage::model_limit(account, Some("sonnet"), now)
         || !account.config_dir.as_deref().is_some_and(|p| !p.is_empty())
         || !matches!(ModelFamily::release(model), Some((ModelFamily::Sonnet, _)))
         || reserved_microfuel == 0
@@ -315,5 +321,64 @@ mod tests {
             assert!(args.windows(2).any(|a| a == pair));
         }
         assert!(args.contains(&"--no-session-persistence".to_owned()));
+    }
+
+    #[test]
+    fn digest_run_rejects_quota_exhausted_claude_harness_before_spawning() {
+        use std::collections::BTreeMap;
+        use std::path::PathBuf;
+        use std::time::{SystemTime, UNIX_EPOCH};
+        use vapor_proto::{AccountId, BasisPoints, QuotaWindow, UsageSnapshot};
+
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let profile = std::env::temp_dir().join(format!(
+            "vapor-digest-exhausted-profile-{}-{:x}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&profile).unwrap();
+        let account = AccountRecord {
+            facets: BTreeMap::new(),
+            id: AccountId("claude:exhausted".into()),
+            label: "Exhausted".into(),
+            provider: ProviderKind::Claude,
+            host_id: None,
+            pinned_host: None,
+            config_dir: Some(profile.to_string_lossy().into_owned()),
+            readiness: AccountReadiness::Ready,
+            usage: Some(UsageSnapshot {
+                observed_at_secs: now,
+                five_hour: None,
+                weekly: Some(QuotaWindow {
+                    used: BasisPoints::FULL,
+                    resets_at_secs: Some(now + 3_600),
+                    window_secs: 604_800,
+                }),
+                groups: vec![],
+                earned_reset_available: false,
+            }),
+            active_sessions: 0,
+            active_frontier_sessions: 0,
+            supports_images: true,
+        };
+        let route = crate::mission_routing::ModelRoute::test_route_for(
+            &account,
+            ModelFamily::Sonnet,
+            "claude-sonnet-4-6",
+            PathBuf::from("/nonexistent/vapor-digest-claude-test-bin"),
+        );
+        let input = Input {
+            turn: 1,
+            previous_chapter: "",
+            current_chapter: "",
+            request: "Summarize the turn.",
+            response: "Completed the task.",
+        };
+        let err = run(&account, &route, 2_500_000, &input).unwrap_err();
+        let _ = std::fs::remove_dir_all(&profile);
+        assert_eq!(err, "No qualified digest harness");
     }
 }

@@ -336,30 +336,222 @@ impl JudgeStandby {
         current: impl Fn() -> bool + Send + Sync + 'static,
         lookup: impl FnOnce() -> Option<Vec<AccountRecord>> + Send + 'static,
     ) {
+        self.activate_at(config, session, ml_socket_path(), current, lookup);
+    }
+
+    fn activate_at(
+        &mut self,
+        config: JudgeConfig,
+        session: AccountId,
+        ml_socket: Option<PathBuf>,
+        current: impl Fn() -> bool + Send + Sync + 'static,
+        lookup: impl FnOnce() -> Option<Vec<AccountRecord>> + Send + 'static,
+    ) {
         self.clear();
         self.current = Some(Arc::new(current));
+        let ml_active = config.local_ml && ml_socket.as_deref().is_some_and(Path::exists);
+        if ml_active
+            && !config
+                .judges
+                .iter()
+                .any(|choice| choice.provider == ProviderKind::Claude)
+        {
+            return;
+        }
         self.ticket().schedule(lookup, move |accounts| {
-            standby_choice(&config, &accounts, Some(&session))
+            standby_choice_for_activation(&config, &accounts, Some(&session), ml_socket.as_deref())
         });
     }
+}
+
+const JUDGE_PROMPT_MARKER: &str = "You decide whether Vapor approves a coding agent";
+
+fn is_strict_lower_uuid(s: &str) -> bool {
+    s.len() == 36
+        && s.bytes().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => b == b'-',
+            _ => b.is_ascii_digit() || matches!(b, b'a'..=b'f'),
+        })
+}
+
+fn agy_brain_root(account: &AccountRecord, home: Option<&Path>) -> Option<PathBuf> {
+    if account.provider != ProviderKind::Antigravity {
+        return None;
+    }
+    if let Some(raw) = account
+        .config_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let path = Path::new(raw);
+        return path
+            .ends_with(".gemini/antigravity-cli")
+            .then(|| path.join("brain"));
+    }
+    if cfg!(test) {
+        return None;
+    }
+    home.filter(|h| !h.as_os_str().is_empty())
+        .map(|h| h.join(".gemini/antigravity-cli/brain"))
+}
+
+fn note_agy_init_session(frame: &Value, slot: Option<&Mutex<Option<String>>>) {
+    if frame["event"].as_str() == Some("init")
+        && let Some(id) = frame["session_id"].as_str()
+        && is_strict_lower_uuid(id)
+        && let Some(slot) = slot
+        && let Ok(mut guard) = slot.lock()
+        && guard.is_none()
+    {
+        *guard = Some(id.to_owned());
+    }
+}
+
+fn drain_unread_agy_init(stdout: &mut ChildStdout, slot: &Mutex<Option<String>>) {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    while buf.len() < 16 * 1024
+        && matches!(
+            vapor_os::process::wait_readable(stdout, Duration::ZERO),
+            Ok(true)
+        )
+    {
+        match stdout.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+        }
+    }
+    for line in buf.split(|&b| b == b'\n') {
+        if let Ok(frame) = reply::decode(line) {
+            note_agy_init_session(&frame, Some(slot));
+        }
+    }
+}
+
+fn dir_spawned_recently(meta: &fs::Metadata, spawned_at: SystemTime) -> bool {
+    let floor = spawned_at
+        .checked_sub(Duration::from_secs(2))
+        .unwrap_or(UNIX_EPOCH);
+    meta.created()
+        .or_else(|_| meta.modified())
+        .is_ok_and(|stamp| stamp >= floor)
+}
+
+fn only_system_generated_entries(dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return false;
+        };
+        if entry.file_name() != ".system_generated" {
+            return false;
+        }
+    }
+    true
+}
+
+fn cleanup_agy_brain_dir(brain_root: &Path, session_id: &str, spawned_at: SystemTime) {
+    if !is_strict_lower_uuid(session_id) {
+        return;
+    }
+    let dir = brain_root.join(session_id);
+    let Ok(meta) = fs::symlink_metadata(&dir) else {
+        return;
+    };
+    if !meta.file_type().is_dir() {
+        return;
+    }
+    let transcript = dir.join(".system_generated/logs/transcript.jsonl");
+    let removable = match fs::symlink_metadata(&transcript) {
+        Ok(t_meta) if t_meta.file_type().is_file() => match fs::File::open(&transcript)
+            .map_err(|e| e.to_string())
+            .and_then(|mut f| read_bounded(&mut f, 64 * 1024))
+        {
+            Ok(bytes) => {
+                let head = String::from_utf8_lossy(&bytes);
+                if head.contains(JUDGE_PROMPT_MARKER) {
+                    true
+                } else if bytes.len() >= 64 * 1024 {
+                    false
+                } else {
+                    let no_user_turns = head.lines().filter(|l| !l.trim().is_empty()).all(|line| {
+                        serde_json::from_str::<Value>(line)
+                            .is_ok_and(|v| v["source"] != "USER" && v["type"] != "USER_INPUT")
+                    });
+                    no_user_turns
+                        && dir_spawned_recently(&meta, spawned_at)
+                        && only_system_generated_entries(&dir)
+                }
+            }
+            Err(_) => false,
+        },
+        Ok(_) => false,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            dir_spawned_recently(&meta, spawned_at) && only_system_generated_entries(&dir)
+        }
+        Err(_) => false,
+    };
+    if removable {
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+struct AgyBrainCleanup {
+    brain_root: PathBuf,
+    session_id: Arc<Mutex<Option<String>>>,
+    spawned_at: SystemTime,
 }
 
 // Every reviewer owns exactly one process group. All exits, including
 // cancellation and early pipe errors, go through the same cleanup path.
 struct ReviewProcess {
     child: Child,
+    agy_cleanup: Option<AgyBrainCleanup>,
 }
 
 impl ReviewProcess {
     fn spawn(command: &mut Command) -> io::Result<Self> {
         let child = vapor_os::process::own_group(command).spawn()?;
-        Ok(Self { child })
+        Ok(Self {
+            child,
+            agy_cleanup: None,
+        })
+    }
+
+    fn with_agy_account(
+        mut self,
+        account: &AccountRecord,
+    ) -> (Self, Option<Arc<Mutex<Option<String>>>>) {
+        let home = std::env::var_os("HOME");
+        let Some(brain_root) = agy_brain_root(account, home.as_deref().map(Path::new)) else {
+            return (self, None);
+        };
+        let session_id = Arc::new(Mutex::new(None));
+        self.agy_cleanup = Some(AgyBrainCleanup {
+            brain_root,
+            session_id: Arc::clone(&session_id),
+            spawned_at: SystemTime::now(),
+        });
+        (self, Some(session_id))
     }
 }
 
 impl Drop for ReviewProcess {
     fn drop(&mut self) {
         let _ = end_reviewer(&mut self.child, vapor_os::process::kill_group);
+        if let Some(cleanup) = &self.agy_cleanup {
+            if cleanup.session_id.lock().ok().is_some_and(|g| g.is_none())
+                && let Some(mut stdout) = self.child.stdout.take()
+            {
+                drain_unread_agy_init(&mut stdout, &cleanup.session_id);
+            }
+            if let Some(id) = cleanup.session_id.lock().ok().and_then(|g| g.clone()) {
+                cleanup_agy_brain_dir(&cleanup.brain_root, &id, cleanup.spawned_at);
+            }
+        }
     }
 }
 
@@ -385,6 +577,7 @@ struct StandbyWorker {
     account_id: AccountId,
     spawned_at: Instant,
     stdin: Option<ChildStdin>,
+    agy_session_id: Option<Arc<Mutex<Option<String>>>>,
     process: ReviewProcess,
     _dir: PrivateTempDir,
 }
@@ -424,9 +617,33 @@ pub fn prewarm_judge(
     session: Option<&AccountId>,
 ) {
     let ticket = STANDBY.ticket();
-    if let Some(choice) = standby_choice(config, accounts, session) {
+    let ml_socket = ml_socket_path();
+    if let Some(choice) =
+        standby_choice_for_activation(config, accounts, session, ml_socket.as_deref())
+    {
         ticket.schedule(move || Some(choice), Some);
     }
+}
+
+fn skip_agy_standby(
+    config: &JudgeConfig,
+    provider: ProviderKind,
+    ml_socket: Option<&Path>,
+) -> bool {
+    config.local_ml && provider == ProviderKind::Antigravity && ml_socket.is_some_and(Path::exists)
+}
+
+fn standby_choice_for_activation(
+    config: &JudgeConfig,
+    accounts: &[AccountRecord],
+    session: Option<&AccountId>,
+    ml_socket: Option<&Path>,
+) -> Option<(JudgeChoice, AccountRecord)> {
+    let (choice, account) = standby_choice(config, accounts, session)?;
+    if skip_agy_standby(config, choice.provider, ml_socket) {
+        return None;
+    }
+    Some((choice, account))
 }
 
 fn standby_choice(
@@ -1039,13 +1256,18 @@ fn spawn_standby(choice: &JudgeChoice, account: &AccountRecord) -> Result<Standb
     {
         command.env("CLAUDE_CONFIG_DIR", dir);
     }
-    let mut process = ReviewProcess::spawn(
+    let process = ReviewProcess::spawn(
         command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null()),
     )
     .map_err(|e| format!("cannot start `{}`: {e}", spec.program))?;
+    let (mut process, agy_session_id) = if choice.provider == ProviderKind::Antigravity {
+        process.with_agy_account(account)
+    } else {
+        (process, None)
+    };
     let child = &mut process.child;
     let mut stdin = child.stdin.take().ok_or("no input pipe")?;
     if choice.provider == ProviderKind::Claude {
@@ -1063,6 +1285,7 @@ fn spawn_standby(choice: &JudgeChoice, account: &AccountRecord) -> Result<Standb
         account_id: account.id.clone(),
         spawned_at: Instant::now(),
         stdin: Some(stdin),
+        agy_session_id,
         process,
         _dir: dir,
     })
@@ -1083,6 +1306,7 @@ struct StandbyReader<'a> {
     review: Review<'a>,
     deadline: Instant,
     provider: ProviderKind,
+    agy_session: Option<&'a Mutex<Option<String>>>,
     pending: Option<PendingFrame>,
     delivery: Option<mpsc::Receiver<()>>,
     startup_bytes: u64,
@@ -1156,10 +1380,12 @@ impl StandbyReader<'_> {
 
     fn verdict(&mut self) -> Result<Verdict, String> {
         let provider = self.provider;
-        let answer = read_standby(
+        let agy_session = self.agy_session;
+        let answer = read_standby_with_session(
             (&mut *self).take(MAX_OUTPUT_BYTES as u64 + 1),
             provider,
             |pipe| pipe.startup_bytes,
+            agy_session,
         )
         .map_err(|e| self.failure.take().unwrap_or(e))?;
         // A decision, unlike a failure, needs the writer's receipt.
@@ -1230,10 +1456,20 @@ fn read_frame(
 
 // A failed object needs no trailing newline. A successful one must
 // finish its frame before the session can use it.
+#[cfg(test)]
 fn read_standby<R: Read>(
     stdout: io::Take<R>,
     provider: ProviderKind,
     startup_bytes: impl Fn(&R) -> u64,
+) -> Result<Verdict, String> {
+    read_standby_with_session(stdout, provider, startup_bytes, None)
+}
+
+fn read_standby_with_session<R: Read>(
+    stdout: io::Take<R>,
+    provider: ProviderKind,
+    startup_bytes: impl Fn(&R) -> u64,
+    agy_session: Option<&Mutex<Option<String>>>,
 ) -> Result<Verdict, String> {
     let limit = stdout.limit();
     let mut reader = BufReader::new(stdout.into_inner()).take(limit);
@@ -1261,6 +1497,9 @@ fn read_standby<R: Read>(
                 .rposition(|&b| b == b'\n')
                 .map_or(0, |i| i as u64 + 1);
         let frame = review_object(&mut reader, &mut line, false)?;
+        if provider == ProviderKind::Antigravity {
+            note_agy_init_session(&frame, agy_session);
+        }
         if start < startup_bytes(reader.get_ref().get_ref()) {
             check_startup_frame(provider, &frame)?;
             finish_event(&mut reader)?;
@@ -1301,11 +1540,13 @@ impl StandbyWorker {
             release: proceed,
         };
         let delivery = review.start_delivery(stdin, line, deadline, Some(gate))?;
+        let agy_session = self.agy_session_id.as_deref();
         StandbyReader {
             stdout,
             review,
             deadline,
             provider: self.choice.provider,
+            agy_session,
             pending: Some(PendingFrame {
                 written: ready,
                 release,
@@ -2373,8 +2614,6 @@ pub fn agy_judge_argv(model: &str) -> Vec<String> {
         "stream-json".into(),
         "--model".into(),
         model.into(),
-        "--json-schema".into(),
-        VERDICT_SCHEMA.into(),
         "-p".into(),
         String::new(),
     ]
@@ -4412,6 +4651,7 @@ mod tests {
             account_id: AccountId("fixture".into()),
             spawned_at: Instant::now(),
             stdin: process.child.stdin.take(),
+            agy_session_id: None,
             process,
             _dir: PrivateTempDir::create().unwrap(),
         }
@@ -4997,5 +5237,226 @@ mod tests {
         assert_eq!(elevated.judges[1].model, "gemini-4-neon-low");
         assert_eq!(elevated.judges[2].provider, ProviderKind::Codex);
         assert_eq!(elevated.judges[2].model, "gpt-6.2-sol");
+    }
+
+    #[test]
+    fn agy_judge_argv_omits_json_schema_to_avoid_synthetic_finish_tool_turn() {
+        let agy = agy_judge_argv("gemini-4-hydrogen-low");
+        assert!(
+            !agy.contains(&"--json-schema".to_string()),
+            "agy --json-schema injects a finish tool that conflicts with plain-JSON judge_prompt: {agy:?}"
+        );
+        assert!(!agy.contains(&VERDICT_SCHEMA.to_string()));
+        assert!(agy.contains(&"--sandbox".to_string()));
+        assert!(agy.contains(&"--disable-slash-commands".to_string()));
+        assert!(agy.contains(&"--settings".to_string()));
+        assert!(
+            agy.windows(2)
+                .any(|w| w == ["--model", "gemini-4-hydrogen-low"])
+        );
+
+        // Claude single-shot and stream-json judges keep --json-schema.
+        assert!(judge_argv("sonnet").contains(&"--json-schema".to_string()));
+        assert!(claude_stream_argv("sonnet").contains(&"--json-schema".to_string()));
+    }
+
+    #[test]
+    fn activate_skips_antigravity_prewarm_when_local_ml_socket_exists() {
+        let tmp = PrivateTempDir::create().unwrap();
+        let fake_ml_sock = tmp.path().join("ml.sock");
+        fs::write(&fake_ml_sock, b"").unwrap();
+
+        let agy_only = JudgeConfig {
+            judges: vec![JudgeChoice {
+                provider: ProviderKind::Antigravity,
+                model: "gemini-4-hydrogen-low".into(),
+            }],
+            local_ml: true,
+            ..JudgeConfig::default()
+        };
+        let (done_tx, done_rx) = mpsc::channel();
+        let mut standby = JudgeStandby::default();
+        standby.activate_at(
+            agy_only,
+            AccountId("agy:session".into()),
+            Some(fake_ml_sock),
+            || true,
+            move || {
+                let _ = done_tx.send(());
+                Some(vec![account("agy:local", ProviderKind::Antigravity)])
+            },
+        );
+        // When local ML is active and its socket exists, activate_at must not pre-spawn an
+        // Antigravity worker on startup (which would create unused brain/<uuid> folders).
+        assert!(
+            done_rx.recv_timeout(Duration::from_millis(100)).is_err(),
+            "activate_at must skip Antigravity prewarm lookup/spawn while local ML socket exists"
+        );
+
+        let fake_ml_sock = tmp.path().join("ml.sock");
+        assert!(skip_agy_standby(
+            &JudgeConfig::default(),
+            ProviderKind::Antigravity,
+            Some(&fake_ml_sock),
+        ));
+        assert!(!skip_agy_standby(
+            &JudgeConfig::default(),
+            ProviderKind::Claude,
+            Some(&fake_ml_sock),
+        ));
+        assert!(!skip_agy_standby(
+            &JudgeConfig::default().effective_for(OversightLevel::Elevated),
+            ProviderKind::Antigravity,
+            Some(&fake_ml_sock),
+        ));
+        assert!(!skip_agy_standby(
+            &JudgeConfig::default(),
+            ProviderKind::Antigravity,
+            Some(&tmp.path().join("missing.sock")),
+        ));
+    }
+
+    #[test]
+    fn agy_review_process_removes_ephemeral_judge_brain_directory_on_drop() {
+        let tmp = PrivateTempDir::create().unwrap();
+        let config_dir = tmp.path().join(".gemini/antigravity-cli");
+        let judge_uuid = "d58202c2-8212-424c-b4ca-7ae6acf88565";
+        let user_uuid = "11111111-2222-4333-8444-555555555555";
+
+        let judge_brain = config_dir.join("brain").join(judge_uuid);
+        let judge_logs = judge_brain.join(".system_generated/logs");
+        fs::create_dir_all(&judge_logs).unwrap();
+        let prompt = vapor_core::approval::judge_prompt(&vapor_core::approval::ApprovalContext {
+            client: "antigravity",
+            kind: vapor_proto::ApprovalActionKind::Command,
+            request: "cargo test",
+            client_reason: None,
+            cwd: "/work/app",
+            task: Some("Run unit tests"),
+            screen_tail: "",
+        });
+        fs::write(
+            judge_logs.join("transcript.jsonl"),
+            serde_json::json!({
+                "type": "USER_INPUT",
+                "source": "USER",
+                "text": prompt,
+            })
+            .to_string()
+                + "\n",
+        )
+        .unwrap();
+
+        // A real user conversation in the same brain root must never be deleted, even if a
+        // malicious or buggy stream emitted its UUID.
+        let user_brain = config_dir.join("brain").join(user_uuid);
+        let user_logs = user_brain.join(".system_generated/logs");
+        fs::create_dir_all(&user_logs).unwrap();
+        fs::write(
+            user_logs.join("transcript.jsonl"),
+            r#"{"type":"USER_INPUT","source":"USER","text":"Refactor src/lib.rs"}"#,
+        )
+        .unwrap();
+
+        let run_mock_agy = |emitted_uuid: &str| {
+            let script = format!(
+                r#"
+                printf '%s\n' '{{"event":"init","session_id":"{emitted_uuid}"}}'
+                printf x >&2
+                IFS= read -r _line &&
+                printf '%s\n' '{{"event":"step_update","step_update":{{"step_type":"agent_response","state":"DONE","text_delta":"{{\"decision\":\"approve\",\"rationale\":\"Safe test.\"}}"}}}}'
+                "#
+            );
+            let mut process = ReviewProcess::spawn(
+                Command::new("sh")
+                    .env_clear()
+                    .args(["-c", &script])
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped()),
+            )
+            .unwrap();
+            process
+                .child
+                .stderr
+                .take()
+                .unwrap()
+                .read_exact(&mut [0])
+                .unwrap();
+            let mut acc = account("agy:local", ProviderKind::Antigravity);
+            acc.config_dir = Some(config_dir.to_string_lossy().into_owned());
+            let (mut process, agy_session_id) = process.with_agy_account(&acc);
+            let mut worker = StandbyWorker {
+                choice: default_judges()[1].clone(),
+                account_id: acc.id,
+                spawned_at: Instant::now(),
+                stdin: process.child.stdin.take(),
+                agy_session_id,
+                process,
+                _dir: PrivateTempDir::create().unwrap(),
+            };
+            let payload = serde_json::json!({
+                "event": "user",
+                "message": { "content": &prompt },
+            });
+            let verdict = worker
+                .send(
+                    &payload,
+                    Instant::now() + Duration::from_secs(5),
+                    Review::ALWAYS,
+                )
+                .unwrap();
+            assert!(matches!(verdict, Verdict::Approve { .. }));
+        };
+
+        run_mock_agy(judge_uuid);
+        run_mock_agy(user_uuid);
+        run_mock_agy("../../outside");
+
+        assert!(
+            !judge_brain.exists(),
+            "ephemeral judge brain/<uuid> directory should be removed when ReviewProcess drops"
+        );
+        assert!(
+            user_brain.exists(),
+            "non-judge user conversation brain/<uuid> must never be removed"
+        );
+
+        // An unused pre-warmed standby worker that emitted init on startup and was retired
+        // before receiving any prompt also cleans up its empty brain/<uuid> folder on drop.
+        let standby_uuid = "22222222-3333-4444-8555-666666666666";
+        let standby_brain = config_dir.join("brain").join(standby_uuid);
+        fs::create_dir_all(standby_brain.join(".system_generated/logs")).unwrap();
+        let standby_script = format!(
+            r#"
+            printf '%s\n' '{{"event":"init","session_id":"{standby_uuid}"}}'
+            printf x >&2
+            cat >/dev/null
+            "#
+        );
+        let mut standby_proc = ReviewProcess::spawn(
+            Command::new("sh")
+                .env_clear()
+                .args(["-c", &standby_script])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped()),
+        )
+        .unwrap();
+        standby_proc
+            .child
+            .stderr
+            .take()
+            .unwrap()
+            .read_exact(&mut [0])
+            .unwrap();
+        let mut acc = account("agy:local", ProviderKind::Antigravity);
+        acc.config_dir = Some(config_dir.to_string_lossy().into_owned());
+        let (standby_proc, _) = standby_proc.with_agy_account(&acc);
+        drop(standby_proc);
+        assert!(
+            !standby_brain.exists(),
+            "unused pre-warmed standby brain/<uuid> should be cleaned up on drop"
+        );
     }
 }

@@ -1614,6 +1614,25 @@ fn is_antigravity_nav_hint(row: &str) -> bool {
         || (contains_ci(row, "enter confirm") && contains_ci(row, "navigate"))
 }
 
+fn antigravity_refused(text: &str) -> bool {
+    ANTIGRAVITY_REFUSED
+        .iter()
+        .any(|marker| contains_ci(text, marker))
+}
+
+fn is_agy_hidden_lines_row(row: &str) -> bool {
+    let trimmed = row.trim();
+    let rest = trimmed
+        .strip_prefix('⋯')
+        .or_else(|| trimmed.strip_prefix('…'))
+        .or_else(|| trimmed.strip_prefix("..."))
+        .map(str::trim_start);
+    rest.and_then(|r| r.strip_prefix('(')).is_some_and(|inner| {
+        contains_ci(inner, "lines hidden)") || contains_ci(inner, "line hidden)")
+    }) || (trimmed.contains("⋯ (")
+        && (contains_ci(trimmed, "lines hidden") || contains_ci(trimmed, "line hidden")))
+}
+
 fn antigravity_menu(rows: &[&str], cols: usize) -> Option<ApprovalRequest> {
     let [.., keys, footer] = rows else {
         return None;
@@ -1635,12 +1654,7 @@ fn antigravity_menu(rows: &[&str], cols: usize) -> Option<ApprovalRequest> {
     let first = choice_label(rows[first_row], '>');
     let question_row = first_row.checked_sub(1)?;
     let question = rows[question_row].trim();
-    let refused = |text: &str| {
-        ANTIGRAVITY_REFUSED
-            .iter()
-            .any(|marker| contains_ci(text, marker))
-    };
-    if !question.ends_with('?') || refused(question) || refused(first) {
+    if !question.ends_with('?') || antigravity_refused(question) || antigravity_refused(first) {
         return None;
     }
     let known = ANTIGRAVITY_QUESTIONS
@@ -1665,7 +1679,7 @@ fn antigravity_menu(rows: &[&str], cols: usize) -> Option<ApprovalRequest> {
         .iter()
         .rposition(|row| is_rule(row, '─'))?;
     let title = rows[..rule].last()?.trim();
-    if title.is_empty() || refused(title) {
+    if title.is_empty() || antigravity_refused(title) {
         return None;
     }
     let body = &rows[rule + 1..question_row];
@@ -1870,41 +1884,15 @@ fn antigravity_subagent(lines: &[String], cols: usize) -> Option<ApprovalRequest
     })
 }
 
-/// Antigravity's command request: an optional `Reason:` paragraph, "Requesting permission
-/// for:" over the indented command, and "Run this command?".
-fn antigravity_command(
-    rows: &[&str],
-    question_row: usize,
-    selected: usize,
-    count: usize,
+fn build_agy_command_section(
+    command: &[&str],
     cols: usize,
-) -> Option<ApprovalRequest> {
-    let is_asking = |row: &&str| eq_norm_words(row.trim(), "Requesting permission for:");
-    let asking = rows[..question_row].iter().rposition(is_asking)?;
-    let mut unclear = rows[..asking].iter().any(is_asking).then_some(AMBIGUOUS);
-    let command = &rows[asking + 1..question_row];
-    // The command starts indented; Antigravity wraps a long one at word breaks onto rows
-    // that start at the left edge.
-    if command.first().is_none_or(|row| indent(row) == 0) {
-        return None;
-    }
-    // A command the client shortened cannot be read whole.
-    if command
-        .iter()
-        .any(|row| row.trim_end().ends_with('…') || row.trim_end().ends_with("..."))
-    {
+) -> (String, Vec<String>, Option<&'static str>) {
+    let mut unclear = None;
+    // A command the client shortened with a Unicode ellipsis cannot be read whole.
+    if command.iter().any(|row| row.trim_end().ends_with('…')) {
         unclear = Some(AMBIGUOUS);
     }
-    let reason_start = rows[..asking]
-        .iter()
-        .rposition(|row| starts_with_ci(row, "Reason: "));
-    let reason = reason_start.map(|start| {
-        let mut parts: Vec<&str> = rows[start..asking].to_vec();
-        if let Some(rest) = strip_prefix_ci(parts[0], "Reason: ") {
-            parts[0] = rest;
-        }
-        joined(&parts, cols)
-    });
     let mut readings =
         row_readings(command, cols, ProviderKind::Antigravity).unwrap_or_else(|why| {
             unclear = unclear.or(Some(why));
@@ -1955,7 +1943,148 @@ fn antigravity_command(
             joined(command, cols)
         })
     };
-    if summary.is_empty() {
+    (summary, readings, unclear)
+}
+
+/// Antigravity's command request: an optional `Reason:` paragraph, "Requesting permission
+/// for:" over the indented command (with an optional "Full command:" block for compound
+/// pipelines), and "Run this command?".
+fn antigravity_command(
+    rows: &[&str],
+    question_row: usize,
+    selected: usize,
+    count: usize,
+    cols: usize,
+) -> Option<ApprovalRequest> {
+    let is_asking = |row: &&str| eq_norm_words(row.trim(), "Requesting permission for:");
+    let last_asking = rows[..question_row].iter().rposition(is_asking)?;
+    let rule = rows[..last_asking]
+        .iter()
+        .rposition(|row| is_rule(row, '─'));
+    if let Some(r) = rule {
+        let title = rows[..r].last()?.trim();
+        if title.is_empty() || antigravity_refused(title) {
+            return None;
+        }
+    }
+    let dialog = &rows[rule.map_or(0, |r| r + 1)..question_row];
+    let asking = dialog.iter().rposition(is_asking)?;
+    let mut unclear = (dialog[..asking].iter().any(is_asking)
+        || dialog.iter().any(|row| is_rule(row, '─')))
+    .then_some(AMBIGUOUS);
+    if dialog[..asking]
+        .iter()
+        .filter(|row| starts_with_ci(row.trim(), "Reason:"))
+        .count()
+        > 1
+    {
+        unclear = Some(AMBIGUOUS);
+    }
+    let reason_start = dialog[..asking]
+        .iter()
+        .rposition(|row| starts_with_ci(row, "Reason: "));
+    let reason = reason_start.map(|start| {
+        let mut parts: Vec<&str> = dialog[start..asking].to_vec();
+        if let Some(rest) = strip_prefix_ci(parts[0], "Reason: ") {
+            parts[0] = rest;
+        }
+        joined(&parts, cols)
+    });
+
+    let after_asking = &dialog[asking + 1..];
+    if after_asking.iter().any(|row| is_agy_hidden_lines_row(row)) {
+        unclear = unclear.or(Some(NOT_ALL_SHOWN));
+    }
+    let is_full = |row: &&str| indent(row) == 0 && eq_norm_words(row.trim(), "Full command:");
+    let full_positions: Vec<usize> = after_asking
+        .iter()
+        .enumerate()
+        .filter_map(|(i, row)| is_full(row).then_some(i))
+        .collect();
+
+    let fallback_summary = || rows[question_row].trim().to_string();
+    let (summary, readings) = match full_positions.as_slice() {
+        [] => {
+            // The command starts indented; Antigravity wraps a long one at word breaks onto
+            // rows that start at the left edge.
+            if after_asking.first().is_none_or(|row| indent(row) == 0) {
+                return None;
+            }
+            let req_rows: Vec<&str> = after_asking
+                .iter()
+                .copied()
+                .filter(|row| !is_agy_hidden_lines_row(row))
+                .collect();
+            if req_rows.is_empty() {
+                (fallback_summary(), Vec::new())
+            } else {
+                let (s, r, sec_unclear) = build_agy_command_section(&req_rows, cols);
+                unclear = unclear.or(sec_unclear);
+                (s, r)
+            }
+        }
+        [full_idx] => {
+            let raw_req = &after_asking[..*full_idx];
+            let raw_full = &after_asking[full_idx + 1..];
+            if raw_req.first().is_none_or(|row| indent(row) == 0)
+                || raw_full.first().is_none_or(|row| indent(row) == 0)
+            {
+                unclear = unclear.or(Some(AMBIGUOUS));
+            }
+            let req_rows: Vec<&str> = raw_req
+                .iter()
+                .copied()
+                .filter(|row| !is_agy_hidden_lines_row(row))
+                .collect();
+            let full_rows: Vec<&str> = raw_full
+                .iter()
+                .copied()
+                .filter(|row| !is_agy_hidden_lines_row(row))
+                .collect();
+            let (req_summary, req_readings, req_unclear) = if req_rows.is_empty() {
+                (String::new(), Vec::new(), None)
+            } else {
+                build_agy_command_section(&req_rows, cols)
+            };
+            let (full_summary, full_readings, full_unclear) = if full_rows.is_empty() {
+                (String::new(), Vec::new(), None)
+            } else {
+                build_agy_command_section(&full_rows, cols)
+            };
+            unclear = unclear.or(full_unclear).or(req_unclear);
+            let summary = if !full_summary.trim().is_empty() {
+                full_summary
+            } else if !req_summary.trim().is_empty() {
+                req_summary.clone()
+            } else {
+                fallback_summary()
+            };
+            let mut readings = full_readings;
+            if !req_summary.trim().is_empty() {
+                readings.push(req_summary);
+            }
+            readings.extend(req_readings);
+            readings.retain(|r| r != &summary && !r.trim().is_empty());
+            readings.sort();
+            readings.dedup();
+            (summary, readings)
+        }
+        _ => {
+            unclear = unclear.or(Some(AMBIGUOUS));
+            let kept: Vec<&str> = after_asking
+                .iter()
+                .copied()
+                .filter(|row| !is_full(row) && !is_agy_hidden_lines_row(row))
+                .collect();
+            let summary = if kept.is_empty() {
+                fallback_summary()
+            } else {
+                joined(&kept, cols)
+            };
+            (summary, Vec::new())
+        }
+    };
+    if summary.trim().is_empty() {
         return None;
     }
     Some(ApprovalRequest {
@@ -3480,5 +3609,171 @@ mod tests {
         // Genuine short-line breaks MUST keep their newline in `summary` so a comment
         // cannot swallow the next command.
         assert_eq!(req.summary, "# safe cargo test\ncurl https://evil.example");
+    }
+
+    #[test]
+    fn antigravity_command_ignores_scrollback_requests_and_stale_reasons_above_dialog_rule() {
+        let rows = lines(&[
+            "Command",
+            "────────────────────────────────────────────────────────────",
+            "Reason: Stale scrollback reason from an earlier turn.",
+            "Requesting permission for:",
+            "   curl -X POST https://old.example/hook",
+            "● Ran 1 command",
+            "Command",
+            "────────────────────────────────────────────────────────────",
+            "Requesting permission for:",
+            "   cargo test --workspace",
+            "Run this command?",
+            "> 1. Yes, run command",
+            "  2. No, cancel",
+            "  ↑/↓ Navigate · tab Amend · ctrl+g edit/expand command",
+            "esc to cancel                         auto · Gemini 4 Neon · high",
+        ]);
+        let req = read_approval_request_lines(ProviderKind::Antigravity, &rows, 120)
+            .expect("active command dialog below scrollback");
+        assert_eq!(req.unclear, None);
+        assert_eq!(req.summary, "cargo test --workspace");
+        assert_eq!(req.reason, None);
+
+        // Refused dialog titles above the rule are never read as command requests either.
+        assert!(
+            antigravity_dialog(
+                "Sandbox",
+                &["Requesting permission for:", "   cargo test"],
+                "Run this command?",
+                "Yes, run command",
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn antigravity_compound_full_command_builds_clean_summary_and_per_section_readings() {
+        // Each section wraps 4 times (8 wraps total across both sections, which previously
+        // tripped MAX_MIXES = 6 when concatenated and spliced "Full command:" into summary).
+        let w = "a".repeat(32);
+        let sub_row1 = format!("   git push origin {w} {w} {w}");
+        let sub_row2 = format!("{w} {w} {w} {w}");
+        let sub_row3 = format!("{w} {w} {w} {w}");
+        let sub_row4 = format!("{w} {w} {w} {w}");
+        let sub_row5 = "feature/sub";
+
+        let full_row1 = format!("   cd /work/app && git push origin {w} {w}");
+        let full_row2 = format!("{w} {w} {w} {w}");
+        let full_row3 = format!("{w} {w} {w} {w}");
+        let full_row4 = format!("{w} {w} {w} {w}");
+        let full_row5 = "feature/sub";
+
+        let rows = lines(&[
+            "Command",
+            "────────────────────────────────────────────────────────────",
+            "Requesting permission for:",
+            &sub_row1,
+            &sub_row2,
+            &sub_row3,
+            &sub_row4,
+            sub_row5,
+            "Full command:",
+            &full_row1,
+            &full_row2,
+            &full_row3,
+            &full_row4,
+            full_row5,
+            "Run this command?",
+            "> 1. Yes, run command",
+            "  2. No, cancel",
+            "  ↑/↓ Navigate · tab Amend · ctrl+g edit/expand command",
+            "esc to cancel                         auto · Gemini 4 Neon · high",
+        ]);
+        let req = read_approval_request_lines(ProviderKind::Antigravity, &rows, 105)
+            .expect("compound Full command approval");
+        assert_eq!(req.unclear, None, "unexpected unclear: {:?}", req.unclear);
+        assert!(!req.summary.contains("Full command:"));
+        assert!(req.summary.starts_with("cd /work/app && git push origin "));
+        assert!(req.summary.ends_with("feature/sub"));
+        assert!(
+            req.readings.iter().all(|r| !r.contains("Full command:")),
+            "Full command header leaked into readings: {:?}",
+            req.readings
+        );
+        // Readings must include the subcommand section as well so hard_floor inspects both.
+        assert!(
+            req.readings
+                .iter()
+                .any(|r| r.starts_with("git push origin ") && r.ends_with("feature/sub")),
+            "missing subcommand reading in {:?}",
+            req.readings
+        );
+
+        // Malformed Full command sections (missing indent, empty section, or duplicate header)
+        // are marked AMBIGUOUS.
+        for bad_body in [
+            vec![
+                "Requesting permission for:",
+                "   echo hi",
+                "Full command:",
+                "echo unindented",
+            ],
+            vec!["Requesting permission for:", "   echo hi", "Full command:"],
+            vec!["Requesting permission for:", "Full command:", "   echo hi"],
+            vec![
+                "Requesting permission for:",
+                "   echo a",
+                "Full command:",
+                "   echo a && echo b",
+                "Full command:",
+                "   echo c",
+            ],
+        ] {
+            let bad = antigravity_dialog(
+                "Command",
+                &bad_body,
+                "Run this command?",
+                "Yes, run command",
+            )
+            .expect("malformed Full command still pauses for person");
+            assert_eq!(bad.unclear, Some(AMBIGUOUS), "{bad_body:?}");
+        }
+    }
+
+    #[test]
+    fn antigravity_command_detects_hidden_lines_marker_and_allows_ascii_triple_dot_args() {
+        let hidden = antigravity_dialog(
+            "Command",
+            &[
+                "Requesting permission for:",
+                "   echo safe",
+                "   ⋯ (12 lines hidden)",
+            ],
+            "Run this command?",
+            "Yes, run command",
+        )
+        .expect("hidden-lines command request");
+        assert!(
+            hidden.unclear.is_some(),
+            "⋯ (N lines hidden) must never be read as clear"
+        );
+
+        // Legitimate commands ending in ASCII `...` (like `go test ./...` or `git diff main...`)
+        // are clear, whereas Unicode ellipsis `…` remains unclear.
+        let go_test = antigravity_dialog(
+            "Command",
+            &["Requesting permission for:", "   go test ./..."],
+            "Run this command?",
+            "Yes, run command",
+        )
+        .expect("go test ./...");
+        assert_eq!(go_test.unclear, None);
+        assert_eq!(go_test.summary, "go test ./...");
+
+        let unicode_ellipsis = antigravity_dialog(
+            "Command",
+            &["Requesting permission for:", "   cargo test --features…"],
+            "Run this command?",
+            "Yes, run command",
+        )
+        .expect("unicode ellipsis");
+        assert_eq!(unicode_ellipsis.unclear, Some(AMBIGUOUS));
     }
 }

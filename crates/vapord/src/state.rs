@@ -894,6 +894,7 @@ impl DaemonState {
                         })?;
                         ledger.restore_token_watermark(watermark);
                     }
+                    let now = Self::now_secs();
                     for mut account in snapshot.accounts {
                         if let Some(mut meta) =
                             vapor_proto::ExclusiveSlotMeta::from_record(&account)
@@ -902,9 +903,11 @@ impl DaemonState {
                             meta.state = vapor_proto::ExclusiveSlotState::Parked;
                             meta.apply_to_record(&mut account);
                         }
+                        let account_id = account.id.clone();
                         ledger.upsert_account(account);
+                        ledger.sync_meter_readiness(&account_id, now);
                     }
-                    ledger.restore_leases(snapshot.leases, Self::now_secs());
+                    ledger.restore_leases(snapshot.leases, now);
                 }
                 Err(err) if err.kind() == io::ErrorKind::NotFound => {}
                 Err(err) => return Err(err),
@@ -4278,6 +4281,7 @@ impl DaemonState {
                 meta.apply_to_record(&mut account);
             }
             ledger.upsert_account(account);
+            ledger.sync_meter_readiness(&account_id, Self::now_secs());
             let stored = ledger
                 .get_account(&account_id)
                 .cloned()
@@ -4893,10 +4897,13 @@ impl DaemonState {
                                 ledger.observe_account_readiness(&account.id, account.readiness);
                             }
                         }
-                        let stored_row = match account.usage {
+                        let mut stored_row = match account.usage {
                             Some(usage) => ledger.update_account_usage(&account.id, usage),
                             None => ledger.clear_account_usage(&account.id),
                         };
+                        if ledger.sync_meter_readiness(&account.id, now) {
+                            stored_row = ledger.get_account(&account.id).cloned();
+                        }
                         if let (Some(row), Some(version)) =
                             (stored_row, ledger.account_revision(&account.id))
                         {
@@ -4926,6 +4933,9 @@ impl DaemonState {
                         updated = ledger.update_account_usage(&account.id, usage);
                     } else if clear {
                         updated = ledger.clear_account_usage(&account.id);
+                    }
+                    if ledger.sync_meter_readiness(&account.id, now) {
+                        updated = ledger.get_account(&account.id).cloned();
                     }
                     if let Some(row) = updated {
                         let version = ledger.account_revision(&row.id).expect("enrolled account");
@@ -6960,5 +6970,175 @@ mod tests {
         assert!(capped_active.iter().all(|p| p.active_rex_session));
 
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[tokio::test]
+    async fn state_load_and_usage_probes_sync_meter_readiness_without_clobbering_holds() {
+        use vapor_proto::{BasisPoints, QuotaWindow, UsageSnapshot};
+
+        let dir = unique_test_dir("meter-readiness-sync");
+        let state_path = dir.join("pool.json");
+        let home = dir.join("home");
+        let agy_profile = home.join(".gemini/antigravity-cli");
+        std::fs::create_dir_all(&agy_profile).unwrap();
+        let now = DaemonState::now_secs();
+
+        let full_usage = UsageSnapshot {
+            observed_at_secs: now,
+            five_hour: None,
+            weekly: Some(QuotaWindow {
+                used: BasisPoints::FULL,
+                resets_at_secs: Some(now + 3_600),
+                window_secs: 604_800,
+            }),
+            groups: vec![],
+            earned_reset_available: false,
+        };
+
+        let codex_ready_but_full = AccountRecord {
+            facets: Default::default(),
+            id: AccountId("codex:full".into()),
+            label: "Codex Full".into(),
+            provider: ProviderKind::Codex,
+            host_id: Some(HostId("local".into())),
+            pinned_host: None,
+            config_dir: None,
+            readiness: AccountReadiness::Ready,
+            usage: Some(full_usage.clone()),
+            active_sessions: 0,
+            active_frontier_sessions: 0,
+            supports_images: true,
+        };
+        let claude_held_and_full = AccountRecord {
+            facets: Default::default(),
+            id: AccountId("claude:held".into()),
+            label: "Claude Held".into(),
+            provider: ProviderKind::Claude,
+            host_id: Some(HostId("local".into())),
+            pinned_host: None,
+            config_dir: None,
+            readiness: AccountReadiness::Held {
+                reason: "manual pause".into(),
+            },
+            usage: Some(full_usage),
+            active_sessions: 0,
+            active_frontier_sessions: 0,
+            supports_images: true,
+        };
+        let agy_ready = AccountRecord {
+            facets: Default::default(),
+            id: AccountId("antigravity:local".into()),
+            label: "AGY Local".into(),
+            provider: ProviderKind::Antigravity,
+            host_id: Some(HostId("local".into())),
+            pinned_host: None,
+            config_dir: Some(agy_profile.to_string_lossy().into_owned()),
+            readiness: AccountReadiness::Ready,
+            usage: None,
+            active_sessions: 0,
+            active_frontier_sessions: 0,
+            supports_images: false,
+        };
+
+        let seeded = PoolSnapshot {
+            generated_at_secs: now,
+            accounts: vec![
+                codex_ready_but_full,
+                claude_held_and_full.clone(),
+                agy_ready,
+            ],
+            leases: vec![],
+            metadata: Default::default(),
+        };
+        std::fs::write(&state_path, serde_json::to_vec(&seeded).unwrap()).unwrap();
+
+        let state = DaemonState::load_for_host(
+            RoutingPolicy::default(),
+            Some(state_path.clone()),
+            None,
+            HostId("local".into()),
+        )
+        .unwrap()
+        .with_home_dir(home.clone())
+        .with_plugins(PluginRegistry::from_manifests(Vec::new()));
+
+        let loaded = state.snapshot().await;
+        let codex = loaded
+            .accounts
+            .iter()
+            .find(|a| a.id.0 == "codex:full")
+            .unwrap();
+        assert_eq!(
+            codex.readiness,
+            AccountReadiness::Limited {
+                resets_at_secs: Some(now + 3_600),
+                reason: vapor_core::ranking::METER_LIMIT.into(),
+            }
+        );
+        let held = loaded
+            .accounts
+            .iter()
+            .find(|a| a.id.0 == "claude:held")
+            .unwrap();
+        assert_eq!(held.readiness, claude_held_and_full.readiness);
+
+        // Probe reporting 100% transitions `antigravity:local` Ready -> Limited, and a
+        // subsequent probe reporting 20% restores Ready.
+        let mock_agy = dir.join("mock-agy");
+        vapor_test_support::write_executable(
+            &mock_agy,
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = \"usage\" ]; then\n  printf '{{\"buckets\":[{{\"id\":\"gemini-5h\",\"remaining_fraction\":0.0,\"reset_time\":{}}}]}}\\n'\n  exit 0\nfi\nexit 1\n",
+                now + 7_200
+            ),
+            0o755,
+        );
+        let after_full_probe = state
+            .probe_local_usage_with_home_and_bins(
+                &home,
+                mock_agy.to_str().unwrap(),
+                "/nonexistent/claude",
+                "/nonexistent/codex",
+            )
+            .await
+            .unwrap();
+        let agy_limited = after_full_probe
+            .accounts
+            .iter()
+            .find(|a| a.id.0 == "antigravity:local")
+            .unwrap();
+        assert_eq!(
+            agy_limited.readiness,
+            AccountReadiness::Limited {
+                resets_at_secs: Some(now + 7_200),
+                reason: vapor_core::ranking::METER_LIMIT.into(),
+            }
+        );
+
+        vapor_test_support::write_executable(
+            &mock_agy,
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = \"usage\" ]; then\n  printf '{{\"buckets\":[{{\"id\":\"gemini-5h\",\"remaining_fraction\":0.80,\"reset_time\":{}}}]}}\\n'\n  exit 0\nfi\nexit 1\n",
+                now + 7_200
+            ),
+            0o755,
+        );
+        let after_room_probe = state
+            .probe_local_usage_with_home_and_bins(
+                &home,
+                mock_agy.to_str().unwrap(),
+                "/nonexistent/claude",
+                "/nonexistent/codex",
+            )
+            .await
+            .unwrap();
+        let agy_restored = after_room_probe
+            .accounts
+            .iter()
+            .find(|a| a.id.0 == "antigravity:local")
+            .unwrap();
+        assert_eq!(agy_restored.readiness, AccountReadiness::Ready);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
