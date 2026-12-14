@@ -212,12 +212,14 @@ async fn handle(
                         let mut nonce = crate::local_auth::generate()
                             .map_err(|_| Error::SERVICE_UNAVAILABLE)?;
                         nonce.truncate(32);
+                        let target = Target {
+                            subject: subject.clone(),
+                            instance: live.instance.clone(),
+                            generation: nonce,
+                        };
+                        db.register_input_target(&target, now).map_err(storage)?;
                         live.input = Some(Offer {
-                            target: Target {
-                                subject: subject.clone(),
-                                instance: live.instance.clone(),
-                                generation: nonce,
-                            },
+                            target,
                             lease: lease.token,
                             wrapper_generation: generation,
                             receiver,
@@ -627,6 +629,34 @@ mod tests {
         let late = json!({"request_id":lost_id,"observation":"submitted"});
         assert_eq!(call("settle", &second, &late).await.1["phase"], "submitted");
         assert_eq!(call("read", person, &subject).await.1["idle"], false);
+        // A restart loses the in-memory offer. Registering again, even while
+        // busy, must retire undeliverable turns without waiting for a new send.
+        let claimed = json!({"subject": subject, "request_id":send["request_id"]});
+        send["request_id"] = json!("6".repeat(32));
+        assert_eq!(call("send", person, &send).await.1["phase"], "queued");
+        let queued = json!({"subject": subject, "request_id":send["request_id"]});
+        state
+            .approval_controls()
+            .0
+            .lock()
+            .unwrap()
+            .get_mut("second")
+            .unwrap()
+            .input = None;
+        assert_eq!(
+            call("receive", &second, &frame(false, revision + 3)).await,
+            (StatusCode::OK, Value::Null)
+        );
+        assert_eq!(call("status", person, &queued).await.1["phase"], "refused");
+        assert_eq!(
+            call("status", person, &claimed).await.1["phase"],
+            "outcome_unknown"
+        );
+        assert_eq!(call("status", person, &lost).await.1["phase"], "submitted");
+        assert_eq!(
+            call("receive", &second, &frame(true, revision + 4)).await,
+            (StatusCode::OK, Value::Null)
+        );
         state.ledger().write().await.release(LeaseToken(2));
         assert_eq!(
             call("receive", &second, &frame(true, revision + 2)).await.0,

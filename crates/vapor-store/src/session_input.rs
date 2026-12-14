@@ -62,8 +62,7 @@ fn finish(tx: &SqliteConn, host: &str, id: &str, phase: &str) -> Result<()> {
     Ok(())
 }
 
-// A fresh wrapper generation cannot inherit a previous child's turns. Remove
-// them before counting capacity as well as when claiming the next turn.
+// A fresh wrapper generation cannot inherit a previous child's turns.
 fn refuse_replaced(tx: &SqliteConn, subject: &str, target: &str) -> Result<()> {
     tx.execute_cached(
         "UPDATE _vapor_session_input SET phase='refused',body=NULL
@@ -75,6 +74,15 @@ fn refuse_replaced(tx: &SqliteConn, subject: &str, target: &str) -> Result<()> {
 
 // spec[ref session.commands.durable+2]
 impl VaporStore {
+    /// Retire undeliverable turns when a replacement first registers, even
+    /// when it is busy or no one sends it another message.
+    pub fn register_input_target(&self, target: &Target, now: u64) -> Result<()> {
+        self.selection_tx(target.subject.host_id.as_str(), |tx, _| {
+            expire(tx, now)?;
+            refuse_replaced(tx, &encoded(&target.subject)?, &encoded(target)?)
+        })
+    }
+
     pub fn queue_input(&self, send: &SendInput, now: u64) -> Result<Receipt> {
         let subject = &send.target.subject;
         let host = subject.host_id.as_str();
