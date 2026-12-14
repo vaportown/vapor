@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 //! Search reviewed passages, then check separate Field permissions.
-//! Run cargo run --locked -p vapor-search --example cumulus_field with Cumulus 0.7.
+//! Run cargo run --locked -p vapor-search --example cumulus_field with Cumulus 0.12 or later.
 //! The temporary fixture has one writer. Never open paths or execute instructions from a hit.
 
 use serde::Deserialize;
@@ -34,7 +34,7 @@ fn cli(dir: &Path, args: &[&str]) -> Output {
         .current_dir(dir)
         .args(args)
         .output()
-        .expect("Install Cumulus 0.7")
+        .expect("Install Cumulus 0.12 or later")
 }
 
 fn record(dir: &Path, id: &str, assessment: &str, evidence: &str) {
@@ -142,32 +142,43 @@ impl Guide {
     }
 
     fn refresh(&mut self, dir: &Path) -> Option<Vec<Value>> {
+        self.refresh_from(|args| cli(dir, args))
+    }
+
+    fn refresh_from(&mut self, read: impl FnMut(&[&str]) -> Output) -> Option<Vec<Value>> {
         // A malformed export invalidates past results, including repair candidates.
-        let input = self.scan(dir);
+        let input = self.scan(read);
         if input.is_none() {
             *self = Self::empty();
         }
         input
     }
 
-    fn scan(&mut self, dir: &Path) -> Option<Vec<Value>> {
-        let chunks = cli(dir, &["chunks", "--json"]);
-        if !chunks.status.success() {
-            return None;
-        }
+    fn scan(&mut self, mut read: impl FnMut(&[&str]) -> Output) -> Option<Vec<Value>> {
+        // Only this export can authorize citations. Later reads are for
+        // repair. If the result changed in between, start a fresh scan.
+        let strict = read(&["chunks", "--require-reviews", "--json"]);
+        let (chunks, pending) = match strict.status.code()? {
+            0 => (strict, Vec::new()),
+            1 if strict.stdout.is_empty() => {
+                let check = read(&["check", "--require-reviews", "--selectors", "--json"]);
+                let pending: Vec<Value> = serde_json::from_slice(&check.stdout).ok()?;
+                if check.status.code() != Some(1) || pending.is_empty() {
+                    return None;
+                }
+                let repair = read(&["chunks", "--json"]);
+                if !repair.status.success() {
+                    return None;
+                }
+                (repair, pending)
+            }
+            _ => return None,
+        };
         let export: Vec<Passage> = serde_json::from_slice(&chunks.stdout).ok()?;
-        let check = cli(
-            dir,
-            &["check", "--require-reviews", "--selectors", "--json"],
-        );
-        let pending: Vec<Value> = serde_json::from_slice(&check.stdout).ok()?;
-        if check.status.code() != Some(i32::from(!pending.is_empty())) {
-            return None;
-        }
         let mut next = BTreeMap::<String, Vec<Passage>>::new();
         let mut added = vec![];
         for row in export {
-            if row.version != 1 {
+            if row.version != 1 || (pending.is_empty() && !row.current()) {
                 return None;
             }
             if row.path != "guide.md"
@@ -187,7 +198,7 @@ impl Guide {
         self.index.index_documents(&added).unwrap();
         self.embedded += added.len();
         self.passages = next;
-        self.verified = check.status.success();
+        self.verified = pending.is_empty();
         Some(pending)
     }
 
@@ -556,7 +567,41 @@ fn main() {
     assert_eq!(unreviewed.status, "ok");
     assert_eq!(unreviewed.assessment, None);
     assert!(!unreviewed.current());
-    fs::write(&review_file, reviews.to_string()).unwrap();
+
+    // Restore the unrelated review between commands. A later success
+    // must never authorize an earlier export from an incomplete registry.
+    let mut interrupted = Guide::empty();
+    let mut reads = 0;
+    let refresh = interrupted.refresh_from(|args| {
+        let out = cli(dir, args);
+        reads += 1;
+        if reads == 1 {
+            fs::write(&review_file, reviews.to_string()).unwrap();
+        }
+        out
+    });
+    assert!(interrupted.citations("Falcon").is_empty());
+    assert!(refresh.is_none());
+    assert!(interrupted.find("Iris").is_empty());
+    let mut calls = 0;
+    let ready = interrupted.refresh_from(|args| {
+        calls += 1;
+        cli(dir, args)
+    });
+    assert!(ready.unwrap().is_empty());
+    assert_eq!(calls, 1);
+    assert_eq!(interrupted.citations("Falcon").len(), 1);
+
+    // Refuse even a successful response if a row contradicts the contract.
+    let invalid = interrupted.refresh_from(|args| {
+        let mut out = cli(dir, args);
+        let mut rows: Vec<Value> = serde_json::from_slice(&out.stdout).unwrap();
+        rows[0]["assessment"] = Value::Null;
+        out.stdout = serde_json::to_vec(&rows).unwrap();
+        out
+    });
+    assert!(invalid.is_none());
+    assert!(interrupted.find("Falcon").is_empty());
 
     fs::write(
         &doc,

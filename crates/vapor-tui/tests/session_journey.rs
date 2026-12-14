@@ -7,7 +7,7 @@ use ratatui::{Terminal, backend::TestBackend};
 mod support;
 use std::time::{Duration, Instant};
 use support::checkpoint;
-use vapor_proto::{PoolSnapshot, TaskRecord};
+use vapor_proto::{AttentionKind, PoolSnapshot, TaskAttention, TaskRecord};
 use vapor_tui::{GraphicsMode, TuiAction, TuiState, ui};
 
 fn task(id: &str, title: &str, state: &str) -> TaskRecord {
@@ -148,14 +148,28 @@ fn find_session_then_recover_from_empty_search() {
         "Rex",
         "Local",
     );
-    state.update_tasks(vec![
-        task("a", "Review sidebar", "working"),
-        task("b", "Search receipts", "waiting"),
-    ]);
+    let mut waiting = task("b", "Search receipts", "waiting");
+    waiting.attention = Some(TaskAttention {
+        kind: AttentionKind::Permission,
+        message: "Approve the search".into(),
+        since_secs: 19,
+    });
+    state.update_tasks(vec![task("a", "Review sidebar", "working"), waiting]);
     state.handle_key(KeyCode::Char('1'));
     let regular = checkpoint(&state, 110, "regular.svg");
     assert!(regular.contains("Session detail"));
-    assert!(regular.find("Needs you") < regular.find("Working"));
+    // A missing heading must fail. Restrict the search to the list so text
+    // in the selected session's detail cannot satisfy the ordering check.
+    let list_row = |label: &str| {
+        regular
+            .lines()
+            .filter_map(|line| line.split('│').nth(1))
+            .position(|row| row.contains(label))
+            .unwrap_or_else(|| panic!("missing {label} in the session list"))
+    };
+    assert!(list_row("Needs you") < list_row("Search receipts"));
+    assert!(list_row("Search receipts") < list_row("Working"));
+    assert!(list_row("Working") < list_row("Review sidebar"));
     state.handle_key(KeyCode::Char('/'));
     for c in "terminal receipts".chars() {
         state.handle_key(KeyCode::Char(c));
@@ -164,14 +178,18 @@ fn find_session_then_recover_from_empty_search() {
     assert_eq!(state.selected_task().unwrap().id, "b");
     state.set_terminal_width(54);
     state.handle_key(KeyCode::Enter);
-    assert!(checkpoint(&state, 54, "compact.svg").contains("Read the search results"));
+    let compact = checkpoint(&state, 54, "compact.svg");
+    assert!(compact.contains("Read the search results"));
+    assert!(compact.contains("Check the session browser on two screens."));
     state.handle_key(KeyCode::Esc);
     state.handle_key(KeyCode::Char('/'));
     state.handle_key(KeyCode::Char('z'));
     state.handle_key(KeyCode::Enter);
     assert!(checkpoint(&state, 54, "empty.svg").contains("No matching sessions"));
     state.handle_key(KeyCode::Esc);
-    assert!(checkpoint(&state, 54, "recovered.svg").contains("Review sidebar"));
+    let recovered = checkpoint(&state, 54, "recovered.svg");
+    assert!(recovered.contains("Review sidebar"));
+    assert!(recovered.contains("Search receipts"));
     state.handle_key(KeyCode::Char('n'));
     for c in "Build".chars() {
         state.handle_key(KeyCode::Char(c));

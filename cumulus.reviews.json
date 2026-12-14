@@ -13,9 +13,9 @@
   },
   "development.checks": {
     "assessment": "supported",
-    "date": "2026-12-13",
-    "evidence": "Action 40122fe installs Cumulus 0.10.1. The Field lookup identified the eight-observation limit, the Rust validation call, and the supporting guide passage. The rule lookup returned the accepted one-to-one session requirement. The pinned vlint 0.9.2 journey passed with the regular, compact, empty, and recovered terminal grids. The Field fixture detected a stale citation and the increased limit.",
-    "fingerprint": "a2fb1096430830610aae8ef5748c3678c5647f63b38b120ace32c2f45444939e"
+    "date": "2026-12-14",
+    "evidence": "Setup d980473d installs Cumulus 0.12.0. The native spec command with no Python on PATH matched the pinned accepted rule for one trail per session and the sibling lookup. The Field command found line 118 and the two validation sites for one through eight observations. The vlint 0.9.2 walk passed, including the two status groups and the compact search and recovery screens.",
+    "fingerprint": "a8c7968b628e2d139ec03aa026fbca27a5a06673e11d45dc91b0c7c1f79042c4"
   },
   "development.diagram": {
     "assessment": "supported",
@@ -56,8 +56,8 @@
   "field.replay": {
     "assessment": "supported",
     "date": "2026-12-14",
-    "evidence": "On Vapor 98f1ef4 with Cumulus 0.10.1 and 0.11.0, the README led to the Field lookup. The updated shell replay matched chunks and explain at docs/field-memory.md line 118 with the one-to-eight limit in valid_body. A move preserved keys, a qualifier changed one key, and a higher limit invalidated only field.evidence. The offline Rust example indexed and embedded the same passage text. Both searches found stale wording for repair. Duplicate locations survived, and stale, absent, expired, or failed reviews withheld citations.",
-    "fingerprint": "0690eae8a4552b74e95533f0f6c2f988cf5cf5cef3cfd4794e172d04a17c83fe"
+    "evidence": "Cumulus 0.12.0 matched the limit in valid_body to the passage at docs/field-memory.md line 118. The shell and Rust replays covered a move, changed qualifiers and limits, duplicate text, absent and expired reviews, and Field permission checks. Restoring support between two reads reproduced a stale citation before the fix. One strict export supplies a healthy refresh. Missing assessments, invalid output, and interrupted refreshes withheld citations. Pending text remained searchable for repair.",
+    "fingerprint": "50b3c28267ce61ca26c45225ed9c54f08195eb8137ce27d90a2f4cfd72511e21"
   },
   "field.search": {
     "assessment": "supported",
@@ -205,9 +205,9 @@
   },
   "review.passages": {
     "assessment": "supported",
-    "date": "2026-12-13",
-    "evidence": "On 0.10.0 and 0.10.1 the rollback qualification reopened only update.rollback and left the README untouched. Saving it produced the same finding. Filtering to changed sources or replaying the saved cases missed the edit. The strict check refused it. A heading change stayed quiet. Removing or expiring pro.monthly failed the review check. Verified the installed CLI, command examples, and separate review output. Compared all 769 simulated edits with fresh disk scans using the 0.10.1 release.",
-    "fingerprint": "8fad6814c7cc452e5c8331c3c1313f5f4dd0db2617234bab6c8d9f390ee64a41"
+    "date": "2026-12-14",
+    "evidence": "The CI action d980473d returned the signed 0.12.0 release. In a disposable checkout, three rollback qualifiers reopened only update.rollback, with no source findings. The source filter and two heading controls stayed empty. Removing, expiring, or contradicting pro.monthly blocked the gate and even a filtered export. I replayed the commands, changed the inline and fenced examples, changed each CI pin separately, and restored the identical 390 passages.",
+    "fingerprint": "332903f93054875ca2312382741442b0d8f777f5f5e93e7747a62963589aefa7"
   },
   "rotation.handoff": {
     "assessment": "supported",
@@ -283,9 +283,9 @@
   },
   "terminal.replay": {
     "assessment": "supported",
-    "date": "2026-12-13",
-    "evidence": "vlint 0.9.2 replayed find-session. Both Cargo targets passed, with 51 session tests and 14 rendering tests. The 110-column regular view and 54-column compact, empty, and recovery views matched the four SVGs from a separate RA_WALK_DIR run byte for byte. The regular SVG was 990 pixels wide and the other three were 486 pixels wide.",
-    "fingerprint": "ac31b2be71fc7ed52ab1851f5662dea0957ce3523d8a3d4e1133a684b6d9d31b"
+    "date": "2026-12-14",
+    "evidence": "The first SVG showed only Working. Requiring both labels failed until the waiting fixture had a pending approval. With vlint 0.9.2, the 110-column list showed Needs you, Search receipts, Working, and Review sidebar in order. At 54 columns the prompt and headline, empty result, and recovered list matched steps two through four. Both output variables produced identical SVGs and VLINT_WALK_DIR took priority.",
+    "fingerprint": "8adc05ed6f1989f9a978e5b2937c9b37c05ed0e99f08c495a48f2e8737611a4f"
   },
   "trail.approvals": {
     "assessment": "supported",
