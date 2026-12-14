@@ -62,12 +62,16 @@ impl AppsPage {
         let mut keys = vec![];
         let title = match &self.screen {
             Screen::Pending(_) => "Apps",
+            Screen::Spaces => return self.spaces.header(),
             Screen::Library => {
                 if self.revision.is_some() {
                     keys.extend([
                         ("n New app", Key::Char('n')),
                         ("o Open app", Key::Char('o')),
                     ]);
+                    if self.transport.is_some() {
+                        keys.push(("s Spaces", Key::Char('s')));
+                    }
                     if !self.library.is_empty() {
                         keys.extend([("Enter Open", Key::Enter), ("d Remove", Key::Char('d'))]);
                     }
@@ -226,6 +230,7 @@ impl AppsPage {
             return;
         }
         match &self.screen {
+            Screen::Spaces => self.spaces.draw(frame, state, body, &self.library),
             Screen::Pending(pending) => paragraph(frame, body, pending.label),
             Screen::Library if self.library.is_empty() => {
                 if self.revision.is_some() {
@@ -305,7 +310,7 @@ fn paragraph(frame: &mut Frame, area: Rect, message: impl Into<String>) {
     );
 }
 
-fn rows_at(
+pub(super) fn rows_at(
     frame: &mut Frame,
     state: &TuiState,
     area: Rect,
@@ -382,7 +387,17 @@ fn item_lines(item: &AppItem, design: &AppDefinition) -> Vec<Line<'static>> {
 }
 
 impl Form {
-    fn draw(&self, frame: &mut Frame, state: &TuiState, area: Rect) {
+    pub(super) fn draw(&self, frame: &mut Frame, state: &TuiState, area: Rect) {
+        self.draw_with_hint(frame, state, area, None)
+    }
+
+    pub(super) fn draw_with_hint(
+        &self,
+        frame: &mut Frame,
+        state: &TuiState,
+        area: Rect,
+        custom: Option<&str>,
+    ) {
         let hint = match self.purpose {
             Purpose::Open => "Choose a signed .json app, update, or suggestion.",
             Purpose::Save => "Enter a new .json path. Your items stay here.",
@@ -394,7 +409,7 @@ impl Form {
                 _ => "Only the title is required.",
             },
         };
-        let hint = Paragraph::new(hint).wrap(Wrap { trim: true });
+        let hint = Paragraph::new(custom.unwrap_or(hint)).wrap(Wrap { trim: true });
         let height = hint.line_count(area.width).min(3) as u16;
         let space = if area.height > height + 1 { height } else { 0 };
         let [fields, help] =

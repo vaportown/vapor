@@ -29,8 +29,8 @@ for attempt in range(3):
     tree = ET.fromstring(subprocess.check_output([*device, "exec-out", "cat", path], timeout=10))
     buttons = {node.get("text") for node in tree.iter("node")
                if node.get("package") == "town.vapor.apps.preview" and node.get("clickable") == "true"}
-    if {"New app", "Open app"} <= buttons:
-        print("The launcher opened Apps with New app and Open app.")
+    if {"New app", "Open app", "Shared spaces"} <= buttons:
+        print("The launcher opened Apps with New app, Open app, and Shared spaces.")
         break
 else:
     raise SystemExit("The preview did not open the app library.")
@@ -39,5 +39,5 @@ PY
 "$adb" -s "$serial" install "$apks/vapor-apps-fixture-debug.apk"
 output=$(timeout 90 "$adb" -s "$serial" shell am instrument -w -r town.vapor.qa.surface/.SurfaceRuntime | tr -d '\r')
 printf '%s\n' "$output"
-grep -Fxq 'INSTRUMENTATION_RESULT: vapor_checks=session,typed-error,unpaired-forum,sqlite-reopen,apps' <<< "$output"
+grep -Fxq 'INSTRUMENTATION_RESULT: vapor_checks=session,typed-error,unpaired-forum,sqlite-reopen,apps,spaces' <<< "$output"
 grep -Fxq 'INSTRUMENTATION_CODE: -1' <<< "$output"

@@ -1528,6 +1528,7 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                 && env::var_os(crate::client::AUTH_TOKEN_ENV).is_none()
                 && env::var_os(crate::client::CLOUD_TOKEN_ENV).is_none();
             let config = TuiConfig {
+                space_transport: Some(crate::client::spaces::exchange),
                 local_apps: tui_apps_path(&daemon_label, personal, vapor_os::paths::data_dir()),
                 initial_snapshot,
                 override_graphics,

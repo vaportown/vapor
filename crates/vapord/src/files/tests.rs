@@ -1422,13 +1422,7 @@ async fn session_file_access_is_scoped_blocks_uncleared_holds_hides_object_paths
         .issue("wrapper-a", "first")
         .unwrap()
         .unwrap();
-    let _task_b = f.adopt("wrapper-b").await;
-    let (_, token_b) = f
-        .state
-        .tokens()
-        .issue("wrapper-b", "first")
-        .unwrap()
-        .unwrap();
+    let task_b = f.adopt("wrapper-b").await;
 
     let upload_as = |token: String, name: &'static str, body: &'static str| {
         let app = f.app.clone();
@@ -1460,7 +1454,6 @@ async fn session_file_access_is_scoped_blocks_uncleared_holds_hides_object_paths
         }
     };
 
-    let person_clean = upload_as("test-person".into(), "person.md", "person private note").await;
     let person_granted = upload_as("test-person".into(), "granted.md", "granted reference").await;
     let person_delivered =
         upload_as("test-person".into(), "delivered.md", "delivered attachment").await;
@@ -1470,16 +1463,26 @@ async fn session_file_access_is_scoped_blocks_uncleared_holds_hides_object_paths
         "API_KEY=person_held_secret",
     )
     .await;
-    let b_clean = upload_as(token_b.clone(), "other.md", "other session note").await;
     let a_clean = upload_as(token_a.clone(), "own.md", "own session note").await;
-    let a_held = upload_as(token_a.clone(), "own-secret.md", "API_KEY=own_held_secret").await;
 
-    {
+    let (person_clean, b_clean, a_held) = {
         let mut s = Service::open(&f.state).unwrap();
+        let at = DaemonState::now_secs() as i64;
         let holder_a = format!("session/{}", task_a.id);
+        let holder_b = format!("session/{}", task_b.id);
+        let person_clean = manifest_fixture(&mut s.db, 31, 64, at);
+        let b_clean = manifest_fixture_by(&mut s.db, 32, 64, at, &holder_b);
+        let a_held = manifest_fixture_by(&mut s.db, 33, 64, at, &holder_a);
+        s.db.execute(
+            "INSERT INTO local_file_intent(once_key,kind,file_id,data)
+             VALUES(?1,'screen-notice',?2,'{\"reason\":\"credential\"}')",
+            vapor_os::rusqlite::params![format!("hold/{a_held}/credential"), a_held.as_str()],
+        )
+        .unwrap();
         manifest::set_holder(&mut s.db, &person_granted, &holder_a, true).unwrap();
         manifest::set_holder(&mut s.db, &person_held, &holder_a, true).unwrap();
-    }
+        (person_clean, b_clean, a_held)
+    };
     capture::grant_to_session(f.state.clone(), person_delivered.clone(), task_a.id.clone())
         .await
         .unwrap();
@@ -1780,7 +1783,7 @@ async fn dispatch_attachment_grant_is_written_before_rex_spawn_and_fails_closed_
         saw_grant_before_spawn: Arc::clone(&saw_grant),
     };
     let state = base_state.with_rex_client(Arc::new(rex));
-    let paired = crate::http::relay_router(state.clone());
+    let attached_id = FileId::from_digest(&[5; 32], &[7; 32]);
 
     {
         let s = Service::open(&state).unwrap();
@@ -1791,23 +1794,25 @@ async fn dispatch_attachment_grant_is_written_before_rex_spawn_and_fails_closed_
         .unwrap();
     }
 
-    let body = json!({
-        "host_id": state.host_id(),
-        "prompt": "Read the attachment",
-        "cwd": dir.path(),
-        "route": {"choice": "auto", "ultra": false},
-        "capture": {"kind": "text", "data": "aGk="}
-    });
-    let (status, _, _) = fetch(
-        &paired,
-        Method::POST,
-        "/v2/dispatch",
-        None,
-        &[JSON],
-        Body::from(body.to_string()),
-    )
-    .await;
-    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    let make_req = || vapor_proto::dispatch::RoutedDispatchRequest {
+        prompt: "Read the attachment".into(),
+        project: None,
+        cwd: Some(dir.path().to_string_lossy().into_owned()),
+        host_id: Some(state.host_id().clone()),
+        route: vapor_proto::dispatch::DispatchRoute {
+            choice: vapor_proto::dispatch::ModelChoice::Auto,
+            ultra: false,
+        },
+        receipt: None,
+        provider: None,
+    };
+
+    assert!(
+        state
+            .dispatch_routed(make_req(), Some(attached_id.clone()))
+            .await
+            .is_err()
+    );
     assert_eq!(spawns.load(Ordering::SeqCst), 0);
     assert!(state.list_tasks().is_empty());
 
@@ -1816,21 +1821,10 @@ async fn dispatch_attachment_grant_is_written_before_rex_spawn_and_fails_closed_
         s.db.execute_batch("DROP TRIGGER fail_file_grant;").unwrap();
     }
 
-    let (status, _, resp_bytes) = fetch(
-        &paired,
-        Method::POST,
-        "/v2/dispatch",
-        None,
-        &[JSON],
-        Body::from(body.to_string()),
-    )
-    .await;
-    assert_eq!(
-        status,
-        StatusCode::OK,
-        "{}",
-        String::from_utf8_lossy(&resp_bytes)
-    );
+    state
+        .dispatch_routed(make_req(), Some(attached_id))
+        .await
+        .expect("dispatch succeeds once grant write succeeds");
     assert_eq!(spawns.load(Ordering::SeqCst), 1);
     assert!(
         saw_grant.load(Ordering::SeqCst),

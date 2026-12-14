@@ -39,9 +39,13 @@ def check(manifest, apk, abi):
         for path in libraries:
             check_library(archive.read(path), abi, path)
         assert b"uniffi_vapor_app_core_fn_func_native_apps" in archive.read(f"lib/{abi}/libvapor_app_core.so")
-        qa = any(b"Ltown/vapor/qa/surface/" in archive.read(p) for p in archive.namelist() if p.endswith(".dex"))
-        assert qa != preview
+        dex = [archive.read(p) for p in archive.namelist() if p.endswith(".dex")]
+        assert any(b"Ltown/vapor/qa/surface/" in data for data in dex) != preview
+        assert any(b"Ltown/vapor/apps/FixtureSpaces;" in data for data in dex) != preview
+        assert any(b"Ltown/vapor/apps/LiveSpaces;" in data for data in dex) == preview
 
+    permissions = [node.get(android + "name") for node in root if node.tag.startswith("uses-permission")]
+    assert permissions == (["android.permission.INTERNET"] if preview else [])
     app = root.find("application")
     assert app.get(android + "allowBackup") == "false"
     activity = app.find("activity")
@@ -49,6 +53,10 @@ def check(manifest, apk, abi):
     assert activity.get(android + "exported") == "false"
     assert activity.find("intent-filter") is None
     if preview:
+        assert int(root.get(android + "versionCode", "0")) >= 2
+        assert app.get(android + "debuggable", "false") == "false"
+        assert app.get(android + "usesCleartextTraffic") == "false"
+        assert app.get(android + "dataExtractionRules")
         assert root.find("instrumentation") is None
         assert [node.tag for node in app] == ["activity", "activity-alias"]
         launcher = app.find("activity-alias")
