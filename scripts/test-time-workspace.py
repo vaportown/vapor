@@ -101,12 +101,12 @@ class WorkspaceTiming(unittest.TestCase):
         self.assertEqual(pty[0], [self.targets[-1]["executable"], "--quiet"])
         self.assertTrue(all(label for _, _, label in [*groups, pty]))
 
-    def test_two_workers_drain_the_queue_before_the_pty_even_on_failure(self):
+    def test_three_workers_drain_the_queue_before_the_pty_even_on_failure(self):
         active = set()
         started = []
         finished = []
         lock = threading.Lock()
-        start = threading.Barrier(2, timeout=5)
+        start = threading.Barrier(3, timeout=5)
         pty = self.targets[-1]["executable"]
         failed = self.targets[1]["executable"]
 
@@ -118,7 +118,7 @@ class WorkspaceTiming(unittest.TestCase):
                     self.assertEqual(len(finished), len(self.targets) - 1)
                 active.add(binary)
                 started.append(binary)
-                self.assertLessEqual(len(active), 2)
+                self.assertLessEqual(len(active), 3)
                 first = not finished
             if first:
                 start.wait()
@@ -131,9 +131,9 @@ class WorkspaceTiming(unittest.TestCase):
             results = timer.run_suites(*self.plan(self.targets))
         longest = [
             r["executable"] for r in self.targets
-            if r["target"]["kind"] == ["lib"] and r["target"]["name"] in ("vapor_store", "vapord")
+            if r["target"]["kind"] == ["lib"] and r["target"]["name"] in ("vapor_store", "vapord", "vapor")
         ]
-        self.assertCountEqual(started[:2], longest)
+        self.assertCountEqual(started[:3], longest)
         self.assertCountEqual(finished, [t["executable"] for t in self.targets])
         self.assertEqual(sum(code for code, _ in results), 2)
         self.assertEqual(finished[-1], pty)
