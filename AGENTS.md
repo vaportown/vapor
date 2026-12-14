@@ -152,18 +152,22 @@ Claude Code, Codex, and Antigravity follow the same delivery workflow for change
 
 ## Review documentation with Cumulus
 
-Use [Cumulus](https://github.com/vaportown/cumulus) 0.13 or later to compare the spec pin and find passages that need review in the README, manuals, and agent guide. Install the native CLI with `brew install vaportown/tap/cumulus`. Run these commands from this directory, replacing `origin/main` with the pull request base if it differs.
+Use [Cumulus](https://github.com/vaportown/cumulus) 0.14 or later to compare the spec pin and find passages that need review in the README, manuals, and agent guide. Install the native CLI with `brew install vaportown/tap/cumulus`. Run these commands from this directory, replacing `origin/main` with the pull request base if it differs.
 
 <!-- watch[review.passages] -->
 ```sh
 cumulus affected --since origin/main --selectors
 cumulus test
+cumulus coverage --since origin/main --fail-on-loss
 cumulus candidates --uncovered
 cumulus check --require-reviews --since origin/main --summary
 ```
 
 <!-- claim[review.passages] -->
 Start with `affected` to include edited passages and reviews that have come due. Add `--changes-only` to isolate changed sources and their dependents. A review can have no source findings when only the wording changes. The required check can fail on a missing or expired review outside your diff.
+
+<!-- watch[review.passages] -->
+Stage new Markdown files before comparing coverage. The `*.md` pattern includes tracked files in nested directories. When a guide moves, inspect both ends of each gap and any path listed in `unregistered`. A rename can appear there with no gap. Move the selector with the passage and repeat the comparison. Check repeated text against the diff and read rewrites for changes in meaning. On pull requests the coverage step fails when surviving words lose their last claim.
 
 Try narrowing the rollback warning in memory.
 
@@ -187,8 +191,8 @@ CI requires evidence for every claim. Changes to the source, the passage around 
 From this directory, inspect the fixtures, then run a headless session replay with Bun and Node.js 22.18 or later.
 
 ```bash
-bunx --package https://github.com/vaportown/vlint/releases/download/v0.9.3/vaportown-vlint-0.9.3.tgz vlint map --summary
-bunx --package https://github.com/vaportown/vlint/releases/download/v0.9.3/vaportown-vlint-0.9.3.tgz vlint walk find-session
+bunx --package https://github.com/vaportown/vlint/releases/download/v0.9.4/vaportown-vlint-0.9.4.tgz vlint map --summary
+bunx --package https://github.com/vaportown/vlint/releases/download/v0.9.4/vaportown-vlint-0.9.4.tgz vlint walk find-session
 ```
 
 The session replay uses the shipping key handler and renderer. It saves SVG cell grids under `.vlint/walks/`. For a group, replace `walk find-session` with `walk find-session inspect-pool read-forum`. The runner executes a shared command once and checks each requested goal against its own steps.

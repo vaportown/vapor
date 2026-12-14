@@ -1,29 +1,14 @@
 {
   "version": 1,
   "documents": [
-    "docs/diagrams/README.md",
-    "docs/prompt-history.md",
-    "crates/vapor-providers/src/primer.md",
-    "AGENTS.md",
-    "crates/vapor-tui/AGENTS.md",
+    "*.md",
     "justfile",
-    "README.md",
-    "STYLE.md",
-    "crates/vapor/src/guide.md",
     "crates/vapor/src/mission.rs",
     "crates/vapor-update/src/lib.rs",
     "crates/vapor/src/telemetry.rs",
     "crates/vapor-providers/src/codex.rs",
     "crates/vapor-providers/src/mission_routing.rs",
     "crates/vapor-telemetry/src/lib.rs",
-    "docs/field-memory.md",
-    "docs/forge-coverage.md",
-    "docs/landing.md",
-    "docs/mission-delivery.md",
-    "docs/missions.md",
-    "docs/programmable-routing.md",
-    "docs/unified-architecture.md",
-    "docs/session-messaging-and-pr-shepherd.md",
     "vlint.journeys.json"
   ],
   "claims": {
@@ -83,9 +68,13 @@
     },
     "review.passages": {
       "maxAgeDays": 120,
-      "statement": "Cumulus reports edits to a passage even when its sources match. The source filter omits these edits. The required check also catches unrelated expired or missing reviews.",
+      "statement": "Cumulus reports edits to a passage even when its sources match. The source filter omits these edits. On pull requests, the coverage step compares tracked Markdown with the base revision and flags matching text that lost its last claim. The required check also catches unrelated expired or missing reviews.",
       "sources": [
-        {"path": ".github/workflows/ci.yml", "range": {"start": "- name: Install the verified Cumulus release", "end": "run: bash scripts/test-cumulus-field.sh"}},
+        {"path": ".github/workflows/ci.yml", "line": "pull_request:"},
+        {"path": ".github/workflows/ci.yml", "range": {"start": "pull_request:", "end": "workflow_dispatch:"}},
+        {"path": ".github/workflows/ci.yml", "range": {"start": "changes:", "end": "- name: Check names and citations against the pinned spec"}},
+        {"path": ".github/workflows/ci.yml", "line": "run: cumulus coverage --since \"$BASE\" --fail-on-loss"},
+        {"path": ".github/workflows/ci.yml", "range": {"start": "- name: Install the verified Cumulus release", "end": "- name: Check PR paths against the integration commit"}},
         {"path": "README.md", "contains": "can’t read the withdrawal list"}
       ],
       "targets": [
@@ -94,7 +83,7 @@
         {"path": "AGENTS.md", "quote": "Use `expectBroken`", "context": "line"},
         {"path": "AGENTS.md", "quote": "Review prerequisites first.", "context": "line"}
       ],
-      "review": "Try the commands in AGENTS.md with the CI release. Check the installation path, minimum version, and output file. In a disposable copy, compare both affected reports and the required check after the rollback edit and a heading edit. Expire or remove the pro.monthly review. Change each fenced and inline command separately."
+      "review": "Try the commands in AGENTS.md with the CI release. Stage a new guide with words from a marked passage. Check the old and new locations, then move the selector and repeat. Probe the trigger, checkout, failure policy, and base commit. Check the installation path, minimum version, and output file. In a disposable copy, compare both affected reports and the required check after the rollback edit and a heading edit. Expire or remove the pro.monthly review. Change each fenced and inline command separately."
     },
     "history.import": {
       "dependsOn": ["trail.bundle"],
@@ -1070,9 +1059,87 @@
       "review": "Verify the release and compare the staged digest. Use a disposable database with synthetic exchanges. Test a default sync, on-demand show, opt-in sync, and default rebuild. Check known and missing rates and compare totals with the individual calls. Check the status counts, UTC filters, and forecast with sparse quota readings.",
       "dependsOn": ["trail.bundle"]
     },
+    "field.management": {
+      "maxAgeDays": 365,
+      "statement": "Only the local person can grant or revoke access to Field memory for a Mission pass. Replaying the request or restarting the host cannot restore a revoked grant. A mismatch between the database and its separate stamp quarantines earlier Field records.",
+      "sources": [
+        {"path": "crates/vapor/src/field_cli.rs", "line": "\"grant\" | \"revoke\" => return Ok(Self::Management),"},
+        {"path": "crates/vapor/src/field_cli.rs", "line": "Self::Management => Err(\"Only the person manages Field memory grants\"),"},
+        {"path": "crates/vapor/src/field_cli.rs", "range": {"start": "(\"memory\", \"grant\") => (\"/v1/field/memory/grant\", \"Field memory\"),", "end": "(\"memory\", \"revoke\") => (\"/v1/field/memory/revoke\", \"Field memory\"),"}},
+        {"path": "crates/vapor/src/field_cli.rs", "range": {"start": "let in_pass = kind == \"memory\" && std::env::var_os(\"VAPOR_TASK_ID\").is_some();", "end": "Some(crate::client::local_person_home(purpose)?)"}},
+        {"path": "crates/vapord/src/field_memory.rs", "range": {"start": ".route(\"/v1/field/memory/grant\", post(person))", "end": ".route(\"/v1/field/memory/revoke\", post(person))"}},
+        {"path": "crates/vapord/src/forum_quotes.rs", "line": "crate::field_memory::person_routes()"},
+        {"path": "crates/vapord/src/forum_quotes.rs", "line": "crate::local_auth::person_only,"},
+        {"path": "crates/vapord/src/local_auth.rs", "range": {"start": "pub(crate) async fn person_only(", "end": "next.run(request).await"}},
+        {"path": "crates/vapord/src/http.rs", "range": {"start": "match guard.authenticated_writer(headers) {", "end": "crate::connections::not_from_a_session(state, peer)"}},
+        {"path": "crates/vapord/src/field_memory.rs", "range": {"start": "\"grant\" => Operation::Checked(CheckedOperation::Grant(decode(&body)?)),", "end": "\"revoke\" => Operation::Revoke(decode(&body)?),"}},
+        {"path": "crates/vapord/src/field_memory.rs", "range": {"start": "Operation::Revoke(r) => db", "end": ".revoke_field_memory(host, &r.project, &r.run_id)"}},
+        {"path": "crates/vapord/src/field_memory.rs", "line": "applied(db.grant_field_memory(host, &g, DaemonState::now_secs, check)?)"},
+        {"path": "crates/vapor-store/src/field_memory.rs", "range": {"start": "let policy = db.query_cached(\"SELECT policy FROM _field_memory_grants WHERE host=?1 AND project=?2 AND run=?3 AND policy IS NOT NULL\",", "end": "let g: MemoryGrant = policy.json(0).map_err(|e| e.to_string())?;"}},
+        {"path": "crates/vapor-store/src/field_memory.rs", "range": {"start": "let Some(mission) = active_mission(db, host, &grant.project, &grant.run_id)? else {", "end": "\"SELECT 1 FROM _field_memory_grants WHERE host=?1 AND project=?2 AND run=?3 AND policy=?4 AND mission=?5\","}},
+        {"path": "crates/vapor-store/src/field_memory.rs", "line": "\"UPDATE _field_memory_grants SET policy=NULL WHERE host=?1 AND project=?2 AND run=?3 AND policy IS NOT NULL\","},
+        {"path": "crates/vapor-store/src/field_memory/schema.sql", "line": "PRIMARY KEY(host, project, run)"},
+        {"path": "crates/vapor-store/src/field_memory/schema.sql", "range": {"start": "CREATE TRIGGER field_grant_changed AFTER UPDATE ON _field_memory_grants BEGIN", "end": "CREATE TRIGGER field_mission_removed AFTER DELETE ON mission_records BEGIN"}},
+        {"path": "crates/vapor-store/src/field_memory/schema.sql", "range": {"start": "CREATE TRIGGER field_memory_epoch_reset_v1 AFTER INSERT ON _vapor_view_epoch BEGIN", "end": "UPDATE _field_memory_revisions SET quarantined=1 WHERE quarantined=0;"}},
+        {"path": "crates/vapor-store/src/session_views.rs", "line": "const VALID_EPOCH: &str = \"SELECT 1 FROM _vapor_view_epoch e JOIN view_witness.session_view_witness_v1 w ON w.slot=e.slot AND w.stamp=e.stamp WHERE e.slot=1\";"},
+        {"path": "crates/vapor-store/src/session_views.rs", "range": {"start": "const RESET_EPOCH: &str = \"INSERT OR REPLACE INTO _vapor_view_epoch VALUES(1,lower(hex(randomblob(16))));", "end": "UPDATE session_view_witness_v1 SET stamp=NEW.stamp WHERE slot=1 AND stamp=OLD.stamp;"}},
+        {"path": "crates/vapor-store/src/session_views.rs", "line": "if fresh || tx.query(VALID_EPOCH, &[])?.is_empty() {"},
+        {"path": "crates/vapor-store/src/session_views.rs", "range": {"start": "tx.exec_batch(RESET_EPOCH)?;", "end": "tx.exec_batch(ADVANCE_WITNESS)?;"}},
+        {"path": "crates/vapor-store/src/missions/tests.rs", "range": {"start": "assert!(db.revoke_field_memory(HOST, \"vapor\", &second).unwrap());", "end": "assert!(lookup(Some(&second), &q, 115).is_none());"}},
+        {"path": "crates/vapor-store/src/missions/tests.rs", "range": {"start": "let saved = std::fs::read(&path).unwrap();", "end": "assert_eq!(act(&restored), MemoryWriteResult::Unavailable);"}},
+        {"path": "crates/vapor-store/src/field_memory/tests.rs", "range": {"start": "assert!(read(&db, &query(\"observation/saw\")).is_some());", "end": "assert!(matches!(person(&copy, &fresh, 10), Saved { .. }));"}}
+      ],
+      "targets": [
+        {"path": "crates/vapor/src/guide.md", "quote": "A Mission pass uses its current project grant.", "context": "line"},
+        {"path": "docs/field-memory.md", "quote": "The local person grants one active pass", "context": "line"},
+        {"path": "docs/field-memory.md", "quote": "The pass supplies", "context": "line"},
+        {"path": "docs/field-memory.md", "quote": "Retrying a request or restarting the daemon", "context": "line"}
+      ],
+      "review": "Compare the CLI and daemon routes for the person and the pass. Revoke a synthetic grant, retry the request, and reopen a temporary store. Check how the host updates its separate stamp and handles a restored primary database. Confirm that earlier records stay unavailable and a fresh observation succeeds."
+    },
+    "field.enrollment": {
+      "maxAgeDays": 365,
+      "statement": "Field feedback starts off. Only the local person can enroll a project or export results. Enrollment lasts up to 14 days. A Mission pass uses one lookup ID for retries and pages. It can request an invitation to grade the search.",
+      "sources": [
+        {"path": "crates/vapor/src/field_cli.rs", "range": {"start": "if kind == \"feedback\" {", "end": "return feedback::run(op).await;"}},
+        {"path": "crates/vapor/src/field_cli/feedback.rs", "line": "let pass = std::env::var_os(\"VAPOR_TASK_ID\").is_some();"},
+        {"path": "crates/vapor/src/field_cli/feedback.rs", "range": {"start": "let reply = if pass {", "end": "let home = local_person_home(\"Field feedback\")?;"}},
+        {"path": "crates/vapord/src/field_memory.rs", "range": {"start": ".route(\"/v1/field/feedback/enroll\", post(person))", "end": ".route(\"/v1/field/feedback/export\", post(person))"}},
+        {"path": "crates/vapord/src/forum_quotes.rs", "line": "crate::field_memory::person_routes()"},
+        {"path": "crates/vapord/src/forum_quotes.rs", "line": "crate::local_auth::person_only,"},
+        {"path": "crates/vapord/src/local_auth.rs", "range": {"start": "pub(crate) async fn person_only(", "end": "next.run(request).await"}},
+        {"path": "crates/vapord/src/http.rs", "range": {"start": "match guard.authenticated_writer(headers) {", "end": "crate::connections::not_from_a_session(state, peer)"}},
+        {"path": "crates/vapord/src/field_memory.rs", "range": {"start": ".route(\"/v1/missions/passes/{id}/field/offer\", post(pass))", "end": ".route(\"/v1/missions/passes/{id}/field/grade\", post(pass))"}},
+        {"path": "crates/vapord/src/field_memory.rs", "range": {"start": "\"enroll\" => Operation::Checked(CheckedOperation::Enroll(decode(&body)?)),", "end": "\"export\" => Operation::Checked(CheckedOperation::Export(decode(&body)?)),"}},
+        {"path": "crates/vapord/src/field_memory.rs", "range": {"start": "\"offer\" => CheckedOperation::Offer(decode(&body.request)?),", "end": "other => entry(other, &body.request)?,"}},
+        {"path": "crates/vapord/src/field_memory.rs", "range": {"start": "Operation::Checked(CheckedOperation::Enroll(e))", "end": "db.enroll_field_feedback(host, &e, DaemonState::now_secs, &|_| Ok(true))"}},
+        {"path": "crates/vapord/src/field_memory.rs", "line": "applied(db.enroll_field_feedback(host, &e, DaemonState::now_secs, check)?)"},
+        {"path": "crates/vapord/src/field_memory.rs", "range": {"start": "CheckedOperation::Export(p) => {", "end": "match db.field_feedback_cohort("}},
+        {"path": "crates/vapord/src/field_memory.rs", "range": {"start": "CheckedOperation::Offer(p) => {", "end": "applied(response.is_some_and(|r| r.invitation.is_some()))"}},
+        {"path": "crates/vapor-store/src/field_memory/search.rs", "line": "if !query.valid() {"},
+        {"path": "crates/vapor-store/src/field_memory/search.rs", "range": {"start": "if reader.run.is_some() && feedback::installed(db).unwrap_or(false) {", "end": "if feedback::observe(&reader, query, &page, delivery_deadline, elapsed_ms)"}},
+        {"path": "crates/vapor-store/src/field_memory/feedback.rs", "line": "const DAY: u64 = 86_400;"},
+        {"path": "crates/vapor-store/src/field_memory/feedback.rs", "range": {"start": "let Some(run) = reader.run else { return Ok(()) };", "end": "expire_ranks(db, reader.now)?;"}},
+        {"path": "crates/vapor-store/src/field_memory/feedback.rs", "range": {"start": "let op = q.lookup_id.as_deref();", "end": "db.execute_cached(\"UPDATE _field_feedback_pass SET observed_unkeyed=1 WHERE project=?1 AND run=?2 AND observed_unkeyed=0\",&scope)?;"}},
+        {"path": "crates/vapor-store/src/field_memory/feedback.rs", "range": {"start": "let old=db.query_cached(\"SELECT id,fingerprint,policy_hash,pages,until_sec FROM _field_feedback_lookup WHERE pass_id=?1 AND operation=?2\",&keys)?;", "end": "|| pages.get(&q.offset).is_some_and(|prior| *prior != rows);"}},
+        {"path": "crates/vapor-store/src/field_memory/feedback.rs", "range": {"start": "if enrollment.mode == Mode::Off {", "end": "db.exec_batch(include_str!(\"feedback.sql\"))?;"}},
+        {"path": "crates/vapor-store/src/field_memory/feedback.rs", "range": {"start": "\"SELECT mode,until_sec FROM _field_feedback_policy WHERE project=?1\",", "end": "db.execute_cached(\"INSERT INTO _field_feedback_policy(project,mode,until_sec,seed) VALUES(?1,?2,?3,randomblob(16))\","}},
+        {"path": "crates/vapor-store/src/field_memory/feedback.sql", "range": {"start": "CREATE TRIGGER IF NOT EXISTS field_feedback_drop_pass AFTER DELETE ON _field_feedback_pass BEGIN", "end": "DELETE FROM _field_feedback_pass WHERE project=OLD.project;"}},
+        {"path": "crates/vapor-store/src/field_memory/feedback.rs", "range": {"start": "let setup=db.query_cached(\"SELECT p.seed,p.mode,p.until_sec,t.pass_id,t.phase,t.offered,t.response FROM _field_feedback_policy p JOIN _field_feedback_pass t ON t.project=p.project WHERE t.project=?1 AND t.run=?2 AND p.until_sec>?3 AND p.observer_failed=0\", &[scope[0].clone(),scope[1].clone(),now.into()])?;", "end": "let mut reader = match Reader::open(db, host, project, Some(run), now, check)? {"}},
+        {"path": "crates/vapor-proto/src/field_evidence.rs", "line": ".is_none_or(crate::field_feedback::opaque)"},
+        {"path": "crates/vapor-proto/src/field_feedback.rs", "range": {"start": "value.len() == 32", "end": ".all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))"}},
+        {"path": "crates/vapor-store/src/field_memory/feedback/tests.rs", "range": {"start": "fn a_lookup_id_cannot_enroll_a_project_or_capture_unselected_lookups() {", "end": "assert!(!db.field_transaction(\"desk\", false, installed).unwrap());"}}
+      ],
+      "targets": [
+        {"path": "crates/vapor/src/guide.md", "quote": "Reuse it for retries and pages.", "context": "line"},
+        {"path": "docs/field-retrieval-grades.md", "quote": "The local person starts one project window", "context": "line"},
+        {"path": "docs/field-retrieval-grades.md", "quote": "In an admitted Mission pass, use a fresh", "context": "line"}
+      ],
+      "review": "Compare the CLI and daemon operations for a local person and a Mission pass. Try a lookup before enrollment in a temporary store. Check the 14-day limit, an identical retry, a different deadline, and an explicit stop. Verify the lookup ID format and the handling of repeated pages. Use synthetic records only."
+    },
     "field.replay": {
       "maxAgeDays": 365,
-      "statement": "Cumulus locates the Field evidence limit in the guide. The replay indexes the passage text and reuses embeddings across moves and source edits. The guide index can find outdated text for repair. Citations require a complete strict export with a current supporting assessment on every row. A later check cannot authorize a prior export.",
+      "statement": "Cumulus locates the Field evidence limit in the guide. The shell replay finds a missing selector after part of the paragraph moves to another tracked guide. The Rust example indexes the passage text and reuses embeddings across moves and source edits. The guide index can find outdated text for repair. Citations require a complete strict export with a current supporting assessment on every row. A later check cannot authorize a prior export.",
       "sources": [
         {"path": "docs/field-memory.md", "line": "## Find the passage behind a claim"},
         {"path": ".github/workflows/ci.yml", "range": {"start": "- name: Install the verified Cumulus release for the Field replay", "end": "run: cargo run --locked -p vapor-search --example cumulus_field"}},
