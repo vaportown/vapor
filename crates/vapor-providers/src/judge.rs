@@ -373,8 +373,6 @@ fn end_reviewer(
     child.wait()
 }
 
-type StreamLine = Result<String, &'static str>;
-
 // A stream consumes a question at the newline. The writer waits for
 // the reader to account for startup output before finishing the line.
 struct FrameGate {
@@ -676,19 +674,18 @@ impl Review<'_> {
         })?
     }
 
-    fn line(
+    fn stream(
         self,
-        lines: &mpsc::Receiver<StreamLine>,
+        replies: &mpsc::Receiver<Result<Verdict, String>>,
         deadline: Instant,
         name: &str,
-    ) -> Result<String, String> {
-        self.receive(lines, deadline, |error| match error {
+    ) -> Result<Verdict, String> {
+        self.receive(replies, deadline, |error| match error {
             mpsc::RecvTimeoutError::Timeout => format!("timed out waiting for {name} reviewer"),
             mpsc::RecvTimeoutError::Disconnected => {
                 format!("{name} reviewer closed without a verdict")
             }
         })?
-        .map_err(String::from)
     }
 }
 
@@ -1182,32 +1179,51 @@ fn read_frame(
     Ok(n != 0)
 }
 
+// The reader owns the response until it can send one decision or one
+// failure. A failed object needs no trailing newline. A successful one
+// must finish its frame before the session can use it.
 fn read_standby(
     stdout: io::Take<impl Read>,
     mut partial: Vec<u8>,
     provider: ProviderKind,
-    tx: mpsc::Sender<StreamLine>,
-) {
+) -> Result<Verdict, String> {
     let budget = stdout.limit();
     let mut reader = BufReader::new(stdout.into_inner()).take(budget);
     if !partial.is_empty() {
-        let startup = read_frame(&mut reader, &mut partial)
-            .and_then(|_| check_startup_line(provider, &partial));
-        if let Err(reason) = startup {
-            let _ = tx.send(Err(reason));
-            return;
-        }
+        read_frame(&mut reader, &mut partial)?;
+        check_startup_line(provider, &partial)?;
     }
+    let mut response = AgyReply::default();
+    let mut line = Vec::new();
     loop {
-        let mut line = Vec::new();
-        let frame = match read_frame(&mut reader, &mut line) {
-            Ok(false) => return,
-            Ok(true) => String::from_utf8(line).map_err(|_| "the reviewer returned invalid UTF-8"),
-            Err(reason) => Err(reason),
+        line.clear();
+        if !starts_object(&mut reader, &mut line)? {
+            if !read_frame(&mut reader, &mut line)? {
+                return Err(OUTPUT_CLOSED.into());
+            }
+            std::str::from_utf8(&line).map_err(|_| "the reviewer returned invalid UTF-8")?;
+            if response.step.is_some() {
+                return Err(INCOMPLETE_MESSAGE.into());
+            }
+            continue;
+        }
+        let frame = review_object(&mut reader, &mut line, false)?;
+        let answer = match provider {
+            ProviderKind::Claude => match frame["type"].as_str() {
+                Some("result") => Some(result_verdict(&frame)?),
+                Some("error") => return Err(reported_failure(&frame).into()),
+                _ => None,
+            },
+            ProviderKind::Antigravity => agy_response(frame, &mut response)?,
+            ProviderKind::Codex => return Err(INVALID_VERDICT.into()),
         };
-        let failed = frame.is_err();
-        if tx.send(frame).is_err() || failed {
-            break;
+        let end = line.len();
+        read_frame(&mut reader, &mut line)?;
+        if !line[end..].iter().all(u8::is_ascii_whitespace) {
+            return Err(INCOMPLETE_EVENT.into());
+        }
+        if let Some(verdict) = answer {
+            return Ok(verdict);
         }
     }
 }
@@ -1218,7 +1234,7 @@ impl StandbyWorker {
         payload: &Value,
         deadline: Instant,
         review: Review<'_>,
-    ) -> Result<mpsc::Receiver<StreamLine>, String> {
+    ) -> Result<Verdict, String> {
         let stdin = self
             .stdin
             .take()
@@ -1242,12 +1258,19 @@ impl StandbyWorker {
         let startup = startup_output(&mut stdout, provider, &ready, deadline, review)?;
         review.check()?;
         release.send(()).map_err(|_| INPUT_CLOSED)?;
-        let (tx, lines) = mpsc::channel();
+        let (tx, replies) = mpsc::channel();
         thread::Builder::new()
-            .spawn(move || read_standby(stdout, startup, provider, tx))
+            .spawn(move || {
+                let _ = tx.send(read_standby(stdout, startup, provider));
+            })
             .map_err(|_| "cannot start the reviewer output reader")?;
         review.confirm_delivery(delivery, deadline)?;
-        Ok(lines)
+        let name = if provider == ProviderKind::Claude {
+            "warm"
+        } else {
+            "antigravity"
+        };
+        review.stream(&replies, deadline, name)
     }
 
     fn matches(&self, choice: &JudgeChoice, account: &AccountRecord) -> bool {
@@ -1380,8 +1403,7 @@ fn run_claude_warm_or_cold(
             "type": "user",
             "message": { "role": "user", "content": prompt },
         });
-        let lines = worker.send(&payload, deadline, review)?;
-        return read_claude_stream_verdict(&lines, deadline, review);
+        return worker.send(&payload, deadline, review);
     }
     // Cold path: run isolated single-shot and pre-warm standby for the next approval.
     review.check()?;
@@ -1395,27 +1417,6 @@ fn run_claude_warm_or_cold(
         Purpose::Single,
         review_verdict,
     )
-}
-
-fn read_claude_stream_verdict(
-    lines: &mpsc::Receiver<StreamLine>,
-    deadline: Instant,
-    review: Review<'_>,
-) -> Result<Verdict, String> {
-    loop {
-        let line = review.line(lines, deadline, "warm")?;
-        let Ok(envelope) = reply::decode(line.as_bytes()) else {
-            if line.trim_start().starts_with('{') {
-                return Err(INCOMPLETE_MESSAGE.into());
-            }
-            continue;
-        };
-        match envelope["type"].as_str() {
-            Some("error") => return Err(reported_failure(&envelope).into()),
-            Some("result") => return result_verdict(&envelope),
-            _ => {}
-        }
-    }
 }
 
 fn run_agy_warm_or_cold(
@@ -1438,22 +1439,7 @@ fn run_agy_warm_or_cold(
         "event": "user",
         "message": { "content": prompt },
     });
-    let lines = worker.send(&payload, deadline, review)?;
-    read_agy_stream_verdict(&lines, deadline, review)
-}
-
-fn read_agy_stream_verdict(
-    lines: &mpsc::Receiver<StreamLine>,
-    deadline: Instant,
-    review: Review<'_>,
-) -> Result<Verdict, String> {
-    let mut response_buf = AgyReply::default();
-    loop {
-        let line = review.line(lines, deadline, "antigravity")?;
-        if let Some(verdict) = parse_agy_stream_line(&line, &mut response_buf)? {
-            return Ok(verdict);
-        }
-    }
+    worker.send(&payload, deadline, review)
 }
 
 #[derive(Default)]
@@ -1487,13 +1473,7 @@ fn step_identity(frame: &Value) -> Result<[Option<Value>; 2], &'static str> {
 // spec[impl approval-request.judge.unavailable]
 // The first finished response can supply the verdict without waiting for
 // a redundant schema turn. Only deltas from that step belong to it.
-fn parse_agy_stream_line(line: &str, reply: &mut AgyReply) -> Result<Option<Verdict>, String> {
-    let Ok(envelope) = reply::decode(line.as_bytes()) else {
-        if reply.step.is_some() || line.trim_start().starts_with('{') {
-            return Err(INCOMPLETE_MESSAGE.into());
-        }
-        return Ok(None);
-    };
+fn agy_response(envelope: Value, reply: &mut AgyReply) -> Result<Option<Verdict>, String> {
     match envelope["event"].as_str() {
         Some("result") => {
             // A final result owns its answer, even after a parseable draft.
@@ -1895,6 +1875,30 @@ fn starts_object(reader: &mut impl io::BufRead, bytes: &mut Vec<u8>) -> Result<b
     }
 }
 
+fn review_object(
+    reader: &mut io::Take<impl Read>,
+    bytes: &mut Vec<u8>,
+    multiline: bool,
+) -> Result<Value, &'static str> {
+    let start = bytes.len();
+    let object = reply::read_object(&mut *reader, bytes);
+    if reader.limit() == 0 {
+        return Err(OUTPUT_LIMIT);
+    }
+    if !multiline && bytes[start..].contains(&b'\n') {
+        return Err(INCOMPLETE_EVENT);
+    }
+    object.map_err(|error| {
+        if error.is_io() {
+            "cannot read the reviewer's output"
+        } else if multiline {
+            INVALID_VERDICT
+        } else {
+            INCOMPLETE_EVENT
+        }
+    })
+}
+
 // spec[impl approval-request.judge.unavailable]
 // A single-shot client can report a final failure and stall while exiting.
 // Only a failure can end the wait early. A verdict needs the complete
@@ -1915,22 +1919,7 @@ fn read_final_output(stdout: impl Read, purpose: Purpose) -> Result<Vec<u8>, Str
             {
                 return Err(INCOMPLETE_EVENT.into());
             }
-            let object = reply::read_object(&mut reader, &mut bytes);
-            if reader.limit() == 0 {
-                return Err(OUTPUT_LIMIT.into());
-            }
-            let event = object.map_err(|error| {
-                if error.is_io() {
-                    "cannot read the reviewer's output"
-                } else if matches!(purpose, Purpose::Single) {
-                    INVALID_VERDICT
-                } else {
-                    INCOMPLETE_EVENT
-                }
-            })?;
-            if matches!(purpose, Purpose::Review) && bytes[start..].contains(&b'\n') {
-                return Err(INCOMPLETE_EVENT.into());
-            }
+            let event = review_object(&mut reader, &mut bytes, matches!(purpose, Purpose::Single))?;
             reply = reply.event(event)?;
             continue;
         }
@@ -3092,6 +3081,99 @@ mod tests {
         );
     }
 
+    fn live_reply(provider: ProviderKind, output: impl Read) -> Result<Verdict, String> {
+        read_standby(
+            output.take(MAX_OUTPUT_BYTES as u64 + 1),
+            Vec::new(),
+            provider,
+        )
+    }
+
+    fn parse_agy_stream_line(line: &str, reply: &mut AgyReply) -> Result<Option<Verdict>, String> {
+        agy_response(
+            reply::decode(line.as_bytes()).map_err(|_| INCOMPLETE_EVENT)?,
+            reply,
+        )
+    }
+
+    // spec[verify approval-request.judge.unavailable]
+    #[test]
+    fn a_warm_failure_needs_no_final_line_break() {
+        for (provider, data) in [
+            (
+                ProviderKind::Claude,
+                r#"{"type":"result","is_error":true,"result":"rate_limit_error"}"#,
+            ),
+            (
+                ProviderKind::Claude,
+                r#"{"type":"error","message":"unavailable"}"#,
+            ),
+            (
+                ProviderKind::Antigravity,
+                r#"{"event":"error","status":"ERROR"}"#,
+            ),
+            (
+                ProviderKind::Antigravity,
+                r#"{"event":"step_update","step_update":{"step_type":"agent_response","state":"FAILED"}}"#,
+            ),
+            (
+                ProviderKind::Antigravity,
+                r#"{"event":"result","result":{"status":"CANCELLED"}}"#,
+            ),
+        ] {
+            let expected = streamed_reply(provider, "", data).unwrap_err();
+            let input = data.as_bytes().chain(NoMoreReads);
+            assert_eq!(live_reply(provider, input).unwrap_err(), expected);
+        }
+    }
+
+    // spec[verify approval-request.judge.unavailable]
+    #[test]
+    fn a_warm_answer_needs_a_complete_frame() {
+        struct Broken;
+        impl Read for Broken {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::other("unfinished line"))
+            }
+        }
+        for (provider, data) in [
+            (
+                ProviderKind::Claude,
+                r#"{"type":"result","structured_output":{"decision":"approve","rationale":"Tests."}}"#,
+            ),
+            (
+                ProviderKind::Antigravity,
+                r#"{"event":"step_update","step_update":{"step_type":"agent_response","state":"DONE","text_delta":"{\"decision\":\"approve\",\"rationale\":\"Tests.\"}"}}"#,
+            ),
+        ] {
+            for suffix in ["", "\n", " \r\n"] {
+                let text = format!("{data}{suffix}");
+                let answer = live_reply(provider, text.as_bytes()).unwrap();
+                assert!(matches!(answer, Verdict::Approve { .. }));
+            }
+            for suffix in ["{", " extra\n", "{}\n"] {
+                let text = format!("{data}{suffix}");
+                assert!(live_reply(provider, text.as_bytes()).is_err());
+            }
+            assert!(live_reply(provider, data.as_bytes().chain(Broken)).is_err());
+        }
+    }
+
+    // spec[verify approval-request.judge.unavailable]
+    #[test]
+    fn a_warm_response_cannot_cross_steps_while_the_pipe_stays_open() {
+        let stream = concat!(
+            r#"{"event":"step_update","step_update":{"step_type":"agent_response","state":"ACTIVE","step_index":1,"text_delta":"{\"decision\":\"approve\",\"rationale\":\"Tests.\"}"}}"#,
+            "\n",
+            r#"{"event":"step_update","step_update":{"step_type":"agent_response","state":"DONE","step_index":2}}"#,
+        );
+        let input = stream.as_bytes().chain(NoMoreReads);
+        assert_eq!(
+            live_reply(ProviderKind::Antigravity, input).unwrap_err(),
+            INCOMPLETE_MESSAGE
+        );
+    }
+
     #[test]
     fn agy_stream_exits_early_on_first_valid_agent_response() {
         let mut buf = AgyReply::default();
@@ -3462,17 +3544,17 @@ mod tests {
     // spec[verify approval-request.reread]
     #[test]
     fn retired_review_leaves_queued_stream_output_unread() {
-        for read in [read_claude_stream_verdict, read_agy_stream_verdict] {
-            let (send, lines) = mpsc::channel();
-            send.send(Ok("partial".into())).unwrap();
+        for name in ["warm", "antigravity"] {
+            let (send, replies) = mpsc::channel();
+            send.send(Ok(Verdict::Approve {
+                rationale: "earlier".into(),
+            }))
+            .unwrap();
             drop(send);
-            let result = read(
-                &lines,
-                Instant::now() + Duration::from_secs(1),
-                Review(&|| false),
-            );
+            let result =
+                Review(&|| false).stream(&replies, Instant::now() + Duration::from_secs(1), name);
             assert_eq!(result.unwrap_err(), "The request left review.");
-            assert_eq!(lines.try_recv().unwrap().unwrap(), "partial");
+            assert_eq!(replies.try_recv().unwrap().unwrap().rationale(), "earlier");
         }
     }
 
@@ -3803,24 +3885,12 @@ mod tests {
         before: &str,
         after: &str,
     ) -> Result<Verdict, String> {
-        let (tx, lines) = mpsc::channel();
         let mut partial = Vec::new();
         startup_chunk(provider, &mut partial, before.as_bytes())?;
         read_standby(
             after.as_bytes().take(MAX_OUTPUT_BYTES as u64 + 1),
             partial,
             provider,
-            tx,
-        );
-        let read = if provider == ProviderKind::Claude {
-            read_claude_stream_verdict
-        } else {
-            read_agy_stream_verdict
-        };
-        read(
-            &lines,
-            Instant::now() + Duration::from_secs(5),
-            Review::ALWAYS,
         )
     }
 
@@ -3934,9 +4004,7 @@ mod tests {
         "#,
         );
         let deadline = Instant::now() + Duration::from_secs(5);
-        let result = worker
-            .send(&Value::String("question".into()), deadline, Review::ALWAYS)
-            .and_then(|lines| read_claude_stream_verdict(&lines, deadline, Review::ALWAYS));
+        let result = worker.send(&Value::String("question".into()), deadline, Review::ALWAYS);
         assert_eq!(result.unwrap_err(), EARLY_REPLY);
     }
 
@@ -3989,14 +4057,13 @@ mod tests {
         "#,
         );
         let deadline = Instant::now() + Duration::from_secs(5);
-        let lines = worker
+        let result = worker
             .send(
                 &Value::String("x".repeat(196_608)),
                 deadline,
                 Review::ALWAYS,
             )
             .unwrap();
-        let result = read_claude_stream_verdict(&lines, deadline, Review::ALWAYS).unwrap();
         assert_eq!(result.rationale(), "current");
     }
 
@@ -4118,20 +4185,13 @@ mod tests {
     fn reviewer_output_needs_a_complete_first_frame_after_startup() {
         let frame =
             r#"{"type":"result","result":"{\"decision\":\"approve\",\"rationale\":\"answer\"}"}"#;
-        let (tx, lines) = mpsc::channel();
         // The byte after the remaining allowance is part of the frame.
         // A JSON value alone must not turn that extra byte into a reply.
         let bytes = format!("{frame}\n");
-        read_standby(
+        let result = read_standby(
             bytes.as_bytes().take(frame.len() as u64),
             Vec::new(),
             ProviderKind::Claude,
-            tx,
-        );
-        let result = read_claude_stream_verdict(
-            &lines,
-            Instant::now() + Duration::from_secs(2),
-            Review::ALWAYS,
         );
         assert_eq!(
             result.unwrap_err(),
