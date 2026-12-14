@@ -30,7 +30,7 @@ export const loadConfig=async path=>JSON.parse(readFileSync(path));
 const flag=name=>existsSync(join(base,name));
 export const codexProfileHomes=(_c,id)=>({work:{home:join(base,'codex-profiles',(id==='one'?'1':'2').repeat(64),'home')}});
 export const accountAllowedHere=(c,_f,id)=>id==='one'||c.bothHere===true;
-export const localCodexCapacity=async c=>({accounts:c.localCodex.profiles.map(p=>({id:p.id,usable:true})),holdBack:c.reserveLastAccount===true&&flag('anotherSpent')});
+export const localCodexCapacity=async c=>({accounts:c.localCodex.profiles.map(p=>({id:p.id,usable:true,quotaLimited:flag('quota'),state:flag('cooldown')?'cooldown':'idle'})),holdBack:c.reserveLastAccount===true&&flag('anotherSpent')});
 export const inspectCodexProfileQualification=async({id})=>{
  if(id==='one' && flag('settings-changed')) {
    if(flag('withdraw-before-repair')) {
@@ -41,7 +41,7 @@ export const inspectCodexProfileQualification=async({id})=>{
    }
    throw Object.assign(new Error('Work settings changed'),{reason:'profile_provider_unqualified'});
  }
- return {qualified:!flag('expired'),custody:flag('fenced')||flag('abandoned-passive')?'needs_reconciliation':'available',accountKey:'3'.repeat(64)};
+ return {busy:flag('seat-busy'),qualified:!flag('expired'),custody:flag('fenced')||flag('abandoned-passive')?'needs_reconciliation':'available',accountKey:'3'.repeat(64)};
 };
 export const restoreCodexProfileConfig=flag('legacy-restore')?undefined:async({id})=>{
  if(id!=='one' || process.argv[1]!=='observe') throw new Error('Unexpected settings repair');
@@ -116,7 +116,10 @@ export const modelHold=(_ledger,model)=>flag('heldModel')&&model==='gpt-13-astra
 export const readJSON=async()=>null;
 export const applyCodexQuota=()=>true;
 export const writePrivate=async()=>{if (flag('watchQuotaWrite'))writeFileSync(join(base,'quota-written'),'');};
-export const managedSessions=async()=>({live:flag('live')?[{state:'live'}]:[],open:flag('fenced')||flag('open')?[null]:[]});
+export const managedSessions=async(profile)=>{
+ if(!profile?.id||!profile?.profileKey||!profile?.lockDir)throw Error('invalid managedSessions profile');
+ return {live:flag('live')?[{state:'live'}]:[],open:flag('fenced')||flag('open')?[null]:[]};
+};
 export const inspectCodexProfile=async(options)=>{
  if(process.argv[1]==='observe')writeFileSync(join(base,'inspected'),'');
  if(process.argv[1]==='models'){
@@ -272,6 +275,14 @@ def main(binary):
         assert read('inventory')[0]['ready']  # Current-only installation.
         legacy.write_text(json.dumps({'localCodex':{'enabled':False}}))
         roster=read('inventory');assert [(s['ready'],s['reason']) for s in roster]==[(True,'ready'),(False,'other_machine')]
+        assert roster[1]['identity'] is None  # The manager never opens a profile assigned elsewhere.
+        # An unreconciled managed session record must fence inventory and qualify before launch.
+        (home/'open').touch()
+        fenced=read('inventory')[0]
+        assert not fenced['ready'] and fenced['reason']=='needs_reconciliation', fenced
+        fenced_qualify=read('qualify',KEY)
+        assert not fenced_qualify['ready'] and fenced_qualify['reason']=='needs_reconciliation', fenced_qualify
+        (home/'open').unlink()
         (home/'expired').touch(); assert read('qualify',FOREIGN)['reason']=='other_machine' and (home/'expired').exists(); assert read('qualify',KEY)['ready']
         catalog=read('models',KEY)
         assert len(catalog['identity'])==64 and [row['model'] for row in catalog['models']]==['gpt-12-astra','gpt-13-astra']
@@ -419,6 +430,19 @@ def main(binary):
         assert refused.returncode and b'reserve_held' in refused.stderr and not (home/'record').exists()
         assert all(s['reason']=='reserve_held' for s in read('inventory')) and read('observe',KEY)['reason']=='reserve_held'
         (home/'anotherSpent').unlink(); (home/'enableReserveAtAuth').unlink()
+        # A folder issue cannot hide a restriction that also applies to the native alias.
+        for flag, reason in [('anotherSpent','reserve_held'), ('quota','quota_limited'),
+                             ('cooldown','quota_limited'), ('seat-busy','busy')]:
+            (home/flag).touch()
+            for fault in ['open', 'fenced', 'expired']:
+                (home/fault).touch()
+                blocked=read('inventory')[0]
+                assert not blocked['ready'] and blocked['reason']==reason, (flag, fault, blocked)
+                if fault=='fenced':
+                    # An unsuccessful passive read must also keep the restriction.
+                    assert read('observe',KEY)['reason']==reason, (flag, fault)
+                (home/fault).unlink()
+            (home/flag).unlink()
         assert all(s['ready'] for s in read('inventory'))  # Both seats have room with reserve enabled.
         status, output = run_on_pty(command('launch',KEY,binary,'--model','fixture'),
                                     {**os.environ, 'VAPOR_MANAGED_CODEX_MODEL_BINDING':read('models',KEY)['identity']})

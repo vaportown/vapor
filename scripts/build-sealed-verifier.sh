@@ -14,7 +14,9 @@ args=(-p vapor-relay-verifier --features wasm-verifier --locked --release
 if [[ "${1:-}" == --lint ]]; then
     cargo clippy "${args[@]}" --no-deps -- -D warnings
 fi
-cargo build "${args[@]}"
+# Keep the native workspace test target an ordinary library. Only the
+# standalone Wasm module needs the C ABI and its own linker step.
+cargo rustc "${args[@]}" --lib --crate-type cdylib
 node --input-type=module - "$output/$target/release/vapor_relay_verifier.wasm" <<'JS'
 import {readFileSync} from "node:fs";
 import assert from "node:assert/strict";

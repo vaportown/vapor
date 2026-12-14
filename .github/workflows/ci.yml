@@ -51,14 +51,14 @@ jobs:
       - name: Check names and citations against the pinned spec
         uses: vaportown/vapor-spec@4545ec6b1b192fe811a389765d75593b23bbc619 # main 2026-12-08
       - name: Install the verified Cumulus release
-        uses: vaportown/cumulus@43c55711116632afcaa6f7d65463e7020d6dd1f5 # v0.15.0
+        uses: vaportown/cumulus@7ac3b29ce89b67d741627c3af8a85c8f06f8f4d0 # v0.16.0
       - name: Check claim prose and diagram labels apart from wire names
         run: bash scripts/test-cumulus-language.sh
       - name: Find passages that lost their last claim
         if: github.event_name == 'pull_request'
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
-        run: cumulus coverage --since "$BASE" --fail-on-loss --fail-on-exclusion
+        run: cumulus coverage --since "$BASE" --fail-on-loss --fail-on-exclusion --candidates
       - name: Check which claims each source edit affects
         run: cumulus test
       - name: Check passages affected by the integration commit
@@ -103,7 +103,7 @@ jobs:
           fi
           # The Windows tests compile the routing examples and the publisher key into their binaries.
           grep -Eq '^(crates/|Cargo\.(toml|lock)$|README\.md$|docs/programmable-routing\.md$|registry/publisher\.pub$|\.github/workflows/(ci|windows-host-qualification)\.yml$)' <<< "$DIFF" && echo "windows=true" >> "$GITHUB_OUTPUT" || echo "windows=false" >> "$GITHUB_OUTPUT"
-          grep -Eq '^(Cargo\.(toml|lock)$|crates/vapor-(files|device)/|crates/vapor-(store|app-core)/(Cargo\.toml$|src/sealed(_files)?(/|\.rs$))|crates/vapor-os/(src/(object_dir|import_file)\.rs|Cargo.toml)$|scripts/(check-sealed(-flight)?|build-sealed-verifier)\.sh$|\.github/workflows/ci\.yml$)' <<< "$DIFF" && echo "local_files=true" >> "$GITHUB_OUTPUT" || echo "local_files=false" >> "$GITHUB_OUTPUT"
+          grep -Eq '^(Cargo\.(toml|lock)$|crates/vapor-(files|device|relay-verifier)/|crates/vapor-(store|app-core)/(Cargo\.toml$|src/sealed(_files)?(/|\.rs$))|crates/vapor-os/(src/(object_dir|import_file)\.rs|Cargo.toml)$|scripts/(check-sealed(-flight)?|build-sealed-verifier)\.sh$|\.github/workflows/ci\.yml$)' <<< "$DIFF" && echo "local_files=true" >> "$GITHUB_OUTPUT" || echo "local_files=false" >> "$GITHUB_OUTPUT"
           grep -Eq '^(Cargo\.(toml|lock)$|crates/vapor-(app-core/|(store|os)/Cargo\.toml$)|scripts/(check-apple-sqlite-abi\.py|package-app-core-xcframework\.sh)$|\.github/workflows/release-build\.yml$)' <<< "$DIFF" && echo "apple_sdk=true" >> "$GITHUB_OUTPUT" || echo "apple_sdk=false" >> "$GITHUB_OUTPUT"
           grep -Eq '^specs/((GroupChain|GroupRecovery|Removal|ClockSkew)[^/]*|check\.sh|tla2tools\.py)$' <<< "$DIFF" && echo "tlaheavy=true" >> "$GITHUB_OUTPUT" || echo "tlaheavy=false" >> "$GITHUB_OUTPUT"
           # The Unix dispatch test runs the routing guide's hook and rules.
@@ -179,7 +179,7 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --exclude vapor-view-peers --exclude vapor-vocab --exclude vapor-client --all-targets -- -D warnings
       - name: Install the verified Cumulus release for the Field replay
-        uses: vaportown/cumulus@43c55711116632afcaa6f7d65463e7020d6dd1f5 # v0.15.0
+        uses: vaportown/cumulus@7ac3b29ce89b67d741627c3af8a85c8f06f8f4d0 # v0.16.0
       - name: Exercise passage retrieval and Field permissions in memory
         run: cargo run --locked -p vapor-search --example cumulus_field
       - name: Observe logind idle inhibition and process-death cleanup

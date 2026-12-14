@@ -9,7 +9,7 @@ vapor land --no-merge
 vapor land --list
 ```
 
-On a **new** landing, omitting `--no-merge` asks Vapor to merge when checks pass. Use `--no-merge` if the change needs review. Joining without either flag keeps the current mode. `--no-merge` turns off merge requests for the shared watch. `--merge` turns them on. Check the forge for any merge request Vapor already sent.
+On a **new** landing, omitting `--no-merge` asks Vapor to merge when checks pass. Use `--no-merge` if the change needs review. Joining without either flag keeps the current mode. Without `--wait`, `--no-merge` turns off merge requests for the shared watch. `--merge` turns them on. Check the forge for any merge request Vapor already sent.
 
 **If you use several forges**, check the repository path and number before you start a watch. This host [groups landings](../crates/vapor-store/src/landings.rs) by local host, repository path, and change number. GitHub `team/api#84` and GitLab `team/api!84` can share a watch. Passing a full URL tells Vapor where to read the change, but it cannot separate those two registrations. If they overlap, manage them directly on each forge.
 
@@ -24,7 +24,7 @@ Push the fix to the same branch. The landing follows the new head commit. If the
 ## Commands
 
 ```text
-vapor land [<number> | <url>] [--repo <owner/name>] [--no-merge | --merge] [--method <squash|merge|rebase>]
+vapor land [<number> | <url>] [--repo <owner/name>] [--no-merge | --merge] [--method <squash|merge|rebase>] [--wait]
 vapor land --list
 vapor land --cancel [<number> | <url>] [--repo <owner/name>]
 vapor land --forges [--json]
@@ -38,6 +38,22 @@ vapor land --forges [--json]
 | Pick a merge method | Add `--method squash` (default), `--method merge`, or `--method rebase` to a merge request. [Check the actual operation on your forge](forge-coverage.md#how-merge-methods-translate). |
 | See progress and delivery problems | `vapor land --list` shows this host's landings, phases, check counts, and non-default methods. Look for [`cannot message its session`](#sessions-that-cannot-be-messaged). |
 | Stop a watch | `vapor land --cancel` uses the calling session's single active landing. Supply a number or URL outside the session or when it has several. Cancellation matches the repository path and number. Check for overlapping targets first. |
+
+### Wait for checks in the terminal
+
+<!-- watch[land.wait] -->
+If `vapor land --help` lists `--wait`, you can wait for checks outside a Vapor session. Use a matching version of `vapord`. For the current branch’s GitHub pull request, run this command.
+
+<!-- watch[land.wait,land.watch] -->
+```sh
+vapor land --no-merge --wait
+```
+
+<!-- claim[land.wait,land.watch] -->
+This command starts a watch without requesting a merge. Joining a running watch preserves its merge setting. A merge requested by another caller can proceed.
+
+<!-- claim[land.wait] -->
+Exit 0 means the required checks passed or the change merged. With `--merge --wait`, exit 0 confirms the merge. Vapor exits 1 on a failed check, conflict, blocked merge request, or cancellation. After pushing a fix, run the command again.
 
 ### What a cancel does to a queued merge
 
@@ -75,7 +91,7 @@ Once Vapor accepts the landing, the agent can end its turn. It does not need to 
 - **Merge refused.** After three refusals for the same commit, Vapor keeps watching and leaves the merge to you. Check the repository's review and branch policies.
 - **Merged.** Check the result before reporting completion. A job that finishes late can cause a separate [advisory](#phases).
 
-Registration needs a running daemon, a Vapor session, and access to the change. The daemon reads the change once before accepting it. If registration fails, watch the forge directly. On GitHub, use `gh pr checks <number> --watch`.
+A background watch needs a running daemon, a Vapor session, and access to the change. The daemon reads the change once before accepting it. If registration fails, watch the forge directly. On GitHub, use `gh pr checks <number> --watch`.
 
 ### For agents
 
@@ -102,7 +118,7 @@ The session list groups `checking`, `failed`, and `merging` under Working. The `
 
 Vapor reads the change, checks the jobs, then reads the change again unless a check failed. If the head moved between reads, Vapor discards the decision. Otherwise the [landing rules](../crates/vapor-core/src/landing.rs) apply.
 
-1. The change must be open and free of conflicts. A reported draft, a `hold` label, or a watch-only registration prevents Vapor from requesting a merge. If the forge reports auto-merge, Vapor follows it without requesting another one.
+1. The change must be open and free of conflicts. A reported draft, a `hold` label, or a watch with merging disabled prevents Vapor from requesting a merge. If the forge reports auto-merge, Vapor follows it without requesting another one.
 2. A check Vapor classifies as failed or cancelled blocks a new merge request, even if the check is optional. The [GitLab adapter](../crates/vapord/src/forge_client.rs) counts a failed job marked `allow_failure` as passing and a manual job with that flag as skipped. A cancelled job blocks the request in either case.
 3. On GitHub, each named required check must pass or be skipped. A missing result keeps the landing waiting.
 4. Without a list of required names, Vapor looks for workflow checks that were not skipped, then other checks if it found none. It needs the same nonempty set of names to pass on two consecutive reads. [See what happens when a job appears late](https://vapor.town/blog/multi-forge-pr-shepherd-and-btw-messaging).
@@ -159,7 +175,7 @@ The wrapper waits if the daemon has yet to save the relevant step. A stale line 
 
 ### Sessions that cannot be messaged
 
-A session started outside Vapor cannot register a landing. A session running an older wrapper can register a landing without being able to receive messages. If you see this warning, follow the change on the forge even if the CLI accepted the watch.
+Outside a Vapor session, [wait for the result in the terminal](#wait-for-checks-in-the-terminal). A session running an older wrapper can register a landing without being able to receive messages. If you see this warning, follow the change on the forge even if the CLI accepted the watch.
 
 ```text
 This session cannot receive updates. Check the change on the forge.

@@ -66,6 +66,15 @@ pub fn provider_readiness(account: &AccountRecord) -> Cow<'_, AccountReadiness> 
     )
 }
 
+/// The login is limited until both the session cooldown and the full
+/// meter expire. A temporary operator hold can hide either one.
+pub fn account_quota_deadline(account: &AccountRecord, now_secs: u64) -> Option<u64> {
+    TemporaryReadiness::current(account)
+        .and_then(|saved| saved.limit_until)
+        .filter(|until| *until > now_secs)
+        .max(account_limit_until(account, now_secs))
+}
+
 #[cfg(test)]
 fn quota_readiness(until: u64) -> AccountReadiness {
     quota_readiness_for(until, false)
@@ -376,11 +385,15 @@ impl PoolLedger {
                 return true;
             }
             if let Some(mut saved) = TemporaryReadiness::current(account)
-                && saved.meter_derived
-                && !timed_hold(&account.readiness)
+                && (saved.meter_derived || saved.limit_until.is_none())
                 && saved.limit_until != Some(until)
             {
-                account.readiness = quota_readiness_for(until, true);
+                // Keep the operator's deadline visible even when the first
+                // full reading arrives during a pause.
+                if !timed_hold(&account.readiness) {
+                    account.readiness = quota_readiness_for(until, true);
+                }
+                saved.meter_derived = true;
                 saved.limit_until = Some(until);
                 saved.limit_noted_at = observed.or(saved.limit_noted_at);
                 saved.remember(account);
@@ -1627,6 +1640,35 @@ mod tests {
     }
 
     proptest! {
+        #[test]
+        fn a_full_meter_arriving_during_a_pause_survives_a_restart(
+            pause in 2_u64..10_000, reset in 2_u64..10_000,
+        ) {
+            let mut ledger = PoolLedger::new();
+            let account = make_account("codex", ProviderKind::Codex);
+            let id = account.id.clone();
+            ledger.upsert_account(account);
+            let held = crate::ranking::hold_readiness("pause".into(), Some(pause));
+            ledger.set_account_readiness(&id, held.clone());
+            ledger.update_account_usage(&id, UsageSnapshot {
+                observed_at_secs: 1,
+                weekly: Some(weekly(10_000, Some(reset))),
+                ..Default::default()
+            });
+            prop_assert!(ledger.sync_meter_readiness(&id, 1));
+            prop_assert!(!ledger.sync_meter_readiness(&id, 1));
+            let row = ledger.get_account(&id).unwrap();
+            prop_assert_eq!(&row.readiness, &held);
+            let mut restored = PoolLedger::new();
+            restored.upsert_account(row.clone());
+            restored.expire_limits(pause);
+            let state = &restored.get_account(&id).unwrap().readiness;
+            prop_assert_eq!(state == &AccountReadiness::Ready, pause >= reset);
+            restored.expire_limits(pause.max(reset));
+            prop_assert_eq!(&restored.get_account(&id).unwrap().readiness, &AccountReadiness::Ready);
+            prop_assert!(restored.verify_invariants().is_ok());
+        }
+
         #[test]
         fn preferred_account_cannot_bypass_eligibility(
             held in any::<bool>(), pinned_elsewhere in any::<bool>(),

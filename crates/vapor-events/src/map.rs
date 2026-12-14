@@ -144,8 +144,8 @@ pub fn wrapper_session(event: &PoolEvent) -> Option<&str> {
     }
 }
 
-/// The subject a wrapper report is about: the session record when the daemon knows
-/// it, or the wrapper session itself.
+/// A session event names the session record when the daemon knows it, or the
+/// wrapper session itself.
 fn reported(wrapper: &str, record: Option<&str>) -> Option<Subject> {
     match record {
         Some(record) => subject("session", record),
@@ -478,8 +478,8 @@ mod tests {
     }
 
     // Every v1 broadcast in the pinned fixture maps to registered types with
-    // well-formed subjects, and only `snapshot` maps to nothing. A wrapper report is
-    // about the session record the daemon resolved it to.
+    // well-formed subjects, and only `snapshot` maps to nothing. Resolving the
+    // wrapper's session changes the subject only for events about that session.
     // spec[verify event.log.single]
     // spec[verify event.envelope.subject]
     #[test]
@@ -536,13 +536,23 @@ mod tests {
             if let Some(wrapper) = wrapper_session(event) {
                 assert_eq!(draft.refs.session.as_deref(), Some("task-01"), "{name}");
                 assert_eq!(draft.data["wrapper_session"], wrapper, "{name}");
+
+                let early = &from_pool_event(event, None)[0];
+                assert_eq!(early.refs.session, None, "{name}");
+                assert_eq!(early.data["wrapper_session"], wrapper, "{name}");
+                let expected = if subject.starts_with("session/") {
+                    format!("wrapper-session/{wrapper}")
+                } else {
+                    subject.to_owned()
+                };
+                assert_eq!(early.subject.to_string(), expected, "{name}");
             }
         }
         assert!(from_pool_event(&events["snapshot"], None).is_empty());
     }
 
-    // One session has one subject: the record's id. A report the daemon cannot tie
-    // to a record keeps out of `session/` and names the wrapper session instead.
+    // A session activity report that arrives before the record names the wrapper
+    // session. Once resolved, it shares the session record's subject.
     // spec[verify event.envelope.subject]
     #[test]
     fn a_wrapper_report_without_a_record_is_not_a_session_subject() {

@@ -8,9 +8,6 @@ publish = false
 # A separate deployment artifact. None of the clients links its ABI, changes
 # getrandom's backend, or depends on this Wasm build.
 
-[lib]
-crate-type = ["cdylib"]
-
 [features]
 wasm-verifier = ["dep:getrandom"]
 

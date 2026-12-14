@@ -4499,8 +4499,14 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 } => {
                     let from_account = active.account.id.clone();
 
-                    // Stop Child A and swap in Child B.
+                    // Stop Child A and reset any private/keyboard modes it could not tear
+                    // down after SIGKILL, print the swap banner on the primary screen so it
+                    // lands in host scrollback, then restore the exact modes Child B enabled
+                    // before painting Child B's screen.
                     active.kill_and_reap();
+                    host_out
+                        .write_all(&active.modes.reset_bytes())
+                        .map_err(|e| format!("failed to reset host terminal modes: {e}"))?;
                     let replacement = pending_pty
                         .take()
                         .ok_or_else(|| "missing replacement PTY during commit".to_string())?;
@@ -4509,12 +4515,14 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     let attached_at = retargeted_at.unwrap_or_else(Instant::now);
                     self.record_native_copy(active, attached_at);
 
-                    // The banner goes under the old client's rows; the repaint scrolls both
-                    // into the host's scrollback.
+                    // The banner goes onto the primary screen so it lands in host scrollback;
+                    // restoring Child B's modes afterward re-enters alternate screen (if Child
+                    // B uses it) before painting Child B's frame.
                     let banner_line =
                         format!("\r\n── Continued on {} ──\r\n", active.account.label);
                     host_out
                         .write_all(banner_line.as_bytes())
+                        .and_then(|()| host_out.write_all(&active.modes.restore_bytes()))
                         .and_then(|()| host_out.flush())
                         .map_err(|e| format!("failed to write swap banner: {e}"))?;
                     active
@@ -5079,6 +5087,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let mut extra = match route.as_ref() {
             Some(route) => route.extra_args(),
             None if foreign => Vec::new(),
+            None if !include_initial_prompt => {
+                replacement_cli_args(account.provider, &self.config.extra_args).ok_or(
+                    "Cannot separate Codex options from the prompt. Use -- before the prompt.",
+                )?
+            }
             None => self.config.extra_args.clone(),
         };
         if !self.config.private_mailbox
@@ -5208,6 +5221,109 @@ enum AdmissionResult {
     Admitted,
     Limited(String),
     TimedOut,
+}
+
+/// Drops one-shot CLI initial prompts from `extra_args` on replacement launches so a
+/// rotated client opens at an empty prompt and takes Vapor's staged handoff instead of
+/// replaying the first turn's prompt.
+fn replacement_cli_args(provider: ProviderKind, args: &[String]) -> Option<Vec<String>> {
+    let end = args.iter().position(|a| a == "--").unwrap_or(args.len());
+    let delimited_prompt = end + 1 < args.len();
+    let args = &args[..end];
+    let mut out = Vec::with_capacity(args.len());
+    let mut i = 0;
+    let mut removed_prompt = false;
+    while i < args.len() {
+        let arg = &args[i];
+        if provider == ProviderKind::Antigravity {
+            if arg == "--prompt-interactive" || arg == "-i" {
+                i += 2;
+                continue;
+            }
+            if arg.starts_with("--prompt-interactive=") || (arg.starts_with("-i") && arg.len() > 2)
+            {
+                i += 1;
+                continue;
+            }
+        }
+        if provider == ProviderKind::Codex {
+            if matches!(
+                arg.as_str(),
+                "-m" | "--model"
+                    | "-c"
+                    | "--config"
+                    | "-s"
+                    | "--sandbox"
+                    | "-a"
+                    | "--ask-for-approval"
+                    | "-p"
+                    | "--profile"
+                    | "-C"
+                    | "--cd"
+                    | "-i"
+                    | "--image"
+                    | "--add-dir"
+                    | "--enable"
+                    | "--disable"
+                    | "--local-provider"
+                    | "--remote"
+                    | "--remote-auth-token-env"
+                    | "--env"
+                    | "--color"
+            ) {
+                out.extend_from_slice(args.get(i..i + 2)?);
+                i += 2;
+                continue;
+            }
+            if (arg.starts_with("--") && arg.contains('='))
+                || (arg.len() > 2
+                    && matches!(
+                        &arg.as_bytes()[..2],
+                        b"-m" | b"-c" | b"-s" | b"-a" | b"-p" | b"-C" | b"-i"
+                    ))
+                || matches!(
+                    arg.as_str(),
+                    "--no-alt-screen"
+                        | "--full-auto"
+                        | "--dangerously-bypass-approvals-and-sandbox"
+                        | "--dangerously-bypass-hook-trust"
+                        | "--approve-for-me"
+                        | "--not-so-yolo"
+                        | "--search"
+                        | "--oss"
+                        | "--cloud"
+                        | "--strict-config"
+                        | "--no-daemon"
+                        | "--worktree"
+                )
+            {
+                out.push(arg.clone());
+                i += 1;
+                continue;
+            }
+            // Codex accepts a single positional prompt before or after options.
+            if !arg.starts_with('-') {
+                if removed_prompt {
+                    return None;
+                }
+                removed_prompt = true;
+                i += 1;
+                continue;
+            }
+            // A word after an unfamiliar switch may be its value or the prompt.
+            // Copy the remaining options only when we know where the prompt went.
+            if args.get(i + 1).is_some_and(|v| !v.starts_with('-')) {
+                if !removed_prompt && !delimited_prompt {
+                    return None;
+                }
+                out.extend_from_slice(&args[i..]);
+                break;
+            }
+        }
+        out.push(arg.clone());
+        i += 1;
+    }
+    Some(out)
 }
 
 /// Waits for a replacement client to reach an empty prompt. It is not attached to the host
@@ -9879,19 +9995,24 @@ mod tests {
             "-c",
             r#"approvals_reviewer="auto_review""#,
         ];
-        let launch = |args: &[&str], mode, requested| {
+        let build = |args: &[&str], mode, requested| {
             let mut config = RunnerConfig::new(ProviderKind::Codex, "/fixture/project");
             config.approvals.mode = mode;
             config.native_auto_review = requested;
             config.primer = false;
             config.extra_args = args.iter().map(ToString::to_string).collect();
             let runner = PtySessionRunner::new(config, LocalPoolStore::in_memory());
-            let initial = runner.build_spawn_spec(&account, true).unwrap();
-            assert_eq!(
-                initial.argv,
-                runner.build_spawn_spec(&account, false).unwrap().argv
-            );
-            initial.argv
+            (
+                runner.build_spawn_spec(&account, true).unwrap().argv,
+                runner
+                    .build_spawn_spec(&account, false)
+                    .map(|spec| spec.argv),
+            )
+        };
+        let launch = |args: &[&str], mode, requested| {
+            let (initial, replacement) = build(args, mode, requested);
+            assert_eq!(initial, replacement.unwrap());
+            initial
         };
         assert_eq!(
             launch(&model_args, ApprovalMode::Auto, true),
@@ -9913,13 +10034,47 @@ mod tests {
         }
         for prompt in [
             &["--", "--not-so-yolo"][..],
+            &["--", "review", "--sandbox", "read-only"][..],
             &["--", "sandbox_mode=read-only"][..],
             &["approval_policy=untrusted"][..],
         ] {
-            assert_eq!(
-                launch(prompt, ApprovalMode::Auto, true),
-                [permissions.as_slice(), prompt].concat()
-            );
+            let (initial, replacement) = build(prompt, ApprovalMode::Auto, true);
+            assert_eq!(initial, [permissions.as_slice(), prompt].concat());
+            assert_eq!(replacement.unwrap(), permissions);
+        }
+        for (before, after) in [
+            (
+                &[][..],
+                &[
+                    "--sandbox",
+                    "read-only",
+                    "-a",
+                    "untrusted",
+                    "--model",
+                    "astra-v2",
+                ][..],
+            ),
+            (
+                &["-m", "astra-v3"],
+                &["-c", "sandbox_mode=read-only", "--search"],
+            ),
+            (&["--profile", "work"], &["--model=astra-v4", "-auntrusted"]),
+            (&["--future=value"], &["--sandbox", "read-only"]),
+            (&["-s", "read-only"], &["--future", "value", "-mastra-v5"]),
+        ] {
+            let args = [before, &["Review this"], after].concat();
+            let (initial, replacement) = build(&args, ApprovalMode::Auto, true);
+            assert_eq!(initial, args);
+            assert_eq!(replacement.unwrap(), [before, after].concat());
+        }
+        for args in [
+            ["--future", "value or prompt"],
+            ["--sandbox", "--"],
+            ["resume", "conversation-id"],
+        ] {
+            let (initial, replacement) = build(&args, ApprovalMode::Review, false);
+            assert_eq!(initial, args);
+            assert!(replacement.is_err());
         }
         assert_eq!(launch(&model_args, ApprovalMode::Review, true), model_args);
         assert_eq!(launch(&model_args, ApprovalMode::Auto, false), model_args);
@@ -10771,6 +10926,7 @@ esac
             &format!(
                 "#!/bin/sh\n\
                  stty -echo\n\
+                 printf '\\033[?1049h\\033[?1000h\\033[?1006h\\033[>7u'\n\
                  cat '{idle}'\n\
                  IFS= read -r line || exit 1\n\
                  printf \"\\033[2J\\033[HRECEIVED_HANDOFF: %s\\r\\n\" \"$line\"\n\
@@ -10872,6 +11028,204 @@ esac
                 .any(|e| matches!(e, PoolEvent::HandoffCommitted(r) if r.to_account == AccountId("codex:b".into()))),
             "expected HandoffCommitted PoolEvent: {recorded:?}"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn strip_cli_initial_prompt_keeps_flags_and_drops_one_shot_prompts() {
+        let s = |xs: &[&str]| xs.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+        let strip_cli_initial_prompt =
+            |provider, args: &[String]| replacement_cli_args(provider, args).unwrap();
+        assert_eq!(
+            strip_cli_initial_prompt(
+                ProviderKind::Codex,
+                &s(&[
+                    "-m",
+                    "gpt-6.3-astra",
+                    "-c",
+                    "model_reasoning_effort=persistent",
+                    "--",
+                    "Read",
+                    "/path/to/handoff.md"
+                ])
+            ),
+            s(&[
+                "-m",
+                "gpt-6.3-astra",
+                "-c",
+                "model_reasoning_effort=persistent"
+            ])
+        );
+        assert_eq!(
+            strip_cli_initial_prompt(
+                ProviderKind::Codex,
+                &s(&["-m", "gpt-6.3-astra", "--search", "Read handoff.md"])
+            ),
+            s(&["-m", "gpt-6.3-astra", "--search"])
+        );
+        assert_eq!(
+            strip_cli_initial_prompt(
+                ProviderKind::Codex,
+                &s(&["--unknown-flag", "value", "--", "initial prompt"])
+            ),
+            s(&["--unknown-flag", "value"])
+        );
+        assert_eq!(
+            strip_cli_initial_prompt(
+                ProviderKind::Codex,
+                &s(&[
+                    "-c=sandbox_mode=read-only",
+                    "--worktree",
+                    "-mfoo",
+                    "continue"
+                ])
+            ),
+            s(&["-c=sandbox_mode=read-only", "--worktree", "-mfoo"])
+        );
+        assert_eq!(
+            strip_cli_initial_prompt(
+                ProviderKind::Claude,
+                &s(&["--model", "opus", "--resume", "1111", "--", "continue"])
+            ),
+            s(&["--model", "opus", "--resume", "1111"])
+        );
+        assert_eq!(
+            strip_cli_initial_prompt(
+                ProviderKind::Antigravity,
+                &s(&["--model", "gemini", "--prompt-interactive=do it"])
+            ),
+            s(&["--model", "gemini"])
+        );
+        assert_eq!(
+            strip_cli_initial_prompt(
+                ProviderKind::Antigravity,
+                &s(&["--model", "gemini", "-i=do it"])
+            ),
+            s(&["--model", "gemini"])
+        );
+        assert_eq!(
+            strip_cli_initial_prompt(
+                ProviderKind::Antigravity,
+                &s(&["--model", "gemini", "--", "do it"])
+            ),
+            s(&["--model", "gemini"])
+        );
+    }
+
+    #[test]
+    fn cli_positional_prompt_in_extra_args_is_omitted_on_replacement_spawn() {
+        let dir = unique_temp_dir("cli-extra-args-prompt");
+        let cfg_a = dir.join("codex-a");
+        let cfg_b = dir.join("codex-b");
+        fs::create_dir_all(&cfg_a).unwrap();
+        fs::create_dir_all(&cfg_b).unwrap();
+
+        let script_a = dir.join("mock_a.sh");
+        write_script(
+            &script_a,
+            &format!(
+                "#!/bin/sh\n\
+                 printf '\\033[?1049h\\033[?1000h'\n\
+                 cat '{limit}'\n\
+                 while IFS= read -r line; do :; done\n",
+                limit = frame_file(&dir, "limit", vapor_vt::samples::CODEX_USAGE_LIMIT)
+            ),
+        );
+        let script_b = dir.join("mock_b.sh");
+        write_script(
+            &script_b,
+            &format!(
+                "#!/bin/sh\n\
+                 stty -echo\n\
+                 printf '\\033[>7u\\033[?1049h\\033[?1000h\\033[?1006h\\033[>7u'\n\
+                 cat '{idle}'\n\
+                 IFS= read -r line || exit 1\n\
+                 printf \"\\033[2J\\033[HRECEIVED_HANDOFF: %s\\r\\n\" \"$line\"\n\
+                 exit 0\n",
+                idle = frame_file(&dir, "idle", vapor_vt::samples::CODEX_IDLE)
+            ),
+        );
+
+        let store = LocalPoolStore::in_memory();
+        store
+            .upsert_account(codex_account("codex:a", "Codex A", &cfg_a, false))
+            .unwrap();
+        store
+            .upsert_account(codex_account("codex:b", "Codex B", &cfg_b, false))
+            .unwrap();
+
+        let mut config = RunnerConfig::new(ProviderKind::Codex, dir.to_string_lossy().as_ref());
+        config.session_id = SessionId("cli-extra-prompt-sess".to_string());
+        let flags = [
+            "-m",
+            "gpt-6.3-astra",
+            "-c",
+            "model_reasoning_effort=persistent",
+        ]
+        .map(str::to_string)
+        .to_vec();
+        config.extra_args = [
+            flags.clone(),
+            vec!["--".to_string(), "Read /tmp/old-handoff.md".to_string()],
+        ]
+        .concat();
+        config.handoff_dir = dir.join("handoffs");
+        config.pace.enter_delay = Duration::from_millis(10);
+
+        type RecordedArgvs = Arc<Mutex<Vec<(String, Vec<String>)>>>;
+        let observed_argvs: RecordedArgvs = Arc::new(Mutex::new(Vec::new()));
+        let observed_argvs_cb = Arc::clone(&observed_argvs);
+        let script_a_str = script_a.to_string_lossy().into_owned();
+        let script_b_str = script_b.to_string_lossy().into_owned();
+
+        let out = BufWriter::default();
+        let outcome = PtySessionRunner::new(config, store)
+            .with_spawn_customizer(move |acc, mut spec| {
+                observed_argvs_cb
+                    .lock()
+                    .unwrap()
+                    .push((acc.id.0.clone(), spec.argv.clone()));
+                spec.program = if acc.id.0 == "codex:a" {
+                    script_a_str.clone()
+                } else {
+                    script_b_str.clone()
+                };
+                spec.argv.clear();
+                spec
+            })
+            .run_with_writer(out.clone(), None)
+            .expect("runner should complete handoff without replaying CLI prompt");
+
+        assert_eq!(outcome.exit_code, 0);
+        assert_eq!(outcome.swap_epoch, SwapEpoch(1));
+        assert_eq!(outcome.active_account_id, AccountId("codex:b".into()));
+        let output = out.text();
+        assert!(output.contains("RECEIVED_HANDOFF: "));
+        let reset_at = output
+            .find("\x1b[?1049l")
+            .expect("swap must reset Child A's private and keyboard modes");
+        let banner_at = output
+            .find("── Continued on Codex B ──")
+            .expect("swap banner must follow mode reset");
+        assert!(reset_at < banner_at);
+        // Child A did not push keyboard flags. Leave the caller's stack alone.
+        assert!(!output[..banner_at].contains("\x1b[<"));
+        let restore_at = output[banner_at..]
+            .find("\x1b[>7u\x1b[?1049h\x1b[?1000h\x1b[?1006h\x1b[>7u")
+            .map(|offset| banner_at + offset)
+            .expect("swap must restore Child B's alt-screen, mouse, and Kitty modes after banner");
+        assert!(banner_at < restore_at);
+
+        let argvs = observed_argvs.lock().unwrap();
+        assert_eq!(argvs.len(), 2);
+        let mut expected_replacement =
+            vec!["-c".to_string(), vapor_providers::primer::codex_setting()];
+        expected_replacement.extend(flags);
+        let mut expected_initial = expected_replacement.clone();
+        expected_initial.extend(["--".to_string(), "Read /tmp/old-handoff.md".to_string()]);
+        assert_eq!(argvs[0].1, expected_initial);
+        assert_eq!(argvs[1].1, expected_replacement);
 
         let _ = fs::remove_dir_all(&dir);
     }

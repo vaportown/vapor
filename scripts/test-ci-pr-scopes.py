@@ -110,7 +110,7 @@ class IntegrationScopes(unittest.TestCase):
         self.assertIn("local_files", self.scopes(*self.integrate()))
 
     def test_verifier_selects_the_wasm_build(self):
-        self.add("crates/vapor-device/relay-verifier/src/profile.rs", "profile")
+        self.add("crates/vapor-relay-verifier/src/profile.rs", "profile")
         self.assertIn("local_files", self.scopes(*self.integrate()))
 
     def test_sealed_scope_stops_at_the_directory_boundary(self):

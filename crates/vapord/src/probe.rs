@@ -348,6 +348,19 @@ pub(crate) async fn probe_observations(
                             } else {
                                 None
                             };
+                            if r.verified_chatgpt
+                                && r.ordinary_usage_allowed
+                                && !r.rate_limit_reached
+                                && stale_codex_session_limit(
+                                    &account.readiness,
+                                    account.usage.as_ref(),
+                                    &r.usage,
+                                    now_secs,
+                                )
+                            {
+                                account.readiness = vapor_proto::AccountReadiness::Ready;
+                                readiness_changed = true;
+                            }
                             (r.usage, identity)
                         })
                 }
@@ -427,6 +440,80 @@ pub(crate) fn resolve_codex_bin() -> String {
         }
     }
     "codex".to_string()
+}
+
+fn all_usage_windows(usage: &UsageSnapshot) -> impl Iterator<Item = &QuotaWindow> {
+    usage.five_hour.iter().chain(&usage.weekly).chain(
+        usage
+            .groups
+            .iter()
+            .flat_map(|group| group.five_hour.iter().chain(&group.weekly)),
+    )
+}
+
+/// A session can limit the entire account without identifying the meter.
+/// Release it early only after seeing the capped meter's replacement. A
+/// different meter can roll over while the original limit is in force.
+fn stale_codex_session_limit(
+    readiness: &vapor_proto::AccountReadiness,
+    previous_usage: Option<&UsageSnapshot>,
+    fresh_usage: &UsageSnapshot,
+    now_secs: u64,
+) -> bool {
+    const RESET_JITTER_SECS: u64 = 60;
+    let vapor_proto::AccountReadiness::Limited {
+        resets_at_secs: Some(limit_until),
+        reason,
+    } = readiness
+    else {
+        return false;
+    };
+    if reason != vapor_core::ranking::LIMIT_SEEN || *limit_until <= now_secs {
+        return false;
+    }
+    let Some(previous) = previous_usage else {
+        return false;
+    };
+    if !all_usage_windows(fresh_usage).all(|w| {
+        w.used < BasisPoints::FULL
+            && w.resets_at_secs
+                .is_some_and(|at| at > now_secs && at.abs_diff(*limit_until) > RESET_JITTER_SECS)
+    }) {
+        return false;
+    }
+
+    // An ordinary meter cannot lift a separate model limit.
+    let capped = |w: &QuotaWindow| {
+        w.used >= BasisPoints::FULL && w.resets_at_secs.is_none_or(|at| at > now_secs)
+    };
+    if previous
+        .groups
+        .iter()
+        .any(|g| g.five_hour.iter().chain(&g.weekly).any(capped))
+    {
+        return false;
+    }
+    let mut matched = false;
+    for (old, new) in [
+        (&previous.five_hour, &fresh_usage.five_hour),
+        (&previous.weekly, &fresh_usage.weekly),
+    ] {
+        if let Some(old) = old.as_ref().filter(|old| capped(old)) {
+            let Some(before) = old.resets_at_secs else {
+                return false;
+            };
+            let Some(after) = new else { return false };
+            if after.window_secs != old.window_secs
+                || after
+                    .resets_at_secs
+                    .is_none_or(|at| at.abs_diff(before) <= RESET_JITTER_SECS)
+            {
+                return false;
+            }
+            matched |= before.abs_diff(*limit_until) <= RESET_JITTER_SECS;
+        }
+    }
+    matched
 }
 
 async fn probe_claude_usage_native(
@@ -1987,6 +2074,312 @@ printf '{"type":"result","subtype":"success","num_turns":0,"total_cost_usd":0,"r
         for (i, acc) in updated.iter().enumerate() {
             assert_eq!(acc.id, AccountId(format!("claude:acct-{i}")));
         }
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn stale_codex_session_limit_clears_only_on_different_open_window() {
+        let now = 1_797_264_777;
+        let limit_seen = AccountReadiness::Limited {
+            resets_at_secs: Some(1_797_656_435),
+            reason: vapor_core::ranking::LIMIT_SEEN.into(),
+        };
+        let open_other = UsageSnapshot {
+            observed_at_secs: now,
+            five_hour: None,
+            weekly: Some(QuotaWindow {
+                used: BasisPoints(9_700),
+                resets_at_secs: Some(1_797_656_099),
+                window_secs: 604_800,
+            }),
+            groups: Vec::new(),
+            earned_reset_available: false,
+        };
+        let mut capped_week = open_other.clone();
+        let weekly = capped_week.weekly.as_mut().unwrap();
+        weekly.used = BasisPoints::FULL;
+        weekly.resets_at_secs = Some(1_797_656_435);
+        assert!(!stale_codex_session_limit(
+            &limit_seen,
+            None,
+            &open_other,
+            now
+        ));
+        assert!(stale_codex_session_limit(
+            &limit_seen,
+            Some(&capped_week),
+            &open_other,
+            now
+        ));
+
+        // Same window (exact or within 60s clock/rounding jitter) must never clear.
+        let same_window = UsageSnapshot {
+            weekly: Some(QuotaWindow {
+                used: BasisPoints(9_700),
+                resets_at_secs: Some(1_797_656_435),
+                window_secs: 604_800,
+            }),
+            ..open_other.clone()
+        };
+        assert!(!stale_codex_session_limit(
+            &limit_seen,
+            Some(&capped_week),
+            &same_window,
+            now
+        ));
+        let jittered_window = UsageSnapshot {
+            weekly: Some(QuotaWindow {
+                used: BasisPoints(9_700),
+                resets_at_secs: Some(1_797_656_435 + 45),
+                window_secs: 604_800,
+            }),
+            ..open_other.clone()
+        };
+        assert!(!stale_codex_session_limit(
+            &limit_seen,
+            Some(&capped_week),
+            &jittered_window,
+            now
+        ));
+
+        // An open weekly meter cannot clear a session limit without a fresh primary reset.
+        for reset in [None, Some(now - 1), Some(now)] {
+            let mut partial = open_other.clone();
+            partial.five_hour = Some(QuotaWindow {
+                used: BasisPoints(2_000),
+                resets_at_secs: reset,
+                window_secs: FIVE_HOUR_WINDOW_SECS,
+            });
+            assert!(!stale_codex_session_limit(
+                &limit_seen,
+                Some(&capped_week),
+                &partial,
+                now
+            ));
+        }
+
+        // A session limit can end before the next reset an open meter names.
+        let mut account = sample_account("codex:default", "Default", ProviderKind::Codex);
+        account.usage = Some(open_other.clone());
+        let until = vapor_core::ranking::limit_seen_until(&account, now);
+        assert!(until < open_other.weekly.as_ref().unwrap().resets_at_secs.unwrap());
+        let one_hour_fallback = AccountReadiness::Limited {
+            resets_at_secs: Some(until),
+            reason: vapor_core::ranking::LIMIT_SEEN.into(),
+        };
+        for at in [now, now + 1] {
+            let mut fresh = open_other.clone();
+            fresh.observed_at_secs = at;
+            assert!(!stale_codex_session_limit(
+                &one_hour_fallback,
+                account.usage.as_ref(),
+                &fresh,
+                at
+            ));
+        }
+
+        // A real short (< 1h remaining) full window from previous usage does clear when replaced.
+        let short_full_prev = UsageSnapshot {
+            observed_at_secs: now - 60,
+            five_hour: Some(QuotaWindow {
+                used: BasisPoints::FULL,
+                resets_at_secs: Some(now + 1_800),
+                window_secs: 18_000,
+            }),
+            weekly: None,
+            groups: Vec::new(),
+            earned_reset_available: false,
+        };
+        let short_limit = AccountReadiness::Limited {
+            resets_at_secs: Some(now + 1_800),
+            reason: vapor_core::ranking::LIMIT_SEEN.into(),
+        };
+        // A weekly reading alone cannot replace a missing five-hour meter.
+        assert!(!stale_codex_session_limit(
+            &short_limit,
+            Some(&short_full_prev),
+            &open_other,
+            now
+        ));
+        let mut renewed = short_full_prev.clone();
+        renewed.observed_at_secs = now;
+        let primary = renewed.five_hour.as_mut().unwrap();
+        primary.used = BasisPoints(2_000);
+        primary.resets_at_secs = Some(now + 12_000);
+        assert!(stale_codex_session_limit(
+            &short_limit,
+            Some(&short_full_prev),
+            &renewed,
+            now
+        ));
+
+        // A missing primary leaves the same weekly meter on this and later probes.
+        let mut both = open_other.clone();
+        both.five_hour = Some(QuotaWindow {
+            used: BasisPoints::FULL,
+            resets_at_secs: Some(1_797_656_435),
+            window_secs: FIVE_HOUR_WINDOW_SECS,
+        });
+        for previous in [&both, &open_other] {
+            assert!(!stale_codex_session_limit(
+                &limit_seen,
+                Some(previous),
+                &open_other,
+                now
+            ));
+        }
+
+        // Per-model group limits must never be cleared while any group window is full or matches.
+        let full_group = UsageSnapshot {
+            groups: vec![vapor_proto::QuotaGroup {
+                name: "Codex-Spark".into(),
+                models: vec!["gpt-5.3-codex-spark".into()],
+                five_hour: Some(QuotaWindow {
+                    used: BasisPoints::FULL,
+                    resets_at_secs: Some(1_797_656_435),
+                    window_secs: 18_000,
+                }),
+                weekly: None,
+            }],
+            ..open_other.clone()
+        };
+        assert!(!stale_codex_session_limit(
+            &limit_seen,
+            Some(&capped_week),
+            &full_group,
+            now
+        ));
+
+        // The weekly meter can renew while a different meter remains capped.
+        let mut rolling = open_other.clone();
+        rolling.weekly.as_mut().unwrap().resets_at_secs = Some(now + 10);
+        let mut after = rolling.clone();
+        after.observed_at_secs = now + 11;
+        after.weekly.as_mut().unwrap().resets_at_secs = Some(now + 604_810);
+        let mut capped_primary = rolling.clone();
+        capped_primary.five_hour.clone_from(&both.five_hour);
+        let mut capped_group = rolling.clone();
+        capped_group.groups.clone_from(&full_group.groups);
+        for prior in [&capped_primary, &capped_group, &rolling] {
+            assert!(!stale_codex_session_limit(
+                &limit_seen,
+                Some(prior),
+                &after,
+                now + 11
+            ));
+        }
+
+        // A model cap survives even if the ordinary meter also changed.
+        let mut both_capped = capped_week.clone();
+        both_capped.groups.clone_from(&full_group.groups);
+        assert!(!stale_codex_session_limit(
+            &limit_seen,
+            Some(&both_capped),
+            &open_other,
+            now
+        ));
+
+        let full_other = UsageSnapshot {
+            weekly: Some(QuotaWindow {
+                used: BasisPoints::FULL,
+                resets_at_secs: Some(1_797_656_099),
+                window_secs: 604_800,
+            }),
+            ..open_other.clone()
+        };
+        assert!(!stale_codex_session_limit(
+            &limit_seen,
+            Some(&capped_week),
+            &full_other,
+            now
+        ));
+
+        let operator_hold = AccountReadiness::Limited {
+            resets_at_secs: Some(1_797_656_435),
+            reason: "Held until reset: weekly limit hit".into(),
+        };
+        assert!(!stale_codex_session_limit(
+            &operator_hold,
+            Some(&capped_week),
+            &open_other,
+            now
+        ));
+    }
+
+    #[tokio::test]
+    async fn native_codex_probe_recognizes_a_replaced_weekly_meter() {
+        let home = unique_temp_dir("codex-stale-limit");
+        let codex_dir = home.join(".codex");
+        fs::create_dir_all(&codex_dir).unwrap();
+        let codex_bin = home.join("mock-codex");
+        vapor_test_support::write_executable(
+            &codex_bin,
+            r#"#!/bin/sh
+while IFS= read -r line; do
+    case "$line" in '{"id":'[0-9]*) ;; *) continue ;; esac
+    id=${line#'{"id":'}
+    id=${id%%,*}
+    case "$line" in
+    *'"method":"initialize"'*) reply='"result":{}' ;;
+    *'"method":"account/read"'*)
+        reply='"result":{"account":{"type":"chatgpt","email":"switched@example.test","planType":"promax"}}' ;;
+    *'"method":"account/rateLimits/read"'*)
+        reply='"result":{"rateLimits":{"primary":{"usedPercent":97,"windowDurationMins":10080,"resetsAt":1899999111}},"ordinaryUsageAllowed":true,"rateLimitResetCredits":{"availableCount":0,"credits":[]}}' ;;
+    *) printf '{"id":%s}\n' "$id"; continue ;;
+    esac
+    printf '{"id":%s,%s}\n' "$id" "$reply"
+done
+"#,
+            0o755,
+        );
+
+        let state = crate::state::DaemonState::new(Default::default(), None, None);
+        let mut account = sample_account("codex:default", "Codex (default)", ProviderKind::Codex);
+        account.config_dir = Some(codex_dir.to_string_lossy().into_owned());
+        account.readiness = AccountReadiness::Limited {
+            resets_at_secs: Some(1_899_999_999),
+            reason: vapor_core::ranking::LIMIT_SEEN.into(),
+        };
+        account.usage = Some(UsageSnapshot {
+            observed_at_secs: 1_797_264_777,
+            five_hour: None,
+            weekly: Some(QuotaWindow {
+                used: BasisPoints::FULL,
+                resets_at_secs: Some(1_899_999_999),
+                window_secs: 604_800,
+            }),
+            groups: Vec::new(),
+            earned_reset_available: false,
+        });
+        state.upsert_account(account.clone()).await.unwrap();
+        assert!(matches!(
+            state.account(&account.id).await.unwrap().readiness,
+            AccountReadiness::Limited {
+                resets_at_secs: Some(1_899_999_999),
+                ..
+            }
+        ));
+
+        let snap = state
+            .probe_local_usage_with_home_and_bins(
+                &home,
+                "missing-agy",
+                "missing-claude",
+                codex_bin.to_str().unwrap(),
+            )
+            .await
+            .unwrap();
+        let refreshed = snap.accounts.iter().find(|a| a.id == account.id).unwrap();
+        assert_eq!(refreshed.readiness, AccountReadiness::Ready);
+        assert_eq!(
+            refreshed
+                .usage
+                .as_ref()
+                .and_then(|u| u.weekly.as_ref())
+                .map(|w| (w.used, w.resets_at_secs)),
+            Some((BasisPoints(9_700), Some(1_899_999_111)))
+        );
+
         let _ = fs::remove_dir_all(&home);
     }
 }

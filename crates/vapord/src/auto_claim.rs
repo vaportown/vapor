@@ -22,18 +22,17 @@ pub(crate) fn enabled(value: Option<&str>) -> bool {
     matches!(value, None | Some("" | "1" | "true" | "on" | "yes"))
 }
 
+/// A quota can hide a duplicate, a lost login, or a restriction on another machine.
+/// A timed hold also hides the login, so check the visible hold first.
+pub(crate) fn unattended_allowed(row: &AccountRecord) -> bool {
+    !vapor_core::ranking::operator_hold(&row.readiness)
+        && *vapor_core::lease::provider_readiness(row) == AccountReadiness::Ready
+}
+
 fn exhausted(row: &AccountRecord, now: u64) -> bool {
-    let usable = match &row.readiness {
-        AccountReadiness::Ready => true,
-        AccountReadiness::Limited { .. } => {
-            !vapor_core::ranking::operator_hold(&row.readiness)
-                && !vapor_providers::onboarding::duplicate_readiness(&row.readiness)
-        }
-        AccountReadiness::Held { .. } | AccountReadiness::SignedOut => false,
-    };
     row.provider == ProviderKind::Codex
         && !row.id.0.starts_with(vapor_providers::managed_codex::PREFIX)
-        && usable
+        && unattended_allowed(row)
         && row.usage.as_ref().is_some_and(|usage| {
             usage.earned_reset_available
                 && [&usage.five_hour, &usage.weekly]
@@ -305,11 +304,26 @@ done
         assert!(super::exhausted(&row, now));
         let mut managed = row.clone();
         managed.id = AccountId(format!("codex:managed:{}", "a".repeat(64)));
-        let mut duplicate = row.clone();
-        duplicate.readiness = AccountReadiness::Limited {
-            reason: "Duplicate provider seat".into(),
-            resets_at_secs: None,
-        };
+        let mut ledger = vapor_core::PoolLedger::new();
+        ledger.upsert_account(row.clone());
+        assert!(ledger.sync_meter_readiness(&row.id, now));
+        assert!(super::exhausted(ledger.get_account(&row.id).unwrap(), now));
+        for reason in [
+            "Local seat identity unavailable",
+            "Duplicate provider seat",
+            "Local login unavailable",
+        ] {
+            let mut other = row.clone();
+            other.readiness = AccountReadiness::Limited {
+                reason: reason.into(),
+                resets_at_secs: None,
+            };
+            assert!(!super::exhausted(&other, now), "{reason}");
+            let limited = ledger
+                .observe_account_readiness(&row.id, other.readiness)
+                .unwrap();
+            assert!(!super::exhausted(&limited, now), "meter over {reason}");
+        }
         let mut signed_out = row.clone();
         signed_out.readiness = AccountReadiness::SignedOut;
         let mut unknown_reset = row.clone();
@@ -322,7 +336,7 @@ done
         let mut timed_hold = row.clone();
         timed_hold.readiness =
             vapor_core::ranking::hold_readiness("maintenance".into(), Some(now + 4_000));
-        for other in [managed, duplicate, signed_out, unknown_reset, timed_hold] {
+        for other in [managed, signed_out, unknown_reset, timed_hold] {
             assert!(!super::exhausted(&other, now), "{other:?}");
         }
     }

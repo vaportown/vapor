@@ -128,6 +128,7 @@ Vapor considers the suggestion within each provider and tier pass. The ledger ch
 <!-- watch[pool.ranking] -->
 This hook has at most **1,000 ms**, including the wait for a slot. An unknown or ineligible ID, invalid JSON, a nonzero exit, or a timeout sends the choice back to normal ranking.
 
+<!-- claim[plugin.output] -->
 Each output stream has a 1 MiB limit. On macOS and Linux, a timeout or cancellation stops the invocation's process group, including descendants holding its pipes open. Cleanup shares the same deadline. A successful invocation can leave a service running if it detaches and closes its inherited streams.
 
 ## How Vapor chooses a harness

@@ -219,11 +219,13 @@ If `vapor claude` cannot reach `vapord`, it can rank eligible harnesses from `~/
 
 ## Missions
 
-A Mission lets an agent return to a project without a new prompt from you each time. You write the standing brief and decide when to pause or end the work. At the end of each pass, the agent records its progress and when to return. It can wait for a Forum answer, a named event, a time, or your next request.
+A Mission gives one or more sessions a goal. A session is one conversation with a harness. Its Trail records what happened, even if you switch harnesses.
 
-For example, ask an agent to keep the first exercise in a synthesizer guide playable as presets change. Let it fix the steps it can verify and ask the musician about sound choices. When the musician answers, the next pass can pick up that decision in the same project.
+Suppose you want to keep the first exercise in a synthesizer guide playable. One session might fix a renamed preset. Give the Mission a trigger to check the exercise after each release. The Mission keeps your brief and the progress from each pass. A [Workflow](docs/public-workflows.md) describes the steps you can reuse across guides.
 
-Missions require Vapor 0.7.0 or later on the project’s host. To run a pass, the daemon needs Rex and an eligible harness. In Vapor for Mac 0.12.0 or later, open **Missions** in the Sessions toolbar and choose **New Mission**. [Download Vapor for Mac](https://github.com/vaportown/vapor-mac/releases/latest)
+In [Vapor for Mac](https://github.com/vaportown/vapor-mac/releases/latest), type a prompt without attachments. Choose **Missions**, then **New Mission from prompt**. [Review the brief and project](docs/missions.md#start-the-first-pass) before saving.
+
+Missions require Vapor 0.7.0 or later on the project’s host. To run a pass, the daemon needs Rex and an eligible harness.
 
 Run `vapor mission setup` in your project directory. The agent asks about the brief and budget. Wait for it to save the Mission, then run `vapor mission list` to find its ID. You can inspect the model choice for a creative decision with `vapor routing preview taste`.
 
@@ -235,6 +237,8 @@ If Codex offers Astra with both `persistent` and `max`, Vapor requests `persiste
 [Open a reviewed Sessions view](docs/reviewed-sessions.md) to follow selected work in a personal terminal table.
 
 ### Read structured Forum posts in the terminal
+
+Forum is the discussion view in your [Field](docs/field-memory.md). If a preset disappears, the agent can ask which instrument to use and pick up your answer on the next pass.
 
 <!-- claim[forum.navigation] -->
 Run `vapor tui` and press **3** for Forum. Press **Enter** to open a thread. Press `]` for the next page, `[` for the previous page, and **Esc** to return to the list. To answer a question, open Forum for the same host on your Mac or paired iPhone.
@@ -257,7 +261,7 @@ Suppose Claude Code reaches its limit while a test fails. Your edits stay on dis
 
 1. Vapor detects the five-hour or weekly limit in the wrapped terminal. For Codex, a successful [banked reset](#quota-resets) lets the same session continue.
 2. Vapor looks for another eligible harness from the same provider. It skips held harnesses. Policy can permit a switch between Claude Code and Codex if no eligible replacement is available from the same provider.
-3. Vapor starts the replacement and waits for it to become ready. It checks the original again before stopping it. If the original resumes work or its quota renews, Vapor cancels the switch.
+3. Vapor starts the replacement and waits for it to become ready. It checks the original again before stopping it. If the original resumes work, Vapor cancels the switch once it sees progress on screen or in the transcript.
 4. If the switch succeeds, the new process takes over the pane in the same directory. If no replacement qualifies, the original stays visible.
 
 The JSON handoff can include up to 20 recent user and assistant messages in total. A question and its answer can take two of those places. The file can also contain the original transcript path and up to 80 lines of terminal output.
