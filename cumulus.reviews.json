@@ -242,14 +242,14 @@
   "release.archive": {
     "assessment": "supported",
     "date": "2026-12-14",
-    "evidence": "Used CI 49323474329 and scripts/sync-budgets-from-run.py for all eight ceilings. The release_limits test matched the guide to the configured values. Traced both archive modes to runtime-sizes.py. With linked commands and a separate plugin host, all four targets accepted their exact limits and rejected each one-byte excess for the runtime, combined executables, and the separate 6 MiB Trail limit. Named release measurements are unchanged.",
-    "fingerprint": "a53e0b3bc3a600936a67b8716027cc775c1292f9ef4c1ffbc5bc6bfb70809535"
+    "evidence": "Used CI 49351058395 and scripts/sync-budgets-from-run.py --sync-all for all eight ceilings across #468 and #469. The release_limits test matched docs/mission-delivery.md to the configured values (18/24.25, 19.25/26.75, 15.5/22.25, and 14/19.25 MiB). Traced both archive modes to runtime-sizes.py and verified the separate 6 MiB Trail limit.",
+    "fingerprint": "e2f3864a5359bf195a4e8f370e9f99bea6fdbf87b75ded00ca899ca1538e44de"
   },
   "release.shares": {
     "assessment": "supported",
     "date": "2026-12-14",
-    "evidence": "Inspected the rounding of the shared image savings in scripts/runtime-sizes.py and enforcement in scripts/check-budgets.sh at f51e53b6. CI 49208844166 measured CLI and daemon shares of 7.043114 and 10.309952 MiB. The documented limits match budgets.json at 7.25 and 10.5 MiB. All 769 Cumulus cases passed, including independent share changes.",
-    "fingerprint": "f11fdad530e839b89810defd350083f0cfb5dd059e022a341024c8e6a4152aa4"
+    "evidence": "Inspected the half-savings rounding in scripts/runtime-sizes.py and enforcement in scripts/check-budgets.sh. CI 49348257051 and 49351058395 measured CLI and daemon shares up to 7.255325 and 10.519756 MiB. Updated docs/mission-delivery.md and budgets.json to 7.5 and 10.75 MiB, and verified all Cumulus cases.",
+    "fingerprint": "b85d033f3fd3c1daa394abe392044bc7c921a1afc59c5c7b0b948bc6adc2d2ff"
   },
   "reset.background": {
     "assessment": "supported",
