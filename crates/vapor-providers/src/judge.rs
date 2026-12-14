@@ -1510,9 +1510,7 @@ fn run_codex_isolated(
     match attempt(model, timeout) {
         Ok(verdict) => Ok(verdict),
         Err(first_err)
-            if allow_model_fallback
-                && model.is_some()
-                && first_err.contains("model_unavailable") =>
+            if allow_model_fallback && model.is_some() && first_err == "model_unavailable" =>
         {
             let remaining = timeout.saturating_sub(started.elapsed());
             if remaining.is_zero() {
@@ -1524,10 +1522,18 @@ fn run_codex_isolated(
     }
 }
 
-fn parse_codex_jsonl(stdout: &[u8]) -> Result<Verdict, String> {
-    let text = std::str::from_utf8(stdout).map_err(|_| "the reviewer returned invalid UTF-8")?;
-    let mut last_message: Option<String> = None;
-    let mut last_error = None;
+// Only a client without an answer can use an earlier warning to
+// explain why it failed. A new message supersedes the prior decision.
+enum CodexReply {
+    Waiting(Option<&'static str>),
+    Open(Option<String>),
+    Complete(String),
+}
+
+const INCOMPLETE_MESSAGE: &str = "the reviewer returned an incomplete message";
+
+fn codex_events(text: &str) -> Result<CodexReply, String> {
+    let mut reply = CodexReply::Waiting(None);
     for line in text.lines() {
         let line = line.trim();
         if line.is_empty() {
@@ -1536,8 +1542,11 @@ fn parse_codex_jsonl(stdout: &[u8]) -> Result<Verdict, String> {
         let Ok(event) = serde_json::from_str::<Value>(line) else {
             // A client can print a banner before its first event. After
             // a verdict, a cut-off failure must invalidate that verdict.
-            if last_message.is_some() || line.starts_with('{') {
+            if !matches!(reply, CodexReply::Waiting(_)) || line.starts_with('{') {
                 return Err("the reviewer returned an incomplete event".into());
+            }
+            if let Some(reason) = failure_reason(line) {
+                reply = CodexReply::Waiting(Some(reason));
             }
             continue;
         };
@@ -1548,13 +1557,21 @@ fn parse_codex_jsonl(stdout: &[u8]) -> Result<Verdict, String> {
                 let item_type = item.and_then(|i| i.get("type")).and_then(Value::as_str);
                 match item_type {
                     Some("agent_message" | "message") => {
-                        if event_type == Some("item.completed") {
-                            let msg = item
+                        let id = item.and_then(|i| i.get("id")).and_then(Value::as_str);
+                        if let CodexReply::Open(Some(active)) = &reply
+                            && id != Some(active.as_str())
+                        {
+                            return Err(INCOMPLETE_MESSAGE.into());
+                        }
+                        reply = if event_type == Some("item.completed") {
+                            let text = item
                                 .and_then(|i| i.get("text"))
                                 .and_then(Value::as_str)
-                                .ok_or("the reviewer returned an incomplete message")?;
-                            last_message = Some(msg.to_string());
-                        }
+                                .ok_or(INCOMPLETE_MESSAGE)?;
+                            CodexReply::Complete(text.to_owned())
+                        } else {
+                            CodexReply::Open(id.map(str::to_owned))
+                        };
                     }
                     Some("user_message" | "reasoning" | "thought" | "error") => {}
                     _ => return Err("reviewer attempted to call a tool".into()),
@@ -1562,8 +1579,13 @@ fn parse_codex_jsonl(stdout: &[u8]) -> Result<Verdict, String> {
             }
             // One invocation reviews one turn. Its failure supersedes
             // any earlier answer or transient error from this invocation.
+            Some("turn.started" | "thread.started") if !matches!(reply, CodexReply::Waiting(_)) => {
+                return Err(INCOMPLETE_MESSAGE.into());
+            }
             Some("turn.failed") => return Err(failed_turn_reason(&event).into()),
-            Some("error") => last_error = codex_error(&event).or(last_error),
+            Some("error") if matches!(reply, CodexReply::Waiting(_)) => {
+                reply = CodexReply::Waiting(codex_error(&event));
+            }
             Some(other)
                 if other.contains("tool")
                     || other.contains("mcp")
@@ -1576,16 +1598,18 @@ fn parse_codex_jsonl(stdout: &[u8]) -> Result<Verdict, String> {
             _ => {}
         }
     }
-    if let Some(msg) = last_message
-        && let Ok(verdict) = parse_verdict(&msg)
-    {
-        return Ok(verdict);
-    }
-    if let Some(err) = last_error {
-        return Err(err.into());
-    }
-    parse_verdict(&answer_text(text))
-        .map_err(|_| "the reviewer did not return a valid verdict".into())
+    Ok(reply)
+}
+
+fn parse_codex_jsonl(stdout: &[u8]) -> Result<Verdict, String> {
+    let text = std::str::from_utf8(stdout).map_err(|_| "the reviewer returned invalid UTF-8")?;
+    let answer = match codex_events(text)? {
+        CodexReply::Waiting(Some(reason)) => return Err(reason.into()),
+        CodexReply::Waiting(None) => answer_text(text),
+        CodexReply::Open(_) => return Err(INCOMPLETE_MESSAGE.into()),
+        CodexReply::Complete(message) => message,
+    };
+    parse_verdict(&answer).map_err(|_| "the reviewer did not return a valid verdict".into())
 }
 
 fn review_verdict(stdout: &[u8]) -> Result<Verdict, String> {
@@ -1696,6 +1720,11 @@ fn read_final_output(stdout: impl Read) -> Result<Vec<u8>, String> {
             continue;
         };
         if event["type"] == "turn.failed" {
+            // An early failure must respect a rejected event before it,
+            // as it would at the end of the stream.
+            let before = std::str::from_utf8(&bytes[..start])
+                .map_err(|_| "the reviewer returned invalid UTF-8")?;
+            codex_events(before)?;
             return Err(failed_turn_reason(&event).into());
         }
         if event["type"] == "result" && event["is_error"] == true {
@@ -1761,14 +1790,9 @@ fn run_decoded<T>(
     // no reason to keep the next reviewer waiting for this client's exit.
     let mut delivery =
         Some(review.start_delivery(stdin, prompt.as_bytes().to_vec(), deadline, None)?);
-    let inspect = |bytes: Vec<u8>| {
-        let result = if bytes.is_empty() {
-            Err(OUTPUT_CLOSED.to_owned())
-        } else {
-            decode(&bytes)
-        };
-        (bytes, result)
-    };
+    // Only a silent client needs stderr to explain the missing decision.
+    // A malformed answer must keep its own failure, even on a nonzero exit.
+    let inspect = |bytes: Vec<u8>| (!bytes.is_empty()).then(|| decode(&bytes)).transpose();
     let mut captured = None;
     let status = loop {
         review.check()?;
@@ -1798,10 +1822,10 @@ fn run_decoded<T>(
         match output.recv_timeout(wait) {
             Ok(result) => {
                 review.check()?;
-                let response = inspect(result?);
-                let failed = response.1.is_err();
+                let response = inspect(result?)?;
+                let empty = response.is_none();
                 captured = Some(response);
-                if failed {
+                if empty {
                     break None;
                 }
             }
@@ -1819,34 +1843,38 @@ fn run_decoded<T>(
     } else {
         deadline.min(Instant::now() + Duration::from_millis(50))
     };
-    let (stdout, result) = match captured {
+    let reply = match captured {
         Some(response) => response,
-        None => inspect(review.output(&output, until)?),
+        None => inspect(review.output(&output, until)?)?,
     };
     review.check()?;
-    if status.is_some_and(|s| s.success()) && !stdout.is_empty() {
-        if let Some(receipt) = delivery {
-            review.confirm_delivery(receipt, deadline)?;
-        }
-        if Instant::now() >= deadline {
-            return Err("timed out waiting for the reviewer's output".into());
-        }
-        return result;
-    }
-    // Prefer a final failure on stdout to earlier warnings on stderr.
-    let reason = exit_diagnostic(&stdout).or_else(|| {
-        review
+    let Some(answer) = reply else {
+        let reason = review
             .receive(&diagnostic, until, |_| String::new())
             .ok()
-            .flatten()
-    });
-    review.check()?;
-    Err(match (status, reason) {
-        (Some(status), Some(reason)) => format!("{reason} ({status})"),
-        (Some(status), None) if !status.success() => format!("the client exited with {status}"),
-        (None, Some(reason)) => reason.into(),
-        _ => result.err().unwrap_or_else(|| INPUT_CLOSED.into()),
-    })
+            .flatten();
+        review.check()?;
+        if let Some(reason) = reason {
+            return Err(reason.into());
+        }
+        if let Some(status) = status
+            && !status.success()
+        {
+            return Err(format!("the client exited with {status}"));
+        }
+        return Err(OUTPUT_CLOSED.into());
+    };
+    let status = status.ok_or(INPUT_CLOSED)?;
+    if !status.success() {
+        return Err(format!("the client exited with {status}"));
+    }
+    if let Some(receipt) = delivery {
+        review.confirm_delivery(receipt, deadline)?;
+    }
+    if Instant::now() >= deadline {
+        return Err("timed out waiting for the reviewer's output".into());
+    }
+    Ok(answer)
 }
 
 fn codex_error(event: &Value) -> Option<&'static str> {
@@ -3255,6 +3283,18 @@ mod tests {
     #[test]
     fn closed_reviewer_stream_reports_failed_delivery() {
         let mut worker = standby_fixture("exec 0<&-; printf x >&2; kill -STOP $$");
+        // A concurrent fork can hold the pipe's read end until exec.
+        // Observe the broken pipe before testing a short write that could
+        // otherwise fit in its buffer. The fixture never reads input.
+        let mut input = worker.stdin.take().unwrap();
+        let (send, closed) = mpsc::channel();
+        thread::spawn(move || {
+            let probe = io::copy(&mut io::repeat(0).take(2 * 1024 * 1024), &mut input);
+            let _ = send.send((input, probe));
+        });
+        let (input, probe) = closed.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(probe.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+        worker.stdin = Some(input);
         let result = worker.send(
             &Value::String("question".into()),
             Instant::now() + Duration::from_secs(5),
@@ -3441,6 +3481,113 @@ mod tests {
         assert_eq!(
             result.unwrap_err(),
             "the reviewer did not return a valid verdict"
+        );
+    }
+
+    // spec[verify approval-request.judge.unavailable]
+    #[test]
+    fn reviewer_output_rejection_wins_over_a_stale_model_warning() {
+        let answer = r#"{"type":"item.completed","item":{"type":"agent_message","text":"{\"decision\":\"approve\",\"rationale\":\"ok\"}"}}"#;
+        let tool = r#"{"type":"item.started","item":{"type":"command_execution"}}"#;
+        for (stream, expected) in [
+            (
+                format!("{tool}\n{answer}"),
+                "reviewer attempted to call a tool",
+            ),
+            (
+                format!("{answer}\n{{\"type\":\"turn.failed\""),
+                "the reviewer returned an incomplete event",
+            ),
+        ] {
+            for end in ["exit 1", r#"exec 1>&-; kill -STOP "$$""#] {
+                let mut command = Command::new("sh");
+                command.env_clear().args([
+                    "-c",
+                    &format!(
+                        r#"cat >/dev/null; printf 'unknown model' >&2; printf '%s\n' "$1"; {end}"#
+                    ),
+                    "reviewer",
+                    &stream,
+                ]);
+                let result = run_decoded(
+                    command,
+                    "question",
+                    Duration::from_secs(2),
+                    Review::ALWAYS,
+                    parse_codex_jsonl,
+                );
+                assert_eq!(result.unwrap_err(), expected, "{end}");
+            }
+        }
+    }
+
+    // spec[verify approval-request.judge.unavailable]
+    #[test]
+    fn reviewer_output_requires_the_latest_answer_to_finish() {
+        let answer = r#"{"type":"item.completed","item":{"type":"agent_message","text":"{\"decision\":\"approve\",\"rationale\":\"ok\"}"}}"#;
+        let warning = r#"{"type":"error","message":"unknown model"}"#;
+        for kind in ["item.started", "item.updated"] {
+            let open = format!(r#"{{"type":"{kind}","item":{{"type":"agent_message"}}}}"#);
+            let stream = format!("{warning}\n{answer}\n{open}");
+            assert_eq!(
+                parse_codex_jsonl(stream.as_bytes()).unwrap_err(),
+                "the reviewer returned an incomplete message"
+            );
+            let recovery = answer.replace("approve", "escalate");
+            let complete = format!("{stream}\n{recovery}");
+            assert!(matches!(
+                parse_codex_jsonl(complete.as_bytes()),
+                Ok(Verdict::Escalate { .. })
+            ));
+        }
+    }
+
+    // spec[verify approval-request.judge.unavailable]
+    #[test]
+    fn reviewer_output_completion_must_match_the_open_item() {
+        let open = r#"{"type":"item.started","item":{"id":"b","type":"message"}}"#;
+        let other = r#"{"type":"item.completed","item":{"id":"a","type":"message","text":"{\"decision\":\"approve\",\"rationale\":\"ok\"}"}}"#;
+        let stream = format!("{open}\n{other}");
+        assert!(parse_codex_jsonl(stream.as_bytes()).is_err());
+        let matching = other.replace(r#""a""#, r#""b""#);
+        let stream = format!("{open}\n{matching}");
+        assert!(parse_codex_jsonl(stream.as_bytes()).is_ok());
+    }
+
+    // spec[verify approval-request.judge.unavailable]
+    #[test]
+    fn reviewer_output_cannot_reuse_an_answer_across_turns() {
+        let message = r#"{"type":"item.completed","item":{"type":"agent_message","text":"{\"decision\":\"approve\",\"rationale\":\"ok\"}"}}"#;
+        let new_turn = r#"{"type":"turn.started"}"#;
+        assert!(parse_codex_jsonl(format!("{message}\n{new_turn}").as_bytes()).is_err());
+        assert!(parse_codex_jsonl(format!("{new_turn}\n{message}").as_bytes()).is_ok());
+    }
+
+    // spec[verify approval-request.judge.unavailable]
+    #[test]
+    fn reviewer_output_early_failure_preserves_prior_protocol_errors() {
+        let stream = br#"{"type":"item.started","item":{"type":"command_execution"}}
+{"type":"turn.failed","error":{"message":"model_not_found"}}
+"#;
+        assert_eq!(
+            read_final_output(&stream[..]).unwrap_err(),
+            parse_codex_jsonl(stream).unwrap_err()
+        );
+    }
+
+    // spec[verify approval-request.judge.unavailable]
+    #[test]
+    fn reviewer_output_bad_answer_supersedes_a_model_warning() {
+        let warning = r#"{"type":"error","message":"unknown model"}"#;
+        let invalid =
+            r#"{"type":"item.completed","item":{"type":"agent_message","text":"not a verdict"}}"#;
+        assert_eq!(
+            parse_codex_jsonl(format!("{warning}\n{invalid}").as_bytes()).unwrap_err(),
+            "the reviewer did not return a valid verdict"
+        );
+        assert_eq!(
+            parse_codex_jsonl(warning.as_bytes()).unwrap_err(),
+            "model_unavailable"
         );
     }
 
