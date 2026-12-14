@@ -2439,6 +2439,7 @@ impl DaemonState {
         let target_sha = explicit_expected.unwrap_or(initial_view.head_sha.as_str());
         let pre_head = pre_row.as_ref().and_then(|r| r.head_sha.as_deref());
         let parsed_current = serde_json::from_str::<LandingState>(&row.state_json).ok();
+        let mut effective_watched_sha = target_sha.to_owned();
         let stale_sha = if created {
             explicit_expected
                 .filter(|exp| initial_view.head_sha != *exp)
@@ -2453,15 +2454,13 @@ impl DaemonState {
                     let already_seen = parsed_current
                         .as_ref()
                         .is_some_and(|c| c.seen_sha(target_sha));
-                    if explicit_expected.is_some() {
-                        if row.head_sha.as_deref() != pre_head && already_seen {
-                            None
-                        } else {
-                            Some(old.to_owned())
-                        }
-                    } else if row.head_sha.as_deref() == pre_head && !already_seen {
+                    if already_seen {
+                        effective_watched_sha = old.to_owned();
+                        None
+                    } else if explicit_expected.is_some() || row.head_sha.as_deref() == pre_head {
                         Some(old.to_owned())
                     } else {
+                        effective_watched_sha = old.to_owned();
                         None
                     }
                 }
@@ -2549,7 +2548,7 @@ impl DaemonState {
             landing,
             created,
             waiter_id,
-            watched_sha: target_sha.to_owned(),
+            watched_sha: effective_watched_sha,
             stale_sha,
         })
     }
@@ -5333,6 +5332,31 @@ mod tests {
             .await;
         assert_eq!(inv_done["done"], true, "{inv_done}");
         assert_eq!(inv_done["exit_code"], 0);
+
+        // Even if a behind local checkout passes `expected_head_sha: HEAD` after the daemon
+        // already moved from HEAD to SHA_NEXT (`pre_head == Some(SHA_NEXT)` and `seen_sha(HEAD)`),
+        // `stale_sha` must stay `None` rather than marking SHA_NEXT stale.
+        h.forge.update(|f| f.pr.head_sha = SHA_NEXT.into());
+        let (_, behind_client) = h
+            .http(
+                "POST",
+                "/v1/landings/wait",
+                Some(WAIT_TOKEN),
+                Some(serde_json::json!({
+                    "repo": "vaportown/vapor",
+                    "pr": 84,
+                    "url": "https://github.com/vaportown/vapor/pull/84",
+                    "merge": false,
+                    "expected_head_sha": HEAD,
+                })),
+            )
+            .await;
+        assert_eq!(behind_client["stale_sha"], Value::Null, "{behind_client}");
+        assert_eq!(
+            behind_client["watched_sha"].as_str(),
+            Some(SHA_NEXT),
+            "{behind_client}"
+        );
 
         // 3. `retry_merge` on a blocked merge preserves `LandingState.created` and `row.head_sha`.
         h.forge.update(|f| {

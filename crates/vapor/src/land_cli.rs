@@ -244,24 +244,38 @@ fn own_landings(who: Result<(Option<String>, Option<String>), String>) -> Result
     Ok(format!("/v1/landings?{}", query.join("&")))
 }
 
-/// Reads what `gh pr view --json number,url` printed, preserving the canonical
-/// URL (including custom GitHub Enterprise hosts).
-fn parse_view(out: &str) -> Option<(String, u64, String)> {
+/// Reads what `gh pr view --json number,url,headRefOid` printed, preserving
+/// the canonical URL (including custom GitHub Enterprise hosts) and optional
+/// head commit SHA.
+fn parse_view_with_head(out: &str) -> Option<(String, u64, String, Option<String>)> {
     let value: Value = serde_json::from_str(out.trim()).ok()?;
     let (repo, pr, url) = parse_any_url(value["url"].as_str()?)?;
-    (value["number"].as_u64() == Some(pr)).then_some((repo, pr, url))
+    if value["number"].as_u64() != Some(pr) {
+        return None;
+    }
+    let head_sha = value
+        .get("headRefOid")
+        .and_then(Value::as_str)
+        .and_then(parse_git_sha40);
+    Some((repo, pr, url, head_sha))
+}
+
+#[cfg(test)]
+fn parse_view(out: &str) -> Option<(String, u64, String)> {
+    let (repo, pr, url, _) = parse_view_with_head(out)?;
+    Some((repo, pr, url))
 }
 
 /// Asks `gh` which pull request the branch in this folder has, or which
-/// repository `pr` belongs to. The arguments go to `gh` as a list.
-async fn view(pr: Option<u64>) -> Result<(String, u64, String), String> {
+/// repository `pr` belongs to, along with its reported head commit when present.
+async fn view_with_head(pr: Option<u64>) -> Result<(String, u64, String, Option<String>), String> {
     let mut command = tokio::process::Command::new("gh");
     command.args(["pr", "view"]);
     if let Some(pr) = pr {
         command.arg(pr.to_string());
     }
     command
-        .args(["--json", "number,url"])
+        .args(["--json", "number,url,headRefOid"])
         .env("GH_PROMPT_DISABLED", "1")
         .env("GH_NO_UPDATE_NOTIFIER", "1")
         .env("NO_COLOR", "1")
@@ -271,7 +285,7 @@ async fn view(pr: Option<u64>) -> Result<(String, u64, String), String> {
         .await
         .map_err(|_| "gh did not answer within 20 seconds.".to_owned())?
         .map_err(|err| format!("Could not run gh: {err}."))?;
-    parse_view(&String::from_utf8_lossy(&out.stdout)).ok_or_else(|| {
+    parse_view_with_head(&String::from_utf8_lossy(&out.stdout)).ok_or_else(|| {
         let reason = terminal_safe(String::from_utf8_lossy(&out.stderr).trim());
         let reason = reason.lines().next().unwrap_or("").to_owned();
         if reason.is_empty() {
@@ -280,6 +294,13 @@ async fn view(pr: Option<u64>) -> Result<(String, u64, String), String> {
             format!("gh found no pull request here: {reason}")
         }
     })
+}
+
+/// Asks `gh` which pull request the branch in this folder has, or which
+/// repository `pr` belongs to. The arguments go to `gh` as a list.
+async fn view(pr: Option<u64>) -> Result<(String, u64, String), String> {
+    let (repo, number, url, _) = view_with_head(pr).await?;
+    Ok((repo, number, url))
 }
 
 /// The repository, number, and optional explicit URL a target names, asking `gh`
@@ -618,12 +639,36 @@ fn parse_git_sha40(out: &str) -> Option<String> {
         .then(|| sha.to_owned())
 }
 
-/// Best-effort read of the pushed remote-tracking commit (`@{u}`) for the
-/// active branch in `cwd` (or the process working directory when `None`).
-async fn upstream_head_sha_in(cwd: Option<&std::path::Path>) -> Option<String> {
+async fn resolve_for_land(
+    target: Option<Target>,
+    repo: Option<String>,
+) -> Result<(String, u64, Option<String>, Option<String>), String> {
+    match target {
+        None => {
+            let (found, pr, url, head_sha) = view_with_head(None).await?;
+            if let Some(repo) = repo
+                && !found.eq_ignore_ascii_case(&repo)
+            {
+                return Err(format!(
+                    "The branch in this folder has its pull request in {found}, not {repo}."
+                ));
+            }
+            Ok((found, pr, Some(url), head_sha))
+        }
+        Some(_) => {
+            let (found, pr, explicit_url) = resolve(target, repo).await?;
+            Ok((found, pr, explicit_url, None))
+        }
+    }
+}
+
+async fn git_output_in(
+    cwd: Option<&std::path::Path>,
+    args: &[&str],
+) -> Option<std::process::Output> {
     let mut command = tokio::process::Command::new("git");
     command
-        .args(["rev-parse", "--verify", "@{u}"])
+        .args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
@@ -631,14 +676,85 @@ async fn upstream_head_sha_in(cwd: Option<&std::path::Path>) -> Option<String> {
     if let Some(dir) = cwd {
         command.current_dir(dir);
     }
-    let out = tokio::time::timeout(Duration::from_secs(2), command.output())
+    tokio::time::timeout(Duration::from_secs(2), command.output())
         .await
         .ok()?
-        .ok()?;
+        .ok()
+}
+
+async fn git_stdout_in(cwd: Option<&std::path::Path>, args: &[&str]) -> Option<String> {
+    let out = git_output_in(cwd, args).await?;
     if !out.status.success() {
         return None;
     }
-    parse_git_sha40(&String::from_utf8_lossy(&out.stdout))
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    (!text.is_empty()).then_some(text)
+}
+
+/// Returns the local `HEAD` commit when the active branch is pushed to its
+/// same-named remote-tracking ref and supersedes a lagging `forge_head_sha`.
+async fn pushed_branch_head_sha_in(
+    cwd: Option<&std::path::Path>,
+    forge_head_sha: Option<&str>,
+) -> Option<String> {
+    let forge_sha = forge_head_sha.and_then(parse_git_sha40)?;
+    let branch = git_stdout_in(cwd, &["symbolic-ref", "--quiet", "--short", "HEAD"]).await?;
+    let head_sha = git_stdout_in(cwd, &["rev-parse", "--verify", "HEAD"])
+        .await
+        .and_then(|out| parse_git_sha40(&out))?;
+    if head_sha == forge_sha {
+        return None;
+    }
+
+    let push_matches = if let Some(push_ref) =
+        git_stdout_in(cwd, &["rev-parse", "--symbolic-full-name", "@{push}"]).await
+        && let Some(rest) = push_ref.strip_prefix("refs/remotes/")
+        && let Some((remote_part, branch_part)) = rest.split_once('/')
+        && !remote_part.is_empty()
+        && branch_part == branch
+    {
+        git_stdout_in(cwd, &["rev-parse", "--verify", "@{push}"])
+            .await
+            .and_then(|out| parse_git_sha40(&out))
+            .as_deref()
+            == Some(head_sha.as_str())
+    } else {
+        false
+    };
+
+    if !push_matches {
+        let mut remote = None;
+        for key in [
+            format!("branch.{branch}.pushRemote"),
+            "remote.pushDefault".to_owned(),
+            format!("branch.{branch}.remote"),
+        ] {
+            if let Some(val) = git_stdout_in(cwd, &["config", "--get", &key]).await {
+                remote = Some(val);
+                break;
+            }
+        }
+        let remote = remote.unwrap_or_else(|| "origin".to_owned());
+        let tracking_ref = format!("refs/remotes/{remote}/{branch}");
+        let tracked_sha = git_stdout_in(cwd, &["rev-parse", "--verify", &tracking_ref])
+            .await
+            .and_then(|out| parse_git_sha40(&out))?;
+        if tracked_sha != head_sha {
+            return None;
+        }
+    }
+
+    let commit_spec = format!("{forge_sha}^{{commit}}");
+    let has_forge_commit = git_output_in(cwd, &["cat-file", "-e", &commit_spec])
+        .await
+        .is_some_and(|out| out.status.success());
+    if !has_forge_commit {
+        return None;
+    }
+
+    let ancestor =
+        git_output_in(cwd, &["merge-base", "--is-ancestor", &head_sha, &forge_sha]).await?;
+    (ancestor.status.code() == Some(1)).then_some(head_sha)
 }
 
 /// Registers or joins a landing with `--wait` and blocks until `vapord` reports
@@ -769,7 +885,8 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
             };
             let failed = |reason: String| format!("{reason} {FALLBACK}");
             let target_was_implicit_branch = target.is_none();
-            let (repo, pr, explicit_url) = resolve(target, repo).await.map_err(failed)?;
+            let (repo, pr, explicit_url, forge_head_sha) =
+                resolve_for_land(target, repo).await.map_err(failed)?;
             let url =
                 explicit_url.unwrap_or_else(|| format!("https://github.com/{repo}/pull/{pr}"));
             let mut body = json!({
@@ -795,7 +912,7 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
             }
             if wait
                 && target_was_implicit_branch
-                && let Some(sha) = upstream_head_sha_in(None).await
+                && let Some(sha) = pushed_branch_head_sha_in(None, forge_head_sha.as_deref()).await
             {
                 body["expected_head_sha"] = sha.into();
             }
@@ -1508,7 +1625,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn upstream_head_sha_reads_pushed_tracking_ref_and_ignores_unpushed_local_head() {
+    async fn pushed_branch_head_sha_handles_upstream_mismatch_force_push_and_remote_ahead() {
         assert_eq!(parse_git_sha40(""), None);
         assert_eq!(
             parse_git_sha40("BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"),
@@ -1518,10 +1635,33 @@ mod tests {
             parse_git_sha40("  0123456789abcdef0123456789abcdef01234567\n"),
             Some("0123456789abcdef0123456789abcdef01234567".into())
         );
+        assert_eq!(
+            parse_view_with_head(
+                r#"{"number":84,"url":"https://github.com/vaportown/vapor/pull/84","headRefOid":"0123456789abcdef0123456789abcdef01234567"}"#
+            ),
+            Some((
+                "vaportown/vapor".into(),
+                84,
+                "https://github.com/vaportown/vapor/pull/84".into(),
+                Some("0123456789abcdef0123456789abcdef01234567".into()),
+            ))
+        );
+        assert_eq!(
+            parse_view_with_head(
+                r#"{"number":84,"url":"https://github.com/vaportown/vapor/pull/84"}"#
+            ),
+            Some((
+                "vaportown/vapor".into(),
+                84,
+                "https://github.com/vaportown/vapor/pull/84".into(),
+                None,
+            ))
+        );
 
         let dir = tempfile::tempdir().unwrap();
         let remote = dir.path().join("remote.git");
         let local = dir.path().join("local");
+        let other = dir.path().join("other");
         let git = |cwd: &std::path::Path, args: &[&str]| {
             let out = std::process::Command::new("git")
                 .args(args)
@@ -1541,24 +1681,101 @@ mod tests {
             dir.path(),
             &["clone", remote.to_str().unwrap(), local.to_str().unwrap()],
         );
-        // No commits or upstream tracking branch yet -> None.
-        assert_eq!(upstream_head_sha_in(Some(&local)).await, None);
-
-        std::fs::write(local.join("a.txt"), "pushed\n").unwrap();
+        std::fs::write(local.join("a.txt"), "main\n").unwrap();
         git(&local, &["add", "a.txt"]);
-        git(&local, &["commit", "-m", "pushed"]);
-        let pushed_sha = git(&local, &["rev-parse", "HEAD"]);
-        git(&local, &["push", "-u", "origin", "HEAD"]);
+        git(&local, &["commit", "-m", "main"]);
+        let sha_main = git(&local, &["rev-parse", "HEAD"]);
+        git(&local, &["push", "-u", "origin", "HEAD:main"]);
+        git(&local, &["fetch", "origin"]);
 
-        // Add an unpushed local commit: `@{u}` must still report `pushed_sha`, never the unpushed HEAD.
+        // 1. `git checkout -b feat/topic origin/main` sets `@{u}` to `origin/main` (`sha_main`).
+        // Before `feat/topic` is pushed, `pushed_branch_head_sha_in` must NOT return `sha_main` or unpushed `sha_b1`.
+        git(&local, &["checkout", "-b", "feat/topic", "origin/main"]);
+        std::fs::write(local.join("a.txt"), "b1\n").unwrap();
+        git(&local, &["add", "a.txt"]);
+        git(&local, &["commit", "-m", "b1"]);
+        let sha_b1 = git(&local, &["rev-parse", "HEAD"]);
+        assert_eq!(git(&local, &["rev-parse", "@{u}"]), sha_main);
+        assert_eq!(
+            pushed_branch_head_sha_in(Some(&local), Some(&sha_main)).await,
+            None
+        );
+
+        // 2. `git push origin HEAD` without `-u` leaves `@{u}` at `origin/main`, while updating
+        // `refs/remotes/origin/feat/topic` to `sha_b1`.
+        git(&local, &["push", "origin", "HEAD"]);
+        assert_eq!(git(&local, &["rev-parse", "@{u}"]), sha_main);
+        // No lag (`forge_head_sha == sha_b1`) -> None.
+        assert_eq!(
+            pushed_branch_head_sha_in(Some(&local), Some(&sha_b1)).await,
+            None
+        );
+
+        // Fast-forward push `sha_b2` via `git push origin HEAD` (still without `-u`) while forge lags on `sha_b1`.
+        std::fs::write(local.join("a.txt"), "b2\n").unwrap();
+        git(&local, &["add", "a.txt"]);
+        git(&local, &["commit", "-m", "b2"]);
+        let sha_b2 = git(&local, &["rev-parse", "HEAD"]);
+        git(&local, &["push", "origin", "HEAD"]);
+        assert_eq!(
+            pushed_branch_head_sha_in(Some(&local), Some(&sha_b1))
+                .await
+                .as_deref(),
+            Some(sha_b2.as_str())
+        );
+
+        // 3. Unpushed local commit `sha_unpushed` -> None.
         std::fs::write(local.join("a.txt"), "unpushed\n").unwrap();
         git(&local, &["add", "a.txt"]);
         git(&local, &["commit", "-m", "unpushed"]);
-        let local_sha = git(&local, &["rev-parse", "HEAD"]);
-        assert_ne!(pushed_sha, local_sha);
         assert_eq!(
-            upstream_head_sha_in(Some(&local)).await.as_deref(),
-            Some(pushed_sha.as_str())
+            pushed_branch_head_sha_in(Some(&local), Some(&sha_b2)).await,
+            None
+        );
+
+        // 4. Amend / force-push (`sha_b2 -> sha_b2_amended`) while forge still lags on `sha_b2` -> Some(sha_b2_amended).
+        git(&local, &["reset", "--hard", &sha_b2]);
+        std::fs::write(local.join("a.txt"), "b2-amended\n").unwrap();
+        git(&local, &["add", "a.txt"]);
+        git(&local, &["commit", "--amend", "-m", "b2-amended"]);
+        let sha_b2_amended = git(&local, &["rev-parse", "HEAD"]);
+        assert_ne!(sha_b2, sha_b2_amended);
+        git(&local, &["push", "--force", "origin", "HEAD"]);
+        assert_eq!(
+            pushed_branch_head_sha_in(Some(&local), Some(&sha_b2))
+                .await
+                .as_deref(),
+            Some(sha_b2_amended.as_str())
+        );
+
+        // 5. Remote commit `sha_remote_c` pushed ahead of `local` from another clone/web UI:
+        // must return None both when `sha_remote_c` is unfetched and when its commit object exists locally.
+        git(
+            dir.path(),
+            &["clone", remote.to_str().unwrap(), other.to_str().unwrap()],
+        );
+        git(
+            &other,
+            &["checkout", "-b", "feat/topic", "origin/feat/topic"],
+        );
+        std::fs::write(other.join("a.txt"), "remote-c\n").unwrap();
+        git(&other, &["add", "a.txt"]);
+        git(&other, &["commit", "-m", "remote-c"]);
+        let sha_remote_c = git(&other, &["rev-parse", "HEAD"]);
+        git(&other, &["push", "origin", "HEAD"]);
+
+        // Before fetch: `sha_remote_c` is absent from `local` object store -> None.
+        assert_eq!(
+            pushed_branch_head_sha_in(Some(&local), Some(&sha_remote_c)).await,
+            None
+        );
+
+        // Even if `sha_remote_c` object is present in `local` without updating `refs/remotes/origin/feat/topic`
+        // (`sha_b2_amended` is an ancestor of `sha_remote_c`), `is-ancestor` rejects it -> None.
+        git(&local, &["fetch", "origin", &sha_remote_c]);
+        assert_eq!(
+            pushed_branch_head_sha_in(Some(&local), Some(&sha_remote_c)).await,
+            None
         );
     }
 }
