@@ -40,6 +40,15 @@ pub use pool_governor::{
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+// Serde's internally tagged unit visitor skips unknown fields even under
+// deny_unknown_fields.
+fn no_variant_fields<'de, D: serde::Deserializer<'de>>(d: D) -> Result<(), D::Error> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Empty {}
+    Empty::deserialize(d).map(|_| ())
+}
+
 /// Supported AI coding agent providers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

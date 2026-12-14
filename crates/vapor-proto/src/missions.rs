@@ -116,14 +116,28 @@ pub struct MissionEvent {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum MissionAction {
-    Create { brief: MissionBrief },
-    Grant { microfuel: i64 },
+    Create {
+        brief: MissionBrief,
+    },
+    Grant {
+        microfuel: i64,
+    },
+    #[serde(deserialize_with = "crate::no_variant_fields")]
     Resume,
-    Signal { key: String, event_id: String },
+    Signal {
+        key: String,
+        event_id: String,
+    },
+    #[serde(deserialize_with = "crate::no_variant_fields")]
     Pause,
+    #[serde(deserialize_with = "crate::no_variant_fields")]
     End,
-    Edit { brief: MissionBrief },
+    Edit {
+        brief: MissionBrief,
+    },
+    #[serde(deserialize_with = "crate::no_variant_fields")]
     DisableSpareCapacity,
+    #[serde(deserialize_with = "crate::no_variant_fields")]
     Wake,
 }
 
@@ -192,4 +206,40 @@ pub struct MissionPoolCommand {
 pub struct SpareCapacity {
     pub interactive_reserve_microfuel: i64,
     pub within_secs: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NO_ARGUMENTS: [&str; 5] = ["wake", "pause", "resume", "end", "disable_spare_capacity"];
+
+    // spec[verify mission.compat.earlier-apps]
+    #[test]
+    fn argument_free_actions_keep_their_wire_bytes() {
+        for kind in NO_ARGUMENTS {
+            let wire = format!(r#"{{"kind":"{kind}"}}"#);
+            let action: MissionAction = serde_json::from_str(&wire).unwrap();
+            assert_eq!(serde_json::to_string(&action).unwrap(), wire);
+        }
+    }
+
+    #[test]
+    fn argument_free_actions_reject_extra_fields() {
+        for kind in NO_ARGUMENTS {
+            for action in [
+                serde_json::json!({"kind":kind, "prompt":"Review the sample."}),
+                serde_json::json!({"brief":null, "kind":kind}),
+            ] {
+                let command = serde_json::json!({
+                    "host":"studio", "mission_id":"docs", "request_id":"save", "expected_revision":2,
+                    "action":action,
+                });
+                assert!(
+                    serde_json::from_value::<MissionCommand>(command).is_err(),
+                    "{kind}"
+                );
+            }
+        }
+    }
 }
