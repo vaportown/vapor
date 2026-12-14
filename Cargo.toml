@@ -199,4 +199,4 @@ opt-level = "z"
 debug = false
 
 [profile.release.package.vapor-vt]
-opt-level = 3
+opt-level = 2

@@ -22,7 +22,7 @@ use futures_util::future::BoxFuture;
 use tokio::process::Command;
 use tokio::sync::mpsc;
 use vapor_events::Trust;
-use vapor_proto::{ApprovalRecord, ApprovalState};
+use vapor_proto::{ApprovalRecord, ApprovalState, WithdrawalEvent};
 
 /// Requests kept per session.
 const PER_SESSION: usize = 200;
@@ -46,9 +46,9 @@ impl Default for ApprovalHistory {
 }
 
 #[derive(Clone)]
-struct ObservedApproval {
-    receipt: ApprovalRecord,
-    trust: Trust,
+pub(crate) struct ObservedApproval {
+    pub(crate) receipt: ApprovalRecord,
+    pub(crate) trust: Trust,
 }
 
 #[derive(Default)]
@@ -56,6 +56,9 @@ struct History {
     sessions: BTreeMap<String, VecDeque<ObservedApproval>>,
     /// Session ids, the one changed longest ago first.
     order: VecDeque<String>,
+    // A sweep can beat the first report. Keep recent exits separately so
+    // sessions without approvals cannot evict any approval history.
+    ended: VecDeque<(String, Trust)>,
 }
 
 impl ApprovalHistory {
@@ -103,6 +106,13 @@ impl ApprovalHistory {
             return false;
         };
         let session = record.session_id.0.clone();
+        if !record.state.is_final()
+            && history.ended.iter().any(|(id, exit)| {
+                *id == session && (*exit == Trust::Internal || trust != Trust::Internal)
+            })
+        {
+            return false;
+        }
         let list = history.sessions.entry(session.clone()).or_default();
         if let Some(existing) = list
             .iter_mut()
@@ -121,7 +131,17 @@ impl ApprovalHistory {
                     | (Escalated, Withdrawn | Answered | Approved)
                     | (Withdrawn, Answered | Approved)
             );
-            if !authenticated_replacement && !advances {
+            // A final screen can reach the host after it closed the session.
+            // Prefer that observation to an inference, regardless of clock order.
+            let explains_exit = trust == Trust::Internal
+                && existing.receipt.state == Withdrawn
+                && existing.receipt.withdrawn_on == Some(WithdrawalEvent::SessionEnded)
+                && record.state == Withdrawn
+                && !matches!(
+                    record.withdrawn_on,
+                    None | Some(WithdrawalEvent::SessionEnded | WithdrawalEvent::Unmeasured)
+                );
+            if !authenticated_replacement && !advances && !explains_exit {
                 return false;
             }
             *existing = ObservedApproval {
@@ -152,30 +172,59 @@ impl ApprovalHistory {
         self.record_from(record, Trust::Internal)
     }
 
+    pub(crate) fn started(&self, session: &str, trust: Trust) {
+        if let Ok(mut history) = self.inner.lock() {
+            history.ended.retain(|(id, exit)| {
+                id != session || (*exit == Trust::Internal && trust != Trust::Internal)
+            });
+        }
+    }
+
     /// Marks the open requests of the session a wrapper ran as `session_id`, those under
     /// review and those left to a person, as withdrawn at `now_secs`, for a session that
     /// ended or whose process is gone: no one can answer them in that client. Returns the
     /// records it changed. Final records are left as they are; the first answer reported by its
     /// wrapper supersedes the withdrawal.
-    pub(crate) fn settle_open(&self, session_id: &str, now_secs: u64) -> Vec<ApprovalRecord> {
+    pub(crate) fn settle_open(
+        &self,
+        session_id: &str,
+        now_secs: u64,
+        trust: Trust,
+    ) -> Vec<ObservedApproval> {
         let Ok(mut history) = self.inner.lock() else {
             return Vec::new();
         };
+        // Only an authenticated start can undo an authenticated exit. A
+        // legacy repeat must not reduce the trust of a recorded exit.
+        if session_id.len() <= crate::reports_v2::MAX_SESSION_ID {
+            if let Some((_, exit)) = history.ended.iter_mut().find(|(id, _)| id == session_id) {
+                if trust == Trust::Internal {
+                    *exit = trust;
+                }
+            } else {
+                history.ended.push_back((session_id.to_owned(), trust));
+                if history.ended.len() > SESSIONS {
+                    history.ended.pop_front();
+                }
+            }
+        }
         let Some(list) = history.sessions.get_mut(session_id) else {
             return Vec::new();
         };
         list.iter_mut()
-            .map(|r| &mut r.receipt)
-            .filter(|r| !r.state.is_final())
-            .map(|r| {
+            .filter(|row| !row.receipt.state.is_final())
+            .map(|row| {
+                let r = &mut row.receipt;
                 // An open review can carry a judge's recommendation. It
                 // cannot explain why the session closed without an answer.
                 if r.state == ApprovalState::Reviewing || r.rationale.is_none() {
                     r.rationale = Some("The session ended before an answer was confirmed.".into());
                 }
+                // spec[impl timeline.approval.shown]
                 r.state = ApprovalState::Withdrawn;
+                r.withdrawn_on = Some(WithdrawalEvent::SessionEnded);
                 r.decided_at_secs = Some(now_secs);
-                r.clone()
+                row.clone()
             })
             .collect()
     }
@@ -299,6 +348,7 @@ mod tests {
             state,
             judge: None,
             rationale: None,
+            withdrawn_on: None,
             requested_at_secs: n,
             decided_at_secs: None,
         }
@@ -317,6 +367,30 @@ mod tests {
         assert!(history.for_session("other").is_empty());
     }
 
+    // spec[verify timeline.approval.shown]
+    #[test]
+    fn a_legacy_start_or_exit_cannot_override_the_wrappers_lifetime() {
+        let history = ApprovalHistory::default();
+        let review = record("s", 1, ApprovalState::Reviewing);
+        history.settle_open("s", 10, Trust::Internal);
+        history.settle_open("s", 10, Trust::Legacy);
+        history.started("s", Trust::Legacy);
+        assert!(!history.record(&review));
+        assert!(!history.record_from(&review, Trust::Legacy));
+        assert!(history.record(&record("other", 1, ApprovalState::Reviewing)));
+        history.started("s", Trust::Internal);
+        history.settle_open("s", 11, Trust::Legacy);
+        assert!(!history.record_from(&review, Trust::Legacy));
+        assert!(history.record(&review));
+
+        for n in 0..=SESSIONS {
+            history.settle_open(&format!("idle-{n}"), 12, Trust::Internal);
+        }
+        assert_eq!(history.inner.lock().unwrap().ended.len(), SESSIONS);
+        assert_eq!(history.for_session("s"), [review]);
+        assert_eq!(history.for_session("other").len(), 1);
+    }
+
     #[test]
     fn a_replay_cannot_reopen_a_withdrawal_or_replace_the_first_answer() {
         use ApprovalState::{Answered, Approved, Escalated, Reviewing, Withdrawn};
@@ -325,7 +399,7 @@ mod tests {
             assert!(history.record(&record("s", 1, Escalated)));
             assert!(!history.record(&record("s", 1, Reviewing)));
             assert!(history.record(&record("s", 2, Escalated)));
-            history.settle_open("s", 50);
+            history.settle_open("s", 50, Trust::Internal);
             assert!(!history.record(&record("s", 1, Escalated)));
             let mut answer = record("s", 1, first);
             answer.decided_at_secs = Some(40);
@@ -351,17 +425,47 @@ mod tests {
         let mut handoff = record("s", 2, ApprovalState::Escalated);
         handoff.rationale = Some("Choose a destination.".into());
         history.record(&handoff);
-        let closed = history.settle_open("s", 50);
+        let closed = history.settle_open("s", 50, Trust::Internal);
         assert_eq!(closed.len(), 2);
         assert_eq!(
-            closed[0].rationale.as_deref(),
+            closed[0].receipt.rationale.as_deref(),
             Some("The session ended before an answer was confirmed.")
         );
-        assert_eq!(closed[1].rationale, handoff.rationale);
-        assert!(history.settle_open("s", 51).is_empty());
+        assert_eq!(closed[1].receipt.rationale, handoff.rationale);
+        for record in &closed {
+            assert_eq!(
+                serde_json::to_value(&record.receipt).unwrap()["withdrawn_on"],
+                "session_ended"
+            );
+        }
+        assert!(history.settle_open("s", 51, Trust::Internal).is_empty());
         let confirmed = record("s", 1, ApprovalState::Approved);
         assert!(history.record(&confirmed));
         assert_eq!(history.for_session("s")[0], confirmed);
+    }
+
+    // spec[verify timeline.approval.shown]
+    #[test]
+    fn a_late_wrapper_can_explain_an_inferred_withdrawal_once() {
+        let history = ApprovalHistory::default();
+        let mut report = record("s", 1, ApprovalState::Escalated);
+        report.rationale = Some("Choose the destination.".into());
+        assert!(history.record(&report));
+        assert_eq!(history.settle_open("s", 50, Trust::Internal).len(), 1);
+        report.state = ApprovalState::Withdrawn;
+        report.withdrawn_on = Some(WithdrawalEvent::OtherDialog);
+        report.decided_at_secs = Some(48);
+        assert!(!history.record_from(&report, Trust::Legacy));
+        assert!(history.record(&report));
+        assert!(!history.record(&report));
+        let mut different = report.clone();
+        different.withdrawn_on = Some(WithdrawalEvent::ClientExited);
+        assert!(!history.record(&different));
+        assert_eq!(history.for_session("s"), [report]);
+        let confirmed = record("s", 1, ApprovalState::Answered);
+        assert!(history.record(&confirmed));
+        assert!(!history.record(&different));
+        assert_eq!(history.for_session("s"), [confirmed]);
     }
 
     #[test]
@@ -371,7 +475,8 @@ mod tests {
         history.record(&record("s", 2, ApprovalState::Approved));
         history.record(&record("s", 3, ApprovalState::Escalated));
         history.record(&record("other", 1, ApprovalState::Reviewing));
-        let changed = history.settle_open("s", 50);
+        let changed = history.settle_open("s", 50, Trust::Internal);
+        let changed: Vec<_> = changed.into_iter().map(|row| row.receipt).collect();
         let ids: Vec<_> = changed.iter().map(|r| r.approval_id.as_str()).collect();
         assert_eq!(ids, ["s/1", "s/3"]);
         assert!(changed.iter().all(|r| r.state == ApprovalState::Withdrawn));
@@ -390,8 +495,8 @@ mod tests {
             ApprovalState::Reviewing
         );
         // Settling again changes nothing, and an unknown session has nothing to settle.
-        assert!(history.settle_open("s", 60).is_empty());
-        assert!(history.settle_open("gone", 60).is_empty());
+        assert!(history.settle_open("s", 60, Trust::Internal).is_empty());
+        assert!(history.settle_open("gone", 60, Trust::Internal).is_empty());
         // A late report that the request is under review does not reopen it.
         assert!(!history.record(&record("s", 1, ApprovalState::Reviewing)));
         assert_eq!(history.for_session("s")[0].state, ApprovalState::Withdrawn);

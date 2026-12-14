@@ -1113,7 +1113,7 @@
         {"path": "crates/vapor/src/approvals.rs", "line": "record.rationale = Some(\"Auto-approval is off.\".into());"},
         {"path": "crates/vapor-proto/src/lib.rs", "range": {"start": "pub struct ApprovalRecord {", "end": "impl ApprovalRecord {"}},
         {"path": "crates/vapord/src/state.rs", "line": "self.inner.runtime.approvals.send_to_trail(approval.clone());"},
-        {"path": "crates/vapord/src/state.rs", "line": "approvals.send_to_trail(record);"},
+        {"path": "crates/vapord/src/state.rs", "range": {"start": "fn publish_withdrawals(", "end": ".send_to_trail(row.receipt.clone());"}},
         {"path": "crates/vapord/src/approvals.rs", "line": "Self::with_trail(|record| Box::pin(append_to_trail(record)))"},
         {"path": "crates/vapord/src/approvals.rs", "range": {"start": "pub(crate) fn send_to_trail(&self, record: ApprovalRecord) {", "end": "*queue = Some(tx);"}},
         {"path": "crates/vapord/src/approvals.rs", "range": {"start": "fn settled(probe: Option<(Probe, Instant)>, now: Instant) -> Option<bool> {", "end": "Ok(Err(_)) | Err(_) => Probe::Unknown,"}},
