@@ -30,7 +30,6 @@ fn validate_path(path: &str) -> io::Result<()> {
 /// Sends `POST <path>` with `Content-Type: application/json` and `body` to the local Unix
 /// domain socket at `socket`, returning `(http_status, response_body)` capped at
 /// `max_bytes`.
-#[cfg(unix)]
 pub fn post_json(
     socket: &Path,
     path: &str,
@@ -38,13 +37,29 @@ pub fn post_json(
     timeout: Duration,
     max_bytes: usize,
 ) -> io::Result<(u16, Vec<u8>)> {
+    post_json_while(socket, path, body, timeout, max_bytes, || true)
+}
+
+/// Like [`post_json`], with a check that the caller needs the reply.
+#[cfg(unix)]
+pub fn post_json_while(
+    socket: &Path,
+    path: &str,
+    body: &[u8],
+    timeout: Duration,
+    max_bytes: usize,
+    current: impl Fn() -> bool,
+) -> io::Result<(u16, Vec<u8>)> {
+    use socket2::{Domain, SockAddr, Socket, Type};
     use std::io::{Read as _, Write as _};
-    use std::os::unix::net::UnixStream;
     use std::time::Instant;
 
     validate_path(path)?;
     let deadline = Instant::now() + timeout;
     let remaining_or_timeout = || -> io::Result<Duration> {
+        if !current() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
         let rem = deadline.saturating_duration_since(Instant::now());
         if rem.is_zero() {
             Err(io::Error::new(
@@ -52,20 +67,40 @@ pub fn post_json(
                 "HTTP request timed out",
             ))
         } else {
-            Ok(rem)
+            Ok(rem.min(Duration::from_millis(50)))
         }
     };
 
-    let mut stream = UnixStream::connect(socket)?;
-    let rem = remaining_or_timeout()?;
-    stream.set_write_timeout(Some(rem))?;
+    // Keep one absolute deadline across short waits. A stalled service
+    // cannot hold an abandoned request until its full timeout.
+    let retry = |e: &io::Error| {
+        matches!(
+            e.kind(),
+            io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+        )
+    };
+    remaining_or_timeout()?;
+    // A full accept queue can block connect before the first I/O timeout.
+    // The next local endpoint or harness can answer a busy service.
+    let mut stream = Socket::new(Domain::UNIX, Type::STREAM, None)?;
+    stream.set_nonblocking(true)?;
+    stream.connect(&SockAddr::unix(socket)?)?;
+    stream.set_nonblocking(false)?;
     let header = format!(
         "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     );
-    stream.write_all(header.as_bytes())?;
-    stream.write_all(body)?;
-    stream.flush()?;
+    for mut bytes in [header.as_bytes(), body] {
+        while !bytes.is_empty() {
+            stream.set_write_timeout(Some(remaining_or_timeout()?))?;
+            match stream.write(bytes) {
+                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                Ok(n) => bytes = &bytes[n..],
+                Err(e) if retry(&e) => continue,
+                Err(e) => return Err(e),
+            }
+        }
+    }
 
     let mut raw = Vec::new();
     let mut parsed_head: Option<ParsedHead> = None;
@@ -114,7 +149,7 @@ pub fn post_json(
         match stream.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => raw.extend_from_slice(&buf[..n]),
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if retry(&e) => continue,
             Err(e) => return Err(e),
         }
     }
@@ -123,12 +158,13 @@ pub fn post_json(
 }
 
 #[cfg(not(unix))]
-pub fn post_json(
+pub fn post_json_while(
     _socket: &Path,
     path: &str,
     _body: &[u8],
     _timeout: Duration,
     _max_bytes: usize,
+    _current: impl Fn() -> bool,
 ) -> io::Result<(u16, Vec<u8>)> {
     validate_path(path)?;
     Err(crate::unsupported("local Unix socket HTTP"))
@@ -366,6 +402,63 @@ mod tests {
             .kind(),
             io::ErrorKind::InvalidData
         );
+    }
+
+    // spec[verify approval-request.reread]
+    #[cfg(unix)]
+    #[test]
+    fn retired_review_closes_the_pending_request_on_a_silent_socket() {
+        use std::io::Read as _;
+        use std::os::unix::net::UnixListener;
+        let path = std::env::temp_dir().join(format!("vapor-cancel-{}.sock", std::process::id()));
+        let listener = UnixListener::bind(&path).unwrap();
+        let connection = std::cell::RefCell::new(None);
+        listener.set_nonblocking(true).unwrap();
+        let cancelled = post_json_while(
+            &path,
+            "/fixture",
+            b"{}",
+            Duration::from_secs(1),
+            4096,
+            || false,
+        );
+        assert_eq!(cancelled.unwrap_err().kind(), io::ErrorKind::Interrupted);
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+
+        let sent = std::cell::Cell::new(false);
+        let current = || {
+            let mut client = connection.borrow_mut();
+            if client.is_none() {
+                let Ok((stream, _)) = listener.accept() else {
+                    return true;
+                };
+                stream.set_nonblocking(true).unwrap();
+                *client = Some(stream);
+            }
+            let mut buf = [0; 512];
+            if let Some(stream) = client.as_mut()
+                && let Ok(n) = stream.read(&mut buf)
+                && buf[..n].last() == Some(&b'}')
+            {
+                sent.set(true);
+            }
+            !sent.get()
+        };
+        let result = post_json_while(
+            &path,
+            "/fixture",
+            b"{}",
+            Duration::from_secs(1),
+            4096,
+            current,
+        );
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
+        assert!(sent.get());
+        assert_eq!(connection.into_inner().unwrap().read(&mut [0]).unwrap(), 0);
     }
 
     #[cfg(unix)]
