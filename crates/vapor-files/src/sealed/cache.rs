@@ -186,19 +186,22 @@ impl<'a> Cache<'a> {
         state: CacheState,
     ) -> Result<Manifest> {
         let mut fetched = false;
-        let mut open = |remote_only: bool, fetched: &mut bool| {
+        let mut cached_row = false;
+        let mut open = |remote_only: bool, cached_row: &mut bool| {
             let mut get = |hash: Digest| {
                 anchor.readable(auth)?;
+                *cached_row = false;
                 if !remote_only {
                     match self.object(anchor.root, hash) {
                         Ok(object) if object.validate(hash, MAX_MANIFEST_BYTES).is_ok() => {
+                            *cached_row = true;
                             return Ok(object);
                         }
                         Ok(_) | Err(Error::Incomplete | Error::Invalid) => (),
                         Err(error) => return Err(error),
                     }
                 }
-                *fetched = true;
+                fetched = true;
                 let object = transport.get(hash, MAX_MANIFEST_BYTES)?;
                 anchor.readable(auth)?;
                 Ok(object)
@@ -206,11 +209,11 @@ impl<'a> Cache<'a> {
             let root = get(anchor.root)?;
             Manifest::open(anchor, anchor.readable(auth)?, root, get)
         };
-        let manifest = match open(state == CacheState::Remote, &mut fetched) {
-            // The ciphertext addresses can match while their separately
-            // stored references fail authentication. Retry that local-only
-            // failure once, without consulting the damaged rows.
-            Err(Error::Invalid) if !fetched => open(true, &mut fetched)?,
+        let manifest = match open(state == CacheState::Remote, &mut cached_row) {
+            // Each row's references are checked before the next get. A
+            // cached page can have bad references even after a remote root.
+            // Retry that case once. A bad remote row is terminal.
+            Err(Error::Invalid) if cached_row => open(true, &mut cached_row)?,
             result => result?,
         };
         anchor.readable(auth)?;
@@ -419,12 +422,8 @@ impl<'a> Cache<'a> {
         // never a ready row pointing at intentionally discarded bytes.
         self.transition(anchor.root, "evicted")?;
         for hash in manifest.hashes {
-            let name = hex(&hash);
-            match dir.read(name.as_ref()) {
-                Ok(file) => dir.discard(name.as_ref(), &file)?,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => (),
-                Err(e) => return Err(e.into()),
-            }
+            anchor.readable(auth)?;
+            discard_block(&dir, hash)?;
         }
         dir.sync()?;
         Ok(())
@@ -481,6 +480,24 @@ impl Manifest {
 }
 
 pub(super) fn cached(dir: &ObjectDir, hash: Digest, cap: usize) -> Result<Option<Object>> {
+    Ok(open_cached(dir, hash, cap)?.map(|(_, object)| object))
+}
+
+/// The remote readback establishes recoverability. Only the immutable
+/// ciphertext on this exact handle establishes which local file we can remove.
+fn discard_block(dir: &ObjectDir, hash: Digest) -> Result<()> {
+    let cap = super::SYNC_BLOCK + super::crypto::OVERHEAD;
+    if let Some((file, _)) = open_cached(dir, hash, cap)? {
+        dir.discard(hex(&hash).as_ref(), &file)?;
+    }
+    Ok(())
+}
+
+fn open_cached(
+    dir: &ObjectDir,
+    hash: Digest,
+    cap: usize,
+) -> Result<Option<(std::fs::File, Object)>> {
     let file = match dir.read(hex(&hash).as_ref()) {
         Ok(file) => file,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -490,13 +507,13 @@ pub(super) fn cached(dir: &ObjectDir, hash: Digest, cap: usize) -> Result<Option
         return Err(Error::Invalid);
     }
     let mut bytes = Vec::new();
-    file.take(cap as u64 + 1).read_to_end(&mut bytes)?;
+    (&file).take(cap as u64 + 1).read_to_end(&mut bytes)?;
     let object = Object {
         bytes,
         refs: Vec::new(),
     };
     object.validate(hash, cap)?;
-    Ok(Some(object))
+    Ok(Some((file, object)))
 }
 
 pub(super) fn save(dir: &ObjectDir, hash: Digest, object: &Object, damaged: bool) -> Result<()> {

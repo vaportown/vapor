@@ -7,9 +7,9 @@
 use super::{
     Cache, Digest, Error, Object, ObjectDir, OptionalExtension, Result, hex, params, read_only,
 };
-use crate::sealed::{SYNC_BLOCK, crypto};
-use std::io::{self, Read, Write};
-use vapor_os::object_dir::{is_read_only, try_own};
+use crate::sealed::SYNC_BLOCK;
+use std::io::{self, Write};
+use vapor_os::object_dir::try_own;
 
 const OPEN_BLOCKS: usize = 8;
 
@@ -154,21 +154,10 @@ impl Cache<'_> {
         let Some(last) = addresses.last() else {
             return Ok(0);
         };
-        let cap = SYNC_BLOCK + crypto::OVERHEAD;
         for hash in &addresses {
-            let name = hex(hash);
-            let file = match dir.read(name.as_ref()) {
-                Ok(file) => file,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(error.into()),
-            };
-            if !is_read_only(&file)? || file.metadata()?.len() > cap as u64 {
-                continue;
-            }
-            let mut bytes = Vec::new();
-            (&file).take(cap as u64 + 1).read_to_end(&mut bytes)?;
-            if crypto::sha256(&bytes) == *hash {
-                dir.discard(name.as_ref(), &file)?;
+            match super::discard_block(dir, *hash) {
+                Ok(()) | Err(Error::Invalid) => (),
+                Err(error) => return Err(error),
             }
         }
         dir.sync()?;

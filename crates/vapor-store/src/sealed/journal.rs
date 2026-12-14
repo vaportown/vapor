@@ -422,6 +422,42 @@ impl VaporStore {
         })
     }
 
+    /// Recover a local attachment receipt without appending an item or
+    /// acknowledging delivery. A newer winner need not hide this revision.
+    // spec[impl crypto.sync.column-sealed]
+    pub fn sealed_attachment_receipt(
+        &self,
+        reader: &Reader<'_>,
+        field: &Field,
+        reviewed: Option<&str>,
+        clear: &[u8],
+    ) -> Result<Option<Item>, String> {
+        field.validate(&reader.author())?;
+        if field.blob_refs.len() != 1 || reviewed.is_some_and(|hash| !super::digest(hash)) {
+            return Err(BAD_CHAIN.into());
+        }
+        self.sealed_tx(reader.group_id(), reader.head(), |conn| {
+            let rows = conn.query(
+                "SELECT i.payload,i.digest,r.original FROM _vapor_sealed_valid i
+                 LEFT JOIN _vapor_sealed_reissue r ON r.replacement=i.digest
+                 WHERE i.namespace=?1 AND i.table_name=?2 AND i.pk=?3 AND i.col_name=?4 AND i.col_hlc=?5",
+                &fields(field),
+            )?;
+            let Some(row) = rows.first() else {
+                return Ok(None);
+            };
+            let item = load(row)?;
+            if item.author != reader.author()
+                || item.field != *field
+                || row.get_opt_string(2).as_deref() != reviewed
+                || reader.open(&item)?.as_slice() != clear
+            {
+                return Err(BAD_CHAIN.into());
+            }
+            Ok(Some(item))
+        })
+    }
+
     /// Read the most recent eligible value for this column, regardless of the
     /// caller's stamp. Authenticate it before handing it to a projection.
     pub fn sealed_winner(

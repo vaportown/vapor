@@ -56,11 +56,21 @@ fn destination(field: &Field, author: &str) -> Result<()> {
     field.validate(author).map_err(|_| Error::Invalid)
 }
 
-struct Live<'a>(&'a Client<'a>);
+struct Live<'a>(&'a Client<'a>, Option<(&'a Anchor, Zeroizing<Digest>)>);
 impl Authority for Live<'_> {
     fn current(&self) -> Option<(Epoch, &Digest)> {
         self.0.current()
     }
+    fn historical(&self, anchor: &Anchor) -> Option<&Digest> {
+        let (prior, key) = self.1.as_ref()?;
+        (*prior == anchor).then_some(key)
+    }
+}
+
+fn attached(anchor: &Anchor) -> Result<Zeroizing<Vec<u8>>> {
+    serde_json::to_vec(&Record::AttachedV1 { anchor: *anchor })
+        .map(Zeroizing::new)
+        .map_err(|_| Error::Invalid)
 }
 
 impl Client<'_> {
@@ -72,11 +82,11 @@ impl Client<'_> {
         Ok(())
     }
     pub fn pending(&self) -> Result<Vec<Anchor>> {
-        self.cache.pending(&Live(self))
+        self.pending_after(None)
     }
     /// Find up to 64 unfinished transfers in this group across key rotations.
     pub fn pending_after(&self, after: Option<Digest>) -> Result<Vec<Anchor>> {
-        self.cache.pending_after(&Live(self), after)
+        self.cache.pending_after(&Live(self, None), after)
     }
 
     /// Recover an unlinked upload after rotation without sending any bytes.
@@ -155,11 +165,9 @@ impl Client<'_> {
         let mut expected = prior.field.clone();
         expected.blob_refs.clear();
         expected.col_hlc.clone_from(&field.col_hlc);
-        if prior != source.item
-            || source.anchor.epoch == self.epoch
-            || expected != *field
-            || field.col_hlc <= prior.field.col_hlc
-        {
+        // Enrollment can change the verified head without rotating the
+        // wrapping key. sealed_reissue_source checks that head and both authors.
+        if prior != source.item || expected != *field || field.col_hlc <= prior.field.col_hlc {
             return Err(Error::Changed);
         }
         Ok(source)
@@ -239,6 +247,45 @@ impl Client<'_> {
         )
     }
 
+    /// Repair a lost cache receipt offline, even after a key rotation or
+    /// a newer edit. Only the journal's exact signed destination can finish
+    /// this transfer. The journal's delivery cursor and outbox stay intact.
+    // spec[impl crypto.sync.opaque-keys-and-blobs]
+    pub fn reconcile_receipt(&self, anchor: &Anchor) -> Result<Option<Item>> {
+        self.current().ok_or(Error::Denied)?;
+        let prior = if anchor.epoch == self.epoch {
+            None
+        } else {
+            let key = self
+                .reader
+                .file_key(anchor.epoch.group, anchor.epoch.epoch)
+                .map_err(|_| Error::Denied)?;
+            Some((anchor, key))
+        };
+        self.cache
+            .recover_link(&Live(self, prior), anchor, |bytes| {
+                let (mut field, reviewed) = Target::decode(bytes)?;
+                destination(&field, &self.reader.author())?;
+                field.blob_refs.push(hex(anchor.root));
+                let item = self
+                    .db
+                    .sealed_attachment_receipt(
+                        self.reader,
+                        &field,
+                        reviewed.as_deref(),
+                        &attached(anchor)?,
+                    )
+                    .map_err(|_| Error::Changed)?;
+                if item
+                    .as_ref()
+                    .is_some_and(|item| item.key_epoch != hex(anchor.epoch.epoch))
+                {
+                    return Err(Error::Invalid);
+                }
+                Ok(item)
+            })
+    }
+
     /// A committed remote graph is necessary before the field can become
     /// visible. Replay the same destination on a crash between local commits.
     // spec[impl crypto.sync.opaque-keys-and-blobs]
@@ -250,6 +297,9 @@ impl Client<'_> {
         remote: &mut impl ObjectTransport,
     ) -> Result<Item> {
         self.check_writer(writer)?;
+        if let Some(item) = self.reconcile_receipt(anchor)? {
+            return Ok(item);
+        }
         let sender = Sender {
             client: self,
             origin,
@@ -259,29 +309,9 @@ impl Client<'_> {
         let target = self.cache.target(&sender, anchor)?;
         let (mut field, reviewed) = Target::decode(&target)?;
         destination(&field, &writer.author())?;
-        let body = Zeroizing::new(
-            serde_json::to_vec(&Record::AttachedV1 { anchor: *anchor })
-                .map_err(|_| Error::Invalid)?,
-        );
+        let body = attached(anchor)?;
         if let Some(digest) = reviewed.as_deref() {
-            let source = match self.approved_source(writer, &field, digest) {
-                Ok(source) => source,
-                // A committed copy may have lost its cache receipt and then
-                // lost the field to a later edit. Accept only its exact signed
-                // mapping. The callback rejects any attempt at a new write.
-                Err(Error::Changed) => {
-                    field.blob_refs.push(hex(anchor.root));
-                    let item = self
-                        .db
-                        .reissue_sealed_attachment(writer, digest, field, &body, |_| {
-                            Err("The signed attachment receipt is missing.".into())
-                        })
-                        .map_err(|_| Error::Changed)?;
-                    self.cache.linked(&sender, anchor)?;
-                    return Ok(item);
-                }
-                Err(error) => return Err(error),
-            };
+            let source = self.approved_source(writer, &field, digest)?;
             let file = self.metadata(&source)?;
             let approved = Sender {
                 client: self,

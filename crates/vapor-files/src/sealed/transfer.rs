@@ -121,7 +121,10 @@ impl Cache<'_> {
         validate: impl FnOnce(&[u8]) -> Result<()>,
     ) -> Result<Anchor> {
         let key = prior.readable(auth)?;
-        if auth.current().is_none_or(|(epoch, _)| epoch == prior.epoch) {
+        if auth
+            .current()
+            .is_none_or(|(epoch, _)| epoch == prior.epoch && reviewed_target.is_none())
+        {
             return Err(Error::Denied);
         }
         let dir = self.directory(&prior.transfer)?;
@@ -255,6 +258,34 @@ impl Cache<'_> {
     pub fn linked(&self, auth: &impl PublishAuthority, anchor: &Anchor) -> Result<()> {
         self.target(auth, anchor)?;
         self.finish_outbox(anchor.root)
+    }
+
+    /// Recover only a committed graph's local receipt. The caller authenticates
+    /// its encrypted destination against the exact signed journal revision.
+    /// A historical read grant cannot publish, restage, or acknowledge a PUT.
+    // spec[impl files.sync.encrypted-blocks+2]
+    pub fn recover_link<T>(
+        &self,
+        auth: &impl Authority,
+        anchor: &Anchor,
+        receipt: impl FnOnce(&[u8]) -> Result<Option<T>>,
+    ) -> Result<Option<T>> {
+        let key = anchor.readable(auth)?;
+        if self.recorded_state(anchor)? != CacheState::Published {
+            return Ok(None);
+        }
+        self.require_current_transfer(anchor.root)?;
+        let target =
+            anchor
+                .scope()
+                .open(key, TARGET, &anchor.root, &self.destination(anchor.root)?)?;
+        let result = receipt(&target)?;
+        if result.is_some() {
+            anchor.readable(auth)?;
+            // The conditional update rechecks publication and replacement.
+            self.finish_outbox(anchor.root)?;
+        }
+        Ok(result)
     }
 
     /// Authenticate a staged file in full before sending a reviewed replacement.

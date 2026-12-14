@@ -324,6 +324,28 @@ fn a_staged_attachment_survives_rotation_and_restart() {
 // spec[verify crypto.sync.column-sealed]
 #[test]
 fn a_signed_attachment_requires_an_exact_review_and_a_different_writer_after_rotation() {
+    signed_attachment(HeadChange::Rotate);
+}
+
+// spec[verify crypto.sync.column-sealed]
+#[test]
+fn enrollment_without_rotation_allows_only_reviewed_attachment_reissue() {
+    signed_attachment(HeadChange::Enroll);
+}
+
+// spec[verify files.sync.encrypted-blocks+2]
+#[test]
+fn an_exact_signed_echo_repairs_an_interrupted_attachment_receipt_after_rotation() {
+    signed_attachment(HeadChange::LostReceipt);
+}
+
+enum HeadChange {
+    Rotate,
+    Enroll,
+    LostReceipt,
+}
+
+fn signed_attachment(change: HeadChange) {
     let (chain, a, b) = fixture::cutover_pair();
     let author = Writer::new(&chain, &a).unwrap();
     let ads = [
@@ -375,6 +397,62 @@ fn a_signed_attachment_requires_an_exact_review_and_a_different_writer_after_rot
     sibling.pk = "e".repeat(64);
     let mut old_graph = Objects::default();
     let old = before.prepare(origin, &meta.id, &target).unwrap();
+    if matches!(change, HeadChange::LostReceipt) {
+        local
+            .execute_batch(
+                "CREATE TEMP TRIGGER interrupt BEFORE UPDATE OF linked ON sealed_file_target
+             BEGIN SELECT RAISE(ABORT, 'interrupted'); END;",
+            )
+            .unwrap();
+        assert_eq!(
+            before.publish(origin, &author, &old, &mut old_graph),
+            Err(Error::Storage)
+        );
+        local.execute_batch("DROP TRIGGER interrupt").unwrap();
+        let item = db.pending_sealed(&author, 5).unwrap().pop().unwrap();
+        let unsigned = before.prepare(origin, &meta.id, &target).unwrap();
+        let next = author.rotate(fixture::clock(4), ServedAt(4)).unwrap();
+        let same = Writer::new(&next, &a).unwrap();
+        db.pin_sealed_head(same.reader(), Some(&author.head()))
+            .unwrap();
+        let members = [
+            same.advertise(),
+            Writer::new(&next, &b).unwrap().advertise(),
+        ];
+        let app = Client::new(&db, &cache, same.reader(), &members, &gate).unwrap();
+        db.receive_sealed(same.reader(), &[(1, item.clone())], 23, 23)
+            .unwrap();
+        assert!(db.pending_sealed(&same, 5).unwrap().is_empty());
+        let mut offline = Objects::default();
+        gate.qualified.set(false);
+        assert_eq!(app.reconcile_receipt(&old), Err(Error::Denied));
+        gate.qualified.set(true);
+        local
+            .execute_batch(
+                "SAVEPOINT damage;
+             UPDATE sealed_file_target SET ciphertext=zeroblob(length(ciphertext));",
+            )
+            .unwrap();
+        assert!(app.reconcile_receipt(&old).is_err());
+        local
+            .execute_batch("ROLLBACK TO damage; RELEASE damage")
+            .unwrap();
+        assert_eq!(app.reconcile_receipt(&unsigned), Ok(None));
+        assert!(app.publish(origin, &same, &unsigned, &mut offline).is_err());
+        assert_eq!(app.pending().unwrap().len(), 2);
+        assert_eq!(
+            app.publish(origin, &same, &old, &mut offline),
+            Ok(item.clone())
+        );
+        assert_eq!(app.reconcile_receipt(&old), Ok(Some(item)));
+        assert!(app.pending().unwrap() == [unsigned]);
+        assert_eq!(
+            (offline.probes, offline.reads, offline.bytes.len()),
+            (0, 0, 0)
+        );
+        assert!(db.pending_sealed(&same, 5).unwrap().is_empty());
+        return;
+    }
     let original = before
         .publish(origin, &author, &old, &mut old_graph)
         .unwrap();
@@ -382,6 +460,52 @@ fn a_signed_attachment_requires_an_exact_review_and_a_different_writer_after_rot
     let echoed = before
         .publish(origin, &author, &second, &mut old_graph)
         .unwrap();
+    if matches!(change, HeadChange::Enroll) {
+        use vapor_device::{Cap, HostId, JoinVia};
+        use vapor_store::sealed::DeviceKeys;
+        let c = DeviceKeys::from_seeds(&[7; 32], &[8; 32]).unwrap();
+        let next = author
+            .enroll(
+                c.participant(
+                    HostId::parse("host_33333333333333333333333333333333").unwrap(),
+                    vec![Cap::FullReplica],
+                ),
+                JoinVia::Qr,
+                Hash::of(b"join"),
+                fixture::clock(4),
+                ServedAt(4),
+            )
+            .unwrap();
+        let fresh = Writer::new(&next, &b).unwrap();
+        let same = Writer::new(&next, &a).unwrap();
+        db.pin_sealed_head(fresh.reader(), Some(&author.head()))
+            .unwrap();
+        let members = [
+            same.advertise(),
+            fresh.advertise(),
+            Writer::new(&next, &c).unwrap().advertise(),
+        ];
+        let app = Client::new(&db, &cache, fresh.reader(), &members, &gate).unwrap();
+        let approved = app.resolve(&target).unwrap();
+        assert_ne!(same.head(), author.head());
+        assert_eq!(same.key_epoch(), author.key_epoch());
+        assert!(db.pending_sealed(&same, 40).is_err());
+        assert_eq!(
+            db.sealed_reissue_source(&fresh, &original.hash()).unwrap(),
+            original
+        );
+        assert!(matches!(app.restage(origin, &old), Err(Error::Denied)));
+        let stamp = db.sealed_next_stamp(&fresh, 20).unwrap();
+        let copy = app
+            .prepare_reissue(origin, &fresh, &approved, &stamp)
+            .unwrap();
+        assert!(copy.epoch == old.epoch && copy.transfer != old.transfer && copy.root != old.root);
+        let sent = app.publish(origin, &fresh, &copy, &mut old_graph).unwrap();
+        assert_eq!(sent.author, fresh.author());
+        assert_eq!(sent.field.blob_refs, [hex(copy.root)]);
+        assert_eq!(db.pending_sealed(&fresh, 5).unwrap(), [sent]);
+        return;
+    }
     let next = author.rotate(fixture::clock(4), ServedAt(4)).unwrap();
     let fresh = Writer::new(&next, &b).unwrap();
     let same = Writer::new(&next, &a).unwrap();

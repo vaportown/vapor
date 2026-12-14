@@ -612,6 +612,10 @@ fn discovery_keeps_an_older_unlinked_upload_in_the_same_group() {
         .stage_for(&member, &library, &source, &meta.id, b"target")
         .unwrap();
     cache.publish(&member, &old, &mut Relay::default()).unwrap();
+    assert!(matches!(
+        cache.restage(&member, &library, &source, &old, |_| Ok(())),
+        Err(Error::Denied)
+    ));
     member.epoch.epoch = [9; 32];
     member.key = [5; 32];
     assert!(cache.pending(&member).unwrap() == [old]);
@@ -726,6 +730,45 @@ fn a_restored_manifest_needs_a_verified_replacement_before_repair() {
     assert_eq!(
         cache.state(&member, &anchor),
         Ok(CacheState::Ready { pinned: true })
+    );
+}
+
+// spec[verify files.sync.encrypted-blocks+2]
+#[test]
+fn a_missing_root_and_a_page_with_damaged_refs_recover_together() {
+    let (member, anchor, manifest, mut relay) = synthetic_manifest(b"two parts", 8);
+    let dir = tempfile::tempdir().unwrap();
+    let db = open_raw_for_tests(":memory:").unwrap();
+    let cache = Cache::open(dir.path(), &db).unwrap();
+    cache.receive(&member, &anchor, &mut relay).unwrap();
+    cache.pin(&member, &anchor, true).unwrap();
+    let page = manifest.pages[0].digest();
+    db.execute(
+        "DELETE FROM sealed_file_manifest WHERE address=?1",
+        [anchor.root],
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE sealed_file_manifest SET refs=x'' WHERE address=?1",
+        [page],
+    )
+    .unwrap();
+    let before = relay.reads;
+    cache.receive(&member, &anchor, &mut relay).unwrap();
+    cache.receive(&member, &anchor, &mut relay).unwrap();
+    assert!(relay.reads <= before + 3);
+    assert_eq!(
+        cache.state(&member, &anchor),
+        Ok(CacheState::Ready { pinned: true })
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM sealed_file_damaged_manifest WHERE address=?1 AND refs=x''",
+            [page],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        1
     );
 }
 
@@ -920,6 +963,32 @@ fn phone_eviction_requires_all_exact_readbacks_and_a_fresh_full_replica_signatur
     probe.signer = Some(&signer);
     cache.evict(&member, &anchor, &mut probe).unwrap();
     assert_eq!(cache.state(&member, &anchor).unwrap(), CacheState::Evicted);
+}
+
+// spec[verify files.cache.eviction-not-deletion]
+#[test]
+fn eviction_preserves_substituted_bytes_even_after_verified_readback() {
+    use crate::objects::hex;
+    let (member, anchor, manifest, mut relay) = synthetic_manifest(b"two parts", 8);
+    let dir = tempfile::tempdir().unwrap();
+    let db = open_raw_for_tests(":memory:").unwrap();
+    let cache = Cache::open(dir.path(), &db).unwrap();
+    cache.receive(&member, &anchor, &mut relay).unwrap();
+    let path = dir
+        .path()
+        .join("sealed-files")
+        .join(hex(&anchor.transfer))
+        .join(hex(&manifest.hashes[0]));
+    let replacement = dir.path().join("replacement");
+    let mut independent = relay.objects[&manifest.hashes[0]].bytes.clone();
+    independent[0] ^= 1;
+    std::fs::write(&replacement, &independent).unwrap();
+    vapor_os::object_dir::read_only(&std::fs::File::open(&replacement).unwrap()).unwrap();
+    std::fs::rename(replacement, &path).unwrap();
+    assert_eq!(cache.state(&member, &anchor), Err(Error::Invalid));
+    let result = cache.evict(&member, &anchor, &mut Probe::new(&relay));
+    assert_eq!(std::fs::read(&path).ok(), Some(independent));
+    assert_eq!(result, Err(Error::Invalid));
 }
 
 // spec[verify crypto.sync.opaque-keys-and-blobs]

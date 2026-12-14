@@ -757,10 +757,36 @@ fn copying_a_reviewed_attachment_requires_a_new_graph_and_a_current_approval() {
         .is_err()
     );
     assert_eq!(db.sealed_progress(fresh.reader()).unwrap().reissued, 0);
+    assert_eq!(
+        db.sealed_attachment_receipt(fresh.reader(), &field, Some(&digest), b"new")
+            .unwrap(),
+        None
+    );
     let copy = db
         .reissue_sealed_attachment(&fresh, &digest, field.clone(), b"new", |_| Ok(()))
         .unwrap();
     assert_eq!(copy.ictr, 1);
+    let other_digest = other.hash();
+    let wrong_graph = Field {
+        blob_refs: first.field.blob_refs.clone(),
+        ..field.clone()
+    };
+    for (target, review, clear) in [
+        (&field, None, b"new".as_slice()),
+        (&field, Some(other_digest.as_str()), b"new"),
+        (&wrong_graph, Some(digest.as_str()), b"new"),
+        (&field, Some(digest.as_str()), b"old"),
+    ] {
+        assert!(
+            db.sealed_attachment_receipt(fresh.reader(), target, review, clear)
+                .is_err()
+        );
+    }
+    assert_eq!(
+        db.sealed_attachment_receipt(fresh.reader(), &field, Some(&digest), b"new")
+            .unwrap(),
+        Some(copy.clone())
+    );
     assert!(db.sealed_reissue_source(&fresh, &digest).is_err());
     assert!(
         db.reissue_sealed_attachment(&fresh, &digest, field.clone(), b"different", |_| panic!())
