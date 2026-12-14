@@ -1283,12 +1283,9 @@ impl Continuation {
 
 /// A message is typed only once the person's last keystroke is older than this.
 pub const INBOX_PERSON_QUIET_MS: u64 = 3_000;
-/// The longest line typed, in characters, [`INBOX_PREFIX`] included. A client shows a
-/// longer paste as a placeholder, not as text: the composer would never be seen to
-/// hold the message, and the placeholder would sit in it.
+#[cfg(test)]
 const INBOX_MAX_TYPED: usize = vapor_proto::selection_effects::MAX_TYPED;
-/// The longest message typed, in characters, before [`INBOX_PREFIX`]. The daemon
-/// allows twice as much; the rest is cut.
+#[cfg(test)]
 const INBOX_MAX_TEXT: usize = INBOX_MAX_TYPED - INBOX_PREFIX.len();
 /// Every message is typed behind this, so its first character is never one a client
 /// reads as a command: `/` for a slash command, `!` for a shell line, `#` for a note.
@@ -1306,6 +1303,8 @@ pub const INBOX_WRITE_FAILED: &str = "write_failed";
 pub const INBOX_SESSION_ENDED: &str = "session_ended";
 /// Outcome of a message the typing rules refused; nothing of it was typed.
 pub const INBOX_REFUSED: &str = "refused";
+/// Outcome of a message longer than the inline typing limit; nothing of it was typed.
+pub const INBOX_TOO_LONG: &str = "too_long";
 /// Outcome of a message whose Enter went in, after which the screen showed neither a
 /// turn, nor the message, nor an empty prompt the person had left alone.
 pub const INBOX_UNCONFIRMED: &str = "unconfirmed";
@@ -1373,11 +1372,7 @@ pub struct Inbox {
     unconfirmed: Option<InboxWrite>,
 }
 
-/// `text` as the one line that is typed, without [`INBOX_PREFIX`]: control characters
-/// and line separators become spaces, runs of spaces collapse, and the rest is cut at
-/// [`INBOX_MAX_TEXT`] characters. Format characters are dropped, and so is every `@`,
-/// which opens a client's file picker. The daemon sends one line already; an escape
-/// sequence must never reach the client from here whatever it sent.
+#[cfg(test)]
 fn inbox_line(text: &str) -> String {
     inbox_line_with_limit(text, INBOX_MAX_TEXT)
 }
@@ -1405,14 +1400,15 @@ impl Inbox {
             Some(None) => {}
             None => {
                 self.remember(&message.id);
-                let line = if matches!(
-                    message.delivery_mode,
-                    vapor_proto::MessageDeliveryMode::BtwSideChat
-                ) {
-                    inbox_line_with_limit(&message.text, INBOX_MAX_TEXT.saturating_sub(5))
-                } else {
-                    inbox_line(&message.text)
-                };
+                let limit = vapor_core::messaging::max_inbox_text_chars(message.delivery_mode);
+                let line =
+                    match vapor_proto::selection_effects::inbox_line_exact(&message.text, limit) {
+                        Ok(line) => line,
+                        Err(_) => {
+                            self.settle(message.id, INBOX_TOO_LONG);
+                            return;
+                        }
+                    };
                 if line.is_empty() {
                     self.settle(message.id, INBOX_EMPTY);
                 } else {
@@ -1463,6 +1459,19 @@ impl Inbox {
     #[must_use]
     pub fn typing(&self) -> bool {
         self.typing.is_some()
+    }
+
+    /// Whether the message currently in the composer may be submitted while the
+    /// client is actively working (`/btw` side-chat or urgent interrupt).
+    #[must_use]
+    pub fn typing_allows_working(&self) -> bool {
+        self.typing.as_ref().is_some_and(|t| {
+            matches!(
+                t.message.delivery_mode,
+                vapor_proto::MessageDeliveryMode::BtwSideChat
+                    | vapor_proto::MessageDeliveryMode::UrgentInterrupt
+            )
+        })
     }
 
     /// The bytes [`InboxAction::Type`] asked for were refused and none were written: a
@@ -3220,18 +3229,38 @@ mod tests {
         assert_eq!(inbox_line("naïve café 日本語 🙂"), "naïve café 日本語 🙂");
 
         // The typed line, prefix included, stays short enough that a client shows it
-        // as text and not as a placeholder for a paste.
+        // as text and not as a placeholder for a paste. Oversized messages are refused
+        // whole rather than silently truncated mid-sentence.
         assert_eq!(inbox_line(&"x".repeat(2_000)).chars().count(), 493);
         let cut = inbox_line("é ".repeat(700).as_str());
         assert_eq!(cut.chars().count(), 493);
         assert!(cut.ends_with('é'));
-        for sent in ["x".repeat(2_000), "é ".repeat(700), "ab ".repeat(700)] {
+        for sent in ["x".repeat(493), "é".repeat(493)] {
             let mut inbox = Inbox::new(Pace::default());
-            inbox.offer(message("long", &sent));
+            inbox.offer(message("exact", &sent));
             let typed = &inbox.waiting[0].text;
             assert!(typed.starts_with(INBOX_PREFIX) && !typed.ends_with(' '));
-            assert!((498..=500).contains(&typed.chars().count()), "{typed}");
+            assert_eq!(typed.chars().count(), 500, "{typed}");
         }
+        for sent in ["x".repeat(494), "é ".repeat(700), "ab ".repeat(700)] {
+            let mut inbox = Inbox::new(Pace::default());
+            inbox.offer(message("long", &sent));
+            assert!(inbox.waiting.is_empty());
+            assert_eq!(
+                inbox.tick(quiet(start, Duration::from_secs(10)), &modes, &mut no_read),
+                settled("long", INBOX_TOO_LONG)
+            );
+        }
+        // A /btw message over its 488-character budget is also refused whole rather than cut.
+        let mut over_btw = message("long-btw", &"x".repeat(489));
+        over_btw.delivery_mode = vapor_proto::MessageDeliveryMode::BtwSideChat;
+        let mut inbox = Inbox::new(Pace::default());
+        inbox.offer(over_btw);
+        assert!(inbox.waiting.is_empty());
+        assert_eq!(
+            inbox.tick(quiet(start, Duration::from_secs(10)), &modes, &mut no_read),
+            settled("long-btw", INBOX_TOO_LONG)
+        );
 
         // Nothing to type: reported, and never typed.
         let mut inbox = Inbox::new(Pace::default());

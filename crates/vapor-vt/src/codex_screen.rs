@@ -356,13 +356,50 @@ fn shows_draft_pane(lines: &[String]) -> bool {
         })
 }
 
+/// The editor holds a draft while a turn may be in progress, with no dialog open.
+fn shows_draft_pane_allowing_working(lines: &[String]) -> bool {
+    folder_question(lines).is_none()
+        && editor(lines).is_some_and(|editor| !editor.empty && !dialog_above(lines, editor.row))
+}
+
+/// The editor is empty while a turn is in progress, with no dialog open.
+fn empty_working_pane(lines: &[String]) -> bool {
+    folder_question(lines).is_none()
+        && !pane_has_dialog(lines)
+        && editor(lines).is_some_and(|editor| {
+            editor.empty && working_above(lines, editor.row) && !dialog_above(lines, editor.row)
+        })
+}
+
 /// A draft in either pane protects the session from rotation. Only Main's
 /// focused editor can be the destination of a prompt we typed.
 pub(crate) fn draft_for_enter(lines: Vec<String>, width: usize) -> Option<(Vec<String>, usize)> {
+    draft_for_enter_inner(lines, width, false)
+}
+
+/// Like [`draft_for_enter`], but also reads a draft typed into Main's focused
+/// editor while a turn is in progress (for `/btw` side-chat or urgent delivery).
+pub(crate) fn draft_for_enter_while_working(
+    lines: Vec<String>,
+    width: usize,
+) -> Option<(Vec<String>, usize)> {
+    draft_for_enter_inner(lines, width, true)
+}
+
+fn draft_for_enter_inner(
+    lines: Vec<String>,
+    width: usize,
+    allow_working: bool,
+) -> Option<(Vec<String>, usize)> {
     let (main, width) = if let Some((left, right, column)) = split_side_panes(&lines) {
+        let right_blocked = if allow_working {
+            matches!(read_pane(&right), Reading::UsageLimit)
+        } else {
+            matches!(read_pane(&right), Reading::Working | Reading::UsageLimit)
+        };
         if !main_holds_focus(&left, &right)
             || !editor(&right).is_some_and(|editor| editor.empty)
-            || matches!(read_pane(&right), Reading::Working | Reading::UsageLimit)
+            || right_blocked
             || pane_has_dialog(&right)
         {
             return None;
@@ -371,7 +408,12 @@ pub(crate) fn draft_for_enter(lines: Vec<String>, width: usize) -> Option<(Vec<S
     } else {
         (lines, width)
     };
-    if !shows_draft_pane(&main) || pane_has_dialog(&main) {
+    let draft_ok = if allow_working {
+        shows_draft_pane_allowing_working(&main)
+    } else {
+        shows_draft_pane(&main)
+    };
+    if !draft_ok || pane_has_dialog(&main) {
         return None;
     }
     let input = editor(&main)?;
@@ -381,6 +423,18 @@ pub(crate) fn draft_for_enter(lines: Vec<String>, width: usize) -> Option<(Vec<S
         .skip(input.row)
         .collect();
     Some((body, width))
+}
+
+/// Whether Main's focused editor is empty while a turn is in progress and no dialog is open.
+pub(crate) fn has_empty_working_composer(lines: &[String]) -> bool {
+    if let Some((left, right, _)) = split_side_panes(lines) {
+        return main_holds_focus(&left, &right)
+            && editor(&right).is_some_and(|editor| editor.empty)
+            && !matches!(read_pane(&right), Reading::UsageLimit)
+            && !pane_has_dialog(&right)
+            && empty_working_pane(&left);
+    }
+    empty_working_pane(lines)
 }
 
 /// The editor holds a draft and no turn is in progress, across single-pane and side-pane layouts.
