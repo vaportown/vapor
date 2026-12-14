@@ -23,10 +23,12 @@ HEAVY=(
     "removal-liar Removal.tla RemovalLiarSafe.cfg"
     "removal-liar-owned Removal.tla RemovalLiarSafeOwned.cfg"
     "recovery GroupRecovery.tla GroupRecovery.cfg"
+    "recovery-unconfirmed GroupRecovery.tla GroupRecoveryUnconfirmed.cfg"
     "recovery-other GroupRecovery.tla GroupRecoveryOther.cfg"
     "recovery-liar GroupRecovery.tla GroupRecoveryLiar.cfg"
     "recovery-liar-puppet GroupRecovery.tla GroupRecoveryLiarPuppet.cfg"
     "recovery-timed GroupRecovery.tla GroupRecoveryLiarTimed.cfg"
+    "recovery-timed-unconfirmed GroupRecovery.tla GroupRecoveryLiarTimedUnconfirmed.cfg"
     "recovery-timed-other GroupRecovery.tla GroupRecoveryLiarTimedOther.cfg"
     "recovery-timed-second GroupRecovery.tla GroupRecoveryLiarTimedSecond.cfg"
     "recovery-order GroupRecovery.tla GroupRecoveryLiarOrderJoin.cfg"
@@ -47,17 +49,17 @@ HEAVY=(
 # Expected failures run by hand with a heavy set, each with that set:
 # set|module|config|property|pattern, as in FAIL below.
 HEAVY_FAIL=(
-    "removal-keep0|Removal.tla|RemovalKeep0NoAsk.cfg|RejudgeConverges|<Tick.*<GetRemoval.*<Apply"
-    "removal-keep0|Removal.tla|RemovalKeep0AskEmpty.cfg|RejudgeConverges|<Tick.*<Apply"
-    "removal-keep0|Removal.tla|RemovalKeep0OneTime.cfg|RejudgeConverges|<Tick.*<Apply.*<Next.*<Deliver"
-    "removal-keep0|Removal.tla|RemovalKeep0Dropped.cfg|RejudgeConverges|<DropSet"
+    "removal-keep0-ask|Removal.tla|RemovalKeep0NoAsk.cfg|RejudgeConverges|<Tick.*<GetRemoval.*<Apply"
+    "removal-keep0-ask|Removal.tla|RemovalKeep0AskEmpty.cfg|RejudgeConverges|<Tick.*<Apply"
+    "removal-keep0-compare|Removal.tla|RemovalKeep0OneTime.cfg|RejudgeConverges|<Tick.*<Apply.*<Next.*<Deliver"
+    "removal-keep0-compare|Removal.tla|RemovalKeep0Dropped.cfg|RejudgeConverges|<DropSet"
     "recovery-timed-second|GroupRecovery.tla|GroupRecoveryLiarSecondPending.cfg|PreviousKeyHonoured|kind \\|-> \"confirm\".*<Fetch\\(\"P\"\\).*stopped = \\[P \\|-> TRUE\\]"
     "recovery-timed-second|GroupRecovery.tla|GroupRecoveryConfirmReplaces.cfg|PreviousKeyHonoured|kind \\|-> \"final\".*kind \\|-> \"confirm\".*<Fetch"
     "recovery-timed-second|GroupRecovery.tla|GroupRecoveryRefoundClears.cfg|PreviousKeyHonoured|kind \\|-> \"final\".*kind \\|-> \"refound\".*<Fetch"
-    "recovery-liar|GroupRecovery.tla|GroupRecoveryLiarReachTwoHeld.cfg|NeverTwoHeld|<Fetch"
+    "recovery-liar-reach|GroupRecovery.tla|GroupRecoveryLiarReachTwoHeld.cfg|NeverTwoHeld|<Fetch"
     "recovery-order|GroupRecovery.tla|GroupRecoveryBarredRows.cfg|EarliestHeldWins|<Join.*<Fetch\\(\"N\"\\)"
-    "group-puppet-refound|GroupChain.tla|GroupChainTargetOnlyHold.cfg|RemovedGetsNoLaterKey|<ThiefSign.*<Prepare.*<PostRefound.*<FetchLiar"
-    "group-puppet-refound|GroupChain.tla|GroupChainLiarPuppetReachHeld.cfg|NeverPuppetHeld|<PostRefound.*<FetchLiar"
+    "group-puppet-refound-expected|GroupChain.tla|GroupChainTargetOnlyHold.cfg|RemovedGetsNoLaterKey|<ThiefSign.*<Prepare.*<PostRefound.*<FetchLiar"
+    "group-puppet-refound-expected|GroupChain.tla|GroupChainLiarPuppetReachHeld.cfg|NeverPuppetHeld|<PostRefound.*<FetchLiar"
     # The expected failures of the sync models, in a job of their own.
     "sync-expected|Removal.tla|RemovalFreezeMax.cfg|NoPostRemovalData|late \\|-> TRUE"
     "sync-expected|Removal.tla|RemovalNoLink.cfg|HonestRowsKept|<Forge.*<Write\\(\"R\".*<Remove"
@@ -114,6 +116,9 @@ SETS="main main-sync main-sync-guards main-mission files all"
 for entry in "${HEAVY[@]}"; do
     SETS="$SETS ${entry%% *}"
 done
+for entry in "${HEAVY_FAIL[@]}"; do
+    SETS="$SETS ${entry%%|*}"
+done
 if [[ " $SETS " != *" $TLA_SET "* ]]; then
     echo "TLA_SET must be one of:$(tr ' ' '\n' <<<"$SETS" | sort -u | tr '\n' ' '), not $TLA_SET." >&2
     exit 1
@@ -124,7 +129,10 @@ fi
 if [[ "$TLA_SET" == main || "$TLA_SET" == main-sync || "$TLA_SET" == all ]]; then
     workflow="$SCRIPT_DIR/../.github/workflows/ci.yml"
     matrix="$(sed -n '/^  formal-tla-heavy:/,/^  [a-z]/p' "$workflow" | grep -E '^ +set: \[' | sed -E 's/^ +set: \[(.*)\]$/\1/' | tr ',' '\n' | tr -d ' ' | sort -u)"
-    heavy_sets="$(for entry in "${HEAVY[@]}"; do echo "${entry%% *}"; done | sort -u)"
+    heavy_sets="$({
+        for entry in "${HEAVY[@]}"; do echo "${entry%% *}"; done
+        for entry in "${HEAVY_FAIL[@]}"; do echo "${entry%%|*}"; done
+    } | sort -u)"
     if [[ -z "$matrix" || "$matrix" != "$heavy_sets" ]]; then
         echo "The formal-tla-heavy matrix in ci.yml does not match the heavy sets in check.sh:" >&2
         diff <(echo "$heavy_sets") <(echo "$matrix") >&2 || true
@@ -186,12 +194,18 @@ TMP_META="$(mktemp -d)"
 trap 'rm -rf "$TMP_META"' EXIT
 
 tlc() { # module config
-    local meta rc=0
+    local meta rc=0 workers="${TLA_WORKERS:-auto}"
+    local jvm_args=(-XX:+UseParallelGC)
+    local tlc_args=(-checkpoint 0)
+    if [[ "$workers" == "auto" ]]; then
+        jvm_args+=(-XX:MaxRAMPercentage=70.0)
+        tlc_args+=(-fpmem 0.5)
+    fi
     meta="$(mktemp -d "$TMP_META/meta.XXXXXX")" || return 1
     (
         cd "$SCRIPT_DIR" &&
-        java -XX:+UseParallelGC -cp "$JAR_PATH" tlc2.TLC \
-            -deadlock -workers "${TLA_WORKERS:-auto}" -cleanup -noGenerateSpecTE -metadir "$meta/states" \
+        java "${jvm_args[@]}" -cp "$JAR_PATH" tlc2.TLC \
+            -deadlock -workers "$workers" "${tlc_args[@]}" -cleanup -noGenerateSpecTE -metadir "$meta/states" \
             -config "$2" "$1"
     ) || rc=$?
     rm -rf "$meta"
@@ -206,38 +220,8 @@ tla_parallel_workers() {
     echo "$cpus"
 }
 
-# File retention cases are small enough to run in groups on one runner.
-FILE_CASES=(
-    "FileGc.tla FileGc.cfg"
-    "FileGc.tla FileGcCopies.cfg"
-    "PackCovers.tla PackCovers.cfg"
-    "FileGc.tla|FileGcEarlyRelease.cfg|AcknowledgedVersion|cause .*\"superseded\""
-    "FileGc.tla|FileGcQuota.cfg|NamedDeleter|cause .*\"quota\""
-    "FileGc.tla|FileGcUnsigned.cfg|SignedTrash|phase .*\"trash\""
-    "FileGc.tla|FileGcHolder.cfg|ReferencedHeld|otherRef .*TRUE"
-    "FileGc.tla|FileGcTombstone.cfg|PurgeAuthorized|purgeOK .*FALSE"
-    "FileGc.tla|FileGcNoTrash.cfg|PurgeAuthorized|notice .*0"
-    "FileGc.tla|FileGcNoAge.cfg|PurgeAuthorized|aged .*FALSE"
-    "FileGc.tla|FileGcNoNotice.cfg|PurgeAuthorized|notice .*0"
-    "FileGc.tla|FileGcNoPause.cfg|PurgeAuthorized|paused .*TRUE"
-    "FileGc.tla|FileGcHave.cfg|EvictionProven|evidence .*FALSE"
-    "FileGc.tla|FileGcGeneration.cfg|EvictionProven|evidence .*FALSE"
-    "FileGc.tla|FileGcDigest.cfg|EvictionProven|evidence .*FALSE"
-    "FileGc.tla|FileGcReuseNotice.cfg|PurgeAuthorized|purgeOK .*FALSE"
-    "FileGc.tla|FileGcPartial.cfg|EvictionProven|evidence .*FALSE"
-    "FileGc.tla|FileGcPhone.cfg|EvictionProven|phoneOK .*FALSE"
-    "FileGc.tla|FileGcReferenced.cfg|RelayRetains|collectionOK .*FALSE"
-    "FileGc.tla|FileGcGrace.cfg|RelayRetains|collectionOK .*FALSE"
-    "FileGc.tla|FileGcReachPurge.cfg|NeverPurged|phase .*\"removed\""
-    "FileGc.tla|FileGcReachEvict.cfg|NeverEvicted|evicted .*TRUE"
-    "PackCovers.tla|PackCoversSelf.cfg|SecondReplica|<Sign.*<Drop"
-    "PackCovers.tla|PackCoversMissingField.cfg|LocalFieldsChecked|<Sign"
-    "PackCovers.tla|PackCoversConflict.cfg|EveryFieldCovered|<Conflict.*<Sign.*<Drop"
-    "PackCovers.tla|PackCoversField.cfg|EveryFieldCovered|<Sign.*<Drop"
-    "PackCovers.tla|PackCoversDigest.cfg|SameDigest|<Sign.*<Commit.*<Drop"
-    "PackCovers.tla|PackCoversStamp.cfg|NewerRemains|<WriteNew.*<Drop|<WriteNew.*<Sign.*<Drop"
-    "PackCovers.tla|PackCoversReach.cfg|NeverPruned|<Sign.*<Drop"
-)
+# shellcheck source=specs/file-cases.sh
+source "$SCRIPT_DIR/file-cases.sh"
 
 # Models that must pass: module and configuration.
 PASS=(
@@ -553,13 +537,19 @@ fi
 # The mission actor's models. Each liar configuration breaks one rule on
 # purpose, and TLC must report the named invariant violated.
 run_model() {
-    local module="$1" cfg="$2" meta rc=0
+    local module="$1" cfg="$2" meta rc=0 workers="${TLA_WORKERS:-auto}"
+    local jvm_args=(-XX:+UseParallelGC)
+    local tlc_args=(-checkpoint 0)
+    if [[ "$workers" == "auto" ]]; then
+        jvm_args+=(-XX:MaxRAMPercentage=70.0)
+        tlc_args+=(-fpmem 0.5)
+    fi
     meta="$(mktemp -d "$TMP_META/meta.XXXXXX")" || return 1
     echo "==> Running TLC on $module.tla with $cfg..."
     (
         cd "$SCRIPT_DIR" &&
-        java -XX:+UseParallelGC -cp "$JAR_PATH" tlc2.TLC \
-            -deadlock -workers "${TLA_WORKERS:-auto}" -noGenerateSpecTE -metadir "$meta/states" \
+        java "${jvm_args[@]}" -cp "$JAR_PATH" tlc2.TLC \
+            -deadlock -workers "$workers" "${tlc_args[@]}" -noGenerateSpecTE -metadir "$meta/states" \
             -config "$cfg" "$module.tla"
     ) || rc=$?
     rm -rf "$meta"
@@ -581,7 +571,7 @@ run_violation_entry() {
     if (
         cd "$SCRIPT_DIR" &&
         java -XX:+UseParallelGC -cp "$JAR_PATH" tlc2.TLC \
-            -deadlock -workers 1 -noGenerateSpecTE -metadir "$meta/states" \
+            -deadlock -workers 1 -checkpoint 0 -noGenerateSpecTE -metadir "$meta/states" \
             -config "$cfg" "$module.tla"
     ) >"$out" 2>&1; then
         cat "$out" >&2
@@ -627,210 +617,8 @@ flush_mission_violations() {
     return "$failed"
 }
 
-run_model MissionActorStep MissionActorStep.cfg
-expect_violation MissionActorStep MissionActorStepMutantSplitStep.cfg StepAllOrNothing
-expect_violation MissionActorStep MissionActorStepMutantStaleSnapshot.cfg StateIsJournal
-expect_violation MissionActorStep MissionActorStepMutantCursorLate.cfg EventsHandledOnce
-expect_violation MissionActorStep MissionActorStepMutantNoMark.cfg IntentBeforeEffect
-expect_violation MissionActorStep MissionActorStepMutantFenceNoCancel.cfg FailedIsFinal
-expect_violation MissionActorStep MissionActorStepMutantRetryOnUnknown.cfg RetryOnlyAfterKnownFailure
-expect_violation MissionActorStep MissionActorStepMutantAnswerKeepsOpen.cfg DecisionOnlyForUnknown
-expect_violation MissionActorStep MissionActorStepMutantProbe.cfg OperationOnce
-expect_violation MissionActorStep MissionActorStepMutantRuleDidNot.cfg OperationOnce
-expect_violation MissionActorStep MissionActorStepMutantRuleRetries.cfg OperationOnce
-expect_violation MissionActorStep MissionActorStepMutantObserveFailsClaimed.cfg FailedIsFinal
-
-run_model MissionActorSupervision MissionActorSupervision.cfg
-expect_violation MissionActorSupervision MissionActorSupervisionMutantRestartOnFence.cfg OneLiveGeneration
-expect_violation MissionActorSupervision MissionActorSupervisionMutantRestartWhileEnding.cfg NoStartWhileEnding
-expect_violation MissionActorSupervision MissionActorSupervisionMutantStartWhileEnding.cfg NoStartWhileEnding
-expect_violation MissionActorSupervision MissionActorSupervisionMutantUnguardedStart.cfg NoStartWhileEnding
-expect_violation MissionActorSupervision MissionActorSupervisionMutantNoFuelCheck.cfg RestartBound
-expect_violation MissionActorSupervision MissionActorSupervisionMutantLoseTwice.cfg ExitOnce
-expect_violation MissionActorSupervision MissionActorSupervisionMutantNoHandover.cfg NoOrphan
-expect_violation MissionActorSupervision MissionActorSupervisionMutantLostIsExited.cfg NoOrphan
-expect_violation MissionActorSupervision MissionActorSupervisionMutantNoLimit.cfg RestartBound
-expect_violation MissionActorSupervision MissionActorSupervisionMutantRestartUnkept.cfg NoRestartUnlessKept
-expect_violation MissionActorSupervision MissionActorSupervisionMutantEndWithPending.cfg NoPendingAfterEnd
-
-run_model MissionActorDecision MissionActorDecision.cfg
-expect_violation MissionActorDecision MissionActorDecisionMutantNoCheck.cfg AnsweredOnce
-expect_violation MissionActorDecision MissionActorDecisionMutantLateStage.cfg StageOrder
-expect_violation MissionActorDecision MissionActorDecisionMutantNoWithdraw.cfg WithdrawnNeverApplies
-expect_violation MissionActorDecision MissionActorDecisionMutantRuleSpends.cfg PersonOnlyChoices
-expect_violation MissionActorDecision MissionActorDecisionMutantDeadlineNoCheck.cfg AskerToldOnce
-
-run_model MissionActorDefinition MissionActorDefinition.cfg
-expect_violation MissionActorDefinition MissionActorDefinitionMutantCheckHead.cfg SelfChangeNarrows
-expect_violation MissionActorDefinition MissionActorDefinitionMutantStaleApply.cfg SelfChangeNarrows
-expect_violation MissionActorDefinition MissionActorDefinitionMutantApplyGrantsOnly.cfg SelfChangeNarrows
-expect_violation MissionActorDefinition MissionActorDefinitionMutantDisplacePerson.cfg PersonChangeKept
-expect_violation MissionActorDefinition MissionActorDefinitionMutantCheckAtRead.cfg PersonChangeKept
-expect_violation MissionActorDefinition MissionActorDefinitionMutantRevertUnchecked.cfg SelfChangeNarrows
-expect_violation MissionActorDefinition MissionActorDefinitionMutantNoOwnerCheck.cfg SelfChangeNarrows
-expect_violation MissionActorDefinition MissionActorDefinitionMutantStoredChild.cfg ChildWithinParent
-expect_violation MissionActorDefinition MissionActorDefinitionMutantMidStepMove.cfg StepUnderPin
-
-run_model MissionActorMove MissionActorMove.cfg
-expect_violation MissionActorMove MissionActorMoveMutantDirectLeft.cfg ChildEntriesInLogOrder
-expect_violation MissionActorMove MissionActorMoveMutantNoCarry.cfg MoveCarriesEntries
-expect_violation MissionActorMove MissionActorMoveMutantReversedCarry.cfg ChildEntriesInLogOrder
-expect_violation MissionActorMove MissionActorMoveWitnessCarry.cfg NothingCarried
-expect_violation MissionActorMove MissionActorMoveMutantNoFromCheck.cfg OneParent
-expect_violation MissionActorMove MissionActorMoveMutantKeepPlanned.cfg ActsOnlyAsParent
-expect_violation MissionActorMove MissionActorMoveMutantKeepReserve.cfg FuelOnce
-
-run_model SelectionDisclosure SelectionDisclosure.cfg
-expect_violation SelectionDisclosure SelectionDisclosureMutantRetry.cfg AtMostOneRelease
-expect_violation SelectionDisclosure SelectionDisclosureMutantHandoff.cfg AuthorityAtRelease
-
-run_model MissionActorEffects MissionActorEffects.cfg
-expect_violation MissionActorEffects MissionActorEffectsMutantNoRefusal.cfg UnknownPendingRefused
-expect_violation MissionActorEffects MissionActorEffectsMutantLeaveLifts.cfg UnknownPendingRefused
-expect_violation MissionActorEffects MissionActorEffectsMutantSameCommand.cfg UnknownPendingRefused
-expect_violation MissionActorEffects MissionActorEffectsMutantRuleDidNot.cfg DidNotByPerson
-expect_violation MissionActorEffects MissionActorEffectsMutantNoParentCheck.cfg StartRechecked
-expect_violation MissionActorEffects MissionActorEffectsMutantNoActiveCheck.cfg StartRechecked
-expect_violation MissionActorEffects MissionActorEffectsMutantSplitStart.cfg RequestWithStart
-
-run_model MissionActorCommit MissionActorCommit.cfg
-expect_violation MissionActorCommit MissionActorCommitMutantEntryOnly.cfg OneParent
-expect_violation MissionActorCommit MissionActorCommitMutantMoveNoRev.cfg OneParent
-expect_violation MissionActorCommit MissionActorCommitMutantDispatchNoRev.cfg NoStaleWriteBack
-expect_violation MissionActorCommit MissionActorCommitMutantFullCopy.cfg NoStaleWriteBack
-expect_violation MissionActorCommit MissionActorCommitMutantFenceNoRev.cfg FenceRestartHappens
-expect_violation MissionActorCommit MissionActorCommitMutantEntryOnlyCopy.cfg GenerationMonotonic
-
-run_model MissionActorDecide MissionActorDecide.cfg
-expect_violation MissionActorDecide MissionActorDecideMutantNoDecideCheck.cfg DecideGranted
-expect_violation MissionActorDecide MissionActorDecideMutantStaleStageGrant.cfg DecideGranted
-expect_violation MissionActorDecide MissionActorDecideMutantFixedMission.cfg DecisionFollowsMove
-expect_violation MissionActorDecide MissionActorDecideMutantNoReopen.cfg AskSurvivesMove
-expect_violation MissionActorDecide MissionActorDecideMutantAnswerCarries.cfg NoAnswerAcrossMove
-expect_violation MissionActorDecide MissionActorDecideMutantStoredChild.cfg DecideWithinParent
-expect_violation MissionActorDecide MissionActorDecideMutantSelfAddsDecide.cfg SelfNeverAddsDecide
-expect_violation MissionActorDecide MissionActorDecideMutantSelfAddsApproval.cfg ApprovalCarriedUnchanged
-expect_violation MissionActorDecide MissionActorDecideMutantSelfAltersRules.cfg ApprovalCarriedUnchanged
-expect_violation MissionActorDecide MissionActorDecideMutantSelfReauthors.cfg ApprovalCarriedUnchanged
-
-# The single-running-host claim models.
-run_model MissionClaimLease MissionClaimLease.cfg
-run_model MissionClaimLease MissionClaimLeaseTwoRequests.cfg
-run_model MissionClaimLease MissionClaimLeaseDeltaTwo.cfg
-run_model MissionClaimLease MissionClaimLeaseEpsTwo.cfg
-run_model MissionClaimLease MissionClaimLeaseTwoClockCorrected.cfg
-run_model MissionClaimLease MissionClaimLeaseAssumesA2bBound.cfg
-run_model MissionClaimLease MissionClaimLeaseAssumesA2bBoundUncapped.cfg
-run_model MissionClaimLease MissionClaimLeaseCalendarJumps.cfg
-run_model MissionClaimLease MissionClaimLeaseMarginsAtTwo.cfg
-expect_violation MissionClaimLease MissionClaimLeaseMutantNoLockDelay.cfg OneHolder
-expect_violation MissionClaimLease MissionClaimLeaseMutantParkedZero.cfg OneHolder
-expect_violation MissionClaimLease MissionClaimLeaseMutantStampNoDelta.cfg OneHolder
-expect_violation MissionClaimLease MissionClaimLeaseMutantStampNoEps.cfg OneHolder
-expect_violation MissionClaimLease MissionClaimLeaseMutantRelayNoDrift.cfg OneHolder
-expect_violation MissionClaimLease MissionClaimLeaseMutantBNoDrift.cfg OneHolder
-expect_violation MissionClaimLease MissionClaimLeaseMutantParkBeforeVoid.cfg OneHolder
-expect_violation MissionClaimLease MissionClaimLeaseMutantWithhold.cfg OneHolder
-expect_violation MissionClaimLease MissionClaimLeaseMutantClockStops.cfg OneHolder
-expect_violation MissionClaimLease MissionClaimLeaseMutantOneClock.cfg OneHolder
-expect_violation MissionClaimLease MissionClaimLeaseMutantCalendarOnly.cfg OneHolder
-expect_violation MissionClaimLease MissionClaimLeaseMutantKeepLast.cfg DelayCoversEveryLease
-expect_violation MissionClaimLease MissionClaimLeaseMutantAcceptOld.cfg ConfirmAfterVoid
-expect_violation MissionClaimLease MissionClaimLeaseMutantCheckAtCompute.cfg NoStaleStep
-expect_violation MissionClaimLease MissionClaimLeaseMutantLateLand.cfg OverlapBound
-# Documents assumption A2b: a stop of every clock without a notice is not
-# closed by any lease, so this configuration must fail.
-expect_violation MissionClaimLease MissionClaimLeaseAssumesA2b.cfg OneHolder
-
-run_model MissionClaimChain MissionClaimChain.cfg
-expect_violation MissionClaimChain MissionClaimChainMutantNoBase.cfg RequestOnce
-expect_violation MissionClaimChain MissionClaimChainMutantIgnoreCancel.cfg RequestOnce
-expect_violation MissionClaimChain MissionClaimChainMutantNoRecheck.cfg RequestOnce
-expect_violation MissionClaimChain MissionClaimChainMutantAnyCreate.cfg CreateByOrigin
-expect_violation MissionClaimChain MissionClaimChainMutantAnyForce.cfg ForceByKeyHolder
-expect_violation MissionClaimChain MissionClaimChainMutantClaimAny.cfg HoldersByRule
-expect_violation MissionClaimChain MissionClaimChainMutantHostileClaim.cfg HoldersByRule
-expect_violation MissionClaimChain MissionClaimChainMutantUnconditional.cfg ChainOrder
-expect_violation MissionClaimChain MissionClaimChainMutantRemovedRows.cfg RemovedHoldsNothing
-expect_violation MissionClaimChain MissionClaimChainMutantStaleRows.cfg RowsOnlyAtHead
-expect_violation MissionClaimChain MissionClaimChainMutantSessionMoves.cfg NoSelfMove
-
-# The carry across a forced move.
-run_model MissionCarry MissionCarry.cfg
-run_model MissionCarry MissionCarrySecondForce.cfg
-run_model MissionCarry MissionCarryAnswer.cfg
-expect_violation MissionCarry MissionCarryMutantTimerNoWindow.cfg NoDoubleEffect
-expect_violation MissionCarry MissionCarryMutantPlannedStays.cfg NoDoubleEffect
-expect_violation MissionCarry MissionCarryMutantNoUnknownRefusal.cfg NoDoubleEffect
-expect_violation MissionCarry MissionCarryMutantOverlapBeyondLease.cfg NoDoubleEffect
-expect_violation MissionCarry MissionCarryMutantParkedStampAll.cfg NoDoubleEffect
-expect_violation MissionCarry MissionCarryMutantWindowLastOnly.cfg NoDoubleEffect
-expect_violation MissionCarry MissionCarryMutantParkSpeaksForAll.cfg NoDoubleEffect
-expect_violation MissionCarry MissionCarryMutantDropPlanned.cfg NothingLostSilently
-expect_violation MissionCarry MissionCarryMutantForcedClaimIntents.cfg NothingLostSilently
-expect_violation MissionCarry MissionCarryMutantDropLateReports.cfg ResultNotLost
-expect_violation MissionCarry MissionCarryMutantLateCarry.cfg NoStaleWrite
-expect_violation MissionCarry MissionCarryMutantIntentAtStale.cfg NoStaleWrite
-expect_violation MissionCarry MissionCarryMutantKeepsOldKey.cfg NoStaleEffect
-expect_violation MissionCarry MissionCarryMutantLateCarryImported.cfg ImportAsFenced
-expect_violation MissionCarry MissionCarryMutantImportOlder.cfg ImportAsFenced
-expect_violation MissionCarry MissionCarryMutantAnswerNotOpen.cfg AnswerOnce
-expect_violation MissionCarry MissionCarryMutantAnswerTrusted.cfg AnswerOnce
-expect_violation MissionCarry MissionCarryMutantServedAfterCarryOnly.cfg AnswerOnce
-expect_violation MissionCarry MissionCarryMutantServeAfterForce.cfg AnswerOnce
-# Witnesses: each run must be reachable, so each must be violated.
-expect_violation MissionCarry MissionCarryWitnessSecondForce.cfg WitnessSecondForce
-expect_violation MissionCarry MissionCarryWitnessResolvedLate.cfg WitnessResolvedLate
-expect_violation MissionCarry MissionCarryWitnessRunNow.cfg WitnessRunNow
-expect_violation MissionCarry MissionCarryWitnessFiresUnasked.cfg WitnessFiresUnasked
-expect_violation MissionCarry MissionCarryWitnessImportedUnknown.cfg WitnessImportedUnknown
-expect_violation MissionCarry MissionCarryWitnessRekeyed.cfg WitnessRekeyed
-expect_violation MissionCarry MissionCarryWitnessStaleRefused.cfg WitnessStaleRefused
-expect_violation MissionCarry MissionCarryWitnessImportFenced.cfg WitnessImportFenced
-expect_violation MissionCarry MissionCarryWitnessAnswerMoved.cfg WitnessAnswerMoved
-expect_violation MissionCarry MissionCarryWitnessAnswerConfirmed.cfg WitnessAnswerConfirmed
-expect_violation MissionCarry MissionCarryWitnessCutOffAsksNothing.cfg WitnessCutOffAsksNothing
-expect_violation MissionCarry MissionCarryWitnessInwardAsksNothing.cfg WitnessInwardAsksNothing
-expect_violation MissionCarry MissionCarryWitnessCleanPark.cfg WitnessCleanPark
-
-# The late batch of a displaced holder.
-run_model MissionLateBatch MissionLateBatch.cfg
-run_model MissionLateBatch MissionLateBatchRelease.cfg
-expect_violation MissionLateBatch MissionLateBatchMutantApplyPerItem.cfg BatchAtomic
-expect_violation MissionLateBatch MissionLateBatchMutantLoneReport.cfg BatchAtomic
-expect_violation MissionLateBatch MissionLateBatchMutantStepOnImport.cfg DependentNoDuplicate
-expect_violation MissionLateBatch MissionLateBatchMutantParkReleasesUnclean.cfg DependentNoDuplicate
-expect_violation MissionLateBatch MissionLateBatchMutantFirstParkReleases.cfg DependentNoDuplicate
-expect_violation MissionLateBatch MissionLateBatchMutantNoConsumedBy.cfg DependentNoDuplicate
-expect_violation MissionLateBatch MissionLateBatchMutantStepAfterBatch.cfg DependentNoDuplicate
-expect_violation MissionLateBatch MissionLateBatchMutantUnsignedBatch.cfg DependentNoDuplicate
-expect_violation MissionLateBatch MissionLateBatchMutantResolveFromHeld.cfg IncompleteHeld
-expect_violation MissionLateBatch MissionLateBatchMutantNoCountCheck.cfg IncompleteHeld
-expect_violation MissionLateBatch MissionLateBatchMutantForcedClaimOnly.cfg ResultNotLost
-expect_violation MissionLateBatch MissionLateBatchMutantForkDropped.cfg ResultNotLost
-expect_violation MissionLateBatch MissionLateBatchMutantAbandonedLands.cfg ResultNotLost
-expect_violation MissionLateBatch MissionLateBatchMutantNoNameWidening.cfg ChildStartBlocked
-expect_violation MissionLateBatch MissionLateBatchMutantInflightAsFailed.cfg ChildStartBlocked
-expect_violation MissionLateBatch MissionLateBatchMutantSecondUpdate.cfg ChildStartBlocked
-expect_violation MissionLateBatch MissionLateBatchMutantForeignUpdate.cfg ChildStartBlocked
-expect_violation MissionLateBatch MissionLateBatchMutantCarryPlannedStays.cfg NoAutoDuplicate
-expect_violation MissionLateBatch MissionLateBatchMutantServePull.cfg NoticeOnly
-expect_violation MissionLateBatch MissionLateBatchMutantServeFetch.cfg NoticeOnly
-expect_violation MissionLateBatch MissionLateBatchMutantServeAnswer.cfg NoticeOnly
-expect_violation MissionLateBatch MissionLateBatchMutantServeHeads.cfg NoticeOnly
-expect_violation MissionLateBatch MissionLateBatchMutantServePark.cfg NoticeOnly
-# Witnesses: each run must be reachable, so each must be violated.
-expect_violation MissionLateBatch MissionLateBatchWitnessBatchApplied.cfg WitnessBatchApplied
-expect_violation MissionLateBatch MissionLateBatchWitnessDependentRuns.cfg WitnessDependentRuns
-expect_violation MissionLateBatch MissionLateBatchWitnessImportedAsks.cfg WitnessImportedAsks
-expect_violation MissionLateBatch MissionLateBatchWitnessInwardProceeds.cfg WitnessInwardProceeds
-expect_violation MissionLateBatch MissionLateBatchWitnessCleanParkReleases.cfg WitnessCleanParkReleases
-expect_violation MissionLateBatch MissionLateBatchWitnessReleaseTwoForces.cfg WitnessReleaseTwoForces
-expect_violation MissionLateBatch MissionLateBatchWitnessResentAfterForce.cfg WitnessResentAfterForce
-expect_violation MissionLateBatch MissionLateBatchWitnessForkListed.cfg WitnessForkListed
-expect_violation MissionLateBatch MissionLateBatchWitnessUpdateAfterMark.cfg WitnessUpdateAfterMark
-expect_violation MissionLateBatch MissionLateBatchWitnessChildRestarted.cfg WitnessChildRestarted
-expect_violation MissionLateBatch MissionLateBatchWitnessNotice.cfg WitnessNotice
+# shellcheck source=specs/mission-cases.sh
+source "$SCRIPT_DIR/mission-cases.sh"
 
 flush_mission_violations
 

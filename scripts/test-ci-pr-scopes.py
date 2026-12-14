@@ -85,6 +85,22 @@ class IntegrationScopes(unittest.TestCase):
         self.add("specs/tla2tools.py", "checker pin")
         self.assertEqual(self.scopes(*self.integrate()), {"code", "tla", "tlaheavy"})
 
+    def test_mission_case_list_skips_heavy_tla_sets(self):
+        self.add("specs/mission-cases.sh", "mission case")
+        self.assertEqual(self.scopes(*self.integrate()), {"code", "tla"})
+
+    def test_file_case_list_skips_heavy_tla_sets(self):
+        self.add("specs/file-cases.sh", "file retention case")
+        self.assertEqual(self.scopes(*self.integrate()), {"code", "tla"})
+
+    def test_sync_recovery_model_selects_heavy_tla_sets(self):
+        self.add("specs/GroupRecovery.tla", "recovery model")
+        self.assertEqual(self.scopes(*self.integrate()), {"code", "tla", "tlaheavy"})
+
+    def test_tla_runner_script_selects_heavy_tla_sets(self):
+        self.add("specs/check.sh", "runner change")
+        self.assertEqual(self.scopes(*self.integrate()), {"code", "tla", "tlaheavy"})
+
     def test_routing_guide_runs_the_unix_and_windows_examples_without_release_archives(self):
         self.add("docs/programmable-routing.md", "routing snippet")
         self.assertEqual(self.scopes(*self.integrate()), {"code", "windows"})
