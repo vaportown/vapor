@@ -545,6 +545,7 @@ mod tests {
             );
             assert_eq!(meta.has_feature(vapor_proto::chapters::FEATURE), expected);
             assert_eq!(meta.has_feature("history-session-summaries-v1"), expected);
+            assert_eq!(meta.has_feature("history-session-summaries-v2"), expected);
             assert_eq!(
                 meta.has_feature(vapor_proto::session_approval::FEATURE),
                 expected

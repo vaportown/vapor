@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::time::{Duration, Instant};
 use tokio::{runtime::Handle, sync::oneshot};
-use vapor_proto::chapters::{ChapterQuery, SessionSummaries};
+use vapor_proto::chapters::{self, ChapterQuery, SessionSummaries, SessionSummaryQuery};
 use vapor_tui::{
     TuiState,
     app::{SummaryRead, VisibleSessions},
@@ -52,11 +52,69 @@ impl ChapterRead {
     }
 }
 
+enum Projection {
+    All(SessionSummaries),
+    Receipts(
+        SessionSummaries,
+        Option<(Arc<ChapterQuery>, serde_json::Value)>,
+    ),
+}
+
+async fn read_projection(
+    client: &VaporClient,
+    home: &std::path::Path,
+    mut query: SessionSummaryQuery,
+    open: Option<Arc<ChapterQuery>>,
+) -> Option<Projection> {
+    if let Ok(rows) = client.session_summaries(&query, home).await {
+        return Some(Projection::All(rows));
+    }
+    // An old host rejects the new field. Only retry the rows which did
+    // not need it, and only after confirming this host's feature list.
+    if !query.tasks.iter().any(|t| t.trail_session_id.is_some()) {
+        return None;
+    }
+    let (200, body) = client
+        .v2_get("/v2/meta", Duration::from_secs(3))
+        .await
+        .ok()?
+    else {
+        return None;
+    };
+    let meta: vapor_events::Meta = serde_json::from_slice(&body).ok()?;
+    if meta.host != query.host_id
+        || !meta.has_feature(chapters::FEATURE)
+        || !meta.has_feature(chapters::SUMMARIES_FEATURE)
+        || meta.has_feature(chapters::BOUND_SUMMARIES_FEATURE)
+    {
+        return None;
+    }
+    query.tasks.retain(|t| t.trail_session_id.is_none());
+    let rows = if query.tasks.is_empty() {
+        SessionSummaries {
+            host_id: query.host_id,
+            sessions: vec![],
+        }
+    } else {
+        client.session_summaries(&query, home).await.ok()?
+    };
+    let check = if let Some(request) = open {
+        let value = serde_json::to_value(&*request).ok()?;
+        let reply = crate::history_cli::read(client, home, "chapters", value)
+            .await
+            .ok()?;
+        Some((request, reply))
+    } else {
+        None
+    };
+    Some(Projection::Receipts(rows, check))
+}
+
 #[derive(Default)]
 pub(crate) struct SummaryPanel {
     local: Option<(PathBuf, String)>,
     chapters: Option<ChapterRead>,
-    pending: Option<Receiver<Option<SessionSummaries>>>,
+    pending: Option<Receiver<Option<Projection>>>,
     last: Option<(SummaryRead, Instant)>,
     preview_until: Option<Instant>,
     retry_after: Option<Instant>,
@@ -139,20 +197,17 @@ impl SummaryPanel {
         let Some(tx) = self.request(&read, Instant::now()) else {
             return;
         };
+        let open = state.native_chapter_query();
         handle.spawn(async move {
             let rows = match VaporClient::new(DEFAULT_DAEMON_URL, None) {
-                Ok(local) => local.session_summaries(&read.query, &home).await.ok(),
+                Ok(local) => read_projection(&local, &home, read.query, open).await,
                 Err(_) => None,
             };
             let _ = tx.send(rows);
         });
     }
 
-    fn request(
-        &mut self,
-        read: &SummaryRead,
-        now: Instant,
-    ) -> Option<Sender<Option<SessionSummaries>>> {
+    fn request(&mut self, read: &SummaryRead, now: Instant) -> Option<Sender<Option<Projection>>> {
         if self.pending.is_some()
             || self.retry_after.is_some_and(|retry| now < retry)
             || self.last.as_ref().is_some_and(|(last, when)| {
@@ -198,7 +253,14 @@ impl SummaryPanel {
         if next.is_none() && read.is_current(state) {
             self.retry_after = Some(now + REFRESH);
         }
-        if !state.apply_session_summaries(read, next) {
+        let applied = match next {
+            Some(Projection::Receipts(rows, check)) => {
+                state.apply_receipt_summaries(read, rows, check)
+            }
+            Some(Projection::All(rows)) => state.apply_session_summaries(read, Some(rows)),
+            None => state.apply_session_summaries(read, None),
+        };
+        if !applied {
             return;
         }
         self.preview_until = None;
@@ -315,6 +377,7 @@ mod tests {
             serde_json::from_value(serde_json::json!({
                 "id":"task", "title":"Review", "state":"working", "provider":"codex",
                 "host_id":"station", "session_id":"wrapper", "project":"App",
+                "facets":{"vapor.native_session":{"provider":"codex","id":"11111111-1111-1111-1111-111111111111"}},
                 "prompt":"Review the sample.", "cwd":"/sample", "rex_session":"sample",
                 "headline":"Reading files", "created_at_secs":10, "updated_at_secs":20
             }))
@@ -322,6 +385,91 @@ mod tests {
         ]);
         let read = state.summary_query("station", &["task".into()]).unwrap();
         (state, read)
+    }
+
+    #[tokio::test]
+    async fn older_host_only_receives_receipts_on_retry_and_rechecks_the_open_chapter() {
+        use serde_json::json;
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        let home = tempfile::tempdir().unwrap();
+        let token = crate::client::local_token_path(home.path());
+        std::fs::create_dir_all(token.parent().unwrap()).unwrap();
+        std::fs::write(token, "fixture-person").unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client =
+            VaporClient::new(&format!("http://{}", listener.local_addr().unwrap()), None).unwrap();
+        let mut query = fixture().1.query;
+        let pass =
+            json!({"task_id":"other","session_id":"mission-00000000000000000000000000000001"});
+        query
+            .tasks
+            .push(serde_json::from_value(pass.clone()).unwrap());
+        let detail = ChapterQuery {
+            host_id: "station".into(),
+            task_id: "task".into(),
+            session_id: Some("wrapper".into()),
+            expand: None,
+            completion_only: false,
+        };
+        let meta = json!({"host":"station","features":[
+            {"name":chapters::FEATURE},{"name":chapters::SUMMARIES_FEATURE}
+        ]});
+        let batches = "POST /v1/history/session-summaries ";
+        let responder = async {
+            for (prefix, status, reply, body) in [
+                (batches, 422, json!({}), Some(json!(query))),
+                ("GET /v2/meta ", 200, meta, None),
+                (
+                    batches,
+                    200,
+                    json!({"host_id":"station","sessions":[]}),
+                    Some(json!({"host_id":"station","tasks":[pass]})),
+                ),
+                ("GET /v1/history/chapters?", 403, json!({}), None),
+            ] {
+                let (stream, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+                    .await
+                    .expect("missing request")
+                    .unwrap();
+                let mut stream = BufReader::new(stream);
+                let mut line = String::new();
+                stream.read_line(&mut line).await.unwrap();
+                assert!(line.starts_with(prefix));
+                let mut len = 0usize;
+                loop {
+                    line.clear();
+                    assert!(stream.read_line(&mut line).await.unwrap() > 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some(n) = line.to_lowercase().strip_prefix("content-length:") {
+                        len = n.trim().parse().unwrap();
+                    }
+                }
+                let mut bytes = vec![0; len];
+                stream.read_exact(&mut bytes).await.unwrap();
+                assert_eq!(
+                    serde_json::from_slice::<serde_json::Value>(&bytes).ok(),
+                    body
+                );
+                let response = format!(
+                    "HTTP/1.1 {status} Mock\r\nContent-Length: {}\r\n\r\n{reply}",
+                    reply.to_string().len()
+                );
+                stream
+                    .get_mut()
+                    .write_all(response.as_bytes())
+                    .await
+                    .unwrap();
+            }
+        };
+        let request = read_projection(&client, home.path(), query.clone(), Some(Arc::new(detail)));
+        let ((), reply) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(responder, request)
+        })
+        .await
+        .unwrap();
+        assert!(reply.is_none(), "a denial must discard the open chapter");
     }
 
     #[test]
@@ -363,6 +511,7 @@ mod tests {
         let preview: SessionSummaries = serde_json::from_value(serde_json::json!({
             "host_id":"station", "sessions":[{
                 "task_id":"task", "session_id":"wrapper", "source":"supplied_digests",
+                "trail_session_id":"codex:22635b11502532f4bbc60355",
                 "chapter":{"first_turn":1,"last_turn":1,"title":"App review","summary":"Reviewed layout."},
                 "latest_turn":{"turn":1,"exchange_id":"a","summary":"Layout fits."},
                 "pending_from":2, "pending_turn":{"turn":2,"exchange_id":"b","request":"Check images.","response":"Images fit."}
@@ -376,7 +525,7 @@ mod tests {
             panel
                 .request(&read, start)
                 .unwrap()
-                .send(Some(preview.clone()))
+                .send(Some(Projection::All(preview.clone())))
                 .unwrap();
             panel.collect_at(&mut state, at(delivered));
             if delivered < 4 {

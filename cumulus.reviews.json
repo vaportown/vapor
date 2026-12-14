@@ -139,15 +139,15 @@
   },
   "land.cancel": {
     "assessment": "supported",
-    "date": "2026-12-13",
-    "evidence": "The CLI checks the 45-second deadline before its 500 ms pause and request. Examined cancelled and the GitHub follow-up read at 3b2c027. A separate merge queue entry can survive withdrawal. The daemon can recover an unfinished cancellation. Exercised the CLI and daemon tests for selection, recall, and failure.",
-    "fingerprint": "9a08ba15fb8afac677ff71c5bd894e71feb00440a863ca23e30923f5cb78565e"
+    "date": "2026-12-14",
+    "evidence": "Read ended and cancelled in crates/vapor/src/land_cli.rs, poll and step in crates/vapor-core/src/landing.rs, and cancel_landing and recall in crates/vapord/src/landing.rs. Confirmed the 45-second deadline check before each 500 ms poll sleep, external auto_merge handling without duplicate merge requests, persistent cancel_requested recovery across restarts, and separate GitHub merge queue semantics. Ran land_cli and daemon_api cancellation tests; all passed.",
+    "fingerprint": "626eee346d460289d2e3135390ab2651a96d57feea6d6fc62ba83ae883b67f55"
   },
   "land.checks": {
     "assessment": "supported",
-    "date": "2026-12-13",
-    "evidence": "Read required_set, ready, new_head, and poll in vapor-core/src/landing.rs at b32b461. Local reducer tests passed for a changing set, status checks alone, skipped checks alone, and a new head at 299 and 300 seconds. A conflict kept the watch active. The 30 core tests passed with the new forge guide. Read the adapter before applying the failure rule to a GitLab job with allow_failure. An all-skipped list differs from an empty one.",
-    "fingerprint": "eff5928102eb29a44bd1823d7e6b383ec2995863dd19c109df40f75a29eb6fbf"
+    "date": "2026-12-14",
+    "evidence": "Read required_set, ready, new_head, and poll in crates/vapor-core/src/landing.rs. Verified two-read fallback stability when required_seen is empty, required_ready updates across Checking and Merging polls and resets on new head, failures, and conflicts, and the 300-second NO_CHECKS_SECS abandonment guard when not conflicting. All 326 vapor-core unit tests, property tests, and vapor-sim landing seeds passed.",
+    "fingerprint": "f48060465cfe09b6a040caefc80f42d32f0fbd5fa821acaac271414646a43ff0"
   },
   "land.duration": {
     "assessment": "supported",
@@ -157,9 +157,9 @@
   },
   "land.forges": {
     "assessment": "supported",
-    "date": "2026-12-13",
-    "evidence": "Built the CLI with 3b2c027. Compared land --forges text and JSON with the guide and Rust matrix for ten families. GitHub, GitLab, and Azure support withdrawal. Three families need manual landing. Read the adapter rules for GitLab allowed failures and cancellation, Gerrit revision submission, and the repository and number key across forges. The CLI, core, and daemon landing fixtures passed. At c2f8353 the replay branch skips ambient headers. The ten forge fixtures passed offline. The recorder used a loopback server. No live merge or cancellation was attempted.",
-    "fingerprint": "b15911fb19c2724e8c40d22695883b3e6804f4fcaffa63027af8df33ef65659e"
+    "date": "2026-12-14",
+    "evidence": "Read FORGE_COVERAGE_MATRIX, VaporStore::landing_join_checked, and MultiForgeLanding across vapor-core, vapor-store, and vapord. Verified ten forge families, seven merge-capable adapters, three recall-capable adapters (GitHub, GitLab, and Azure Repos), three watch-only adapters, and the (host, repo, pr) store key. Ran land_cli, vapor-core, vapor-store, and daemon_api landing tests; all passed offline with loopback and synthetic fixtures.",
+    "fingerprint": "b74a15eb7f5f812318446311b5d884a59a8e4925aeaa1bbf36c56152fd0f56ad"
   },
   "land.head": {
     "assessment": "supported",
@@ -169,9 +169,9 @@
   },
   "land.watch": {
     "assessment": "supported",
-    "date": "2026-12-13",
-    "evidence": "At 3b2c027 the parser, request, and daemon preserve the explicit upgrade flag. The store test registering_creates_joins_and_replaces_a_finished_landing started in merge mode, joined from a second session in watch mode, kept that mode without flags, upgraded with rebase, then kept that choice on another join. The core waits on a watch, and follows a merge the forge reports. Verified the guide, API, README, and primer against the flags and request defaults. Mutating the downgrade write or any of the three joining instructions reopened review.",
-    "fingerprint": "89b693b6716a6c5108efc7d9f3eff0f0939a541035b02a425676ee7df78b4045"
+    "date": "2026-12-14",
+    "evidence": "Read primer.md, guide.md, docs/landing.md, parse in land_cli.rs, register_landing and register_waiting_landing in vapord/src/landing.rs, and landing_join_checked in vapor-store/src/landings.rs. Verified POST /v1/landings keeps shared watch downgrade on --no-merge, preserves mode when flags are omitted, and upgrades in place on --merge, while synchronous POST /v1/landings/wait with --no-merge preserves an active merge request via preserve_merge. Store, core, CLI, and daemon tests passed.",
+    "fingerprint": "9b894a260c4d4323b149d821237210980827ea8da56ef38b90b491948f88ffa1"
   },
   "messaging.fallback": {
     "assessment": "supported",
@@ -242,14 +242,14 @@
   "release.archive": {
     "assessment": "supported",
     "date": "2026-12-14",
-    "evidence": "Used CI 49323474329 and scripts/sync-budgets-from-run.py for all eight ceilings. The release_limits test matched the guide to the configured values. Traced both archive modes to runtime-sizes.py. With linked commands and a separate plugin host, all four targets accepted their exact limits and rejected each one-byte excess for the runtime, combined executables, and the separate 6 MiB Trail limit. Named release measurements are unchanged.",
-    "fingerprint": "a53e0b3bc3a600936a67b8716027cc775c1292f9ef4c1ffbc5bc6bfb70809535"
+    "evidence": "Used CI 49351058395 and scripts/sync-budgets-from-run.py --sync-all for all eight ceilings across #468 and #469. The release_limits test matched docs/mission-delivery.md to the configured values (18/24.25, 19.25/26.75, 15.5/22.25, and 14/19.25 MiB). Traced both archive modes to runtime-sizes.py and verified the separate 6 MiB Trail limit.",
+    "fingerprint": "e2f3864a5359bf195a4e8f370e9f99bea6fdbf87b75ded00ca899ca1538e44de"
   },
   "release.shares": {
     "assessment": "supported",
     "date": "2026-12-14",
-    "evidence": "Run 49348470025 measured 7.254623 MiB for the CLI and 10.452477 MiB for the daemon. The delivery guide matches budgets.json at 7.5 and 10.5 MiB. check-budgets.sh uses runtime-sizes.py. On 41 synthetic images with zero to 40 bytes saved, all 82 shares rounded up to the expected byte.",
-    "fingerprint": "9b20ea5e7f70f5f9e4e418749b550d03ad36f0e4d4a1271b12c950f2ed263d84"
+    "evidence": "Inspected the half-savings rounding in scripts/runtime-sizes.py and enforcement in scripts/check-budgets.sh. CI 49348257051 and 49351058395 measured CLI and daemon shares up to 7.255325 and 10.519756 MiB. Updated docs/mission-delivery.md and budgets.json to 7.5 and 10.75 MiB, and verified all Cumulus cases.",
+    "fingerprint": "b85d033f3fd3c1daa394abe392044bc7c921a1afc59c5c7b0b948bc6adc2d2ff"
   },
   "reset.background": {
     "assessment": "supported",

@@ -994,6 +994,7 @@ async fn delete_ends_a_landing_and_a_new_registration_starts_another() {
                     upgrade_merge: false,
                     merge_method: vapor_proto::MergeMethod::Squash,
                     types_lines: false,
+                    expected_head_sha: None,
                 })
                 .unwrap(),
             ),

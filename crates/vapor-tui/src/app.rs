@@ -577,11 +577,27 @@ impl TuiState {
                 .iter()
                 .find(|t| &t.id == id && t.host_id.as_ref().is_some_and(|host| host.0 == host_id))
             {
+                let source = SessionSource::capture(task);
+                // Bind the read to the native conversation the task feed actually
+                // showed. An older host can reject this read but cannot supply a
+                // different conversation through the same wrapper.
+                if !source.has_chapter_reference() {
+                    continue;
+                }
+                let trail_session_id = if let Some(native) = &source.native {
+                    Some(vapor_app_core::presenter::trail_session_id(
+                        source.provider.as_str(),
+                        native["id"].as_str()?,
+                    )?)
+                } else {
+                    None
+                };
                 tasks.push(SessionSelection {
                     task_id: id.clone(),
                     session_id: task.session_id.as_ref().map(|id| id.0.clone()),
+                    trail_session_id,
                 });
-                sources.push(SessionSource::capture(task));
+                sources.push(source);
                 observed.push((task.state, task.updated_at_secs));
                 if tasks.len() == MAX_SESSION_SUMMARIES {
                     break;
@@ -613,6 +629,15 @@ impl TuiState {
         read: &SummaryRead,
         next: Option<SessionSummaries>,
     ) -> bool {
+        self.apply_batch(read, next, true)
+    }
+
+    fn apply_batch(
+        &mut self,
+        read: &SummaryRead,
+        next: Option<SessionSummaries>,
+        covers_native: bool,
+    ) -> bool {
         if !read.is_current(self) {
             return false;
         }
@@ -630,7 +655,7 @@ impl TuiState {
         }) {
             self.summary_generation = self.summary_generation.wrapping_add(1);
         }
-        self.refresh_chapters(&next);
+        self.refresh_chapters(&next, covers_native);
         let next = Some(next);
         if self.summaries != next {
             self.summaries = next;

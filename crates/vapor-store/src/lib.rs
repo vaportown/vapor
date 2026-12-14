@@ -223,7 +223,11 @@ mod template {
 
     static TEMPLATE: OnceLock<Result<Mutex<(SqliteConn, bool)>, String>> = OnceLock::new();
 
-    pub(super) fn fill(conn: SqliteConn, device_id: &str) -> Result<VaporStore, String> {
+    pub(super) fn fill(
+        conn: SqliteConn,
+        device_id: &str,
+        durable: bool,
+    ) -> Result<VaporStore, String> {
         let template = TEMPLATE
             .get_or_init(|| {
                 let empty = SqliteConn::open_in_memory()?;
@@ -251,7 +255,15 @@ mod template {
         if updated != 1 {
             return Err("New store template is missing its event log identity".into());
         }
-        Ok(VaporStore::with_conn(conn, device_id, fts5_enabled))
+        let store = VaporStore::with_conn(conn, device_id, fts5_enabled);
+        if durable {
+            let guard = store.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.conn.exec_batch("PRAGMA main.synchronous=FULL;")?;
+            let _ = guard
+                .conn
+                .exec_batch("PRAGMA view_witness.synchronous=FULL;");
+        }
+        Ok(store)
     }
 
     #[test]
@@ -744,7 +756,7 @@ impl VaporStore {
     pub fn open_in_memory(device_id: &str) -> Result<Self, String> {
         let conn = SqliteConn::open_in_memory()?;
         #[cfg(any(test, feature = "test-template"))]
-        return template::fill(conn, device_id);
+        return template::fill(conn, device_id, false);
         #[allow(unreachable_code)]
         Self::from_conn(conn, device_id)
     }
@@ -753,7 +765,7 @@ impl VaporStore {
     pub fn open(path: &Path, device_id: &str) -> Result<Self, String> {
         #[cfg(any(test, feature = "test-template"))]
         if !path.exists() {
-            return template::fill(SqliteConn::open_durable(path)?, device_id);
+            return template::fill(SqliteConn::open_file(path)?, device_id, true);
         }
         let conn = SqliteConn::open_durable(path)?;
         Self::from_conn(conn, device_id)
