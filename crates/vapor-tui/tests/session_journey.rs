@@ -2647,7 +2647,11 @@ fn chapter_session() -> (TuiState, vapor_tui::app::SummaryRead) {
 }
 
 fn chapter_frame(state: &TuiState) -> String {
-    let mut terminal = Terminal::new(TestBackend::new(32, 10)).unwrap();
+    chapter_frame_at(state, 32)
+}
+
+fn chapter_frame_at(state: &TuiState, width: u16) -> String {
+    let mut terminal = Terminal::new(TestBackend::new(width, 10)).unwrap();
     terminal.draw(|f| ui::draw_frame(f, state)).unwrap();
     terminal
         .backend()
@@ -2783,16 +2787,22 @@ fn chapter_first_reply_must_match_the_observed_native_session() {
     assert!(chapter_frame(&state).contains("Enter retry"));
 }
 
-#[test]
-fn chapter_mission_receipts_can_bind_a_session_without_a_native_facet() {
+fn mission_chapter_session() -> (TuiState, serde_json::Value) {
     let (mut state, _) = chapter_session();
     let mut task = state.selected_task().unwrap().clone();
     task.facets.remove(vapor_proto::NATIVE_SESSION_FACET);
-    task.session_id = Some(vapor_proto::SessionId(
-        "mission-0123456789abcdef0123456789abcdef".into(),
-    ));
+    let wrapper = "mission-0123456789abcdef0123456789abcdef";
+    task.session_id = Some(vapor_proto::SessionId(wrapper.into()));
     state.update_tasks(vec![task]);
     state.summary_query("desk", &["a".into()]).unwrap();
+    let mut reply = chapter_response();
+    reply["session_id"] = wrapper.into();
+    (state, reply)
+}
+
+#[test]
+fn chapter_mission_receipts_can_bind_a_session_without_a_native_facet() {
+    let (mut state, reply) = mission_chapter_session();
     let missing = start_chapters(&mut state);
     assert!(state.finish_chapters(
         &missing,
@@ -2806,10 +2816,51 @@ fn chapter_mission_receipts_can_bind_a_session_without_a_native_facet() {
         Some(TuiAction::ReadChapters)
     );
     let request = state.pending_chapters().unwrap().clone();
-    let mut reply = chapter_response();
-    reply["session_id"] = serde_json::json!("mission-0123456789abcdef0123456789abcdef");
     assert!(state.finish_chapters(&request, Some(reply)));
     assert!(chapter_frame(&state).contains("Two columns"));
+}
+
+// spec[verify session.timeline.chapter-reader]
+#[test]
+fn chapter_mission_retry_stays_on_the_first_verified_trail_until_close() {
+    for width in [32, 110] {
+        let (mut state, original) = mission_chapter_session();
+        state.set_terminal_width(width);
+        let mut other = original.clone();
+        other["trail_session_id"] = "codex:be091036101ef54cb90cfb22".into();
+        other["chapters"][1]["title"] = "Another conversation".into();
+        let first = start_chapters(&mut state);
+        assert!(state.finish_chapters(&first, Some(original.clone())));
+        assert!(chapter_frame_at(&state, width).contains("Two columns"));
+
+        let enter = |state: &mut TuiState, reply| {
+            assert_eq!(
+                state.handle_key(KeyCode::Enter),
+                Some(TuiAction::ReadChapters)
+            );
+            let request = state.pending_chapters().unwrap().clone();
+            assert!(state.finish_chapters(&request, reply));
+            chapter_frame_at(state, width)
+        };
+        let interrupted = enter(&mut state, None);
+        assert!(interrupted.contains("Enter retry") && !interrupted.contains("Two columns"));
+        let rejected = enter(&mut state, Some(other.clone()));
+        assert!(!rejected.contains("Another conversation"), "{rejected}");
+        assert!(rejected.contains("Enter retry"));
+        if width == 32 {
+            let view = checkpoint(&state, width, "chapter-retry.svg");
+            assert!(view.contains("Enter retry") && !view.contains("Another conversation"));
+        }
+        assert!(enter(&mut state, Some(original)).contains("Two columns"));
+        if width == 32 {
+            assert!(checkpoint(&state, width, "chapter-recovered.svg").contains("Two columns"));
+        }
+
+        state.handle_key(KeyCode::Esc);
+        let reopened = start_chapters(&mut state);
+        assert!(state.finish_chapters(&reopened, Some(other)));
+        assert!(chapter_frame_at(&state, width).contains("Another conversation"));
+    }
 }
 
 #[test]
