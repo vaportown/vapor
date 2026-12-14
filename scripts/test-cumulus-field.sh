@@ -12,16 +12,23 @@ trap 'rm -rf -- "$scratch"' EXIT
 cd "$scratch"
 guide=docs/field-memory.md
 validator=crates/vapor-store/src/field_memory.rs
-mkdir -p docs crates/vapor-store/src/field_memory
+mkdir -p docs
 cp "$root/$guide" "$guide"
-cp "$root/$validator" "$validator"
-cp "$root/crates/vapor-store/src/field_memory/write.rs" crates/vapor-store/src/field_memory/
-jq 'with_entries(select(.key == "field.evidence" or .key == "field.grants"))' \
-  "$root/cumulus.reviews.json" > cumulus.reviews.json
+# Limit the copy to known inputs. Never take paths from review text.
+for source in "$validator" crates/vapor-store/src/field_memory/{write.rs,schema.sql} \
+  crates/vapor-proto/src/{field_memory,field_evidence}.rs crates/vapor/src/field_cli.rs \
+  crates/vapord/src/field_memory.rs crates/vapor-search/examples/cumulus_field.rs \
+  scripts/test-cumulus-field.sh; do
+  mkdir -p "${source%/*}"
+  cp "$root/$source" "$source"
+done
 jq --arg guide "$guide" '{
-  version, documents: [$guide],
-  claims: (.claims | with_entries(select(.key == "field.evidence" or .key == "field.grants")))
+  version, documents: [$guide], claims: (.claims | {
+    "field.evidence", "field.grants", "field.write"
+  })
 }' "$root/cumulus.json" > cumulus.json
+jq --slurpfile registry cumulus.json 'with_entries(select(.key as $id | $registry[0].claims | has($id)))' \
+  "$root/cumulus.reviews.json" > cumulus.reviews.json
 
 # A retrieval cache can keep the embedding across a move, but must refresh
 # the citation. The adjacent grant claim gives an independent control.
@@ -168,4 +175,18 @@ cmp moved.json restored.json
 sed 's/Each claim accepts/Each claim can use/' original.md > "$guide"
 expect_withheld 2 field.evidence --jsonl
 grep -Fq 'quote missing or ambiguous' strict.err
+
+# Reject a split or partial example. Decode both requests as data.
+jq -e --arg command "vapor field memory write --stdin <<'JSON'" '
+  [ .[] | select(.claim == "field.write") | .text | split("\n")
+    | select(.[1] == $command) | .[2:-2] | join("\n") | fromjson
+  ] | length == 2 and all(.[]; .operation_id | type == "string") and
+      (.[0].operation_id != .[1].operation_id)
+' original.json > /dev/null
+sed 's/review-lantern/play-lantern/' "$root/$guide" > "$guide"
+expect_withheld 1 field.evidence --jsonl
+cumulus chunks field.write --json | jq -e 'map(.status) | unique == ["review"]' > /dev/null
+cp "$root/$guide" "$guide"
+collect_chunks --require-reviews > repaired.json
+cmp original.json repaired.json
 echo "Verified Field citations, reusable text keys, and evidence invalidation."

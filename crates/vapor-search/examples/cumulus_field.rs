@@ -14,7 +14,7 @@ use std::{
     process::{Command, Output},
 };
 use vapor_proto::{
-    field_evidence::{EvidenceLink, EvidenceOrder, EvidenceSearch},
+    field_evidence::{EvidenceLink, EvidenceOrder, EvidenceSearch, MemoryAction},
     field_memory::*,
     missions::*,
     search::{DataClass, DocKind, QueryClass, Retriever, SearchQuery},
@@ -90,6 +90,7 @@ struct Passage {
     fingerprint: String,
     status: String,
     assessment: Option<String>,
+    line: usize,
     start_line: usize,
     end_line: usize,
 }
@@ -177,6 +178,7 @@ impl Guide {
         let export: Vec<Passage> = serde_json::from_slice(&chunks.stdout).ok()?;
         let mut next = BTreeMap::<String, Vec<Passage>>::new();
         let mut added = vec![];
+        let mut locations = BTreeMap::new();
         for row in export {
             if row.version != 1 || (pending.is_empty() && !row.current()) {
                 return None;
@@ -190,7 +192,18 @@ impl Guide {
             if !self.passages.contains_key(&id) && !next.contains_key(&id) {
                 added.push(row.document(id.clone()));
             }
-            next.entry(id).or_default().push(row);
+            // Keep the first occurrence at each location in export order.
+            // Check the whole row before folding an overlapping watch.
+            let rows = next.entry(id).or_default();
+            let location = (row.key.clone(), row.line, row.start_line, row.end_line);
+            if let Some(&i) = locations.get(&location) {
+                if rows[i] != row {
+                    return None;
+                }
+                continue;
+            }
+            locations.insert(location, rows.len());
+            rows.push(row);
         }
         for old in self.passages.keys().filter(|id| !next.contains_key(*id)) {
             self.index.remove_document(old).unwrap();
@@ -467,7 +480,99 @@ fn field(guide: &Guide, revoke: bool) {
     assert!(guide.find("Latercanary").is_empty());
 }
 
+// spec[ref field.memory.record]
+// Decode the two published requests as data. Never run a guide command or
+// send a write to the person's host.
+fn guide_writes() {
+    use MemoryWriteResult::{Conflict, Saved};
+    let guide = include_str!("../../../docs/field-memory.md").replace("\r\n", "\n");
+    let [observation, claim]: [MemoryWrite; 2] = guide
+        .split("```sh\nvapor field memory write --stdin <<'JSON'\n")
+        .skip(1)
+        .map(|block| {
+            let (body, _) = block
+                .split_once("\nJSON\n```\n")
+                .expect("Missing JSON terminator");
+            assert!(body.len() < 32 * 1024);
+            let Some(MemoryAction::Write(write)) = MemoryAction::decode("write", body.as_bytes())
+            else {
+                panic!("Invalid Field write in the guide");
+            };
+            write
+        })
+        .collect::<Vec<_>>()
+        .try_into()
+        .expect("Expected an observation and a claim");
+    let db = VaporStore::open_in_memory(HOST).unwrap();
+    let write = |request: &MemoryWrite, at| {
+        db.write_field_memory(HOST, None, request, || at, &|_| Ok(true))
+            .unwrap()
+    };
+    let save = |request: &MemoryWrite, at| {
+        let Saved { receipt } = write(request, at) else {
+            panic!("Field rejected a guide write");
+        };
+        receipt
+    };
+    let first = save(&observation, 100);
+    assert_eq!(first.reference, "observation/linux-check#r1");
+    assert_eq!(save(&observation, 101), first);
+    let MemoryBody::Claim { evidence, .. } = &claim.body else {
+        panic!("Expected the second write to record a claim");
+    };
+    assert_eq!(
+        evidence,
+        &[MemoryEdge {
+            observation: first.reference.clone(),
+            relation: Relation::Supports,
+        }]
+    );
+    let duplicate = MemoryWrite {
+        operation_id: observation.operation_id.clone(),
+        ..claim.clone()
+    };
+    assert_eq!(write(&duplicate, 102), Conflict { current: None });
+    let second = save(&claim, 103);
+    assert_eq!(second.reference, "claim/first-exercise#r1");
+    assert_eq!(save(&claim, 104), second);
+
+    let mut correction = MemoryWrite {
+        operation_id: "add-version".into(),
+        body: MemoryBody::Observation {
+            text: "Lantern played on Linux with sound pack 2.".into(),
+            source: MemorySource::Firsthand,
+        },
+        ..observation
+    };
+    assert_eq!(
+        write(&correction, 105),
+        Conflict {
+            current: Some(first.reference)
+        }
+    );
+    correction.expected_revision = 1;
+    assert_eq!(
+        save(&correction, 106).reference,
+        "observation/linux-check#r2"
+    );
+    let withdrawal = MemoryWrite {
+        operation_id: "withdraw".into(),
+        expected_revision: 2,
+        body: MemoryBody::Withdraw {
+            reason: "The shell ran a local alias.".into(),
+        },
+        ..correction
+    };
+    assert_eq!(
+        save(&withdrawal, 107).reference,
+        "observation/linux-check#r3"
+    );
+    assert_eq!(save(&claim, 108), second);
+}
+
 fn main() {
+    guide_writes();
+    overlapping_watches();
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
     let reviews = seed(dir);
@@ -638,4 +743,58 @@ fn main() {
     println!(
         "A Mission pass found one witness. Wrong purpose, protected evidence, expiry, and revocation denied access."
     );
+}
+
+// A literal match and a marker can report the same watch. A direct claim
+// on the same line and another copy of the text each need their own citation.
+fn overlapping_watches() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    seed(dir);
+    let path = dir.join("cumulus.json");
+    let mut registry: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    registry["claims"]["guide.resume"]["mentions"] = json!(["Falcon resumes"]);
+    fs::write(path, registry.to_string()).unwrap();
+    let pair = "<!-- watch[guide.resume] -->\nFalcon resumes after 60 seconds.\n";
+    let line = "Falcon resumes after 60 seconds.";
+    fs::write(
+        dir.join("guide.md"),
+        format!("{GUIDE}\n{pair}\n{pair}\n{line}\n{line}\n"),
+    )
+    .unwrap();
+    record(
+        dir,
+        "guide.resume",
+        "supported",
+        "All three examples use the delay in defaults.json.",
+    );
+    let mut guide = Guide::empty();
+    assert!(guide.refresh(dir).unwrap().is_empty());
+    let citations = guide.citations("Falcon");
+    let mut lines: Vec<_> = citations.iter().map(|p| p.line).collect();
+    lines.sort_unstable();
+    assert_eq!(lines, [2, 2, 8, 11, 13, 14]);
+    assert_eq!(guide.embedded, 4);
+    assert!(guide.refresh(dir).unwrap().is_empty());
+    assert_eq!(guide.embedded, 4);
+
+    // Reject a conflicting duplicate even if a valid row came first.
+    for (field, value) in [("assessment", Value::Null), ("text", json!("Other text."))] {
+        let invalid = guide.refresh_from(|args| {
+            let mut out = cli(dir, args);
+            let mut rows: Vec<Value> = serde_json::from_slice(&out.stdout).unwrap();
+            let mut duplicate = rows
+                .iter()
+                .find(|row| row["path"] == "guide.md" && row["startLine"] == 8)
+                .unwrap()
+                .clone();
+            duplicate[field] = value.clone();
+            rows.push(duplicate);
+            out.stdout = serde_json::to_vec(&rows).unwrap();
+            out
+        });
+        assert!(invalid.is_none());
+        assert!(guide.find("Falcon").is_empty());
+        assert!(guide.passages.is_empty());
+    }
 }

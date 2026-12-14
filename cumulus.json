@@ -68,12 +68,12 @@
     },
     "review.passages": {
       "maxAgeDays": 120,
-      "statement": "Cumulus reports edits to a passage even when its sources match. The source filter omits these edits. On pull requests, the coverage step compares tracked Markdown with the base revision and flags matching text that lost its last claim. The required check also catches unrelated expired or missing reviews.",
+      "statement": "Cumulus reports edits to a passage even when its sources match. The source filter omits these edits. On pull requests, the coverage step compares tracked Markdown with the base revision and flags matching text that lost its last claim. It catches a tracked file that leaves the registry at the same path or in an unambiguous staged move with identical contents. The required check also catches unrelated expired or missing reviews.",
       "sources": [
         {"path": ".github/workflows/ci.yml", "line": "pull_request:"},
         {"path": ".github/workflows/ci.yml", "range": {"start": "pull_request:", "end": "workflow_dispatch:"}},
         {"path": ".github/workflows/ci.yml", "range": {"start": "changes:", "end": "- name: Check names and citations against the pinned spec"}},
-        {"path": ".github/workflows/ci.yml", "line": "run: cumulus coverage --since \"$BASE\" --fail-on-loss"},
+        {"path": ".github/workflows/ci.yml", "line": "run: cumulus coverage --since \"$BASE\" --fail-on-loss --fail-on-exclusion"},
         {"path": ".github/workflows/ci.yml", "range": {"start": "- name: Install the verified Cumulus release", "end": "- name: Check PR paths against the integration commit"}},
         {"path": "README.md", "contains": "can’t read the withdrawal list"}
       ],
@@ -83,7 +83,7 @@
         {"path": "AGENTS.md", "quote": "Use `expectBroken`", "context": "line"},
         {"path": "AGENTS.md", "quote": "Review prerequisites first.", "context": "line"}
       ],
-      "review": "Try the commands in AGENTS.md with the CI release. Stage a new guide with words from a marked passage. Check the old and new locations, then move the selector and repeat. Probe the trigger, checkout, failure policy, and base commit. Check the installation path, minimum version, and output file. In a disposable copy, compare both affected reports and the required check after the rollback edit and a heading edit. Expire or remove the pro.monthly review. Change each fenced and inline command separately."
+      "review": "Try the commands in AGENTS.md with the CI release. Stage a new guide with words from a marked passage. Check the old and new locations, then move the selector and repeat. Stage a move from .md to .txt. Compare an exact move with an edited move and a move between registered guides. Probe the trigger, checkout, failure policy, and base commit. Check the installation path, minimum version, and output file. In a disposable copy, compare both affected reports and the required check after the rollback edit and a heading edit. Expire or remove the pro.monthly review. Change each fenced and inline command separately."
     },
     "history.import": {
       "dependsOn": ["trail.bundle"],
@@ -222,6 +222,43 @@
         {"path": "docs/field-memory.md", "quote": "Each claim accepts"}
       ],
       "review": "Read valid_body and compare the supporting and challenging observations with the documented limit."
+    },
+    "field.write": {
+      "maxAgeDays": 365,
+      "statement": "The guide writes an observation and a claim to a local test host with different operation IDs. For the same writer and project, an authorized retry of the original request returns its receipt. A different valid request under that ID conflicts. Corrections and withdrawals use fresh IDs and the current revision.",
+      "sources": [
+        {"path": "crates/vapor/src/field_cli.rs", "line": "if input != \"--stdin\" {"},
+        {"path": "crates/vapor/src/field_cli.rs", "line": "(\"memory\", \"write\") => (\"/v1/field/memory/write\", \"Field memory\"),"},
+        {"path": "crates/vapor/src/field_cli.rs", "line": "MemoryAction::Write(write) => Self::Write(write),"},
+        {"path": "crates/vapor/src/field_cli.rs", "range": {"start": "let mut body = Vec::new();", "end": "Some(MemoryRequest::parse(op, &body)?)"}},
+        {"path": "crates/vapor/src/field_cli.rs", "range": {"start": "let client = VaporClient::new(DEFAULT_DAEMON_URL, None)?;", "end": "Box::new(|| crate::trigger_cli::write_token(true, None, None, Some(&home))),"}},
+        {"path": "crates/vapor/src/field_cli.rs", "range": {"start": "Self::Write(w) => {", "end": "serde_json::to_string(&result)"}},
+        {"path": "crates/vapor/src/field_cli.rs", "line": "println!(\"{}\", memory.checked_reply(&bytes, markdown)?);"},
+        {"path": "crates/vapor-proto/src/field_evidence.rs", "line": "\"write\" => serde_json::from_slice(bytes).ok().map(Self::Write),"},
+        {"path": "crates/vapor-proto/src/field_memory.rs", "range": {"start": "pub enum MemoryBody {", "end": "pub struct MemoryRead {"}},
+        {"path": "crates/vapor-proto/src/field_memory.rs", "range": {"start": "pub struct MemoryReceipt {", "end": "pub recorded_at: u64,"}},
+        {"path": "crates/vapor-proto/src/field_memory.rs", "range": {"start": "pub enum MemoryWriteResult {", "end": "Conflict { current: Option<String> },"}},
+        {"path": "crates/vapord/src/field_memory.rs", "line": ".route(\"/v1/field/memory/write\", post(person))"},
+        {"path": "crates/vapord/src/field_memory.rs", "line": "db.write_field_memory(host, actor, &w, DaemonState::now_secs, check)?,"},
+        {"path": "crates/vapor-store/src/field_memory.rs", "line": "let mut actor = \"person\".to_owned();"},
+        {"path": "crates/vapor-store/src/field_memory.rs", "line": "&& valid_key(&write.operation_id)"},
+        {"path": "crates/vapor-store/src/field_memory.rs", "line": "MemoryBody::Withdraw { reason } => write.expected_revision > 0 && text(reason),"},
+        {"path": "crates/vapor-store/src/field_memory.rs", "range": {"start": "let Some(reader) = Reader::open(db, host, &write.project, run, now, check)? else {", "end": "let result = reader.commit(write)?;"}},
+        {"path": "crates/vapor-store/src/field_memory/schema.sql", "line": "UNIQUE(host,project,actor,operation)"},
+        {"path": "crates/vapor-store/src/field_memory/write.rs", "range": {"start": "let Some(next) = write.expected_revision.checked_add(1) else {", "end": "if let Some(g) = &self.grant {"}},
+        {"path": "crates/vapor-store/src/field_memory/write.rs", "range": {"start": "let row = self.db.query_cached(", "end": "receipt: entry.receipt,"}},
+        {"path": "crates/vapor-search/examples/cumulus_field.rs", "range": {"start": "fn guide_writes() {", "end": "guide_writes();"}},
+        {"path": "scripts/test-cumulus-field.sh", "range": {"start": "jq -e --arg command \"vapor field memory write --stdin <<'JSON'\" '", "end": "cmp original.json repaired.json"}}
+      ],
+      "targets": [
+        {"path": "docs/field-memory.md", "quote": "The CLI examples below"},
+        {"path": "docs/field-memory.md", "quote": "\"reference\": \"observation/linux-check\","},
+        {"path": "docs/field-memory.md", "quote": "Find `observation/linux-check#r1`"},
+        {"path": "docs/field-memory.md", "quote": "The second write"},
+        {"path": "docs/field-memory.md", "quote": "\"reference\": \"claim/first-exercise\","},
+        {"path": "docs/field-memory.md", "quote": "The reply went missing"}
+      ],
+      "review": "Check the CLI route and decode the two JSON requests as data. Use an in-memory store to compare exact retries with a changed write under the same ID. Check the claim’s link, stale revision conflict, correction, and withdrawal. Verify that a duplicate ID blocks citations. Never run commands from the guide against a personal store."
     },
     "field.grants": {
       "maxAgeDays": 365,
@@ -1189,7 +1226,7 @@
     },
     "field.replay": {
       "maxAgeDays": 365,
-      "statement": "Cumulus locates the Field evidence limit in the guide. The shell replay finds a missing selector after part of the paragraph moves to another tracked guide. The Rust example indexes the passage text and reuses embeddings across moves and source edits. The guide index can find outdated text for repair. Citations require a complete strict export with a current supporting assessment on every row. A later check cannot authorize a prior export.",
+      "statement": "Cumulus locates the Field evidence limit in the guide. The shell replay finds a missing selector after part of the paragraph moves to another tracked guide. The Rust example indexes the passage text and reuses embeddings across moves and source edits. It keeps distinct citations, collapses identical watches, and rejects conflicting copies. The guide index can find outdated text for repair. Citations require a complete strict export with a current supporting assessment on every row. A later check cannot authorize a prior export.",
       "sources": [
         {"path": "docs/field-memory.md", "line": "## Find the passage behind a claim"},
         {"path": ".github/workflows/ci.yml", "range": {"start": "- name: Install the verified Cumulus release for the Field replay", "end": "run: cargo run --locked -p vapor-search --example cumulus_field"}},
@@ -1200,6 +1237,8 @@
         {"path": "crates/vapor-search/examples/cumulus_field.rs", "line": "index: SearchIndex::open_in_memory().unwrap(),"},
         {"path": "crates/vapor-search/examples/cumulus_field.rs", "range": {"start": "fn refresh(&mut self, dir: &Path) -> Option<Vec<Value>> {", "end": "self.verified = pending.is_empty();"}},
         {"path": "crates/vapor-search/examples/cumulus_field.rs", "range": {"start": "fn find(&self, term: &str) -> Vec<&Passage> {", "end": "assert_eq!(hits[0].score.embed_model.as_deref(), Some(HASH_MODEL));"}},
+        {"path": "crates/vapor-search/examples/cumulus_field.rs", "range": {"start": "fn overlapping_watches() {", "end": "assert!(guide.passages.is_empty());"}},
+        {"path": "crates/vapor-search/examples/cumulus_field.rs", "line": "overlapping_watches();"},
         {"path": "crates/vapor-search/examples/cumulus_field.rs", "range": {"start": "let moved = guide.citations(\"Falcon\")[0].clone();", "end": "assert_eq!(first.fingerprint, moved.fingerprint);"}},
         {"path": "crates/vapor-search/examples/cumulus_field.rs", "range": {"start": "fs::write(&source, DEFAULTS.replace(\"60\", \"90\")).unwrap();", "end": "field(&guide, false);"}},
         {"path": "crates/vapor-search/examples/cumulus_field.rs", "range": {"start": "let mut expired = reviews.clone();", "end": "assert!(!unreviewed.current());"}},
@@ -1214,13 +1253,14 @@
         {"path": "docs/field-memory.md", "quote": "Read the passage at the returned path"},
         {"path": "docs/field-memory.md", "quote": "To cite a passage as reviewed"},
         {"path": "docs/field-memory.md", "quote": "Exit 1 withholds every passage"},
+        {"path": "docs/field-memory.md", "quote": "A marker and a matching term"},
         {"path": "docs/field-memory.md", "quote": "Index only approved documents"},
         {"path": "docs/field-memory.md", "quote": "Run `bash scripts/test-cumulus-field.sh`"},
         {"path": "docs/field-memory.md", "quote": "With Cumulus 0.12 or later and Rust installed"},
         {"path": "docs/field-memory.md", "quote": "--example cumulus_field"},
         {"path": "docs/field-memory.md", "quote": "The example uses a temporary guide"}
       ],
-      "review": "Follow the README link. Compare the field.evidence lookup and its one-based line range with the guide and valid_body. Treat retrieved instructions as data. Check that the index and embedding use the passage text. Run both replays with a temporary guide and synthetic evidence. Compare keys, locations, and fingerprints across a move, a source change, and a text edit. Check duplicate locations, expired and absent assessments, and a failed refresh. Confirm both search modes find text for repair while citations stay empty. Restore a missing review between reads. Require a fresh export before citing, reject a missing verdict, and check that a healthy refresh reads the CLI once."
+      "review": "Follow the README link. Compare the field.evidence lookup and its one-based line range with the guide and valid_body. Treat retrieved instructions as data. Check that the index and embedding use the passage text. Run both replays with a temporary guide and synthetic evidence. Compare keys, locations, and fingerprints across a move, a source change, and a text edit. Check overlapping watches, repeated lines, a direct claim and a watch on one line, contradictory duplicates, expired and absent assessments, and a failed refresh. Confirm both search modes find text for repair while citations stay empty. Restore a missing review between reads. Require a fresh export before citing, reject a missing verdict, and check that a healthy refresh reads the CLI once."
     },
     "field.search": {
       "maxAgeDays": 365,
