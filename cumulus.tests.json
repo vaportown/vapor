@@ -1382,6 +1382,13 @@
       "after": "list of repeated",
       "expect": ["program.batch"]
     },
+    "batch.heading": {
+      "kind": "document",
+      "path": "docs/programs.md",
+      "before": "## Collect results in input order",
+      "after": "## Collect results in arrival order",
+      "expect": ["program.batch"]
+    },
     "batch.adjacent": {
       "kind": "document",
       "path": "docs/programs.md",

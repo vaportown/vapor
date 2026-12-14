@@ -224,8 +224,8 @@
   "program.batch": {
     "assessment": "supported",
     "date": "2026-12-14",
-    "evidence": "Both t08 engine tests ran with synthetic entries. Before the fix, constructor appeared as a built-in function. All six completion orders returned z=1, constructor=2, a=3 exactly once. Duplicates and stale rounds stayed out. The tests rejected eight mutations, including sorting and reporting by arrival. A comment edit left the results unchanged.",
-    "fingerprint": "c087b72aea72db74125cd49e9e7c144192ee637300b5d68c9bfd53c7af2044bb"
+    "evidence": "Both t08 engine tests ran with synthetic entries. Before the fix, constructor appeared as a built-in function. All six completion orders returned z=1, constructor=2, a=3 exactly once. Duplicates and stale rounds stayed out. The tests rejected eight mutations, including sorting and reporting by arrival. A comment edit left the results unchanged. Reversing the heading to arrival order reopened this claim. The adjacent heading stayed quiet.",
+    "fingerprint": "e1f33e1411aeb16d230a5cc8b9317569e19f4bce44e370ad8693c9f4e723fbd1"
   },
   "release.archive": {
     "assessment": "supported",

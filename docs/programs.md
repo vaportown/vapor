@@ -58,6 +58,7 @@ function step(state, entry, context) {
 
 After `session/a` exits, the function returns `{"ended": 1}` as its state. When `session/b` exits, the caller supplies that state and the function requests `Sessions ended so far: 2.` Passing an empty object on both calls would produce two messages with a count of one.
 
+<!-- watch[program.batch] -->
 ## Collect results in input order
 
 <!-- claim[program.batch] -->
