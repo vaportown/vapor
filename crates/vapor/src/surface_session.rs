@@ -13,7 +13,7 @@ const RESPONSE_LIMIT: u64 = 8 * 1024 * 1024;
 const FRAME_LIMIT: u64 = RESPONSE_LIMIT + 4096;
 
 pub(crate) fn installed_helper() -> io::Result<PathBuf> {
-    let exe = std::env::current_exe()?;
+    let exe = vapor_os::update::running_program()?;
     let mut dir = exe
         .parent()
         .ok_or_else(|| io::Error::other("invalid installation directory"))?;

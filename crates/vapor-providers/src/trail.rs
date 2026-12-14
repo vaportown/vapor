@@ -14,7 +14,7 @@ use vapor_proto::ProviderKind;
 pub const EXECUTABLE: &str = "vapor-trail-0.6.7";
 
 pub fn executable_path() -> io::Result<PathBuf> {
-    let path = std::env::current_exe()?.with_file_name(EXECUTABLE);
+    let path = vapor_os::update::running_program()?.with_file_name(EXECUTABLE);
     if !path.is_file() {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,

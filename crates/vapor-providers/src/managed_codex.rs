@@ -264,7 +264,7 @@ pub fn spawn_spec(
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .ok_or("No local home")?;
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let exe = vapor_os::update::running_program().map_err(|e| e.to_string())?;
     let mut argv = arguments(&home, "launch");
     argv.push(key.into());
     argv.push(exe.to_string_lossy().into_owned());

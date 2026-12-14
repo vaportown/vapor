@@ -73,9 +73,9 @@
   },
   "history.import": {
     "assessment": "supported",
-    "date": "2026-12-13",
-    "evidence": "Trail 0.6.7 on Apple silicon returned 65 synthetic human prompts in pages of 64 and one. The fake client received no assistant replies. A forced interruption left 64 saved, retry added one, and the next run added zero. JSON escaping pushed one page to 6,025,493 bytes. The importer sent 32, 32, and one prompt, preserving all 65. A refresh retried the original IDs and updated one rewrite. New IDs required sync. Source counts made no host request. The ledger digest stayed identical. Wrong versions, checksums, and session clients failed. Apple Python 3.9.6 diagnosed the missing read-only WAL support on a fresh ledger, and Homebrew Python 3.15.2 read it. With Connections on, a 65,536-byte prompt and a string with 42,000 quotes each returned 503 in plan and apply. Neither request opened the protected store or created an index. Both plans passed with the switch off. The CLI decoded all 15,960 helper bytes exactly and rejected truncated, invalid UTF-8, overlong, and short test resources. Changing the build input or asset name broke the review, and changing compression level left it current. Compared the revised consent passage with the preview and apply flags. The import and encoding paths match the tested reader and host.",
-    "fingerprint": "5acd600fe7acafa6ca1020ee9611f952a7edf355f76d606f2e4dff7e8d186ec8"
+    "date": "2026-12-14",
+    "evidence": "With the verified 0.6.7 reader from Vapor 0.7.29, the importer refused a different version, mismatched digest, and denied caller. A plan left the mock host empty, source counts made no host call, and interrupting the second batch left 64 prompts. Retry added one, then zero. Refresh retried the same 65 IDs after a same-length rewrite and updated one prompt without changing the ledger. A new ID waited for sync. Escaping took one page over 5 MiB and yielded requests of 32, 32, and one. No assistant replies reached the host. Earlier checks of the same importer and bundled reader also cover the host limits and help text. Wrong versions, checksums, and session clients failed. Apple Python 3.9.6 diagnosed the missing read-only WAL support on a fresh ledger, and Homebrew Python 3.15.2 read it. With Connections on, a 65,536-byte prompt and a string with 42,000 quotes each returned 503 in plan and apply. Neither request opened the protected store or created an index. Both plans passed with the switch off. The CLI decoded all 15,960 helper bytes exactly and rejected truncated, invalid UTF-8, overlong, and short test resources. Changing the build input or asset name broke the review, and changing compression level left it current. Compared the revised consent passage with the preview and apply flags. The import and encoding paths match the tested reader and host.",
+    "fingerprint": "c5a989d7c15e7d354022377912ee033a3e838904384c02c35156c18de68ce0c6"
   },
   "install.directory": {
     "assessment": "supported",
@@ -175,9 +175,9 @@
   },
   "release.archive": {
     "assessment": "supported",
-    "date": "2026-12-13",
-    "evidence": "Compared the Native Apps limits from ace5917 with the four release rows and the separate Trail limit in the Rust table test. Traced both archive modes. With a linked runtime and distinct plugin host, all four targets passed at the exact caps. Each one-byte increase failed across the twelve checks. Two incorrect layouts failed. Both ARM samples from CI runs 49167348353 and 49167505191 fit the limits.",
-    "fingerprint": "74f2af63061bc57882163cee2318e4e6d850e7933bcff90abf0ceaab855ad07f"
+    "date": "2026-12-14",
+    "evidence": "The release table and wrapper tests passed on 29c1bf3 with the helper path change. Both archive modes check the shared runtime, distinct plugin host, and separate Trail reader. The four rows matched budgets.json and the Trail limit was 6 MiB. All four layouts passed at their limits. Twelve one-byte increases and eight invalid inode layouts failed. Both ARM samples from CI runs 49167348353 and 49167505191 fit the limits.",
+    "fingerprint": "5852cafd612f9ed07013eb769f24d5aba81174ab48131e11443ae69a1d11cd84"
   },
   "release.shares": {
     "assessment": "supported",
@@ -283,21 +283,21 @@
   },
   "trail.approvals": {
     "assessment": "supported",
-    "date": "2026-12-13",
-    "evidence": "At c38f5c6 the daemon queues record-approvals with --include-text when the writer is available. A failed write can leave a gap. With the signed Vapor 0.7.27 bundle, 240 synthetic histories in Trail 0.6.7 gave 4,800 expected stored or omitted fields. The session-waits report separated a missing escalation from an open one. Open waits had unknown duration and an immediate answer took zero seconds. The bundled record-approvals --help listed --include-text. The daemon tests covered an unsupported command and a timed-out probe.",
-    "fingerprint": "e57f6ee185b854e40754e0741868c5b18b86857cf39032d5a4e7e4003cece735"
+    "date": "2026-12-14",
+    "evidence": "Traced the capability probe and record-approvals writer on 29c1bf3 with the release path pinned at startup. The daemon requests --include-text when supported. A skipped or failed write can leave a gap. In twelve disposable Trail 0.6.7 databases, the flag controlled all four text fields. Missing and open escalations gave unknown durations, an immediate answer took zero seconds, and answered, withdrawn, and overlapping waits took 12, 7, and 12 seconds.",
+    "fingerprint": "1fa91d94f4c1984f72ae4eb0fc8b32b6c2d70ad0391ff9e299425db0ddf59ccb"
   },
   "trail.bundle": {
     "assessment": "supported",
-    "date": "2026-12-13",
-    "evidence": "The four SHA-256 values match the verified Trail 0.6.7 release at a21248a. The staging script fetched the same Apple silicon bytes. The package reader, session refusal, budget replay, and isolated upgrade passed. Mismatched versions, a changed checksum, and five malformed pin fixtures all failed.",
-    "fingerprint": "df1a91b7af9edda04db110b2c0602b0f3557e0a6887f59090db4ea2dc50d011f"
+    "date": "2026-12-14",
+    "evidence": "All four Trail 0.6.7 readers in the verified Vapor 0.7.29 archives match the pins for a21248a. The staging script accepted each reader and rejected substituted bytes without replacing it. The installer requires a single companion. The provider, history importer, and package check name 0.6.7. A CLI launched through the current release link found that reader in its own directory.",
+    "fingerprint": "5559d05e26d1f3103fc338b641dbf2fe35c2af5e5eae01bb2fc7369c19180a85"
   },
   "trail.record": {
     "assessment": "supported",
-    "date": "2026-12-13",
-    "evidence": "Vapor 0.7.27 and bundled Trail 0.6.7 kept the prompt and final answer empty after default sync and on-demand reads of two synthetic exchanges. An opt-in sync saved all four values and a default rebuild kept them. The same reader measured four calls at 3.92 fuel and marked an unknown model unpriced. The UTC month split, six quota intervals, and missing payer matched the examples.",
-    "fingerprint": "4562a9267fa68f24d50fffc7fc7e030dca75dbc2636dbf4331f4ee7f0363a46d"
+    "date": "2026-12-14",
+    "evidence": "The pinned 0.6.7 reader from Vapor 0.7.29 left both prompts and answers empty after default sync and on-demand reads of two synthetic exchanges. Opt-in sync saved all four fields and a default rebuild retained them. The calls fell in different UTC months. One priced call accounted for all 21.2 fuel and the other lacked a rate. Status matched both exchanges. Forecast returned unknown for a login with no observations and for one reading.",
+    "fingerprint": "981003ac54925d97dbd43d7ec2ea303ce65f7182405bcd56d0301acbe249927c"
   },
   "update.interval": {
     "assessment": "supported",
@@ -313,9 +313,9 @@
   },
   "update.restart": {
     "assessment": "supported",
-    "date": "2026-12-13",
-    "evidence": "At c38f5c6 the pending version test passed. A Rust replay of the timer and counts with a simulated clock matched 531,504 histories and boundary cases. It caught changes that ignored jobs, leases, or a missing release, shortened the delay, or excluded exactly 60 seconds. The daemon status command prints the version from its health response. The daemon recognizes the release directory or the configured bin directory. Bypassing the startup check reopened the review.",
-    "fingerprint": "b1aff3a28f81c138a54274c6a6cc318223aea0e30c0053f1833866f35daac13d"
+    "date": "2026-12-14",
+    "evidence": "On 29c1bf3 with the running path fixed at startup, the daemon tracks the original command for changes and the physical release for its marker and helpers. The pending release test passed. A simulated clock replayed the session and job counts and timer through 59 and 60 seconds. Each live session state, a lease alone, a trigger run, a landing advance or cancellation, and a missing pending release reset the wait. Daemon status reports the version from its health response.",
+    "fingerprint": "2403ed08ac92b98ec424ff09b5f2b31b5c4ba7a819616fc375dd3b6c1fc85022"
   },
   "update.rollback": {
     "assessment": "supported",

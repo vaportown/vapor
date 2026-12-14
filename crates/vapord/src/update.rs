@@ -102,7 +102,7 @@ fn remember_start(ctx: Option<&vapor_update::Context>) -> bool {
     let Some(command) = command else {
         return false;
     };
-    let Ok(program) = std::fs::canonicalize(&command) else {
+    let Ok(program) = vapor_os::update::running_program().and_then(std::fs::canonicalize) else {
         return false;
     };
     let versions = std::fs::canonicalize(ctx.layout.versions_dir())

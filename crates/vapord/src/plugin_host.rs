@@ -492,7 +492,7 @@ pub(crate) fn native_helper_command() -> Result<tokio::process::Command, String>
 }
 
 pub(crate) fn helper_command() -> Result<tokio::process::Command, String> {
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let exe = vapor_os::update::running_program().map_err(|e| e.to_string())?;
     let mut dir = exe.parent().ok_or("unknown installation directory")?;
     if cfg!(debug_assertions) && dir.ends_with("deps") {
         dir = dir.parent().ok_or("missing debug directory")?;
