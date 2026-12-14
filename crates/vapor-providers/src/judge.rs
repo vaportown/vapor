@@ -567,6 +567,8 @@ struct Review<'a>(&'a dyn Fn() -> bool);
 const INPUT_CLOSED: &str = "the reviewer closed its input";
 const INPUT_TIMEOUT: &str = "timed out sending the review request";
 const EARLY_REPLY: &str = "the reviewer answered before the question";
+const OUTPUT_CLOSED: &str = "the reviewer closed its output";
+const OUTPUT_LIMIT: &str = "the reviewer exceeded its output limit";
 
 // spec[impl approval-request.reread]
 // Keep the request's lifetime separate from the session's standby. When a
@@ -1119,10 +1121,10 @@ fn startup_output(
             .read(&mut chunk)
             .map_err(|_| "cannot read the reviewer's output")?;
         if n == 0 {
-            return Err("the reviewer closed its output".into());
+            return Err(OUTPUT_CLOSED.into());
         }
         if stdout.limit() == 0 {
-            return Err("the reviewer exceeded its output limit".into());
+            return Err(OUTPUT_LIMIT.into());
         }
         startup_chunk(provider, &mut startup, &chunk[..n])?;
     }
@@ -1161,25 +1163,46 @@ fn check_startup_line(provider: ProviderKind, line: &[u8]) -> Result<(), &'stati
     Ok(())
 }
 
+// Reserve one byte beyond the allowance to distinguish EOF at the limit
+// from a cut-off answer. Only a complete line can reach either parser.
+fn read_frame(
+    reader: &mut io::Take<impl io::BufRead>,
+    bytes: &mut Vec<u8>,
+) -> Result<bool, &'static str> {
+    let n = reader
+        .read_until(b'\n', bytes)
+        .map_err(|_| "cannot read the reviewer's output")?;
+    if reader.limit() == 0 {
+        return Err(OUTPUT_LIMIT);
+    }
+    Ok(n != 0)
+}
+
 fn read_standby(
-    stdout: impl Read,
+    stdout: io::Take<impl Read>,
     mut partial: Vec<u8>,
     provider: ProviderKind,
     tx: mpsc::Sender<StreamLine>,
 ) {
-    let mut reader = BufReader::new(stdout);
+    let budget = stdout.limit();
+    let mut reader = BufReader::new(stdout.into_inner()).take(budget);
     if !partial.is_empty() {
-        if reader.read_until(b'\n', &mut partial).is_err() {
-            return;
-        }
-        if let Err(error) = check_startup_line(provider, &partial) {
-            let _ = tx.send(Err(error));
+        let startup = read_frame(&mut reader, &mut partial)
+            .and_then(|_| check_startup_line(provider, &partial));
+        if let Err(reason) = startup {
+            let _ = tx.send(Err(reason));
             return;
         }
     }
-    for line in reader.lines() {
-        let Ok(line) = line else { break };
-        if tx.send(Ok(line)).is_err() {
+    loop {
+        let mut line = Vec::new();
+        let frame = match read_frame(&mut reader, &mut line) {
+            Ok(false) => return,
+            Ok(true) => String::from_utf8(line).map_err(|_| "the reviewer returned invalid UTF-8"),
+            Err(reason) => Err(reason),
+        };
+        let failed = frame.is_err();
+        if tx.send(frame).is_err() || failed {
             break;
         }
     }
@@ -1202,7 +1225,7 @@ impl StandbyWorker {
             .stdout
             .take()
             .ok_or("no output pipe")?
-            .take(MAX_OUTPUT_BYTES as u64);
+            .take(MAX_OUTPUT_BYTES as u64 + 1);
         let line = serde_json::to_vec(payload).map_err(|e| format!("encode prompt: {e}"))?;
         let (written, ready) = mpsc::channel();
         let (release, proceed) = mpsc::channel();
@@ -1654,6 +1677,36 @@ fn inherited_config_dir(
 
 /// Runs `command` in a process group of its own with `prompt` on stdin, and returns what
 /// it printed. When it runs past `timeout` the whole group is killed and the run fails.
+// spec[impl approval-request.judge.unavailable]
+// A single-shot client can report a final failure and stall while exiting.
+// Only a failure can end the wait early. A verdict needs the complete
+// output, a successful exit, and the input receipt.
+fn read_final_output(stdout: impl Read) -> Result<Vec<u8>, String> {
+    let mut reader = BufReader::new(stdout).take(MAX_OUTPUT_BYTES as u64 + 1);
+    let mut bytes = Vec::new();
+    loop {
+        let start = bytes.len();
+        if !read_frame(&mut reader, &mut bytes)? {
+            if bytes.iter().all(u8::is_ascii_whitespace) {
+                bytes.clear();
+            }
+            return Ok(bytes);
+        }
+        let line = &bytes[start..];
+        let Ok(event) = serde_json::from_slice::<Value>(line) else {
+            continue;
+        };
+        if event["type"] == "turn.failed" {
+            return Err(failed_turn_reason(&event).into());
+        }
+        if event["is_error"] == true {
+            return Err(exit_diagnostic(line)
+                .unwrap_or("the reviewer reported an error")
+                .into());
+        }
+    }
+}
+
 fn run_process(
     mut command: Command,
     prompt: &str,
@@ -1683,72 +1736,92 @@ fn run_process(
     });
     let (sent, output) = mpsc::channel();
     thread::spawn(move || {
-        let _ = sent.send(read_bounded(stdout, MAX_OUTPUT_BYTES));
+        let _ = sent.send(read_final_output(stdout));
     });
 
     // An exited client can leave its input pipe open in another process.
-    // Watch the client and its writer together until the group is reaped.
+    // Observe both pipes as well as the exit. When a pipe fails there is
+    // no reason to keep the next reviewer waiting for this client's exit.
     let mut delivery =
         Some(review.start_delivery(stdin, prompt.as_bytes().to_vec(), deadline, None)?);
+    let mut captured = None;
     let status = loop {
         review.check()?;
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Ok(None) if Instant::now() >= deadline => {
-                return Err(format!("timed out after {}s", timeout.as_secs()));
+        if let Some(status) = child
+            .try_wait()
+            .map_err(|e| format!("cannot wait for the client: {e}"))?
+        {
+            break Some(status);
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(format!("timed out after {}s", timeout.as_secs()));
+        }
+        if let Some(receipt) = &delivery {
+            match receipt.try_recv() {
+                Ok(()) => delivery = None,
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => break None,
             }
-            Ok(None) => {
-                if let Some(receipt) = &delivery {
-                    match receipt.try_recv() {
-                        Ok(()) => delivery = None,
-                        Err(mpsc::TryRecvError::Empty) => {}
-                        Err(mpsc::TryRecvError::Disconnected) => break None,
-                    }
+        }
+        let wait = left.min(Duration::from_millis(5));
+        if captured.is_some() {
+            // A complete answer can precede a failing exit.
+            thread::sleep(wait);
+            continue;
+        }
+        match output.recv_timeout(wait) {
+            Ok(result) => {
+                review.check()?;
+                let bytes = result?;
+                let empty = bytes.is_empty();
+                captured = Some(bytes);
+                if empty {
+                    break None;
                 }
-                thread::sleep(Duration::from_millis(5));
             }
-            Err(e) => {
-                return Err(format!("cannot wait for the client: {e}"));
-            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Err(OUTPUT_CLOSED.into()),
         }
     };
     // Whatever the client left running goes with it, so its output pipe closes.
     drop(process);
     review.check()?;
-    if let Some(status) = status
-        && status.success()
-    {
-        if let Some(receipt) = delivery {
-            review.confirm_delivery(receipt, deadline)?;
-        }
-        return review.output(&output, deadline);
-    }
-
-    // Prefer a final failure on stdout to earlier warnings on stderr.
-    // On a broken input pipe, collect only diagnostics that arrive as
+    // On a broken pipe, collect only diagnostics that arrive as
     // the process group closes. A quiet helper cannot delay fallback.
     let until = if status.is_some() {
         deadline
     } else {
         deadline.min(Instant::now() + Duration::from_millis(50))
     };
-    let stdout = review.output(&output, until);
+    let stdout = match captured {
+        Some(bytes) => bytes,
+        None => review.output(&output, until)?,
+    };
     review.check()?;
-    let reason = stdout
-        .as_deref()
-        .ok()
-        .and_then(exit_diagnostic)
-        .or_else(|| {
-            review
-                .receive(&diagnostic, until, |_| String::new())
-                .ok()
-                .flatten()
-        });
+    if status.is_some_and(|s| s.success()) && !stdout.is_empty() {
+        if let Some(receipt) = delivery {
+            review.confirm_delivery(receipt, deadline)?;
+        }
+        if Instant::now() >= deadline {
+            return Err("timed out waiting for the reviewer's output".into());
+        }
+        return Ok(stdout);
+    }
+    // Prefer a final failure on stdout to earlier warnings on stderr.
+    let reason = exit_diagnostic(&stdout).or_else(|| {
+        review
+            .receive(&diagnostic, until, |_| String::new())
+            .ok()
+            .flatten()
+    });
     review.check()?;
     Err(match (status, reason) {
         (Some(status), Some(reason)) => format!("{reason} ({status})"),
-        (Some(status), None) => format!("the client exited with {status}"),
-        (None, reason) => reason.unwrap_or(INPUT_CLOSED).into(),
+        (Some(status), None) if !status.success() => format!("the client exited with {status}"),
+        (None, Some(reason)) => reason.into(),
+        _ if stdout.is_empty() => OUTPUT_CLOSED.into(),
+        _ => INPUT_CLOSED.into(),
     })
 }
 
@@ -2934,7 +3007,12 @@ mod tests {
         let (tx, lines) = mpsc::channel();
         let mut partial = Vec::new();
         startup_chunk(provider, &mut partial, before.as_bytes())?;
-        read_standby(after.as_bytes(), partial, provider, tx);
+        read_standby(
+            after.as_bytes().take(MAX_OUTPUT_BYTES as u64 + 1),
+            partial,
+            provider,
+            tx,
+        );
         let read = if provider == ProviderKind::Claude {
             read_claude_stream_verdict
         } else {
@@ -3150,6 +3228,126 @@ mod tests {
             Review::ALWAYS,
         );
         assert_eq!(result.unwrap_err(), "the reviewer closed its input");
+    }
+
+    // spec[verify approval-request.judge.unavailable]
+    #[test]
+    fn reviewer_output_cannot_hide_the_last_event_at_the_byte_limit() {
+        let mut data = serde_json::json!({
+            "type": "item.completed", "item": {
+                "type": "agent_message", "text": r#"{"decision":"approve","rationale":"ok"}"#
+            }
+        })
+        .to_string();
+        data.push('\n');
+        data.extend(std::iter::repeat_n(' ', MAX_OUTPUT_BYTES - data.len()));
+        let echoed = |text: &str| {
+            run_process(
+                Command::new("cat"),
+                text,
+                Duration::from_secs(5),
+                Review::ALWAYS,
+            )
+        };
+        assert!(parse_codex_jsonl(&echoed(&data).unwrap()).is_ok());
+        for tail in ["\n", "\n{\"type\":\"turn.failed\"}\n"] {
+            let result = echoed(&format!("{data}{tail}"));
+            assert_eq!(
+                result.err().as_deref(),
+                Some("the reviewer exceeded its output limit")
+            );
+        }
+    }
+
+    // spec[verify approval-request.judge.unavailable]
+    #[test]
+    fn reviewer_output_failure_ends_review_before_the_client_exits() {
+        // No timer drives the fixture. The client acknowledges input, reports
+        // failure, and waits for group cleanup with both output pipes open.
+        let mut command = Command::new("sh");
+        command.env_clear().args([
+            "-c",
+            r#"cat >/dev/null
+               printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"previous"}}'
+               printf '%s\n' '{"type":"turn.failed","error":{"message":"rate_limit_error"}}'
+               kill -STOP "$$""#,
+        ]);
+        let result = run_process(command, "question", Duration::from_secs(2), Review::ALWAYS);
+        assert_eq!(result.unwrap_err(), "the reviewer reported a usage limit");
+    }
+
+    // spec[verify approval-request.judge.unavailable]
+    #[test]
+    fn reviewer_output_closure_without_a_reply_ends_review() {
+        let mut command = Command::new("sh");
+        command.env_clear().args([
+            "-c",
+            r#"cat >/dev/null; printf ' \n'; exec 1>&-; kill -STOP "$$""#,
+        ]);
+        let result = run_process(command, "question", Duration::from_secs(2), Review::ALWAYS);
+        assert_eq!(result.unwrap_err(), "the reviewer closed its output");
+    }
+
+    // spec[verify approval-request.judge.unavailable]
+    #[test]
+    fn reviewer_output_needs_a_complete_first_frame_after_startup() {
+        let frame =
+            r#"{"type":"result","result":"{\"decision\":\"approve\",\"rationale\":\"answer\"}"}"#;
+        let (tx, lines) = mpsc::channel();
+        // The byte after the remaining allowance is part of the frame.
+        // A JSON value alone must not turn that extra byte into a reply.
+        let bytes = format!("{frame}\n");
+        read_standby(
+            bytes.as_bytes().take(frame.len() as u64),
+            Vec::new(),
+            ProviderKind::Claude,
+            tx,
+        );
+        let result = read_claude_stream_verdict(
+            &lines,
+            Instant::now() + Duration::from_secs(2),
+            Review::ALWAYS,
+        );
+        assert_eq!(
+            result.unwrap_err(),
+            "the reviewer exceeded its output limit"
+        );
+    }
+
+    // spec[verify approval-request.judge.unavailable]
+    #[test]
+    fn reviewer_output_distinguishes_final_failures_from_recoverable_errors() {
+        // The returned diagnostic stays independent of the client's text.
+        let error = br#"{"type":"result","is_error":true,"result":"rate_limit_error details"}"#;
+        assert_eq!(
+            read_final_output(&error[..]).unwrap_err(),
+            "the reviewer reported a usage limit"
+        );
+        let recovered = br#"{"type":"error","message":"retrying"}
+{"type":"item.completed","item":{"type":"agent_message","text":"{\"decision\":\"approve\",\"rationale\":\"ok\"}"}}
+"#;
+        let reply = read_final_output(&recovered[..]).unwrap();
+        assert_eq!(reply, recovered);
+        assert!(matches!(
+            parse_codex_jsonl(&reply),
+            Ok(Verdict::Approve { .. })
+        ));
+    }
+
+    // spec[verify approval-request.judge.unavailable]
+    #[test]
+    fn reviewer_output_keeps_the_same_allowance_across_partial_lines() {
+        let mut bytes = &b"one\nlast\n"[..];
+        let mut data = Vec::new();
+        let mut exact = BufReader::with_capacity(1, &mut bytes).take(10);
+        assert_eq!(read_frame(&mut exact, &mut data), Ok(true));
+        assert_eq!(data, b"one\n");
+        assert_eq!(read_frame(&mut exact, &mut data), Ok(true));
+        assert_eq!(data, b"one\nlast\n");
+        assert_eq!(read_frame(&mut exact, &mut data), Ok(false));
+        let mut short = BufReader::new(&b"one\nlast\n"[..]).take(9);
+        assert_eq!(read_frame(&mut short, &mut Vec::new()), Ok(true));
+        assert_eq!(read_frame(&mut short, &mut Vec::new()), Err(OUTPUT_LIMIT));
     }
 
     #[test]
