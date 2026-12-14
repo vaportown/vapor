@@ -44,7 +44,9 @@ Read `show` for the brief, goals, and latest checkpoint. Read `passes` for the s
 
 To start from a previous session, add `--from-session SESSION_ID` when creating a Mission. Vapor links the session and uses its project and directory. Supply the standing brief when you create it.
 
-In Vapor for Mac 0.12.0 or later, open **Missions** in the Sessions toolbar and choose **New Mission**. To reuse a session’s project and directory, choose **Make this a Mission** from that session. [Download Vapor for Mac](https://vapor.town/download)
+In [Vapor for Mac](https://vapor.town/download), choose **Missions** above the grid or in **Workspace**. With an empty prompt, choose **New Mission**. With an unsent text prompt and no attachments, choose **New Mission from prompt** to copy the text or **Start blank**. Either choice leaves the original draft in place.
+
+To start from a previous session on the Mac, open the session and choose **Draft Mission brief…**. Review the project, directory, and instructions before saving.
 
 ## Decide when to return
 
