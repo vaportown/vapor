@@ -180,6 +180,18 @@ fn percent(value: &Fraction) -> String {
     )
 }
 
+fn elapsed(text: &mut String, title: &str, parts: &[(&str, u64)]) {
+    let total = parts.iter().fold(0_u64, |n, &(_, t)| n.saturating_add(t));
+    if total == 0 {
+        return;
+    }
+    let _ = writeln!(text, "{title}  {total} ms");
+    for &(name, ms) in parts {
+        let share = 100.0 * ms as f64 / total as f64;
+        let _ = writeln!(text, "  {name}  {ms} ms ({share:.1}%)");
+    }
+}
+
 fn latency(value: &Distribution) -> String {
     match (value.p50, value.p95) {
         (Some(p50), Some(p95)) => {
@@ -332,11 +344,7 @@ impl Snapshot {
                 changes.failed, changes.wrong_account, changes.refused, changes.unconfirmed
             );
         }
-        let _ = writeln!(
-            text,
-            "Autonomy  {} automatic decisions without a person",
-            percent(&approvals.autonomy)
-        );
+        let _ = writeln!(text, "Autonomy  {}", percent(&approvals.autonomy));
         let _ = writeln!(
             text,
             "Approvals  {} reached a person, {} answered, {} withdrawn",
@@ -439,16 +447,36 @@ impl Snapshot {
                 let _ = writeln!(text, "  {name}  {}", latency(stage));
             }
         }
-        let _ = writeln!(
-            text,
-            "Working time  {} tools, {} model, {} ms unclassified",
-            percent(&current.work.tool_share),
-            percent(&current.work.model_share),
-            current.work.unknown_ms
+        let work = &current.work;
+        elapsed(
+            &mut text,
+            "Working time from screen labels",
+            &[
+                ("Tools", work.tool_ms),
+                ("Thinking", work.model_ms),
+                ("Unclassified", work.unknown_ms),
+            ],
         );
+        if let Some(turns) = &current.output.codex_turns {
+            let _ = writeln!(
+                text,
+                "Timed tool calls  {} of {} Codex turns with measured output",
+                turns.count, current.output.tokens_per_second.count
+            );
+            elapsed(
+                &mut text,
+                "Matched turn time",
+                &[
+                    ("Calls pending only", turns.tool_only_ms),
+                    ("Message output only", turns.message_only_ms),
+                    ("Both", turns.overlap_ms),
+                    ("Other turn time", turns.other_ms),
+                ],
+            );
+        }
         let _ = writeln!(
             text,
-            "Switches  {} failed, {} unconfirmed, {} out of options",
+            "Switch failure rate  {}, {} unconfirmed, {} out of options",
             percent(&switches.failure),
             switches.unconfirmed,
             switches.exhausted
@@ -468,7 +496,7 @@ impl Snapshot {
         );
         let _ = writeln!(
             text,
-            "Dispatches  {} failed, {} unconfirmed, {} rejected",
+            "Dispatch failure rate  {}, {} unconfirmed, {} rejected",
             percent(&dispatches.failure),
             dispatches.unconfirmed,
             dispatches.rejected
@@ -498,7 +526,7 @@ impl Snapshot {
         }
         let _ = writeln!(
             text,
-            "System fuel  {} of classified fuel, {} microfuel unclassified",
+            "System share of classified fuel  {}, {} microfuel unclassified",
             percent(&current.fuel.system_share_of_classified),
             current.fuel.unknown_microfuel
         );
@@ -525,6 +553,48 @@ mod tests {
                 other_build_observations: 0,
             },
         }
+    }
+
+    // spec[verify health.sample.evidence]
+    #[test]
+    fn codex_comparison_reports_only_turns_with_both_clocks() {
+        let mut report = snapshot();
+        report.development.current.observations = 4;
+        report.development.current.output.tokens_per_second.count = 3;
+        assert!(!report.text().contains("Calls pending"));
+        report.development.current.output.codex_turns =
+            Some(vapor_store::local_health::CodexTurns {
+                count: 2,
+                tool_only_ms: 1200,
+                message_only_ms: 400,
+                overlap_ms: 100,
+                other_ms: 600,
+            });
+        let text = report.text();
+        for evidence in [
+            "Timed tool calls  2 of 3 Codex turns with measured output",
+            "Matched turn time  2300 ms",
+            "Calls pending only  1200 ms (52.2%)",
+            "Message output only  400 ms",
+            "Both  100 ms",
+            "Other turn time  600 ms",
+        ] {
+            assert!(text.contains(evidence), "{text}");
+        }
+    }
+
+    #[test]
+    fn unknown_screen_time_does_not_turn_into_inference() {
+        let mut report = snapshot();
+        report.development.current.observations = 1;
+        assert!(!report.text().contains("Working time from screen labels"));
+        let work = &mut report.development.current.work;
+        work.tool_ms = 21;
+        work.unknown_ms = 979;
+        let text = report.text();
+        assert!(text.contains("Unclassified  979 ms (97.9%)"), "{text}");
+        assert!(text.contains("Thinking  0 ms (0.0%)"));
+        assert!(!text.contains("Calls pending"));
     }
 
     // spec[verify health.delivery.outcomes]
@@ -676,13 +746,29 @@ mod tests {
     fn missing_evidence_does_not_look_like_a_zero_rate() {
         assert_eq!(latency(&Distribution::default()), "unavailable");
         assert_eq!(percent(&Fraction::default()), "unavailable");
-        assert_eq!(
-            percent(&Fraction {
-                numerator: 0,
-                denominator: 3,
-                percent: Some(0.0)
-            }),
-            "0.0% (0 of 3)"
+        let mut report = snapshot();
+        let current = &mut report.development.current;
+        current.observations = 2;
+        current.dispatches.rejected = 1;
+        current.switches.unconfirmed = 1;
+        let text = report.text();
+        for row in [
+            "Autonomy  unavailable",
+            "Switch failure rate  unavailable, 1 unconfirmed, 0 out of options",
+            "Dispatch failure rate  unavailable, 0 unconfirmed, 1 rejected",
+            "System share of classified fuel  unavailable, 0 microfuel unclassified",
+        ] {
+            assert!(text.lines().any(|line| line == row), "{text}");
+        }
+        report.development.current.dispatches.failure = Fraction {
+            numerator: 0,
+            denominator: 3,
+            percent: Some(0.0),
+        };
+        assert!(
+            report
+                .text()
+                .contains("Dispatch failure rate  0.0% (0 of 3)")
         );
     }
 }

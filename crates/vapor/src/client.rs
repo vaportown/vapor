@@ -1843,14 +1843,26 @@ impl VaporClient {
         &self,
         cmd: &vapor_proto::missions::MissionCommand,
     ) -> Result<vapor_proto::missions::Mission, String> {
+        self.post_mission_command(cmd, "/v1/missions/commands")
+            .await
+    }
+
+    pub(crate) async fn reviewed_mission_command(
+        &self,
+        cmd: &vapor_proto::missions::MissionCommand,
+    ) -> Result<vapor_proto::missions::Mission, String> {
+        self.post_mission_command(cmd, "/v1/missions/commands?reviewed_cwd=true")
+            .await
+    }
+
+    async fn post_mission_command(
+        &self,
+        cmd: &vapor_proto::missions::MissionCommand,
+        resource: &str,
+    ) -> Result<vapor_proto::missions::Mission, String> {
         let body = serde_json::to_vec(cmd).map_err(|e| e.to_string())?;
         let mission: vapor_proto::missions::Mission = self
-            .mission_request(
-                "POST",
-                "/v1/missions/commands",
-                Some(&cmd.host),
-                Some(&body),
-            )
+            .mission_request("POST", resource, Some(&cmd.host), Some(&body))
             .await?;
         if mission.id != cmd.mission_id || mission.host != cmd.host {
             return Err("The host returned a different Mission.".into());

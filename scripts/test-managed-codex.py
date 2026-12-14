@@ -275,6 +275,7 @@ def main(binary):
         assert read('inventory')[0]['ready']  # Current-only installation.
         legacy.write_text(json.dumps({'localCodex':{'enabled':False}}))
         roster=read('inventory');assert [(s['ready'],s['reason']) for s in roster]==[(True,'ready'),(False,'other_machine')]
+        assert roster[1]['identity'] is None  # The manager never opens a profile assigned elsewhere.
         # An unreconciled managed session record must fence inventory and qualify before launch.
         (home/'open').touch()
         fenced=read('inventory')[0]

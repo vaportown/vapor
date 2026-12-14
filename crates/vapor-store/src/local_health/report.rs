@@ -189,7 +189,48 @@ pub struct Output {
     pub tokens_per_second: Distribution,
     pub output_tokens: u64,
     pub generation_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub codex_turns: Option<CodexTurns>,
     pub unusable: u64,
+}
+
+/// Only completed Codex turns with both timed messages and paired tools.
+/// The four durations partition those turns, including gaps and waits.
+#[derive(Debug, Default, Serialize)]
+pub struct CodexTurns {
+    pub count: usize,
+    pub tool_only_ms: u64,
+    pub message_only_ms: u64,
+    pub overlap_ms: u64,
+    pub other_ms: u64,
+}
+
+impl Output {
+    fn account_turn(&mut self, clock: TurnClock, message_ms: u64) {
+        let TurnClock {
+            tool_ms,
+            overlap_ms,
+            turn_ms,
+        } = clock;
+        if tool_ms == 0 || overlap_ms > tool_ms.min(message_ms) {
+            return;
+        }
+        let tool_only = tool_ms - overlap_ms;
+        let Some(other) = turn_ms
+            .checked_sub(message_ms)
+            .and_then(|rest| rest.checked_sub(tool_only))
+        else {
+            return;
+        };
+        let turns = self.codex_turns.get_or_insert_default();
+        turns.count += 1;
+        turns.tool_only_ms = turns.tool_only_ms.saturating_add(tool_only);
+        turns.message_only_ms = turns
+            .message_only_ms
+            .saturating_add(message_ms - overlap_ms);
+        turns.overlap_ms = turns.overlap_ms.saturating_add(overlap_ms);
+        turns.other_ms = turns.other_ms.saturating_add(other);
+    }
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -489,6 +530,7 @@ impl Window {
             Sample::Generation {
                 output_tokens,
                 generation_ms,
+                clock,
             } => {
                 let output = &mut self.output;
                 let Some(per_second) = rate(output_tokens, generation_ms) else {
@@ -498,6 +540,9 @@ impl Window {
                 series.tokens.push(per_second);
                 output.output_tokens = output.output_tokens.saturating_add(output_tokens);
                 output.generation_ms = output.generation_ms.saturating_add(generation_ms);
+                if let Some(measured) = clock {
+                    output.account_turn(measured, generation_ms);
+                }
             }
             Sample::Fuel { purpose, microfuel } => {
                 let total = match purpose {

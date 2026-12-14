@@ -138,9 +138,77 @@ impl Pace {
 const BRACKETED_PASTE_START: &[u8] = b"\x1b[200~";
 const BRACKETED_PASTE_END: &[u8] = b"\x1b[201~";
 
-/// Private terminal and keyboard modes tracked from a child's output so Vapor can
-/// encode typed input accurately and cleanly reset/restore host terminal modes across
-/// an in-place swap.
+/// Kitty keeps separate stacks on the primary and alternate screens. Only
+/// pushes by this child belong to Vapor when the child stops.
+#[derive(Debug, Default)]
+struct Keyboard {
+    pushes: VecDeque<u8>,
+    modify_other_keys: Option<u8>,
+}
+
+impl Keyboard {
+    fn empty(&self) -> bool {
+        self.pushes.is_empty() && self.modify_other_keys.is_none()
+    }
+
+    fn observe(&mut self, prefix: u8, params: &[u8], end: u8) {
+        // Bound both retained state and the number of commands at handoff.
+        const MAX_PUSHES: usize = 16;
+        let number = || std::str::from_utf8(params).ok()?.parse::<u8>().ok();
+        match (prefix, end) {
+            (b'>', b'u') => {
+                let Some(flags @ 0..=31) = number() else {
+                    return;
+                };
+                if self.pushes.len() == MAX_PUSHES {
+                    self.pushes.pop_front();
+                }
+                self.pushes.push_back(flags);
+            }
+            (b'<', b'u') => {
+                let count = if params.is_empty() {
+                    1
+                } else {
+                    number().unwrap_or(0)
+                };
+                self.pushes
+                    .truncate(self.pushes.len().saturating_sub(usize::from(count)));
+            }
+            (b'>', b'm') => match params {
+                b"4" => self.modify_other_keys = None,
+                [b'4', b';', level @ b'0'..=b'2'] => self.modify_other_keys = Some(*level),
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+
+    fn reset(&self, out: &mut Vec<u8>) {
+        if self.modify_other_keys.is_some() {
+            out.extend_from_slice(b"\x1b[>4m");
+        }
+        for _ in &self.pushes {
+            out.extend_from_slice(b"\x1b[<u");
+        }
+    }
+
+    fn restore(&self, out: &mut Vec<u8>) {
+        // Codex disables modifyOtherKeys before pushing Kitty flags. Claude
+        // Code enables it after the push.
+        if self.modify_other_keys == Some(b'0') {
+            out.extend_from_slice(b"\x1b[>4;0m");
+        }
+        for flags in &self.pushes {
+            out.extend_from_slice(format!("\x1b[>{flags}u").as_bytes());
+        }
+        if let Some(level @ b'1'..=b'2') = self.modify_other_keys {
+            out.extend_from_slice(b"\x1b[>4;");
+            out.extend_from_slice(&[level, b'm']);
+        }
+    }
+}
+
+/// Private modes used to encode input and transfer a terminal to a replacement client.
 #[derive(Debug, Default)]
 pub struct TermModes {
     pub app_cursor: bool,
@@ -152,102 +220,110 @@ pub struct TermModes {
     pub mouse_sgr: bool,
     pub bracketed_paste: bool,
     pub cursor_hidden: bool,
-    pub kitty_keyboard: Option<u8>,
-    /// An unfinished `CSI ? …` / `CSI > …` / `CSI < …` sequence from the end of the previous chunk.
+    alternate_scroll: Option<bool>,
+    color_events: bool,
+    primary: Keyboard,
+    alternate: Keyboard,
     carry: Vec<u8>,
 }
 
 impl TermModes {
-    /// Reset sequence written to the host terminal after SIGKILLing Child A so private
-    /// modes Child A could not tear down (synchronized output, application cursor keys,
-    /// alternate screen, mouse tracking, focus reporting, bracketed paste, Kitty
-    /// keyboard protocol, hidden cursor) never leak into Child B.
-    pub const HOST_RESET: &'static [u8] =
-        b"\x1b[?2026l\x1b[?1l\x1b[?1049l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1004l\x1b[?1006l\x1b[?2004l\x1b[<u\x1b[?25h";
+    /// Leave the banner on the primary screen. Unwind each stack while its
+    /// screen is selected, even if the client left the alternate screen early.
+    // spec[impl session.switch.same-session]
+    #[must_use]
+    pub fn reset_bytes(&self) -> Vec<u8> {
+        let mut out = b"\x1b[?2026l\x1b[?1l".to_vec();
+        if !self.alt_screen && !self.alternate.empty() {
+            out.extend_from_slice(b"\x1b[?1049h");
+        }
+        self.alternate.reset(&mut out);
+        out.extend_from_slice(b"\x1b[?1049l");
+        self.primary.reset(&mut out);
+        if self.alternate_scroll == Some(false) {
+            out.extend_from_slice(b"\x1b[?1007h");
+        }
+        if self.color_events {
+            out.extend_from_slice(b"\x1b[?2031l");
+        }
+        out.extend_from_slice(
+            b"\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1004l\x1b[?1006l\x1b[?2004l\x1b[?25h",
+        );
+        out
+    }
 
-    /// Follows mode changes in a chunk of the child's output; chunk boundaries may fall
-    /// anywhere.
+    /// Keep only a partial control sequence, regardless of the size of a read.
     pub fn feed(&mut self, chunk: &[u8]) {
-        let mut data = std::mem::take(&mut self.carry);
-        data.extend_from_slice(chunk);
-        let mut i = 0;
-        while i < data.len() {
-            if data[i] != 0x1B {
-                i += 1;
+        let mut seq = std::mem::take(&mut self.carry);
+        for &byte in chunk {
+            if byte == 0x1b {
+                seq.clear();
+                seq.push(byte);
                 continue;
             }
-            let rest = &data[i..];
-            if rest.len() < 3
-                && (b"\x1b[?".starts_with(rest)
-                    || b"\x1b[>".starts_with(rest)
-                    || b"\x1b[<".starts_with(rest))
-            {
-                self.carry = rest.to_vec();
-                return;
-            }
-            let prefix = match rest.get(..3) {
-                Some(b"\x1b[?") => b'?',
-                Some(b"\x1b[>") => b'>',
-                Some(b"\x1b[<") => b'<',
-                _ => {
-                    i += 1;
-                    continue;
-                }
-            };
-            let params_len = rest[3..]
-                .iter()
-                .take_while(|b| b.is_ascii_digit() || **b == b';')
-                .count();
-            let Some(&final_byte) = rest.get(3 + params_len) else {
-                // Still arriving. Anything longer than a real mode list is not one.
-                if params_len <= 32 {
-                    self.carry = rest.to_vec();
-                }
-                return;
-            };
-            let params = &rest[3..3 + params_len];
-            match (prefix, final_byte) {
-                (b'?', b'h' | b'l') => {
-                    let on = final_byte == b'h';
-                    for param in params.split(|b| *b == b';') {
-                        match param {
-                            b"1" => self.app_cursor = on,
-                            b"25" => self.cursor_hidden = !on,
-                            b"47" | b"1047" | b"1049" => self.alt_screen = on,
-                            b"1000" => self.mouse_x10 = on,
-                            b"1002" => self.mouse_button = on,
-                            b"1003" => self.mouse_any = on,
-                            b"1004" => self.focus_events = on,
-                            b"1006" => self.mouse_sgr = on,
-                            b"2004" => self.bracketed_paste = on,
-                            _ => {}
+            match seq.as_slice() {
+                [] => {}
+                [0x1b] if byte == b'[' => seq.push(byte),
+                [0x1b, b'['] if matches!(byte, b'?' | b'>' | b'<') => seq.push(byte),
+                [_, _, prefix, params @ ..] => {
+                    if byte.is_ascii_digit() || byte == b';' {
+                        if params.len() < 32 {
+                            seq.push(byte);
+                            continue;
                         }
+                    } else {
+                        self.mode(*prefix, params, byte);
                     }
+                    seq.clear();
                 }
-                (b'>', b'u') => {
-                    let flags = std::str::from_utf8(params)
-                        .ok()
-                        .and_then(|s| s.parse::<u8>().ok())
-                        .unwrap_or(0);
-                    self.kitty_keyboard = (flags != 0).then_some(flags);
-                }
-                (b'<', b'u') => {
-                    self.kitty_keyboard = None;
-                }
-                _ => {}
+                _ => seq.clear(),
             }
-            i += 3 + params_len + 1;
+        }
+        self.carry = seq;
+    }
+
+    fn mode(&mut self, prefix: u8, params: &[u8], end: u8) {
+        if prefix == b'?' && matches!(end, b'h' | b'l') {
+            let on = end == b'h';
+            for param in params.split(|b| *b == b';') {
+                match param {
+                    b"1" => self.app_cursor = on,
+                    b"25" => self.cursor_hidden = !on,
+                    b"47" | b"1047" | b"1049" => self.alt_screen = on,
+                    b"1000" => self.mouse_x10 = on,
+                    b"1002" => self.mouse_button = on,
+                    b"1003" => self.mouse_any = on,
+                    b"1004" => self.focus_events = on,
+                    b"1006" => self.mouse_sgr = on,
+                    b"1007" => self.alternate_scroll = Some(on),
+                    b"2004" => self.bracketed_paste = on,
+                    b"2031" => self.color_events = on,
+                    _ => {}
+                }
+            }
+        } else if self.alt_screen {
+            self.alternate.observe(prefix, params, end);
+        } else {
+            self.primary.observe(prefix, params, end);
         }
     }
 
-    /// Sequences needed to put the host terminal into the exact private/keyboard modes
-    /// this child enabled before it was attached.
+    /// Restore both screens before the first frame, ending on the active one.
     #[must_use]
     pub fn restore_bytes(&self) -> Vec<u8> {
         let mut out = Vec::new();
-        if self.alt_screen {
+        let active = if self.alt_screen {
+            self.primary.restore(&mut out);
             out.extend_from_slice(b"\x1b[?1049h");
-        }
+            &self.alternate
+        } else {
+            if !self.alternate.empty() {
+                out.extend_from_slice(b"\x1b[?1049h");
+                self.alternate.restore(&mut out);
+                out.extend_from_slice(b"\x1b[?1049l");
+            }
+            &self.primary
+        };
         if self.app_cursor {
             out.extend_from_slice(b"\x1b[?1h");
         }
@@ -266,12 +342,20 @@ impl TermModes {
         if self.mouse_sgr {
             out.extend_from_slice(b"\x1b[?1006h");
         }
+        if let Some(scroll) = self.alternate_scroll {
+            out.extend_from_slice(if scroll {
+                b"\x1b[?1007h"
+            } else {
+                b"\x1b[?1007l"
+            });
+        }
         if self.bracketed_paste {
             out.extend_from_slice(b"\x1b[?2004h");
         }
-        if let Some(flags) = self.kitty_keyboard {
-            out.extend_from_slice(format!("\x1b[>{flags}u").as_bytes());
+        if self.color_events {
+            out.extend_from_slice(b"\x1b[?2031h");
         }
+        active.restore(&mut out);
         if self.cursor_hidden {
             out.extend_from_slice(b"\x1b[?25l");
         }
@@ -1676,14 +1760,98 @@ mod tests {
         modes.feed(b"7u");
         assert!(modes.alt_screen && modes.mouse_x10 && modes.mouse_sgr && modes.focus_events);
         assert!(modes.cursor_hidden);
-        assert_eq!(modes.kitty_keyboard, Some(7));
+        assert_eq!(modes.alternate.pushes.back(), Some(&7));
         assert_eq!(
             modes.restore_bytes(),
             b"\x1b[?1049h\x1b[?1000h\x1b[?1004h\x1b[?1006h\x1b[>7u\x1b[?25l"
         );
         modes.feed(b"\x1b[?1049l\x1b[?25h\x1b[<1u");
         assert!(!modes.alt_screen && !modes.cursor_hidden);
-        assert_eq!(modes.kitty_keyboard, None);
+        assert!(modes.primary.empty());
+        assert_eq!(modes.alternate.pushes.back(), Some(&7));
+        assert_eq!(
+            modes.restore_bytes(),
+            b"\x1b[?1049h\x1b[>7u\x1b[?1049l\x1b[?1000h\x1b[?1004h\x1b[?1006h"
+        );
+    }
+
+    // spec[verify session.switch.same-session]
+    #[test]
+    fn modes_handoff_keeps_independent_keyboard_stacks() {
+        let mut modes = TermModes::default();
+        modes.feed(b"\x1b[>7u\x1b[?1049h\x1b[>5u\x1b[<u\x1b[?1049l");
+        assert_eq!(modes.restore_bytes(), b"\x1b[>7u");
+        modes.feed(b"\x1b[>0u\x1b[>3u\x1b[<2u");
+        assert_eq!(modes.restore_bytes(), b"\x1b[>7u");
+        modes.feed(b"\x1b[<u");
+        assert!(modes.restore_bytes().is_empty());
+    }
+
+    // spec[verify session.switch.same-session]
+    #[test]
+    fn modes_handoff_replays_both_screens_of_recorded_clients() {
+        for (raw, keyboard, private, undo) in [
+            (
+                &include_bytes!("../../vapor-vt/tests/fixtures/codex-command-approval-120x40.raw")
+                    [..],
+                "\x1b[>4;0m\x1b[>7u",
+                "\x1b[?1007l",
+                "\x1b[?1007h",
+            ),
+            (
+                &include_bytes!(
+                    "../../vapor-vt/tests/fixtures/claude-read-file-approval-120x40.raw"
+                )[..],
+                "\x1b[>5u\x1b[>4;2m",
+                "\x1b[?2031h",
+                "\x1b[?2031l",
+            ),
+        ] {
+            for size in [1, 23, raw.len()] {
+                let mut modes = TermModes::default();
+                for chunk in raw.chunks(size) {
+                    modes.feed(chunk);
+                }
+                let restore = String::from_utf8(modes.restore_bytes()).unwrap();
+                let (primary, alternate) = restore.split_once("\x1b[?1049h").unwrap();
+                for screen in [primary, alternate] {
+                    assert_eq!(screen.matches(keyboard).count(), 1, "{restore:?}");
+                }
+                assert!(restore.contains(private));
+                assert!(!restore.contains("\x1b[<"));
+                let reset = String::from_utf8(modes.reset_bytes()).unwrap();
+                let (alternate, primary) = reset.split_once("\x1b[?1049l").unwrap();
+                for screen in [alternate, primary] {
+                    assert_eq!(screen.matches("\x1b[<u").count(), 1, "{reset:?}");
+                    assert!(screen.contains("\x1b[>4m"));
+                }
+                assert!(reset.contains(undo));
+            }
+        }
+    }
+
+    #[test]
+    fn modes_handoff_bounds_oversized_and_unbalanced_input() {
+        let mut modes = TermModes::default();
+        modes.feed(b"\x1b[<u\x1b[>256u\x1b[>4;7m\x1b[>1;2u\x1b[>");
+        modes.feed(&[b'0'; 4096]);
+        modes.feed(b"u");
+        assert!(modes.restore_bytes().is_empty());
+        assert!(
+            !String::from_utf8(modes.reset_bytes())
+                .unwrap()
+                .contains("\x1b[<")
+        );
+        for _ in 0..100 {
+            modes.feed(b"\x1b[>5u");
+        }
+        modes.feed(b"\x1b[>7u\x1b[>4;2m\x1b[>4m");
+        assert_eq!(
+            modes.restore_bytes(),
+            format!("{}\x1b[>7u", "\x1b[>5u".repeat(15)).as_bytes()
+        );
+        modes.feed(b"\x1b[<99u");
+        assert!(modes.restore_bytes().is_empty());
     }
 
     /// One representative of each class the typing rules refuse, as a code point.

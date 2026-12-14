@@ -590,6 +590,9 @@ fn policy_or_quota_managed_blocks_do_not_promote_duplicate_native_alias() {
 
         let mut blocked = seat('1', 'a', false);
         blocked.reason = reason.into();
+        if reason == "other_machine" {
+            blocked.identity = None;
+        }
         let mut next = LocalAccountInventory::default();
         next.add_managed(blocked);
         next.add_native(native.clone(), Some("a".repeat(64)), false);
@@ -649,5 +652,62 @@ fn repeated_managed_blocks_preserve_the_hold_and_record_each_policy_once() {
                 .accounts()
                 .all(|a| a.readiness != AccountReadiness::Ready)
         );
+    }
+}
+
+#[test]
+fn keyless_managed_restrictions_require_a_distinct_native_login() {
+    let native = local();
+    let mut seed = PoolLedger::new();
+    let mut managed = LocalAccountInventory::default();
+    managed.add_managed(seat('1', 'a', true));
+    managed.apply(&mut seed);
+    seed.upsert_account(native.clone());
+    let scan = |ledger: &mut PoolLedger, reason: &str, key: char, email: &str| {
+        let mut inv = LocalAccountInventory::default();
+        let mut managed = seat('1', 'a', reason == "ready");
+        managed.reason = reason.into();
+        if !matches!(reason, "ready" | "needs_reconciliation") {
+            managed.identity = None;
+        }
+        inv.add_managed(managed);
+        inv.add_native_with_login(
+            native.clone(),
+            Some(key.to_string().repeat(64)),
+            false,
+            Some(email.into()),
+        );
+        inv.reconcile(
+            ledger,
+            vapor_providers::onboarding::Reconcile::Enrolled,
+            |_| true,
+        );
+        ledger.get_account(&native.id).unwrap().readiness == AccountReadiness::Ready
+    };
+    let same = "1@example.test";
+    assert!(!scan(&mut seed, "ready", 'a', same));
+    let mut fallback = seed.clone();
+    assert!(scan(&mut fallback, "needs_reconciliation", 'a', same));
+    for reason in ["other_machine", "busy", "reserve_held", "quota_limited"] {
+        for initial in [&seed, &fallback] {
+            let mut ledger = initial.clone();
+            for _ in 0..2 {
+                assert!(
+                    !scan(&mut ledger, reason, 'a', same),
+                    "a native alias bypassed {reason}"
+                );
+            }
+            let profile = ledger.accounts().find(|row| row.id != native.id).unwrap();
+            assert!(
+                vapor_providers::onboarding::managed_blocks_alias(&profile.readiness),
+                "lost {reason} during import: {:?}",
+                profile.readiness
+            );
+            let mut unknown = ledger.clone();
+            assert!(!scan(&mut unknown, "unavailable", 'a', same));
+            let mut recovered = ledger.clone();
+            assert!(scan(&mut recovered, "needs_reconciliation", 'a', same));
+            assert!(scan(&mut ledger, reason, 'b', "other@example.test"));
+        }
     }
 }

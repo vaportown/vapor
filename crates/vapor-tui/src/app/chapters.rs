@@ -73,13 +73,13 @@ impl History {
         value: serde_json::Value,
         query: &ChapterQuery,
         source: &SessionSource,
-        prior: Option<&Self>,
+        confirmed_trail: Option<&str>,
     ) -> Option<Self> {
         let history: Self = serde_json::from_value(value).ok()?;
         let provider = source.provider.as_str();
         let trail = &history.trail_session_id;
-        if let Some(previous) = prior {
-            if previous.trail_session_id != *trail {
+        if let Some(previous) = confirmed_trail {
+            if previous != trail {
                 return None;
             }
         } else if let Some(native) = &source.native {
@@ -180,6 +180,9 @@ pub(crate) struct Reader {
     selected: SessionSource,
     pending: Option<Arc<ChapterQuery>>,
     confirmed: Option<Arc<ChapterQuery>>,
+    // A failed expansion discards the page. Keep the Mission's first verified
+    // Trail ID until the reader closes so a retry cannot switch conversations.
+    confirmed_trail: Option<String>,
     saw_batch: bool,
     history: Option<History>,
     index: usize,
@@ -224,6 +227,7 @@ impl TuiState {
             selected,
             pending: None,
             confirmed: None,
+            confirmed_trail: None,
             saw_batch: false,
             history: None,
             index: 0,
@@ -320,8 +324,14 @@ impl TuiState {
             return false;
         }
         open.confirmed = open.pending.take();
-        open.history = reply
-            .and_then(|body| History::read(body, request, &open.selected, open.history.as_ref()));
+        open.history = reply.and_then(|body| {
+            History::read(
+                body,
+                request,
+                &open.selected,
+                open.confirmed_trail.as_deref(),
+            )
+        });
         open.index = 0;
         if let Some(history) = &open.history {
             if open.saw_batch
@@ -333,6 +343,8 @@ impl TuiState {
                 self.close_chapters();
                 return false;
             }
+            open.confirmed_trail
+                .get_or_insert_with(|| history.trail_session_id.clone());
             open.index = history
                 .chapters
                 .iter()
@@ -390,7 +402,12 @@ impl Reader {
         let Some(old) = self.history.as_ref() else {
             return false;
         };
-        let Some(mut next) = History::read(value, query, &self.selected, Some(old)) else {
+        let Some(mut next) = History::read(
+            value,
+            query,
+            &self.selected,
+            self.confirmed_trail.as_deref(),
+        ) else {
             return false;
         };
         if let Some(n) = next.chapters.iter().position(|c| c.turns.is_some())

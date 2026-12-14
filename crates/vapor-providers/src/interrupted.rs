@@ -211,14 +211,43 @@ fn claude_transient(row: &Value) -> bool {
     }
 }
 
+fn claude_synthetic_usage_limit_notice(words: &str) -> bool {
+    let trimmed = words.trim().trim_start_matches('⚠').trim_start();
+    if trimmed.starts_with("Usage limit reached") {
+        return true;
+    }
+    let hit = trimmed
+        .strip_prefix("You've hit your ")
+        .or_else(|| trimmed.strip_prefix("You\u{2019}ve hit your "));
+    hit.is_some_and(|rest| {
+        rest.contains("limit")
+            && (rest.contains("resets")
+                || rest.contains("/upgrade")
+                || rest.contains("/usage-credits")
+                || rest.contains("/extra-usage"))
+    })
+}
+
 /// Whether Claude's record of a failed request says the account is out of usage: the limit's
-/// own kind, its quota figures, or its reset time.
+/// own kind, its quota figures, its reset time, or an inline `<synthetic>` usage-limit notice.
 fn claude_usage_limit(row: &Value) -> bool {
-    claude_failed(row)
+    if claude_failed(row)
         && row["error"] == "rate_limit"
         && (row["apiError"] == "usage_limit_reached"
             || !row["quotaLimits"].is_null()
             || claude_limit_words(row))
+    {
+        return true;
+    }
+    if row["type"] != "assistant" || !row["apiErrorCode"].is_null() {
+        return false;
+    }
+    let synthetic_or_api_error =
+        row["message"]["model"] == "<synthetic>" || row["isApiErrorMessage"] == true;
+    let compatible_error = matches!(row["error"].as_str(), None | Some("rate_limit" | "unknown"));
+    synthetic_or_api_error
+        && compatible_error
+        && claude_error_words(row).any(claude_synthetic_usage_limit_notice)
 }
 
 fn claude_summary(row: &Value, kind: FailureKind) -> String {
@@ -279,7 +308,7 @@ pub fn claude_turn_failure(transcript_tail: &str) -> Option<TurnFailure> {
             continue;
         }
         match row["type"].as_str() {
-            Some("assistant") if claude_failed(&row) => {
+            Some("assistant") if claude_failed(&row) || claude_usage_limit(&row) => {
                 let kind = if claude_transient(&row) {
                     FailureKind::Transient
                 } else if claude_usage_limit(&row) {
@@ -725,3 +754,63 @@ impl ContinuationPolicy {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod synthetic_limit_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn claude_turn_failure_recognizes_synthetic_inline_usage_limits_without_false_positives() {
+        let synthetic_weekly = json!({
+            "type": "assistant",
+            "timestamp": "2026-12-14T15:00:00.000Z",
+            "message": {
+                "model": "<synthetic>",
+                "role": "assistant",
+                "content": [{
+                    "type": "text",
+                    "text": "You've hit your weekly limit \u{b7} resets Dec 18 at 3pm (America/New_York)"
+                }]
+            }
+        });
+        let failure = claude_turn_failure(&format!("{synthetic_weekly}\n"))
+            .expect("synthetic weekly limit should classify as UsageLimit");
+        assert_eq!(failure.kind, FailureKind::UsageLimit);
+        assert_eq!(failure.summary, "Claude usage limit reached");
+
+        let api_error_without_rate_limit_tag = json!({
+            "type": "assistant",
+            "isApiErrorMessage": true,
+            "error": "unknown",
+            "timestamp": "2026-12-14T15:01:00.000Z",
+            "message": {
+                "model": "<synthetic>",
+                "role": "assistant",
+                "content": [{
+                    "type": "text",
+                    "text": "You\u{2019}ve hit your limit \u{b7} /upgrade or /usage-credits to continue"
+                }]
+            }
+        });
+        assert_eq!(
+            claude_turn_failure(&format!("{api_error_without_rate_limit_tag}\n")).map(|f| f.kind),
+            Some(FailureKind::UsageLimit)
+        );
+
+        // Normal model output quoting the exact text is conversation, never a limit.
+        let normal_reply = json!({
+            "type": "assistant",
+            "timestamp": "2026-12-14T15:02:00.000Z",
+            "message": {
+                "model": "claude-opus-4-6",
+                "role": "assistant",
+                "content": [{
+                    "type": "text",
+                    "text": "You've hit your weekly limit \u{b7} resets Dec 18 at 3pm (America/New_York)"
+                }]
+            }
+        });
+        assert_eq!(claude_turn_failure(&format!("{normal_reply}\n")), None);
+    }
+}

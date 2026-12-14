@@ -629,6 +629,7 @@ async fn unix_socket_serves_health_endpoint() {
 
 #[cfg(unix)]
 #[tokio::test]
+#[ignore = "after the timed run: runs plugin processes (see long_run)"]
 async fn plugins_list_and_test_endpoints() {
     #[cfg(target_os = "macos")]
     let _slot = NATIVE_FIXTURES.acquire().await.unwrap();
@@ -687,6 +688,7 @@ async fn plugins_list_and_test_endpoints() {
 
 #[cfg(unix)]
 #[tokio::test]
+#[ignore = "after the timed run: runs plugin processes (see long_run)"]
 async fn emit_event_broadcasts_over_ws_and_triggers_observer_plugin() {
     #[cfg(target_os = "macos")]
     let _slot = NATIVE_FIXTURES.acquire().await.unwrap();
@@ -882,6 +884,7 @@ esac
 
 #[cfg(unix)]
 #[test]
+#[ignore = "after the timed run: re-runs this binary as a child (see long_run)"]
 fn account_fixture_rejects_an_external_home_before_writing() {
     use std::os::unix::fs::PermissionsExt;
     let temp_root = std::env::temp_dir().canonicalize().unwrap();
@@ -900,6 +903,7 @@ fn account_fixture_rejects_an_external_home_before_writing() {
         .args([
             "--exact",
             "import_accounts_is_insert_only_and_preserves_existing_state",
+            "--include-ignored",
         ])
         .env_clear()
         .env("PATH", home.path())
@@ -995,6 +999,7 @@ printf '{"status":"submitted","reason":"clicked claim","claim_url":"https://clau
 }
 
 #[tokio::test]
+#[ignore = "after the timed run: re-runs this binary as a child (see long_run)"]
 async fn import_accounts_is_insert_only_and_preserves_existing_state() {
     #[cfg(target_os = "macos")]
     let _slot = NATIVE_FIXTURES.acquire().await.unwrap();
@@ -3198,6 +3203,7 @@ set_provider = "codex"
 
 #[cfg(unix)]
 #[tokio::test]
+#[ignore = "after the timed run: runs plugin processes (see long_run)"]
 async fn route_dispatch_hook_plugin_overrides_routing_and_is_reported_by_routing_endpoint() {
     #[cfg(target_os = "macos")]
     let _slot = NATIVE_FIXTURES.acquire().await.unwrap();
@@ -3331,6 +3337,7 @@ timeout_secs = 5
 
 #[cfg(unix)]
 #[tokio::test]
+#[ignore = "after the timed run: runs plugin processes (see long_run)"]
 async fn failing_route_dispatch_plugin_fails_open_to_default_plan() {
     #[cfg(target_os = "macos")]
     let _slot = NATIVE_FIXTURES.acquire().await.unwrap();

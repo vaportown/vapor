@@ -451,13 +451,9 @@ fn all_usage_windows(usage: &UsageSnapshot) -> impl Iterator<Item = &QuotaWindow
     )
 }
 
-const LIMIT_SEEN_FALLBACK_SECS: u64 = 3_600;
-
-/// Returns true when a session-recorded limit (`LIMIT_SEEN`) belongs to a different
-/// quota window than the fresh open windows reported by Codex, such as after switching
-/// the login in `~/.codex`. Same-window limits (including 60s reset jitter), 1-hour
-/// fallback limits when no meter was full, per-model group limits, and operator holds
-/// are never cleared here.
+/// A session can limit the entire account without identifying the meter.
+/// Release it early only after seeing the capped meter's replacement. A
+/// different meter can roll over while the original limit is in force.
 fn stale_codex_session_limit(
     readiness: &vapor_proto::AccountReadiness,
     previous_usage: Option<&UsageSnapshot>,
@@ -472,43 +468,52 @@ fn stale_codex_session_limit(
     else {
         return false;
     };
-    if reason != vapor_core::ranking::LIMIT_SEEN {
+    if reason != vapor_core::ranking::LIMIT_SEEN || *limit_until <= now_secs {
         return false;
     }
-    let from_full_window = *limit_until > now_secs.saturating_add(LIMIT_SEEN_FALLBACK_SECS)
-        || previous_usage.is_some_and(|prev| {
-            all_usage_windows(prev).any(|w| {
-                w.used >= BasisPoints::FULL
-                    && w.resets_at_secs
-                        .is_some_and(|at| at.abs_diff(*limit_until) <= RESET_JITTER_SECS)
-            })
-        });
-    if !from_full_window {
+    let Some(previous) = previous_usage else {
+        return false;
+    };
+    if !all_usage_windows(fresh_usage).all(|w| {
+        w.used < BasisPoints::FULL
+            && w.resets_at_secs
+                .is_some_and(|at| at > now_secs && at.abs_diff(*limit_until) > RESET_JITTER_SECS)
+    }) {
         return false;
     }
-    // A missing window can leave the other meter unchanged. Look for a new
-    // reset on an ordinary Codex meter before lifting the session limit.
-    let moved = fresh_usage
-        .five_hour
+
+    // An ordinary meter cannot lift a separate model limit.
+    let capped = |w: &QuotaWindow| {
+        w.used >= BasisPoints::FULL && w.resets_at_secs.is_none_or(|at| at > now_secs)
+    };
+    if previous
+        .groups
         .iter()
-        .chain(&fresh_usage.weekly)
-        .filter_map(|w| w.resets_at_secs)
-        .any(|at| {
-            previous_usage
-                .into_iter()
-                .flat_map(all_usage_windows)
-                .all(|old| {
-                    old.resets_at_secs
-                        .is_none_or(|before| at.abs_diff(before) > RESET_JITTER_SECS)
-                })
-        });
-    moved
-        && all_usage_windows(fresh_usage).all(|w| {
-            w.used < BasisPoints::FULL
-                && w.resets_at_secs.is_some_and(|at| {
-                    at > now_secs && at.abs_diff(*limit_until) > RESET_JITTER_SECS
-                })
-        })
+        .any(|g| g.five_hour.iter().chain(&g.weekly).any(capped))
+    {
+        return false;
+    }
+    let mut matched = false;
+    for (old, new) in [
+        (&previous.five_hour, &fresh_usage.five_hour),
+        (&previous.weekly, &fresh_usage.weekly),
+    ] {
+        if let Some(old) = old.as_ref().filter(|old| capped(old)) {
+            let Some(before) = old.resets_at_secs else {
+                return false;
+            };
+            let Some(after) = new else { return false };
+            if after.window_secs != old.window_secs
+                || after
+                    .resets_at_secs
+                    .is_none_or(|at| at.abs_diff(before) <= RESET_JITTER_SECS)
+            {
+                return false;
+            }
+            matched |= before.abs_diff(*limit_until) <= RESET_JITTER_SECS;
+        }
+    }
+    matched
 }
 
 async fn probe_claude_usage_native(
@@ -2090,9 +2095,19 @@ printf '{"type":"result","subtype":"success","num_turns":0,"total_cost_usd":0,"r
             groups: Vec::new(),
             earned_reset_available: false,
         };
-        assert!(stale_codex_session_limit(
+        let mut capped_week = open_other.clone();
+        let weekly = capped_week.weekly.as_mut().unwrap();
+        weekly.used = BasisPoints::FULL;
+        weekly.resets_at_secs = Some(1_797_656_435);
+        assert!(!stale_codex_session_limit(
             &limit_seen,
             None,
+            &open_other,
+            now
+        ));
+        assert!(stale_codex_session_limit(
+            &limit_seen,
+            Some(&capped_week),
             &open_other,
             now
         ));
@@ -2108,7 +2123,7 @@ printf '{"type":"result","subtype":"success","num_turns":0,"total_cost_usd":0,"r
         };
         assert!(!stale_codex_session_limit(
             &limit_seen,
-            None,
+            Some(&capped_week),
             &same_window,
             now
         ));
@@ -2122,7 +2137,7 @@ printf '{"type":"result","subtype":"success","num_turns":0,"total_cost_usd":0,"r
         };
         assert!(!stale_codex_session_limit(
             &limit_seen,
-            None,
+            Some(&capped_week),
             &jittered_window,
             now
         ));
@@ -2135,7 +2150,12 @@ printf '{"type":"result","subtype":"success","num_turns":0,"total_cost_usd":0,"r
                 resets_at_secs: reset,
                 window_secs: FIVE_HOUR_WINDOW_SECS,
             });
-            assert!(!stale_codex_session_limit(&limit_seen, None, &partial, now));
+            assert!(!stale_codex_session_limit(
+                &limit_seen,
+                Some(&capped_week),
+                &partial,
+                now
+            ));
         }
 
         // A session limit can end before the next reset an open meter names.
@@ -2174,10 +2194,22 @@ printf '{"type":"result","subtype":"success","num_turns":0,"total_cost_usd":0,"r
             resets_at_secs: Some(now + 1_800),
             reason: vapor_core::ranking::LIMIT_SEEN.into(),
         };
-        assert!(stale_codex_session_limit(
+        // A weekly reading alone cannot replace a missing five-hour meter.
+        assert!(!stale_codex_session_limit(
             &short_limit,
             Some(&short_full_prev),
             &open_other,
+            now
+        ));
+        let mut renewed = short_full_prev.clone();
+        renewed.observed_at_secs = now;
+        let primary = renewed.five_hour.as_mut().unwrap();
+        primary.used = BasisPoints(2_000);
+        primary.resets_at_secs = Some(now + 12_000);
+        assert!(stale_codex_session_limit(
+            &short_limit,
+            Some(&short_full_prev),
+            &renewed,
             now
         ));
 
@@ -2213,8 +2245,37 @@ printf '{"type":"result","subtype":"success","num_turns":0,"total_cost_usd":0,"r
         };
         assert!(!stale_codex_session_limit(
             &limit_seen,
-            None,
+            Some(&capped_week),
             &full_group,
+            now
+        ));
+
+        // The weekly meter can renew while a different meter remains capped.
+        let mut rolling = open_other.clone();
+        rolling.weekly.as_mut().unwrap().resets_at_secs = Some(now + 10);
+        let mut after = rolling.clone();
+        after.observed_at_secs = now + 11;
+        after.weekly.as_mut().unwrap().resets_at_secs = Some(now + 604_810);
+        let mut capped_primary = rolling.clone();
+        capped_primary.five_hour.clone_from(&both.five_hour);
+        let mut capped_group = rolling.clone();
+        capped_group.groups.clone_from(&full_group.groups);
+        for prior in [&capped_primary, &capped_group, &rolling] {
+            assert!(!stale_codex_session_limit(
+                &limit_seen,
+                Some(prior),
+                &after,
+                now + 11
+            ));
+        }
+
+        // A model cap survives even if the ordinary meter also changed.
+        let mut both_capped = capped_week.clone();
+        both_capped.groups.clone_from(&full_group.groups);
+        assert!(!stale_codex_session_limit(
+            &limit_seen,
+            Some(&both_capped),
+            &open_other,
             now
         ));
 
@@ -2228,7 +2289,7 @@ printf '{"type":"result","subtype":"success","num_turns":0,"total_cost_usd":0,"r
         };
         assert!(!stale_codex_session_limit(
             &limit_seen,
-            None,
+            Some(&capped_week),
             &full_other,
             now
         ));
@@ -2239,14 +2300,14 @@ printf '{"type":"result","subtype":"success","num_turns":0,"total_cost_usd":0,"r
         };
         assert!(!stale_codex_session_limit(
             &operator_hold,
-            None,
+            Some(&capped_week),
             &open_other,
             now
         ));
     }
 
     #[tokio::test]
-    async fn native_codex_probe_clears_stale_session_limit_from_previous_login() {
+    async fn native_codex_probe_recognizes_a_replaced_weekly_meter() {
         let home = unique_temp_dir("codex-stale-limit");
         let codex_dir = home.join(".codex");
         fs::create_dir_all(&codex_dir).unwrap();
@@ -2279,6 +2340,17 @@ done
             resets_at_secs: Some(1_899_999_999),
             reason: vapor_core::ranking::LIMIT_SEEN.into(),
         };
+        account.usage = Some(UsageSnapshot {
+            observed_at_secs: 1_797_264_777,
+            five_hour: None,
+            weekly: Some(QuotaWindow {
+                used: BasisPoints::FULL,
+                resets_at_secs: Some(1_899_999_999),
+                window_secs: 604_800,
+            }),
+            groups: Vec::new(),
+            earned_reset_available: false,
+        });
         state.upsert_account(account.clone()).await.unwrap();
         assert!(matches!(
             state.account(&account.id).await.unwrap().readiness,

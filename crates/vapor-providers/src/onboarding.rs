@@ -181,6 +181,7 @@ pub fn discover_local_inventory(
 use crate::managed_codex::valid_key as digest;
 
 const DUPLICATE_SEAT: &str = "Duplicate provider seat";
+const UNVERIFIED_SEAT: &str = "Local seat identity unavailable";
 
 pub fn duplicate_readiness(state: &AccountReadiness) -> bool {
     matches!(state, AccountReadiness::Limited { reason, .. } if reason == DUPLICATE_SEAT)
@@ -381,12 +382,22 @@ impl LocalAccountInventory {
         // have been accounted for. A timed-out or undiscovered canonical login is unknown.
         let mut checked = std::collections::BTreeSet::new();
         let mut uncertain = BTreeMap::new();
+        let mut restricted_logins = std::collections::BTreeSet::new();
         for c in &self.candidates {
+            // A denied or busy profile can return a configured login without a seat key.
+            // Keep a native fallback with that login out of rotation until we can compare.
+            if c.source == ImportSource::Managed
+                && c.identity.is_none()
+                && managed_blocks_alias(&c.record.readiness)
+                && let Some(login) = &c.login
+            {
+                restricted_logins.insert(login.clone());
+            }
             if c.record.provider == ProviderKind::Codex
                 && let Some(id) = existing(ledger, &c.record)
             {
                 checked.insert(id.clone());
-                if c.identity.is_none() && c.reason.as_deref() != Some("other_machine") {
+                if c.identity.is_none() {
                     uncertain.insert(id, c.login.clone());
                 }
             }
@@ -552,16 +563,17 @@ impl LocalAccountInventory {
             }
             if provider == ProviderKind::Codex
                 && source != ImportSource::Managed
-                && identity.is_none()
                 && record.readiness == AccountReadiness::Ready
                 && let Some(email) = &login
-                && (declared_logins
-                    .iter()
-                    .any(|other| other.as_ref().is_none_or(|e| e == email))
-                    || !available_unkeyed.insert(email.clone()))
+                && (restricted_logins.contains(email)
+                    || (identity.is_none()
+                        && (declared_logins
+                            .iter()
+                            .any(|other| other.as_ref().is_none_or(|e| e == email))
+                            || !available_unkeyed.insert(email.clone()))))
             {
                 record.readiness = AccountReadiness::Limited {
-                    reason: "Local seat identity unavailable".into(),
+                    reason: UNVERIFIED_SEAT.into(),
                     resets_at_secs: None,
                 };
                 reason = Some("identity_unverified".into());
@@ -650,30 +662,31 @@ impl LocalAccountInventory {
                         && record.provider == ProviderKind::Codex
                     {
                         let readiness = provider_readiness(prior);
-                        // A formerly duplicated seat may return to routing only after a
-                        // new positive seat comparison. A failed native lookup is insufficient.
-                        let recovered = complete_comparison
-                            && identity.is_some()
-                            && duplicate_readiness(&readiness);
+                        // A missing or inconclusive comparison cannot clear a prior block.
+                        let needs_identity = duplicate_readiness(&readiness)
+                            || matches!(readiness.as_ref(), AccountReadiness::Limited { reason, .. } if reason == UNVERIFIED_SEAT);
+                        let recovered = needs_identity && complete_comparison && identity.is_some();
                         let uncertain_promotion = source == ImportSource::Managed
                             && record.readiness == AccountReadiness::Ready
                             && *readiness != AccountReadiness::Ready
                             && (!complete_comparison || identity.is_none());
                         if reason.is_none()
-                            && (uncertain_promotion
-                                || (duplicate_readiness(&readiness) && !recovered))
+                            && (uncertain_promotion || (needs_identity && !recovered))
                         {
                             reason = Some("unavailable".into());
                         }
                         let refresh_managed = source == ImportSource::Managed
                             && prior.config_dir.is_none()
                             && !uncertain_promotion
-                            && (recovered || managed_readiness_owned(&readiness));
+                            && (recovered
+                                || managed_readiness_owned(&readiness)
+                                || (duplicate_readiness(&readiness)
+                                    && managed_blocks_alias(&record.readiness)));
                         let refresh_native = source != ImportSource::Managed
                             && prior.config_dir == record.config_dir
                             && (recovered
                                 || *readiness == AccountReadiness::Ready
-                                || matches!(readiness.as_ref(), AccountReadiness::Limited{reason,..} if reason=="Local login unavailable" || reason=="Local seat identity unavailable"));
+                                || matches!(readiness.as_ref(), AccountReadiness::Limited { reason, .. } if reason == "Local login unavailable"));
                         if (refresh_managed || refresh_native)
                             && *readiness != record.readiness
                             && let Some(updated) =

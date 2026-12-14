@@ -388,15 +388,20 @@ impl SearchIndex {
             admissible(&chapter.title, 96)
                 && chapter.title.split_whitespace().count() <= 12
                 && admissible(&chapter.summary, 2048)
-                && s.project
-                    .as_ref()
-                    .is_none_or(|name| !chapter.title.trim().eq_ignore_ascii_case(name))
+        };
+        let distinct = |title: &str, project: &str, turn: &str| {
+            !title.trim().eq_ignore_ascii_case(project)
+                && title.trim().to_lowercase() != turn.trim().to_lowercase()
         };
         // The published Trail chapter reader accepts these scalar limits.
         if (s.turn == 1 && digest.finalized.is_some())
             || !admissible(&digest.short_turn, 512)
             || !valid_pair(&digest.chapter)
-            || digest.chapter.title.trim().to_lowercase() == digest.short_turn.trim().to_lowercase()
+            || !distinct(
+                &digest.chapter.title,
+                s.project.as_deref().unwrap_or(""),
+                &digest.short_turn,
+            )
             || !digest.finalized.as_ref().is_none_or(valid_pair)
         {
             return Err(invalid("Invalid chapter digest"));
@@ -423,13 +428,22 @@ impl SearchIndex {
             }
             let first = match (previous, digest.finalized) {
                 (Some(prev), Some(finalized)) => {
+                    // Compare both names with their own chapter's last turn, even
+                    // when the new turn moved to a different project.
+                    let exchange = prev.get_string(0);
+                    let project = prev.get_string(9);
+                    let turn = read_text(conn, host, &s.session_id, &exchange, Kind::TurnSummary)?
+                        .ok_or("Missing previous turn summary")?;
+                    if !distinct(&finalized.title, &project, &turn) {
+                        return Err("Invalid final chapter title".into());
+                    }
                     let update = Change::Upsert {
-                        exchange_id: prev.get_string(0),
+                        exchange_id: exchange,
                         started_at_secs: prev.get_u64(8),
                         text: finalized.summary,
                         kind: Kind::ChapterSummary,
                     };
-                    apply_change(conn, host, &s.session_id, &prev.get_string(9), update, &finalized.title, true)?;
+                    apply_change(conn, host, &s.session_id, &project, update, &finalized.title, true)?;
                     s.turn
                 }
                 (Some(prev), None) => {
@@ -674,6 +688,41 @@ mod tests {
             },
         )
         .unwrap()
+    }
+
+    // spec[verify session.title.not-redundant] spec[verify summary.chapter.boundary-commit]
+    #[test]
+    fn a_final_title_belongs_to_the_chapter_it_closes() {
+        let db = SearchIndex::open_in_memory().unwrap();
+        publish(
+            &db,
+            &source(1),
+            true,
+            "Repaired the guide",
+            "Restored the missing preset.",
+        );
+        let mut next = source(2);
+        next.project = Some("launch".into());
+        let (generation, previous, _, _) = ready(&db, &next);
+        let commit = |title: &str| {
+            let mut digest = text("Drafted the announcement", "Prepared the release copy.");
+            digest.finalized = Some(ChapterText {
+                title: title.into(),
+                summary: "The guide works with the restored preset.".into(),
+            });
+            db.commit_digest(HOST, &next, generation, previous, digest)
+        };
+        for repeated in [" repaired the Guide ", "EXAMPLE"] {
+            assert!(commit(repeated).is_err(), "accepted {repeated:?}");
+            let turns = db.digest_lane(HOST, SESSION).unwrap().unwrap();
+            assert_eq!(turns.len(), 1);
+            assert_eq!(turns[0].chapter_title.as_deref(), Some("Observatory notes"));
+        }
+        assert!(matches!(commit("Launch"), Ok(DigestCommit::Applied { .. })));
+        let turns = db.digest_lane(HOST, SESSION).unwrap().unwrap();
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[0].chapter_title.as_deref(), Some("Launch"));
+        assert_eq!(turns[1].chapter_title.as_deref(), Some("Observatory notes"));
     }
 
     // spec[verify summary.chapter.title-pair] spec[verify summary.chapter.boundary-commit]

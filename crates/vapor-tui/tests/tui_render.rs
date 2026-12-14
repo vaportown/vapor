@@ -666,3 +666,6 @@ fn trail_runway_tracks_selected_account_meter_evidence() {
         "weekly meter resets before projected exhaustion"
     );
 }
+
+#[path = "documents/new_mission.rs"]
+mod new_mission;

@@ -174,8 +174,21 @@ pub fn parse_agy_usage_json(json: &str, now_secs: u64) -> Result<UsageSnapshot, 
     }
 
     let groups: Vec<QuotaGroup> = groups_by_name.into_values().collect();
-    let five_hour = most_constrained_window(groups.iter().filter_map(|g| g.five_hour.as_ref()));
-    let weekly = most_constrained_window(groups.iter().filter_map(|g| g.weekly.as_ref()));
+    let is_gemini_group = |g: &QuotaGroup| {
+        let lower = g.name.trim().to_ascii_lowercase();
+        lower == "gemini"
+            || lower.starts_with("gemini ")
+            || lower.starts_with("gemini-")
+            || lower.starts_with("gemini_")
+    };
+    let source_groups: Vec<&QuotaGroup> = if groups.iter().any(is_gemini_group) {
+        groups.iter().filter(|g| is_gemini_group(g)).collect()
+    } else {
+        groups.iter().collect()
+    };
+    let five_hour =
+        most_constrained_window(source_groups.iter().filter_map(|g| g.five_hour.as_ref()));
+    let weekly = most_constrained_window(source_groups.iter().filter_map(|g| g.weekly.as_ref()));
 
     Ok(UsageSnapshot {
         observed_at_secs: now_secs,
@@ -1327,9 +1340,9 @@ mod tests {
             Some(1_796_600_000)
         );
 
-        // Top-level windows reflect the most constrained group.
-        assert_eq!(snap.five_hour.as_ref().unwrap().used, BasisPoints(9_000));
-        assert_eq!(snap.weekly.as_ref().unwrap().used, BasisPoints(7_500));
+        // Top-level windows reflect the Gemini group when present.
+        assert_eq!(snap.five_hour.as_ref().unwrap().used, BasisPoints(2_500));
+        assert_eq!(snap.weekly.as_ref().unwrap().used, BasisPoints(4_000));
     }
 
     #[test]
@@ -1418,9 +1431,9 @@ mod tests {
         );
         assert_eq!(claude_gpt.weekly.as_ref().unwrap().used, BasisPoints(5_000));
 
-        // Most constrained group wins top-level five_hour and weekly windows.
-        assert_eq!(snap.five_hour.as_ref().unwrap().used, BasisPoints(6_000));
-        assert_eq!(snap.weekly.as_ref().unwrap().used, BasisPoints(5_000));
+        // Gemini group drives top-level five_hour and weekly windows when present.
+        assert_eq!(snap.five_hour.as_ref().unwrap().used, BasisPoints(1_500));
+        assert_eq!(snap.weekly.as_ref().unwrap().used, BasisPoints(3_040));
 
         // Direct `data` wrapper with nested buckets is also supported.
         let direct_data = r#"{
@@ -1845,5 +1858,51 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn top_level_windows_prefer_gemini_group_over_exhausted_third_party_group() {
+        let json = r#"{
+            "buckets": [
+                {
+                    "id": "gemini-5h",
+                    "remaining_fraction": 0.80,
+                    "reset_time": 1796418000
+                },
+                {
+                    "id": "gemini-weekly",
+                    "remaining_fraction": 0.70,
+                    "reset_time": 1797000000
+                },
+                {
+                    "id": "3p-5h",
+                    "remaining_fraction": 0.0,
+                    "reset_time": 1796418000
+                },
+                {
+                    "id": "3p-weekly",
+                    "remaining_fraction": 0.0,
+                    "reset_time": 1797000000
+                }
+            ]
+        }"#;
+        let snap = parse_agy_usage_json(json, 1_796_400_000).expect("valid agy usage");
+        assert_eq!(snap.five_hour.as_ref().unwrap().used, BasisPoints(2_000));
+        assert_eq!(snap.weekly.as_ref().unwrap().used, BasisPoints(3_000));
+        let third_party = snap.groups.iter().find(|g| g.name == "3p").unwrap();
+        assert_eq!(
+            third_party.five_hour.as_ref().unwrap().used,
+            BasisPoints::FULL
+        );
+
+        // Fallback when no Gemini group is present: most constrained group wins.
+        let non_gemini = r#"{
+            "buckets": [
+                { "id": "3p-5h", "remaining_fraction": 0.0, "reset_time": 1796418000 },
+                { "id": "other-5h", "remaining_fraction": 0.60, "reset_time": 1796418000 }
+            ]
+        }"#;
+        let fallback = parse_agy_usage_json(non_gemini, 1_796_400_000).expect("fallback usage");
+        assert_eq!(fallback.five_hour.as_ref().unwrap().used, BasisPoints::FULL);
     }
 }

@@ -121,10 +121,10 @@ pub(crate) fn locate(
     let (account, adoption) = match owner {
         Some(account) => (account, None),
         None => {
-            let Some((first, target)) = harnesses
-                .iter()
-                .find(|(account, _)| account.readiness == vapor_proto::AccountReadiness::Ready)
-            else {
+            let Some((first, target)) = harnesses.iter().find(|(account, _)| {
+                account.readiness == vapor_proto::AccountReadiness::Ready
+                    && !vapor_core::ranking::account_limit(account, now_secs)
+            }) else {
                 return Err(format!(
                     "conversation {id} was found, but the pool has no Claude harness available to \
                      resume it on"
@@ -348,6 +348,49 @@ mod tests {
             .err()
             .expect("locate should refuse this conversation");
         assert!(err.contains("kept apart"), "{err}");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn adoption_skips_meter_exhausted_claude_harnesses() {
+        use vapor_proto::{BasisPoints, QuotaWindow, UsageSnapshot};
+
+        let root = temp_dir("meter-exhausted");
+        let (home, full_dir, spare_dir) = (
+            root.join("home"),
+            root.join("claude-full"),
+            root.join("claude-spare"),
+        );
+        let project = root.join("project");
+        fs::create_dir_all(&project).unwrap();
+        let cwd = project.to_str().unwrap();
+        transcript(&home.join(".claude"), cwd, &records(cwd), 300);
+
+        let now = 1_800_000_000;
+        let mut full = harness("claude:full", ProviderKind::Claude, Some(&full_dir));
+        full.usage = Some(UsageSnapshot {
+            observed_at_secs: now,
+            five_hour: None,
+            weekly: Some(QuotaWindow {
+                used: BasisPoints::FULL,
+                resets_at_secs: Some(now + 3_600),
+                window_secs: 604_800,
+            }),
+            groups: vec![],
+            earned_reset_available: false,
+        });
+        let spare = harness("claude:spare", ProviderKind::Claude, Some(&spare_dir));
+
+        let found = locate(&home, &[full.clone(), spare], ID, now)
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.account, AccountId("claude:spare".into()));
+        drop(found);
+
+        let err = locate(&home, &[full], ID, now)
+            .err()
+            .expect("exhausted harness alone must not adopt untracked conversation");
+        assert!(err.contains("no Claude harness available"), "{err}");
         let _ = fs::remove_dir_all(root);
     }
 }

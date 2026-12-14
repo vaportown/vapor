@@ -4,6 +4,7 @@
 //! TUI state model, pane navigation, and keybinding actions.
 
 pub(crate) mod chapters;
+pub(crate) mod mission;
 
 use crossterm::event::{KeyCode, KeyModifiers};
 use std::collections::BTreeMap;
@@ -42,6 +43,8 @@ pub enum TuiAction {
     NextMissions,
     PreviousMissions,
     SetupMission,
+    PrepareMission,
+    CreateMission,
     MissionControl {
         id: String,
         host: String,
@@ -83,6 +86,9 @@ pub struct TuiState {
     forum_cursors: Vec<ForumPageCursor>,
     pub forum_selection: usize,
     pub(crate) forum_index: crate::workspace::ForumIndexScroll,
+    pub(crate) manual_missions: bool,
+    pub(crate) returning_to_prompt: std::cell::Cell<bool>,
+    pub(crate) mission_review: Option<Box<mission::Review>>,
     pub missions: Vec<vapor_proto::missions::Mission>,
     pub mission_selection: usize,
     pub mission_detail: bool,
@@ -236,6 +242,9 @@ impl TuiState {
             forum_cursors: Vec::new(),
             forum_selection: 0,
             forum_index: Default::default(),
+            manual_missions: false,
+            returning_to_prompt: std::cell::Cell::new(false),
+            mission_review: None,
             missions: Vec::new(),
             mission_selection: 0,
             mission_detail: false,
@@ -762,7 +771,7 @@ impl TuiState {
 
     /// Bracketed paste edits the draft. Only explicit confirmation can dispatch it.
     pub fn paste_draft(&mut self, text: &str) {
-        if self.editor != InputMode::Composer {
+        if self.editor != InputMode::Composer || self.reviewing_mission() {
             return;
         }
         if !self.composer.paste(&mut self.draft, text) && !text.is_empty() {
@@ -811,6 +820,7 @@ impl TuiState {
         self.tasks.push(task);
         self.editor = InputMode::Normal;
         self.draft.clear();
+        self.mission_review = None;
         self.tasks_changed();
     }
 
@@ -1004,6 +1014,9 @@ impl TuiState {
     }
 
     pub(crate) fn dispatch_draft(&mut self) -> Option<TuiAction> {
+        if self.reviewing_mission() {
+            return None;
+        }
         if let Err(reason) = vapor_core::dispatch::check_direct_prompt(&self.draft) {
             self.status_message = Some(reason);
             return None;
@@ -1016,6 +1029,13 @@ impl TuiState {
         key: KeyCode,
         modifiers: KeyModifiers,
     ) -> Option<TuiAction> {
+        // Esc and Enter may be queued together before the prompt has been repainted.
+        if self.returning_to_prompt.get() && matches!(key, KeyCode::Enter | KeyCode::Esc) {
+            return None;
+        }
+        if self.reviewing_mission() {
+            return self.mission_review_key(key, modifiers);
+        }
         if self.chapters.is_some() {
             return if modifiers.is_empty() {
                 self.chapter_key(key)
@@ -1153,6 +1173,9 @@ impl TuiState {
             }
         }
         if self.editor == InputMode::Composer {
+            if key == KeyCode::Char('n') && modifiers == KeyModifiers::CONTROL {
+                return self.prepare_mission();
+            }
             if key == KeyCode::Char('g') && modifiers == KeyModifiers::CONTROL {
                 if self.voice.recording() {
                     self.status_message =
@@ -1206,6 +1229,7 @@ impl TuiState {
                         self.present();
                     }
                     if self.editor == InputMode::Composer {
+                        self.mission_review = None;
                         self.voice_closing();
                     }
                     self.editor = InputMode::Normal;

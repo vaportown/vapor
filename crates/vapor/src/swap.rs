@@ -4505,7 +4505,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     // before painting Child B's screen.
                     active.kill_and_reap();
                     host_out
-                        .write_all(TermModes::HOST_RESET)
+                        .write_all(&active.modes.reset_bytes())
                         .map_err(|e| format!("failed to reset host terminal modes: {e}"))?;
                     let replacement = pending_pty
                         .take()
@@ -11138,7 +11138,7 @@ esac
             &format!(
                 "#!/bin/sh\n\
                  stty -echo\n\
-                 printf '\\033[?1049h\\033[?1000h\\033[?1006h\\033[>7u'\n\
+                 printf '\\033[>7u\\033[?1049h\\033[?1000h\\033[?1006h\\033[>7u'\n\
                  cat '{idle}'\n\
                  IFS= read -r line || exit 1\n\
                  printf \"\\033[2J\\033[HRECEIVED_HANDOFF: %s\\r\\n\" \"$line\"\n\
@@ -11202,16 +11202,17 @@ esac
         assert_eq!(outcome.active_account_id, AccountId("codex:b".into()));
         let output = out.text();
         assert!(output.contains("RECEIVED_HANDOFF: "));
-        let reset = std::str::from_utf8(TermModes::HOST_RESET).unwrap();
         let reset_at = output
-            .find(reset)
+            .find("\x1b[?1049l")
             .expect("swap must reset Child A's private and keyboard modes");
         let banner_at = output
             .find("── Continued on Codex B ──")
             .expect("swap banner must follow mode reset");
         assert!(reset_at < banner_at);
+        // Child A did not push keyboard flags. Leave the caller's stack alone.
+        assert!(!output[..banner_at].contains("\x1b[<"));
         let restore_at = output[banner_at..]
-            .find("\x1b[?1049h\x1b[?1000h\x1b[?1006h\x1b[>7u")
+            .find("\x1b[>7u\x1b[?1049h\x1b[?1000h\x1b[?1006h\x1b[>7u")
             .map(|offset| banner_at + offset)
             .expect("swap must restore Child B's alt-screen, mouse, and Kitty modes after banner");
         assert!(banner_at < restore_at);
