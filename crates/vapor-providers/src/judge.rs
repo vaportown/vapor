@@ -556,6 +556,9 @@ impl StandbyTicket {
 #[derive(Clone, Copy)]
 struct Review<'a>(&'a dyn Fn() -> bool);
 
+const INPUT_CLOSED: &str = "the reviewer closed its input";
+const INPUT_TIMEOUT: &str = "timed out sending the review request";
+
 // spec[impl approval-request.reread]
 // Keep the request's lifetime separate from the session's standby. When a
 // menu leaves review, its worker goes away without clearing the next one.
@@ -566,6 +569,46 @@ impl Review<'_> {
         (self.0)()
             .then_some(())
             .ok_or_else(|| "The request left review.".to_owned())
+    }
+
+    // spec[impl approval-request.judge.unavailable]
+    // A helper can close stdin and keep stdout open. Only a complete
+    // write and flush can acknowledge the question. Start the readers
+    // first so the helper can write output before consuming its input.
+    fn start_delivery(
+        self,
+        mut stdin: impl io::Write + Send + 'static,
+        input: Vec<u8>,
+        deadline: Instant,
+    ) -> Result<mpsc::Receiver<()>, String> {
+        self.check()?;
+        if Instant::now() >= deadline {
+            return Err(INPUT_TIMEOUT.into());
+        }
+        let (sent, delivery) = mpsc::channel();
+        thread::Builder::new()
+            .spawn(move || {
+                if Instant::now() >= deadline {
+                    return;
+                }
+                if stdin.write_all(&input).and_then(|()| stdin.flush()).is_ok() {
+                    drop(stdin);
+                    let _ = sent.send(());
+                }
+            })
+            .map_err(|_| "cannot start the reviewer input writer")?;
+        Ok(delivery)
+    }
+
+    fn confirm_delivery(
+        self,
+        delivery: mpsc::Receiver<()>,
+        deadline: Instant,
+    ) -> Result<(), String> {
+        self.receive(&delivery, deadline, |error| match error {
+            mpsc::RecvTimeoutError::Timeout => INPUT_TIMEOUT.into(),
+            mpsc::RecvTimeoutError::Disconnected => INPUT_CLOSED.into(),
+        })
     }
 
     fn receive<T>(
@@ -586,10 +629,26 @@ impl Review<'_> {
                 Err(mpsc::RecvTimeoutError::Timeout) if Instant::now() < deadline => continue,
                 result => {
                     self.check()?;
+                    if Instant::now() >= deadline {
+                        return Err(failure(mpsc::RecvTimeoutError::Timeout));
+                    }
                     return result.map_err(failure);
                 }
             }
         }
+    }
+
+    fn output(
+        self,
+        output: &mpsc::Receiver<Result<Vec<u8>, String>>,
+        deadline: Instant,
+    ) -> Result<Vec<u8>, String> {
+        // An exit between polls can arrive after the allotted time.
+        // Finishing the output must respect the same deadline as delivery.
+        self.receive(output, deadline, |error| match error {
+            mpsc::RecvTimeoutError::Timeout => "timed out waiting for the reviewer's output".into(),
+            mpsc::RecvTimeoutError::Disconnected => "the client's output did not end".into(),
+        })?
     }
 
     fn line(
@@ -997,11 +1056,13 @@ fn spawn_standby(choice: &JudgeChoice, account: &AccountRecord) -> Result<Standb
     });
     if choice.provider == ProviderKind::Claude {
         // Trigger Claude's startup initialization immediately while sitting in standby.
-        let _ = stdin.write_all(
-            br#"{"type":"control_request","request_id":"warm","request":{"subtype":"initialize"}}"#,
-        );
-        let _ = stdin.write_all(b"\n");
-        let _ = stdin.flush();
+        let init =
+            br#"{"type":"control_request","request_id":"warm","request":{"subtype":"initialize"}}"#;
+        stdin
+            .write_all(init)
+            .and_then(|()| stdin.write_all(b"\n"))
+            .and_then(|()| stdin.flush())
+            .map_err(|_| INPUT_CLOSED)?;
     }
     Ok(StandbyWorker {
         choice: choice.clone(),
@@ -1015,6 +1076,22 @@ fn spawn_standby(choice: &JudgeChoice, account: &AccountRecord) -> Result<Standb
 }
 
 impl StandbyWorker {
+    fn send(
+        &mut self,
+        payload: &Value,
+        deadline: Instant,
+        review: Review<'_>,
+    ) -> Result<(), String> {
+        let stdin = self
+            .stdin
+            .take()
+            .ok_or("standby reviewer has no input pipe")?;
+        let mut line = serde_json::to_vec(payload).map_err(|e| format!("encode prompt: {e}"))?;
+        line.push(b'\n');
+        let delivery = review.start_delivery(stdin, line, deadline)?;
+        review.confirm_delivery(delivery, deadline)
+    }
+
     fn matches(&self, choice: &JudgeChoice, account: &AccountRecord) -> bool {
         matches_standby(
             &self.choice,
@@ -1131,19 +1208,6 @@ impl StandbyTicket {
     }
 }
 
-fn write_standby_line_async(worker: &mut StandbyWorker, mut line: Vec<u8>) -> Result<(), String> {
-    let mut stdin = worker
-        .stdin
-        .take()
-        .ok_or_else(|| "standby reviewer has no input pipe".to_string())?;
-    line.push(b'\n');
-    thread::spawn(move || {
-        let _ = stdin.write_all(&line);
-        let _ = stdin.flush();
-    });
-    Ok(())
-}
-
 fn run_claude_warm_or_cold(
     standby: &StandbyTicket,
     choice: &JudgeChoice,
@@ -1158,13 +1222,8 @@ fn run_claude_warm_or_cold(
             "type": "user",
             "message": { "role": "user", "content": prompt },
         });
-        review.check()?;
-        if let Ok(line) = serde_json::to_vec(&payload)
-            && write_standby_line_async(&mut worker, line).is_ok()
-        {
-            return read_claude_stream_verdict(&worker.lines, deadline, review);
-        }
-        drop(worker);
+        worker.send(&payload, deadline, review)?;
+        return read_claude_stream_verdict(&worker.lines, deadline, review);
     }
     // Cold path: run isolated single-shot and pre-warm standby for the next approval.
     run_isolated_while(
@@ -1204,6 +1263,7 @@ fn run_agy_warm_or_cold(
     timeout: Duration,
     review: Review<'_>,
 ) -> Result<Verdict, String> {
+    let deadline = Instant::now() + timeout;
     let mut worker = match standby.take(choice, account) {
         Some(worker) => worker,
         None => {
@@ -1211,14 +1271,11 @@ fn run_agy_warm_or_cold(
             spawn_standby(choice, account)?
         }
     };
-    let deadline = Instant::now() + timeout;
     let payload = serde_json::json!({
         "event": "user",
         "message": { "content": prompt },
     });
-    let line = serde_json::to_vec(&payload).map_err(|e| format!("encode prompt: {e}"))?;
-    review.check()?;
-    write_standby_line_async(&mut worker, line)?;
+    worker.send(&payload, deadline, review)?;
     read_agy_stream_verdict(&worker.lines, deadline, review)
 }
 
@@ -1479,6 +1536,7 @@ fn run_process(
     review: Review<'_>,
 ) -> Result<Vec<u8>, String> {
     review.check()?;
+    let deadline = Instant::now() + timeout;
     let mut process = ReviewProcess::spawn(
         command
             .stdin(Stdio::piped())
@@ -1488,12 +1546,7 @@ fn run_process(
     .map_err(|e| format!("cannot start `{{program}}`: {e}"))?;
     let child = &mut process.child;
     review.check()?;
-    // The prompt goes in on stdin, never in arguments other processes can read.
-    let mut stdin = child.stdin.take().ok_or("no input pipe")?;
-    let input = prompt.as_bytes().to_vec();
-    thread::spawn(move || {
-        let _ = stdin.write_all(&input);
-    });
+    let stdin = child.stdin.take().ok_or("no input pipe")?;
     let stdout = child.stdout.take().ok_or("no output pipe")?;
     let mut stderr = child.stderr.take().ok_or("no error pipe")?;
     let (sent_diagnostic, diagnostic) = mpsc::channel();
@@ -1508,7 +1561,9 @@ fn run_process(
         let _ = sent.send(read_bounded(stdout, MAX_OUTPUT_BYTES));
     });
 
-    let deadline = Instant::now() + timeout;
+    // An exited client can leave its input pipe open in another process.
+    // Watch the client and its writer together until the group is reaped.
+    let mut delivery = Some(review.start_delivery(stdin, prompt.as_bytes().to_vec(), deadline)?);
     let status = loop {
         review.check()?;
         match child.try_wait() {
@@ -1516,7 +1571,16 @@ fn run_process(
             Ok(None) if Instant::now() >= deadline => {
                 return Err(format!("timed out after {}s", timeout.as_secs()));
             }
-            Ok(None) => thread::sleep(Duration::from_millis(5)),
+            Ok(None) => {
+                if let Some(receipt) = &delivery {
+                    match receipt.try_recv() {
+                        Ok(()) => delivery = None,
+                        Err(mpsc::TryRecvError::Empty) => {}
+                        Err(mpsc::TryRecvError::Disconnected) => return Err(INPUT_CLOSED.into()),
+                    }
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
             Err(e) => {
                 return Err(format!("cannot wait for the client: {e}"));
             }
@@ -1525,11 +1589,12 @@ fn run_process(
     // Whatever the client left running goes with it, so its output pipe closes.
     drop(process);
     review.check()?;
-    let stdout = review.receive(
-        &output,
-        deadline.max(Instant::now() + Duration::from_secs(1)),
-        |_| "the client's output did not end".to_owned(),
-    )??;
+    if status.success()
+        && let Some(receipt) = delivery
+    {
+        review.confirm_delivery(receipt, deadline)?;
+    }
+    let stdout = review.output(&output, deadline)?;
     if !status.success() {
         let reason = exit_diagnostic(&stdout).or_else(|| {
             review
@@ -2533,6 +2598,98 @@ mod tests {
             "{error}"
         );
         assert!(!error.contains("private text"), "{error}");
+    }
+
+    // spec[verify approval-request.judge.unavailable]
+    #[test]
+    fn exiting_does_not_give_a_reviewer_more_time_to_answer() {
+        let (sent, output) = mpsc::channel();
+        sent.send(Ok(br#"{"decision":"approve","rationale":"late"}"#.to_vec()))
+            .unwrap();
+        let result = Review::ALWAYS.output(&output, Instant::now());
+        assert!(result.unwrap_err().starts_with("timed out"));
+        assert!(output.try_recv().is_ok());
+    }
+
+    // spec[verify approval-request.judge.unavailable]
+    #[test]
+    fn reviewer_input_stops_before_delivery_when_the_budget_is_spent() {
+        let mut child = Command::new("cat")
+            .env_clear()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let input = child.stdin.take().unwrap();
+        let result = Review::ALWAYS.start_delivery(input, b"question".to_vec(), Instant::now());
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success());
+        assert!(output.stdout.is_empty());
+        assert!(result.unwrap_err().starts_with("timed out"));
+    }
+
+    #[test]
+    fn reviewer_input_rejects_a_partial_write() {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let delivery = Review::ALWAYS
+            .start_delivery(io::Cursor::new([0u8; 2]), b"question".to_vec(), deadline)
+            .unwrap();
+        let result = Review::ALWAYS.confirm_delivery(delivery, deadline);
+        assert_eq!(result.unwrap_err(), "the reviewer closed its input");
+    }
+
+    #[test]
+    fn closed_reviewer_stream_reports_failed_delivery() {
+        let mut process = ReviewProcess::spawn(
+            Command::new("sh")
+                .env_clear()
+                .args(["-c", "exec 0<&-; printf x"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped()),
+        )
+        .unwrap();
+        // The marker follows the close, so this exercises a broken pipe
+        // without relying on scheduling or the size of a system buffer.
+        process
+            .child
+            .stdout
+            .take()
+            .unwrap()
+            .read_exact(&mut [0])
+            .unwrap();
+        let mut worker = StandbyWorker {
+            choice: default_judges()[0].clone(),
+            account_id: AccountId("fixture".into()),
+            spawned_at: Instant::now(),
+            stdin: process.child.stdin.take(),
+            process,
+            lines: mpsc::channel().1,
+            _dir: PrivateTempDir::create().unwrap(),
+        };
+        let result = worker.send(
+            &Value::String("question".into()),
+            Instant::now() + Duration::from_secs(5),
+            Review::ALWAYS,
+        );
+        assert_eq!(result.unwrap_err(), "the reviewer closed its input");
+    }
+
+    #[test]
+    fn closed_reviewer_input_cannot_produce_a_verdict() {
+        // The child never reads. The prompt exceeds the pipe capacity even
+        // if the writer starts before the child closes its end.
+        let mut command = Command::new("sh");
+        command.env_clear().args([
+            "-c",
+            r#"exec 0<&-; printf '{"decision":"approve","rationale":"ready"}'"#,
+        ]);
+        let result = run_process(
+            command,
+            &"x".repeat(2 * 1024 * 1024),
+            Duration::from_secs(5),
+            Review::ALWAYS,
+        );
+        assert_eq!(result.unwrap_err(), "the reviewer closed its input");
     }
 
     #[test]
