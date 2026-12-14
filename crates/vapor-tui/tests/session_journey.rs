@@ -18,6 +18,13 @@ fn task(id: &str, title: &str, state: &str) -> TaskRecord {
     })).unwrap()
 }
 
+fn bind_summary(task: &mut TaskRecord) {
+    task.facets.insert(
+        vapor_proto::NATIVE_SESSION_FACET.into(),
+        serde_json::json!({"provider":"codex","id":"11111111-1111-1111-1111-111111111111"}),
+    );
+}
+
 // spec[verify ui.chip.project-label]
 #[test]
 fn compact_project_chips_distinguish_siblings_and_full_names_remain_searchable() {
@@ -214,6 +221,7 @@ fn find_session_then_recover_the_current_chapter_after_a_wrapper_change() {
         "local",
     );
     let mut sample = task("a", "Check the preset", "working");
+    bind_summary(&mut sample);
     sample.host_id = Some(vapor_proto::HostId("studio".into()));
     sample.session_id = Some(vapor_proto::SessionId("old".into()));
     sample.headline = "Reading files".into();
@@ -232,6 +240,7 @@ fn find_session_then_recover_the_current_chapter_after_a_wrapper_change() {
             "host_id":"studio",
             "sessions":[{
                 "task_id":"a", "session_id":"old", "source":"supplied_digests",
+                "trail_session_id":"codex:22635b11502532f4bbc60355",
                 "chapter":{"first_turn":1,"last_turn":2,"title":"Tablet preset","summary":"Check both screen sizes."},
                 "latest_turn":{"turn":2,"exchange_id":"b","summary":"Width verified."},
                 "pending_from":3,
@@ -371,11 +380,13 @@ fn find_session_then_recover_generated_title_search_after_a_withdrawal() {
     };
     for id in ["north", "south"] {
         let mut sample = task(id, "Original request", "idle");
+        bind_summary(&mut sample);
         sample.host_id = Some(vapor_proto::HostId("studio".into()));
         sample.session_id = Some(vapor_proto::SessionId(id.into()));
         tasks.push(sample);
         rows.sessions.push(serde_json::from_value(serde_json::json!({
             "task_id":id,"session_id":id,"source":"supplied_digests",
+            "trail_session_id":"codex:22635b11502532f4bbc60355",
             "chapter":{"first_turn":1,"last_turn":1,"title":format!("Tablet {id}"),"summary":"Review both sizes."},
             "latest_turn":{"turn":1,"exchange_id":id,"summary":"Checked layout."}
         })).unwrap());
@@ -463,13 +474,14 @@ fn find_session_then_recover_after_a_native_conversation_changes_under_the_same_
     task.session_id = Some(vapor_proto::SessionId("wrapper".into()));
     task.facets.insert(
         vapor_proto::NATIVE_SESSION_FACET.into(),
-        serde_json::json!({"provider":"codex","id":"original","account_id":"codex:first"}),
+        serde_json::json!({"provider":"codex","id":"11111111-1111-1111-1111-111111111111","account_id":"codex:first"}),
     );
     let rows: vapor_proto::chapters::SessionSummaries =
         serde_json::from_value(serde_json::json!({
             "host_id":"studio",
             "sessions":[{
                 "task_id":"owner","session_id":"wrapper","source":"supplied_digests",
+                "trail_session_id":"codex:22635b11502532f4bbc60355",
                 "chapter":{"first_turn":1,"last_turn":1,"title":"Old chapter","summary":"Private chapter."},
                 "latest_turn":{"turn":1,"exchange_id":"a","summary":"Previous result."},
                 "pending_from":2,
@@ -1313,13 +1325,16 @@ fn host_visuals_close_the_menu_if_a_refresh_replaces_its_actions() {
 #[test]
 fn host_visuals_skip_hidden_local_originals_and_late_replies() {
     let mut local = host_session("studio");
+    bind_summary(&mut local);
     local.updated_at_secs += 1;
     let mut neighbor = host_session("studio");
+    bind_summary(&mut neighbor);
     neighbor.id = "neighbor".into();
     neighbor.title = "Neighbor".into();
     let rows: vapor_proto::chapters::SessionSummaries = serde_json::from_value(serde_json::json!({
         "host_id":"studio", "sessions":[{
             "task_id":"shared", "session_id":"wrapper", "source":"supplied_digests",
+            "trail_session_id":"codex:22635b11502532f4bbc60355",
             "chapter":{"first_turn":1,"last_turn":1,"title":"Local chapter","summary":"Local text."},
             "latest_turn":{"turn":1,"exchange_id":"a","summary":"Local result."},
             "pending_from":2,
@@ -1423,6 +1438,7 @@ fn navigation_refresh_keeps_a_host_local_id_bound_to_the_chosen_row() {
 #[test]
 fn navigation_refresh_does_not_load_private_views_behind_the_composer() {
     let mut row = task("one", "Review", "working");
+    bind_summary(&mut row);
     row.host_id = Some(vapor_proto::HostId("studio".into()));
     row.session_id = Some(vapor_proto::SessionId("wrapper".into()));
     let mut state = compact_sessions(vec![row]);
@@ -2622,10 +2638,7 @@ fn chapter_session() -> (TuiState, vapor_tui::app::SummaryRead) {
     let mut sample = task("a", "Review the layout", "working");
     sample.host_id = Some(vapor_proto::HostId("desk".into()));
     sample.session_id = Some(vapor_proto::SessionId("wrap".into()));
-    sample.facets.insert(
-        vapor_proto::NATIVE_SESSION_FACET.into(),
-        serde_json::json!({"provider":"codex","id":"11111111-1111-1111-1111-111111111111"}),
-    );
+    bind_summary(&mut sample);
     state.update_tasks(vec![sample]);
     state.handle_key(KeyCode::Char('1'));
     state.set_terminal_width(32);
@@ -2652,6 +2665,7 @@ fn chapter_denial_discards_the_old_list_and_invalidates_its_in_flight_reply() {
         host_id:"desk".into(),
         sessions:vec![serde_json::from_value(serde_json::json!({
             "task_id":"a","session_id":"wrap","source":"supplied_digests",
+            "trail_session_id":"codex:22635b11502532f4bbc60355",
             "chapter": {"first_turn":1,"last_turn":1,"title":"Private result","summary":"Keep on this host."},
             "latest_turn":{"turn":1,"exchange_id":"a","summary":"Private turn"}
         })).unwrap()]
@@ -2726,10 +2740,36 @@ fn chapter_batch() -> vapor_proto::chapters::SessionSummaries {
     serde_json::from_value(serde_json::json!({
         "host_id":"desk","sessions":[{
             "task_id":"a","session_id":"wrap","source":"supplied_digests",
+            "trail_session_id":"codex:22635b11502532f4bbc60355",
             "chapter":detail["chapters"][1],"latest_turn":detail["latest_turn"]
         }]
     }))
     .unwrap()
+}
+
+// spec[verify session.timeline.chapter-reader]
+#[test]
+fn compact_chapters_must_match_the_observed_conversation() {
+    let (mut state, read) = chapter_session();
+    // A stale host or helper can report the wrapper's next conversation
+    // before the selected task has changed. Do not render an unbound row.
+    let mut unbound = chapter_batch();
+    unbound.sessions[0].trail_session_id = None;
+    assert!(!read.query.accepts(&unbound));
+    let mut batch = serde_json::to_value(unbound).unwrap();
+    batch["sessions"][0]["trail_session_id"] = serde_json::json!("codex:be091036101ef54cb90cfb22");
+    let other = serde_json::from_value(batch.clone()).unwrap();
+    assert!(!read.query.accepts(&other));
+    assert!(!state.apply_session_summaries(&read, Some(other)));
+    assert!(!chapter_frame(&state).contains("Two columns"));
+    batch["sessions"][0]["trail_session_id"] = chapter_response()["trail_session_id"].clone();
+    let matching = serde_json::from_value(batch).unwrap();
+    assert!(read.query.accepts(&matching));
+    // Rejecting a batch retires its generation. Only a new request can recover.
+    assert!(!state.apply_session_summaries(&read, Some(matching.clone())));
+    let fresh = state.summary_query("desk", &["a".into()]).unwrap();
+    assert!(state.apply_session_summaries(&fresh, Some(matching)));
+    assert!(chapter_frame(&state).contains("Two columns"));
 }
 
 #[test]
@@ -2863,7 +2903,8 @@ fn chapter_menu_requires_a_usable_reference_before_reading() {
             );
         }
         state.update_tasks(vec![task]);
-        state.summary_query("desk", &["a".into()]).unwrap();
+        let query = state.summary_query("desk", &["a".into()]);
+        assert_eq!(query.is_some(), offered, "{wrapper} {provider} {id}");
         state.handle_key(KeyCode::Char('.'));
         let menu = chapter_frame(&state);
         assert!(menu.contains("Open session"), "{menu}");
@@ -2873,5 +2914,71 @@ fn chapter_menu_requires_a_usable_reference_before_reading() {
             "{wrapper} {provider} {id} {menu}"
         );
         assert!(state.pending_chapters().is_none());
+    }
+}
+
+#[test]
+fn legacy_batches_leave_the_verified_chapter_reader_open() {
+    let (mut state, read) = chapter_session();
+    let req = start_chapters(&mut state);
+    assert!(state.finish_chapters(&req, Some(chapter_response())));
+    assert!(chapter_frame(&state).contains("Chapter 2 of 2"));
+    let mut receipts = chapter_batch();
+    receipts.sessions.clear();
+    for _ in 0..2 {
+        let query = state.native_chapter_query().unwrap();
+        assert!(state.apply_receipt_summaries(
+            &read,
+            receipts.clone(),
+            Some((query, chapter_response()))
+        ));
+        assert!(chapter_frame(&state).contains("Chapter 2 of 2"));
+    }
+    let stale = state.native_chapter_query().unwrap();
+    state.handle_key(KeyCode::Esc);
+    let reopened = start_chapters(&mut state);
+    assert!(state.finish_chapters(&reopened, Some(chapter_response())));
+    assert!(state.apply_receipt_summaries(
+        &read,
+        receipts.clone(),
+        Some((stale, serde_json::json!({"state":"unavailable"})))
+    ));
+    assert!(chapter_frame(&state).contains("Chapter 2 of 2"));
+    let mut revoked = chapter_response();
+    revoked["trail_session_id"] = "codex:000000000000000000000000".into();
+    let query = state.native_chapter_query().unwrap();
+    assert!(state.apply_receipt_summaries(&read, receipts, Some((query, revoked))));
+    assert!(!chapter_frame(&state).contains("Chapter 2 of 2"));
+}
+
+#[test]
+fn legacy_recheck_after_local_collapse_honors_withdrawal_without_reopening_turns() {
+    for withdrawn in [false, true] {
+        let (mut state, read) = chapter_session();
+        let req = start_chapters(&mut state);
+        assert!(state.finish_chapters(&req, Some(chapter_response())));
+        state.handle_key(KeyCode::Enter);
+        let latest = state.pending_chapters().unwrap().clone();
+        let mut history = chapter_response();
+        history["chapters"][1]["turns"] = serde_json::json!([
+            {"turn":3,"exchange_id":"c","summary":"Measured the margins."},
+            history["latest_turn"]
+        ]);
+        history["latest_turn"] = serde_json::Value::Null;
+        assert!(state.finish_chapters(&latest, Some(history.clone())));
+        let check = state.native_chapter_query().unwrap();
+        state.handle_key(KeyCode::Enter);
+        if withdrawn {
+            history = serde_json::json!({"state":"unavailable"});
+        }
+        let mut receipts = chapter_batch();
+        receipts.sessions.clear();
+        assert!(state.apply_receipt_summaries(&read, receipts, Some((check, history))));
+        let frame = chapter_frame(&state);
+        assert_eq!(frame.contains("Chapter 2 of 2"), !withdrawn);
+        assert!(!frame.contains("Measured the margins."));
+        if !withdrawn {
+            assert_eq!(state.native_chapter_query().unwrap().expand, None);
+        }
     }
 }

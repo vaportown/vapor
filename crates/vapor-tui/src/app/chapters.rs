@@ -24,7 +24,7 @@ use vapor_proto::{
     surface,
 };
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, PartialEq)]
 struct Chapter {
     #[serde(flatten)]
     info: ChapterSummary,
@@ -32,7 +32,7 @@ struct Chapter {
 }
 
 // Pending originals belong to the short-lived grid preview. Never keep them in the reader.
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, PartialEq)]
 struct History {
     state: String,
     host_id: String,
@@ -49,7 +49,7 @@ fn valid(text: &str, limit: usize) -> bool {
 }
 
 impl SessionSource {
-    fn has_chapter_reference(&self) -> bool {
+    pub(super) fn has_chapter_reference(&self) -> bool {
         // A Mission pass can bind the native conversation through receipts.
         // Only the daemon can attest to those files, after an explicit request.
         let pass = self
@@ -90,8 +90,7 @@ impl History {
             }
         } else {
             // Only a Mission can supply the missing native binding through its receipts.
-            let (kind, hash) = trail.split_once(':')?;
-            if kind != provider || hash.len() != 24 || !hash.bytes().all(|b| b.is_ascii_hexdigit())
+            if !vapor_proto::chapters::valid_trail_id(trail) || trail.split_once(':')?.0 != provider
             {
                 return None;
             }
@@ -115,6 +114,16 @@ impl History {
                         .and_then(|t| t.last())
                         .or(self.latest_turn.as_ref())
         })
+    }
+
+    fn collapse(&mut self, index: usize) -> bool {
+        let Some(mut turns) = self.chapters.get_mut(index).and_then(|c| c.turns.take()) else {
+            return false;
+        };
+        if index + 1 == self.chapters.len() {
+            self.latest_turn = turns.pop();
+        }
+        true
     }
 
     fn accepts(&self, query: &ChapterQuery) -> bool {
@@ -170,6 +179,7 @@ impl History {
 pub(crate) struct Reader {
     selected: SessionSource,
     pending: Option<Arc<ChapterQuery>>,
+    confirmed: Option<Arc<ChapterQuery>>,
     saw_batch: bool,
     history: Option<History>,
     index: usize,
@@ -213,6 +223,7 @@ impl TuiState {
         self.chapters = Some(Box::new(Reader {
             selected,
             pending: None,
+            confirmed: None,
             saw_batch: false,
             history: None,
             index: 0,
@@ -237,8 +248,51 @@ impl TuiState {
         }
     }
 
-    pub(super) fn refresh_chapters(&mut self, next: &SessionSummaries) {
-        if let Some(open) = self.chapters.as_mut() {
+    /// An older host can verify a chapter the person opened, but cannot bind
+    /// a compact row to a native conversation. Recheck only the open chapter.
+    pub fn native_chapter_query(&mut self) -> Option<Arc<ChapterQuery>> {
+        let open = self.chapters.as_mut()?;
+        open.selected.native.as_ref()?;
+        let h = open.history.as_ref()?;
+        if open.pending.is_some() {
+            return None;
+        }
+        let query = open.confirmed.as_mut()?;
+        // A local collapse keeps the identity of the outstanding read. The
+        // next recheck need not fetch turns the person has since hidden.
+        if query.expand.is_some() && !h.chapters.iter().any(|c| c.turns.is_some()) {
+            Arc::make_mut(query).expand = None;
+        }
+        Some(query.clone())
+    }
+
+    pub fn apply_receipt_summaries(
+        &mut self,
+        read: &super::SummaryRead,
+        rows: SessionSummaries,
+        check: Option<(Arc<ChapterQuery>, serde_json::Value)>,
+    ) -> bool {
+        if !read.is_current(self) {
+            return false;
+        }
+        if let Some((query, value)) = check
+            && let Some(open) = &self.chapters
+            && open.pending.is_none()
+            && open
+                .confirmed
+                .as_ref()
+                .is_some_and(|id| Arc::ptr_eq(id, &query))
+            && !open.agrees(&query, value)
+        {
+            self.close_chapters();
+        }
+        self.apply_batch(read, Some(rows), false)
+    }
+
+    pub(super) fn refresh_chapters(&mut self, next: &SessionSummaries, covers_native: bool) {
+        if let Some(open) = self.chapters.as_mut()
+            && (covers_native || open.selected.native.is_none())
+        {
             open.saw_batch = true;
             if open.history.as_ref().is_some_and(|h| !h.matches(next)) {
                 self.close_chapters();
@@ -265,7 +319,7 @@ impl TuiState {
         if !Arc::ptr_eq(pending, request) {
             return false;
         }
-        open.pending = None;
+        open.confirmed = open.pending.take();
         open.history = reply
             .and_then(|body| History::read(body, request, &open.selected, open.history.as_ref()));
         open.index = 0;
@@ -332,19 +386,28 @@ impl Reader {
         self.history.as_ref().map_or(0, |h| h.chapters.len())
     }
 
+    fn agrees(&self, query: &ChapterQuery, value: serde_json::Value) -> bool {
+        let Some(old) = self.history.as_ref() else {
+            return false;
+        };
+        let Some(mut next) = History::read(value, query, &self.selected, Some(old)) else {
+            return false;
+        };
+        if let Some(n) = next.chapters.iter().position(|c| c.turns.is_some())
+            && old.chapters.get(n).is_some_and(|c| c.turns.is_none())
+        {
+            next.collapse(n);
+        }
+        &next == old
+    }
+
     fn toggle(&mut self) {
         let mut expand = None;
-        if let Some(h) = &mut self.history
-            && let Some(c) = h.chapters.get_mut(self.index)
-        {
-            if let Some(mut turns) = c.turns.take() {
-                // An expanded current chapter carries the latest turn in its list.
-                if self.index + 1 == h.chapters.len() {
-                    h.latest_turn = turns.pop();
-                }
+        if let Some(h) = &mut self.history {
+            if h.collapse(self.index) {
                 return;
             }
-            expand = Some(c.info.first_turn);
+            expand = h.chapters.get(self.index).map(|c| c.info.first_turn);
         }
         let s = &self.selected;
         self.saw_batch = false;

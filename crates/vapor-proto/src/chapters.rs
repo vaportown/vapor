@@ -9,6 +9,8 @@ use serde::{Deserialize, Serialize};
 pub const FEATURE: &str = "history-chapters-v1";
 pub const COMPLETION_FEATURE: &str = "history-turn-completion-v1";
 pub const SUMMARIES_FEATURE: &str = "history-session-summaries-v1";
+/// Optional Trail identity on each requested row. Legacy replies keep their original shape.
+pub const BOUND_SUMMARIES_FEATURE: &str = "history-session-summaries-v2";
 pub const MAX_SESSION_SUMMARIES: usize = 32;
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -16,6 +18,8 @@ pub const MAX_SESSION_SUMMARIES: usize = 32;
 pub struct SessionSelection {
     pub task_id: String,
     pub session_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trail_session_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -32,6 +36,7 @@ impl SessionSummaryQuery {
             && self.tasks.iter().enumerate().all(|(i, row)| {
                 id(&row.task_id)
                     && row.session_id.as_deref().is_none_or(id)
+                    && row.trail_session_id.as_deref().is_none_or(valid_trail_id)
                     && !self.tasks[..i]
                         .iter()
                         .any(|other| other.task_id == row.task_id)
@@ -72,6 +77,8 @@ pub struct ChapterSummary {
 pub struct SessionSummary {
     pub task_id: String,
     pub session_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trail_session_id: Option<String>,
     pub source: String,
     pub chapter: ChapterSummary,
     pub latest_turn: TurnSummary,
@@ -95,12 +102,13 @@ impl SessionSummaryQuery {
             && self.host_id == result.host_id
             && result.sessions.len() <= self.tasks.len()
             && result.sessions.iter().enumerate().all(|(n, row)| {
-                self.tasks
+                self.tasks.iter().any(|asked| {
+                    asked.task_id == row.task_id
+                        && asked.session_id == row.session_id
+                        && asked.trail_session_id == row.trail_session_id
+                }) && !result.sessions[..n]
                     .iter()
-                    .any(|asked| asked.task_id == row.task_id && asked.session_id == row.session_id)
-                    && !result.sessions[..n]
-                        .iter()
-                        .any(|other| other.task_id == row.task_id)
+                    .any(|other| other.task_id == row.task_id)
                     && matches!(row.source.as_str(), "supplied_digests" | "indexed_activity")
                     && row.chapter.first_turn > 0
                     && row.chapter.first_turn <= row.chapter.last_turn
@@ -122,6 +130,17 @@ impl SessionSummaryQuery {
                     })
             })
     }
+}
+
+#[must_use]
+pub fn valid_trail_id(value: &str) -> bool {
+    value.split_once(':').is_some_and(|(provider, hash)| {
+        matches!(provider, "claude" | "codex" | "antigravity")
+            && hash.len() == 24
+            && hash
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
 }
 
 fn id(value: &str) -> bool {
@@ -150,5 +169,41 @@ impl ChapterQuery {
             && self.session_id.as_deref().is_none_or(id)
             && (!self.completion_only || (self.session_id.is_some() && self.expand.is_none()))
             && self.expand.is_none_or(|n| (1..=8192).contains(&n))
+    }
+}
+
+#[cfg(test)]
+mod compact_tests {
+    use super::*;
+
+    // spec[verify naming.compat.features]
+    #[test]
+    fn legacy_selection_omits_the_key_and_only_exact_bindings_can_match() {
+        let legacy = r#"{"host_id":"desk","tasks":[{"task_id":"one","session_id":"wrap"}]}"#;
+        let mut query: SessionSummaryQuery = serde_json::from_str(legacy).unwrap();
+        assert_eq!(serde_json::to_string(&query).unwrap(), legacy);
+        let wire = r#"{"host_id":"desk","sessions":[{"task_id":"one","session_id":"wrap","source":"supplied_digests","chapter":{"first_turn":1,"last_turn":1,"summary":"Original."},"latest_turn":{"turn":1,"exchange_id":"a","summary":"Answer."},"pending_from":null}]}"#;
+        let mut answer: SessionSummaries = serde_json::from_str(wire).unwrap();
+        assert!(query.accepts(&answer));
+        assert_eq!(serde_json::to_string(&answer).unwrap(), wire);
+        for malformed in [
+            "",
+            "codex:bad",
+            "codex:22635B11502532F4BBC60355",
+            "vendor:22635b11502532f4bbc60355",
+            "codex:22635b11502532f4bbc6035g",
+            "codex:11111111-1111-1111-1111-111111111111",
+        ] {
+            query.tasks[0].trail_session_id = Some(malformed.into());
+            assert!(!query.valid());
+        }
+        let expected = "codex:22635b11502532f4bbc60355";
+        query.tasks[0].trail_session_id = Some(expected.into());
+        assert!(query.valid());
+        assert!(!query.accepts(&answer));
+        answer.sessions[0].trail_session_id = Some(expected.into());
+        assert!(query.accepts(&answer));
+        query.tasks[0].trail_session_id = None;
+        assert!(!query.accepts(&answer));
     }
 }
