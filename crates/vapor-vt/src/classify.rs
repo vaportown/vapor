@@ -387,7 +387,8 @@ pub fn classify_claude_code_lines(lines: &[String]) -> ClaudeCodeState {
 /// - `FolderTrustDialog`: the folder question is the last block on the screen
 ///   ([`crate::read_folder_question`]).
 /// - `ClientResetWait`: the client's usage-limit notice is on the first row under an empty
-///   composer with no turn in progress.
+///   composer, or inline under `⎿` directly above an idle empty composer, with no turn in
+///   progress.
 /// - `Working`: the composer's status rows offer `esc to interrupt`, or a progress row sits
 ///   at the margin right above the composer.
 /// - `EmptyInputBox`: the composer is empty, or holds one of the client's own placeholders

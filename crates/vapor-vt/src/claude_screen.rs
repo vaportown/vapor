@@ -431,6 +431,53 @@ fn waiting_row_hint(row: &str) -> bool {
     is_dialog_hint(&row.to_ascii_lowercase().replace("esc to cancel", ""))
 }
 
+fn inline_gutter_body(row: &str) -> Option<(usize, &str)> {
+    let lead = indent(row);
+    if lead > 4 {
+        return None;
+    }
+    let after_mark = row[lead..].strip_prefix('⎿')?;
+    let body = after_mark.trim_start();
+    (!body.is_empty() && body.len() < after_mark.len()).then_some((lead, body.trim_end()))
+}
+
+fn matches_inline_limit_words(first: &str, cont: Option<&str>) -> bool {
+    if cont.is_none() && limit_notice(first) {
+        return true;
+    }
+    let Some(rest) = strip_prefix_norm_words(first, "You've hit your") else {
+        return false;
+    };
+    let has =
+        |needle: &str| contains_ci(rest, needle) || cont.is_some_and(|c| contains_ci(c, needle));
+    has("limit")
+        && (has("resets") || has("/upgrade") || has("/usage-credits") || has("/extra-usage"))
+}
+
+/// Claude Code's `<synthetic>` usage-limit response drawn inline under `⎿` right above an
+/// idle composer's top rule (`You've hit your weekly limit · resets ...`).
+fn inline_limit_notice(above: &[String]) -> bool {
+    let Some(end) = (above.len().saturating_sub(4)..above.len())
+        .rev()
+        .find(|&r| !is_blank(&above[r]))
+    else {
+        return false;
+    };
+    if let Some((_, body)) = inline_gutter_body(&above[end]) {
+        return matches_inline_limit_words(body, None);
+    }
+    let Some(prev) = end.checked_sub(1) else {
+        return false;
+    };
+    let Some((lead, body)) = inline_gutter_body(&above[prev]) else {
+        return false;
+    };
+    let cont = above[end].trim();
+    indent(&above[end]) >= lead + 2
+        && !cont.starts_with(['⏺', '❯', '›', '>', '⎿', '─', '•'])
+        && matches_inline_limit_words(body, Some(cont))
+}
+
 /// What Claude Code draws after a request fails for a reason a resend can cure (a dropped
 /// connection, an overloaded or failed server). Like the welcome example, it stands in for
 /// an empty draft.
@@ -489,15 +536,15 @@ pub(crate) fn composer_bounds(lines: &[String]) -> Option<(usize, usize, usize)>
 ///     Continuing automatically at 10pm · Esc to cancel · /usage-credits to continue now
 /// ```
 ///
-/// The notice is read only on the first row under the composer, which is the client's own
-/// and never conversation.
+/// The notice is read on the first row under the composer, or as the client's `<synthetic>`
+/// `⎿` limit response directly above an idle composer's top rule.
 pub(crate) fn composer(lines: &[String]) -> Option<Composer> {
     let (top, bottom, last) = composer_bounds(lines)?;
     let status = &lines[bottom + 1..=last];
-    let limit_notice = status.first().is_some_and(|l| limit_notice(l));
+    let status_limit_notice = status.first().is_some_and(|l| limit_notice(l));
     if status.iter().enumerate().any(|(row, l)| {
         is_pointer_row(l)
-            || if limit_notice && (1..=LIMIT_NOTICE_ROWS).contains(&row) {
+            || if status_limit_notice && (1..=LIMIT_NOTICE_ROWS).contains(&row) {
                 waiting_row_hint(l)
             } else {
                 is_dialog_hint(l)
@@ -533,6 +580,7 @@ pub(crate) fn composer(lines: &[String]) -> Option<Composer> {
             .rev()
             .find(|l| !is_blank(l) && !l.starts_with(char::is_whitespace) && !is_pointer_row(l))
             .is_some_and(|l| is_progress_row(l));
+    let limit_notice = status_limit_notice || (!working && inline_limit_notice(&lines[..top]));
     Some(Composer {
         empty,
         placeholder,
@@ -1799,5 +1847,67 @@ mod tests {
         ] {
             assert!(!asked(rows), "{rows:?}");
         }
+    }
+
+    #[test]
+    fn inline_synthetic_limit_notice_above_composer_reads_as_client_reset_wait() {
+        let inline = screen(&[
+            "❯ ship the patch",
+            "  ⎿  You've hit your weekly limit · resets Dec 18 at 3pm (America/New_York)",
+            "",
+            RULE,
+            "❯ ",
+            RULE,
+            "  ? for shortcuts",
+        ]);
+        assert_eq!(
+            crate::classify_claude_code_lines(&inline),
+            crate::ClaudeCodeState::ClientResetWait
+        );
+
+        let wrapped = screen(&[
+            "❯ ship the patch",
+            "  ⎿  You’ve hit your weekly limit · /upgrade or",
+            "     /usage-credits to continue",
+            "",
+            RULE,
+            "❯ ",
+            RULE,
+            "  ? for shortcuts",
+        ]);
+        assert_eq!(
+            crate::classify_claude_code_lines(&wrapped),
+            crate::ClaudeCodeState::ClientResetWait
+        );
+
+        // Quoted text without `⎿`, or an inline limit followed by a subsequent reply, stays
+        // an ordinary idle composer.
+        let quoted = screen(&[
+            "⏺ You've hit your weekly limit · resets Dec 18 at 3pm (America/New_York)",
+            "",
+            RULE,
+            "❯ ",
+            RULE,
+            "  ? for shortcuts",
+        ]);
+        assert_eq!(
+            crate::classify_claude_code_lines(&quoted),
+            crate::ClaudeCodeState::EmptyInputBox
+        );
+
+        let superseded = screen(&[
+            "❯ ship the patch",
+            "  ⎿  You've hit your weekly limit · resets Dec 18 at 3pm",
+            "⏺ Resumed after reset.",
+            "",
+            RULE,
+            "❯ ",
+            RULE,
+            "  ? for shortcuts",
+        ]);
+        assert_eq!(
+            crate::classify_claude_code_lines(&superseded),
+            crate::ClaudeCodeState::EmptyInputBox
+        );
     }
 }

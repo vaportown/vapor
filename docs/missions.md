@@ -17,7 +17,11 @@ vapor doctor
 vapor mission list
 ```
 
-Choose one way to create it. For a conversation about the brief, pace, and first visit, run `vapor mission setup`. After the agent saves the Mission, run `vapor mission list` again and use the ID from that list. The remaining examples assume an ID of `guide` and a wake event named `release.published`.
+To save a prompt for a manual start, open `vapor tui` on the project’s host. In **Sessions**, press **n**, type the prompt, and press **Ctrl+N**. Type a title and press **Tab** to choose a project. Review the folder, fuel, and instructions. **Ctrl+S** creates the Mission without starting a session. **Esc** returns to your prompt.
+
+If the reply is lost, choose **Retry** in the same review. After closing the terminal, check `vapor mission list` before creating another Mission.
+
+For a conversation about the brief, pace, and first visit, run `vapor mission setup`. After the agent saves the Mission, run `vapor mission list` again and use the ID from that list. The remaining examples assume an ID of `guide` and a wake event named `release.published`.
 
 To set those values yourself, skip the interview and use this command. Pick an unused ID. When a matching release arrives, the host can start a session and spend fuel from this allowance.
 

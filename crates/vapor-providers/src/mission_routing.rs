@@ -680,7 +680,7 @@ fn resolve_using(
     for a in vapor_core::rank_accounts(accounts, now) {
         if !crate::host_identity::local_enrollment(a, install.as_ref(), &hostname)
             || a.readiness != AccountReadiness::Ready
-            || claude_usage::account_limit(a, now)
+            || vapor_core::ranking::account_limit(a, now)
             || !order.iter().any(|f| f.provider() == a.provider)
         {
             continue;
@@ -807,6 +807,126 @@ pub fn metered_options<'a>(kind: ProviderKind, options: impl Iterator<Item = &'a
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+impl ModelRoute {
+    pub(crate) fn test_route_for(
+        account: &AccountRecord,
+        family: ModelFamily,
+        model: &str,
+        program: PathBuf,
+    ) -> Self {
+        Self {
+            account_id: account.id.clone(),
+            provider: account.provider,
+            family,
+            model: model.into(),
+            effort: "medium".into(),
+            program,
+            discovered_program: None,
+            profile_key: binding_key(account).expect("test account profile_key"),
+            managed_identity: None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod meter_limit_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use vapor_proto::{BasisPoints, QuotaGroup, QuotaWindow, UsageSnapshot};
+
+    #[test]
+    fn resolve_routes_skips_quota_exhausted_codex_and_antigravity_harnesses() {
+        let dir = std::env::temp_dir().join(format!(
+            "vapor-mission-limit-{}-{:x}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        fs::create_dir_all(dir.join("codex-profile")).unwrap();
+        fs::create_dir_all(dir.join(".gemini/antigravity-cli")).unwrap();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let full_window = QuotaWindow {
+            used: BasisPoints::FULL,
+            resets_at_secs: Some(now + 3_600),
+            window_secs: 18_000,
+        };
+        let codex = AccountRecord {
+            facets: BTreeMap::new(),
+            id: AccountId("codex:full".into()),
+            label: "Codex Full".into(),
+            provider: ProviderKind::Codex,
+            host_id: None,
+            pinned_host: None,
+            config_dir: Some(dir.join("codex-profile").to_string_lossy().into_owned()),
+            readiness: AccountReadiness::Ready,
+            usage: Some(UsageSnapshot {
+                observed_at_secs: now,
+                five_hour: Some(full_window.clone()),
+                weekly: None,
+                groups: vec![],
+                earned_reset_available: false,
+            }),
+            active_sessions: 0,
+            active_frontier_sessions: 0,
+            supports_images: true,
+        };
+        let agy = AccountRecord {
+            facets: BTreeMap::new(),
+            id: AccountId("antigravity:full".into()),
+            label: "AGY Full".into(),
+            provider: ProviderKind::Antigravity,
+            host_id: None,
+            pinned_host: None,
+            config_dir: Some(
+                dir.join(".gemini/antigravity-cli")
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+            readiness: AccountReadiness::Ready,
+            usage: Some(UsageSnapshot {
+                observed_at_secs: now,
+                five_hour: Some(full_window.clone()),
+                weekly: None,
+                groups: vec![QuotaGroup {
+                    name: "gemini".into(),
+                    models: vec!["gemini-3.1-pro-high".into()],
+                    five_hour: Some(full_window),
+                    weekly: None,
+                }],
+                earned_reset_available: false,
+            }),
+            active_sessions: 0,
+            active_frontier_sessions: 0,
+            supports_images: false,
+        };
+
+        let find_calls = AtomicUsize::new(0);
+        let result = resolve_using(
+            &dir,
+            &dir,
+            WorkClass::Taste,
+            &[codex, agy],
+            Discovery::Preview,
+            None,
+            |_| {
+                find_calls.fetch_add(1, Ordering::Relaxed);
+                None
+            },
+        );
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(
+            find_calls.load(Ordering::Relaxed),
+            0,
+            "exhausted Codex and Antigravity harnesses must be skipped before binary lookup"
+        );
+        assert_eq!(result, Ok(Vec::new()));
+    }
+}
 
 mod catalog;
 mod evidence;

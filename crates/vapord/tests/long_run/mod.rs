@@ -16,15 +16,21 @@ use std::path::Path;
 /// Every test of this binary the timed run leaves out, by its libtest name.
 const LONG_RUN: &[&str] = &[
     "a_name_task_plugin_replaces_the_built_in_namer_and_failures_fall_back_to_it",
+    "account_fixture_rejects_an_external_home_before_writing",
+    "automatic_titles_follow_the_newest_terminal_topic",
     "claim_reset_dispatches_to_claude_capability_plugin",
     "dispatch_persists_model_title_and_content_addressed_icon",
+    "emit_event_broadcasts_over_ws_and_triggers_observer_plugin",
+    "failing_route_dispatch_plugin_fails_open_to_default_plan",
+    "import_accounts_is_insert_only_and_preserves_existing_state",
     "invalid_routing_paths_and_plugin_json_fail_open_without_losing_the_rule_cap",
+    "plugins_list_and_test_endpoints",
     "reviewed_sessions::packaged_reader_finds_a_moved_row_and_withholds_a_retired_revision",
+    "route_dispatch_hook_plugin_overrides_routing_and_is_reported_by_routing_endpoint",
     "route_plugin_composition_preserves_bucket_intent_after_source_spill",
     "select_account_hook_prefers_ready_accounts_and_fails_open_for_ineligible_suggestions",
     "slow_naming_cannot_overwrite_a_newer_terminal_topic",
     "task_lifecycle_plugins_hear_each_transition_with_flat_task_fields",
-    "automatic_titles_follow_the_newest_terminal_topic",
     "triggers::a_run_action_runs_its_command_in_the_sandbox_with_the_event_on_stdin",
 ];
 

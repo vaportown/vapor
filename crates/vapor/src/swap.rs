@@ -36,6 +36,7 @@ use vapor_providers::interrupted::{
     ContinuationPolicy, DEFAULT_TAIL_BYTES, FailureKind, TurnFailure, antigravity_turn_failure,
     claude_turn_failure, codex_turn_failure, read_tail,
 };
+use vapor_providers::judge::{ReviewFailure, ReviewResult};
 use vapor_providers::mission_routing::{self, ModelRoute};
 use vapor_providers::{adapter_for, claude, codex, stage};
 use vapor_vt::screen::TerminalStatusEvent;
@@ -1217,6 +1218,31 @@ impl LivePty {
         }
     }
 
+    // spec[impl health.review.outcomes]
+    fn start_review_clock(
+        &self,
+        health: &health::Health,
+        approver: &Approver,
+        records: &[vapor_proto::ApprovalRecord],
+    ) {
+        // Count the time a replacement spent settling, but only if that
+        // exact menu opened a review. Keep the judge's deadline separate.
+        if health.enabled()
+            && let Some(frame) = &self.approval_progress
+            && frame.menu.is_some()
+        {
+            for record in records {
+                if record.state == ApprovalState::Reviewing {
+                    health.review_started(
+                        &record.approval_id,
+                        approver.effective_mode(),
+                        frame.since,
+                    );
+                }
+            }
+        }
+    }
+
     fn observe_launch_choice(&mut self, gate: &SessionApproval, view: &ScreenView, input: u64) {
         if self.screen.frame_complete() && self.screen.drawn_since_resize() {
             self.choice_audit.observe(
@@ -2185,8 +2211,8 @@ fn judge_with_accounts(
     policy: SessionPolicy,
     pending: impl Fn() -> bool,
     lookup: impl FnOnce() -> Result<Vec<AccountRecord>, String>,
-    judge: impl FnOnce(&[AccountRecord], &dyn Fn() -> bool) -> JudgeResult,
-) -> Option<JudgeResult> {
+    judge: impl FnOnce(&[AccountRecord], &dyn Fn() -> bool) -> ReviewResult,
+) -> Option<ReviewResult> {
     // Admit the call under the policy lock. A running judge must never delay
     // the switch, and the reader checks the revision again on its verdict.
     let current = || gate.if_current(policy, &pending) == Some(true);
@@ -2199,7 +2225,7 @@ fn judge_with_accounts(
     }
     let answer = match accounts {
         Ok(accounts) => judge(&accounts, &current),
-        Err(err) => judge(&[], &current).map_err(|_| err),
+        Err(err) => judge(&[], &current).map_err(|_| ReviewFailure::Unavailable(err)),
     };
     current().then_some(answer)
 }
@@ -2906,14 +2932,13 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     &self.config.extra_args,
                 )
             };
-        let judge_deadline_for = |judges: &vapor_providers::judge::JudgeConfig| -> Duration {
-            judges.timeout * u32::try_from(judges.judges.len().max(1)).unwrap_or(1)
-                + Duration::from_secs(15)
-        };
         let mut oversight = session_oversight(active.provider);
-        // Each judge gets its own time; past all of them, and a margin, the person decides.
-        let judge_deadline =
-            judge_deadline_for(&self.config.approvals.judges.effective_for(oversight));
+        let judge_deadline = self
+            .config
+            .approvals
+            .judges
+            .effective_for(oversight)
+            .review_deadline();
         let mut last_policy = self.approval_control.current();
         let may_prewarm = self.config.permits_judge_prewarm()
             && self.judge.is_none()
@@ -2930,7 +2955,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             .with_oversight(oversight),
         );
         approver.apply_session_policy(last_policy.enabled, false, now_secs());
-        let (judged_tx, judged_rx) = mpsc::channel::<(SessionPolicy, String, JudgeResult)>();
+        let (judged_tx, judged_rx) = mpsc::channel::<(SessionPolicy, String, ReviewResult)>();
         let mut facts = SessionFacts {
             private_mailbox: self.config.private_mailbox,
             cwd: self.config.cwd.clone(),
@@ -3363,7 +3388,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     oversight = session_oversight(active.provider);
                     approver.set_oversight(oversight);
                     let updated_judges = self.config.approvals.judges.effective_for(oversight);
-                    approver.set_judge_deadline(judge_deadline_for(&updated_judges));
+                    approver.set_judge_deadline(updated_judges.review_deadline());
                     park = None;
                     limit_input = None;
                     menu_input = None;
@@ -3640,19 +3665,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         &mut step,
                     );
                 }
-                // spec[impl health.review.outcomes]
                 // A judge may finish before the first event is delivered.
-                if self.health.enabled() {
-                    for record in &step.records {
-                        if record.state == ApprovalState::Reviewing {
-                            self.health.review_started(
-                                &record.approval_id,
-                                approver.effective_mode(),
-                                now,
-                            );
-                        }
-                    }
-                }
+                active.start_review_clock(&self.health, &approver, &step.records);
                 if let Some(key) = step.keys {
                     self.approval_control.if_current(policy, || {
                         active.send_approval_key(key, || selection.current(), &mut approver);
@@ -3694,8 +3708,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                                 accounts
                             },
                             |accounts, current| match &judge {
-                                Some(judge) => judge(&prompt),
-                                None => standby.run_judge_while(
+                                Some(judge) => judge(&prompt).map_err(ReviewFailure::Unavailable),
+                                None => standby.review_while(
                                     &judges,
                                     accounts,
                                     Some(&session_account),
@@ -6561,13 +6575,18 @@ mod tests {
                     },
                     |_, _| {
                         starts += 1;
-                        Err("judge".into())
+                        Err(ReviewFailure::Unavailable("judge".into()))
                     },
                 );
                 assert_eq!(lookups, 1);
                 assert_eq!(starts, usize::from(updates.is_empty()));
                 let error = if lookup_failed { "lookup" } else { "judge" };
-                assert_eq!(result, updates.is_empty().then(|| Err(error.into())));
+                assert_eq!(
+                    result,
+                    updates
+                        .is_empty()
+                        .then(|| Err(ReviewFailure::Unavailable(error.into())))
+                );
             }
         }
     }
@@ -6601,7 +6620,7 @@ mod tests {
                             pending.set(false);
                         }
                         assert!(!current());
-                        Err("late".into())
+                        Err(ReviewFailure::Unavailable("late".into()))
                     },
                 );
                 assert!(ran);
@@ -8402,6 +8421,65 @@ mod tests {
             || pty.screen.tail_text(40),
             &pty.modes,
         )
+    }
+
+    // spec[verify health.review.outcomes]
+    #[test]
+    fn health_times_the_next_request_from_its_first_complete_frame() {
+        use crate::approvals::ApprovalMode;
+        use health::ReviewStage;
+        let dir = tempfile::tempdir().unwrap();
+        let store = vapor_store::local_health::Development::in_state(dir.path());
+        store.configure(true).unwrap();
+        let health = health::Health::fixture(&store);
+        let (mut pty, _reader, _written, pace) = idle_handoff_client();
+        let mut approver = Approver::new(ApprovalMode::Auto, SessionId("s".into()), pace);
+        let start = Instant::now() - Duration::from_secs(1);
+        let at = |ms| start + Duration::from_millis(ms);
+        let (provider, menu, _, _) = approval_screens()[1];
+        pty.provider = provider;
+        pty.draw(menu.as_bytes());
+        let first = terminal_step(&mut approver, &mut pty, start);
+        assert!(first.judge.is_some());
+        pty.start_review_clock(&health, &approver, &first.records);
+        health.event(&PoolEvent::ApprovalUpdated(first.records[0].clone()));
+        pty.draw(menu.replace("cargo test", "cargo check").as_bytes());
+        assert!(
+            terminal_step(&mut approver, &mut pty, at(2))
+                .records
+                .is_empty()
+        );
+        // A different command appears before the intermediate one settles.
+        pty.draw(menu.replace("cargo test", "cargo fmt").as_bytes());
+        assert!(
+            terminal_step(&mut approver, &mut pty, at(8))
+                .records
+                .is_empty()
+        );
+        let step = terminal_step(&mut approver, &mut pty, at(26));
+        let (id, _) = step.judge.unwrap();
+        pty.start_review_clock(&health, &approver, &step.records);
+        health.review_stage(&id, ReviewStage::LookupStarted, at(30));
+        for record in step.records {
+            health.approval_context(&record, &approver);
+            health.event(&PoolEvent::ApprovalUpdated(record));
+        }
+        health.review_stage(&id, ReviewStage::AnswerWritten, at(48));
+        let mut final_record = approver.current_record().unwrap().clone();
+        final_record.state = ApprovalState::Approved;
+        health.event(&PoolEvent::ApprovalUpdated(final_record));
+        drop(health);
+        let a = store
+            .report(vapor_store::local_health::Scope::default())
+            .unwrap()
+            .current
+            .approvals;
+        assert_eq!((a.auto, a.approved, a.withdrawn), (2, 1, 1));
+        assert_eq!((a.queue_ms.count, a.queue_ms.p50), (1, Some(22)));
+        assert_eq!(
+            (a.request_to_write_ms.count, a.request_to_write_ms.p50),
+            (1, Some(40))
+        );
     }
 
     fn approval_screens() -> [(ProviderKind, &'static str, &'static str, &'static str); 3] {

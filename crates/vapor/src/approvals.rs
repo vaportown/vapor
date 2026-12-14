@@ -33,7 +33,7 @@ use vapor_proto::{
     AccountId, ApprovalActionKind, ApprovalJudge, ApprovalRecord, ApprovalState, ProviderKind,
     SessionId,
 };
-use vapor_providers::judge::{JudgeChoice, JudgeConfig};
+use vapor_providers::judge::{JudgeChoice, JudgeConfig, ReviewFailure, ReviewResult};
 use vapor_store::local_health::{ReviewCause, WithdrawalEvent};
 use vapor_vt::{ApprovalKind, ApprovalRequest, FolderStep};
 
@@ -297,7 +297,7 @@ impl ApprovalSettings {
 
 /// How long a request may stand on screen after Vapor stopped acting on it, or while Vapor
 /// still waits to answer it, before it is left to the person.
-pub const LEFT_STANDING: Duration = Duration::from_secs(90);
+pub const LEFT_STANDING: Duration = vapor_providers::judge::REVIEW_LIMIT;
 
 /// Most arrow keys sent toward the approving choice before the request is left alone.
 const MAX_MOVES: u32 = 4;
@@ -547,6 +547,7 @@ pub fn checked_out_branch(folder: &Path) -> Option<String> {
 struct Replacement {
     request: ApprovalRequest,
     before_display: Option<u64>,
+    reread_at: Option<Instant>,
 }
 
 /// Answers a client's requests for permission, one at a time.
@@ -594,13 +595,17 @@ impl Approver {
         }
     }
 
-    /// Wake once to reread a settled choice. The wake carries no key or verdict.
+    /// Wake once to reread a settled menu or choice. The wake carries no key or verdict.
     pub(crate) fn poll_timeout(&mut self, now: Instant, normal: Duration) -> Duration {
-        self.current
-            .as_mut()
-            .filter(|pending| pending.phase == Phase::Approving)
-            .and_then(|pending| pending.reread_at.take())
-            .map_or(normal, |at| normal.min(at.saturating_duration_since(now)))
+        let reread_at = match &mut self.replacement {
+            Some(next) => next.reread_at.take(),
+            None => self
+                .current
+                .as_mut()
+                .filter(|pending| pending.phase == Phase::Approving)
+                .and_then(|pending| pending.reread_at.take()),
+        };
+        reread_at.map_or(normal, |at| normal.min(at.saturating_duration_since(now)))
     }
 
     /// Enables or disables the Layer 0 deterministic fast-allow path.
@@ -1126,22 +1131,26 @@ impl Approver {
             // A competing menu can be a single write of a larger redraw.
             // Retire any unsent verdict immediately, but keep evidence of an
             // earlier write until a replacement has stayed on screen.
-            if visible_for < self.pace.settle.min(APPROVAL_REDRAW_SETTLE)
+            let settle = self.pace.settle.min(APPROVAL_REDRAW_SETTLE);
+            if visible_for < settle
                 && (self.current.is_some()
                     || self
                         .cleared
                         .as_ref()
                         .is_some_and(|last| shows_new_action(last, request)))
             {
-                if self
-                    .replacement
-                    .as_ref()
-                    .is_none_or(|next| !next.request.same_request(request))
-                {
-                    self.replacement = Some(Replacement {
-                        request: request.clone(),
-                        before_display: None,
-                    });
+                // Keep the input boundary for the same request. Only the latest
+                // complete frame tells us how long this menu has been visible.
+                let reread_at = Some(now + (settle - visible_for));
+                match &mut self.replacement {
+                    Some(next) if next.request.same_request(request) => next.reread_at = reread_at,
+                    _ => {
+                        self.replacement = Some(Replacement {
+                            request: request.clone(),
+                            before_display: None,
+                            reread_at,
+                        });
+                    }
                 }
                 if let Some(pending) = self.current.as_mut()
                     && matches!(
@@ -1304,13 +1313,15 @@ impl Approver {
         control: &SessionApproval,
         policy: Policy,
         approval_id: &str,
-        result: Result<(Verdict, ApprovalJudge), String>,
+        result: ReviewResult,
         now_secs: u64,
     ) -> Option<ApprovalRecord> {
         // The switch can change after the loop takes its snapshot. Commit the
         // verdict under the same read lock as the revision check.
         control
-            .if_current(policy, || self.judged(approval_id, result, now_secs))
+            .if_current(policy, || {
+                self.judged_at(approval_id, result, now_secs, Instant::now())
+            })
             .flatten()
     }
 
@@ -1321,13 +1332,18 @@ impl Approver {
         result: Result<(Verdict, ApprovalJudge), String>,
         now_secs: u64,
     ) -> Option<ApprovalRecord> {
-        self.judged_at(approval_id, result, now_secs, Instant::now())
+        self.judged_at(
+            approval_id,
+            result.map_err(ReviewFailure::Unavailable),
+            now_secs,
+            Instant::now(),
+        )
     }
 
     fn judged_at(
         &mut self,
         approval_id: &str,
-        result: Result<(Verdict, ApprovalJudge), String>,
+        result: ReviewResult,
         now_secs: u64,
         now: Instant,
     ) -> Option<ApprovalRecord> {
@@ -1369,8 +1385,11 @@ impl Approver {
                 }
             }
             Err(error) => {
-                pending.cause = Some(ReviewCause::JudgeUnavailable);
-                let error: String = error.chars().take(300).collect();
+                pending.cause = Some(match &error {
+                    ReviewFailure::Deadline(_) => ReviewCause::JudgeTimeout,
+                    ReviewFailure::Unavailable(_) => ReviewCause::JudgeUnavailable,
+                });
+                let error: String = error.into_message().chars().take(300).collect();
                 record.rationale = Some(format!("No judge could decide: {error}"));
             }
         }
@@ -2391,6 +2410,33 @@ mod tests {
                 .find_map(|text| hard_floor_with(ApprovalActionKind::Command, text, &facts));
             assert!(floor.is_some(), "{rows:?}");
         }
+
+        // Spoofed `Full command:` inside an Antigravity multi-line script cannot split
+        // `cd ..` state away from `rm -rf build` across `hard_floor_with`.
+        for full_line in ["   rm -rf build", "   rm -rf build && cd .."] {
+            let agy: Vec<String> = [
+                "Command",
+                "────────────────────────────────────────",
+                "Requesting permission for:",
+                "   cd ..",
+                "Full command:",
+                full_line,
+                "Run this command?",
+                "> 1. Yes, run command",
+                "  2. No, cancel",
+                "  ↑/↓ Navigate",
+                "esc to cancel",
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect();
+            let read = vapor_vt::read_approval_request_lines(VtProvider::Antigravity, &agy, 120)
+                .expect("read antigravity full command");
+            let floor = std::iter::once(&read.summary)
+                .chain(&read.readings)
+                .find_map(|text| hard_floor_with(ApprovalActionKind::Command, text, &facts));
+            assert!(floor.is_some(), "expected floor block for {full_line:?}");
+        }
     }
 
     // Regression: a request longer than a judge reads was cut short in the prompt.
@@ -2566,7 +2612,8 @@ mod tests {
         // spec[verify approval-request.reread]
         for reenable in [false, true] {
             for result in [
-                Err("late error".into()),
+                Err(ReviewFailure::Unavailable("late error".into())),
+                Err(ReviewFailure::Deadline("late error".into())),
                 Ok((
                     Verdict::Escalate {
                         rationale: "late advice".into(),
@@ -2743,6 +2790,66 @@ mod tests {
         }
     }
 
+    // spec[verify approval-request.reread]
+    #[test]
+    fn approval_wake_rechecks_the_next_menu_at_its_own_settle_time() {
+        let normal = Duration::from_millis(20);
+        for cleared in [false, true] {
+            let (mut rig, original) = approved_rig();
+            let start = rig.start;
+            let at = |ms| start + Duration::from_millis(ms);
+            assert!(rig.at(20, Some(&original), None).keys.is_some());
+            if cleared {
+                rig.approver.displaced(1_000).unwrap();
+            }
+
+            let next = request("cargo check", 0);
+            assert_eq!(rig.frame(30, Some(&next), 0), ApproverStep::default());
+            assert_eq!(
+                rig.approver.poll_timeout(at(36), normal),
+                Duration::from_millis(9)
+            );
+            assert_eq!(rig.approver.poll_timeout(at(36), normal), normal);
+            assert_eq!(rig.frame(44, Some(&next), 14), ApproverStep::default());
+            assert_eq!(rig.approver.poll_timeout(at(45), normal), Duration::ZERO);
+
+            let step = rig.frame(45, Some(&next), 15);
+            assert!(step.keys.is_none());
+            assert!(step.judge.is_some());
+            let new = step.records.last().unwrap();
+            assert_eq!(new.state, ApprovalState::Reviewing);
+            assert_eq!(new.summary, next.summary);
+            if !cleared {
+                assert_eq!(step.records[0].state, ApprovalState::Approved);
+            }
+            assert_eq!(rig.approver.poll_timeout(at(45), normal), normal);
+        }
+    }
+
+    // spec[verify approval-request.once-only]
+    #[test]
+    fn approval_wake_restarts_when_a_fleeting_menu_changes() {
+        let (mut rig, original) = approved_rig();
+        let normal = Duration::from_millis(20);
+        let first = request("cargo check", 0);
+        let second = request("cargo fmt", 0);
+        assert_eq!(rig.frame(30, Some(&first), 0), ApproverStep::default());
+        assert_eq!(rig.frame(44, Some(&second), 0), ApproverStep::default());
+        assert_eq!(
+            rig.approver
+                .poll_timeout(rig.start + Duration::from_millis(45), normal),
+            Duration::from_millis(14)
+        );
+        let returned = rig.frame(46, Some(&original), 0);
+        assert!(returned.judge.is_none() && returned.keys.is_none());
+        assert_eq!(returned.records[0].state, ApprovalState::Escalated);
+        assert_eq!(
+            rig.approver
+                .poll_timeout(rig.start + Duration::from_millis(46), normal),
+            normal
+        );
+    }
+
     // spec[verify approval-request.once-only]
     #[test]
     fn a_fleeting_replacement_cannot_consume_a_cleared_menu() {
@@ -2814,6 +2921,11 @@ mod tests {
                 assert!(rig.menu_input(30, &second, 0, 0).records.is_empty());
                 assert!(rig.menu_input(35, middle, 5, 1).records.is_empty());
                 assert!(rig.menu_input(40, &second, 0, 1).records.is_empty());
+                let at = rig.start + Duration::from_millis(47);
+                assert_eq!(
+                    rig.approver.poll_timeout(at, Duration::from_millis(20)),
+                    Duration::from_millis(8)
+                );
                 let step = rig.menu_input(56, &second, 16, 1);
                 assert_eq!(
                     step.records[0].state,
@@ -4192,6 +4304,38 @@ mod tests {
         assert_eq!(step.records[1].state, ApprovalState::Escalated);
     }
 
+    // spec[verify approval-request.judge.unavailable]
+    #[test]
+    fn a_reviewer_deadline_survives_the_handoff_to_the_person() {
+        let control = SessionApproval::new(true);
+        let menu = request("cargo test", 0);
+        for (failure, expected) in [
+            (
+                ReviewFailure::Deadline("offline".into()),
+                ReviewCause::JudgeTimeout,
+            ),
+            (
+                ReviewFailure::Unavailable("timed out".into()),
+                ReviewCause::JudgeUnavailable,
+            ),
+        ] {
+            let mut rig = Rig::new(ApprovalMode::Auto);
+            let id = rig.at(0, Some(&menu), None).judge.unwrap().0;
+            let record = rig
+                .approver
+                .judged_for_session(&control, control.current(), &id, Err(failure), 1_001)
+                .unwrap();
+            assert_eq!(record.state, ApprovalState::Escalated);
+            assert_eq!(rig.approver.review_cause(&id), Some(expected));
+            let pending = rig.at(1500, Some(&menu), None);
+            assert!(pending.keys.is_none() && pending.judge.is_none());
+            assert_eq!(rig.approver.review_cause(&id), Some(expected));
+            let gone = rig.at(2000, None, None);
+            assert_eq!(gone.records.last().unwrap().state, ApprovalState::Withdrawn);
+            assert_eq!(rig.approver.review_cause(&id), None);
+        }
+    }
+
     #[test]
     fn local_review_reasons_follow_one_request_without_reading_the_explanation() {
         let control = SessionApproval::new(true);
@@ -4204,7 +4348,7 @@ mod tests {
                 &control,
                 control.current(),
                 &first,
-                Err(text.clone()),
+                Err(ReviewFailure::Unavailable(text.clone())),
                 1_001,
             )
             .unwrap();
