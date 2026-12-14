@@ -784,7 +784,7 @@ fn fast_allow_command(
         if raw.is_empty() {
             continue;
         }
-        let (cmd_words, redirects) = split_redirects(&raw);
+        let (cmd_words, redirects) = split_redirects(raw);
         for (input, target) in &redirects {
             if !input && !safe_path(target, &possible_cwds) {
                 return None;
@@ -1314,7 +1314,6 @@ fn command_floor(line: &str, facts: &FloorFacts<'_>, depth: usize) -> Option<&'s
                 }
             }
         }
-        let (words, redirects) = split_redirects(&raw);
         let inner = FloorFacts {
             cwd: &cwd,
             home,
@@ -1331,6 +1330,7 @@ fn command_floor(line: &str, facts: &FloorFacts<'_>, depth: usize) -> Option<&'s
                 branch = None;
             }
         }
+        let (words, redirects) = split_redirects(raw);
         // Inline code that names a file that runs later, such as `open('~/.zshrc', 'a')`.
         if inline_code(&words)
             .iter()
@@ -1469,18 +1469,17 @@ fn base(word: &str) -> &str {
 /// `words` split into the command's own words and its redirections, such as `> /dev/null`,
 /// `2>&1`, `>>log` and `< input`. Each redirection is whether it reads, and the file it
 /// names; `2>&1`, here-documents and here-strings name none.
-fn split_redirects(words: &[String]) -> (Vec<String>, Vec<(bool, String)>) {
-    let mut out = Vec::new();
+fn split_redirects(mut words: Vec<String>) -> (Vec<String>, Vec<(bool, String)>) {
     let mut redirects = Vec::new();
     let mut pending: Option<bool> = None;
     let mut skip_next = false;
-    for word in words {
+    words.retain_mut(|word| {
         if std::mem::take(&mut skip_next) {
-            continue;
+            return false;
         }
         if let Some(input) = pending.take() {
-            redirects.push((input, word.clone()));
-            continue;
+            redirects.push((input, std::mem::take(word)));
+            return false;
         }
         let bare = word.trim_start_matches(|c: char| c.is_ascii_digit() || c == '&');
         if bare.starts_with('>') || bare.starts_with('<') {
@@ -1488,22 +1487,22 @@ fn split_redirects(words: &[String]) -> (Vec<String>, Vec<(bool, String)>) {
             if bare.starts_with("<<") {
                 // A here-document's delimiter or a here-string's text, not a file.
                 skip_next = bare.trim_start_matches('<').is_empty();
-                continue;
+                return false;
             }
             let target = bare.trim_start_matches(['>', '<', '|']);
             if target.starts_with('&') {
-                continue;
+                return false;
             }
             if target.is_empty() {
                 pending = Some(input);
             } else {
                 redirects.push((input, target.to_string()));
             }
-            continue;
+            return false;
         }
-        out.push(word.clone());
-    }
-    (out, redirects)
+        true
+    });
+    (words, redirects)
 }
 
 /// The command lines inside `$(…)` and backquotes in `word`, which the shell runs first.
@@ -2630,7 +2629,7 @@ fn reads_secrets(words: &[String]) -> Option<&'static str> {
         .filter(|(i, w)| {
             !w.starts_with("--env-file=") && (*i == 0 || checked[i - 1] != "--env-file")
         })
-        .flat_map(|(_, w)| path_tokens(w).collect::<Vec<_>>())
+        .flat_map(|(_, w)| path_tokens(w))
         .any(|t| secret_path(&t, false))
         .then_some(SECRETS)
 }
@@ -2641,7 +2640,7 @@ fn reads_secrets(words: &[String]) -> Option<&'static str> {
 /// unless they sit in a folder of secrets.
 fn names_secret_file(request: &str, facts: &FloorFacts<'_>) -> bool {
     request
-        .split(|c: char| c.is_whitespace() || "'\";|&()<>`=,@{}".contains(c))
+        .split(path_separator)
         .map(|t| t.trim_end_matches(':'))
         .filter(|t| !t.is_empty())
         .any(|token| {
@@ -2663,9 +2662,15 @@ fn names_secret_file(request: &str, facts: &FloorFacts<'_>) -> bool {
         })
 }
 
-/// Words of `text` that could be paths, split at whitespace and shell punctuation.
+fn path_separator(c: char) -> bool {
+    c.is_whitespace()
+        || matches!(c, '\'' | '"' | '`' | '(' | ')' | '{' | '}')
+        || matches!(c, ';' | '|' | '&' | '<' | '>' | '=' | ',' | '@')
+}
+
+/// Command paths also split at variable references and path list separators.
 fn path_tokens(text: &str) -> impl Iterator<Item = String> + '_ {
-    text.split(|c: char| c.is_whitespace() || "'\";|&()<>`$=,@{}:".contains(c))
+    text.split(|c| path_separator(c) || matches!(c, '$' | ':'))
         .filter(|t| !t.is_empty())
         .map(str::to_ascii_lowercase)
 }
@@ -2870,6 +2875,56 @@ mod tests {
 
     // spec[verify approval-request.floor]
     #[test]
+    fn checking_redirects_reuses_the_words_on_each_reading() {
+        let words = words("cargo test < input 2> log --lib >out 2>&1 << END");
+        let buffer = words.as_ptr();
+        let first = words[0].as_ptr();
+        let (commands, redirects) = split_redirects(words);
+        assert_eq!(commands, ["cargo", "test", "--lib"]);
+        assert_eq!(
+            redirects,
+            [
+                (true, "input".into()),
+                (false, "log".into()),
+                (false, "out".into())
+            ]
+        );
+        assert_eq!(commands.as_ptr(), buffer);
+        assert_eq!(commands[0].as_ptr(), first);
+    }
+
+    // spec[verify approval-request.floor]
+    #[test]
+    fn redirect_targets_stay_separate_from_command_words() {
+        for (line, expected, targets) in [
+            ("cat <<TAG arg <<< text", vec!["cat", "arg"], vec![]),
+            (
+                "cat <in >|out 2>&1",
+                vec!["cat"],
+                vec![(true, "in"), (false, "out")],
+            ),
+            (
+                "cat > a >> b < c",
+                vec!["cat"],
+                vec![(false, "a"), (false, "b"), (true, "c")],
+            ),
+            ("cat < >next 2>", vec!["cat"], vec![(true, ">next")]),
+        ] {
+            let (command, redirects) = split_redirects(words(line));
+            assert_eq!(command, expected, "{line}");
+            assert_eq!(
+                redirects
+                    .iter()
+                    .map(|(input, path)| (*input, path.as_str()))
+                    .collect::<Vec<_>>(),
+                targets,
+                "{line}"
+            );
+        }
+    }
+
+    // spec[verify approval-request.floor]
+    #[test]
     fn an_unsplit_command_borrows_the_reading() {
         for command in [
             "cat notes.txt",
@@ -2914,6 +2969,20 @@ mod tests {
 
     // spec[verify approval-request.floor]
     proptest::proptest! {
+        #[test]
+        fn command_and_tool_paths_keep_their_own_separators(
+            chars in proptest::collection::vec(proptest::prelude::any::<char>(), 0..64)
+        ) {
+            let text: String = (0_u8..=127).map(char::from).chain(chars).collect();
+            let common = |c: char| c.is_whitespace() || "'\";|&()<>`=,@{}".contains(c);
+            let expected = text
+                .split(|c| common(c) || c == '$' || c == ':')
+                .filter(|t| !t.is_empty())
+                .map(str::to_ascii_lowercase);
+            proptest::prop_assert!(text.split(path_separator).eq(text.split(common)));
+            proptest::prop_assert!(path_tokens(&text).eq(expected));
+        }
+
         #[test]
         fn direct_readings_match_the_shell_scanners(
             chars in proptest::collection::vec(
