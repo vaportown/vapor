@@ -195,6 +195,7 @@ The host runs at most four commands at once across all triggers. Other firings w
 
 A zero exit lets the next action run. A launch failure, signal, nonzero exit, or timeout stops the firing. The default timeout is 60 seconds. At the deadline the host sends `SIGTERM` and then `SIGKILL` to the process group. Look for `trigger.action.finished` or `trigger.action.failed` for the outcome and exit status.
 
+<!-- claim[trigger.output] -->
 The firing also retains duration and the first 2,048 bytes of each output stream, with a count of omitted bytes. `vapor trigger firings` filters control characters. A local program that can read the daemon can read this output, including other users on a shared machine with an unauthenticated loopback listener. Keep secrets out of it. The event log omits command output.
 
 ### When the daemon stops
@@ -433,4 +434,5 @@ Unsupported keys fail validation. A stale revision gets HTTP 409. Repeating a re
 
 The host names the limit when it rejects a definition. Neither list is paginated. `GET /v2/triggers` returns up to 1,000 triggers. The firings route returns up to 500 recent rows.
 
+<!-- watch[trigger.output,event.content] -->
 The event log carries IDs, counts, names, and the `data` you chose for `emit`. The host leaves out the session prompt and command output. Firing results can include text printed by a command, subject to the output limit.

@@ -19,21 +19,26 @@ The last column ties four events to one question. Position 9 records an answer. 
 
 ## Read the next page
 
+<!-- claim[event.log] -->
 `vapord` keeps one ordered log per host in `vapor.db`. Each event has a position called `seq`. Substitute a position from your own output.
 
+<!-- watch[event.log] -->
 ```sh
 vapor event show 9
 vapor event ls --after 9 --limit 2
 ```
 
+<!-- claim[event.log] -->
 The second command starts after position 9, so the first event in this example is the resolution at 10. Save the last position you processed together with the log’s identity. Another machine can have an unrelated event at the same position.
 
+<!-- watch[event.log] -->
 Use `vapor event types` to see the event names this host understands. For an exact match use `--type session.ended`. A trailing dot selects a family. For example, `vapor event tail --type harness.` follows changes to subscriptions. To test whether a rule would act on an earlier event, pass its position to [`vapor trigger test`](triggers.md#test-a-trigger-before-enabling-it).
 
 ## What an event holds
 
 Here is a session start as it appears in the log. The two timestamps distinguish when the wrapper started the session from when the host recorded it.
 
+<!-- watch[event.log,event.content] -->
 ```json
 {
   "seq": 412,
@@ -55,6 +60,7 @@ Here is a session start as it appears in the log. The two timestamps distinguish
 
 ### Identify the session
 
+<!-- claim[event.log] -->
 At position `412`, `subject` is `session/7f2c9a`. Look up `7f2c9a` in the session list. The wrapper calls the same run `sess-01`. You can follow that name in `data.wrapper_session` even if a report arrived before the daemon had a session record. An early report uses `wrapper-session/<id>` as its subject.
 
 Other subjects follow the same `<kind>/<id>` convention. A harness change can refer to `harness/<id>` and a lease to `lease/<token>`.
@@ -78,8 +84,10 @@ The daemon assigns `trust`. Here is how to interpret it.
 
 A report can cause the session record to change. That change points to the report and inherits its trust mark. If the daemon later names the session or wakes a Mission independently, that work gets its own `internal` mark.
 
+<!-- claim[event.content] -->
 Built-in events carry IDs, states, counts, and times. They leave out prompts, window titles, attention messages, working directories, transcript paths, harness labels, and model output. Look in the corresponding client for those details.
 
+<!-- claim[event.content] -->
 A [trigger](triggers.md) can write a `user.` event with the `data` you supply. Anyone who can read the log can see that data. Keep private text out of it. The v1 socket and plugin payloads have their own formats and can contain text.
 
 ## Event types

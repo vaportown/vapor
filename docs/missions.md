@@ -75,6 +75,7 @@ With a 0.7.4 or later host, `vapor mission list` and `vapor mission show guide` 
 
 ## Set the pace with fuel
 
+<!-- claim[trail.record] -->
 One fuel represents one US cent of API-equivalent usage at Trail's reference rates. Your provider's subscription and quota windows govern harness availability. [How Trail measures fuel](https://github.com/vaportown/vapor-trail#fuel-budgets-and-subscription-value)
 
 The example starts with 90 fuel. Its allowance refills continuously at 60 fuel per day, up to 90. Before a pass starts, Vapor sets aside 30 fuel. The agent can finish its work if it uses more. If a pass begins with 30 fuel and uses 42, its balance falls to −12 before refill. At 60 per day, it takes about 16 hours and 48 minutes to reach 30 again.
@@ -141,16 +142,21 @@ If the command you sent included a Mission ID **before** `--json-stdin`, you’r
 
 ### Check whether the agent recorded a checkpoint
 
+<!-- watch[mission.checkpoint] -->
 Suppose the agent fixed the first exercise and returned to an empty prompt. The host needs a checkpoint to learn what should happen next. Read `vapor mission passes guide` before starting another pass. You can check whether the installed wrapper describes [checkpoint reminders](../crates/vapor/src/checkpoint_reminder.rs) with this command.
 
+<!-- watch[mission.checkpoint] -->
 ```sh
 vapor guide | grep VAPOR_MISSION_CHECKPOINT_REMINDERS
 ```
 
+<!-- claim[mission.checkpoint] -->
 On builds with that option, reminders are off by default. A person can start `vapord` with `VAPOR_MISSION_CHECKPOINT_REMINDERS=1` to allow one extra turn per pass. With Vapor Approve and automatic continuation enabled, a successful turn that leaves an empty editor can prompt the same session for the missing checkpoint.
 
+<!-- claim[mission.checkpoint] -->
 Pausing or editing the Mission or asking a person cancels the reminder up to the host’s final approval. A later pause cannot recall that approval. The wrapper checks for human input, Vapor Approve, and a host request less than ten seconds old before typing and before submitting.
 
+<!-- claim[mission.checkpoint] -->
 A `checkpoint_reminder` value of `submitted` confirms submission of the reminder. With `delivery_unconfirmed`, inspect the session before sending anything. In both cases, use the checkpoint itself to learn what the agent decided.
 
 ### Coordinate a work item in Vapor Forum
