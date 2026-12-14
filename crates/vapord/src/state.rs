@@ -272,6 +272,7 @@ struct RoutedLaunch {
         vapor_store::session_views::DispatchKey,
         vapor_proto::dispatch::ReceiptAction,
     )>,
+    attached_file: Option<vapor_files::FileId>,
 }
 
 /// Error returned by [`DaemonState::dispatch_task`].
@@ -2282,12 +2283,14 @@ impl DaemonState {
     pub(crate) async fn dispatch_routed(
         &self,
         req: vapor_proto::dispatch::RoutedDispatchRequest,
+        attached_file: Option<vapor_files::FileId>,
     ) -> Result<DispatchResponse, DispatchError> {
         let key = vapor_store::session_views::DispatchKey::for_request(&req)
             .map_err(DispatchError::Failed)?;
         let route = RoutedLaunch {
             choice: req.route.choice,
             receipt: key.clone().zip(req.receipt.map(|r| r.action)),
+            attached_file,
         };
         let dispatch = DispatchRequest {
             prompt: req.prompt,
@@ -2437,11 +2440,14 @@ impl DaemonState {
         // Serialize the receipt check, first reservation, and launch with pane placement.
         // spec[ref writing.send.once-per-request]
         let _dispatch_guard = self.inner.dispatch_lock.lock().await;
-        let selection = route
-            .as_ref()
-            .map(|r| r.choice)
-            .filter(|&choice| choice != vapor_proto::dispatch::ModelChoice::Auto);
-        let receipt = route.and_then(|r| r.receipt);
+        let (selection, receipt, attached_file) = match route {
+            Some(r) => (
+                (r.choice != vapor_proto::dispatch::ModelChoice::Auto).then_some(r.choice),
+                r.receipt,
+                r.attached_file,
+            ),
+            None => (None, None, None),
+        };
         if let Some((key, action)) = &receipt {
             use vapor_store::session_views::DispatchLookup;
             match self.lookup_launch(key.clone()).await? {
@@ -2815,6 +2821,19 @@ impl DaemonState {
             origin: TaskOrigin::Dispatch,
             facets,
         };
+
+        if let Some(file_id) = attached_file {
+            crate::files::capture::grant_to_session(self.clone(), file_id, task_id.clone())
+                .await
+                .map_err(|(_, body)| {
+                    DispatchError::Failed(
+                        body["error"]
+                            .as_str()
+                            .unwrap_or("could not grant attached file to session")
+                            .to_owned(),
+                    )
+                })?;
+        }
 
         if let Some((run, _, _)) = mission {
             let claimed = self

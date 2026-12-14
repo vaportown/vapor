@@ -36,6 +36,21 @@ collect_chunks() {
 }
 cumulus check --require-reviews --summary
 collect_chunks > original.json
+
+# Replay the linked lookup with fixed commands. Never execute retrieved text.
+grep -Fq '(docs/field-memory.md#find-the-passage-behind-a-claim)' "$root/README.md"
+grep -Fxq '## Find the passage behind a claim' "$guide"
+grep -Fxq 'cumulus chunks field.evidence --jsonl' "$guide"
+grep -Fxq 'cumulus explain field.evidence' "$guide"
+location="$(cumulus chunks field.evidence --jsonl | jq -ser --slurpfile all original.json --rawfile doc "$guide" '
+  select(. == ($all[0] | map(select(.claim == "field.evidence")))) |
+  .[0] as $p |
+  select($p.status == "ok" and $p.assessment == "supported" and
+    ($doc | split("\n") | .[$p.startLine - 1:$p.endLine] | join("\n")) == $p.text) |
+  $p.path + ":" + ($p.line | tostring)')"
+cumulus explain field.evidence > explanation.txt
+grep -Fq "$location " explanation.txt
+
 printf '\n\n' > "$guide"
 cat "$root/$guide" >> "$guide"
 collect_chunks > moved.json

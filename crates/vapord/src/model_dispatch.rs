@@ -133,6 +133,7 @@ async fn dispatch(
             "This host has no qualified Ultra launch mode. Turn off Ultra or select another host.",
         ));
     }
+    let mut attached_file = None;
     if let Some(capture) = capture {
         if rule != HostRule::Relay {
             return Err(refused(
@@ -153,7 +154,7 @@ async fn dispatch(
         // Reserve the reference before importing. No mobile path or original
         // file name enters the prompt, task, or event log.
         let reference = |id: &str| {
-            format!("\n\nRead the attached file on this host with `vapor files path {id}`.")
+            format!("\n\nRead the attached file on this host with `vapor files cat {id}`.")
         };
         if req.prompt.len() + reference("f_00000000000000000000000000").len()
             > vapor_core::dispatch::MAX_DIRECT_PROMPT_BYTES
@@ -165,16 +166,18 @@ async fn dispatch(
         }
         let id = capture.import(state.clone()).await?;
         req.prompt.push_str(&reference(id.as_str()));
+        attached_file = Some(id);
     }
     let receipt = req.receipt.clone();
-    let result = crate::spawn_background(async move { state.dispatch_routed(req).await })
-        .await
-        .map_err(|_| {
-            refused(
-                StatusCode::BAD_GATEWAY,
-                "The host did not confirm the session start.",
-            )
-        })?;
+    let result =
+        crate::spawn_background(async move { state.dispatch_routed(req, attached_file).await })
+            .await
+            .map_err(|_| {
+                refused(
+                    StatusCode::BAD_GATEWAY,
+                    "The host did not confirm the session start.",
+                )
+            })?;
     result.map(|response| Json(RoutedDispatchResponse { task:response.task, receipt })).map_err(|error| match error {
         DispatchError::BadRequest(detail) => {
             let message = match detail.as_str() {

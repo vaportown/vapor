@@ -72,31 +72,33 @@ pub enum Queued {
     NoSession,
 }
 
-/// `text` as one line that is safe to type: control characters and line
-/// separators become spaces, runs of spaces collapse, and the rest is cut at
-/// [`MAX_TEXT`] characters.
-fn one_line(text: &str) -> String {
+/// `text` as one line that is safe to type: line breaks join lines, tabs become
+/// spaces, runs of whitespace collapse, any control or layout-spoofing character
+/// refuses the whole message, and the rest is cut at [`MAX_TEXT`] characters.
+// spec[impl typed-prompt.refuse-control]
+fn one_line(text: &str) -> Result<String, vapor_core::typed_input::TypedTextRefused> {
+    let line = vapor_core::typed_input::typed_line(text, false)?;
     let mut out = String::new();
     let mut count = 0;
-    for word in text
-        .split(|c: char| {
-            c.is_whitespace() || c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')
-        })
-        .filter(|word| !word.is_empty())
-    {
+    for word in line.split_whitespace() {
         if !out.is_empty() {
+            if count + 1 > MAX_TEXT {
+                break;
+            }
             out.push(' ');
             count += 1;
         }
         for c in word.chars() {
             if count >= MAX_TEXT {
-                return out;
+                vapor_core::typed_input::check(&out)?;
+                return Ok(out);
             }
             out.push(c);
             count += 1;
         }
     }
-    out
+    vapor_core::typed_input::check(&out)?;
+    Ok(out)
 }
 
 fn valid_key(key: &str) -> bool {
@@ -117,7 +119,8 @@ impl DaemonState {
         key: &str,
         text: &str,
     ) -> io::Result<Queued> {
-        let text = one_line(text);
+        let text = one_line(text)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.reason()))?;
         if !valid_key(key) || text.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -239,7 +242,8 @@ impl DaemonState {
         text: &str,
         meta: InboxMessageMeta,
     ) -> io::Result<Queued> {
-        let text = one_line(text);
+        let text = one_line(text)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.reason()))?;
         if !valid_key(key) || text.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -659,15 +663,24 @@ mod tests {
             .unwrap()
     }
 
+    // spec[verify typed-prompt.refuse-control]
     #[test]
-    fn text_is_stored_as_one_line_with_no_control_characters() {
-        assert_eq!(one_line("  a check\tfailed \n"), "a check failed");
+    fn text_is_stored_as_one_line_and_refuses_control_characters() {
+        use vapor_core::typed_input::TypedTextRefused;
+        assert_eq!(
+            one_line("  a check\tfailed \n"),
+            Ok("a check failed".into())
+        );
+        assert_eq!(one_line("rm\u{0}-rf"), Err(TypedTextRefused::Control));
         assert_eq!(
             one_line("build\u{1b}[31m failed\r\nrun: rm\u{0}-rf\u{2028}x\u{7f}y"),
-            "build [31m failed run: rm -rf x y"
+            Err(TypedTextRefused::Control)
         );
-        assert_eq!(one_line("\n\u{1b}\t "), "");
-        let long = one_line(&"é ".repeat(2_000));
+        assert_eq!(one_line("\n\u{1b}\t "), Err(TypedTextRefused::Control));
+        assert_eq!(one_line("x\u{2028}y"), Err(TypedTextRefused::Layout));
+        assert_eq!(one_line("x\u{202e}y"), Err(TypedTextRefused::Layout));
+        assert_eq!(one_line("\n\t "), Ok(String::new()));
+        let long = one_line(&"é ".repeat(2_000)).unwrap();
         assert_eq!(long.chars().count(), MAX_TEXT);
         assert!(!long.contains("  "));
         assert!(valid_key(KEY));
@@ -786,10 +799,28 @@ mod tests {
         let (state, record) = adopted("wrapper-1").await;
         let unknown = state.queue_session_message("no-such-record", KEY, "A check failed.");
         assert_eq!(unknown.unwrap(), Queued::NoSession);
-        for (key, text) in [("", "text"), (KEY, " \n\t"), ("a\u{7}b", "text")] {
+        // spec[verify typed-prompt.refuse-control]
+        for (key, text) in [
+            ("", "text"),
+            (KEY, " \n\t"),
+            ("a\u{7}b", "text"),
+            (KEY, "rm\u{0}-rf"),
+            (KEY, "build\u{1b}[31m failed"),
+            (KEY, "line\u{2028}sep"),
+            (KEY, "del\u{7f}char"),
+            (KEY, "bidi\u{202e}override"),
+        ] {
             let refused = state.queue_session_message(&record, key, text).unwrap_err();
-            assert_eq!(refused.kind(), io::ErrorKind::InvalidInput);
+            assert_eq!(refused.kind(), io::ErrorKind::InvalidInput, "{text:?}");
         }
+        assert!(
+            state
+                .vapor_store()
+                .unwrap()
+                .inbox(&record)
+                .unwrap()
+                .is_empty()
+        );
 
         state.emit_event(PoolEvent::SessionEnded {
             session_id: SessionId("wrapper-1".into()),
@@ -910,6 +941,18 @@ mod tests {
         )
         .await;
         assert_eq!(bad_corr, StatusCode::BAD_REQUEST);
+
+        // Control characters in courteous message text are refused with 400 rather than stripped.
+        let (bad_ctrl, _) = call(
+            &router,
+            post_guarded(
+                "/v1/sessions/wrapper-target/messages",
+                r#"{"text":"rm\u0000-rf","delivery_mode":"main_turn"}"#,
+                token,
+            ),
+        )
+        .await;
+        assert_eq!(bad_ctrl, StatusCode::BAD_REQUEST);
 
         // Queue a MainTurn message first, then a BtwSideChat question expecting a reply.
         let (status, _) = call(

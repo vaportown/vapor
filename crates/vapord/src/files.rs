@@ -373,6 +373,127 @@ impl Create {
     }
 }
 
+fn session_may_see(
+    db: &vapor_os::rusqlite::Connection,
+    row: &manifest::FileMeta,
+    record: &str,
+) -> io::Result<bool> {
+    let actor = format!("session/{record}");
+    if row.made_by == actor || row.held.iter().any(|h| h == &actor) {
+        return Ok(true);
+    }
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM local_file_grant WHERE file_id=?1 AND session=?2)",
+        vapor_os::rusqlite::params![row.id.as_str(), record],
+        |r| r.get(0),
+    )
+    .map_err(service::sql)
+}
+
+fn has_uncleared_hold(db: &vapor_os::rusqlite::Connection, id: &FileId) -> io::Result<bool> {
+    db.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM notifications
+             WHERE key='files.screen/'||?1 AND state<>'resolved'
+         ) OR EXISTS(
+             SELECT 1 FROM local_file_intent
+             WHERE kind='screen-notice' AND file_id=?1
+               AND (
+                   delivered=0
+                   OR NOT EXISTS(
+                       SELECT 1 FROM notifications
+                       WHERE key='files.screen/'||?1
+                   )
+               )
+         )",
+        [id.as_str()],
+        |r| r.get(0),
+    )
+    .map_err(service::sql)
+}
+
+fn list_for_session(
+    db: &vapor_os::rusqlite::Connection,
+    record: &str,
+    query: &manifest::ListQuery<'_>,
+    all: bool,
+) -> io::Result<Vec<manifest::FileMeta>> {
+    if !(1..=200).contains(&query.limit) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "file page limit must be between 1 and 200",
+        ));
+    }
+    if let Some(holder) = query.held_by
+        && (holder.trim().is_empty() || holder.len() > 1024 || holder.chars().any(char::is_control))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected a nonempty reference or label of at most 1024 bytes",
+        ));
+    }
+    let kind = query
+        .kind
+        .map(|k| {
+            serde_json::to_value(k)?
+                .as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid file enum"))
+        })
+        .transpose()?;
+    let trash: Option<bool> = (!all).then_some(query.trash);
+    let actor = format!("session/{record}");
+    let mut stmt = db
+        .prepare(
+            "SELECT id FROM file_manifest f
+             WHERE purged_at IS NULL
+               AND (?1 IS NULL OR (trash_cycle IS NOT NULL)=?1)
+               AND id>?2
+               AND (?3 IS NULL OR kind=?3)
+               AND (?4 IS NULL OR EXISTS(
+                   SELECT 1 FROM file_holder h
+                   WHERE h.file_id=f.id AND h.holder=?4 AND h.active=1
+               ))
+               AND (
+                   json_extract(f.metadata,'$.made_by')=?5
+                   OR EXISTS(
+                       SELECT 1 FROM file_holder sh
+                       WHERE sh.file_id=f.id AND sh.holder=?5 AND sh.active=1
+                   )
+                   OR EXISTS(
+                       SELECT 1 FROM local_file_grant g
+                       WHERE g.file_id=f.id AND g.session=?6
+                   )
+               )
+             ORDER BY id LIMIT ?7",
+        )
+        .map_err(service::sql)?;
+    let ids = stmt
+        .query_map(
+            vapor_os::rusqlite::params![
+                trash,
+                query.after.unwrap_or(""),
+                kind,
+                query.held_by,
+                actor,
+                record,
+                query.limit as i64,
+            ],
+            |r| r.get::<_, String>(0),
+        )
+        .map_err(service::sql)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(service::sql)?;
+    let mut out = Vec::with_capacity(ids.len());
+    for raw in ids {
+        let id = FileId::try_from(raw)?;
+        let row = manifest::get(db, &id)?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "file not found"))?;
+        out.push(row);
+    }
+    Ok(out)
+}
+
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 struct Listing {
@@ -386,11 +507,13 @@ struct Listing {
 }
 async fn list(
     State(state): State<DaemonState>,
+    Extension(caller): Extension<Caller>,
     Query(q): Query<Listing>,
 ) -> Result<Json<Value>, HttpError> {
-    run(state, move |s, _| {
+    run(state, move |s, state| {
         let n = q.limit.unwrap_or(50);
         let tx = s.db.unchecked_transaction().map_err(service::sql)?;
+        caller.confirm(&tx, state.host_id().0.as_str())?;
         let revision: i64 = tx
             .query_row(
                 "SELECT revision FROM local_file_version WHERE singleton=1",
@@ -412,11 +535,6 @@ async fn list(
                 "choose all files or trash",
             ));
         }
-        let list_page = if q.all {
-            manifest::list_including_trash
-        } else {
-            manifest::list
-        };
         let query = manifest::ListQuery {
             kind: q.kind,
             held_by: q.held_by.as_deref(),
@@ -424,17 +542,33 @@ async fn list(
             after: q.after.as_deref(),
             limit: n,
         };
-        let rows = list_page(&tx, &query)?;
+        let rows = match &caller {
+            Caller::Person => {
+                if q.all {
+                    manifest::list_including_trash(&tx, &query)?
+                } else {
+                    manifest::list(&tx, &query)?
+                }
+            }
+            Caller::Session { record, .. } => list_for_session(&tx, record, &query, q.all)?,
+        };
         let mut next = None;
         if let Some(last) = rows.last().filter(|_| rows.len() == n) {
-            let rest = list_page(
-                &tx,
-                &manifest::ListQuery {
-                    after: Some(last.id.as_str()),
-                    limit: 1,
-                    ..query
-                },
-            )?;
+            let lookahead = manifest::ListQuery {
+                after: Some(last.id.as_str()),
+                limit: 1,
+                ..query
+            };
+            let rest = match &caller {
+                Caller::Person => {
+                    if q.all {
+                        manifest::list_including_trash(&tx, &lookahead)?
+                    } else {
+                        manifest::list(&tx, &lookahead)?
+                    }
+                }
+                Caller::Session { record, .. } => list_for_session(&tx, record, &lookahead, q.all)?,
+            };
             if !rest.is_empty() {
                 next = Some(last.id.as_str());
             }
@@ -477,9 +611,8 @@ async fn status(
     })
     .await
 }
-fn named(s: &Service, id: &FileId) -> io::Result<manifest::FileMeta> {
-    manifest::get(&s.db, id)?
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "file not found"))
+fn named(db: &vapor_os::rusqlite::Connection, id: &FileId) -> io::Result<manifest::FileMeta> {
+    manifest::get(db, id)?.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "file not found"))
 }
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields, default)]
@@ -488,11 +621,29 @@ struct Meta {
 }
 async fn meta(
     State(state): State<DaemonState>,
+    Extension(caller): Extension<Caller>,
     Path(id): Path<FileId>,
     Query(q): Query<Meta>,
 ) -> Result<Json<Value>, HttpError> {
-    run(state, move |s, _| {
-        let row = named(s, &id)?;
+    run(state, move |s, state| {
+        let tx = s.db.unchecked_transaction().map_err(service::sql)?;
+        caller.confirm(&tx, state.host_id().0.as_str())?;
+        if matches!(caller, Caller::Session { .. }) && q.path {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "file action is not permitted",
+            ));
+        }
+        let row = named(&tx, &id)?;
+        if let Caller::Session { record, .. } = &caller
+            && !session_may_see(&tx, &row, record)?
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "file action is not permitted",
+            ));
+        }
+        tx.commit().map_err(service::sql)?;
         let mut object = serde_json::to_value(&row)?;
         if q.path {
             object["path"] = serde_json::to_value(s.library.read(&row)?.1)?;
@@ -504,6 +655,7 @@ async fn meta(
 
 async fn read(
     State(state): State<DaemonState>,
+    Extension(caller): Extension<Caller>,
     Path(id): Path<FileId>,
     headers: HeaderMap,
 ) -> Result<Response, HttpError> {
@@ -516,8 +668,19 @@ async fn read(
     if values.next().is_some() {
         return Err(error(StatusCode::RANGE_NOT_SATISFIABLE, "send one range"));
     }
-    let (row, verified) = run(state, move |s, _| {
-        let row = named(s, &id)?;
+    let (row, verified) = run(state, move |s, state| {
+        let tx = s.db.unchecked_transaction().map_err(service::sql)?;
+        caller.confirm(&tx, state.host_id().0.as_str())?;
+        let row = named(&tx, &id)?;
+        if let Caller::Session { record, .. } = &caller
+            && (!session_may_see(&tx, &row, record)? || has_uncleared_hold(&tx, &id)?)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "file action is not permitted",
+            ));
+        }
+        tx.commit().map_err(service::sql)?;
         let (file, _) = s.library.read(&row)?;
         Ok((row, file))
     })
@@ -579,7 +742,21 @@ async fn change(
                         host,
                     },
                     DaemonState::now_secs() as i64,
-                    |db| c.confirm(db, host),
+                    |db| {
+                        c.confirm(db, host)?;
+                        if matches!(c, Caller::Session { .. }) {
+                            let row = manifest::get(db, &id)?.ok_or_else(|| {
+                                io::Error::new(io::ErrorKind::NotFound, "file not found")
+                            })?;
+                            if row.made_by != c.actor() {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::PermissionDenied,
+                                    "file action is not permitted",
+                                ));
+                            }
+                        }
+                        Ok(())
+                    },
                 )?;
             }
             Change::Restore => manifest::restore(&mut s.db, &id)?,

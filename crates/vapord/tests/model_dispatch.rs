@@ -4,7 +4,12 @@
 //! Exercise the paired WebSocket from command admission through opening the provider wrapper.
 #![cfg(unix)]
 
+use axum::{
+    body::Body,
+    http::{Method, Request, StatusCode},
+};
 use futures_util::{SinkExt, StreamExt};
+use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::Duration};
 use tokio::{
@@ -12,7 +17,10 @@ use tokio::{
     sync::watch,
 };
 use tokio_tungstenite::{WebSocketStream, tungstenite::Message};
-use vapor_proto::{AccountId, AccountReadiness, ProviderKind};
+use tower::ServiceExt;
+use vapor_proto::{
+    AccountId, AccountReadiness, AttachTaskRequest, PoolEvent, ProviderKind, SessionId,
+};
 use vapord::{
     DaemonState,
     relay::{RelayConfig, RelaySessionOutcome, run_relay_session},
@@ -68,8 +76,9 @@ fi
 case "$1 $2" in
     "session ls") echo '[]' ;;
     "session new")
+        if [ -f "$HOME/pane-argv" ]; then block=rex-b-file; else block=rex-b; fi
         printf '%s\n' "$@" > "$HOME/pane-argv"
-        echo '{"session_id":"rex-s","initial_windows":[{"window_id":"rex-w","block_ids":["rex-b"]}]}'
+        echo "{\"session_id\":\"rex-s\",\"initial_windows\":[{\"window_id\":\"rex-w\",\"block_ids\":[\"$block\"]}]}"
         ;;
 esac
 "#,
@@ -225,15 +234,105 @@ esac
         )),
         "{args}"
     );
+    let first_task_id = task["id"].as_str().unwrap().to_owned();
     let routing = &task["facets"]["vapor.routing"];
     assert_eq!(routing["choice"], "hydrogen");
     assert_eq!(routing["family_order"], json!(["hydrogen"]));
     assert_eq!(state.list_tasks().len(), 1);
     let (status, receipt) = send(&mut wire, &host.0, "hydrogen", "read the file").await;
     assert_eq!(status, 200, "{receipt}");
+    let file_task_id = receipt["task"]["id"].as_str().unwrap().to_owned();
     let prompt = receipt["task"]["prompt"].as_str().unwrap();
-    assert!(prompt.contains("vapor files path f_"));
+    assert!(prompt.contains("vapor files cat f_"), "{prompt}");
+    assert!(!prompt.contains("vapor files path"), "{prompt}");
     assert!(!receipt.to_string().contains("YWJj"));
+
+    let id_start = prompt.find("f_").unwrap();
+    let file_id = &prompt[id_start..id_start + 28];
+
+    state.set_local_token("local-person".into());
+    let app = vapord::http::router(state.clone());
+    for (task_id, wrapper_name, block) in [
+        (&first_task_id, "wrapper-ungranted", "rex-b"),
+        (&file_task_id, "wrapper-granted", "rex-b-file"),
+    ] {
+        state
+            .attach_task(
+                task_id,
+                AttachTaskRequest {
+                    native_session_id: None,
+                    account_id: AccountId("fixture-hydrogen".into()),
+                    session_id: SessionId(wrapper_name.into()),
+                    pid: std::process::id(),
+                    host_id: Some(host.clone()),
+                    rex_block: Some(block.into()),
+                },
+            )
+            .await
+            .unwrap()
+            .expect("attached local wrapper to dispatched task");
+    }
+
+    let issue_session_token = |wrapper_name: &'static str, report_id: &'static str| {
+        let app = app.clone();
+        let cwd = home.to_string_lossy().into_owned();
+        async move {
+            let started = PoolEvent::SessionStarted {
+                session_id: SessionId(wrapper_name.into()),
+                account_id: AccountId("fixture-hydrogen".into()),
+                provider: ProviderKind::Antigravity,
+                cwd,
+                started_at_secs: 1_765_000_000,
+            };
+            let body = json!({"id": report_id, "type": "session.started", "event": started});
+            let req = Request::builder()
+                .method(Method::POST)
+                .uri("/v2/events/reports")
+                .header("host", "127.0.0.1:7845")
+                .header("content-type", "application/json")
+                .header("authorization", "Bearer local-person")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let resp = app.oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+            let parsed: Value = serde_json::from_slice(&bytes).unwrap();
+            parsed["session_token"].as_str().unwrap().to_owned()
+        }
+    };
+
+    let ungranted_token = issue_session_token("wrapper-ungranted", "rep-1").await;
+    let granted_token = issue_session_token("wrapper-granted", "rep-2").await;
+
+    let call_files = |uri: String, token: String| {
+        let app = app.clone();
+        async move {
+            let req = Request::builder()
+                .method(Method::GET)
+                .uri(uri)
+                .header("host", "127.0.0.1:7845")
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap();
+            let resp = app.oneshot(req).await.unwrap();
+            let code = resp.status();
+            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+            (code, bytes.to_vec())
+        }
+    };
+
+    let (code, body) = call_files(format!("/v2/files/{file_id}"), granted_token.clone()).await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(body, b"abc");
+
+    let (code, path_body) =
+        call_files(format!("/v2/files/{file_id}/meta?path=true"), granted_token).await;
+    assert_eq!(code, StatusCode::FORBIDDEN);
+    assert!(!String::from_utf8_lossy(&path_body).contains("files/objects"));
+
+    let (code, _) = call_files(format!("/v2/files/{file_id}"), ungranted_token).await;
+    assert_eq!(code, StatusCode::FORBIDDEN);
+
     shutdown.send(true).unwrap();
     assert_eq!(relay.await.unwrap(), RelaySessionOutcome::Shutdown);
 }

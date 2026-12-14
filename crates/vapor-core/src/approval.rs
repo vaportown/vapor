@@ -477,7 +477,15 @@ pub fn oversight_for_model(model: Option<&str>) -> OversightLevel {
 
 fn strip_effort_suffix(id: &str) -> &str {
     for suffix in [
-        "-none", "-minimal", "-low", "-medium", "-high", "-xhigh", "-max", "-ultra",
+        "-none",
+        "-minimal",
+        "-low",
+        "-medium",
+        "-high",
+        "-xhigh",
+        "-max",
+        "-ultra",
+        "-persistent",
     ] {
         if let Some(rest) = id.strip_suffix(suffix)
             && !rest.is_empty()
@@ -564,11 +572,6 @@ pub fn fast_allow_for_oversight(
                 || trimmed.starts_with("Tool use: Claude wants to search the web for:")
             {
                 return Some("Read-only web search.");
-            }
-            if oversight == OversightLevel::Fast
-                && trimmed.eq_ignore_ascii_case("Grant permissions: network")
-            {
-                return Some("Turn network permission grant.");
             }
             None
         }
@@ -3731,7 +3734,8 @@ mod tests {
             )
             .is_none()
         );
-        assert!(fast_allow_with(Tool, "Grant permissions: network", &facts).is_some());
+        assert!(fast_allow_with(Tool, "Grant permissions: network", &facts).is_none());
+        assert!(fast_allow_with(Tool, "grant permissions: network", &facts).is_none());
         assert!(fast_allow_with(Fetch, "https://example.com/", &facts).is_none());
 
         // Under Elevated oversight (sub-Standard / open-source session models), build/test
@@ -3795,6 +3799,10 @@ mod tests {
             Some("anthropic/claude-opus-5-5"),
             Some("openai/gpt-6.2-sol"),
             Some("google/gemini-4-neon-low"),
+            Some("gpt-6.3-astra-persistent"),
+            Some("openai/gpt-6.3-astra-persistent"),
+            Some("astra-persistent"),
+            Some("gpt-6.2-sol-persistent"),
         ] {
             assert_eq!(
                 oversight_for_model(model),
@@ -3806,10 +3814,13 @@ mod tests {
             Some("sonnet"),
             Some("claude-sonnet-5-5-low"),
             Some("gpt-6.1-terra"),
+            Some("gpt-6.1-terra-persistent"),
             Some("gemini-4-hydrogen-low"),
             Some("qwen3-coder-32b"),
             Some("ollama/llama-4-scout"),
             Some("ollama/opus"),
+            Some("ollama/astra-persistent"),
+            Some("-persistent"),
             Some("lmstudio/sol"),
             Some("local/carbon"),
             Some("gemma-4-e4b"),

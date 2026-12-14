@@ -97,7 +97,7 @@ On Mac, select a Mission and choose **Discuss routing** under **Routing**. The i
 | Work class | Default family order |
 | --- | --- |
 | Taste, including writing, visual design, and music | Fable, Opus, Astra, Carbon, Sol, Neon |
-| Complex reasoning and engineering | Astra, Fable, Opus, Neon, Sol |
+| Complex reasoning and engineering | Astra, Fable, Carbon, Opus, Neon, Sol |
 | Routine work | Opus, Neon, Sol |
 
 Run `vapor routing preview taste` in the project to see the models available through that host's harnesses. At launch, Vapor asks the eligible provider CLIs for their current models. It selects the newest supported release in the first available family and requests its highest advertised effort.

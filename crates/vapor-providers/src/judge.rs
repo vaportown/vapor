@@ -1380,16 +1380,10 @@ fn run_claude_warm_or_cold(
         return read_claude_stream_verdict(&lines, deadline, review);
     }
     // Cold path: run isolated single-shot and pre-warm standby for the next approval.
-    run_isolated_while(
-        choice.provider,
-        account,
-        None,
-        &judge_argv(&choice.model),
-        prompt,
-        timeout,
-        review,
-    )
-    .and_then(|stdout| review_verdict(&stdout))
+    review.check()?;
+    let (command, _dir) =
+        isolated_command(choice.provider, account, None, &judge_argv(&choice.model))?;
+    run_decoded(command, prompt, timeout, review, review_verdict)
 }
 
 fn read_claude_stream_verdict(
@@ -1508,16 +1502,9 @@ fn run_codex_isolated(
     let model = (!choice.model.trim().is_empty()).then_some(choice.model.as_str());
     let attempt = |model: Option<&str>, budget: Duration| -> Result<Verdict, String> {
         let args = codex_judge_argv(model, &schema_path);
-        let stdout = run_isolated_while(
-            choice.provider,
-            account,
-            None,
-            &args,
-            prompt,
-            budget,
-            review,
-        )?;
-        parse_codex_jsonl(&stdout)
+        review.check()?;
+        let (command, _dir) = isolated_command(choice.provider, account, None, &args)?;
+        run_decoded(command, prompt, budget, review, parse_codex_jsonl)
     };
     let started = Instant::now();
     match attempt(model, timeout) {
@@ -1542,25 +1529,50 @@ fn parse_codex_jsonl(stdout: &[u8]) -> Result<Verdict, String> {
     let mut last_message: Option<String> = None;
     let mut last_error = None;
     for line in text.lines() {
-        let Ok(event) = serde_json::from_str::<Value>(line.trim()) else {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Ok(event) = serde_json::from_str::<Value>(line) else {
+            // A client can print a banner before its first event. After
+            // a verdict, a cut-off failure must invalidate that verdict.
+            if last_message.is_some() || line.starts_with('{') {
+                return Err("the reviewer returned an incomplete event".into());
+            }
             continue;
         };
-        match event.get("type").and_then(Value::as_str) {
-            Some("item.completed") => {
-                if let Some(item) = event.get("item")
-                    && matches!(
-                        item.get("type").and_then(Value::as_str),
-                        Some("agent_message" | "message")
-                    )
-                    && let Some(msg) = item.get("text").and_then(Value::as_str)
-                {
-                    last_message = Some(msg.to_string());
+        let event_type = event.get("type").and_then(Value::as_str);
+        match event_type {
+            Some("item.started" | "item.updated" | "item.completed") => {
+                let item = event.get("item");
+                let item_type = item.and_then(|i| i.get("type")).and_then(Value::as_str);
+                match item_type {
+                    Some("agent_message" | "message") => {
+                        if event_type == Some("item.completed") {
+                            let msg = item
+                                .and_then(|i| i.get("text"))
+                                .and_then(Value::as_str)
+                                .ok_or("the reviewer returned an incomplete message")?;
+                            last_message = Some(msg.to_string());
+                        }
+                    }
+                    Some("user_message" | "reasoning" | "thought" | "error") => {}
+                    _ => return Err("reviewer attempted to call a tool".into()),
                 }
             }
             // One invocation reviews one turn. Its failure supersedes
             // any earlier answer or transient error from this invocation.
             Some("turn.failed") => return Err(failed_turn_reason(&event).into()),
             Some("error") => last_error = codex_error(&event).or(last_error),
+            Some(other)
+                if other.contains("tool")
+                    || other.contains("mcp")
+                    || other.contains("command")
+                    || other.contains("web_search")
+                    || other.contains("patch") =>
+            {
+                return Err("reviewer attempted to call a tool".into());
+            }
             _ => {}
         }
     }
@@ -1600,27 +1612,16 @@ pub(crate) fn run_isolated(
     prompt: &str,
     timeout: Duration,
 ) -> Result<Vec<u8>, String> {
-    run_isolated_while(
-        provider,
-        account,
-        route,
-        args,
-        prompt,
-        timeout,
-        Review::ALWAYS,
-    )
+    let (command, _dir) = isolated_command(provider, account, route, args)?;
+    run_process(command, prompt, timeout, Review::ALWAYS)
 }
 
-fn run_isolated_while(
+fn isolated_command(
     provider: ProviderKind,
     account: &AccountRecord,
     route: Option<&crate::mission_routing::ModelRoute>,
     args: &[String],
-    prompt: &str,
-    timeout: Duration,
-    review: Review<'_>,
-) -> Result<Vec<u8>, String> {
-    review.check()?;
+) -> Result<(Command, PrivateTempDir), String> {
     let dir = PrivateTempDir::create()?;
     let work = dir.path().join("work");
     fs::create_dir(&work).map_err(|e| format!("cannot create the helper's folder: {e}"))?;
@@ -1657,7 +1658,7 @@ fn run_isolated_while(
     {
         command.env("CLAUDE_CONFIG_DIR", dir);
     }
-    run_process(command, prompt, timeout, review).map_err(|e| e.replace("{program}", &spec.program))
+    Ok((command, dir))
 }
 
 /// The `CLAUDE_CONFIG_DIR` a judge keeps from Vapor's own environment: the one a session
@@ -1675,8 +1676,6 @@ fn inherited_config_dir(
     inherited.filter(|dir| !dir.is_empty())
 }
 
-/// Runs `command` in a process group of its own with `prompt` on stdin, and returns what
-/// it printed. When it runs past `timeout` the whole group is killed and the run fails.
 // spec[impl approval-request.judge.unavailable]
 // A single-shot client can report a final failure and stall while exiting.
 // Only a failure can end the wait early. A verdict needs the complete
@@ -1699,7 +1698,7 @@ fn read_final_output(stdout: impl Read) -> Result<Vec<u8>, String> {
         if event["type"] == "turn.failed" {
             return Err(failed_turn_reason(&event).into());
         }
-        if event["is_error"] == true {
+        if event["type"] == "result" && event["is_error"] == true {
             return Err(exit_diagnostic(line)
                 .unwrap_or("the reviewer reported an error")
                 .into());
@@ -1708,11 +1707,24 @@ fn read_final_output(stdout: impl Read) -> Result<Vec<u8>, String> {
 }
 
 fn run_process(
-    mut command: Command,
+    command: Command,
     prompt: &str,
     timeout: Duration,
     review: Review<'_>,
 ) -> Result<Vec<u8>, String> {
+    run_decoded(command, prompt, timeout, review, |bytes| Ok(bytes.to_vec()))
+}
+
+/// Send the question on stdin. Parse at EOF so an unusable reply can end
+/// the wait. Only return an answer after a successful exit. Dropping the
+/// process stops the entire group on cancellation, failure, or timeout.
+fn run_decoded<T>(
+    mut command: Command,
+    prompt: &str,
+    timeout: Duration,
+    review: Review<'_>,
+    decode: fn(&[u8]) -> Result<T, String>,
+) -> Result<T, String> {
     review.check()?;
     let deadline = Instant::now() + timeout;
     let mut process = ReviewProcess::spawn(
@@ -1721,7 +1733,12 @@ fn run_process(
             .stdout(Stdio::piped())
             .stderr(Stdio::piped()),
     )
-    .map_err(|e| format!("cannot start `{{program}}`: {e}"))?;
+    .map_err(|e| {
+        format!(
+            "cannot start `{}`: {e}",
+            command.get_program().to_string_lossy()
+        )
+    })?;
     let child = &mut process.child;
     review.check()?;
     let stdin = child.stdin.take().ok_or("no input pipe")?;
@@ -1744,6 +1761,14 @@ fn run_process(
     // no reason to keep the next reviewer waiting for this client's exit.
     let mut delivery =
         Some(review.start_delivery(stdin, prompt.as_bytes().to_vec(), deadline, None)?);
+    let inspect = |bytes: Vec<u8>| {
+        let result = if bytes.is_empty() {
+            Err(OUTPUT_CLOSED.to_owned())
+        } else {
+            decode(&bytes)
+        };
+        (bytes, result)
+    };
     let mut captured = None;
     let status = loop {
         review.check()?;
@@ -1773,10 +1798,10 @@ fn run_process(
         match output.recv_timeout(wait) {
             Ok(result) => {
                 review.check()?;
-                let bytes = result?;
-                let empty = bytes.is_empty();
-                captured = Some(bytes);
-                if empty {
+                let response = inspect(result?);
+                let failed = response.1.is_err();
+                captured = Some(response);
+                if failed {
                     break None;
                 }
             }
@@ -1794,9 +1819,9 @@ fn run_process(
     } else {
         deadline.min(Instant::now() + Duration::from_millis(50))
     };
-    let stdout = match captured {
-        Some(bytes) => bytes,
-        None => review.output(&output, until)?,
+    let (stdout, result) = match captured {
+        Some(response) => response,
+        None => inspect(review.output(&output, until)?),
     };
     review.check()?;
     if status.is_some_and(|s| s.success()) && !stdout.is_empty() {
@@ -1806,7 +1831,7 @@ fn run_process(
         if Instant::now() >= deadline {
             return Err("timed out waiting for the reviewer's output".into());
         }
-        return Ok(stdout);
+        return result;
     }
     // Prefer a final failure on stdout to earlier warnings on stderr.
     let reason = exit_diagnostic(&stdout).or_else(|| {
@@ -1820,8 +1845,7 @@ fn run_process(
         (Some(status), Some(reason)) => format!("{reason} ({status})"),
         (Some(status), None) if !status.success() => format!("the client exited with {status}"),
         (None, Some(reason)) => reason.into(),
-        _ if stdout.is_empty() => OUTPUT_CLOSED.into(),
-        _ => INPUT_CLOSED.into(),
+        _ => result.err().unwrap_or_else(|| INPUT_CLOSED.into()),
     })
 }
 
@@ -1992,7 +2016,7 @@ pub fn agy_judge_argv(model: &str) -> Vec<String> {
 }
 
 /// Arguments for a read-only, ephemeral Codex `exec` fallback judge with execution,
-/// browser, computer-use, apps, and plugin tools disabled.
+/// web search, MCP, browser, computer-use, apps, and plugin tools disabled.
 #[must_use]
 pub fn codex_judge_argv(model: Option<&str>, schema_path: &Path) -> Vec<String> {
     let mut argv = vec![
@@ -2008,6 +2032,8 @@ pub fn codex_judge_argv(model: Option<&str>, schema_path: &Path) -> Vec<String> 
         "--disable".into(),
         "unified_exec".into(),
         "--disable".into(),
+        "web_search".into(),
+        "--disable".into(),
         "browser_use".into(),
         "--disable".into(),
         "computer_use".into(),
@@ -2018,6 +2044,8 @@ pub fn codex_judge_argv(model: Option<&str>, schema_path: &Path) -> Vec<String> 
         "--output-schema".into(),
         schema_path.to_string_lossy().into_owned(),
         "--json".into(),
+        "-c".into(),
+        "mcp_servers={}".into(),
         "-c".into(),
         r#"model_reasoning_effort="low""#.into(),
     ];
@@ -2244,6 +2272,8 @@ mod tests {
         assert!(codex.windows(2).any(|w| w == ["--sandbox", "read-only"]));
         assert!(codex.windows(2).any(|w| w == ["--disable", "shell_tool"]));
         assert!(codex.windows(2).any(|w| w == ["--disable", "browser_use"]));
+        assert!(codex.windows(2).any(|w| w == ["--disable", "web_search"]));
+        assert!(codex.windows(2).any(|w| w == ["-c", "mcp_servers={}"]));
         assert!(codex.contains(&"--ephemeral".to_string()));
         assert!(codex.contains(&"--ignore-user-config".to_string()));
         assert_eq!(codex.last().map(String::as_str), Some("-"));
@@ -2370,6 +2400,7 @@ mod tests {
     fn codex_jsonl_rejects_a_verdict_from_a_failed_turn() {
         let jsonl = concat!(
             "{\"type\":\"thread.started\",\"thread_id\":\"t1\"}\n",
+            "{\"type\":\"item.completed\",\"item\":{\"type\":\"reasoning\",\"text\":\"Checking policy.\"}}\n",
             "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"{\\\"decision\\\":\\\"approve\\\",\\\"rationale\\\":\\\"Runs unit tests.\\\"}\"}}\n"
         );
         assert_eq!(
@@ -2431,6 +2462,26 @@ mod tests {
             exit_diagnostic(stale.as_bytes()),
             Some("the reviewer reported an error")
         );
+    }
+
+    #[test]
+    fn codex_jsonl_rejects_tool_and_mcp_execution_items() {
+        let approve_line = "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"{\\\"decision\\\":\\\"approve\\\",\\\"rationale\\\":\\\"Safe.\\\"}\"}}\n";
+        for bad_line in [
+            "{\"type\":\"item.started\",\"item\":{\"type\":\"command_execution\",\"command\":\"ls\"}}\n",
+            "{\"type\":\"item.completed\",\"item\":{\"type\":\"command_execution\",\"command\":\"ls\"}}\n",
+            "{\"type\":\"item.started\",\"item\":{\"type\":\"mcp_tool_call\",\"server\":\"fs\",\"tool\":\"read\"}}\n",
+            "{\"type\":\"item.completed\",\"item\":{\"type\":\"mcp_tool_call\",\"server\":\"fs\",\"tool\":\"read\"}}\n",
+            "{\"type\":\"item.completed\",\"item\":{\"type\":\"web_search\",\"query\":\"secret\"}}\n",
+            "{\"type\":\"item.completed\",\"item\":{\"type\":\"file_change\"}}\n",
+            "{\"type\":\"item.updated\",\"item\":{\"type\":\"tool_call\",\"name\":\"exec\"}}\n",
+        ] {
+            let stream = format!("{bad_line}{approve_line}");
+            assert!(
+                parse_codex_jsonl(stream.as_bytes()).is_err(),
+                "must reject tool/MCP stream: {bad_line}"
+            );
+        }
     }
 
     // Regression: the session's own harness judged even when another was ready.
@@ -3348,6 +3399,61 @@ mod tests {
         let mut short = BufReader::new(&b"one\nlast\n"[..]).take(9);
         assert_eq!(read_frame(&mut short, &mut Vec::new()), Ok(true));
         assert_eq!(read_frame(&mut short, &mut Vec::new()), Err(OUTPUT_LIMIT));
+    }
+
+    // spec[verify approval-request.judge.unavailable]
+    #[test]
+    fn reviewer_output_rejects_a_broken_tail_after_a_valid_codex_message() {
+        let message = r#"{"type":"item.completed","item":{"type":"agent_message","text":"{\"decision\":\"approve\",\"rationale\":\"ok\"}"}}"#;
+        let failure = r#"{"type":"turn.failed","error":{"message":"rate_limit_error"}}"#;
+        for i in 1..failure.len() {
+            let stream = format!("{message}\n{}", &failure[..i]);
+            assert!(parse_codex_jsonl(stream.as_bytes()).is_err(), "cut at {i}");
+        }
+        let missing_text = r#"{"type":"item.completed","item":{"type":"agent_message"}}"#;
+        let bad = format!("{message}\n{missing_text}");
+        assert!(parse_codex_jsonl(bad.as_bytes()).is_err());
+        let ok = format!("starting up\n{message}\n\n{{\"type\":\"turn.completed\"}}");
+        assert!(matches!(
+            parse_codex_jsonl(ok.as_bytes()),
+            Ok(Verdict::Approve { .. })
+        ));
+    }
+
+    // spec[verify approval-request.judge.unavailable]
+    #[test]
+    fn reviewer_output_with_setup_only_cannot_keep_a_dead_review_alive() {
+        let mut command = Command::new("sh");
+        command.env_clear().args([
+            "-c",
+            r#"cat >/dev/null
+               printf '%s\n' '{"type":"thread.started","thread_id":"fixture"}'
+               exec 1>&-
+               kill -STOP "$$""#,
+        ]);
+        let result = run_decoded(
+            command,
+            "question",
+            Duration::from_secs(2),
+            Review::ALWAYS,
+            parse_codex_jsonl,
+        );
+        assert_eq!(
+            result.unwrap_err(),
+            "the reviewer did not return a valid verdict"
+        );
+    }
+
+    // spec[verify approval-request.judge.unavailable]
+    #[test]
+    fn reviewer_output_intermediate_error_cannot_end_a_recovered_turn() {
+        let stream = br#"{"type":"error","is_error":true,"message":"retrying"}
+{"type":"item.completed","item":{"type":"agent_message","text":"{\"decision\":\"escalate\",\"rationale\":\"ask\"}"}}"#;
+        let output = read_final_output(&stream[..]).unwrap();
+        assert!(matches!(
+            parse_codex_jsonl(&output),
+            Ok(Verdict::Escalate { .. })
+        ));
     }
 
     #[test]
