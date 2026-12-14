@@ -34,7 +34,7 @@ use vapor_proto::{
     SessionId,
 };
 use vapor_providers::judge::{JudgeChoice, JudgeConfig};
-use vapor_store::local_health::ReviewCause;
+use vapor_store::local_health::{ReviewCause, WithdrawalEvent};
 use vapor_vt::{ApprovalKind, ApprovalRequest, FolderStep};
 
 use crate::autopilot::{Pace, TermModes};
@@ -356,6 +356,7 @@ enum End {
     Missing,
     OtherDialog,
     Exited,
+    Switched,
     Interrupted,
 }
 
@@ -557,6 +558,9 @@ pub struct Approver {
     session_id: SessionId,
     seq: u64,
     current: Option<Pending>,
+    // One step can retire a request and start its successor. Key the
+    // last observation to the request it describes.
+    last_withdrawal: Option<(String, WithdrawalEvent)>,
     checks: readings::Worker,
     /// A missing menu can return in the next write. Only progress or a
     /// distinct readable action lets the client ask again.
@@ -580,6 +584,7 @@ impl Approver {
             session_id,
             seq: 0,
             current: None,
+            last_withdrawal: None,
             checks: readings::Worker::default(),
             cleared: None,
             replacement: None,
@@ -926,6 +931,16 @@ impl Approver {
         self.finish(End::OtherDialog, now_secs)
     }
 
+    pub(crate) fn client_switched(&mut self, now_secs: u64) -> Option<ApprovalRecord> {
+        self.cleared = None;
+        self.finish(End::Switched, now_secs)
+    }
+
+    pub(crate) fn withdrawal_event(&self, id: &str) -> Option<WithdrawalEvent> {
+        let (closed, event) = self.last_withdrawal.as_ref()?;
+        (closed == id).then_some(*event)
+    }
+
     // spec[impl health.review.outcomes]
     fn finish(&mut self, end: End, now_secs: u64) -> Option<ApprovalRecord> {
         self.replacement = None;
@@ -940,6 +955,18 @@ impl Approver {
         } else {
             ApprovalState::Withdrawn
         };
+        self.last_withdrawal = (state == ApprovalState::Withdrawn).then(|| {
+            let event = match end {
+                End::Progress => WithdrawalEvent::ClientMovedOn,
+                End::Replaced => WithdrawalEvent::DifferentRequest,
+                End::Missing => WithdrawalEvent::MenuDisappeared,
+                End::OtherDialog => WithdrawalEvent::OtherDialog,
+                End::Exited => WithdrawalEvent::ClientExited,
+                End::Switched => WithdrawalEvent::ClientSwitched,
+                End::Interrupted => WithdrawalEvent::Interrupted,
+            };
+            (done.record.approval_id.clone(), event)
+        });
         let why = if state == ApprovalState::Withdrawn
             && done.record.state != ApprovalState::Escalated
         {
@@ -962,9 +989,8 @@ impl Approver {
                     End::Missing => "The request left the screen before an answer was confirmed.",
                     End::OtherDialog => "A different question replaced this request.",
                     End::Exited => "The client exited before an answer was confirmed.",
-                    End::Interrupted => {
-                        "The session ended or switched clients before an answer was confirmed."
-                    }
+                    End::Switched => "The session switched clients before an answer was confirmed.",
+                    End::Interrupted => "The session ended without a complete final screen.",
                 },
             })
         } else {
@@ -3543,6 +3569,54 @@ mod tests {
     }
 
     #[test]
+    fn each_withdrawal_names_the_observed_event_for_only_that_request() {
+        // spec[verify health.review.outcomes]
+        use WithdrawalEvent::*;
+        for expected in [
+            ClientMovedOn,
+            DifferentRequest,
+            MenuDisappeared,
+            OtherDialog,
+            ClientExited,
+            ClientSwitched,
+            Interrupted,
+        ] {
+            let mut rig = Rig::new(ApprovalMode::Auto);
+            let first = request("cargo test", 0);
+            let id = rig.at(0, Some(&first), None).judge.unwrap().0;
+            let done = match expected {
+                ClientMovedOn => {
+                    rig.prompt = true;
+                    rig.at(100, None, None).records.remove(0)
+                }
+                DifferentRequest => {
+                    let other = request("cargo build", 0);
+                    let mut step = rig.at(100, Some(&other), None);
+                    let next = step.judge.unwrap().0;
+                    assert_ne!(next, id);
+                    assert_eq!(rig.approver.withdrawal_event(&next), None);
+                    step.records.remove(0)
+                }
+                MenuDisappeared => rig.at(100, None, None).records.remove(0),
+                OtherDialog => rig.approver.displaced(1_001).unwrap(),
+                ClientExited => rig
+                    .approver
+                    .client_exited(1_001, LastScreen::Request(&first))
+                    .unwrap(),
+                ClientSwitched => rig.approver.client_switched(1_001).unwrap(),
+                Interrupted => rig
+                    .approver
+                    .client_exited(1_001, LastScreen::Unread)
+                    .unwrap(),
+                Unmeasured => unreachable!(),
+            };
+            assert_eq!(done.approval_id, id);
+            assert_eq!(done.state, ApprovalState::Withdrawn);
+            assert_eq!(rig.approver.withdrawal_event(&id), Some(expected));
+        }
+    }
+
+    #[test]
     fn a_request_pressed_before_the_client_moved_on_is_settled_approved_at_the_exit() {
         let (mut rig, r) = approved_rig();
         assert_eq!(rig.at(400, Some(&r), None).keys, Some(&b"\r"[..]));
@@ -3553,6 +3627,7 @@ mod tests {
             .expect("settled");
         assert_eq!(done.state, ApprovalState::Approved);
         assert_eq!(done.rationale.as_deref(), Some("Tests."));
+        assert_eq!(rig.approver.withdrawal_event(&done.approval_id), None);
         assert_eq!(done.decided_at_secs, Some(1_002));
         assert_eq!(rig.approver.client_exited(1_003, LastScreen::Prompt), None);
         // Another request on the last screen means the pressed one left it.

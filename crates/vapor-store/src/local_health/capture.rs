@@ -41,6 +41,7 @@ CREATE TABLE IF NOT EXISTS samples (
     stage INTEGER NOT NULL,
     data TEXT NOT NULL,
     review_timing TEXT,
+    review_end TEXT,
     UNIQUE (build, operation)
 );
 CREATE INDEX IF NOT EXISTS expiry ON samples(at_secs);
@@ -67,14 +68,16 @@ END;";
 // continue to use the original strict JSON schema, including on rollback.
 fn ensure_schema(db: &SqliteConn) -> Result<(), String> {
     db.exec_batch(SCHEMA)?;
-    if db
-        .query(
-            "SELECT 1 FROM pragma_table_info('samples') WHERE name='review_timing'",
-            &[],
-        )?
-        .is_empty()
-    {
-        db.exec_batch("ALTER TABLE samples ADD COLUMN review_timing TEXT;")?;
+    for column in ["review_timing", "review_end"] {
+        if db
+            .query(
+                "SELECT 1 FROM pragma_table_info('samples') WHERE name=?1",
+                &[column.into()],
+            )?
+            .is_empty()
+        {
+            db.exec_batch(&format!("ALTER TABLE samples ADD COLUMN {column} TEXT;"))?;
+        }
     }
     Ok(())
 }
@@ -181,7 +184,8 @@ impl Development {
         let rows = db.query(
             "SELECT generation, EXISTS(SELECT 1 FROM sqlite_schema
                 WHERE type='table' AND name='build_order')
-                AND EXISTS(SELECT 1 FROM pragma_table_info('samples') WHERE name='review_timing')
+                AND (SELECT COUNT(*) FROM pragma_table_info('samples')
+                     WHERE name IN ('review_timing','review_end'))=2
              FROM development WHERE id=1 AND enabled=1",
             &[],
         )?;
@@ -265,7 +269,7 @@ impl Development {
              ), measured AS (
                  SELECT s.seq, s.at_secs, s.build, s.data, s.session, s.mission, s.harness, s.submitted,
                         COALESCE(s.model,t.model) AS model, COALESCE(s.client,t.client) AS client,
-                        t.data AS timing, s.review_timing
+                        t.data AS timing, s.review_timing, s.review_end
                  FROM samples s LEFT JOIN launches l
                    ON s.stage=2 AND s.operation=l.origin AND s.build=l.build
                  LEFT JOIN samples t ON t.seq=l.native_seq AND t.session=s.session AND t.harness=s.harness
@@ -273,7 +277,7 @@ impl Development {
                    AND (s.client IS NULL OR s.client=t.client)
              )
              SELECT at_secs, build, data, ordinal, harness, model, client,
-                    COALESCE((SELECT ordinal FROM build_order WHERE build=?10),9223372036854775807), timing, COALESCE(submitted,0), review_timing
+                    COALESCE((SELECT ordinal FROM build_order WHERE build=?10),9223372036854775807), timing, COALESCE(submitted,0), review_timing, review_end
              FROM measured JOIN build_order USING(build)
              WHERE at_secs BETWEEN ?1 AND ?2 AND (?3 IS NULL OR ?3=session)
              AND (?4 IS NULL OR ?4=mission) AND (?5 IS NULL OR ?5=harness)
@@ -314,10 +318,13 @@ impl Development {
             if let Sample::Approval { timing, .. } = &mut sample
                 && let Some(data) = row.get_opt_string(10)
             {
-                *timing = Some(
-                    serde_json::from_str(&data)
-                        .map_err(|_| "Health could not read review timing".to_owned())?,
-                );
+                let mut measured: super::ReviewTiming = serde_json::from_str(&data)
+                    .map_err(|_| "Health could not read review timing".to_owned())?;
+                // A newer writer may know more end events than this reader.
+                measured.withdrawn_on = row
+                    .get_opt_string(11)
+                    .and_then(|event| serde_json::from_str(&event).ok());
+                *timing = Some(measured);
             }
             if let Sample::Dispatch {
                 received_at_ms: Some(received),
@@ -491,24 +498,33 @@ impl Writer {
         let [session, mission, harness, model, client] = self.dimensions(scope);
         let key = self.digest(kind, operation);
         let data = serde_json::to_string(sample).map_err(|e| e.to_string())?;
-        let timing = match sample {
+        let (timing, end) = match sample {
             Sample::Approval {
                 timing: Some(t), ..
-            } => SqlVal::from(serde_json::to_string(t).map_err(|e| e.to_string())?),
-            _ => SqlVal::Null,
+            } => (
+                SqlVal::from(serde_json::to_string(t).map_err(|e| e.to_string())?),
+                match t.withdrawn_on {
+                    Some(event) => {
+                        SqlVal::from(serde_json::to_string(&event).map_err(|e| e.to_string())?)
+                    }
+                    None => SqlVal::Null,
+                },
+            ),
+            _ => (SqlVal::Null, SqlVal::Null),
         };
         self.db.with_tx(|db| {
             self.expire(db, time)?;
             let written = db.execute(
-                "INSERT INTO samples(at_secs,build,session,mission,harness,model,client,operation,stage,data,origin,review_timing)
-                 SELECT ?1,?2,?3,COALESCE(?4,(SELECT mission FROM membership WHERE session=?3 AND joined<=?1)),?5,?6,?7,?8,?9,?10,?12,?13
+                "INSERT INTO samples(at_secs,build,session,mission,harness,model,client,operation,stage,data,origin,review_timing,review_end)
+                 SELECT ?1,?2,?3,COALESCE(?4,(SELECT mission FROM membership WHERE session=?3 AND joined<=?1)),?5,?6,?7,?8,?9,?10,?12,?13,?14
                  FROM development WHERE enabled=1 AND generation=?11
                  ON CONFLICT(build,operation) DO UPDATE SET at_secs=excluded.at_secs, stage=excluded.stage, data=excluded.data, review_timing=excluded.review_timing,
+                 review_end=excluded.review_end,
                  session=COALESCE(samples.session,excluded.session), mission=COALESCE(samples.mission,excluded.mission),
                  harness=COALESCE(samples.harness,excluded.harness), model=COALESCE(samples.model,excluded.model),
                  client=COALESCE(samples.client,excluded.client)
                  WHERE samples.stage < excluded.stage",
-                &[time.into(), version.into(), session,mission,harness,model,client,key,stage.into(),data.into(),self.generation.clone().into(),self.digest("dispatch",origin),timing])?;
+                &[time.into(), version.into(), session,mission,harness,model,client,key,stage.into(),data.into(),self.generation.clone().into(),self.digest("dispatch",origin),timing,end])?;
             if written == 0 {
                 return Ok(false);
             }

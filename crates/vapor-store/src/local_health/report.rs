@@ -130,6 +130,7 @@ pub struct Approvals {
     pub declined: u64,
     pub withdrawn: u64,
     pub withdrawn_at: std::collections::BTreeMap<WithdrawalStage, u64>,
+    pub withdrawn_on: std::collections::BTreeMap<WithdrawalEvent, u64>,
     pub failed: u64,
     pub reached_person: u64,
     pub causes: std::collections::BTreeMap<ReviewCause, u64>,
@@ -404,6 +405,10 @@ impl Window {
                         approvals.withdrawn += 1;
                         let stage = WithdrawalStage::observed(timing, reached_person);
                         *approvals.withdrawn_at.entry(stage).or_default() += 1;
+                        let event = timing
+                            .and_then(|t| t.withdrawn_on)
+                            .unwrap_or(WithdrawalEvent::Unmeasured);
+                        *approvals.withdrawn_on.entry(event).or_default() += 1;
                     }
                     ReviewOutcome::Failed => {}
                 }

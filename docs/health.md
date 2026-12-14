@@ -90,6 +90,23 @@ Look at `withdrawn_at` when a request disappears. Each withdrawal counts once, a
 | `after_handoff` | The request reached you before it closed. Check `causes` for the reason Vapor asked you. |
 | `unmeasured` | The observation lacks stage information. |
 
+Read `withdrawn_on` to see what closed those same requests. Each withdrawal has one stage and one closing event. A count of one in each group can describe a single request.
+
+```sh
+vapor health --json | jq '.development.current.approvals | {withdrawn, withdrawn_at, withdrawn_on}'
+```
+
+| Event | What Vapor observed |
+| --- | --- |
+| `client_moved_on` | The client resumed before Vapor could confirm an answer. |
+| `different_request` | A different request took the first one's place. |
+| `menu_disappeared` | The menu stayed off screen past the wait for a redraw or confirmation. |
+| `other_dialog` | Another dialog, such as a usage limit, replaced the menu. |
+| `client_exited` | The client exited without showing that it accepted an answer. |
+| `client_switched` | The session switched clients with an open request. |
+| `interrupted` | The session ended without a complete final screen. |
+| `unmeasured` | Vapor has no closing event it can read for this request. |
+
 For a specific request, run `vapor trail approvals --session ID` on the host. When Trail recorded the request, `rationale` can explain a withdrawal or preserve the earlier handoff reason. Treat that output as private. It can include command text and paths.
 
 `causes` groups the requests that reached you. `answer_expired` counts deadlines reached before Vapor could write Enter. A withdrawal contributes no successful review. A technical failure stays in the count if the request is withdrawn or you answer it. Private Mission mailboxes skip wrapper capture.

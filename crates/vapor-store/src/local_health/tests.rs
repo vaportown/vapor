@@ -1257,6 +1257,7 @@ fn a_withdrawal_records_the_last_observed_stage_once_without_inventing_a_decisio
     assert_eq!(a.technical_failure.denominator, 1);
     assert_eq!(a.auto_review_ms.count, 0);
     let data = serde_json::to_value(a).unwrap();
+    assert_eq!(data["withdrawn_on"], serde_json::json!({"unmeasured": 8}));
     assert_eq!(
         data["withdrawn_at"],
         serde_json::json!({
@@ -1264,6 +1265,87 @@ fn a_withdrawal_records_the_last_observed_stage_once_without_inventing_a_decisio
             "after_verdict": 2, "after_write": 1, "after_handoff": 1,
         })
     );
+}
+
+// spec[verify health.sample.evidence]
+// spec[verify health.development.local]
+// spec[verify health.review.outcomes]
+#[test]
+fn withdrawal_events_survive_upgrades_without_changing_either_strict_payload() {
+    let fixture = Fixture::new();
+    let host = fixture.health();
+    host.configure(true).unwrap();
+    let sample = |outcome, withdrawn_on| Sample::Approval {
+        mode: ReviewMode::Auto,
+        outcome,
+        reached_person: false,
+        cause: None,
+        review_ms: None,
+        person_ms: None,
+        timing: Some(ReviewTiming {
+            request_to_write_ms: Some(0),
+            withdrawn_ms: (outcome == ReviewOutcome::Withdrawn).then_some(17),
+            withdrawn_on,
+            ..ReviewTiming::default()
+        }),
+    };
+    let legacy = sample(ReviewOutcome::Withdrawn, None);
+    let writer = host.writer().unwrap().unwrap();
+    writer
+        .append(context(), &legacy, Some("legacy"), "v", 1)
+        .unwrap();
+    writer
+        .db
+        .exec_batch("ALTER TABLE samples DROP COLUMN review_end;")
+        .unwrap();
+    drop(writer);
+
+    let writer = host.writer().unwrap().unwrap();
+    let event = WithdrawalEvent::ClientExited;
+    let current = sample(ReviewOutcome::Withdrawn, Some(event));
+    let open = sample(ReviewOutcome::Reviewing, None);
+    let append = |record, key, time| {
+        writer
+            .append(context(), record, Some(key), "v", time)
+            .unwrap()
+    };
+    assert!(append(&open, "new", 2));
+    assert!(append(&current, "new", 3));
+    assert!(!append(&open, "new", 4));
+    assert!(!append(&current, "new", 5));
+    let rows = writer
+        .db
+        .query("SELECT data, review_timing FROM samples ORDER BY seq", &[])
+        .unwrap();
+    assert_eq!(rows.len(), 2);
+    for column in 0..2 {
+        assert_eq!(rows[0].get_string(column), rows[1].get_string(column));
+    }
+    assert!(rows[1].json::<Sample>(0).is_ok());
+    assert_eq!(rows[1].json::<ReviewTiming>(1).unwrap().withdrawn_on, None);
+    let report = || host.read(context(), "v", 10).unwrap().current.approvals;
+    let a = report();
+    assert_eq!(
+        (a.withdrawn, a.approved, a.reached_person, a.failed),
+        (2, 0, 0, 0)
+    );
+    assert_eq!(a.withdrawn_at[&WithdrawalStage::AfterWrite], 2);
+    assert_eq!(a.withdrawn_on[&event], 1);
+    assert_eq!(a.withdrawn_on[&WithdrawalEvent::Unmeasured], 1);
+    assert_eq!(a.withdrawn_on.values().sum::<u64>(), a.withdrawn);
+
+    // Future categories cannot become arbitrary strings in a report.
+    writer
+        .db
+        .exec_batch(r#"UPDATE samples SET review_end='"future_event"'"#)
+        .unwrap();
+    let a = report();
+    assert_eq!(a.withdrawn_on[&WithdrawalEvent::Unmeasured], 2);
+    assert!(!serde_json::to_string(&a).unwrap().contains("future_event"));
+    host.configure(false).unwrap();
+    host.configure(true).unwrap();
+    assert!(!append(&current, "stale", 6));
+    assert!(report().withdrawn_on.is_empty());
 }
 
 // spec[verify health.sample.evidence]
