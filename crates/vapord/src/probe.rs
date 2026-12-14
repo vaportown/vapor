@@ -348,6 +348,14 @@ pub(crate) async fn probe_observations(
                             } else {
                                 None
                             };
+                            if r.verified_chatgpt
+                                && r.ordinary_usage_allowed
+                                && !r.rate_limit_reached
+                                && stale_codex_session_limit(&account.readiness, &r.usage)
+                            {
+                                account.readiness = vapor_proto::AccountReadiness::Ready;
+                                readiness_changed = true;
+                            }
                             (r.usage, identity)
                         })
                 }
@@ -427,6 +435,33 @@ pub(crate) fn resolve_codex_bin() -> String {
         }
     }
     "codex".to_string()
+}
+
+/// Returns true when a session-recorded limit (`LIMIT_SEEN`) belongs to a different
+/// quota window than the fresh open window reported by Codex, such as after switching
+/// the login in `~/.codex`. Same-window limits and operator holds are never cleared here.
+fn stale_codex_session_limit(
+    readiness: &vapor_proto::AccountReadiness,
+    usage: &UsageSnapshot,
+) -> bool {
+    let vapor_proto::AccountReadiness::Limited {
+        resets_at_secs: Some(limit_until),
+        reason,
+    } = readiness
+    else {
+        return false;
+    };
+    if reason != vapor_core::ranking::LIMIT_SEEN {
+        return false;
+    }
+    let windows: Vec<&QuotaWindow> = [usage.five_hour.as_ref(), usage.weekly.as_ref()]
+        .into_iter()
+        .flatten()
+        .collect();
+    !windows.is_empty()
+        && windows.iter().all(|w| {
+            w.used < BasisPoints::FULL && w.resets_at_secs.is_some_and(|at| at != *limit_until)
+        })
 }
 
 async fn probe_claude_usage_native(
@@ -1987,6 +2022,118 @@ printf '{"type":"result","subtype":"success","num_turns":0,"total_cost_usd":0,"r
         for (i, acc) in updated.iter().enumerate() {
             assert_eq!(acc.id, AccountId(format!("claude:acct-{i}")));
         }
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn stale_codex_session_limit_clears_only_on_different_open_window() {
+        let limit_seen = AccountReadiness::Limited {
+            resets_at_secs: Some(1_797_656_435),
+            reason: vapor_core::ranking::LIMIT_SEEN.into(),
+        };
+        let open_other = UsageSnapshot {
+            observed_at_secs: 1_797_264_777,
+            five_hour: None,
+            weekly: Some(QuotaWindow {
+                used: BasisPoints(9_700),
+                resets_at_secs: Some(1_797_656_099),
+                window_secs: 604_800,
+            }),
+            groups: Vec::new(),
+            earned_reset_available: false,
+        };
+        assert!(stale_codex_session_limit(&limit_seen, &open_other));
+
+        let same_window = UsageSnapshot {
+            weekly: Some(QuotaWindow {
+                used: BasisPoints(9_700),
+                resets_at_secs: Some(1_797_656_435),
+                window_secs: 604_800,
+            }),
+            ..open_other.clone()
+        };
+        assert!(!stale_codex_session_limit(&limit_seen, &same_window));
+
+        let full_other = UsageSnapshot {
+            weekly: Some(QuotaWindow {
+                used: BasisPoints::FULL,
+                resets_at_secs: Some(1_797_656_099),
+                window_secs: 604_800,
+            }),
+            ..open_other.clone()
+        };
+        assert!(!stale_codex_session_limit(&limit_seen, &full_other));
+
+        let operator_hold = AccountReadiness::Limited {
+            resets_at_secs: Some(1_797_656_435),
+            reason: "Held until reset: weekly limit hit".into(),
+        };
+        assert!(!stale_codex_session_limit(&operator_hold, &open_other));
+    }
+
+    #[tokio::test]
+    async fn native_codex_probe_clears_stale_session_limit_from_previous_login() {
+        let home = unique_temp_dir("codex-stale-limit");
+        let codex_dir = home.join(".codex");
+        fs::create_dir_all(&codex_dir).unwrap();
+        let codex_bin = home.join("mock-codex");
+        vapor_test_support::write_executable(
+            &codex_bin,
+            r#"#!/bin/sh
+while IFS= read -r line; do
+    case "$line" in '{"id":'[0-9]*) ;; *) continue ;; esac
+    id=${line#'{"id":'}
+    id=${id%%,*}
+    case "$line" in
+    *'"method":"initialize"'*) reply='"result":{}' ;;
+    *'"method":"account/read"'*)
+        reply='"result":{"account":{"type":"chatgpt","email":"switched@example.test","planType":"promax"}}' ;;
+    *'"method":"account/rateLimits/read"'*)
+        reply='"result":{"rateLimits":{"primary":{"usedPercent":97,"windowDurationMins":10080,"resetsAt":1899999111}},"ordinaryUsageAllowed":true,"rateLimitResetCredits":{"availableCount":0,"credits":[]}}' ;;
+    *) printf '{"id":%s}\n' "$id"; continue ;;
+    esac
+    printf '{"id":%s,%s}\n' "$id" "$reply"
+done
+"#,
+            0o755,
+        );
+
+        let state = crate::state::DaemonState::new(Default::default(), None, None);
+        let mut account = sample_account("codex:default", "Codex (default)", ProviderKind::Codex);
+        account.config_dir = Some(codex_dir.to_string_lossy().into_owned());
+        account.readiness = AccountReadiness::Limited {
+            resets_at_secs: Some(1_899_999_999),
+            reason: vapor_core::ranking::LIMIT_SEEN.into(),
+        };
+        state.upsert_account(account.clone()).await.unwrap();
+        assert!(matches!(
+            state.account(&account.id).await.unwrap().readiness,
+            AccountReadiness::Limited {
+                resets_at_secs: Some(1_899_999_999),
+                ..
+            }
+        ));
+
+        let snap = state
+            .probe_local_usage_with_home_and_bins(
+                &home,
+                "missing-agy",
+                "missing-claude",
+                codex_bin.to_str().unwrap(),
+            )
+            .await
+            .unwrap();
+        let refreshed = snap.accounts.iter().find(|a| a.id == account.id).unwrap();
+        assert_eq!(refreshed.readiness, AccountReadiness::Ready);
+        assert_eq!(
+            refreshed
+                .usage
+                .as_ref()
+                .and_then(|u| u.weekly.as_ref())
+                .map(|w| (w.used, w.resets_at_secs)),
+            Some((BasisPoints(9_700), Some(1_899_999_111)))
+        );
+
         let _ = fs::remove_dir_all(&home);
     }
 }

@@ -4883,6 +4883,7 @@ impl DaemonState {
                     {
                         let fresh = account.usage.is_some();
                         let readiness = vapor_core::lease::provider_readiness(current);
+                        let was_ready = *readiness == AccountReadiness::Ready;
                         if *readiness != account.readiness
                             && vapor_providers::onboarding::managed_readiness_owned(&readiness)
                         {
@@ -4891,6 +4892,16 @@ impl DaemonState {
                                 needs_seat_comparison = true;
                             } else {
                                 ledger.observe_account_readiness(&account.id, account.readiness);
+                                if was_ready
+                                    && ledger.accounts().any(|a| {
+                                        a.provider == ProviderKind::Codex
+                                            && vapor_providers::onboarding::duplicate_readiness(
+                                                &vapor_core::lease::provider_readiness(a),
+                                            )
+                                    })
+                                {
+                                    needs_seat_comparison = true;
+                                }
                             }
                         }
                         let stored_row = match account.usage {
@@ -4917,10 +4928,32 @@ impl DaemonState {
                         && account.usage.is_none()
                         && current.usage.is_some()
                         && current.usage == before.usage;
-                    let mut updated = (account.provider == ProviderKind::Claude
-                        && account.readiness != current.readiness)
+                    let clear_stale_codex_limit = native
+                        && account.readiness == AccountReadiness::Ready
+                        && current.readiness != AccountReadiness::Ready
+                        && current.readiness == before.readiness
+                        && matches!(
+                            &current.readiness,
+                            AccountReadiness::Limited { reason, .. }
+                                if reason == vapor_core::ranking::LIMIT_SEEN
+                        );
+                    let update_claude_readiness = account.provider == ProviderKind::Claude
+                        && account.readiness != current.readiness;
+                    let mut updated = update_claude_readiness
                         .then(|| ledger.observe_account_readiness(&account.id, account.readiness))
                         .flatten();
+                    if clear_stale_codex_limit {
+                        updated = ledger.confirm_account_quota_reset(&account.id).or_else(|| {
+                            ledger.set_account_readiness(&account.id, AccountReadiness::Ready)
+                        });
+                        if updated.as_ref().is_some_and(|row| {
+                            vapor_providers::onboarding::duplicate_readiness(
+                                &vapor_core::lease::provider_readiness(row),
+                            )
+                        }) {
+                            needs_seat_comparison = true;
+                        }
+                    }
                     let fresh = account.usage.is_some();
                     if let Some(usage) = account.usage {
                         updated = ledger.update_account_usage(&account.id, usage);

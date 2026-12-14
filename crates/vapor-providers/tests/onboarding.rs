@@ -470,3 +470,53 @@ esac
     sync(&mut ledger);
     assert_eq!(ledger.get_account(&id).unwrap().readiness, hold);
 }
+
+#[test]
+fn healthy_native_alias_recovers_when_managed_seat_needs_reconciliation() {
+    let mut ledger = PoolLedger::new();
+    let native = local();
+    let managed_id = AccountId(format!("codex:managed:{}", "1".repeat(64)));
+
+    // Initially, the managed seat is enrolled and ready; native is also enrolled
+    // and marked as a duplicate alias for the same OpenAI login.
+    let mut seed_managed = LocalAccountInventory::default();
+    seed_managed.add_managed(seat('1', 'a', true));
+    seed_managed.apply(&mut ledger);
+    ledger.upsert_account(native.clone());
+
+    let mut initial = LocalAccountInventory::default();
+    initial.add_managed(seat('1', 'a', true));
+    initial.add_native(native.clone(), Some("a".repeat(64)), false);
+    initial.apply(&mut ledger);
+    assert_eq!(
+        ledger.get_account(&managed_id).unwrap().readiness,
+        AccountReadiness::Ready
+    );
+    assert!(vapor_providers::onboarding::duplicate_readiness(
+        &ledger.get_account(&native.id).unwrap().readiness
+    ));
+
+    // When the managed seat needs reconciliation while native is healthy, native recovers
+    // to Ready and the pool still has only one routable harness for that login.
+    let mut broken = seat('1', 'a', false);
+    broken.reason = "needs_reconciliation".into();
+    let mut failover = LocalAccountInventory::default();
+    failover.add_managed(broken);
+    failover.add_native(native.clone(), Some("a".repeat(64)), false);
+    failover.apply(&mut ledger);
+    assert_eq!(
+        ledger.get_account(&native.id).unwrap().readiness,
+        AccountReadiness::Ready
+    );
+    assert_ne!(
+        ledger.get_account(&managed_id).unwrap().readiness,
+        AccountReadiness::Ready
+    );
+    assert_eq!(
+        ledger
+            .accounts()
+            .filter(|a| a.readiness == AccountReadiness::Ready)
+            .count(),
+        1
+    );
+}

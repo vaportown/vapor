@@ -272,6 +272,13 @@ def main(binary):
         assert read('inventory')[0]['ready']  # Current-only installation.
         legacy.write_text(json.dumps({'localCodex':{'enabled':False}}))
         roster=read('inventory');assert [(s['ready'],s['reason']) for s in roster]==[(True,'ready'),(False,'other_machine')]
+        # An unreconciled managed session record must fence inventory and qualify before launch.
+        (home/'open').touch()
+        fenced=read('inventory')[0]
+        assert not fenced['ready'] and fenced['reason']=='needs_reconciliation', fenced
+        fenced_qualify=read('qualify',KEY)
+        assert not fenced_qualify['ready'] and fenced_qualify['reason']=='needs_reconciliation', fenced_qualify
+        (home/'open').unlink()
         (home/'expired').touch(); assert read('qualify',FOREIGN)['reason']=='other_machine' and (home/'expired').exists(); assert read('qualify',KEY)['ready']
         catalog=read('models',KEY)
         assert len(catalog['identity'])==64 and [row['model'] for row in catalog['models']]==['gpt-12-astra','gpt-13-astra']

@@ -115,8 +115,20 @@ async function run() {
           config: cfg,
           id: p.id,
         });
+        const sessionProfile = qualification.lockDir
+          ? qualification
+          : {
+              id: p.id,
+              profileKey,
+              accountKey: qualification.accountKey ?? null,
+              lockDir: join(dirname(homes.work.home), "runtime"),
+            };
+        const managed =
+          typeof sessions?.managedSessions === "function"
+            ? await sessions.managedSessions(sessionProfile)
+            : null;
         const row = pool?.accounts?.find((a) => a.id === p.id);
-        if (qualification.custody === "needs_reconciliation")
+        if (qualification.custody === "needs_reconciliation" || managed?.open?.length)
           reason = "needs_reconciliation";
         else if (qualification.busy) reason = "busy";
         else if (!qualification.qualified) reason = "qualification_expired";

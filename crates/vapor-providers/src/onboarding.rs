@@ -387,17 +387,19 @@ impl LocalAccountInventory {
             .map(|c| c.login.clone())
             .collect();
         let mut available_unkeyed = std::collections::BTreeSet::new();
-        // Prefer the login already used by leases. For new aliases prefer a ready seat.
+        // Prefer the login already used by leases or an operator hold. Among
+        // otherwise unpinned seats, prefer a currently usable candidate over
+        // one blocked by its manager, then keep the previously active row.
         self.candidates.sort_by_key(|c| {
             let prior = existing(ledger, &c.record).and_then(|id| ledger.get_account(&id));
             (
                 prior.is_none(),
-                prior.is_some_and(|p| duplicate_readiness(&p.readiness)),
                 prior.is_none_or(|p| {
                     p.active_sessions == 0 && !vapor_core::ranking::operator_hold(&p.readiness)
                 }),
-                prior.is_none_or(|p| p.readiness != AccountReadiness::Ready),
                 c.reason.is_some(),
+                prior.is_some_and(|p| duplicate_readiness(&p.readiness)),
+                prior.is_none_or(|p| p.readiness != AccountReadiness::Ready),
                 c.source != ImportSource::Managed,
             )
         });
