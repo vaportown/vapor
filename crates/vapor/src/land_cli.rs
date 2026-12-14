@@ -14,15 +14,17 @@ use vapor_core::forge::{FORGE_COVERAGE_MATRIX, parse_change_request_url};
 use vapor_core::landing::valid_repo;
 use vapor_proto::MergeMethod;
 
-const HELP: &str = "Watch a pushed change from a Vapor session.
+const HELP: &str = "Watch a pushed change from a Vapor session or wait for its outcome.
 
-  vapor land [<number> | <url>] [--repo <owner/name>] [--no-merge | --merge] [--method <squash|merge|rebase>]
+  vapor land [<number> | <url>] [--repo <owner/name>] [--no-merge | --merge] [--method <squash|merge|rebase>] [--wait]
   vapor land --list
   vapor land --cancel [<number> | <url>] [--repo <owner/name>]
   vapor land --forges [--json]
 
-Use vapor land --no-merge to watch without requesting a merge. On a new
-landing, omitting that flag requests a merge. After approval, run
+Use vapor land --no-merge to watch without requesting a merge. Add --wait in a
+spawned subagent or outside a session to wait until checks finish or the change
+merges. On a new
+landing, omitting --no-merge requests a merge. After approval, run
 vapor land --merge <url> with the full HTTPS URL of the reviewed change.
 Without a target, gh pr view finds the pull request for this branch.
 If two forges have the same repository path and change number, manage
@@ -64,6 +66,7 @@ enum Plan {
         merge: bool,
         upgrade_merge: bool,
         merge_method: MergeMethod,
+        wait: bool,
     },
     Help,
     Cancel {
@@ -97,8 +100,8 @@ fn number(text: &str) -> Option<u64> {
 fn parse(args: &[String]) -> Result<Plan, String> {
     let mut target = None;
     let mut repo = None;
-    let (mut no_merge, mut explicit_merge, mut list, mut cancel, mut forges, mut json) =
-        (false, false, false, false, false, false);
+    let (mut no_merge, mut explicit_merge, mut list, mut cancel, mut forges, mut json, mut wait) =
+        (false, false, false, false, false, false, false);
     let mut merge_method: Option<MergeMethod> = None;
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
@@ -119,6 +122,7 @@ fn parse(args: &[String]) -> Result<Plan, String> {
             "--cancel" => cancel = true,
             "--forges" | "forges" => forges = true,
             "--json" => json = true,
+            "--wait" => wait = true,
             "--repo" => {
                 let value = iter
                     .next()
@@ -149,7 +153,7 @@ fn parse(args: &[String]) -> Result<Plan, String> {
     }
     let has_merge_flags = no_merge || explicit_merge || merge_method.is_some();
     if forges {
-        if list || cancel || has_merge_flags || target.is_some() || repo.is_some() {
+        if list || cancel || has_merge_flags || wait || target.is_some() || repo.is_some() {
             return Err(format!("--forges takes only --json. {USE}"));
         }
         return Ok(Plan::Forges { json });
@@ -172,13 +176,14 @@ fn parse(args: &[String]) -> Result<Plan, String> {
     }
     match (list, cancel) {
         (true, true) => Err(format!("Use --list or --cancel, not both. {USE}")),
-        (true, false) if target.is_some() || repo.is_some() || has_merge_flags => {
+        (true, false) if target.is_some() || repo.is_some() || has_merge_flags || wait => {
             Err(format!("--list takes nothing else. {USE}"))
         }
         (true, false) => Ok(Plan::List),
         (false, true) if has_merge_flags => {
             Err(format!("Merge flags do not go with --cancel. {USE}"))
         }
+        (false, true) if wait => Err(format!("--wait does not go with --cancel. {USE}")),
         (false, true) => Ok(Plan::Cancel { target, repo }),
         (false, false) => Ok(Plan::Land {
             target,
@@ -186,6 +191,7 @@ fn parse(args: &[String]) -> Result<Plan, String> {
             merge: !no_merge,
             upgrade_merge: explicit_merge,
             merge_method: merge_method.unwrap_or_default(),
+            wait,
         }),
     }
 }
@@ -332,13 +338,24 @@ async fn exchange(
     path: &str,
     body: Option<&Value>,
 ) -> Result<(u16, Value), String> {
+    exchange_with_token(client, method, path, body, None).await
+}
+
+async fn exchange_with_token(
+    client: &VaporClient,
+    method: &str,
+    path: &str,
+    body: Option<&Value>,
+    override_token: Option<&str>,
+) -> Result<(u16, Value), String> {
     if !client.endpoint().is_some_and(|e| e.is_local()) {
         return Err(
             "Landings are kept by the daemon on the host the session runs on. Unset VAPOR_DAEMON_URL, or run this command there.".into(),
         );
     }
-    let token = match method {
-        "GET" => client.bearer_token().map(str::to_owned),
+    let token = match (method, override_token) {
+        ("GET", _) => client.bearer_token().map(str::to_owned),
+        (_, Some(tok)) => Some(tok.to_owned()),
         _ => Some(crate::trigger_cli::token(client)?),
     };
     let body = body.map(Value::to_string);
@@ -595,6 +612,55 @@ fn types_lines(marker: Option<String>) -> bool {
     marker.is_some_and(|value| !value.trim().is_empty())
 }
 
+/// Registers or joins a landing with `--wait` and blocks until `vapord` reports
+/// a terminal or actionable outcome, returning `(exit_code, summary)`.
+async fn wait_until_done(client: &VaporClient, body: &Value) -> Result<(i32, String), String> {
+    wait_until_done_with(client, body, None).await
+}
+
+async fn wait_until_done_with(
+    client: &VaporClient,
+    body: &Value,
+    override_token: Option<&str>,
+) -> Result<(i32, String), String> {
+    let (_, started) = exchange_with_token(
+        client,
+        "POST",
+        "/v1/landings/wait",
+        Some(body),
+        override_token,
+    )
+    .await?;
+    let landing_id = started["landing"]["id"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| "The daemon returned a landing without an id.".to_owned())?;
+    let waiter_id = started["waiter_id"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| "The daemon returned no waiter id.".to_owned())?;
+    let poll_path = format!("/v1/landings/{landing_id}/wait");
+    let mut poll_body = json!({
+        "waiter_id": waiter_id,
+    });
+    if let Some(stale) = started["stale_sha"].as_str().filter(|s| !s.is_empty()) {
+        poll_body["stale_sha"] = stale.into();
+    }
+    loop {
+        let (_, reply) =
+            exchange_with_token(client, "POST", &poll_path, Some(&poll_body), override_token)
+                .await?;
+        if reply["done"] == true {
+            let summary = terminal_safe(reply["summary"].as_str().unwrap_or(""));
+            let code = reply["exit_code"]
+                .as_i64()
+                .and_then(|c| i32::try_from(c).ok())
+                .unwrap_or(1);
+            return Ok((code, summary));
+        }
+    }
+}
+
 /// Runs `vapor land ...` and returns the exit code.
 pub async fn run(args: &[String]) -> Result<i32, String> {
     match parse(args)? {
@@ -658,8 +724,13 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
             merge,
             upgrade_merge,
             merge_method,
+            wait,
         } => {
-            let (session, record) = identity_from_env()?;
+            let (session, record) = if wait {
+                identity_from_env().unwrap_or((None, None))
+            } else {
+                identity_from_env()?
+            };
             let failed = |reason: String| format!("{reason} {FALLBACK}");
             let (repo, pr, explicit_url) = resolve(target, repo).await.map_err(failed)?;
             let url =
@@ -686,6 +757,13 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
                 body["types_lines"] = true.into();
             }
             let client = VaporClient::from_env().map_err(failed)?;
+            if wait {
+                let (code, summary) = wait_until_done(&client, &body).await.map_err(failed)?;
+                if !summary.is_empty() {
+                    println!("{summary}");
+                }
+                return Ok(code);
+            }
             let (_, reply) = exchange(&client, "POST", "/v1/landings", Some(&body))
                 .await
                 .map_err(failed)?;
@@ -711,6 +789,7 @@ mod tests {
             merge,
             upgrade_merge: false,
             merge_method: MergeMethod::Squash,
+            wait: false,
         }
     }
 
@@ -778,6 +857,7 @@ mod tests {
                 merge: true,
                 upgrade_merge: true,
                 merge_method: MergeMethod::Squash,
+                wait: false,
             }
         );
         assert_eq!(
@@ -788,6 +868,7 @@ mod tests {
                 merge: true,
                 upgrade_merge: true,
                 merge_method: MergeMethod::Rebase,
+                wait: false,
             }
         );
         assert_eq!(
@@ -798,6 +879,18 @@ mod tests {
                 merge: true,
                 upgrade_merge: false,
                 merge_method: MergeMethod::Merge,
+                wait: false,
+            }
+        );
+        assert_eq!(
+            plan("--no-merge --wait 84").unwrap(),
+            Plan::Land {
+                target: Some(Target::Number(84)),
+                repo: None,
+                merge: false,
+                upgrade_merge: false,
+                merge_method: MergeMethod::Squash,
+                wait: true,
             }
         );
 
@@ -827,6 +920,9 @@ mod tests {
             "--cancel --method rebase",
             "--forges --merge",
             "--forges --method squash",
+            "--forges --wait",
+            "--list --wait",
+            "--cancel --wait",
             "https://github.com/a/b/pull/1 --repo c/d",
         ] {
             let err = plan(bad).unwrap_err();
@@ -1196,5 +1292,163 @@ mod tests {
         assert_eq!(pick(&list, Some(&("C/D".into(), 2))).unwrap(), "l-3");
         assert!(pick(&list, Some(&("a/b".into(), 1))).is_err());
         assert!(pick(&[], None).is_err());
+    }
+
+    #[tokio::test]
+    async fn wait_until_done_polls_loopback_daemon_and_returns_exit_codes() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        async fn serve_script(
+            replies: Vec<(&'static str, Value)>,
+        ) -> (String, tokio::task::JoinHandle<Vec<(String, String)>>) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let handle = tokio::spawn(async move {
+                let mut seen = Vec::new();
+                for (expected_path, reply) in replies {
+                    let (mut stream, _) =
+                        tokio::time::timeout(Duration::from_secs(5), listener.accept())
+                            .await
+                            .expect("accept timed out")
+                            .unwrap();
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    let header_end = loop {
+                        let n =
+                            tokio::time::timeout(Duration::from_secs(5), stream.read(&mut chunk))
+                                .await
+                                .expect("read timed out")
+                                .unwrap();
+                        assert!(n > 0);
+                        buf.extend_from_slice(&chunk[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+                    let req_line = head.lines().next().unwrap().to_owned();
+                    assert!(
+                        req_line.starts_with(&format!("POST {expected_path} ")),
+                        "{req_line}"
+                    );
+                    assert!(
+                        head.to_ascii_lowercase()
+                            .contains("authorization: bearer test-wait-token"),
+                        "{head}"
+                    );
+                    let content_len = head
+                        .lines()
+                        .find_map(|line| {
+                            let (k, v) = line.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().unwrap())
+                        })
+                        .unwrap_or(0);
+                    while buf.len() < header_end + content_len {
+                        let n = stream.read(&mut chunk).await.unwrap();
+                        assert!(n > 0);
+                        buf.extend_from_slice(&chunk[..n]);
+                    }
+                    let req_body =
+                        String::from_utf8_lossy(&buf[header_end..header_end + content_len])
+                            .into_owned();
+                    seen.push((req_line, req_body));
+                    let payload = reply.to_string();
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                        payload.len()
+                    );
+                    stream.write_all(response.as_bytes()).await.unwrap();
+                }
+                seen
+            });
+            (format!("http://{addr}"), handle)
+        }
+
+        // 1. Merge success after one pending poll -> exit 0, with stale_sha forwarded.
+        let (url, server) = serve_script(vec![
+            (
+                "/v1/landings/wait",
+                json!({
+                    "created": false,
+                    "waiter_id": "w-1234",
+                    "watched_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    "stale_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "landing": { "id": "l-84", "repo": "vaportown/vapor", "pr": 84, "merge": true }
+                }),
+            ),
+            (
+                "/v1/landings/l-84/wait",
+                json!({ "done": false, "exit_code": 0, "landing": { "id": "l-84" } }),
+            ),
+            (
+                "/v1/landings/l-84/wait",
+                json!({
+                    "done": true,
+                    "exit_code": 0,
+                    "summary": "Pull request vaportown/vapor#84 merged (bbbbbbb).\u{1b}[2J",
+                    "landing": { "id": "l-84" }
+                }),
+            ),
+        ])
+        .await;
+        let client = VaporClient::new(&url, None).unwrap();
+        let req_body = json!({
+            "repo": "vaportown/vapor",
+            "pr": 84,
+            "url": "https://github.com/vaportown/vapor/pull/84",
+            "merge": true,
+        });
+        let (code, summary) = wait_until_done_with(&client, &req_body, Some("test-wait-token"))
+            .await
+            .unwrap();
+        assert_eq!(code, 0);
+        assert_eq!(
+            summary,
+            "Pull request vaportown/vapor#84 merged (bbbbbbb).[2J"
+        );
+        let calls = server.await.unwrap();
+        assert_eq!(calls.len(), 3);
+        let poll_json: Value = serde_json::from_str(&calls[1].1).unwrap();
+        assert_eq!(poll_json["waiter_id"], "w-1234");
+        assert_eq!(
+            poll_json["stale_sha"],
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        );
+
+        // 2. Check failure -> exit 1 with check details preserved across newlines.
+        let (url_fail, server_fail) = serve_script(vec![
+            (
+                "/v1/landings/wait",
+                json!({
+                    "created": true,
+                    "waiter_id": "w-5678",
+                    "watched_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "landing": { "id": "l-85", "repo": "vaportown/vapor", "pr": 85, "merge": false }
+                }),
+            ),
+            (
+                "/v1/landings/l-85/wait",
+                json!({
+                    "done": true,
+                    "exit_code": 1,
+                    "summary": "The check Required failed on pull request vaportown/vapor#85 at commit aaaaaaa.\nCheck URL: https://github.com/vaportown/vapor/actions/runs/1/job/2",
+                    "landing": { "id": "l-85" }
+                }),
+            ),
+        ])
+        .await;
+        let client_fail = VaporClient::new(&url_fail, None).unwrap();
+        let (code_fail, summary_fail) =
+            wait_until_done_with(&client_fail, &req_body, Some("test-wait-token"))
+                .await
+                .unwrap();
+        assert_eq!(code_fail, 1);
+        assert!(
+            summary_fail
+                .contains("Check URL: https://github.com/vaportown/vapor/actions/runs/1/job/2")
+        );
+        server_fail.await.unwrap();
     }
 }
