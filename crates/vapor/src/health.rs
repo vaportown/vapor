@@ -344,11 +344,7 @@ impl Snapshot {
                 changes.failed, changes.wrong_account, changes.refused, changes.unconfirmed
             );
         }
-        let _ = writeln!(
-            text,
-            "Autonomy  {} automatic decisions without a person",
-            percent(&approvals.autonomy)
-        );
+        let _ = writeln!(text, "Autonomy  {}", percent(&approvals.autonomy));
         let _ = writeln!(
             text,
             "Approvals  {} reached a person, {} answered, {} withdrawn",
@@ -480,7 +476,7 @@ impl Snapshot {
         }
         let _ = writeln!(
             text,
-            "Switches  {} failed, {} unconfirmed, {} out of options",
+            "Switch failure rate  {}, {} unconfirmed, {} out of options",
             percent(&switches.failure),
             switches.unconfirmed,
             switches.exhausted
@@ -500,7 +496,7 @@ impl Snapshot {
         );
         let _ = writeln!(
             text,
-            "Dispatches  {} failed, {} unconfirmed, {} rejected",
+            "Dispatch failure rate  {}, {} unconfirmed, {} rejected",
             percent(&dispatches.failure),
             dispatches.unconfirmed,
             dispatches.rejected
@@ -530,7 +526,7 @@ impl Snapshot {
         }
         let _ = writeln!(
             text,
-            "System fuel  {} of classified fuel, {} microfuel unclassified",
+            "System share of classified fuel  {}, {} microfuel unclassified",
             percent(&current.fuel.system_share_of_classified),
             current.fuel.unknown_microfuel
         );
@@ -750,13 +746,29 @@ mod tests {
     fn missing_evidence_does_not_look_like_a_zero_rate() {
         assert_eq!(latency(&Distribution::default()), "unavailable");
         assert_eq!(percent(&Fraction::default()), "unavailable");
-        assert_eq!(
-            percent(&Fraction {
-                numerator: 0,
-                denominator: 3,
-                percent: Some(0.0)
-            }),
-            "0.0% (0 of 3)"
+        let mut report = snapshot();
+        let current = &mut report.development.current;
+        current.observations = 2;
+        current.dispatches.rejected = 1;
+        current.switches.unconfirmed = 1;
+        let text = report.text();
+        for row in [
+            "Autonomy  unavailable",
+            "Switch failure rate  unavailable, 1 unconfirmed, 0 out of options",
+            "Dispatch failure rate  unavailable, 0 unconfirmed, 1 rejected",
+            "System share of classified fuel  unavailable, 0 microfuel unclassified",
+        ] {
+            assert!(text.lines().any(|line| line == row), "{text}");
+        }
+        report.development.current.dispatches.failure = Fraction {
+            numerator: 0,
+            denominator: 3,
+            percent: Some(0.0),
+        };
+        assert!(
+            report
+                .text()
+                .contains("Dispatch failure rate  0.0% (0 of 3)")
         );
     }
 }

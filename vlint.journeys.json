@@ -29,6 +29,11 @@
       "title": "Read a Mission and decide when it returns",
       "start": "Open the actual terminal workspace with a synthetic Mission.",
       "steps": [
+        {"action":"Type a prompt in a local terminal.","expect":"Enter starts a session. Ctrl+N opens a new Mission for review.","image":"mission-prompt.svg"},
+        {"action":"Type a title and choose a local project.","expect":"The folder, manual trigger, Fuel, and full instructions appear before confirmation.","image":"mission-review.svg"},
+        {"action":"Scroll to the end of the prompt on a narrow terminal.","expect":"The last line and the controls for creating the Mission and going back remain visible.","image":"mission-review-end.svg"},
+        {"action":"Create the Mission and lose the reply.","expect":"The terminal offers to retry the same request, with the prompt intact.","image":"mission-unconfirmed.svg"},
+        {"action":"Retry and receive the saved Mission.","expect":"The terminal confirms creation without starting a session.","image":"mission-saved.svg"},
         {"action":"Select an active Mission.","expect":"Enter opens detail. Pause and wake are available.","image":"mission-list.svg"},
         {"action":"Open its brief, goals, and next return.","expect":"The project and pending Forum question appear. The brief has no Workflow shortcut.","image":"mission-detail.svg"},
         {"action":"Scroll past the end and resize to 30 columns.","expect":"The last result and the route back remain visible.","image":"mission-end.svg"},
@@ -39,10 +44,10 @@
         {"action":"Pause the displayed revision and load the reply.","expect":"The row shows paused. Resume replaces pause and wake.","image":"mission-paused.svg"},
         {"action":"Receive the ended revision.","expect":"Pause, resume, and wake are unavailable.","image":"mission-ended.svg"},
         {"action":"Disconnect the host.","expect":"The error names the host and the footer offers refresh.","image":"mission-offline.svg"},
-        {"action":"Refresh after reconnecting.","expect":"The host reports no Missions and offers a way to create one.","image":"mission-recovery.svg"}
+        {"action":"Refresh after reconnecting.","expect":"The host reports no Missions. The n shortcut names the setup interview.","image":"mission-recovery.svg"}
       ],
       "run":["cargo","test","-p","vapor-tui","--test","session_journey","--test","tui_render"],
-      "sources":["crates/vapor-tui/src/workspace.rs","crates/vapor-tui/src/app.rs","crates/vapor-tui/tests/session_journey.rs"]
+      "sources":["crates/vapor-tui/src/workspace.rs","crates/vapor-tui/src/app.rs","crates/vapor-tui/src/app/mission.rs","crates/vapor-tui/src/ui.rs","crates/vapor-tui/src/compose.rs","crates/vapor-tui/src/pointer.rs","crates/vapor-tui/src/voice.rs","crates/vapor-tui/tests/documents/new_mission.rs","crates/vapor-tui/tests/session_journey.rs","crates/vapor/src/command.rs","crates/vapor/src/mission_panel.rs"]
     },
     "onboard-codex-work": {
       "title": "Import and launch a managed Codex harness",

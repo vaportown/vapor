@@ -110,10 +110,25 @@ pub struct NewLanding<'a> {
     /// When `true` alongside `merge: true`, upgrades a running watch-only landing
     /// to merge mode and sets its merge strategy in place.
     pub upgrade_merge: bool,
+    /// When `true` alongside `merge: false`, joining a running landing leaves its
+    /// stored `merge` setting unchanged while still creating a watch-only landing
+    /// when none is running.
+    pub preserve_merge: bool,
     pub phase: &'a str,
     pub state_json: &'a str,
     /// The session record that asked, and the wrapper session it runs as.
     pub session: Option<(&'a str, Option<&'a str>)>,
+}
+
+/// Outcome of [`VaporStore::landing_join_checked`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LandingJoin {
+    /// Created or joined the landing.
+    Joined(Box<LandingRow>, bool),
+    /// The pull request's running landing has a pending cancellation.
+    Cancelling,
+    /// Another session owns the pull request's running landing.
+    ForeignSession,
 }
 
 /// What one step of a landing leaves to store.
@@ -293,6 +308,21 @@ impl VaporStore {
         new: &NewLanding<'_>,
         now: u64,
     ) -> Result<Option<(LandingRow, bool)>, String> {
+        match self.landing_join_checked(new, false, now)? {
+            LandingJoin::Joined(row, created) => Ok(Some((*row, created))),
+            LandingJoin::Cancelling | LandingJoin::ForeignSession => Ok(None),
+        }
+    }
+
+    /// Like [`Self::landing_join`], and when `forbid_foreign_session` is `true`,
+    /// refuses to join or mutate a running landing that already lists at least one
+    /// session record unless `new.session` names one of those records.
+    pub fn landing_join_checked(
+        &self,
+        new: &NewLanding<'_>,
+        forbid_foreign_session: bool,
+        now: u64,
+    ) -> Result<LandingJoin, String> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.conn.with_tx(|conn| {
             let key: [SqlVal; 3] = [new.host.into(), new.repo.into(), new.pr.into()];
@@ -303,16 +333,36 @@ impl VaporStore {
             )?;
             let running = existing.first().filter(|row| row.get_i64(1) != 0);
             if running.is_some_and(|row| row.get_i64(2) != 0) {
-                return Ok(None);
+                return Ok(LandingJoin::Cancelling);
             }
             let (id, created) = match running {
                 Some(row) => {
                     let id = row.get_string(0);
+                    if forbid_foreign_session {
+                        let owners = conn.query(
+                            "SELECT session FROM landing_sessions WHERE landing_id = ?1",
+                            &[id.as_str().into()],
+                        )?;
+                        if !owners.is_empty() {
+                            let allowed = new.session.is_some_and(|(caller, _)| {
+                                owners.iter().any(|r| r.get_string(0) == caller)
+                            });
+                            if !allowed {
+                                return Ok(LandingJoin::ForeignSession);
+                            }
+                        }
+                    }
                     if new.upgrade_merge && new.merge {
                         conn.execute(
                             "UPDATE landings SET merge = 1, merge_method = ?2, updated = ?3, \
                              next_poll = ?3 WHERE id = ?1",
                             &[id.as_str().into(), new.merge_method.into(), now.into()],
+                        )?;
+                    } else if !new.merge && new.preserve_merge {
+                        conn.execute(
+                            "UPDATE landings SET updated = ?2, next_poll = ?2 \
+                             WHERE id = ?1",
+                            &[id.as_str().into(), now.into()],
                         )?;
                     } else if !new.merge {
                         conn.execute(
@@ -380,7 +430,7 @@ impl VaporStore {
             let row = landing_rows(conn, "WHERE id = ?1", &[id.into()])?
                 .pop()
                 .ok_or("the registered landing is missing")?;
-            Ok(Some((row, created)))
+            Ok(LandingJoin::Joined(Box::new(row), created))
         })
     }
 
@@ -495,6 +545,22 @@ impl VaporStore {
     pub fn landing(&self, id: &str) -> Result<Option<LandingRow>, String> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         Ok(landing_rows(&guard.conn, "WHERE id = ?1", &[id.into()])?.pop())
+    }
+
+    /// One landing by host, repository, and pull request number.
+    pub fn landing_for_pr(
+        &self,
+        host: &str,
+        repo: &str,
+        pr: u64,
+    ) -> Result<Option<LandingRow>, String> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(landing_rows(
+            &guard.conn,
+            "WHERE host = ?1 AND repo = ?2 AND pr = ?3",
+            &[host.into(), repo.into(), pr.into()],
+        )?
+        .pop())
     }
 
     /// Recent delivery failures for a landing's detail. The range is its exact
@@ -805,6 +871,7 @@ mod tests {
             merge: true,
             merge_method: "squash",
             upgrade_merge: false,
+            preserve_merge: false,
             phase: "checking",
             state_json: "{}",
             session: Some((session, Some("wrapper-1"))),
@@ -1389,5 +1456,66 @@ mod tests {
         assert_eq!(again.unwrap().0, "k/1");
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preserve_merge_and_foreign_session_policy_keep_running_landings_isolated() {
+        let store = VaporStore::open_in_memory(HOST).unwrap();
+
+        // When no landing is running, `preserve_merge: true` with `merge: false` still creates watch-only.
+        let watch_create = NewLanding {
+            merge: false,
+            preserve_merge: true,
+            session: None,
+            ..new("l-watch", 90, "")
+        };
+        let (created_watch, was_created) = store.landing_register(&watch_create, 100).unwrap();
+        assert!(was_created);
+        assert!(!created_watch.merge);
+        assert_eq!(
+            store.landing_for_pr(HOST, "o/r", 90).unwrap().unwrap().id,
+            "l-watch"
+        );
+
+        // On a running `--merge` landing owned by `record-1`, a foreign session is refused
+        // when `forbid_foreign_session` is true, and `preserve_merge` keeps `merge == true`.
+        let (owner_row, created) = store
+            .landing_register(&new("l-merge", 91, "record-1"), 100)
+            .unwrap();
+        assert!(created && owner_row.merge);
+
+        let foreign = NewLanding {
+            merge: false,
+            preserve_merge: true,
+            session: Some(("record-2", Some("wrapper-2"))),
+            ..new("ignored", 91, "")
+        };
+        assert_eq!(
+            store.landing_join_checked(&foreign, true, 110).unwrap(),
+            LandingJoin::ForeignSession
+        );
+        let untouched = store.landing_for_pr(HOST, "o/r", 91).unwrap().unwrap();
+        assert!(untouched.merge);
+        assert_eq!(untouched.updated, 100);
+        assert_eq!(untouched.sessions.len(), 1);
+        assert_eq!(untouched.sessions[0].session, "record-1");
+
+        // The owning session (or an unconstrained join with `preserve_merge: true`) keeps `merge == true`.
+        let same_owner_watch = NewLanding {
+            merge: false,
+            preserve_merge: true,
+            session: Some(("record-1", Some("wrapper-1"))),
+            ..new("ignored", 91, "")
+        };
+        match store
+            .landing_join_checked(&same_owner_watch, true, 120)
+            .unwrap()
+        {
+            LandingJoin::Joined(joined, false) => {
+                assert!(joined.merge);
+                assert_eq!(joined.next_poll, Some(120));
+            }
+            other => panic!("unexpected join outcome: {other:?}"),
+        }
     }
 }

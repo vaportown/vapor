@@ -748,6 +748,17 @@ impl PluginEntry {
             ..self.manifest.to_info()
         }
     }
+
+    fn record_missing_executable(&self, program: &str) {
+        if let Ok(mut health) = self.health.lock() {
+            health.last_error = Some(format!("configured executable '{program}' does not exist"));
+        }
+    }
+}
+
+fn missing_absolute_executable(manifest: &PluginManifest) -> Option<&str> {
+    let program = manifest.command.first().map(String::as_str)?;
+    (program.starts_with('/') && !Path::new(program).exists()).then_some(program)
 }
 
 /// A behavior that ships inside the daemon and is listed beside the plugins, so it can be
@@ -1007,12 +1018,19 @@ impl PluginRegistry {
     /// Non-blocking fan-out of an already serialized payload to all enabled `"hook"` plugins
     /// subscribed to `event_name` or `"*"`. `env` is added to each hook's environment.
     pub fn dispatch_payload(&self, event_name: &str, payload: String, env: Vec<(String, String)>) {
-        let matching: Vec<PluginEntry> = self
+        let mut runnable = Vec::new();
+        for entry in self
             .entries()
             .into_iter()
             .filter(|entry| entry.subscribes(event_name))
-            .collect();
-        if matching.is_empty() {
+        {
+            if let Some(missing) = missing_absolute_executable(&entry.manifest) {
+                entry.record_missing_executable(missing);
+            } else {
+                runnable.push(entry);
+            }
+        }
+        if runnable.is_empty() {
             return;
         }
 
@@ -1023,7 +1041,7 @@ impl PluginRegistry {
             return;
         }
 
-        for entry in matching {
+        for entry in runnable {
             let payload = payload.clone();
             let event_name = event_name.to_string();
             let mut hook_env = self.base_env(&entry, &event_name);
@@ -1397,6 +1415,9 @@ async fn run_hook_process_with_timeout(
         .command
         .split_first()
         .ok_or_else(|| format!("plugin '{}' has empty command", manifest.name))?;
+    if program.starts_with('/') && !Path::new(program).exists() {
+        return Err(format!("configured executable '{program}' does not exist"));
+    }
     let plugin_dir = manifest.manifest_path.parent().filter(|dir| dir.is_dir());
 
     let deadline = tokio::time::Instant::now() + timeout;
@@ -2749,5 +2770,55 @@ with socket.socket(socket.AF_UNIX) as connection:
         registry.state.write().unwrap().last_check = None;
         assert!(registry.active_capability_plugin("name_task").is_none());
         assert_eq!(registry.list_info().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn missing_absolute_hook_executable_skips_spawn_quietly_and_records_status() {
+        let missing_bin = "/nonexistent/vapor-missing-reset-hook-bin";
+        let manifest = PluginManifest {
+            sandbox: None,
+            name: "missing-claimer".into(),
+            command: vec![missing_bin.into()],
+            mode: "hook".into(),
+            events: vec!["reset_eligible".into()],
+            capabilities: Vec::new(),
+            timeout_secs: 5,
+            max_concurrency: 1,
+            enabled: true,
+            manifest_path: PathBuf::from("/tmp/missing-claimer/plugin.toml"),
+        };
+        let registry = PluginRegistry::from_manifests(vec![manifest.clone()]);
+
+        let event = PoolEvent::ResetEligible {
+            account_id: AccountId("claude:a".into()),
+            provider: ProviderKind::Claude,
+            claim_url: None,
+        };
+        registry.dispatch_event(&event);
+        tokio::task::yield_now().await;
+
+        let info = registry
+            .list_info()
+            .into_iter()
+            .find(|p| p.name == "missing-claimer")
+            .expect("listed plugin");
+        assert_eq!(
+            info.last_error.as_deref(),
+            Some(
+                "configured executable '/nonexistent/vapor-missing-reset-hook-bin' does not exist"
+            )
+        );
+        assert_eq!(
+            info.last_run_secs, None,
+            "missing absolute executable must not attempt a process run"
+        );
+
+        let direct_err = run_hook_process(&manifest, "{}", &[]).await.err();
+        assert_eq!(
+            direct_err.as_deref(),
+            Some(
+                "configured executable '/nonexistent/vapor-missing-reset-hook-bin' does not exist"
+            )
+        );
     }
 }

@@ -1210,8 +1210,8 @@
     "release.arm-guide": {
       "kind": "document",
       "path": "docs/mission-delivery.md",
-      "before": "| Linux ARM64 (musl) | 15.5 | 22 |",
-      "after": "| Linux ARM64 (musl) | 15 | 22 |",
+      "before": "| Linux ARM64 (musl) | 15.5 | 22.25 |",
+      "after": "| Linux ARM64 (musl) | 15 | 22.25 |",
       "expect": ["release.archive"]
     },
     "release.arm-budget": {
@@ -2432,7 +2432,7 @@
     },
     "release.arm-total": {
       "path": "budgets.json",
-      "before": "\"executablesMiB\": 22.0",
+      "before": "\"executablesMiB\": 22.25",
       "after": "\"executablesMiB\": 21.0",
       "expect": [
         "release.archive"
@@ -3544,7 +3544,7 @@
     },
     "release.daemon-share": {
       "path": "budgets.json",
-      "before": "\"vapord_bin_mb\": {\n      \"max\": 10.5",
+      "before": "\"vapord_bin_mb\": {\n      \"max\": 10.75",
       "after": "\"vapord_bin_mb\": {\n      \"max\": 10.25",
       "expect": [
         "release.shares"
@@ -6001,7 +6001,7 @@
     },
     "release.gnu-runtime": {
       "path": "budgets.json",
-      "before": "\"imageMiB\": 17.75",
+      "before": "\"imageMiB\": 18.0",
       "after": "\"imageMiB\": 17.25",
       "expect": ["release.archive"],
       "expectBroken": ["release.archive"]
@@ -6036,14 +6036,14 @@
     },
     "release.runtime-table": {
       "path": "docs/mission-delivery.md",
-      "before": "| Linux ARM64 (musl) | 15.5 | 22 |",
+      "before": "| Linux ARM64 (musl) | 15.5 | 22.25 |",
       "after": "| Linux ARM64 (musl) | 15 | 21.5 |",
       "expect": ["release.archive"],
       "kind": "document"
     },
     "release.cli-share": {
       "path": "budgets.json",
-      "before": "\"vapor_bin_mb\": {\n      \"max\": 7.25",
+      "before": "\"vapor_bin_mb\": {\n      \"max\": 7.5",
       "after": "\"vapor_bin_mb\": {\n      \"max\": 7.0",
       "expect": ["release.shares"],
       "expectBroken": ["release.shares"]
@@ -6064,7 +6064,7 @@
     },
     "release.rewrite-share": {
       "path": "docs/mission-delivery.md",
-      "before": "10.5 MiB for the daemon share",
+      "before": "10.75 MiB for the daemon share",
       "after": "4 MiB for the daemon share",
       "expect": ["release.shares"],
       "kind": "document"

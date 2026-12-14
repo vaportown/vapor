@@ -510,7 +510,7 @@ pub fn clock(d: Duration) -> String {
 impl TuiState {
     /// First look at a composer key. [`VoiceStep::Pass`] leaves it to the composer.
     pub fn voice_key(&mut self, key: KeyEvent, now: Instant, releases: bool) -> VoiceStep {
-        if self.editor != InputMode::Composer {
+        if self.editor != InputMode::Composer || self.reviewing_mission() {
             return VoiceStep::Pass;
         }
         self.voice.now = now;

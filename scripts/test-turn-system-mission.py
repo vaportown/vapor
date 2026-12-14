@@ -65,7 +65,9 @@ def replay(binaries, home, env, socket, host, profile, seed, eventually, connect
     grant={"request_id":"digest","command":"turn.summarize","args":{"session_id":sid,"exchange_id":eid,
           "source_revision":meta["source_revision"],"context":"session_chapter_summaries","vendors":["claude"],
           "retain":"local_summaries","max_microfuel":1_000_000}}
-    with_grid=any(entry["name"]=="history-session-summaries-v1" for entry in api("GET","/v2/meta")["features"])
+    features={entry["name"] for entry in api("GET","/v2/meta")["features"]}
+    with_grid="history-session-summaries-v1" in features
+    bound_grid="history-session-summaries-v2" in features
     if with_grid:
         from urllib.parse import urlencode
         task=api("POST","/v1/sessions/adopt",{"pid":0,"host_id":host,"session_id":"digest-pane",
@@ -77,6 +79,14 @@ def replay(binaries, home, env, socket, host, profile, seed, eventually, connect
             batch=api("POST",batch_path,{"host_id":host,"tasks":[row]})
             assert batch["host_id"]==host
             return batch["sessions"]
+        def verify_binding(rows):
+            assert all("trail_session_id" not in row for row in rows)
+            if not bound_grid:
+                return
+            # A matching wrapper alone must not return another conversation's originals.
+            wrong="claude:"+("0" * 24)
+            assert visible(selection|{"trail_session_id":wrong})==[]
+            assert visible(selection|{"trail_session_id":sid})==[row|{"trail_session_id":sid} for row in rows]
         pause=home/"observe-first-preview"
         pause.touch()
         assert visible()==[]
@@ -87,6 +97,7 @@ def replay(binaries, home, env, socket, host, profile, seed, eventually, connect
             eventually((home/"digest-operating-calls").exists,"The fixture helper did not start",25)
             preview={"turn":1,"exchange_id":eid,"request":"Review the sample.","response":"Checked the sample."}
             pending=visible()
+            verify_binding(pending)
             assert len(pending)==1 and pending[0]["source"]=="indexed_activity",pending
             assert pending[0]["pending_from"]==1 and pending[0]["pending_turn"]==preview,pending
             assert api("GET",route)["pending_turn"]==preview
@@ -112,6 +123,7 @@ def replay(binaries, home, env, socket, host, profile, seed, eventually, connect
         assert read["chapters"][0]["summary"]=="The sample passed verification."
         assert read["chapters"][0]["title"]=="Sample verification"
         summaries=visible()
+        verify_binding(summaries)
         assert len(summaries)==1 and summaries[0]["chapter"]==read["chapters"][0]
         assert summaries[0]["latest_turn"]==read["latest_turn"]
         assert "pending_turn" not in summaries[0] and "Review the sample." not in json.dumps(summaries)

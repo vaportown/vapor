@@ -13,8 +13,8 @@ use vapor_proto::{
 
 use crate::contracts::RoutingPolicy;
 use crate::ranking::{
-    LIMIT_SEEN, can_use_frontier, is_account_eligible, lifts_at, rank_accounts,
-    select_cross_provider_tier, timed_hold,
+    LIMIT_SEEN, METER_LIMIT, account_limit, account_limit_until, can_use_frontier,
+    is_account_eligible, lifts_at, rank_accounts, select_cross_provider_tier, timed_hold,
 };
 
 const TEMPORARY_READINESS: &str = "vapor.temporary_readiness";
@@ -23,11 +23,19 @@ const TEMPORARY_READINESS: &str = "vapor.temporary_readiness";
 struct TemporaryReadiness {
     provider: AccountReadiness,
     limit_until: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    limit_noted_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    meter_derived: bool,
 }
 
 impl TemporaryReadiness {
     fn current(account: &AccountRecord) -> Option<Self> {
         let until = lifts_at(&account.readiness)?;
+        let is_meter = matches!(
+            &account.readiness,
+            AccountReadiness::Limited { reason, .. } if reason == METER_LIMIT
+        );
         Some(
             account
                 .facets
@@ -36,6 +44,8 @@ impl TemporaryReadiness {
                 .unwrap_or_else(|| Self {
                     provider: AccountReadiness::Ready,
                     limit_until: (!timed_hold(&account.readiness)).then_some(until),
+                    limit_noted_at: None,
+                    meter_derived: is_meter,
                 }),
         )
     }
@@ -56,10 +66,20 @@ pub fn provider_readiness(account: &AccountRecord) -> Cow<'_, AccountReadiness> 
     )
 }
 
+#[cfg(test)]
 fn quota_readiness(until: u64) -> AccountReadiness {
+    quota_readiness_for(until, false)
+}
+
+fn quota_readiness_for(until: u64, meter_derived: bool) -> AccountReadiness {
     AccountReadiness::Limited {
         resets_at_secs: Some(until),
-        reason: LIMIT_SEEN.into(),
+        reason: if meter_derived {
+            METER_LIMIT
+        } else {
+            LIMIT_SEEN
+        }
+        .into(),
     }
 }
 
@@ -69,7 +89,7 @@ fn readiness_at(account: &mut AccountRecord, now_secs: u64) -> bool {
     }
     let saved = TemporaryReadiness::current(account).expect("timed readiness has a deadline");
     if let Some(until) = saved.limit_until.filter(|until| *until > now_secs) {
-        account.readiness = quota_readiness(until);
+        account.readiness = quota_readiness_for(until, saved.meter_derived);
         saved.remember(account);
     } else {
         account.readiness = saved.provider;
@@ -222,6 +242,8 @@ impl PoolLedger {
                     other => other.clone(),
                 },
                 limit_until: None,
+                limit_noted_at: None,
+                meter_derived: false,
             });
             saved.remember(acc);
         } else {
@@ -261,18 +283,26 @@ impl PoolLedger {
             TemporaryReadiness::current(account).unwrap_or_else(|| TemporaryReadiness {
                 provider: account.readiness.clone(),
                 limit_until: None,
+                limit_noted_at: None,
+                meter_derived: false,
             });
         if saved.provider != AccountReadiness::Ready
-            || saved.limit_until.is_some_and(|at| at > now_secs)
+            || (!saved.meter_derived && saved.limit_until.is_some_and(|at| at > now_secs))
         {
             return None;
         }
+        let until = saved
+            .limit_until
+            .filter(|_| saved.meter_derived)
+            .map_or(until, |prior| prior.max(until));
         if !timed_hold(&account.readiness) {
-            account.readiness = quota_readiness(until);
+            account.readiness = quota_readiness_for(until, false);
         }
         self.last_account_edit += 1;
         *revision = self.last_account_edit;
         saved.limit_until = Some(until);
+        saved.limit_noted_at = Some(now_secs);
+        saved.meter_derived = false;
         saved.remember(account);
         Some(account.clone())
     }
@@ -289,7 +319,7 @@ impl PoolLedger {
             && let Some(until) = saved.limit_until.filter(|at| *at > now_secs)
         {
             saved.provider = readiness;
-            account.readiness = quota_readiness(until);
+            account.readiness = quota_readiness_for(until, saved.meter_derived);
             saved.remember(account);
             self.last_account_edit += 1;
             *revision = self.last_account_edit;
@@ -304,6 +334,8 @@ impl PoolLedger {
         let (revision, account) = self.accounts.get_mut(id)?;
         let mut saved = TemporaryReadiness::current(account)?;
         saved.limit_until.take()?;
+        saved.limit_noted_at = None;
+        saved.meter_derived = false;
         if timed_hold(&account.readiness) {
             saved.remember(account);
         } else {
@@ -313,6 +345,85 @@ impl PoolLedger {
         self.last_account_edit += 1;
         *revision = self.last_account_edit;
         Some(account.clone())
+    }
+
+    /// Synchronizes an account's visible readiness with its meter readings without
+    /// overwriting operator holds, sign-outs, or unexpired session limits.
+    pub fn sync_meter_readiness(&mut self, account_id: &AccountId, now_secs: u64) -> bool {
+        let Some((revision, account)) = self.accounts.get_mut(account_id) else {
+            return false;
+        };
+        let expired = readiness_at(account, now_secs);
+        if expired {
+            self.last_account_edit += 1;
+            *revision = self.last_account_edit;
+        }
+        if let Some(until) = account_limit_until(account, now_secs) {
+            let observed = account.usage.as_ref().map(|u| u.observed_at_secs);
+            if account.readiness == AccountReadiness::Ready {
+                account.readiness = quota_readiness_for(until, true);
+                TemporaryReadiness {
+                    provider: AccountReadiness::Ready,
+                    limit_until: Some(until),
+                    limit_noted_at: observed,
+                    meter_derived: true,
+                }
+                .remember(account);
+                if !expired {
+                    self.last_account_edit += 1;
+                    *revision = self.last_account_edit;
+                }
+                return true;
+            }
+            if let Some(mut saved) = TemporaryReadiness::current(account)
+                && saved.meter_derived
+                && !timed_hold(&account.readiness)
+                && saved.limit_until != Some(until)
+            {
+                account.readiness = quota_readiness_for(until, true);
+                saved.limit_until = Some(until);
+                saved.limit_noted_at = observed.or(saved.limit_noted_at);
+                saved.remember(account);
+                if !expired {
+                    self.last_account_edit += 1;
+                    *revision = self.last_account_edit;
+                }
+                return true;
+            }
+            return expired;
+        }
+
+        let Some(mut saved) = TemporaryReadiness::current(account) else {
+            return expired;
+        };
+        let Some(until) = saved.limit_until else {
+            return expired;
+        };
+        let meter_cleared = saved.meter_derived && account.usage.is_none();
+        let fresh_clear = saved.meter_derived
+            && account.usage.as_ref().is_some_and(|usage| {
+                !account_limit(account, now_secs)
+                    && saved
+                        .limit_noted_at
+                        .is_none_or(|noted| usage.observed_at_secs >= noted)
+            });
+        if until <= now_secs || meter_cleared || fresh_clear {
+            saved.limit_until = None;
+            saved.limit_noted_at = None;
+            saved.meter_derived = false;
+            if timed_hold(&account.readiness) {
+                saved.remember(account);
+            } else {
+                account.readiness = saved.provider;
+                account.facets.remove(TEMPORARY_READINESS);
+            }
+            if !expired {
+                self.last_account_edit += 1;
+                *revision = self.last_account_edit;
+            }
+            return true;
+        }
+        expired
     }
 
     /// Returns harnesses whose limit seen in a session, or whose hold until a time, has
@@ -1404,6 +1515,115 @@ mod tests {
             .acquire(&only_later, 900, &RoutingPolicy::default())
             .unwrap();
         assert_eq!(lease.account_id.0, "later");
+    }
+
+    #[test]
+    fn sync_meter_readiness_marks_full_harnesses_limited_preserves_holds_and_guards_stale_samples()
+    {
+        let mut ledger = PoolLedger::new();
+        let id = AccountId("codex:a".into());
+        let mut ready = make_account("codex:a", ProviderKind::Codex);
+        ready.usage = Some(UsageSnapshot {
+            observed_at_secs: 100,
+            weekly: Some(weekly(10_000, Some(5_000))),
+            ..Default::default()
+        });
+        ledger.upsert_account(ready);
+
+        // Full meter transitions Ready -> Limited ("Usage limit reached") in pool snapshots.
+        assert!(ledger.sync_meter_readiness(&id, 200));
+        assert!(!ledger.sync_meter_readiness(&id, 200));
+        assert_eq!(
+            ledger.get_account(&id).unwrap().readiness,
+            AccountReadiness::Limited {
+                resets_at_secs: Some(5_000),
+                reason: crate::ranking::METER_LIMIT.into(),
+            }
+        );
+
+        // A fresher meter reading with headroom restores Ready immediately.
+        ledger.update_account_usage(
+            &id,
+            UsageSnapshot {
+                observed_at_secs: 300,
+                weekly: Some(weekly(4_000, Some(605_000))),
+                ..Default::default()
+            },
+        );
+        assert!(ledger.sync_meter_readiness(&id, 305));
+        assert_eq!(
+            ledger.get_account(&id).unwrap().readiness,
+            AccountReadiness::Ready
+        );
+
+        // Runtime session `note_account_limit` at t=400 is not prematurely cleared by
+        // the older pre-limit `observed_at_secs=300` sample.
+        ledger.note_account_limit(&id, 4_000, 400).unwrap();
+        assert!(!ledger.sync_meter_readiness(&id, 410));
+        assert_eq!(
+            ledger.get_account(&id).unwrap().readiness,
+            AccountReadiness::Limited {
+                resets_at_secs: Some(4_000),
+                reason: crate::ranking::LIMIT_SEEN.into(),
+            }
+        );
+
+        // A post-limit usage poll showing `< 100%` (such as 42% or 99%) does not lift
+        // a session-observed `LIMIT_SEEN` cooldown before its `until` deadline, because
+        // usage APIs lag 429 enforcement, round sub-percent headroom, and omit sub-caps.
+        for bps in [4_200, 9_900] {
+            ledger.update_account_usage(
+                &id,
+                UsageSnapshot {
+                    observed_at_secs: 500,
+                    weekly: Some(weekly(bps, Some(605_000))),
+                    ..Default::default()
+                },
+            );
+            assert!(!ledger.sync_meter_readiness(&id, 505));
+            assert_eq!(
+                ledger.get_account(&id).unwrap().readiness,
+                AccountReadiness::Limited {
+                    resets_at_secs: Some(4_000),
+                    reason: crate::ranking::LIMIT_SEEN.into(),
+                }
+            );
+        }
+
+        // At `t = 4_000`, `sync_meter_readiness` expires `LIMIT_SEEN` and restores Ready,
+        // and `confirm_account_quota_reset` lifts an active `LIMIT_SEEN` on confirmation.
+        assert!(ledger.sync_meter_readiness(&id, 4_000));
+        assert_eq!(
+            ledger.get_account(&id).unwrap().readiness,
+            AccountReadiness::Ready
+        );
+        ledger.note_account_limit(&id, 8_000, 4_100).unwrap();
+        ledger.confirm_account_quota_reset(&id).unwrap();
+        assert_eq!(
+            ledger.get_account(&id).unwrap().readiness,
+            AccountReadiness::Ready
+        );
+
+        // Held and SignedOut accounts are never overwritten by a 100% meter reading.
+        for readiness in [
+            AccountReadiness::Held {
+                reason: "manual".into(),
+            },
+            AccountReadiness::SignedOut,
+        ] {
+            ledger.set_account_readiness(&id, readiness.clone());
+            ledger.update_account_usage(
+                &id,
+                UsageSnapshot {
+                    observed_at_secs: 600,
+                    weekly: Some(weekly(10_000, Some(9_000))),
+                    ..Default::default()
+                },
+            );
+            assert!(!ledger.sync_meter_readiness(&id, 610));
+            assert_eq!(ledger.get_account(&id).unwrap().readiness, readiness);
+        }
+        ledger.verify_invariants().unwrap();
     }
 
     proptest! {
