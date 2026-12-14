@@ -9,21 +9,39 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 import textwrap
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = (ROOT / ".github/workflows/release-build.yml").read_text()
-STEP = WORKFLOW.split("      - name: Package release archive\n", 1)[1].split("\n      - name:", 1)[0]
-COMMAND = textwrap.dedent(STEP.split("        run: |\n", 1)[1])
 TARGET = "x86_64-unknown-linux-gnu"
 TAG = "v0.8.0"
 PREFIX = f"vapor-{TAG}-{TARGET}"
 PAYLOAD = b"fixture helper"
 
 
-def exercise(version, change="", digest=None):
+def command(name):
+    step = WORKFLOW.split(f"      - name: {name}\n", 1)[1].split("\n      - name:", 1)[0]
+    return textwrap.dedent(step.split("        run: |\n", 1)[1])
+
+
+def check_revision(root, env, receipt, event):
+    # A PR merge or manual dispatch can point at a different commit from the checkout.
+    (root / "Cargo.toml").write_text(f'[workspace.package]\nversion = "{TAG[1:]}"\n')
+    build_env = root / "build.env"
+    settings = dict(env, GITHUB_EVENT_NAME=event, GITHUB_SHA="0" * 40,
+                    GITHUB_OUTPUT=root / "outputs", GITHUB_ENV=build_env,
+                    REQUESTED_TAG=TAG if event == "workflow_dispatch" else "", REF_NAME="main")
+    subprocess.run(["bash", "-eo", "pipefail", "-c", command("Resolve source version")],
+                   cwd=root, env=settings, check=True, timeout=15)
+    assert (root / "outputs").read_text().splitlines() == [f"value={TAG}"]
+    assert build_env.exists() and f"VAPOR_BUILD_COMMIT={receipt}" in build_env.read_text().splitlines()
+    assert not re.search(r"(?m)^\s*VAPOR_BUILD_COMMIT:", WORKFLOW), "step overrides checkout revision"
+
+
+def exercise(version, change="", digest=None, event="pull_request"):
     with tempfile.TemporaryDirectory(prefix="vapor-package-") as directory:
         root = Path(directory)
         scripts = root / "scripts"
@@ -45,11 +63,11 @@ def exercise(version, change="", digest=None):
             (build / binary).write_bytes(binary.encode())
         for doc in ("LICENSE", "README.md"):
             (root / doc).write_text(doc)
-        env = dict(PATH=f"{scripts}:{os.defpath}", HOME=directory, GIT_CONFIG_NOSYSTEM="1", TAG=TAG, TARGET=TARGET)
+        env = dict(PATH=f"{scripts}:{Path(sys.executable).parent}:{os.defpath}", HOME=directory, GIT_CONFIG_NOSYSTEM="1", TAG=TAG, TARGET=TARGET)
         subprocess.run(["git", "init", "-q"], cwd=root, env=env, check=True)
         subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=test@example.invalid",
                         "commit", "-qm", "fixture", "--allow-empty"], cwd=root, env=env, check=True)
-        result = subprocess.run(["bash", "-eo", "pipefail", "-c", COMMAND], cwd=root, env=env,
+        result = subprocess.run(["bash", "-eo", "pipefail", "-c", command("Package release archive")], cwd=root, env=env,
                                 capture_output=True, text=True, timeout=15)
         archive = root / "dist" / (PREFIX + ".tar.gz")
         if change or digest:
@@ -63,10 +81,12 @@ def exercise(version, change="", digest=None):
             daemon = package.getmember(f"{PREFIX}/vapord")
             assert daemon.islnk() and daemon.linkname == f"{PREFIX}/vapor"
             assert package.extractfile(f"{PREFIX}/{helper}").read() == PAYLOAD
+            receipt = package.extractfile(f"{PREFIX}/SOURCE_COMMIT").read().decode().strip()
+            check_revision(root, env, receipt, event)
 
 
 exercise("0.6.4")
-exercise("9.8.7")
+exercise("9.8.7", event="workflow_dispatch")
 exercise("9.8.7", digest="0" * 64)
 exercise("9.8.7", 'mv "$dest/$name" "$dest/unrelated"')
 exercise("9.8.7", 'cp "$dest/$name" "$dest/vapor-trail-1.0.0"')
