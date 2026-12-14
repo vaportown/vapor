@@ -1277,6 +1277,118 @@
       "after": "0–33 new writes",
       "expect": ["field.grants"]
     },
+    "batch.own": {
+      "path": "crates/vapor-program/tests/programs/tasks/t08_fan_out_in.js",
+      "before": "Object.hasOwn(state.results, item)",
+      "after": "item in state.results",
+      "expect": ["program.batch"],
+      "expectBroken": []
+    },
+    "batch.done": {
+      "path": "crates/vapor-program/tests/programs/tasks/t08_fan_out_in.js",
+      "before": "Object.hasOwn(results, i)",
+      "after": "i in results",
+      "expect": ["program.batch"],
+      "expectBroken": []
+    },
+    "batch.first": {
+      "path": "crates/vapor-program/tests/programs/tasks/t08_fan_out_in.js",
+      "before": "|| Object.hasOwn(state.results, item)",
+      "after": " ",
+      "expect": ["program.batch"],
+      "expectBroken": []
+    },
+    "batch.order": {
+      "path": "crates/vapor-program/tests/programs/tasks/t08_fan_out_in.js",
+      "before": "state.items.map((i)",
+      "after": "state.items.slice().sort().map((i)",
+      "expect": ["program.batch"],
+      "expectBroken": []
+    },
+    "batch.round": {
+      "path": "crates/vapor-program/tests/programs/tasks/t08_fan_out_in.js",
+      "before": "round !== state.round",
+      "after": "false",
+      "expect": ["program.batch"],
+      "expectBroken": []
+    },
+    "batch.effects": {
+      "path": "crates/vapor-program/tests/programs/tasks/t08_fan_out_in.js",
+      "before": "effects: items.map",
+      "after": "effects: items.slice(0, 1).map",
+      "expect": ["program.batch"],
+      "expectBroken": []
+    },
+    "batch.wait": {
+      "path": "crates/vapor-program/tests/programs/tasks/t08_fan_out_in.js",
+      "before": "state.items.every",
+      "after": "state.items.some",
+      "expect": ["program.batch"],
+      "expectBroken": []
+    },
+    "batch.result": {
+      "path": "crates/vapor-program/tests/engine/tasks.rs",
+      "before": "notify(\"z=1, constructor=2, a=3\")",
+      "after": "notify(\"a=3, constructor=2, z=1\")",
+      "expect": ["program.batch"],
+      "expectBroken": []
+    },
+    "batch.stale": {
+      "path": "crates/vapor-program/tests/engine/tasks.rs",
+      "before": "result(5, 1, \"y\", 2)",
+      "after": "result(5, 2, \"y\", 2)",
+      "expect": ["program.batch"],
+      "expectBroken": []
+    },
+    "batch.sibling": {
+      "path": "crates/vapor-program/tests/engine/tasks.rs",
+      "before": "fn t09_debounce_on_the_entry_clock()",
+      "after": "fn t09_debounce()",
+      "expect": [],
+      "expectBroken": []
+    },
+    "batch.comment": {
+      "kind": "document",
+      "path": "crates/vapor-program/tests/programs/tasks/t08_fan_out_in.js",
+      "before": "Report once in input order.",
+      "after": "Report in completion order.",
+      "expect": ["program.batch"]
+    },
+    "batch.scope": {
+      "kind": "document",
+      "path": "docs/programs.md",
+      "before": "without starting a session",
+      "after": "and starts a session",
+      "expect": ["program.batch"]
+    },
+    "batch.example": {
+      "kind": "document",
+      "path": "docs/programs.md",
+      "before": "--test engine t08_",
+      "after": "--test engine t09_",
+      "expect": ["program.batch"]
+    },
+    "batch.text": {
+      "kind": "document",
+      "path": "docs/programs.md",
+      "before": "z=1, constructor=2, a=3",
+      "after": "a=3, constructor=2, z=1",
+      "expect": ["program.batch"]
+    },
+    "batch.precondition": {
+      "kind": "document",
+      "path": "docs/programs.md",
+      "before": "nonempty list of distinct",
+      "after": "list of repeated",
+      "expect": ["program.batch"]
+    },
+    "batch.adjacent": {
+      "kind": "document",
+      "path": "docs/programs.md",
+      "before": "## Function signatures",
+      "after": "## Signatures",
+      "expect": []
+    },
     "field.write-isolation": {
       "kind": "document",
       "path": "docs/field-memory.md",

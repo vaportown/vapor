@@ -58,6 +58,22 @@ function step(state, entry, context) {
 
 After `session/a` exits, the function returns `{"ended": 1}` as its state. When `session/b` exits, the caller supplies that state and the function requests `Sessions ended so far: 2.` Passing an empty object on both calls would produce two messages with a count of one.
 
+## Collect results in input order
+
+<!-- claim[program.batch] -->
+Give the batch example in `t08_fan_out_in.js` the keys `z`, `constructor`, and `a`. It requests a session for each key. The test supplies the results in all six possible orders without starting a session.
+
+<!-- watch[program.batch] -->
+```sh
+cargo test -p vapor-program --test engine t08_
+```
+
+<!-- watch[program.batch] -->
+When `a` finishes first, the example waits for the other two keys. Only a result for this round can fill a slot. The first value wins. Every order produces one notification request with the text `z=1, constructor=2, a=3`.
+
+<!-- watch[program.batch] -->
+Use a nonempty list of distinct string keys. A new round replaces an unfinished one. If a result never arrives, the example waits until the next round. A live implementation needs a batch limit and a policy for missing results.
+
 ## Function signatures
 
 The [engine interface](../crates/vapor-program/src/lib.rs) accepts up to 64 KiB of source and a JSON array of arguments up to 384 KiB. Declare the functions at the top level.

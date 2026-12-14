@@ -3,6 +3,7 @@
   "documents": [
     "*.md",
     "justfile",
+    "crates/vapor-program/tests/programs/tasks/t08_fan_out_in.js",
     "crates/vapor/src/mission.rs",
     "crates/vapor-update/src/lib.rs",
     "crates/vapor/src/telemetry.rs",
@@ -65,6 +66,17 @@
         {"path": "README.md", "quote": "- [vlint](", "context": "line"}
       ],
       "review": "Run the three README commands with the pinned tools. Compare the native lookup with the statement and status in .spec/index.json. In a disposable copy, substitute a trusted spec commit with a different index. Compare the local check, --verify-pin, and the historical gate. Check both Field locations. Match both commands in each agent guide to the justfile package, then compare the session screens with the guide."
+    },
+    "program.batch": {
+      "maxAgeDays": 180,
+      "statement": "The batch example takes distinct keys, requests a session per key, and reports the first result for each key in input order. It waits for the current round and emits at most one report.",
+      "sources": [
+        {"path": "crates/vapor-program/tests/programs/tasks/t08_fan_out_in.js", "range": {"start": "function step(state, entry) {", "end": "return { state: { ...state, results }, effects };"}},
+        {"path": "crates/vapor-program/tests/engine/tasks.rs", "range": {"start": "fn t08_fan_out_and_in_ignores_stale_and_duplicate_results() {", "end": "assert_eq!(state[\"ignored\"], json!(3));"}},
+        {"path": "crates/vapor-program/tests/engine/tasks.rs", "range": {"start": "fn t08_waits_for_every_key_and_reports_in_input_order() {", "end": "assert_eq!(state[\"results\"], json!({\"z\": 1, \"constructor\": 2, \"a\": 3}));"}}
+      ],
+      "review": "Run cargo test -p vapor-program --test engine t08_. Compare the guide and the JavaScript comment with the effects. Check all six completion orders, a key inherited from Object, duplicates before and after the report, and a round change. Use only the synthetic entries.",
+      "terms": ["batch example", "input order", "one session per item"]
     },
     "review.passages": {
       "maxAgeDays": 120,

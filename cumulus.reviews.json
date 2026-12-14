@@ -221,6 +221,12 @@
     "evidence": "Read the public billing endpoint on 2026-12-13. The monthly plan returned 1,000 USD cents with interval month. The site content:plans check matched the snapshot and five references. The README lists $10 per month.",
     "fingerprint": "3b21e0a93e718f6f57262c3c90d4921434ec23fdc3ac81b1f5500d2f46da64cf"
   },
+  "program.batch": {
+    "assessment": "supported",
+    "date": "2026-12-14",
+    "evidence": "Both t08 engine tests ran with synthetic entries. Before the fix, constructor appeared as a built-in function. All six completion orders returned z=1, constructor=2, a=3 exactly once. Duplicates and stale rounds stayed out. The tests rejected eight mutations, including sorting and reporting by arrival. A comment edit left the results unchanged.",
+    "fingerprint": "c087b72aea72db74125cd49e9e7c144192ee637300b5d68c9bfd53c7af2044bb"
+  },
   "release.archive": {
     "assessment": "supported",
     "date": "2026-12-14",
