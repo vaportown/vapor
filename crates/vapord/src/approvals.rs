@@ -382,16 +382,54 @@ fn normalize_lexical(path: &std::path::Path) -> std::path::PathBuf {
     out
 }
 
-fn resolve_hook_cwd(task_cwd: &str, req_cwd: Option<&str>) -> (String, bool) {
+fn shell_quote_cwd(path: &str) -> String {
+    if !path.is_empty()
+        && path
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.'))
+    {
+        return path.to_owned();
+    }
+    let mut out = String::with_capacity(path.len() + 2);
+    out.push('\'');
+    for ch in path.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
+}
+
+fn resolve_hook_cwd(task_cwd: &str, req_cwd: Option<&str>, home: Option<&str>) -> (String, bool) {
     let base = normalize_lexical(std::path::Path::new(task_cwd));
     let Some(raw) = req_cwd.map(str::trim).filter(|s| !s.is_empty()) else {
         return (task_cwd.to_owned(), true);
     };
-    let req_path = std::path::Path::new(raw);
-    let joined = if req_path.is_absolute() {
-        normalize_lexical(req_path)
+    if raw.contains(['$', '`']) {
+        return (raw.to_owned(), false);
+    }
+    let expanded = if raw == "~" {
+        let Some(home) = home.filter(|h| !h.is_empty()) else {
+            return (raw.to_owned(), false);
+        };
+        std::path::PathBuf::from(home)
+    } else if let Some(rest) = raw.strip_prefix("~/") {
+        let Some(home) = home.filter(|h| !h.is_empty()) else {
+            return (raw.to_owned(), false);
+        };
+        std::path::Path::new(home).join(rest)
+    } else if raw.starts_with('~') {
+        return (raw.to_owned(), false);
     } else {
-        normalize_lexical(&base.join(req_path))
+        std::path::PathBuf::from(raw)
+    };
+    let joined = if expanded.is_absolute() {
+        normalize_lexical(&expanded)
+    } else {
+        normalize_lexical(&base.join(&expanded))
     };
     let mut within = joined.starts_with(&base);
     if within
@@ -403,6 +441,33 @@ fn resolve_hook_cwd(task_cwd: &str, req_cwd: Option<&str>) -> (String, bool) {
         within = canon_target.starts_with(&canon_base);
     }
     (joined.to_string_lossy().into_owned(), within)
+}
+
+fn format_effective_request(
+    kind: ApprovalActionKind,
+    summary: &str,
+    effective_cwd: &str,
+    within_task_workspace: bool,
+) -> String {
+    if within_task_workspace {
+        return summary.to_owned();
+    }
+    match kind {
+        ApprovalActionKind::Command => {
+            format!("cd -- {} && {summary}", shell_quote_cwd(effective_cwd))
+        }
+        ApprovalActionKind::Edit
+            if !std::path::Path::new(summary).is_absolute() && !summary.starts_with('~') =>
+        {
+            normalize_lexical(&std::path::Path::new(effective_cwd).join(summary))
+                .to_string_lossy()
+                .into_owned()
+        }
+        ApprovalActionKind::Edit => summary.to_owned(),
+        ApprovalActionKind::Fetch | ApprovalActionKind::Tool => {
+            format!("[cwd: {effective_cwd}] {summary}")
+        }
+    }
 }
 
 fn checked_out_branch(folder: &std::path::Path) -> Option<String> {
@@ -479,7 +544,10 @@ pub(crate) async fn evaluate_hook(
     }
     if has_hidden_text(&summary)
         || req.reason.as_deref().is_some_and(has_hidden_text)
-        || req.cwd.as_deref().is_some_and(has_hidden_text)
+        || req
+            .cwd
+            .as_deref()
+            .is_some_and(|c| has_hidden_text(c) || c.chars().any(char::is_control))
     {
         return Ok(ask_response(
             "The request contains hidden or bidirectional control characters.",
@@ -595,7 +663,9 @@ pub(crate) async fn evaluate_hook(
         .account_id
         .clone()
         .unwrap_or_else(|| AccountId(format!("{}:local", req.provider.as_str())));
-    let (effective_cwd, within_task_workspace) = resolve_hook_cwd(task_cwd, req.cwd.as_deref());
+    let home_str = home_dir.to_str();
+    let (effective_cwd, within_task_workspace) =
+        resolve_hook_cwd(task_cwd, req.cwd.as_deref(), home_str);
     let oversight = match (task.model.as_deref(), task.tier) {
         (Some(model), _) => oversight_for_model(Some(model)),
         (None, Some(ModelTier::Hydrogen)) => OversightLevel::Elevated,
@@ -603,17 +673,34 @@ pub(crate) async fn evaluate_hook(
     };
 
     let kind = parse_action_kind(&req.kind);
+    let effective_request =
+        format_effective_request(kind, &summary, &effective_cwd, within_task_workspace);
+    if effective_request.chars().count() > MAX_REQUEST_CHARS {
+        return Ok(ask_response(
+            "The request is longer than a judge reads.",
+            None,
+        ));
+    }
     let requested_at = crate::state::DaemonState::now_secs();
     let seq = requested_at
         .saturating_mul(1_000_000)
         .saturating_add(HOOK_APPROVAL_SEQ.fetch_add(1, Ordering::Relaxed) % 1_000_000);
     let approval_id = format!("{wrapper_session}/{seq}");
-    let home_str = home_dir.to_str();
     let effective_branch = checked_out_branch(std::path::Path::new(&effective_cwd));
     let effective_facts = FloorFacts {
         cwd: &effective_cwd,
         home: home_str,
         branch: effective_branch.as_deref(),
+    };
+    let task_branch = if effective_cwd == task_cwd {
+        effective_branch.clone()
+    } else {
+        checked_out_branch(std::path::Path::new(task_cwd))
+    };
+    let task_facts = FloorFacts {
+        cwd: task_cwd,
+        home: home_str,
+        branch: task_branch.as_deref(),
     };
 
     let record_approved = |state_ref: &crate::state::DaemonState,
@@ -626,9 +713,9 @@ pub(crate) async fn evaluate_hook(
             provider: req.provider,
             account_id: session_account.clone(),
             kind,
-            summary: redact_secrets(&summary),
+            summary: redact_secrets(&effective_request),
             client_reason: req.reason.as_deref().map(redact_secrets),
-            cwd: effective_cwd.clone(),
+            cwd: task_cwd.to_owned(),
             state: ApprovalState::Approved,
             judge,
             rationale: Some(rationale.to_owned()),
@@ -638,20 +725,15 @@ pub(crate) async fn evaluate_hook(
         }));
     };
 
-    // 1. Hard safety floor against effective cwd and (when distinct) task workspace cwd.
-    if let Some(reason) = hard_floor_with(kind, &summary, &effective_facts) {
+    // 1. Hard safety floor against both the authorized session workspace (`task_cwd`,
+    //    with external `Cwd` folded into `effective_request`) and `effective_cwd` itself.
+    if let Some(reason) = hard_floor_with(kind, &effective_request, &task_facts) {
         return Ok(ask_response(reason, None));
     }
-    if effective_cwd != task_cwd {
-        let task_branch = checked_out_branch(std::path::Path::new(task_cwd));
-        let task_facts = FloorFacts {
-            cwd: task_cwd,
-            home: home_str,
-            branch: task_branch.as_deref(),
-        };
-        if let Some(reason) = hard_floor_with(kind, &summary, &task_facts) {
-            return Ok(ask_response(reason, None));
-        }
+    if effective_cwd != task_cwd
+        && let Some(reason) = hard_floor_with(kind, &summary, &effective_facts)
+    {
+        return Ok(ask_response(reason, None));
     }
 
     // 2. Deterministic fast-allow only within the authorized session workspace.
@@ -668,6 +750,8 @@ pub(crate) async fn evaluate_hook(
     }
 
     // 3. Mid-tier remote judge (`opus` / `gemini-4-neon-low` / `gpt-6.2-sol`) via warm standby.
+    //    Always present the true authorized workspace (`task_cwd`) alongside `effective_request`
+    //    so an external `Cwd` cannot mislead the judge into treating it as the session workspace.
     let task_desc = match (
         Some(task.title.trim()).filter(|s| !s.is_empty()),
         req.user_input
@@ -683,9 +767,9 @@ pub(crate) async fn evaluate_hook(
     let prompt = judge_prompt(&ApprovalContext {
         client: req.provider.as_str(),
         kind,
-        request: &summary,
+        request: &effective_request,
         client_reason: req.reason.as_deref(),
-        cwd: &effective_cwd,
+        cwd: task_cwd,
         task: task_desc.as_deref(),
         screen_tail: "",
     });
@@ -1150,7 +1234,9 @@ mod tests {
         .await;
         assert_eq!(blocked.decision, "ask", "{blocked:?}");
 
-        // 3. External `Cwd` pointing outside workspace disables fast-allow and enforces home floor.
+        // 3. External `Cwd` pointing outside workspace disables fast-allow, blocks relative
+        //    deletes via the OUTSIDE hard floor (never consulting a judge), rejects control
+        //    characters, and treats `~`-prefixed `Cwd` as outside the workspace.
         let ext_cwd = post_hook(
             "wrapper-hook-1",
             ApproveHookRequest {
@@ -1165,6 +1251,75 @@ mod tests {
         )
         .await;
         assert_eq!(ext_cwd.decision, "ask", "{ext_cwd:?}");
+
+        let ext_delete = post_hook(
+            "wrapper-hook-1",
+            ApproveHookRequest {
+                provider: ProviderKind::Antigravity,
+                tool_name: "run_command".into(),
+                kind: "command".into(),
+                summary: "rm -rf important_files".into(),
+                cwd: Some("/Users/dev/Documents".into()),
+                reason: None,
+                user_input: None,
+            },
+        )
+        .await;
+        assert_eq!(ext_delete.decision, "ask", "{ext_delete:?}");
+        assert!(
+            !ext_delete.rationale.starts_with("No judge could decide"),
+            "external relative delete must hit hard floor before reaching any judge: {ext_delete:?}"
+        );
+
+        let tilde_cwd = post_hook(
+            "wrapper-hook-1",
+            ApproveHookRequest {
+                provider: ProviderKind::Antigravity,
+                tool_name: "run_command".into(),
+                kind: "command".into(),
+                summary: "cargo test --workspace".into(),
+                cwd: Some("~/Documents".into()),
+                reason: None,
+                user_input: None,
+            },
+        )
+        .await;
+        assert_eq!(tilde_cwd.decision, "ask", "{tilde_cwd:?}");
+
+        let ctrl_cwd = post_hook(
+            "wrapper-hook-1",
+            ApproveHookRequest {
+                provider: ProviderKind::Antigravity,
+                tool_name: "run_command".into(),
+                kind: "command".into(),
+                summary: "cargo test".into(),
+                cwd: Some("/work/app\n/etc".into()),
+                reason: None,
+                user_input: None,
+            },
+        )
+        .await;
+        assert_eq!(ctrl_cwd.decision, "ask", "{ctrl_cwd:?}");
+        assert!(ctrl_cwd.rationale.contains("control"), "{ctrl_cwd:?}");
+
+        let ext_edit = post_hook(
+            "wrapper-hook-1",
+            ApproveHookRequest {
+                provider: ProviderKind::Antigravity,
+                tool_name: "write_to_file".into(),
+                kind: "edit".into(),
+                summary: ".zshrc".into(),
+                cwd: Some("~".into()),
+                reason: None,
+                user_input: None,
+            },
+        )
+        .await;
+        assert_eq!(ext_edit.decision, "ask", "{ext_edit:?}");
+        assert!(
+            !ext_edit.rationale.starts_with("No judge could decide"),
+            "relative persistence edit from ~ must hit hard floor before judge: {ext_edit:?}"
+        );
 
         // 4. Hidden bidirectional text and oversized requests fail safe to `ask`.
         let hidden = post_hook(
