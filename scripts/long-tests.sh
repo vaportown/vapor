@@ -33,6 +33,7 @@ VAPORD_LONG_RUN=(
   claude_login::tests::a_renewal_clicks_authorize_once_verifies_the_new_expiry_and_clears_the_record
   claude_login::tests::a_sign_in_that_lands_inside_the_window_counts_as_a_failure
   claude_login::tests::an_unreachable_browser_stops_before_claude_code_starts
+  command::shutdown::tests::a_sigterm_right_after_registration_reaches_the_shutdown_path
   missions::tests::lost_launch_claim_refunds_once_and_fences_a_late_wrapper
   missions::tests::mission_authority_checkpoint_and_incomplete_receipt_survive_recovery
   plugins::tests::cancelled_routing_hook_stops_its_owned_descendant
@@ -68,6 +69,7 @@ VAPORD_LONG_RUN=(
   rex_client::tests::missing_replies::refusal_or_lost_reply_then_restart_does_not_fall_back_to_another_launch
   rex_client::tests::missing_replies::retry_failure_does_not_turn_a_missing_launch_receipt_into_a_rejection
   scoped_settings::tests::mission_selection_uses_the_release_available_after_preview
+  state::tests::usage_probes_sync_meter_readiness_across_exhaustion_and_recovery
 )
 
 # Every step selects what the timed run selects, so the test binaries it built are
