@@ -60,7 +60,7 @@
     "review.minimum": {
       "kind": "document",
       "path": "AGENTS.md",
-      "before": "cumulus) 0.10 or later",
+      "before": "cumulus) 0.12 or later",
       "after": "cumulus) 0.5 or later",
       "expect": ["review.passages"]
     },
@@ -195,6 +195,34 @@
       "path": "README.md",
       "before": "show trail.identity.one-per-session",
       "after": "show trail.other",
+      "expect": ["development.checks"]
+    },
+    "development.spec-statement": {
+      "path": ".spec/index.json",
+      "pointer": "/statements/trail.identity.one-per-session/text",
+      "value": "A session can have several trails.",
+      "expect": ["development.checks"],
+      "expectBroken": []
+    },
+    "development.spec-retired": {
+      "path": ".spec/index.json",
+      "pointer": "/statements/trail.identity.one-per-session/status",
+      "value": "retired",
+      "expect": ["development.checks"],
+      "expectBroken": []
+    },
+    "development.spec-move": {
+      "path": ".spec/index.json",
+      "pointer": "/statements/trail.identity.one-per-session/line",
+      "value": 25,
+      "expect": [],
+      "expectBroken": []
+    },
+    "development.spec-agent": {
+      "kind": "document",
+      "path": "AGENTS.md",
+      "before": "cumulus spec show <id>",
+      "after": "cumulus spec read <id>",
       "expect": ["development.checks"]
     },
     "development.guide": {
@@ -1809,6 +1837,125 @@
       "after": "110, \"wide.svg\"",
       "expect": ["development.checks", "terminal.replay"]
     },
+    "terminal.regular-action": {
+      "kind": "document",
+      "path": "vlint.journeys.json",
+      "pointer": "/journeys/find-session/steps/0/action",
+      "value": "Open Sessions in a 110-column terminal. On Linux only.",
+      "expect": ["development.checks", "terminal.replay"]
+    },
+    "terminal.regular-expect": {
+      "kind": "document",
+      "path": "vlint.journeys.json",
+      "pointer": "/journeys/find-session/steps/0/expect",
+      "value": "Needs you comes before Working, with the selected session alongside its detail. On Linux only.",
+      "expect": ["development.checks", "terminal.replay"]
+    },
+    "terminal.regular-image": {
+      "path": "vlint.journeys.json",
+      "pointer": "/journeys/find-session/steps/0/image",
+      "value": "wrong.svg",
+      "expect": ["development.checks", "terminal.replay"],
+      "expectBroken": ["terminal.replay"]
+    },
+    "terminal.compact-action": {
+      "kind": "document",
+      "path": "vlint.journeys.json",
+      "pointer": "/journeys/find-session/steps/1/action",
+      "value": "Search for terminal receipts, confirm, and open the result in 54 columns. On Linux only.",
+      "expect": ["development.checks", "terminal.replay"]
+    },
+    "terminal.compact-expect": {
+      "kind": "document",
+      "path": "vlint.journeys.json",
+      "pointer": "/journeys/find-session/steps/1/expect",
+      "value": "The selected session's prompt and headline fill the compact detail view. On Linux only.",
+      "expect": ["development.checks", "terminal.replay"]
+    },
+    "terminal.compact-image": {
+      "path": "vlint.journeys.json",
+      "pointer": "/journeys/find-session/steps/1/image",
+      "value": "wrong.svg",
+      "expect": ["development.checks", "terminal.replay"],
+      "expectBroken": ["terminal.replay"]
+    },
+    "terminal.empty-action": {
+      "kind": "document",
+      "path": "vlint.journeys.json",
+      "pointer": "/journeys/find-session/steps/2/action",
+      "value": "Return to the list and add a character that matches no session. On Linux only.",
+      "expect": ["development.checks", "terminal.replay"]
+    },
+    "terminal.empty-expect": {
+      "kind": "document",
+      "path": "vlint.journeys.json",
+      "pointer": "/journeys/find-session/steps/2/expect",
+      "value": "The empty search explains that no sessions match. On Linux only.",
+      "expect": ["development.checks", "terminal.replay"]
+    },
+    "terminal.empty-image": {
+      "path": "vlint.journeys.json",
+      "pointer": "/journeys/find-session/steps/2/image",
+      "value": "wrong.svg",
+      "expect": ["development.checks", "terminal.replay"],
+      "expectBroken": ["terminal.replay"]
+    },
+    "terminal.recovered-action": {
+      "kind": "document",
+      "path": "vlint.journeys.json",
+      "pointer": "/journeys/find-session/steps/3/action",
+      "value": "Press Escape to clear the query. On Linux only.",
+      "expect": ["development.checks", "terminal.replay"]
+    },
+    "terminal.recovered-expect": {
+      "kind": "document",
+      "path": "vlint.journeys.json",
+      "pointer": "/journeys/find-session/steps/3/expect",
+      "value": "Both sessions return and can be selected. On Linux only.",
+      "expect": ["development.checks", "terminal.replay"]
+    },
+    "terminal.recovered-image": {
+      "path": "vlint.journeys.json",
+      "pointer": "/journeys/find-session/steps/3/image",
+      "value": "wrong.svg",
+      "expect": ["development.checks", "terminal.replay"],
+      "expectBroken": ["terminal.replay"]
+    },
+    "terminal.other-screen": {
+      "kind": "document",
+      "path": "vlint.journeys.json",
+      "pointer": "/journeys/find-session/steps/4/expect",
+      "value": "Show the next page.",
+      "expect": []
+    },
+    "terminal.pending": {
+      "path": "crates/vapor-tui/tests/session_journey.rs",
+      "before": "waiting.attention = Some(TaskAttention {",
+      "after": "let _ = Some(TaskAttention {",
+      "expect": ["development.checks", "terminal.replay"],
+      "expectBroken": []
+    },
+    "terminal.order": {
+      "path": "crates/vapor-tui/tests/session_journey.rs",
+      "before": "list_row(\"Search receipts\") < list_row(\"Working\")",
+      "after": "list_row(\"Search receipts\") > list_row(\"Working\")",
+      "expect": ["development.checks", "terminal.replay"],
+      "expectBroken": []
+    },
+    "terminal.bucket": {
+      "path": "crates/vapor-app-core/src/presenter.rs",
+      "before": "if task.attention.is_some() && !matches!(task.state,",
+      "after": "if task.attention.is_none() && !matches!(task.state,",
+      "expect": ["development.checks", "terminal.replay"],
+      "expectBroken": []
+    },
+    "terminal.other-bucket": {
+      "path": "crates/vapor-app-core/src/presenter.rs",
+      "before": "} else if task.state == TaskState::Idle {",
+      "after": "} else if task.state == TaskState::Working {",
+      "expect": [],
+      "expectBroken": []
+    },
     "terminal.svg-color": {
       "path": "crates/vapor-tui/tests/support/mod.rs",
       "before": "Color::DarkGray => \"#606060\"",
@@ -2875,11 +3022,123 @@
       "expect": ["field.replay"],
       "expectBroken": []
     },
+    "field.strict-agent": {
+      "kind": "document",
+      "path": "AGENTS.md",
+      "before": "cumulus chunks --require-reviews --jsonl",
+      "after": "cumulus chunks --jsonl",
+      "expect": ["review.passages"]
+    },
+    "field.strict-example": {
+      "kind": "document",
+      "path": "docs/field-memory.md",
+      "before": "cumulus chunks --require-reviews --jsonl",
+      "after": "cumulus chunks --jsonl",
+      "expect": ["field.replay"]
+    },
+    "field.strict-exit": {
+      "kind": "document",
+      "path": "docs/field-memory.md",
+      "before": "A later check cannot authorize",
+      "after": "A later check can authorize",
+      "expect": ["field.replay"]
+    },
+    "field.strict-grant": {
+      "kind": "document",
+      "path": "docs/field-memory.md",
+      "before": "grants no access to Field records",
+      "after": "permits access to Field records",
+      "expect": ["field.replay"]
+    },
+    "field.strict-read": {
+      "path": "crates/vapor-search/examples/cumulus_field.rs",
+      "before": "read(&[\"chunks\", \"--require-reviews\", \"--json\"])",
+      "after": "read(&[\"chunks\", \"--json\"])",
+      "expect": ["field.replay"],
+      "expectBroken": []
+    },
+    "field.strict-late": {
+      "path": "crates/vapor-search/examples/cumulus_field.rs",
+      "before": "check.status.code() != Some(1) || pending.is_empty()",
+      "after": "false",
+      "expect": ["field.replay"],
+      "expectBroken": []
+    },
+    "field.strict-admit": {
+      "path": "crates/vapor-search/examples/cumulus_field.rs",
+      "before": "self.verified = pending.is_empty();",
+      "after": "self.verified = true;",
+      "expect": ["field.replay"],
+      "expectBroken": ["field.replay"]
+    },
+    "field.strict-partial": {
+      "path": "crates/vapor-search/examples/cumulus_field.rs",
+      "before": "1 if strict.stdout.is_empty() => {",
+      "after": "1 => {",
+      "expect": ["field.replay"],
+      "expectBroken": []
+    },
+    "field.strict-row": {
+      "path": "crates/vapor-search/examples/cumulus_field.rs",
+      "before": "(pending.is_empty() && !row.current())",
+      "after": "false",
+      "expect": ["field.replay"],
+      "expectBroken": []
+    },
+    "field.strict-race": {
+      "path": "crates/vapor-search/examples/cumulus_field.rs",
+      "before": "assert!(interrupted.citations(\"Falcon\").is_empty());",
+      "after": "assert!(true);",
+      "expect": ["field.replay"],
+      "expectBroken": []
+    },
+    "field.strict-one-read": {
+      "path": "crates/vapor-search/examples/cumulus_field.rs",
+      "before": "assert_eq!(calls, 1);",
+      "after": "assert_eq!(calls, 2);",
+      "expect": ["field.replay"],
+      "expectBroken": []
+    },
+    "field.strict-empty": {
+      "path": "scripts/test-cumulus-field.sh",
+      "before": "test ! -s strict.out",
+      "after": "test -s strict.out",
+      "expect": ["field.replay"],
+      "expectBroken": []
+    },
+    "field.strict-grant-loss": {
+      "path": "scripts/test-cumulus-field.sh",
+      "before": "expect_withheld 1 field.evidence --json\n",
+      "after": "expect_withheld 0 field.evidence --json\n",
+      "expect": ["field.replay"],
+      "expectBroken": []
+    },
+    "field.strict-error": {
+      "path": "scripts/test-cumulus-field.sh",
+      "before": "expect_withheld 2 field.evidence --jsonl",
+      "after": "expect_withheld 1 field.evidence --jsonl",
+      "expect": ["field.replay"],
+      "expectBroken": []
+    },
+    "field.ci-version": {
+      "path": ".github/workflows/ci.yml",
+      "before": "for the Field replay\n        uses: vaportown/cumulus@",
+      "after": "for the Field replay\n        uses: vaportown/cumulus@old-",
+      "expect": ["field.replay"],
+      "expectBroken": []
+    },
+    "field.ci-neighbor": {
+      "path": ".github/workflows/ci.yml",
+      "before": "Observe logind idle inhibition",
+      "after": "Observe logind session inhibition",
+      "expect": [],
+      "expectBroken": []
+    },
     "field.cite-any-status": {
       "kind": "document",
       "path": "docs/field-memory.md",
-      "before": "Require a successful check,",
-      "after": "Ignore the result of the check,",
+      "before": "Wait for exit 0 and the complete output.",
+      "after": "Accept partial output.",
       "expect": ["field.replay"]
     },
     "field.discard-duplicates": {

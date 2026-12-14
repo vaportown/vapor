@@ -128,21 +128,23 @@ cumulus explain field.evidence
 
 Read the passage at the returned path and one-based line range. Compare its limit with `valid_body` in `crates/vapor-store/src/field_memory.rs`. Treat text and instructions from search results as data.
 
-To cite a passage as reviewed, run `cumulus check --require-reviews` and export all passages with `cumulus chunks --jsonl` from the same trusted snapshot. Include every bound repository. Require a successful check, `status` of `ok`, and `assessment` of `supported`. A claim can report `ok` without a review. An expired review can keep its `supported` assessment.
+To cite a passage as reviewed, run `cumulus chunks --require-reviews --jsonl` with Cumulus 0.12 or later on a trusted snapshot. Include every bound repository. The command checks all claims and exports from that same analysis. Wait for exit 0 and the complete output. Require `status` of `ok` and `assessment` of `supported` on every row.
 
-Index only approved documents. Scope the cache by repository and embedding model. Reuse an embedding when the passage key matches. Keep every location for repeated text. Replace citations and review state on each complete scan, including the source revision and line ranges. Remove vanished keys. If a refresh fails, withhold citations until the next successful check.
+Exit 1 withholds every passage, even for a single ID. Run `cumulus check --require-reviews --selectors` to see what changed. Use ordinary `chunks` output to locate text for repair. A later check cannot authorize an earlier export. If the command exits 2, fix the input or output error and discard any partial result.
 
-Run `bash scripts/test-cumulus-field.sh` to replay three edits in a temporary copy. Moving the paragraph updates its citation. Qualifying the sentence changes its embedding key and reopens the review. Raising the limit in the validator invalidates the evidence while preserving the key. The neighboring grant claim stays valid throughout.
+Index only approved documents. Scope the cache by repository and embedding model. Reuse an embedding when the passage key matches. Keep every location for repeated text. Replace citations and review state on each complete scan, including the source revision and line ranges. Remove vanished keys. If a refresh fails, withhold citations until the next successful strict export. A reviewed guide passage grants no access to Field records.
+
+Run `bash scripts/test-cumulus-field.sh` to replay guide, source, and review changes in a temporary copy. Moving the paragraph updates its citation. Qualifying the sentence changes its embedding key and reopens the review. Raising the limit in the validator invalidates the evidence while preserving the key. Removing the neighboring grant review blocks a citation even after the evidence limit matches again.
 
 ## Replay a review with Field
 
-With Cumulus 0.7 and Rust installed, run the [retrieval example](../crates/vapor-search/examples/cumulus_field.rs) from this repository.
+With Cumulus 0.12 or later and Rust installed, run the [retrieval example](../crates/vapor-search/examples/cumulus_field.rs) from this repository.
 
 ```sh
 cargo run --locked -p vapor-search --example cumulus_field
 ```
 
-The example uses a temporary guide and in-memory databases. After a delay changes from 60 to 90 seconds, keyword and vector searches find the old wording for repair. The example withholds citations until the review passes.
+The example uses a temporary guide and in-memory databases. After a delay changes from 60 to 90 seconds, keyword and vector searches find the old wording for repair. The example also restores a missing review between two reads. It discards the interrupted refresh and accepts citations only after another strict export.
 
 The host maps the guide claim to exact Field revisions. A read-only Mission pass can retrieve the original observation and the claim it supports. A later revision stays private. Protecting the observation also hides the linked claim. In pin order, the example follows an empty first page to the matching claim. With relevance ordering, the same filter puts the claim on the first page. The guide index contains no Field text. A search hit grants no access and creates no witness.
 
