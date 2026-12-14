@@ -3878,8 +3878,8 @@
     },
     "field.embed-again": {
       "path": "crates/vapor-search/examples/cumulus_field.rs",
-      "before": "!self.passages.contains_key(&id) && !next.contains_key(&id)",
-      "after": "!next.contains_key(&id)",
+      "before": "else if let Some(old) = self.passages.get(&id) {",
+      "after": "else if let Some(old) = self.passages.get(&id).filter(|_| false) {",
       "expect": ["field.replay"],
       "expectBroken": []
     },
@@ -4043,6 +4043,146 @@
       "after": "for the Field replay\n        uses: vaportown/cumulus@old-",
       "expect": ["field.replay"],
       "expectBroken": []
+    },
+    "field.ci-optional": {
+      "path": ".github/workflows/ci.yml",
+      "before": "        run: cargo run --locked -p vapor-search --example cumulus_field",
+      "after": "        run: cargo run --locked -p vapor-search --example cumulus_field\n        continue-on-error: true",
+      "expect": ["field.replay"],
+      "expectBroken": ["field.replay"]
+    },
+    "field.ci-skip-replay": {
+      "path": ".github/workflows/ci.yml",
+      "before": "- name: Exercise passage retrieval and Field permissions in memory",
+      "after": "- name: Exercise passage retrieval and Field permissions in memory\n        if: false",
+      "expect": ["field.replay"],
+      "expectBroken": []
+    },
+    "field.ci-require": {
+      "path": ".github/workflows/ci.yml",
+      "before": "- name: Check every result",
+      "after": "- name: Check every result\n        continue-on-error: true",
+      "expect": ["review.passages"],
+      "expectBroken": []
+    },
+    "field.ci-conditional": {
+      "path": ".github/workflows/ci.yml",
+      "before": "  required:\n    name: Required\n    if: always()",
+      "after": "  required:\n    name: Required\n    if: success()",
+      "expect": ["review.passages"],
+      "expectBroken": []
+    },
+    "field.ci-ignore-changes": {
+      "path": ".github/workflows/ci.yml",
+      "before": "[[ \"$CHANGES\" == success ]] || exit 1",
+      "after": "true",
+      "expect": ["review.passages"],
+      "expectBroken": []
+    },
+    "field.ci-ignore-fast": {
+      "path": ".github/workflows/ci.yml",
+      "before": "true/success/success|false/skipped/skipped",
+      "after": "true/failure/success|false/skipped/skipped",
+      "expect": ["review.passages"],
+      "expectBroken": []
+    },
+    "field.ci-optional-job": {
+      "path": ".github/workflows/ci.yml",
+      "before": "  fast:\n    name: Fast",
+      "after": "  fast:\n    continue-on-error: true\n    name: Fast",
+      "expect": ["field.replay"],
+      "expectBroken": []
+    },
+    "field.ci-code": {
+      "path": ".github/workflows/ci.yml",
+      "before": "echo \"code=true\" >> \"$GITHUB_OUTPUT\"",
+      "after": "echo \"code=false\" >> \"$GITHUB_OUTPUT\"",
+      "expect": ["field.replay"],
+      "expectBroken": ["field.replay"]
+    },
+    "field.ci-quiet": {
+      "path": ".github/workflows/ci.yml",
+      "before": "python3 scripts/test-keep-awake.py target/debug/examples/qualify_keep_awake",
+      "after": "python3 scripts/test-keep-awake.py ./target/debug/examples/qualify_keep_awake",
+      "expect": [],
+      "expectBroken": []
+    },
+    "field.overlap.anchor-kind": {
+      "path": "crates/vapor-search/examples/cumulus_field.rs",
+      "before": "&& self.kind == other.kind",
+      "after": "&& true",
+      "expect": ["field.replay"],
+      "expectBroken": []
+    },
+    "field.overlap.metadata": {
+      "path": "crates/vapor-search/examples/cumulus_field.rs",
+      "before": "&& self.metadata == other.metadata",
+      "after": "&& true",
+      "expect": ["field.replay"],
+      "expectBroken": []
+    },
+    "field.overlap.cache": {
+      "path": "crates/vapor-search/examples/cumulus_field.rs",
+      "before": "!old.first()?.same_content(&row)",
+      "after": "false",
+      "expect": ["field.replay"],
+      "expectBroken": []
+    },
+    "field.overlap.fingerprint": {
+      "path": "crates/vapor-search/examples/cumulus_field.rs",
+      "before": "first.fingerprint != row.fingerprint",
+      "after": "false",
+      "expect": ["field.replay"],
+      "expectBroken": []
+    },
+    "field.overlap.extension": {
+      "path": "crates/vapor-search/examples/cumulus_field.rs",
+      "before": "(\"extension\", json!({\"value\": 4})),",
+      "after": "",
+      "expect": ["field.replay"],
+      "expectBroken": []
+    },
+    "field.overlap.metadata-retain": {
+      "path": "crates/vapor-search/examples/cumulus_field.rs",
+      "before": "#[serde(flatten)]",
+      "after": "#[serde(default)]",
+      "expect": ["field.replay"],
+      "expectBroken": []
+    },
+    "field.overlap.metadata-id": {
+      "path": "crates/vapor-search/examples/cumulus_field.rs",
+      "before": "#[serde(rename_all = \"lowercase\")]",
+      "after": "#[serde(rename_all = \"UPPERCASE\")]",
+      "expect": ["field.replay"],
+      "expectBroken": ["field.replay"]
+    },
+    "field.author.receipt": {
+      "path": "crates/vapor-store/src/field_memory/write.rs",
+      "before": "actor: self.actor.clone(),",
+      "after": "actor: String::new(),",
+      "expect": ["field.write"],
+      "expectBroken": []
+    },
+    "field.author.producing-pass": {
+      "path": "crates/vapor-store/src/field_memory/write.rs",
+      "before": "producing_pass: self.run.map(str::to_owned),",
+      "after": "producing_pass: None,",
+      "expect": ["field.write"],
+      "expectBroken": []
+    },
+    "field.author.writer": {
+      "kind": "document",
+      "path": "docs/field-memory.md",
+      "before": "The authenticated writer controls revisions",
+      "after": "Anyone controls revisions",
+      "expect": ["field.write"]
+    },
+    "field.author.pass": {
+      "kind": "document",
+      "path": "docs/field-memory.md",
+      "before": "Field records the writer and the producing pass.",
+      "after": "Field omits the writer and the producing pass.",
+      "expect": ["field.write"]
     },
     "field.ci-neighbor": {
       "path": ".github/workflows/ci.yml",

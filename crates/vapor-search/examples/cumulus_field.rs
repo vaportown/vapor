@@ -80,6 +80,14 @@ fn seed(dir: &Path) -> Value {
 }
 
 #[derive(Clone, Deserialize, PartialEq, Debug)]
+#[serde(rename_all = "lowercase")]
+enum Kind {
+    Claim,
+    Watch,
+    Quote,
+}
+
+#[derive(Clone, Deserialize, PartialEq, Debug)]
 #[serde(rename_all = "camelCase")]
 struct Passage {
     version: u8,
@@ -93,9 +101,22 @@ struct Passage {
     line: usize,
     start_line: usize,
     end_line: usize,
+    kind: Kind,
+    // Keep scene, pointer, context, and any future anchor metadata.
+    #[serde(flatten)]
+    metadata: BTreeMap<String, Value>,
 }
 
 impl Passage {
+    // A key may survive a move or a new review. Its content must agree.
+    fn same_content(&self, other: &Self) -> bool {
+        self.claim == other.claim
+            && self.path == other.path
+            && self.kind == other.kind
+            && self.metadata == other.metadata
+            && self.text == other.text
+    }
+
     fn current(&self) -> bool {
         self.status == "ok" && self.assessment.as_deref() == Some("supported")
     }
@@ -189,12 +210,20 @@ impl Guide {
                 continue;
             }
             let id = format!("chunk/{}@{HOST}", row.key);
-            if !self.passages.contains_key(&id) && !next.contains_key(&id) {
-                added.push(row.document(id.clone()));
+            let rows = next.entry(id.clone()).or_default();
+            if let Some(first) = rows.first() {
+                if !first.same_content(&row) || first.fingerprint != row.fingerprint {
+                    return None;
+                }
+            } else if let Some(old) = self.passages.get(&id) {
+                if !old.first()?.same_content(&row) {
+                    return None;
+                }
+            } else {
+                added.push(row.document(id));
             }
             // Keep the first occurrence at each location in export order.
             // Check the whole row before folding an overlapping watch.
-            let rows = next.entry(id).or_default();
             let location = (row.key.clone(), row.line, row.start_line, row.end_line);
             if let Some(&i) = locations.get(&location) {
                 if rows[i] != row {
@@ -778,8 +807,32 @@ fn overlapping_watches() {
     assert!(guide.refresh(dir).unwrap().is_empty());
     assert_eq!(guide.embedded, 4);
 
+    // A stale key must never return the text of a different embedding.
+    let mismatch = guide.refresh_from(|args| {
+        let mut out = cli(dir, args);
+        let mut rows: Vec<Value> = serde_json::from_slice(&out.stdout).unwrap();
+        for row in &mut rows {
+            if row["path"] == "guide.md" && row["text"] == line {
+                row["text"] = json!("Other text.");
+            }
+        }
+        out.stdout = serde_json::to_vec(&rows).unwrap();
+        out
+    });
+    assert!(mismatch.is_none(), "reused a key for different content");
+    assert!(guide.find("Falcon").is_empty());
+
     // Reject a conflicting duplicate even if a valid row came first.
-    for (field, value) in [("assessment", Value::Null), ("text", json!("Other text."))] {
+    for (field, value) in [
+        ("assessment", Value::Null),
+        ("text", json!("Other text.")),
+        ("kind", json!("claim")),
+        ("scene", json!("finale")),
+        ("pointer", json!("/caption")),
+        ("context", json!("line")),
+        ("extension", json!({"value": 4})),
+    ] {
+        assert!(guide.refresh(dir).unwrap().is_empty());
         let invalid = guide.refresh_from(|args| {
             let mut out = cli(dir, args);
             let mut rows: Vec<Value> = serde_json::from_slice(&out.stdout).unwrap();
@@ -788,12 +841,13 @@ fn overlapping_watches() {
                 .find(|row| row["path"] == "guide.md" && row["startLine"] == 8)
                 .unwrap()
                 .clone();
+            assert_ne!(duplicate.get(field), Some(&value));
             duplicate[field] = value.clone();
             rows.push(duplicate);
             out.stdout = serde_json::to_vec(&rows).unwrap();
             out
         });
-        assert!(invalid.is_none());
+        assert!(invalid.is_none(), "accepted a conflicting {field}");
         assert!(guide.find("Falcon").is_empty());
         assert!(guide.passages.is_empty());
     }

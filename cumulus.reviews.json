@@ -86,8 +86,8 @@
   "field.replay": {
     "assessment": "supported",
     "date": "2026-12-14",
-    "evidence": "The shell replay found the moved qualification after staging and accepted the new selector. Cumulus 0.12 through 0.15 passed the in-memory retrieval example. Two watches for the same occurrence yielded one citation. Separate lines in one paragraph kept both citations. A direct claim and a watch on one line retained both keys. A conflicting copy, an interrupted refresh, or a missing or expired assessment withheld citations. A move reused the embedding and updated its location.",
-    "fingerprint": "fc8b171acdd6cfc196ec8ea1f79d7f66b5c18fdf9b629b5f8ae2320facb5a222"
+    "evidence": "Cumulus 0.12 through 0.15 retrieved the six expected locations and roles with four embeddings. A duplicate with a changed kind or anchor field discarded the export, as did a cached key paired with different text. Identical watches folded once. A moved paragraph reused the embedding. Interrupted, missing, expired, and disputed reviews withheld citations. Making the replay optional reopened review and editing the nearby logind command stayed quiet.",
+    "fingerprint": "03e0c522705979249b30ada59b3367ae40d892fe3c1baf975c305aa9e3e5c1c8"
   },
   "field.search": {
     "assessment": "supported",
@@ -98,8 +98,8 @@
   "field.write": {
     "assessment": "supported",
     "date": "2026-12-14",
-    "evidence": "On 15416179, traced field_cli.rs through the write route to Reader::commit. The cumulus_field example decoded both guide requests in memory. Retries returned the same receipts. Reusing the observation ID for the claim conflicted. A stale write returned revision 1, the correction saved revision 2, and withdrawal saved revision 3. With Cumulus 0.14, test-cumulus-field.sh parsed both exported requests and withheld citations for the duplicate ID. Neither replay invoked vapor or vapord.",
-    "fingerprint": "be4ec4d24246d224225a1e3073bb6ec3c15095dc538eea34f12283224f452ccb"
+    "evidence": "The writer check in Reader::commit rejects a revision from another actor. The entry records the actor and producing pass. The active pass test read back that attribution. The guide replay decoded both JSON requests in memory. A retry returned its receipt, reuse with another body conflicted, and a stale revision failed. The correction saved revision 2 and the withdrawal saved revision 3. The shell replay withheld citations for a duplicate ID.",
+    "fingerprint": "368f0663d0485f3a21cec30f642095a72bad15f8da144c6de02594e92315ccdf"
   },
   "forum.navigation": {
     "assessment": "supported",
@@ -254,8 +254,8 @@
   "review.passages": {
     "assessment": "supported",
     "date": "2026-12-14",
-    "evidence": "With the pinned 0.15.0 action, moving docs/harness-sign-in.md to an unregistered text file blocked coverage. The same path outside the registry also failed. Registering the destination and a move between Markdown paths passed. An edited move left the old path in unregistered. The rollback change reopened only update.rollback. The heading control stayed quiet. The source filter skipped both. An expired or absent pro.monthly review blocked the full check.",
-    "fingerprint": "46072e4278a7e654e9e29261242a7ab58fab8096ad0085dd134299561b621103"
+    "evidence": "With Cumulus 0.15, an exact move outside the Markdown pattern blocked coverage. Registering the destination and a move between guides both passed. An edited move reported the old path as unregistered. The rollback edit reopened update.rollback and the heading control stayed quiet. Of 128 combinations of change detection, code scope, and both fast jobs, Required accepted only two. Skipping the result check or ignoring a failed job reopened review.",
+    "fingerprint": "f20f0767fd3f9d942d17bc67c3d7da9fa1c9922fe5071415817b68758b26186e"
   },
   "rotation.handoff": {
     "assessment": "supported",
