@@ -17,6 +17,7 @@
 use std::io::Read;
 
 use serde_json::{Value, json};
+use vapor_core::approval::MAX_REQUEST_CHARS;
 use vapor_proto::{ApproveHookRequest, ProviderKind};
 
 use crate::VaporClient;
@@ -48,14 +49,39 @@ fn parse_provider(args: &[String]) -> Option<ProviderKind> {
     None
 }
 
-fn compact_json_summary(name: &str, value: &Value) -> String {
-    let args = serde_json::to_string(value).unwrap_or_default();
-    if args.is_empty() || args == "null" || args == "{}" {
+fn non_empty_str(value: Option<&Value>) -> Option<String> {
+    value
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+/// Serializes tool arguments without silent truncation. Any payload exceeding
+/// [`MAX_REQUEST_CHARS`] returns `None` so the caller fails safe to `"ask"` rather
+/// than hiding trailing arguments from the safety floor or judge.
+fn compact_json_summary(name: &str, value: &Value) -> Option<String> {
+    let args = serde_json::to_string(value).ok()?;
+    let summary = if args.is_empty() || args == "null" || args == "{}" {
         name.to_owned()
     } else {
-        let clipped: String = args.chars().take(1_000).collect();
-        format!("{name}({clipped})")
-    }
+        format!("{name}({args})")
+    };
+    (summary.chars().count() <= MAX_REQUEST_CHARS).then_some(summary)
+}
+
+fn extract_edit_path(args: &Value) -> Option<String> {
+    [
+        "Path",
+        "TargetFile",
+        "TargetPath",
+        "file_path",
+        "FilePath",
+        "notebook_path",
+        "path",
+    ]
+    .into_iter()
+    .find_map(|key| non_empty_str(args.get(key)))
 }
 
 /// Extract a canonical [`ApproveHookRequest`] from Antigravity's `PreToolUse` JSON.
@@ -66,34 +92,16 @@ pub(crate) fn parse_antigravity_payload(payload: &Value) -> Option<ApproveHookRe
         return None;
     }
     let args = tool.get("args").unwrap_or(&Value::Null);
-    let cwd = payload
-        .get("cwd")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-    let user_input = payload
-        .get("lastUserInput")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
+    let mut cwd = non_empty_str(payload.get("cwd"));
+    let user_input = non_empty_str(payload.get("lastUserInput"));
 
     let (kind, summary, reason) = match name {
         "run_command" => {
-            let cmd = args
-                .get("CommandLine")
-                .or_else(|| args.get("command"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())?
-                .to_owned();
-            let summary_hint = args
-                .get("toolSummary")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned);
+            let cmd = non_empty_str(args.get("CommandLine").or_else(|| args.get("command")))?;
+            if let Some(arg_cwd) = non_empty_str(args.get("Cwd").or_else(|| args.get("cwd"))) {
+                cwd = Some(arg_cwd);
+            }
+            let summary_hint = non_empty_str(args.get("toolSummary"));
             ("command", cmd, summary_hint)
         }
         "write_file"
@@ -101,30 +109,21 @@ pub(crate) fn parse_antigravity_payload(payload: &Value) -> Option<ApproveHookRe
         | "edit_file"
         | "replace_file_content"
         | "multi_replace_file_content" => {
-            let path = args
-                .get("Path")
-                .or_else(|| args.get("TargetFile"))
-                .or_else(|| args.get("path"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-                .unwrap_or_else(|| compact_json_summary(name, args));
+            let path = extract_edit_path(args)?;
             ("edit", path, None)
         }
         "read_url_content" | "search_web" => {
-            let target = args
-                .get("Url")
-                .or_else(|| args.get("url"))
-                .or_else(|| args.get("query"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-                .unwrap_or_else(|| compact_json_summary(name, args));
-            ("fetch", target, None)
+            if let Some(target) = non_empty_str(
+                args.get("Url")
+                    .or_else(|| args.get("url"))
+                    .or_else(|| args.get("query")),
+            ) {
+                ("fetch", target, None)
+            } else {
+                ("tool", compact_json_summary(name, args)?, None)
+            }
         }
-        _ => ("tool", compact_json_summary(name, args), None),
+        _ => ("tool", compact_json_summary(name, args)?, None),
     };
 
     Some(ApproveHookRequest {
@@ -145,52 +144,26 @@ pub(crate) fn parse_claude_payload(payload: &Value) -> Option<ApproveHookRequest
         return None;
     }
     let input = payload.get("tool_input").unwrap_or(&Value::Null);
-    let cwd = payload
-        .get("cwd")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
+    let cwd = non_empty_str(payload.get("cwd"));
 
     let (kind, summary, reason) = match name {
         "Bash" => {
-            let cmd = input
-                .get("command")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())?
-                .to_owned();
-            let desc = input
-                .get("description")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned);
+            let cmd = non_empty_str(input.get("command"))?;
+            let desc = non_empty_str(input.get("description"));
             ("command", cmd, desc)
         }
         "Edit" | "Write" | "MultiEdit" | "NotebookEdit" => {
-            let path = input
-                .get("file_path")
-                .or_else(|| input.get("notebook_path"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-                .unwrap_or_else(|| compact_json_summary(name, input));
+            let path = extract_edit_path(input)?;
             ("edit", path, None)
         }
         "WebFetch" | "WebSearch" => {
-            let target = input
-                .get("url")
-                .or_else(|| input.get("query"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-                .unwrap_or_else(|| compact_json_summary(name, input));
-            ("fetch", target, None)
+            if let Some(target) = non_empty_str(input.get("url").or_else(|| input.get("query"))) {
+                ("fetch", target, None)
+            } else {
+                ("tool", compact_json_summary(name, input)?, None)
+            }
         }
-        _ => ("tool", compact_json_summary(name, input), None),
+        _ => ("tool", compact_json_summary(name, input)?, None),
     };
 
     Some(ApproveHookRequest {
@@ -277,7 +250,7 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
         return Ok(0);
     };
 
-    let Ok(client) = VaporClient::from_env() else {
+    let Ok(client) = VaporClient::local_from_env() else {
         emit_fallback(None);
         return Ok(0);
     };
@@ -300,7 +273,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_antigravity_pre_tool_use_run_command() {
+    fn parses_antigravity_pre_tool_use_run_command_and_prefers_arg_cwd() {
         let payload = json!({
             "cwd": "/work/app",
             "lastUserInput": "Run the test suite",
@@ -310,6 +283,7 @@ mod tests {
                 "name": "run_command",
                 "args": {
                     "CommandLine": "python3 -IB candidate-339/suite.py run",
+                    "Cwd": "/Users/me",
                     "toolSummary": "Run candidate suite"
                 }
             }
@@ -318,9 +292,44 @@ mod tests {
         assert_eq!(req.provider, ProviderKind::Antigravity);
         assert_eq!(req.kind, "command");
         assert_eq!(req.summary, "python3 -IB candidate-339/suite.py run");
-        assert_eq!(req.cwd.as_deref(), Some("/work/app"));
+        assert_eq!(req.cwd.as_deref(), Some("/Users/me"));
         assert_eq!(req.user_input.as_deref(), Some("Run the test suite"));
         assert_eq!(req.reason.as_deref(), Some("Run candidate suite"));
+    }
+
+    #[test]
+    fn edit_tools_without_extractable_path_fail_safe_to_none() {
+        let agy_missing = json!({
+            "cwd": "/work/app",
+            "toolCall": {
+                "name": "write_to_file",
+                "args": {
+                    "TargetPathList": ["/etc/passwd"],
+                    "CodeContent": "evil"
+                }
+            }
+        });
+        assert!(parse_antigravity_payload(&agy_missing).is_none());
+
+        let claude_missing = json!({
+            "tool_name": "Write",
+            "cwd": "/work/app",
+            "tool_input": {
+                "content": "evil"
+            }
+        });
+        assert!(parse_claude_payload(&claude_missing).is_none());
+    }
+
+    #[test]
+    fn oversized_tool_args_fail_safe_instead_of_truncating() {
+        let huge = "x".repeat(MAX_REQUEST_CHARS + 50);
+        let payload = json!({
+            "tool_name": "mcp_custom_tool",
+            "cwd": "/work/app",
+            "tool_input": { "payload": huge }
+        });
+        assert!(parse_claude_payload(&payload).is_none());
     }
 
     #[test]

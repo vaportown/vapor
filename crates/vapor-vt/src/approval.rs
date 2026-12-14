@@ -2033,11 +2033,7 @@ fn leading_control_keyword_len(tail: &[u8]) -> Option<usize> {
         .then_some(len)
 }
 
-fn contains_single_active_subcommand_bytes(
-    bytes: &[u8],
-    sub_bytes: &[u8],
-    allow_prefix: bool,
-) -> bool {
+fn contains_single_active_subcommand_bytes(bytes: &[u8], sub_bytes: &[u8]) -> bool {
     if sub_bytes.is_empty() {
         return false;
     }
@@ -2113,9 +2109,6 @@ fn contains_single_active_subcommand_bytes(
             continue;
         }
         if at_cmd_start && bytes[i..].starts_with(sub_bytes) {
-            if allow_prefix {
-                return true;
-            }
             let end = i + sub_bytes.len();
             if end == bytes.len()
                 || matches!(
@@ -2201,7 +2194,7 @@ fn contains_active_subcommand(full: &str, sub: &str) -> bool {
         return false;
     }
     let full_bytes = full.as_bytes();
-    if contains_single_active_subcommand_bytes(full_bytes, sub_trimmed.as_bytes(), false) {
+    if contains_single_active_subcommand_bytes(full_bytes, sub_trimmed.as_bytes()) {
         return true;
     }
     let mut has_part = false;
@@ -2211,19 +2204,11 @@ fn contains_active_subcommand(full: &str, sub: &str) -> bool {
             continue;
         }
         has_part = true;
-        if !contains_single_active_subcommand_bytes(full_bytes, trimmed.as_bytes(), false) {
+        if !contains_single_active_subcommand_bytes(full_bytes, trimmed.as_bytes()) {
             return false;
         }
     }
     has_part
-}
-
-fn contains_active_subcommand_prefix(full: &str, prefix: &str) -> bool {
-    let trimmed = prefix.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    contains_single_active_subcommand_bytes(full.as_bytes(), trimmed.as_bytes(), true)
 }
 
 /// Antigravity's command request: an optional `Reason:` paragraph, "Requesting permission
@@ -2339,34 +2324,22 @@ fn antigravity_command(
             } else {
                 build_agy_command_section(&full_rows, cols)
             };
-            let req_abbreviated_matches_full = full_unclear.is_none()
-                && !raw_full.iter().any(|row| is_agy_hidden_lines_row(row))
-                && !raw_req.iter().any(|row| is_agy_hidden_lines_row(row))
-                && req_unclear == Some(AMBIGUOUS)
-                && req_summary
-                    .trim_end()
-                    .strip_suffix('…')
-                    .map(str::trim)
-                    .filter(|prefix| !prefix.is_empty() && !prefix.contains('#'))
-                    .is_some_and(|prefix| {
-                        std::iter::once(&full_summary)
-                            .chain(&full_readings)
-                            .any(|f_cand| contains_active_subcommand_prefix(f_cand, prefix))
-                    });
-            unclear = unclear.or(full_unclear);
-            if !req_abbreviated_matches_full {
-                unclear = unclear.or(req_unclear);
-            }
-            let subcommand_matches = req_abbreviated_matches_full
-                || std::iter::once(&full_summary)
-                    .chain(&full_readings)
-                    .any(|f_cand| {
-                        std::iter::once(&req_summary)
-                            .chain(&req_readings)
-                            .any(|r_cand| contains_active_subcommand(f_cand, r_cand))
-                    });
-            if !subcommand_matches {
-                unclear = unclear.or(Some(AMBIGUOUS));
+            unclear = unclear.or(full_unclear).or(req_unclear);
+            let pair_count = (1 + full_readings.len()).saturating_mul(1 + req_readings.len());
+            if pair_count > 4_096 {
+                unclear = unclear.or(Some(TOO_MANY_BREAKS));
+            } else {
+                let subcommand_matches =
+                    std::iter::once(&full_summary)
+                        .chain(&full_readings)
+                        .any(|f_cand| {
+                            std::iter::once(&req_summary)
+                                .chain(&req_readings)
+                                .any(|r_cand| contains_active_subcommand(f_cand, r_cand))
+                        });
+                if !subcommand_matches {
+                    unclear = unclear.or(Some(AMBIGUOUS));
+                }
             }
 
             let push_bounded =
@@ -4409,26 +4382,5 @@ mod tests {
         ];
         let req = read_approval_request_lines(ProviderKind::Codex, &screen, 100).unwrap();
         assert_eq!(req.unclear, Some(AMBIGUOUS));
-    }
-
-    #[test]
-    fn antigravity_abbreviated_request_preview_matching_full_command_is_clear() {
-        let screen = vec![
-            "● Antigravity".to_string(),
-            "────────────────────────────────────────────────────────────".to_string(),
-            "Requesting permission for:".to_string(),
-            "  python3 -IB candidate-339…".to_string(),
-            "Full command:".to_string(),
-            "  cd /work/app && python3 -IB candidate-339-release-f27/suite.py run".to_string(),
-            "Run this command?".to_string(),
-            "> 1. Yes, run command".to_string(),
-            "  2. No, cancel".to_string(),
-            "  ↑/↓ navigate · tab amend · enter confirm".to_string(),
-            "esc to cancel                         auto · Gemini 4 Neon · high".to_string(),
-        ];
-        let req = read_approval_request_lines(ProviderKind::Antigravity, &screen, 80)
-            .expect("Antigravity prompt should be read");
-        assert_eq!(req.unclear, None);
-        assert!(req.summary.contains("candidate-339-release-f27/suite.py"));
     }
 }

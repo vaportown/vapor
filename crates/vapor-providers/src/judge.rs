@@ -44,6 +44,162 @@ pub struct JudgeChoice {
     pub model: String,
 }
 
+/// What Vapor does with a request for permission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ApprovalMode {
+    /// A judge decides, and Vapor presses the choice it approves.
+    #[default]
+    Auto,
+    /// A judge decides and its verdict is recorded, but every request goes to the person.
+    Review,
+    /// Every request goes to the person without a judge.
+    Off,
+}
+
+impl ApprovalMode {
+    /// Reads `auto`, `review` or `off`.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "auto" | "on" => Some(Self::Auto),
+            "review" | "log" | "log-only" => Some(Self::Review),
+            "off" | "ask" | "none" => Some(Self::Off),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Review => "review",
+            Self::Off => "off",
+        }
+    }
+}
+
+/// The mode Vapor runs in when nothing chooses another.
+pub const DEFAULT_MODE: ApprovalMode = ApprovalMode::Auto;
+
+/// How a session handles requests for permission, and who judges them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovalSettings {
+    pub mode: ApprovalMode,
+    pub judges: JudgeConfig,
+    /// Approve clearly benign workspace operations locally in < 1 ms without calling a model.
+    pub fast_allow: bool,
+}
+
+impl Default for ApprovalSettings {
+    fn default() -> Self {
+        Self {
+            mode: DEFAULT_MODE,
+            judges: JudgeConfig::default(),
+            fast_allow: true,
+        }
+    }
+}
+
+/// `~/.config/vapor/approvals.json`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SettingsFile {
+    mode: Option<String>,
+    judges: Option<Vec<JudgeChoice>>,
+    elevated_judges: Option<Vec<JudgeChoice>>,
+    timeout_secs: Option<u64>,
+    fast_allow: Option<bool>,
+    local_ml: Option<bool>,
+}
+
+impl ApprovalSettings {
+    /// Where the settings file lives under `home`.
+    #[must_use]
+    pub fn path(home: &Path) -> PathBuf {
+        home.join(".config/vapor/approvals.json")
+    }
+
+    /// The settings from `file` (the settings file's text, or why it could not be read;
+    /// `None` when there is none), then `VAPOR_APPROVALS`, each overriding the one before.
+    /// A file that exists but cannot be read or understood, and a mode word nobody knows,
+    /// turn approvals off: whoever wrote them meant something Vapor cannot tell.
+    pub fn resolve(
+        file: Option<Result<&str, String>>,
+        env_mode: Option<&str>,
+    ) -> (Self, Vec<String>) {
+        let mut settings = Self::default();
+        let mut problems = Vec::new();
+        match file {
+            None => {}
+            Some(Err(e)) => {
+                problems.push(format!("approvals.json could not be read: {e}; using off"));
+                settings.mode = ApprovalMode::Off;
+            }
+            Some(Ok(text)) => match serde_json::from_str::<SettingsFile>(text) {
+                Ok(file) => {
+                    if let Some(mode) = file.mode {
+                        settings.mode = ApprovalMode::parse(&mode).unwrap_or_else(|| {
+                            problems.push(format!("unknown approvals mode {mode:?}; using off"));
+                            ApprovalMode::Off
+                        });
+                    }
+                    if let Some(judges) = file.judges {
+                        settings.judges.judges = judges;
+                    }
+                    if let Some(elevated_judges) = file.elevated_judges {
+                        settings.judges.elevated_judges = elevated_judges;
+                    }
+                    if let Some(secs) = file.timeout_secs {
+                        settings.judges.timeout = Duration::from_secs(secs.clamp(5, 600));
+                    }
+                    if let Some(fast_allow) = file.fast_allow {
+                        settings.fast_allow = fast_allow;
+                    }
+                    if let Some(local_ml) = file.local_ml {
+                        settings.judges.local_ml = local_ml;
+                    }
+                }
+                Err(e) => {
+                    problems.push(format!("approvals.json is not valid: {e}; using off"));
+                    settings.mode = ApprovalMode::Off;
+                }
+            },
+        }
+        if let Some(mode) = env_mode.map(str::trim).filter(|m| !m.is_empty()) {
+            settings.mode = ApprovalMode::parse(mode).unwrap_or_else(|| {
+                problems.push(format!("unknown VAPOR_APPROVALS {mode:?}; using off"));
+                ApprovalMode::Off
+            });
+        }
+        (settings, problems)
+    }
+
+    /// The settings for this machine: `~/.config/vapor/approvals.json`, then
+    /// `VAPOR_APPROVALS`.
+    #[must_use]
+    pub fn load() -> (Self, Vec<String>) {
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        Self::load_from(home.as_deref())
+    }
+
+    /// Like [`Self::load`], reading `approvals.json` from an explicit `home` directory.
+    #[must_use]
+    pub fn load_from(home: Option<&Path>) -> (Self, Vec<String>) {
+        let file = home
+            .map(Self::path)
+            .and_then(|path| match fs::read_to_string(path) {
+                Ok(text) => Some(Ok(text)),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+                Err(e) => Some(Err(e.to_string())),
+            });
+        let env = std::env::var("VAPOR_APPROVALS").ok();
+        Self::resolve(
+            file.as_ref().map(|r| r.as_deref().map_err(Clone::clone)),
+            env.as_deref(),
+        )
+    }
+}
+
 /// Hard stop for an unanswered request, including local review and lookup.
 pub const REVIEW_LIMIT: Duration = Duration::from_secs(90);
 /// Extra time shared by all eligible judges beyond one configured timeout.
@@ -349,6 +505,23 @@ impl JudgeStandby {
         lookup: impl FnOnce() -> Option<Vec<AccountRecord>> + Send + 'static,
     ) {
         self.activate_at(config, session, ml_socket_path(), current, lookup);
+    }
+
+    /// Prime one standby worker if this standby has not been activated yet.
+    ///
+    /// Unlike [`Self::activate`], repeated calls keep the existing generation and any
+    /// warm worker so concurrent reviews sharing a daemon-wide standby are never
+    /// invalidated by later requests.
+    pub fn ensure_activated(
+        &mut self,
+        config: JudgeConfig,
+        session: AccountId,
+        current: impl Fn() -> bool + Send + Sync + 'static,
+        lookup: impl FnOnce() -> Option<Vec<AccountRecord>> + Send + 'static,
+    ) {
+        if self.current.is_none() {
+            self.activate(config, session, current, lookup);
+        }
     }
 
     fn activate_at(
@@ -1065,22 +1238,23 @@ fn try_judges<'a, I: Iterator<Item = (&'a AccountRecord, bool)>>(
             let attempt_started = clock();
             let remaining =
                 share.saturating_sub(attempt_started.saturating_duration_since(started));
-            let remaining_candidates = u32::try_from(count - index).unwrap_or(u32::MAX);
-            let budget = if remaining >= MIN_ATTEMPT_BUDGET {
-                let max_slices =
-                    u32::try_from((remaining.as_millis() / MIN_ATTEMPT_BUDGET.as_millis()).max(1))
-                        .unwrap_or(u32::MAX);
-                remaining / remaining_candidates.min(max_slices)
-            } else if index == 0 {
-                remaining
-            } else {
-                Duration::ZERO
-            };
-            if budget.is_zero() {
+            if remaining.is_zero() {
                 timed_out = true;
                 failures.push(format!("{name}: review budget expired"));
                 break;
             }
+            let floor = MIN_ATTEMPT_BUDGET.min(share);
+            let remaining_candidates = u32::try_from(count - index).unwrap_or(u32::MAX);
+            let budget = if !floor.is_zero() && remaining >= floor {
+                let max_slices = u32::try_from((remaining.as_millis() / floor.as_millis()).max(1))
+                    .unwrap_or(u32::MAX);
+                remaining / remaining_candidates.min(max_slices)
+            } else if index == 0 {
+                remaining
+            } else {
+                failures.push(format!("{name}: remaining budget below attempt floor"));
+                break;
+            };
             let result = run(choice, account, budget);
             review.check()?;
             let elapsed = clock().saturating_duration_since(attempt_started);
@@ -5980,5 +6154,100 @@ mod tests {
             !standby_brain.exists(),
             "unused pre-warmed standby brain/<uuid> should be cleaned up on drop"
         );
+    }
+
+    #[test]
+    fn ensure_activated_preserves_generation_for_concurrent_tickets() {
+        let mut standby = JudgeStandby::default();
+        standby.ensure_activated(
+            JudgeConfig::default(),
+            AccountId("claude:a".into()),
+            || true,
+            || None,
+        );
+        let first = standby.ticket();
+        let gen_first = first.generation;
+        standby.ensure_activated(
+            JudgeConfig::default(),
+            AccountId("claude:b".into()),
+            || true,
+            || None,
+        );
+        let second = standby.ticket();
+        assert_eq!(second.generation, gen_first);
+        // Earlier ticket stays valid and is not aborted by a subsequent ensure_activated call.
+        let err = first
+            .review_while(&JudgeConfig::default(), &[], None, "prompt", || true)
+            .unwrap_err();
+        assert!(
+            !err.into_message().contains("left review"),
+            "ensure_activated must not cancel an already-issued ticket"
+        );
+    }
+
+    #[test]
+    fn try_judges_clamps_floor_to_share_and_preserves_unavailable_cause() {
+        use std::cell::Cell;
+
+        // Share is 6s (< MIN_ATTEMPT_BUDGET 10s). First candidate fails quickly after 2s
+        // (Unavailable). Remaining 4s < floor 6s -> breaks cleanly without flipping to Deadline.
+        let config = JudgeConfig {
+            judges: vec![JudgeChoice {
+                provider: ProviderKind::Claude,
+                model: "opus".into(),
+            }],
+            timeout: Duration::from_secs(6),
+            ..JudgeConfig::default()
+        };
+
+        let a1 = account("claude:1", ProviderKind::Claude);
+        let a2 = account("claude:2", ProviderKind::Claude);
+        let accounts = [a1, a2];
+        let base = Instant::now();
+        let elapsed_ms = Cell::new(0_u64);
+        let calls = Cell::new(0_u32);
+        let result = try_judges(
+            &config,
+            Review::ALWAYS,
+            Vec::new(),
+            |_| accounts.iter().map(|a| (a, false)),
+            |_, _, budget| {
+                calls.set(calls.get() + 1);
+                assert_eq!(budget, Duration::from_secs(6));
+                elapsed_ms.set(elapsed_ms.get() + 2_000);
+                Err(ReviewFailure::Unavailable("fast fail".into()))
+            },
+            || base + Duration::from_millis(elapsed_ms.get()),
+        );
+        assert_eq!(calls.get(), 1);
+        assert!(
+            matches!(result, Err(ReviewFailure::Unavailable(_))),
+            "expected Unavailable, got {result:?}"
+        );
+
+        // When first candidate fails immediately (0ms elapsed), remaining == floor == 6s
+        // so the second candidate IS tried with the full 6s share.
+        let elapsed_zero = Cell::new(0_u64);
+        let calls_zero = Cell::new(0_u32);
+        let second_wins = try_judges(
+            &config,
+            Review::ALWAYS,
+            Vec::new(),
+            |_| accounts.iter().map(|a| (a, false)),
+            |_, acc, budget| {
+                calls_zero.set(calls_zero.get() + 1);
+                assert_eq!(budget, Duration::from_secs(6));
+                if acc.id.0 == "claude:1" {
+                    Err(ReviewFailure::Unavailable("unavailable".into()))
+                } else {
+                    Ok(Verdict::Approve {
+                        rationale: "ok".into(),
+                    })
+                }
+            },
+            || base + Duration::from_millis(elapsed_zero.get()),
+        );
+        assert_eq!(calls_zero.get(), 2);
+        assert!(second_wins.is_ok(), "{second_wins:?}");
     }
 }

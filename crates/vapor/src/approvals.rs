@@ -33,46 +33,13 @@ use vapor_proto::{
     AccountId, ApprovalActionKind, ApprovalJudge, ApprovalRecord, ApprovalState, ProviderKind,
     SessionId, WithdrawalEvent,
 };
-use vapor_providers::judge::{JudgeChoice, JudgeConfig, ReviewFailure, ReviewResult};
+pub use vapor_providers::judge::{ApprovalMode, ApprovalSettings, DEFAULT_MODE};
+use vapor_providers::judge::{ReviewFailure, ReviewResult};
 use vapor_store::local_health::{ReviewCause, UnreadableReason};
 use vapor_vt::{ApprovalKind, ApprovalRequest, FolderStep};
 
 use crate::autopilot::{Pace, TermModes};
 use crate::session_approval::{Policy, SessionApproval};
-
-/// What Vapor does with a request for permission.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum ApprovalMode {
-    /// A judge decides, and Vapor presses the choice it approves.
-    #[default]
-    Auto,
-    /// A judge decides and its verdict is recorded, but every request goes to the person.
-    Review,
-    /// Every request goes to the person without a judge.
-    Off,
-}
-
-impl ApprovalMode {
-    /// Reads `auto`, `review` or `off`.
-    #[must_use]
-    pub fn parse(text: &str) -> Option<Self> {
-        match text.trim().to_ascii_lowercase().as_str() {
-            "auto" | "on" => Some(Self::Auto),
-            "review" | "log" | "log-only" => Some(Self::Review),
-            "off" | "ask" | "none" => Some(Self::Off),
-            _ => None,
-        }
-    }
-
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Auto => "auto",
-            Self::Review => "review",
-            Self::Off => "off",
-        }
-    }
-}
 
 /// Codex's bounded native reviewer launch options.
 pub(crate) const CODEX_AUTO_REVIEW_ARGS: [&str; 6] = [
@@ -180,121 +147,6 @@ pub(crate) fn default_native_permissions(provider: ProviderKind, args: &mut Vec<
         ProviderKind::Codex => default_codex_permissions(args),
         ProviderKind::Claude => default_claude_permissions(args),
         ProviderKind::Antigravity => default_antigravity_permissions(args),
-    }
-}
-
-/// The mode Vapor runs in when nothing chooses another.
-pub const DEFAULT_MODE: ApprovalMode = ApprovalMode::Auto;
-
-/// How a session handles requests for permission, and who judges them.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ApprovalSettings {
-    pub mode: ApprovalMode,
-    pub judges: JudgeConfig,
-    /// Approve clearly benign workspace operations locally in < 1 ms without calling a model.
-    pub fast_allow: bool,
-}
-
-impl Default for ApprovalSettings {
-    fn default() -> Self {
-        Self {
-            mode: DEFAULT_MODE,
-            judges: JudgeConfig::default(),
-            fast_allow: true,
-        }
-    }
-}
-
-/// `~/.config/vapor/approvals.json`.
-#[derive(Debug, Default, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SettingsFile {
-    mode: Option<String>,
-    judges: Option<Vec<JudgeChoice>>,
-    elevated_judges: Option<Vec<JudgeChoice>>,
-    timeout_secs: Option<u64>,
-    fast_allow: Option<bool>,
-    local_ml: Option<bool>,
-}
-
-impl ApprovalSettings {
-    /// Where the settings file lives under `home`.
-    #[must_use]
-    pub fn path(home: &Path) -> PathBuf {
-        home.join(".config/vapor/approvals.json")
-    }
-
-    /// The settings from `file` (the settings file's text, or why it could not be read;
-    /// `None` when there is none), then `VAPOR_APPROVALS`, each overriding the one before.
-    /// A file that exists but cannot be read or understood, and a mode word nobody knows,
-    /// turn approvals off: whoever wrote them meant something Vapor cannot tell.
-    pub fn resolve(
-        file: Option<Result<&str, String>>,
-        env_mode: Option<&str>,
-    ) -> (Self, Vec<String>) {
-        let mut settings = Self::default();
-        let mut problems = Vec::new();
-        match file {
-            None => {}
-            Some(Err(e)) => {
-                problems.push(format!("approvals.json could not be read: {e}; using off"));
-                settings.mode = ApprovalMode::Off;
-            }
-            Some(Ok(text)) => match serde_json::from_str::<SettingsFile>(text) {
-                Ok(file) => {
-                    if let Some(mode) = file.mode {
-                        settings.mode = ApprovalMode::parse(&mode).unwrap_or_else(|| {
-                            problems.push(format!("unknown approvals mode {mode:?}; using off"));
-                            ApprovalMode::Off
-                        });
-                    }
-                    if let Some(judges) = file.judges {
-                        settings.judges.judges = judges;
-                    }
-                    if let Some(elevated_judges) = file.elevated_judges {
-                        settings.judges.elevated_judges = elevated_judges;
-                    }
-                    if let Some(secs) = file.timeout_secs {
-                        settings.judges.timeout = Duration::from_secs(secs.clamp(5, 600));
-                    }
-                    if let Some(fast_allow) = file.fast_allow {
-                        settings.fast_allow = fast_allow;
-                    }
-                    if let Some(local_ml) = file.local_ml {
-                        settings.judges.local_ml = local_ml;
-                    }
-                }
-                Err(e) => {
-                    problems.push(format!("approvals.json is not valid: {e}; using off"));
-                    settings.mode = ApprovalMode::Off;
-                }
-            },
-        }
-        if let Some(mode) = env_mode.map(str::trim).filter(|m| !m.is_empty()) {
-            settings.mode = ApprovalMode::parse(mode).unwrap_or_else(|| {
-                problems.push(format!("unknown VAPOR_APPROVALS {mode:?}; using off"));
-                ApprovalMode::Off
-            });
-        }
-        (settings, problems)
-    }
-
-    /// The settings for this machine: `~/.config/vapor/approvals.json`, then
-    /// `VAPOR_APPROVALS`.
-    #[must_use]
-    pub fn load() -> (Self, Vec<String>) {
-        let file = std::env::var_os("HOME")
-            .map(|home| Self::path(Path::new(&home)))
-            .and_then(|path| match std::fs::read_to_string(path) {
-                Ok(text) => Some(Ok(text)),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-                Err(e) => Some(Err(e.to_string())),
-            });
-        let env = std::env::var("VAPOR_APPROVALS").ok();
-        Self::resolve(
-            file.as_ref().map(|r| r.as_deref().map_err(Clone::clone)),
-            env.as_deref(),
-        )
     }
 }
 
@@ -585,6 +437,11 @@ pub struct Approver {
     fast_allow: bool,
     /// Oversight strength derived from the session's active model tier.
     oversight: OversightLevel,
+    /// True when the active client runs Vapor's native structured approval hook
+    /// (`PreToolUse` / `PermissionRequest`). Any interactive prompt that still appears on
+    /// screen was already deferred to the person by the hook, so the PTY observer tracks
+    /// `Escalated` -> `Answered`/`Withdrawn` without re-judging or pressing approval keys.
+    hook_owned: bool,
 }
 
 impl Approver {
@@ -603,6 +460,7 @@ impl Approver {
             judge_deadline: LEFT_STANDING,
             fast_allow: false,
             oversight: OversightLevel::Fast,
+            hook_owned: false,
         }
     }
 
@@ -636,6 +494,13 @@ impl Approver {
     /// Updates the session's oversight level (for example after a swap to another model).
     pub const fn set_oversight(&mut self, oversight: OversightLevel) {
         self.oversight = oversight;
+    }
+
+    /// Marks whether the active client's permission decisions are owned by Vapor's native
+    /// structured approval hook. When enabled, any interactive prompt that reaches the
+    /// terminal is left straight to the person without re-judging or sending keys.
+    pub const fn set_hook_owned(&mut self, hook_owned: bool) {
+        self.hook_owned = hook_owned;
     }
 
     /// Leaves a request to the person when no verdict came within `deadline`.
@@ -777,7 +642,7 @@ impl Approver {
     /// reported as waiting on the person until Vapor has left it to them.
     #[must_use]
     pub const fn handles_requests(&self) -> bool {
-        self.session_enabled && !matches!(self.mode, ApprovalMode::Off)
+        self.session_enabled && !matches!(self.mode, ApprovalMode::Off) && !self.hook_owned
     }
 
     /// Whether Vapor is still dealing with the request on screen itself. While it is, the
@@ -1503,6 +1368,13 @@ impl Approver {
                 record.rationale = Some("Auto-approval is off.".into());
                 Some(ReviewCause::Disabled)
             }
+            _ if self.hook_owned => {
+                record.rationale = Some(
+                    "The native approval hook left this request to you. Choose an answer in the terminal."
+                        .into(),
+                );
+                Some(ReviewCause::JudgeAsked)
+            }
             _ if held => {
                 record.rationale =
                     Some("The same request returned. Choose an answer in the terminal.".into());
@@ -1564,7 +1436,8 @@ impl Approver {
     }
 
     fn fast_policy(&self) -> Option<OversightLevel> {
-        (self.mode == ApprovalMode::Auto && self.fast_allow).then_some(self.oversight)
+        (self.mode == ApprovalMode::Auto && self.fast_allow && !self.hook_owned)
+            .then_some(self.oversight)
     }
 
     /// Call only on a current, complete frame after the input check. Each
@@ -1874,6 +1747,7 @@ const fn action_kind(kind: ApprovalKind) -> ApprovalActionKind {
 mod tests {
     use super::*;
     use vapor_proto::ApprovalJudge;
+    use vapor_providers::judge::{JudgeChoice, JudgeConfig};
     use vapor_vt::ProviderKind as VtProvider;
 
     fn request(summary: &str, selected: usize) -> ApprovalRequest {
@@ -5231,5 +5105,38 @@ mod tests {
         assert!(fields.contains(&"fast_allow"), "{fields:?}");
         assert!(fields.contains(&"local_ml"), "{fields:?}");
         assert!(fields.contains(&"elevated_judges"), "{fields:?}");
+    }
+
+    #[test]
+    fn hook_owned_approver_never_rejudges_or_presses_keys_on_fallback_prompt() {
+        let mut rig = Rig::new(ApprovalMode::Auto);
+        rig.approver = rig.approver.with_fast_allow(true);
+        rig.approver.set_hook_owned(true);
+        assert!(!rig.approver.handles_requests());
+
+        // Even a benign workspace command that fast_allow would normally approve must stay
+        // with the person when the native hook deferred it to the interactive prompt.
+        let req = request("cargo test", 0);
+        let step = rig.at(0, Some(&req), None);
+        assert!(step.judge.is_none());
+        assert!(step.keys.is_none());
+        assert_eq!(step.records.len(), 2);
+        assert_eq!(step.records[0].state, ApprovalState::Reviewing);
+        assert_eq!(step.records[1].state, ApprovalState::Escalated);
+        assert!(rig.approver.waiting_on_person().is_some());
+
+        // Human presses Enter -> client moves on -> cleanly settled as Answered.
+        rig.prompt = true;
+        let settled = rig.at(500, None, Some(50));
+        assert_eq!(settled.records.len(), 1);
+        assert_eq!(settled.records[0].state, ApprovalState::Answered);
+        rig.prompt = false;
+
+        // Switching to a non-hook client (e.g., Codex) restores PTY auto-approval.
+        rig.approver.set_hook_owned(false);
+        assert!(rig.approver.handles_requests());
+        let next = request("python3 script.py", 0);
+        let next_step = rig.at(600, Some(&next), None);
+        assert!(next_step.judge.is_some());
     }
 }

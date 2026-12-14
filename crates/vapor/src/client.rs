@@ -730,6 +730,23 @@ impl VaporClient {
         })
     }
 
+    /// Creates a lightweight client targeting the local daemon (`VAPOR_DAEMON_URL` or
+    /// `http://127.0.0.1:7845`) without opening or parsing `~/.config/vapor/pool.json`.
+    pub fn local_from_env() -> Result<Self, String> {
+        let url = std::env::var(DAEMON_URL_ENV).unwrap_or_else(|_| DEFAULT_DAEMON_URL.to_string());
+        let endpoint = DaemonEndpoint::parse(&url)?;
+        if !endpoint.is_local() {
+            return Err("local vapord endpoint required".to_string());
+        }
+        let bearer_token = resolve_env_bearer_token(&endpoint);
+        Ok(Self {
+            endpoint: Some(endpoint),
+            fallback: None,
+            bearer_token,
+            reports: Arc::new(report::Reports::from_env()),
+        })
+    }
+
     /// Creates a client targeting `daemon_url` with an optional local pool fallback.
     pub fn new(daemon_url: &str, fallback: Option<LocalPoolStore>) -> Result<Self, String> {
         let endpoint = DaemonEndpoint::parse(daemon_url)?;
@@ -2381,34 +2398,27 @@ impl VaporClient {
     }
 
     /// Evaluates a native harness approval hook (`POST /v1/sessions/{id}/approve-hook`)
-    /// against the local daemon's safety floor and warm mid-tier judge.
+    /// against the local daemon's guarded endpoint, safety floor, and warm mid-tier judge.
     pub async fn evaluate_approve_hook(
         &self,
         session: &str,
         request: &vapor_proto::ApproveHookRequest,
     ) -> Result<Option<vapor_proto::ApproveHookResponse>, String> {
-        let Some(ep) = self.endpoint.as_ref().filter(|ep| ep.is_local()) else {
+        if !self.endpoint.as_ref().is_some_and(DaemonEndpoint::is_local) {
             return Ok(None);
-        };
+        }
         let path = format!("/v1/sessions/{}/approve-hook", encode_path_segment(session));
         let body = serde_json::to_vec(request)
             .map_err(|e| format!("failed to serialize approve-hook request: {e}"))?;
-        let resp = http_request_async_with_auth(
-            ep,
+        self.guarded_local_json(
             "POST",
             &path,
             Some(&body),
-            self.bearer_token.as_deref(),
-            CONNECT_TIMEOUT,
             Duration::from_secs(60),
+            "approve-hook",
         )
-        .await?;
-        if resp.status != 200 {
-            return Err(format!("vapord approve-hook returned HTTP {}", resp.status));
-        }
-        serde_json::from_slice(&resp.body)
-            .map(Some)
-            .map_err(|e| format!("invalid approve-hook JSON from vapord: {e}"))
+        .await
+        .map(Some)
     }
 
     pub(crate) async fn receive_selection(
