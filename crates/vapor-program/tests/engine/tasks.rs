@@ -269,6 +269,52 @@ fn t08_fan_out_and_in_ignores_stale_and_duplicate_results() {
 }
 
 #[test]
+fn t08_waits_for_every_key_and_reports_in_input_order() {
+    // "constructor" is an item name. An inherited property is not a result.
+    let items = ["z", "constructor", "a"];
+    let result = |at, index: usize, value| {
+        entry(
+            "fanout.result",
+            "mission/m1",
+            at,
+            json!({"round": 1, "item": items[index], "value": value}),
+        )
+    };
+    for [a, b, c] in [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ] {
+        let state = scenario(
+            include_str!("../programs/tasks/t08_fan_out_in.js"),
+            &[
+                (
+                    entry("fanout.start", "mission/m1", 1, json!({"items": items})),
+                    json!([
+                        start("z-r1", "Work on z.", "r1:z"),
+                        start("constructor-r1", "Work on constructor.", "r1:constructor"),
+                        start("a-r1", "Work on a.", "r1:a")
+                    ]),
+                ),
+                (result(2, a, a + 1), json!([])),
+                (result(3, a, 99), json!([])),
+                (result(4, b, b + 1), json!([])),
+                (
+                    result(5, c, c + 1),
+                    json!([notify("z=1, constructor=2, a=3")]),
+                ),
+                (result(6, c, 99), json!([])),
+            ],
+        );
+        assert_eq!(state["ignored"], json!(2));
+        assert_eq!(state["results"], json!({"z": 1, "constructor": 2, "a": 3}));
+    }
+}
+
+#[test]
 fn t09_debounce_on_the_entry_clock() {
     let changed = |at| entry("file.changed", "mission/m1", at, json!({}));
     let fired = |at, due: u64| entry("timer.fired", "mission/m1", at, json!({"at": due}));

@@ -1,5 +1,5 @@
-// T8: fan out one session per item, collect results of the current round once each, and
-// report when every item has one. Stale rounds and duplicates are ignored.
+// claim[program.batch]
+// For each key, keep the first result in this round. Report once in input order.
 function step(state, entry) {
   if (entry.kind === "fanout.start") {
     const round = (state.round || 0) + 1;
@@ -11,11 +11,11 @@ function step(state, entry) {
   }
   if (entry.kind !== "fanout.result") return { state, effects: [] };
   const { round, item, value } = entry.body;
-  if (round !== state.round || !state.items.includes(item) || item in state.results) {
+  if (round !== state.round || !state.items.includes(item) || Object.hasOwn(state.results, item)) {
     return { state: { ...state, ignored: state.ignored + 1 }, effects: [] };
   }
   const results = { ...state.results, [item]: value };
-  const done = state.items.every((i) => i in results);
+  const done = state.items.every((i) => Object.hasOwn(results, i));
   const effects = done
     ? [{ command: "notify@1", args: { text: state.items.map((i) => `${i}=${results[i]}`).join(", ") } }]
     : [];
