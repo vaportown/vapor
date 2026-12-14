@@ -474,6 +474,9 @@ struct RuntimeNotes {
     notifications: crate::notifications_v2::NotificationNotes,
     /// Held while one wrapper report is checked and applied.
     reports: StdMutex<()>,
+    /// Orders approval reports and inferred closures through publication.
+    /// History reads and unrelated session changes do not take this lock.
+    approval_order: StdMutex<()>,
     /// The approval requests wrappers reported, for timelines.
     approvals: crate::approvals::ApprovalHistory,
     approval_controls: crate::session_approval::Sessions,
@@ -553,6 +556,7 @@ impl Default for RuntimeNotes {
             tokens: crate::tokens::TokenNotes::default(),
             notifications: crate::notifications_v2::NotificationNotes::default(),
             reports: StdMutex::default(),
+            approval_order: StdMutex::default(),
             approvals: crate::approvals::ApprovalHistory::default(),
             approval_controls: crate::session_approval::Sessions::default(),
             landing: crate::landing::LandingNotes::default(),
@@ -1263,25 +1267,31 @@ impl DaemonState {
         if let PoolEvent::SessionTitle { session_id, title } = &event {
             self.observe_terminal_title(session_id, title);
         }
-        if let PoolEvent::ApprovalUpdated(approval) = &event {
-            // A report that would reopen a settled request is not kept, sent to Trail,
-            // logged, or broadcast.
-            if origin.trust == vapor_events::Trust::Legacy
-                && self
-                    .vapor_store()
+        // Keep the legacy lookup outside the publication order. History below
+        // also rejects a report that lost a race with a confirmed answer.
+        if let PoolEvent::ApprovalUpdated(approval) = &event
+            && origin.trust == vapor_events::Trust::Legacy
+            && self
+                .vapor_store()
+                .ok()
+                .and_then(|db| {
+                    db.has_approval_answer(
+                        &self.host_id().0,
+                        &approval.session_id.0,
+                        &approval.approval_id,
+                    )
                     .ok()
-                    .and_then(|db| {
-                        db.has_approval_answer(
-                            &self.host_id().0,
-                            &approval.session_id.0,
-                            &approval.approval_id,
-                        )
-                        .ok()
-                    })
-                    .unwrap_or(true)
-            {
-                return Err(ApprovalReplay);
-            }
+                })
+                .unwrap_or(true)
+        {
+            return Err(ApprovalReplay);
+        }
+        let approval_order = matches!(
+            &event,
+            PoolEvent::ApprovalUpdated(_) | PoolEvent::SessionEnded { .. }
+        )
+        .then(|| self.approval_order());
+        if let PoolEvent::ApprovalUpdated(approval) = &event {
             if !self
                 .inner
                 .runtime
@@ -1294,9 +1304,21 @@ impl DaemonState {
                 self.inner.runtime.approvals.send_to_trail(approval.clone());
             }
         }
-        if let PoolEvent::SessionEnded { session_id, .. } = &event {
-            self.settle_open_approvals(&session_id.0);
-        }
+        let closed = match &event {
+            PoolEvent::SessionStarted { session_id, .. } => {
+                self.inner
+                    .runtime
+                    .approvals
+                    .started(&session_id.0, origin.trust);
+                Vec::new()
+            }
+            PoolEvent::SessionEnded { session_id, .. } => self.inner.runtime.approvals.settle_open(
+                &session_id.0,
+                Self::now_secs(),
+                origin.trust,
+            ),
+            _ => Vec::new(),
+        };
         // The log names a session by its record; a wrapper report names the wrapper's
         // session, so resolve it while the record is still in the table.
         let record = updated_task
@@ -1348,6 +1370,8 @@ impl DaemonState {
         };
         drop(order);
         let caused = seq.map_or(origin, |seq| origin.caused_by(seq));
+        self.publish_withdrawals(closed, caused, record.as_deref());
+        drop(approval_order);
 
         if let Some(task) = updated_task {
             // A session someone started in their own terminal leaves no history: once it
@@ -5691,14 +5715,52 @@ impl DaemonState {
         Ok(expired)
     }
 
-    /// Marks the open requests of a session that ended, or whose process is gone, as
-    /// withdrawn, and hands each change to Trail: no one can answer them there.
-    fn settle_open_approvals(&self, session_id: &str) {
-        let approvals = &self.inner.runtime.approvals;
-        for record in approvals.settle_open(session_id, Self::now_secs()) {
-            if tokio::runtime::Handle::try_current().is_ok() {
-                approvals.send_to_trail(record);
+    /// A wrapper report, legacy exit, and dead-process sweep can arrive together.
+    /// Take the order before changing history and keep it through the Trail queue,
+    /// event log, and live send. Never hold the history or task table across I/O.
+    fn approval_order(&self) -> std::sync::MutexGuard<'_, ()> {
+        #[cfg(test)]
+        self.event_log().note_wait("approval order");
+        self.inner
+            .runtime
+            .approval_order
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Close requests on connected clients before the session row disappears.
+    /// The whole batch shares one append deadline, even if many records were open.
+    // spec[impl timeline.approval.shown]
+    fn publish_withdrawals(
+        &self,
+        closed: Vec<crate::approvals::ObservedApproval>,
+        exit: vapor_events::Origin,
+        session: Option<&str>,
+    ) {
+        if closed.is_empty() {
+            return;
+        }
+        let deadline = self.event_log().deadline();
+        for row in closed {
+            // An internal exit cannot upgrade a legacy request, or vice versa.
+            let mut origin = exit;
+            if origin.trust == vapor_events::Trust::Internal {
+                origin.trust = row.trust;
             }
+            if tokio::runtime::Handle::try_current().is_ok() {
+                self.inner
+                    .runtime
+                    .approvals
+                    .send_to_trail(row.receipt.clone());
+            }
+            self.broadcast_with(
+                PoolEvent::ApprovalUpdated(row.receipt),
+                origin,
+                session,
+                None,
+                true,
+                &deadline,
+            );
         }
     }
 
@@ -5853,7 +5915,17 @@ impl DaemonState {
                 .collect()
         };
         for session in &ended_sessions {
-            self.settle_open_approvals(session);
+            let _order = self.approval_order();
+            let closed = self.inner.runtime.approvals.settle_open(
+                session,
+                Self::now_secs(),
+                vapor_events::Trust::Internal,
+            );
+            self.publish_withdrawals(
+                closed,
+                vapor_events::Origin::INTERNAL,
+                self.event_log().session_record(session).as_deref(),
+            );
         }
         if settled.is_empty() {
             return Ok(0);

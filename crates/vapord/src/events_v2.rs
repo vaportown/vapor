@@ -1580,6 +1580,112 @@ pub(crate) mod tests {
         state.event_log().granted.lock().unwrap().clone()
     }
 
+    // spec[verify timeline.approval.shown]
+    #[test]
+    fn concurrent_approval_and_exit_publish_in_history_order() {
+        use serde_json::{Value, json};
+        use std::sync::Barrier;
+        use std::sync::atomic::AtomicBool;
+        use std::time::Instant;
+        use vapor_proto::{ApprovalState, WithdrawalEvent};
+
+        // Hold the first writer between updating history and appending its event.
+        // The second can reach the publication queue but must not pass the first.
+        struct FirstAppend(AtomicBool, Barrier);
+        impl WaitClock for FirstAppend {
+            fn now(&self) -> Instant {
+                if !self.0.swap(true, Ordering::SeqCst) {
+                    self.1.wait();
+                    self.1.wait();
+                }
+                Instant::now()
+            }
+            fn pause(&self, _: Duration) {
+                std::thread::yield_now();
+            }
+        }
+
+        let fixture: Value =
+            serde_json::from_str(include_str!("../../vapor-proto/fixtures/v1.json")).unwrap();
+        let mut end = fixture["pool_events"]["session_ended"].clone();
+        let PoolEvent::ApprovalUpdated(mut request) =
+            serde_json::from_value(fixture["pool_events"]["approval_updated"].clone()).unwrap()
+        else {
+            unreachable!()
+        };
+        end["session_id"] = json!(request.session_id);
+        let end: PoolEvent = serde_json::from_value(end).unwrap();
+        for result in [
+            ApprovalState::Approved,
+            ApprovalState::Answered,
+            ApprovalState::Withdrawn,
+            ApprovalState::Escalated,
+        ] {
+            let state = DaemonState::new(vapor_core::RoutingPolicy::default(), None, None);
+            request.state = ApprovalState::Reviewing;
+            request.withdrawn_on = None;
+            state.emit_event(PoolEvent::ApprovalUpdated(request.clone()));
+            let mut rx = state.subscribe();
+            request.state = result;
+            request.withdrawn_on =
+                (result == ApprovalState::Withdrawn).then_some(WithdrawalEvent::OtherDialog);
+            let report = PoolEvent::ApprovalUpdated(request.clone());
+            let (first, second) = if result == ApprovalState::Escalated {
+                (report, end.clone())
+            } else {
+                (end.clone(), report)
+            };
+            let clock = Arc::new(FirstAppend(AtomicBool::new(false), Barrier::new(2)));
+            state.set_event_clock(clock.clone());
+            std::thread::scope(|scope| {
+                let publish = |event| match event {
+                    PoolEvent::SessionEnded { .. } => state.emit_event_as(
+                        event,
+                        Origin {
+                            trust: vapor_events::Trust::Legacy,
+                            ..Origin::INTERNAL
+                        },
+                    ),
+                    _ => {
+                        state.emit_report(event, "wrapper-result").unwrap();
+                    }
+                };
+                let a = scope.spawn(move || publish(first));
+                clock.1.wait();
+                state.event_log().waits.lock().unwrap().clear();
+                let b = scope.spawn(move || publish(second));
+                while !b.is_finished()
+                    && !state
+                        .event_log()
+                        .waits
+                        .lock()
+                        .unwrap()
+                        .contains(&"approval order")
+                {
+                    std::thread::yield_now();
+                }
+                clock.1.wait();
+                a.join().unwrap();
+                b.join().unwrap();
+            });
+            let mut live = Vec::new();
+            while let Ok(event) = rx.try_recv() {
+                if let PoolEvent::ApprovalUpdated(row) = event {
+                    live.push(row);
+                }
+            }
+            let history = state.session_approvals(&request.session_id.0).unwrap();
+            assert_eq!(live.len(), 2);
+            assert_eq!(live.last(), history.last(), "{result:?}");
+            let inferred = usize::from(result == ApprovalState::Escalated);
+            assert_eq!(
+                live[inferred].withdrawn_on,
+                Some(WithdrawalEvent::SessionEnded)
+            );
+            assert_eq!(live[1 - inferred], request);
+        }
+    }
+
     // An event about a session a trigger started: the lookup of its origin waits 40 ms
     // on the store, and the append gets the 10 ms that leaves, not 50 more.
     #[test]

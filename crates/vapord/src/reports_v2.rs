@@ -38,7 +38,7 @@ use crate::tokens::Writer;
 const MAX_BODY: usize = 64 * 1024;
 /// The longest report id and wrapper session id a report may name.
 const MAX_REPORT_ID: usize = 64;
-const MAX_SESSION_ID: usize = 128;
+pub(crate) const MAX_SESSION_ID: usize = 128;
 /// The longest native session id a report may name.
 const MAX_NATIVE_ID: usize = 128;
 
@@ -531,6 +531,117 @@ mod tests {
         serde_json::from_value(record).unwrap()
     }
 
+    // spec[verify timeline.approval.shown]
+    #[test]
+    fn an_exit_before_the_first_report_cannot_leave_an_approval_waiting() {
+        use vapor_proto::ApprovalState;
+        let (state, dir) = file_state("late-approval");
+        state.emit_event(PoolEvent::SessionEnded {
+            session_id: SessionId("s1".into()),
+            account_id: AccountId("claude:a".into()),
+            provider: ProviderKind::Claude,
+            cwd: "/w".into(),
+            exit_code: 1,
+            transcript_path: None,
+            duration_secs: 3,
+        });
+        let mut rx = state.subscribe();
+        for (status, kind) in [
+            ("reviewing", "approval.requested"),
+            ("escalated", "approval.decided"),
+        ] {
+            let late = body(status, kind, &approval("s1", "s1/1", status));
+            for _ in 0..2 {
+                accepted(&state, &Writer::Person, &late);
+            }
+        }
+        assert_eq!(broadcasts(&mut rx), 0);
+        assert!(state.session_approvals("s1").unwrap_or_default().is_empty());
+        let answer = body(
+            "answer",
+            "approval.decided",
+            &approval("s1", "s1/1", "approved"),
+        );
+        accepted(&state, &Writer::Person, &answer);
+        assert_eq!(broadcasts(&mut rx), 1);
+        assert_eq!(
+            state.session_approvals("s1").unwrap()[0].state,
+            ApprovalState::Approved
+        );
+
+        // Once the wrapper reports a fresh start it may open another request.
+        state.emit_event(started());
+        state.emit_event(approval("s1", "s1/2", "reviewing"));
+        assert_eq!(
+            state.session_approvals("s1").unwrap()[1].state,
+            ApprovalState::Reviewing
+        );
+        drop(state);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // spec[verify timeline.approval.shown]
+    // spec[verify event.envelope.identity]
+    #[test]
+    fn only_an_internal_request_and_exit_produce_an_internal_withdrawal() {
+        use vapor_events::Origin;
+        let (state, dir) = file_state("inferred-withdrawal");
+        let legacy = Origin {
+            trust: vapor_events::Trust::Legacy,
+            ..Origin::INTERNAL
+        };
+        let mut rx = state.subscribe();
+        for (session, request, exit, expected) in [
+            ("both", Origin::INTERNAL, Origin::INTERNAL, "internal"),
+            ("request", legacy, Origin::INTERNAL, "legacy"),
+            ("exit", Origin::INTERNAL, legacy, "legacy"),
+            ("neither", legacy, legacy, "legacy"),
+        ] {
+            let id = format!("{session}/1");
+            let end = PoolEvent::SessionEnded {
+                session_id: SessionId(session.into()),
+                account_id: AccountId("claude:a".into()),
+                provider: ProviderKind::Claude,
+                cwd: "/w".into(),
+                exit_code: 1,
+                transcript_path: None,
+                duration_secs: 3,
+            };
+            state.emit_event_as(approval(session, &id, "escalated"), request);
+            state.emit_event_as(end.clone(), exit);
+            state.emit_event_as(end, exit);
+            let mut closed = Vec::new();
+            while let Ok(event) = rx.try_recv() {
+                if let PoolEvent::ApprovalUpdated(record) = event
+                    && record.state == vapor_proto::ApprovalState::Withdrawn
+                {
+                    closed.push(record);
+                }
+            }
+            assert_eq!(closed.len(), 1);
+            assert_eq!(closed[0].approval_id, id);
+            assert_eq!(closed, state.session_approvals(session).unwrap());
+            let db = vapor_store::sqlite_ffi::open_raw_for_tests(dir.join("vapor.db")).unwrap();
+            let mut query = db
+                .prepare(
+                    "SELECT w.trust, e.type FROM events w JOIN events e ON e.seq=w.cause
+                     WHERE w.type='approval.decided' AND w.subject=?1
+                     AND json_extract(w.data,'$.state')='withdrawn'",
+                )
+                .unwrap();
+            let rows = query
+                .query_map([format!("approval/{id}")], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            assert_eq!(rows, [(expected.to_string(), "session.ended".to_string())]);
+        }
+        drop(state);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn stale_approval_reports_are_acknowledged_without_a_retry_or_log_entry() {
         let (state, dir) = file_state("first-approval");
@@ -906,6 +1017,7 @@ mod tests {
                 state: vapor_proto::ApprovalState::Approved,
                 judge: None,
                 rationale: Some("Runs the tests.".into()),
+                withdrawn_on: None,
                 requested_at_secs: 1,
                 decided_at_secs: Some(2),
             }),

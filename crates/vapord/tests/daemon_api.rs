@@ -2503,6 +2503,17 @@ async fn terminal_sessions_are_adopted_tracked_and_forgotten_when_they_end() {
         rx.recv().await,
         Ok(PoolEvent::SessionEnded { .. })
     ));
+    // spec[verify timeline.approval.shown]
+    // A connected client must close the same request as a later history read.
+    let Ok(PoolEvent::ApprovalUpdated(closed)) = rx.try_recv() else {
+        panic!("missing withdrawal at session end");
+    };
+    assert_eq!(closed.approval_id, "sess-term-1/1");
+    assert_eq!(closed.state, ApprovalState::Withdrawn);
+    assert_eq!(
+        closed.withdrawn_on,
+        Some(vapor_proto::WithdrawalEvent::SessionEnded)
+    );
     match rx.recv().await {
         Ok(PoolEvent::TaskRemoved { task_id }) => assert_eq!(task_id, "session-sess-term-1"),
         other => panic!("expected task_removed, got {other:?}"),
@@ -2520,6 +2531,12 @@ async fn terminal_sessions_are_adopted_tracked_and_forgotten_when_they_end() {
     ));
     let settled = state.session_approvals("sess-term-1").unwrap();
     assert_eq!(settled[0].state, ApprovalState::Withdrawn);
+    let (status, body) = http_request(addr, "GET", "/v1/tasks/sess-term-1/approvals", None).await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&body).unwrap(),
+        serde_json::json!({ "approvals": [closed] })
+    );
 
     // A wrapper that died without reporting an exit is settled by the liveness sweep.
     let mut gone = std::process::Command::new("true").spawn().expect("spawn");
@@ -2537,6 +2554,15 @@ async fn terminal_sessions_are_adopted_tracked_and_forgotten_when_they_end() {
     state.emit_event(PoolEvent::ApprovalUpdated(reviewing("sess-term-2")));
     assert!(matches!(rx.recv().await, Ok(PoolEvent::ApprovalUpdated(_))));
     assert_eq!(state.reap_dead_tasks().await.unwrap(), 1);
+    let Ok(PoolEvent::ApprovalUpdated(closed)) = rx.try_recv() else {
+        panic!("missing withdrawal after the wrapper stopped");
+    };
+    assert_eq!(closed.approval_id, "sess-term-2/1");
+    assert_eq!(closed.state, ApprovalState::Withdrawn);
+    assert_eq!(
+        closed.withdrawn_on,
+        Some(vapor_proto::WithdrawalEvent::SessionEnded)
+    );
     assert!(matches!(rx.recv().await, Ok(PoolEvent::TaskRemoved { .. })));
     assert!(state.list_tasks().is_empty());
     // Its open request is withdrawn too.
@@ -5069,6 +5095,7 @@ fn reviewing(session: &str) -> vapor_proto::ApprovalRecord {
         state: ApprovalState::Reviewing,
         judge: None,
         rationale: None,
+        withdrawn_on: None,
         requested_at_secs: 1_765_000_000,
         decided_at_secs: None,
     }
