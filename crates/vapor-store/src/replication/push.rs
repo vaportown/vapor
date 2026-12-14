@@ -207,6 +207,12 @@ async fn publish(
                     if err == "relay returned HTTP 409 BLOB_METADATA_MISMATCH" {
                         return Failure::Refused("blob metadata differs", seq);
                     }
+                    if err == "relay returned HTTP 409 BLOB_REPAIR_REQUIRED" {
+                        return Failure::Refused(
+                            "keep the local copy and contact support for blob repair",
+                            seq,
+                        );
+                    }
                     match refusal(err) {
                         Failure::Refused(reason, _) => Failure::Refused(reason, seq),
                         Failure::TooLarge(_) => Failure::Refused("blob exceeds relay limit", seq),
@@ -220,7 +226,15 @@ async fn publish(
     let body = client
         .call("POST", "/api/relay/v1/sync/push", raw, "application/json")
         .await
-        .map_err(refusal)?;
+        .map_err(|err| {
+            if err == "relay returned HTTP 409 BLOB_NOT_READY" {
+                // The absent bytes can belong to an unchanged field. Split
+                // the batch to find its owner, even if the reply names a row.
+                Failure::Refused("retry after the missing object is restored", None)
+            } else {
+                refusal(err)
+            }
+        })?;
     let ack: SyncPushResponse = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
     db.record_outcomes(request, &ack)?;
     Ok(())

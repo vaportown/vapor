@@ -167,8 +167,12 @@ fn a_revision_id_cannot_authorize_an_unrelated_answer() {
     assert!(reader.forum_answer_state("demo", &id).unwrap().unresolved);
 }
 
-#[test]
-fn a_bound_mission_waits_for_conditional_selection_to_commit() {
+fn waiting_on_answer_choice(now_secs: u64) -> (VaporStore, String, SyncOp) {
+    let (db, id, choice, _) = competing_choices(now_secs);
+    (db, id, choice)
+}
+
+fn competing_choices(now_secs: u64) -> (VaporStore, String, SyncOp, VaporStore) {
     use vapor_proto::missions::{
         MissionAction, MissionBrief, MissionCommand, MissionWake, WorkClass,
     };
@@ -205,6 +209,15 @@ fn a_bound_mission_waits_for_conditional_selection_to_commit() {
     .unwrap();
     db.forum_answer_question(&id, "owner", "Blue", false, 2)
         .unwrap();
+    let peer = VaporStore::open_in_memory("peer").unwrap();
+    let history = db
+        .pending_outbox_ops(10)
+        .unwrap()
+        .iter()
+        .enumerate()
+        .map(|(i, op)| change(op, i as i64 + 1))
+        .collect::<Vec<_>>();
+    peer.apply_remote_changes(&history, 1).unwrap();
     db.ack_pushed_ops(i64::MAX).unwrap();
     let other: SyncChange = serde_json::from_value(json!({
         "serverSeq":1,"namespace":"plugin:forum","table":"questions","pk":id,"op":"upsert",
@@ -214,6 +227,9 @@ fn a_bound_mission_waits_for_conditional_selection_to_commit() {
                     "created_at_secs":1,"updated_at_secs":3}
     }))
     .unwrap();
+    let mut remote = other.clone();
+    remote.server_seq = 3;
+    peer.apply_remote_changes(&[remote], 1).unwrap();
     db.apply_remote_changes(&[other], 1).unwrap();
     let issues = db.unresolved_answers(None, 1).unwrap();
     assert_eq!(issues[0].question_id, id);
@@ -221,11 +237,151 @@ fn a_bound_mission_waits_for_conditional_selection_to_commit() {
     assert!(db.mission_admit("writer", 500).unwrap().is_none());
     let state = db.forum_answer_state("demo", &id).unwrap();
     let selected = state.selected_id.as_deref().unwrap();
-    db.forum_select_answer("demo", &id, selected, &state.version, selected, 4)
+    db.forum_select_answer("demo", &id, selected, &state.version, selected, now_secs)
         .unwrap();
     assert_eq!(db.mission_question_answer("demo", &id).unwrap(), None);
     assert!(db.mission_admit("writer", 500).unwrap().is_none());
     let pending = db.pending_outbox_ops(1).unwrap().remove(0);
+    (db, id, pending, peer)
+}
+
+fn choose(db: &VaporStore, id: &str, color: &str, time: u64) -> Result<(), String> {
+    let state = db.forum_answer_state("demo", id).unwrap();
+    let selected = state.selected_id.as_deref().unwrap();
+    let chosen = &state
+        .revisions
+        .iter()
+        .find(|a| a.answer == color)
+        .unwrap()
+        .id;
+    db.forum_select_answer("demo", id, selected, &state.version, chosen, time)
+        .map(|_| ())
+}
+
+#[test]
+fn a_bound_choice_cannot_replace_its_pending_base() {
+    let (db, id, pending) = waiting_on_answer_choice(4_000_000_010);
+    assert!(choose(&db, &id, "Blue", 4_000_000_011).is_err());
+    assert_eq!(db.pending_outbox_ops(1).unwrap(), [pending]);
+    let other = ask(&db, "Another?");
+    db.forum_answer_question(&other, "owner", "Orange", false, 4_000_000_012)
+        .unwrap();
+    let ops = db.pending_outbox_ops(10).unwrap();
+    let mut competing = change(ops.last().unwrap(), 2);
+    competing.hlc = HlcStamp::format(4_000_000_011_000, 0, "0123456789abcdef");
+    competing.col_hlcs.clear();
+    competing.envelope["answer"] = json!("Violet");
+    competing.envelope["answer_revision_id"] = json!(null);
+    db.apply_remote_changes(&[competing], 1).unwrap();
+    assert!(choose(&db, &other, "Violet", 4_000_000_013).is_err());
+    assert_eq!(db.pending_outbox_ops(10).unwrap(), ops);
+}
+
+#[test]
+fn the_clock_of_a_rejected_choice_cannot_hide_a_following_choice() {
+    let (db, id, pending, peer) = competing_choices(4_000_000_010);
+    let page = run(&db, false, true, |_, _, _| {
+        Ok(json!({
+            "accepted":0,"serverSeq":2,"outcomes":[{"status":"superseded",
+            "localSeq":pending.local_seq,"serverSeq":2,"fence":0}]
+        })
+        .to_string()
+        .into_bytes())
+    });
+    assert_eq!(page.write_error, None);
+    for (seq, color, time) in [(2, "Blue", 4_000_000_005), (3, "Green", 4_000_000_006)] {
+        choose(&peer, &id, color, time).unwrap();
+        let winner = peer.pending_outbox_ops(1).unwrap().remove(0);
+        peer.ack_pushed_ops(i64::MAX).unwrap();
+        assert!(winner.hlc < pending.hlc);
+        db.apply_remote_changes(&[change(&winner, seq)], 1).unwrap();
+        assert_eq!(
+            db.mission_question_answer("demo", &id).unwrap().as_deref(),
+            Some(color)
+        );
+        assert_eq!(db.sync_queue_status().unwrap().cursor, seq);
+    }
+}
+
+#[test]
+fn a_smaller_winning_clock_for_the_same_answer_unblocks_a_waiting_mission() {
+    for pull_first in [true, false] {
+        let (db, id, pending) = waiting_on_answer_choice(4_000_000_010);
+        let mut winner = change(&pending, 2);
+        let stamp = HlcStamp::format(4_000_000_005_000, 0, "2222222222222222");
+        assert!(stamp < pending.hlc);
+        winner.hlc = stamp.clone();
+        for col in pending.changed_cols.keys() {
+            winner.col_hlcs.insert(col.clone(), stamp.clone());
+        }
+        let pull = || {
+            db.apply_remote_changes(std::slice::from_ref(&winner), 1)
+                .unwrap()
+        };
+        let ack = || {
+            run(&db, false, true, |_, _, _| {
+                Ok(json!({
+                    "accepted":0, "serverSeq":2, "outcomes":[{"localSeq":pending.local_seq,
+                    "status":"superseded", "serverSeq":2,"fence":0}]
+                })
+                .to_string()
+                .into_bytes())
+            })
+        };
+        if pull_first {
+            pull();
+        } else {
+            ack();
+        }
+        assert!(db.mission_admit("writer", 500).unwrap().is_none());
+        if pull_first {
+            ack();
+        } else {
+            pull();
+        }
+        assert_eq!(
+            db.mission_question_answer("demo", &id).unwrap().as_deref(),
+            Some("Green")
+        );
+        assert!(db.mission_admit("writer", 500).unwrap().is_some());
+        assert!(db.mission_admit("writer", 500).unwrap().is_none());
+    }
+}
+
+#[test]
+fn a_bound_mission_waits_for_conditional_selection_to_commit() {
+    let (db, id, pending) = waiting_on_answer_choice(4);
+    // An older relay can accept all fields without checking the selection
+    // condition. Neither count is evidence that the choice was confirmed.
+    for accepted in [0, 1] {
+        run(&db, false, true, |_, _, _| {
+            Ok(json!({"accepted":accepted,"serverSeq":2})
+                .to_string()
+                .into_bytes())
+        });
+        assert_eq!(db.mission_question_answer("demo", &id).unwrap(), None);
+        assert!(db.mission_admit("writer", 500).unwrap().is_none());
+        let issues = db.sync_issues_after(0, 10).unwrap();
+        assert_eq!(issues.len(), 1);
+        assert_eq!(
+            issues[0].reason,
+            "retry when the relay can confirm the answer choice"
+        );
+        assert!(db.retry_sync_issue(pending.local_seq).unwrap());
+        assert_eq!(
+            db.pending_outbox_ops(1).unwrap(),
+            std::slice::from_ref(&pending)
+        );
+    }
+    let bad = run(&db, false, true, |_, _, _| {
+        Ok(br#"{"accepted":1,"serverSeq":2,"outcomes":null}"#.to_vec())
+    });
+    assert!(bad.write_error.is_some());
+    assert_eq!(
+        db.pending_outbox_ops(1).unwrap(),
+        std::slice::from_ref(&pending)
+    );
+    assert!(db.mission_admit("writer", 500).unwrap().is_none());
     run(&db, false, true, |_, _, _| {
         Ok(json!({"accepted":1,"serverSeq":2,"outcomes":[
             {"status":"applied","serverSeq":2,"fence":0,"localSeq":pending.local_seq}
@@ -559,27 +715,62 @@ fn session_art_row_transfers_the_icon_before_the_bag_arrives() {
 }
 
 #[test]
-fn a_blob_mime_collision_defers_only_the_local_row_which_used_it() {
+fn a_winning_row_which_lost_an_object_does_not_block_an_independent_edit() {
     let db = VaporStore::open_in_memory("writer").unwrap();
-    let id = ask(&db, &"q".repeat(9_000));
+    let id = ask(&db, "local short text");
     ask(&db, "independent");
     let page = run(&db, false, true, |method, _, body| {
-        if method == "PUT" {
+        assert_eq!(method, "POST");
+        let request: SyncPushRequest = serde_json::from_slice(&body).unwrap();
+        if request.ops.iter().any(|op| op.pk == id) {
+            // A reference in an already stored sibling field may be absent
+            // even though this device has no bytes it can upload to repair it.
             return Err(vapor_proto::sync_http_error(
                 409,
-                br#"{"error":{"code":"BLOB_METADATA_MISMATCH","localSeq":2}}"#,
+                br#"{"error":{"code":"BLOB_NOT_READY","localSeq":2}}"#,
             ));
         }
-        let request: SyncPushRequest = serde_json::from_slice(&body).unwrap();
         assert_eq!(request.ops.len(), 1);
-        assert_eq!(request.ops[0].envelope["question"], "independent");
         receipt(&body)
     });
     assert_eq!(page.write_error, None);
-    let issues = db.sync_issues_after(0, 10).unwrap();
+    let issues = db.sync_issues(2).unwrap();
     assert_eq!(issues.len(), 1);
     assert_eq!(issues[0].pk, id);
-    assert_eq!(issues[0].reason, "blob metadata differs");
+    assert!(db.retry_sync_issue(issues[0].local_seq).unwrap());
+    assert_eq!(db.pending_outbox_ops(2).unwrap().len(), 1);
+}
+
+#[test]
+fn a_blob_repair_or_mime_collision_defers_only_the_local_row_which_used_it() {
+    for (code, reason) in [
+        (
+            "BLOB_REPAIR_REQUIRED",
+            "keep the local copy and contact support for blob repair",
+        ),
+        ("BLOB_METADATA_MISMATCH", "blob metadata differs"),
+    ] {
+        let db = VaporStore::open_in_memory("writer").unwrap();
+        let id = ask(&db, &"q".repeat(9_000));
+        ask(&db, "independent");
+        let page = run(&db, false, true, |method, _, body| {
+            if method == "PUT" {
+                return Err(vapor_proto::sync_http_error(
+                    409,
+                    &serde_json::to_vec(&json!({"error":{"code":code,"localSeq":2}})).unwrap(),
+                ));
+            }
+            let request: SyncPushRequest = serde_json::from_slice(&body).unwrap();
+            assert_eq!(request.ops.len(), 1);
+            assert_eq!(request.ops[0].envelope["question"], "independent");
+            receipt(&body)
+        });
+        assert_eq!(page.write_error, None);
+        let issues = db.sync_issues_after(0, 10).unwrap();
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0].pk, id);
+        assert_eq!(issues[0].reason, reason);
+    }
 }
 
 #[test]

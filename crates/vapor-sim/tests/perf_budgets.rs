@@ -104,7 +104,8 @@ fn measure_hot_path_budgets() {
     // The workspace suite runs this test unoptimized, where no figure is judged:
     // there a few appends check the path, and nothing is measured.
     if cfg!(debug_assertions) {
-        event_record_us(1, 5);
+        event_record_us(1, 5, false);
+        event_record_us(1, 5, true);
         trigger_eval_us(10, 2, 4);
         search_us(40, 4);
         // The log's cost on a file is judged only optimized; unoptimized it would
@@ -121,11 +122,16 @@ fn measure_hot_path_budgets() {
                 .fold(f64::INFINITY, f64::min);
             println!("PERF_METRIC {metric}={p95:.2}");
         }
-        let rounds: Vec<(f64, f64)> = (0..3).map(|_| event_record_us(100, 2000)).collect();
+        let rounds: Vec<(f64, f64)> = (0..3).map(|_| event_record_us(100, 2000, false)).collect();
         let record_p95 = rounds.iter().map(|r| r.0).fold(f64::INFINITY, f64::min);
         let record_p99 = rounds.iter().map(|r| r.1).fold(f64::INFINITY, f64::min);
         println!("PERF_METRIC event_append_us_p95={record_p95:.2}");
         println!("PERF_METRIC event_append_us_p99={record_p99:.2}");
+        // Separate mapping and SQL work from the disk flush on each durable commit.
+        let memory_p95 = (0..3)
+            .map(|_| event_record_us(100, 2000, true).0)
+            .fold(f64::INFINITY, f64::min);
+        println!("PERF_METRIC event_append_memory_us_p95={memory_p95:.2}");
         let eval = (0..3)
             .map(|_| trigger_eval_us(1000, 20, 400))
             .fold(f64::INFINITY, f64::min);
@@ -372,13 +378,18 @@ fn trigger_eval_us(count: usize, warm: usize, samples: usize) -> f64 {
 /// file-backed store. Returns the p95 and p99 in microseconds. About one append in a
 /// hundred also runs SQLite's WAL checkpoint, which syncs the file; the budget is on
 /// p95, and p99 is printed beside it.
-fn event_record_us(warm: u64, samples: u64) -> (f64, f64) {
+fn event_record_us(warm: u64, samples: u64, memory: bool) -> (f64, f64) {
     const V1: &str = include_str!("../../vapor-proto/fixtures/v1.json");
     let fixtures: serde_json::Value = serde_json::from_str(V1).unwrap();
     let task: TaskRecord = serde_json::from_value(fixtures["task_record"].clone()).unwrap();
     let dir = std::env::temp_dir().join(format!("vapor-perf-events-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    let store = vapor_store::VaporStore::open(&dir.join("vapor.db"), "perf").expect("open store");
+    let store = if memory {
+        vapor_store::VaporStore::open_in_memory("perf")
+    } else {
+        vapor_store::VaporStore::open(&dir.join("vapor.db"), "perf")
+    }
+    .expect("open store");
     let record = |i: u64| {
         let mut task = task.clone();
         task.id = format!("task-{}", i % 64);

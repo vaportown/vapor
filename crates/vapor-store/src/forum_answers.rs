@@ -204,7 +204,7 @@ fn remember_projection(conn: &SqliteConn, env: &Value, stamp: &HlcStamp) -> Resu
 // spec[impl forum.migrate.older-devices]
 pub(super) fn merge(conn: &SqliteConn, change: &mut SyncChange) -> Result<bool, String> {
     let local = conn.query_cached(
-        "SELECT q.envelope_json,coalesce(f.stamp,q.hlc) FROM plugin_forum__questions q
+        "SELECT q.envelope_json,coalesce(f.stamp,q.hlc),q.hlc FROM plugin_forum__questions q
          LEFT JOIN _vapor_forum_fields f ON f.table_name='questions' AND f.pk=q.id AND f.field='answer'
          WHERE q.id=?1 AND q.answer IS NOT NULL", &[change.pk.as_str().into()],
     )?;
@@ -245,18 +245,24 @@ pub(super) fn merge(conn: &SqliteConn, change: &mut SyncChange) -> Result<bool, 
         let prior: Value = row.json(0).map_err(|e| e.to_string())?;
         let previous = HlcStamp(row.get_string(1));
         remember_projection(conn, &prior, &previous)?;
-        change.hlc = change.hlc.clone().max(previous.clone());
+        // A superseded local choice may put the row ahead of the winning
+        // field. Keep the projection clock monotonic without letting that
+        // rejected choice decide the next field comparison.
+        change.hlc = change.hlc.clone().max(HlcStamp(row.get_string(2)));
         let rejected = !conn.query_cached(
             "SELECT 1 FROM _vapor_sync_conflicts WHERE namespace='plugin:forum' AND table_name='questions'
              AND pk=?1 AND server_seq<=?2 AND json_extract(op_json,'$.hlc')=?3 LIMIT 1",
             &[change.pk.as_str().into(),change.server_seq.into(),previous.as_str().into()],
         )?.is_empty();
+        // Two devices can choose the same revision. A canonical selection
+        // consumes the base even when its answer text and ID are unchanged.
         let lost_race = prior["answer_selection"]["from_hlc"]
             .as_str()
             .is_some_and(|from| {
                 stamp.as_str() > from
                     && stamp != previous
-                    && prior["answer_revision_id"] != change.envelope["answer_revision_id"]
+                    && (change.envelope["answer_selection"].is_object()
+                        || prior["answer_revision_id"] != change.envelope["answer_revision_id"])
             });
         if !offered
             || (!rejected
@@ -428,6 +434,19 @@ impl VaporStore {
             }
             if state.revisions.len() > MAX_SEEN {
                 return Err("This question has more than 64 answer revisions.".into());
+            }
+            // A second edit coalesces the first out of the outbox. Never
+            // condition a choice on a version the relay may never receive.
+            if !conn
+                .query_cached(
+                    "SELECT 1 FROM _vapor_outbox WHERE namespace='plugin:forum'
+                 AND table_name='questions' AND pk=?1 AND EXISTS
+                 (SELECT 1 FROM _vapor_meta WHERE key='sync_account')",
+                    &[question_id.into()],
+                )?
+                .is_empty()
+            {
+                return Err("Sync the pending answer before choosing a revision.".into());
             }
             let chosen = state
                 .revisions

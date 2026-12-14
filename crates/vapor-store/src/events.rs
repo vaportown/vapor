@@ -167,7 +167,7 @@ pub(crate) fn insert(
     data: &str,
 ) -> Result<Option<Event>, String> {
     if let Some(id) = &append.id {
-        let fresh = conn.execute(
+        let fresh = conn.execute_cached(
             "INSERT OR IGNORE INTO event_ids(source, id, seen) VALUES (?1, ?2, ?3)",
             &[
                 append.source.as_str().into(),
@@ -179,7 +179,7 @@ pub(crate) fn insert(
             return Ok(None);
         }
     }
-    conn.execute(
+    conn.execute_cached(
         "INSERT INTO events(id, source, type, class, time, received, host, subject, \
          session, mission, harness, project, cause, depth, trust, verified, data) \
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
@@ -205,11 +205,13 @@ pub(crate) fn insert(
     )?;
     // An event the daemon records without a producer id is named by its
     // position, which AUTOINCREMENT never hands out twice.
-    conn.execute(
-        "UPDATE events SET id = CAST(seq AS TEXT) WHERE seq = last_insert_rowid() AND id IS NULL",
-        &[],
-    )?;
-    let row = conn.query(
+    if append.id.is_none() {
+        conn.execute_cached(
+            "UPDATE events SET id = CAST(seq AS TEXT) WHERE seq = last_insert_rowid() AND id IS NULL",
+            &[],
+        )?;
+    }
+    let row = conn.query_cached(
         &format!("SELECT {COLUMNS} FROM events WHERE seq = last_insert_rowid()"),
         &[],
     )?;

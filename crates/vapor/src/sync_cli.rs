@@ -22,7 +22,7 @@ const HELP: &str = "Inspect sync on this host from your own terminal.
   vapor sync select-answer <question-id> --project <project> --expected <selected-id> --version <version> --choose <revision-id>
 
 Status lists up to 100 deferred or conflicting edits and 100 questions with
-unresolved answers. Use the number beside an edit to save its scrubbed JSON
+unresolved answers. Use the number beside an exportable edit to save its scrubbed JSON
 to a new private file. Exported text can be sensitive. Retry queues eligible
 edits for the next sync. A conflicting edit needs a new decision. These
 commands never turn on sync.
@@ -206,6 +206,11 @@ fn render(report: Report, now: u64) -> String {
     for i in issues {
         let action = if i.retryable {
             "retry or export"
+        } else if matches!(
+            i.reason.as_str(),
+            "package needs review" | "invalid queued envelope" | "invalid queued columns"
+        ) {
+            "manual review on this host"
         } else {
             "export"
         };
@@ -251,6 +256,9 @@ fn save(path: &Path, seq: i64, bytes: &[u8]) -> Result<(), String> {
         .filter(|v| !v.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     let mut temp = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
+    if !vapor_os::private_file::owned_private_regular(temp.as_file()).map_err(|e| e.to_string())? {
+        return Err("Choose a folder that supports private files.".into());
+    }
     serde_json::to_writer_pretty(temp.as_file_mut(), &edit).map_err(|e| e.to_string())?;
     temp.write_all(b"\n")
         .and_then(|_| temp.as_file().sync_all())
@@ -326,6 +334,27 @@ pub(crate) async fn run(args: &[String]) -> Result<i32, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn unavailable_exports_require_manual_review() {
+        for reason in [
+            "package needs review",
+            "invalid queued envelope",
+            "invalid queued columns",
+        ] {
+            let status = render(
+                serde_json::from_value(json!({
+                    "queue":{"pending":0,"deferred":1,"conflicts":0,"cursor":2},
+                    "activity":{"enabled":true},"unresolved_answers":[],
+                    "issues":[{"local_seq":7,"namespace":"plugin","table":"package","pk":"p",
+                     "reason":reason,"retryable":false}]
+                }))
+                .unwrap(),
+                123,
+            );
+            assert!(status.contains("manual review"));
+            assert!(!status.contains("export"));
+        }
+    }
     #[test]
     fn queue_numbers_and_flags_are_strict() {
         assert_eq!(

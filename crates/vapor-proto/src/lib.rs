@@ -1771,6 +1771,10 @@ pub fn sync_http_error(status: u16, body: &[u8]) -> String {
         (409, Some("BLOB_METADATA_MISMATCH")) => {
             return format!("{message} BLOB_METADATA_MISMATCH");
         }
+        (409, Some("BLOB_REPAIR_REQUIRED")) => {
+            return format!("{message} BLOB_REPAIR_REQUIRED");
+        }
+        (409, Some("BLOB_NOT_READY")) => return format!("{message} BLOB_NOT_READY"),
         (413, Some("USE_BLOB_STORAGE")) => message.push_str(" USE_BLOB_STORAGE"),
         (409 | 413, _) => return message,
         _ => {}
@@ -1801,9 +1805,23 @@ fn sync_failure_classifies_known_refusals_without_echoing_private_text() {
         ),
         "relay returned HTTP 409 BLOB_METADATA_MISMATCH"
     );
+    assert_eq!(
+        sync_http_error(
+            409,
+            br#"{"error":{"code":"BLOB_REPAIR_REQUIRED","localSeq":8,"message":"private"}}"#
+        ),
+        "relay returned HTTP 409 BLOB_REPAIR_REQUIRED"
+    );
+    assert_eq!(
+        sync_http_error(
+            409,
+            br#"{"error":{"code":"BLOB_NOT_READY","localSeq":9,"message":"private"}}"#
+        ),
+        "relay returned HTTP 409 BLOB_NOT_READY"
+    );
     for body in [
         b"bad".as_slice(),
-        br#"{"error":{"code":"BLOB_NOT_READY","localSeq":9}}"#,
+        br#"{"error":{"code":"UNKNOWN","localSeq":9}}"#,
         &[42; 4097],
     ] {
         assert_eq!(sync_http_error(409, body), "relay returned HTTP 409");
@@ -1821,12 +1839,24 @@ pub struct SyncPushResponse {
     pub accepted: usize,
     pub server_seq: i64,
     /// Older relays return only the aggregate count.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present_outcomes",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub outcomes: Option<Vec<SyncOpOutcome>>,
     #[serde(default)]
     pub rejected_quota: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quota: Option<UserSyncQuota>,
+}
+
+// Only an absent field identifies a legacy reply. A null or malformed field
+// cannot turn an unverified response into a successful legacy receipt.
+fn present_outcomes<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<Vec<SyncOpOutcome>>, D::Error> {
+    Vec::<SyncOpOutcome>::deserialize(d).map(Some)
 }
 
 /// Sequenced change record returned by `GET /api/relay/v1/sync/pull` or `sync_delta` WS frames.

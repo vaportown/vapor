@@ -125,6 +125,20 @@ impl VaporStore {
                 }
                 let claim = op.namespace == "plugin:forum" && op.table == "tasks"
                     && op.envelope.get("claim_protocol").is_none();
+                let selection = op.namespace == "plugin:forum" && op.table == "questions"
+                    && op.envelope["answer_selection"].is_object();
+                // A count cannot establish that the relay checked the
+                // reviewed set of answers. Preserve the exact choice for
+                // retry and keep its Mission blocked, even for accepted=1.
+                if selection && ack.outcomes.is_none() {
+                    conn.execute_cached(
+                        "INSERT OR IGNORE INTO _vapor_sync_deferred
+                         SELECT local_seq,'retry when the relay can confirm the answer choice'
+                         FROM _vapor_outbox WHERE local_seq=?1",
+                        &[op.local_seq.into()],
+                    )?;
+                    continue;
+                }
                 let (status, seq, fence) = if let Some(outcomes) = &ack.outcomes {
                     let outcome = &outcomes[i];
                     let status = match outcome.status {
@@ -166,9 +180,9 @@ impl VaporStore {
                         crate::forum_merge::rebase_title(conn, &op.pk, cursor)?;
                     }
                 }
-                if op.namespace=="plugin:forum" && op.table=="questions"
-                    && op.envelope["answer_selection"].is_object() && conflict.is_none()
-                {
+                // A competing canonical choice may already have arrived.
+                // The view excludes conflicts for the current field stamp.
+                if selection && removed == 1 {
                     crate::forum_answers::wake_ready(conn, &op.pk)?;
                 }
             }
