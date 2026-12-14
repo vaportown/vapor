@@ -22,7 +22,7 @@ use futures_util::future::BoxFuture;
 use tokio::process::Command;
 use tokio::sync::mpsc;
 use vapor_events::Trust;
-use vapor_proto::{ApprovalRecord, ApprovalState};
+use vapor_proto::{ApprovalRecord, ApprovalState, WithdrawalEvent};
 
 /// Requests kept per session.
 const PER_SESSION: usize = 200;
@@ -46,9 +46,9 @@ impl Default for ApprovalHistory {
 }
 
 #[derive(Clone)]
-struct ObservedApproval {
-    receipt: ApprovalRecord,
-    trust: Trust,
+pub(crate) struct ObservedApproval {
+    pub(crate) receipt: ApprovalRecord,
+    pub(crate) trust: Trust,
 }
 
 #[derive(Default)]
@@ -121,7 +121,17 @@ impl ApprovalHistory {
                     | (Escalated, Withdrawn | Answered | Approved)
                     | (Withdrawn, Answered | Approved)
             );
-            if !authenticated_replacement && !advances {
+            // A final screen can reach the host after it closed the session.
+            // Prefer that observation to an inference, regardless of clock order.
+            let explains_exit = trust == Trust::Internal
+                && existing.receipt.state == Withdrawn
+                && existing.receipt.withdrawn_on == Some(WithdrawalEvent::SessionEnded)
+                && record.state == Withdrawn
+                && !matches!(
+                    record.withdrawn_on,
+                    None | Some(WithdrawalEvent::SessionEnded | WithdrawalEvent::Unmeasured)
+                );
+            if !authenticated_replacement && !advances && !explains_exit {
                 return false;
             }
             *existing = ObservedApproval {
@@ -157,7 +167,7 @@ impl ApprovalHistory {
     /// ended or whose process is gone: no one can answer them in that client. Returns the
     /// records it changed. Final records are left as they are; the first answer reported by its
     /// wrapper supersedes the withdrawal.
-    pub(crate) fn settle_open(&self, session_id: &str, now_secs: u64) -> Vec<ApprovalRecord> {
+    pub(crate) fn settle_open(&self, session_id: &str, now_secs: u64) -> Vec<ObservedApproval> {
         let Ok(mut history) = self.inner.lock() else {
             return Vec::new();
         };
@@ -165,17 +175,19 @@ impl ApprovalHistory {
             return Vec::new();
         };
         list.iter_mut()
-            .map(|r| &mut r.receipt)
-            .filter(|r| !r.state.is_final())
-            .map(|r| {
+            .filter(|row| !row.receipt.state.is_final())
+            .map(|row| {
+                let r = &mut row.receipt;
                 // An open review can carry a judge's recommendation. It
                 // cannot explain why the session closed without an answer.
                 if r.state == ApprovalState::Reviewing || r.rationale.is_none() {
                     r.rationale = Some("The session ended before an answer was confirmed.".into());
                 }
+                // spec[impl timeline.approval.shown]
                 r.state = ApprovalState::Withdrawn;
+                r.withdrawn_on = Some(WithdrawalEvent::SessionEnded);
                 r.decided_at_secs = Some(now_secs);
-                r.clone()
+                row.clone()
             })
             .collect()
     }
@@ -299,6 +311,7 @@ mod tests {
             state,
             judge: None,
             rationale: None,
+            withdrawn_on: None,
             requested_at_secs: n,
             decided_at_secs: None,
         }
@@ -354,14 +367,44 @@ mod tests {
         let closed = history.settle_open("s", 50);
         assert_eq!(closed.len(), 2);
         assert_eq!(
-            closed[0].rationale.as_deref(),
+            closed[0].receipt.rationale.as_deref(),
             Some("The session ended before an answer was confirmed.")
         );
-        assert_eq!(closed[1].rationale, handoff.rationale);
+        assert_eq!(closed[1].receipt.rationale, handoff.rationale);
+        for record in &closed {
+            assert_eq!(
+                serde_json::to_value(&record.receipt).unwrap()["withdrawn_on"],
+                "session_ended"
+            );
+        }
         assert!(history.settle_open("s", 51).is_empty());
         let confirmed = record("s", 1, ApprovalState::Approved);
         assert!(history.record(&confirmed));
         assert_eq!(history.for_session("s")[0], confirmed);
+    }
+
+    // spec[verify timeline.approval.shown]
+    #[test]
+    fn a_late_wrapper_can_explain_an_inferred_withdrawal_once() {
+        let history = ApprovalHistory::default();
+        let mut report = record("s", 1, ApprovalState::Escalated);
+        report.rationale = Some("Choose the destination.".into());
+        assert!(history.record(&report));
+        assert_eq!(history.settle_open("s", 50).len(), 1);
+        report.state = ApprovalState::Withdrawn;
+        report.withdrawn_on = Some(WithdrawalEvent::OtherDialog);
+        report.decided_at_secs = Some(48);
+        assert!(!history.record_from(&report, Trust::Legacy));
+        assert!(history.record(&report));
+        assert!(!history.record(&report));
+        let mut different = report.clone();
+        different.withdrawn_on = Some(WithdrawalEvent::ClientExited);
+        assert!(!history.record(&different));
+        assert_eq!(history.for_session("s"), [report]);
+        let confirmed = record("s", 1, ApprovalState::Answered);
+        assert!(history.record(&confirmed));
+        assert!(!history.record(&different));
+        assert_eq!(history.for_session("s"), [confirmed]);
     }
 
     #[test]
@@ -372,6 +415,7 @@ mod tests {
         history.record(&record("s", 3, ApprovalState::Escalated));
         history.record(&record("other", 1, ApprovalState::Reviewing));
         let changed = history.settle_open("s", 50);
+        let changed: Vec<_> = changed.into_iter().map(|row| row.receipt).collect();
         let ids: Vec<_> = changed.iter().map(|r| r.approval_id.as_str()).collect();
         assert_eq!(ids, ["s/1", "s/3"]);
         assert!(changed.iter().all(|r| r.state == ApprovalState::Withdrawn));

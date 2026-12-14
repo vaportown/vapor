@@ -31,10 +31,10 @@ use vapor_core::approval::{
 };
 use vapor_proto::{
     AccountId, ApprovalActionKind, ApprovalJudge, ApprovalRecord, ApprovalState, ProviderKind,
-    SessionId,
+    SessionId, WithdrawalEvent,
 };
 use vapor_providers::judge::{JudgeChoice, JudgeConfig, ReviewFailure, ReviewResult};
-use vapor_store::local_health::{ReviewCause, WithdrawalEvent};
+use vapor_store::local_health::ReviewCause;
 use vapor_vt::{ApprovalKind, ApprovalRequest, FolderStep};
 
 use crate::autopilot::{Pace, TermModes};
@@ -559,9 +559,6 @@ pub struct Approver {
     session_id: SessionId,
     seq: u64,
     current: Option<Pending>,
-    // One step can retire a request and start its successor. Key the
-    // last observation to the request it describes.
-    last_withdrawal: Option<(String, WithdrawalEvent)>,
     checks: readings::Worker,
     /// A missing menu can return in the next write. Only progress or a
     /// distinct readable action lets the client ask again.
@@ -585,7 +582,6 @@ impl Approver {
             session_id,
             seq: 0,
             current: None,
-            last_withdrawal: None,
             checks: readings::Worker::default(),
             cleared: None,
             replacement: None,
@@ -941,15 +937,10 @@ impl Approver {
         self.finish(End::Switched, now_secs)
     }
 
-    pub(crate) fn withdrawal_event(&self, id: &str) -> Option<WithdrawalEvent> {
-        let (closed, event) = self.last_withdrawal.as_ref()?;
-        (closed == id).then_some(*event)
-    }
-
     // spec[impl health.review.outcomes]
     fn finish(&mut self, end: End, now_secs: u64) -> Option<ApprovalRecord> {
         self.replacement = None;
-        let done = self.current.take()?;
+        let mut done = self.current.take()?;
         if matches!(end, End::Missing | End::OtherDialog)
             && (done.request.unclear.is_none() || self.cleared.is_none())
         {
@@ -960,17 +951,15 @@ impl Approver {
         } else {
             ApprovalState::Withdrawn
         };
-        self.last_withdrawal = (state == ApprovalState::Withdrawn).then(|| {
-            let event = match end {
-                End::Progress => WithdrawalEvent::ClientMovedOn,
-                End::Replaced => WithdrawalEvent::DifferentRequest,
-                End::Missing => WithdrawalEvent::MenuDisappeared,
-                End::OtherDialog => WithdrawalEvent::OtherDialog,
-                End::Exited => WithdrawalEvent::ClientExited,
-                End::Switched => WithdrawalEvent::ClientSwitched,
-                End::Interrupted => WithdrawalEvent::Interrupted,
-            };
-            (done.record.approval_id.clone(), event)
+        // spec[impl timeline.approval.shown]
+        done.record.withdrawn_on = (state == ApprovalState::Withdrawn).then_some(match end {
+            End::Progress => WithdrawalEvent::ClientMovedOn,
+            End::Replaced => WithdrawalEvent::DifferentRequest,
+            End::Missing => WithdrawalEvent::MenuDisappeared,
+            End::OtherDialog => WithdrawalEvent::OtherDialog,
+            End::Exited => WithdrawalEvent::ClientExited,
+            End::Switched => WithdrawalEvent::ClientSwitched,
+            End::Interrupted => WithdrawalEvent::Interrupted,
         });
         let why = if state == ApprovalState::Withdrawn
             && done.record.state != ApprovalState::Escalated
@@ -1424,6 +1413,7 @@ impl Approver {
             state: ApprovalState::Reviewing,
             judge: None,
             rationale: None,
+            withdrawn_on: None,
             requested_at_secs: now_secs,
             decided_at_secs: None,
         };
@@ -3706,7 +3696,7 @@ mod tests {
                     let mut step = rig.at(100, Some(&other), None);
                     let next = step.judge.unwrap().0;
                     assert_ne!(next, id);
-                    assert_eq!(rig.approver.withdrawal_event(&next), None);
+                    assert_eq!(rig.approver.current_record().unwrap().withdrawn_on, None);
                     step.records.remove(0)
                 }
                 MenuDisappeared => rig.at(100, None, None).records.remove(0),
@@ -3720,11 +3710,11 @@ mod tests {
                     .approver
                     .client_exited(1_001, LastScreen::Unread)
                     .unwrap(),
-                Unmeasured => unreachable!(),
+                SessionEnded | Unmeasured => unreachable!(),
             };
             assert_eq!(done.approval_id, id);
             assert_eq!(done.state, ApprovalState::Withdrawn);
-            assert_eq!(rig.approver.withdrawal_event(&id), Some(expected));
+            assert_eq!(done.withdrawn_on, Some(expected));
         }
     }
 
@@ -3739,7 +3729,7 @@ mod tests {
             .expect("settled");
         assert_eq!(done.state, ApprovalState::Approved);
         assert_eq!(done.rationale.as_deref(), Some("Tests."));
-        assert_eq!(rig.approver.withdrawal_event(&done.approval_id), None);
+        assert_eq!(done.withdrawn_on, None);
         assert_eq!(done.decided_at_secs, Some(1_002));
         assert_eq!(rig.approver.client_exited(1_003, LastScreen::Prompt), None);
         // Another request on the last screen means the pressed one left it.
@@ -4228,6 +4218,45 @@ mod tests {
             done.records[0].rationale.as_deref(),
             Some("You took over while Vapor was reviewing the request."),
         );
+    }
+
+    // spec[verify timeline.approval.shown]
+    // spec[verify approval-request.left-needs-you]
+    #[test]
+    fn approval_withdrawal_after_handoff_reports_both_facts_on_the_same_request() {
+        let mut rig = Rig::new(ApprovalMode::Auto);
+        let r = request("cargo test", 0);
+        let id = rig.at(0, Some(&r), None).judge.unwrap().0;
+        let handoff = rig
+            .approver
+            .judged(
+                &id,
+                Ok((
+                    Verdict::Escalate {
+                        rationale: "Choose the test suite.".into(),
+                    },
+                    judge(),
+                )),
+                1_002,
+            )
+            .unwrap();
+        assert_eq!(handoff.state, ApprovalState::Escalated);
+        assert!(
+            serde_json::to_value(&handoff)
+                .unwrap()
+                .get("withdrawn_on")
+                .is_none()
+        );
+        let closed = rig.approver.displaced(1_003).unwrap();
+        assert_eq!(closed.approval_id, id);
+        assert_eq!(closed.state, ApprovalState::Withdrawn);
+        assert_eq!(closed.judge, handoff.judge);
+        assert_eq!(closed.rationale, handoff.rationale);
+        assert_eq!(
+            serde_json::to_value(&closed).unwrap()["withdrawn_on"],
+            "other_dialog"
+        );
+        assert!(!rig.approver.engaged());
     }
 
     #[test]

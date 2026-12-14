@@ -98,11 +98,6 @@ impl Health {
                     self.intervention(id, cause, approver.answer_expired(id));
                 }
             }
-            ApprovalState::Withdrawn => self.with(|state| {
-                if let Some(review) = state.review_for(id) {
-                    review.withdrawn_on = approver.withdrawal_event(id);
-                }
-            }),
             _ => {}
         }
     }
@@ -263,7 +258,6 @@ struct Review {
     written: Option<Instant>,
     answer_expired: bool,
     cause: Option<ReviewCause>,
-    withdrawn_on: Option<WithdrawalEvent>,
     started: Option<Instant>,
     escalated: Option<Instant>,
 }
@@ -280,7 +274,12 @@ impl Review {
         at.get_or_insert(now);
     }
 
-    fn timing(&self, state: ApprovalState, now: Instant) -> Option<ReviewTiming> {
+    fn timing(
+        &self,
+        state: ApprovalState,
+        withdrawn_on: Option<WithdrawalEvent>,
+        now: Instant,
+    ) -> Option<ReviewTiming> {
         fn between(from: Option<Instant>, to: Option<Instant>) -> Option<u64> {
             to?.checked_duration_since(from?).map(ms)
         }
@@ -301,7 +300,7 @@ impl Review {
             ),
             answer_expired: self.answer_expired,
             withdrawn_on: if state == ApprovalState::Withdrawn {
-                self.withdrawn_on
+                withdrawn_on
             } else {
                 None
             },
@@ -310,7 +309,12 @@ impl Review {
     }
 
     // spec[impl health.review.outcomes]
-    fn sample(&mut self, state: ApprovalState, now: Instant) -> Sample {
+    fn sample(
+        &mut self,
+        state: ApprovalState,
+        withdrawn_on: Option<WithdrawalEvent>,
+        now: Instant,
+    ) -> Sample {
         let outcome = match state {
             ApprovalState::Reviewing => {
                 self.started.get_or_insert(now);
@@ -339,7 +343,7 @@ impl Review {
         Sample::Approval {
             outcome,
             mode: self.mode.unwrap_or(ReviewMode::Off),
-            timing: self.timing(state, now),
+            timing: self.timing(state, withdrawn_on, now),
             reached_person,
             cause: self.cause.or_else(|| {
                 (state == ApprovalState::Answered && self.escalated.is_none())
@@ -478,7 +482,7 @@ impl Session {
                     );
                 }
                 if let Some((_, review)) = &mut self.review {
-                    let sample = review.sample(record.state, now);
+                    let sample = review.sample(record.state, record.withdrawn_on, now);
                     self.send(
                         sample,
                         Some(&record.approval_id),
@@ -871,6 +875,7 @@ mod tests {
             state,
             judge: None,
             rationale: None,
+            withdrawn_on: None,
             requested_at_secs: 1,
             decided_at_secs: None,
         }
@@ -1067,11 +1072,30 @@ mod tests {
             start + Duration::from_millis(3),
         );
         r.mark(ReviewStage::VerdictReady, start + Duration::from_millis(1));
-        assert_eq!(r.timing(ApprovalState::Withdrawn, start), None);
+        assert_eq!(r.timing(ApprovalState::Withdrawn, None, start), None);
         let disabled = Health::default();
         disabled.review_started("a", ApprovalMode::Auto, start);
         disabled.review_stage("a", ReviewStage::LookupStarted, start);
         assert!(!disabled.enabled());
+    }
+
+    // spec[verify health.review.outcomes]
+    #[test]
+    fn a_closing_event_only_describes_a_withdrawal() {
+        let now = Instant::now();
+        let review = Review::default();
+        let event = Some(WithdrawalEvent::OtherDialog);
+        let close = review.timing(ApprovalState::Withdrawn, event, now).unwrap();
+        assert_eq!(close.withdrawn_on, event);
+        assert_eq!(close.withdrawn_ms, None);
+        for state in [
+            ApprovalState::Reviewing,
+            ApprovalState::Escalated,
+            ApprovalState::Approved,
+            ApprovalState::Answered,
+        ] {
+            assert_eq!(review.timing(state, event, now), None);
+        }
     }
 
     #[test]
@@ -1081,10 +1105,18 @@ mod tests {
             mode: Some(ReviewMode::Auto),
             ..Review::default()
         };
-        review.sample(ApprovalState::Reviewing, start);
+        review.sample(ApprovalState::Reviewing, None, start);
         review.cause = Some(ReviewCause::JudgeUnavailable);
-        review.sample(ApprovalState::Escalated, start + Duration::from_millis(20));
-        let done = review.sample(ApprovalState::Answered, start + Duration::from_millis(820));
+        review.sample(
+            ApprovalState::Escalated,
+            None,
+            start + Duration::from_millis(20),
+        );
+        let done = review.sample(
+            ApprovalState::Answered,
+            None,
+            start + Duration::from_millis(820),
+        );
         assert!(matches!(
             done,
             Sample::Approval {

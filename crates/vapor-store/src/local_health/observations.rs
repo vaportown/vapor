@@ -5,6 +5,7 @@
 //! separate, installation-scoped lookup key and never part of the payload.
 
 use serde::{Deserialize, Serialize};
+pub use vapor_proto::WithdrawalEvent;
 
 #[derive(Default, Clone, Copy, Debug)]
 pub struct Scope<'a> {
@@ -71,22 +72,6 @@ pub enum ReviewCause {
     ClientIgnored,
     RepeatedRequest,
     PersonTookOver,
-}
-
-/// What the wrapper saw when a request closed without a confirmed answer.
-/// This is separate from the stage it reached and any earlier handoff.
-// spec[impl health.review.outcomes]
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
-#[serde(rename_all = "snake_case")]
-pub enum WithdrawalEvent {
-    ClientMovedOn,
-    DifferentRequest,
-    MenuDisappeared,
-    OtherDialog,
-    ClientExited,
-    ClientSwitched,
-    Interrupted,
-    Unmeasured,
 }
 
 /// Keep only measured intervals. A stage that never ran has no duration.

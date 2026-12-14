@@ -1294,9 +1294,14 @@ impl DaemonState {
                 self.inner.runtime.approvals.send_to_trail(approval.clone());
             }
         }
-        if let PoolEvent::SessionEnded { session_id, .. } = &event {
-            self.settle_open_approvals(&session_id.0);
-        }
+        let closed = match &event {
+            PoolEvent::SessionEnded { session_id, .. } => self
+                .inner
+                .runtime
+                .approvals
+                .settle_open(&session_id.0, Self::now_secs()),
+            _ => Vec::new(),
+        };
         // The log names a session by its record; a wrapper report names the wrapper's
         // session, so resolve it while the record is still in the table.
         let record = updated_task
@@ -1348,6 +1353,7 @@ impl DaemonState {
         };
         drop(order);
         let caused = seq.map_or(origin, |seq| origin.caused_by(seq));
+        self.publish_withdrawals(closed, caused, record.as_deref());
 
         if let Some(task) = updated_task {
             // A session someone started in their own terminal leaves no history: once it
@@ -5691,14 +5697,39 @@ impl DaemonState {
         Ok(expired)
     }
 
-    /// Marks the open requests of a session that ended, or whose process is gone, as
-    /// withdrawn, and hands each change to Trail: no one can answer them there.
-    fn settle_open_approvals(&self, session_id: &str) {
-        let approvals = &self.inner.runtime.approvals;
-        for record in approvals.settle_open(session_id, Self::now_secs()) {
-            if tokio::runtime::Handle::try_current().is_ok() {
-                approvals.send_to_trail(record);
+    /// Close requests on connected clients before the session row disappears.
+    /// The whole batch shares one append deadline, even if many records were open.
+    // spec[impl timeline.approval.shown]
+    fn publish_withdrawals(
+        &self,
+        closed: Vec<crate::approvals::ObservedApproval>,
+        exit: vapor_events::Origin,
+        session: Option<&str>,
+    ) {
+        if closed.is_empty() {
+            return;
+        }
+        let deadline = self.event_log().deadline();
+        for row in closed {
+            // An internal exit cannot upgrade a legacy request, or vice versa.
+            let mut origin = exit;
+            if origin.trust == vapor_events::Trust::Internal {
+                origin.trust = row.trust;
             }
+            if tokio::runtime::Handle::try_current().is_ok() {
+                self.inner
+                    .runtime
+                    .approvals
+                    .send_to_trail(row.receipt.clone());
+            }
+            self.broadcast_with(
+                PoolEvent::ApprovalUpdated(row.receipt),
+                origin,
+                session,
+                None,
+                true,
+                &deadline,
+            );
         }
     }
 
@@ -5853,7 +5884,16 @@ impl DaemonState {
                 .collect()
         };
         for session in &ended_sessions {
-            self.settle_open_approvals(session);
+            let closed = self
+                .inner
+                .runtime
+                .approvals
+                .settle_open(session, Self::now_secs());
+            self.publish_withdrawals(
+                closed,
+                vapor_events::Origin::INTERNAL,
+                self.event_log().session_record(session).as_deref(),
+            );
         }
         if settled.is_empty() {
             return Ok(0);

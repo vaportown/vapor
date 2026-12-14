@@ -531,6 +531,68 @@ mod tests {
         serde_json::from_value(record).unwrap()
     }
 
+    // spec[verify timeline.approval.shown]
+    // spec[verify event.envelope.identity]
+    #[test]
+    fn only_an_internal_request_and_exit_produce_an_internal_withdrawal() {
+        use vapor_events::Origin;
+        let (state, dir) = file_state("inferred-withdrawal");
+        let legacy = Origin {
+            trust: vapor_events::Trust::Legacy,
+            ..Origin::INTERNAL
+        };
+        let mut rx = state.subscribe();
+        for (session, request, exit, expected) in [
+            ("both", Origin::INTERNAL, Origin::INTERNAL, "internal"),
+            ("request", legacy, Origin::INTERNAL, "legacy"),
+            ("exit", Origin::INTERNAL, legacy, "legacy"),
+            ("neither", legacy, legacy, "legacy"),
+        ] {
+            let id = format!("{session}/1");
+            let end = PoolEvent::SessionEnded {
+                session_id: SessionId(session.into()),
+                account_id: AccountId("claude:a".into()),
+                provider: ProviderKind::Claude,
+                cwd: "/w".into(),
+                exit_code: 1,
+                transcript_path: None,
+                duration_secs: 3,
+            };
+            state.emit_event_as(approval(session, &id, "escalated"), request);
+            state.emit_event_as(end.clone(), exit);
+            state.emit_event_as(end, exit);
+            let mut closed = Vec::new();
+            while let Ok(event) = rx.try_recv() {
+                if let PoolEvent::ApprovalUpdated(record) = event
+                    && record.state == vapor_proto::ApprovalState::Withdrawn
+                {
+                    closed.push(record);
+                }
+            }
+            assert_eq!(closed.len(), 1);
+            assert_eq!(closed[0].approval_id, id);
+            assert_eq!(closed, state.session_approvals(session).unwrap());
+            let db = vapor_store::sqlite_ffi::open_raw_for_tests(dir.join("vapor.db")).unwrap();
+            let mut query = db
+                .prepare(
+                    "SELECT w.trust, e.type FROM events w JOIN events e ON e.seq=w.cause
+                     WHERE w.type='approval.decided' AND w.subject=?1
+                     AND json_extract(w.data,'$.state')='withdrawn'",
+                )
+                .unwrap();
+            let rows = query
+                .query_map([format!("approval/{id}")], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            assert_eq!(rows, [(expected.to_string(), "session.ended".to_string())]);
+        }
+        drop(state);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn stale_approval_reports_are_acknowledged_without_a_retry_or_log_entry() {
         let (state, dir) = file_state("first-approval");
@@ -906,6 +968,7 @@ mod tests {
                 state: vapor_proto::ApprovalState::Approved,
                 judge: None,
                 rationale: Some("Runs the tests.".into()),
+                withdrawn_on: None,
                 requested_at_secs: 1,
                 decided_at_secs: Some(2),
             }),

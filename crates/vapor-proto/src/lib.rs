@@ -465,7 +465,7 @@ pub enum ApprovalState {
     Escalated,
     /// A person answered the request in the client.
     Answered,
-    /// The request left the screen before anyone answered it.
+    /// The request closed without confirmation that the client accepted an answer.
     Withdrawn,
 }
 
@@ -475,6 +475,25 @@ impl ApprovalState {
     pub const fn is_final(self) -> bool {
         matches!(self, Self::Approved | Self::Answered | Self::Withdrawn)
     }
+}
+
+/// What closed an approval request without a confirmed answer.
+/// This is separate from the stage it reached and any earlier handoff.
+// spec[impl health.review.outcomes]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+pub enum WithdrawalEvent {
+    ClientMovedOn,
+    DifferentRequest,
+    MenuDisappeared,
+    OtherDialog,
+    ClientExited,
+    ClientSwitched,
+    Interrupted,
+    /// The host saw the session end without a final report from its wrapper.
+    SessionEnded,
+    #[serde(other)]
+    Unmeasured,
 }
 
 /// The model that judged an approval request, and the harness it ran on.
@@ -509,6 +528,10 @@ pub struct ApprovalRecord {
     /// escalated.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rationale: Option<String>,
+    /// What closed a withdrawn request. The reviewer's reason stays in `rationale`.
+    // spec[impl timeline.approval.shown]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub withdrawn_on: Option<WithdrawalEvent>,
     pub requested_at_secs: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decided_at_secs: Option<u64>,
@@ -524,6 +547,7 @@ impl ApprovalRecord {
             client_reason: None,
             cwd: String::new(),
             rationale: None,
+            withdrawn_on: None,
             ..self.clone()
         }
     }
@@ -2177,6 +2201,42 @@ pub struct HybridSearchHit {
 
 #[cfg(test)]
 mod tests {
+    // spec[verify timeline.approval.shown]
+    #[test]
+    fn approval_withdrawal_keeps_the_closing_event_separate_from_review() {
+        use super::*;
+        let mut value = serde_json::json!({
+            "type": "approval_updated",
+            "approval_id": "wrap-1/1",
+            "session_id": "wrap-1",
+            "provider": "codex",
+            "account_id": "work",
+            "kind": "command",
+            "summary": "cargo test",
+            "cwd": "/work",
+            "state": "withdrawn",
+            "rationale": "Choose the test suite.",
+            "requested_at_secs": 1,
+            "decided_at_secs": 4
+        });
+        let old: PoolEvent = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(serde_json::to_value(old).unwrap(), value);
+        value["withdrawn_on"] = serde_json::json!("other_dialog");
+        let event: PoolEvent = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&event).unwrap(), value);
+        let PoolEvent::ApprovalUpdated(record) = event else {
+            unreachable!()
+        };
+        let public = serde_json::to_value(record.without_text()).unwrap();
+        assert!(public.get("rationale").is_none());
+        assert!(public.get("withdrawn_on").is_none());
+        value["withdrawn_on"] = serde_json::json!("future_closing_event");
+        let future: PoolEvent = serde_json::from_value(value).unwrap();
+        let result = serde_json::to_value(future).unwrap();
+        assert_eq!(result["withdrawn_on"], "unmeasured");
+        assert_eq!(result["rationale"], "Choose the test suite.");
+    }
+
     #[test]
     fn approval_updated_has_a_stable_wire_shape() {
         use super::*;
@@ -2196,6 +2256,7 @@ mod tests {
                 account_id: AccountId("claude-1".into()),
             }),
             rationale: Some("Part of the SEO task the person asked for.".into()),
+            withdrawn_on: None,
             requested_at_secs: 100,
             decided_at_secs: Some(104),
         };
@@ -2589,6 +2650,7 @@ mod tests {
                 rationale: Some(
                     "Running the tests is part of the lint fix the person asked for.".to_string(),
                 ),
+                withdrawn_on: None,
                 requested_at_secs: 1_765_000_116,
                 decided_at_secs: Some(1_765_000_119),
             }),

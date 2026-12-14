@@ -403,6 +403,7 @@ impl Snapshot {
                     WithdrawalEvent::ClientExited => "Client exited",
                     WithdrawalEvent::ClientSwitched => "Session switched clients",
                     WithdrawalEvent::Interrupted => "Session ended without a complete screen",
+                    WithdrawalEvent::SessionEnded => "Session ended before a final report",
                     WithdrawalEvent::Unmeasured => "No closing event recorded",
                 };
                 let _ = writeln!(text, "  {observed}  {count}");
@@ -634,25 +635,27 @@ mod tests {
     #[test]
     fn withdrawals_show_the_last_stage_even_without_a_measured_answer() {
         let mut current = vapor_store::local_health::Window {
-            observations: 3,
+            observations: 4,
             ..Default::default()
         };
-        current.approvals.withdrawn = 3;
+        current.approvals.withdrawn = 4;
         current.approvals.withdrawn_at.extend([
             (WithdrawalStage::AfterWrite, 2),
-            (WithdrawalStage::Unmeasured, 1),
+            (WithdrawalStage::Unmeasured, 2),
         ]);
         current.approvals.withdrawn_on.extend([
             (WithdrawalEvent::MenuDisappeared, 1),
             (WithdrawalEvent::ClientExited, 1),
+            (WithdrawalEvent::SessionEnded, 1),
             (WithdrawalEvent::Unmeasured, 1),
         ]);
         let mut report = snapshot();
         report.development.current = current;
         let text = report.text();
-        assert!(text.contains("3 withdrawn"));
+        assert!(text.contains("4 withdrawn"));
         assert!(text.contains("Withdrawn after Enter without confirmation  2"));
-        assert!(text.contains("Withdrawn with no stage recorded  1"));
+        assert!(text.contains("Withdrawn with no stage recorded  2"));
+        assert!(text.contains("Session ended before a final report  1"));
         assert!(text.contains("Menu disappeared  1"));
         assert!(text.contains("Client exited  1"));
         assert!(text.contains("No closing event recorded  1"));
