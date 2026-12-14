@@ -47,6 +47,8 @@ NOT_GUARDED = ("crates/vapord/src/bin/", "crates/vapord/src/main.rs")
 
 # (file, test function or `macro_rules! name`): why it is run by hand and never by CI.
 BY_HAND = {
+    ("crates/vapor-app-core/src/sealed_files/http/flight.rs", "paired_flight"):
+        "needs a matching relay checkout and workerd; run scripts/check-sealed-flight.sh from relay CI or by hand",
     ("crates/vapor-device/src/tests/fixture.rs", "write_group_fixture"):
         "writes the tracked fixture file; run after changing the cases",
     ("crates/vapor-device/src/tests/props.rs", "every_printable_byte_at_every_position_of_every_valid_record"):

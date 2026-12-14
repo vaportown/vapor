@@ -172,6 +172,34 @@ impl Library {
     pub fn read(&self, meta: &FileMeta) -> io::Result<(std::fs::File, std::path::PathBuf)> {
         self.objects.verified(&meta.sha256, &meta.mime, meta.bytes)
     }
+
+    /// Only the bound origin library can supply bytes for a staged transfer.
+    #[cfg(feature = "sealed-files")]
+    pub(crate) fn transfer_source(
+        &self,
+        db: &Connection,
+        id: &crate::FileId,
+    ) -> crate::sealed::Result<(FileMeta, std::fs::File)> {
+        let meta = self.transfer_metadata(db, id)?;
+        let (file, _) = self.read(&meta)?;
+        Ok((meta, file))
+    }
+
+    /// Recheck placement, trash, and library binding when resuming a transfer.
+    #[cfg(feature = "sealed-files")]
+    pub fn transfer_metadata(
+        &self,
+        db: &Connection,
+        id: &crate::FileId,
+    ) -> crate::sealed::Result<FileMeta> {
+        use crate::sealed::Error;
+        self.binding.check(db)?;
+        let meta = manifest::get(db, id)?.ok_or(Error::Denied)?;
+        if &meta.id != id || meta.placement == Placement::OriginOnly || meta.trash.is_some() {
+            return Err(Error::Denied);
+        }
+        Ok(meta)
+    }
 }
 
 #[cfg(test)]

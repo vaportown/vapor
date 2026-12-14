@@ -101,6 +101,26 @@ class IntegrationScopes(unittest.TestCase):
         self.add("specs/check.sh", "runner change")
         self.assertEqual(self.scopes(*self.integrate()), {"code", "tla", "tlaheavy"})
 
+    def test_sealed_journal_schema_selects_the_sync_simulation(self):
+        self.add("crates/vapor-store/src/sealed/journal.sql", "journal schema")
+        self.assertEqual(self.scopes(*self.integrate()) & {"tla", "tlaheavy", "local_files"}, {"tla", "local_files"})
+
+    def test_sealed_client_selects_the_transport_tests(self):
+        self.add("crates/vapor-app-core/src/sealed_files/http.rs", "protocol")
+        self.assertIn("local_files", self.scopes(*self.integrate()))
+
+    def test_verifier_selects_the_wasm_build(self):
+        self.add("crates/vapor-device/relay-verifier/src/profile.rs", "profile")
+        self.assertIn("local_files", self.scopes(*self.integrate()))
+
+    def test_sealed_scope_stops_at_the_directory_boundary(self):
+        self.add("crates/vapor-store/src/sealed_cache.rs", "unrelated store change")
+        self.assertFalse(self.scopes(*self.integrate()) & {"tla", "tlaheavy", "local_files"})
+
+    def test_sealed_case_list_skips_heavy_tla_sets(self):
+        self.add("specs/sealed-cases.sh", "sealed case")
+        self.assertEqual(self.scopes(*self.integrate()), {"code", "tla"})
+
     def test_routing_guide_runs_the_unix_and_windows_examples_without_release_archives(self):
         self.add("docs/programmable-routing.md", "routing snippet")
         self.assertEqual(self.scopes(*self.integrate()), {"code", "windows"})
