@@ -1831,3 +1831,150 @@ async fn dispatch_attachment_grant_is_written_before_rex_spawn_and_fails_closed_
         "local_file_grant must exist in SQLite before Rex spawns the session pane"
     );
 }
+
+#[tokio::test]
+async fn service_open_fast_path_matches_journal_schema_and_preserves_tamper_checks() {
+    {
+        let probe = vapor_store::sqlite_ffi::open_raw_for_tests(":memory:").unwrap();
+        probe
+            .execute_batch(
+                "CREATE TABLE file_standalone_key (
+                    singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+                    key BLOB NOT NULL CHECK(length(key)=32)
+                );",
+            )
+            .unwrap();
+        manifest::initialize(&probe).unwrap();
+        probe.execute_batch(include_str!("journal.sql")).unwrap();
+        let mut stmt = probe
+            .prepare(
+                "SELECT name FROM sqlite_master
+                 WHERE name='file_standalone_key' OR name LIKE 'local_%'
+                 ORDER BY name",
+            )
+            .unwrap();
+        let actual: Vec<String> = stmt
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(actual, service::REQUIRED_JOURNAL_OBJECTS);
+    }
+
+    let f = Fixture::new();
+    let (code, _, body) = fetch(
+        &f.app,
+        Method::POST,
+        INGEST,
+        Some("test-person"),
+        &[OCTET],
+        Body::from("fast-path-fixture"),
+    )
+    .await;
+    assert_eq!(code, StatusCode::CREATED);
+    let created: Value = serde_json::from_slice(&body).unwrap();
+    let id = created["id"].as_str().unwrap();
+
+    let db_path = f.state.database_path().unwrap();
+    let data_dir = db_path.parent().unwrap();
+    let library_id_path = data_dir.join("files/library-id");
+
+    // Initialized Service::open takes neither files.lock() nor a SQLite write lock.
+    {
+        let files_dir = vapor_os::object_dir::ObjectDir::open(data_dir, "files").unwrap();
+        let _held_flock = files_dir.lock().unwrap();
+        let mut writer = vapor_store::sqlite_ffi::open_raw_for_tests(&db_path).unwrap();
+        let _held_write_tx = writer
+            .transaction_with_behavior(vapor_os::rusqlite::TransactionBehavior::Immediate)
+            .unwrap();
+        let opened = Service::open(&f.state).expect("fast path avoids flock and write lock");
+        let file_id = FileId::try_from(id.to_owned()).unwrap();
+        assert_eq!(
+            manifest::get(&opened.db, &file_id).unwrap().unwrap().bytes,
+            17
+        );
+    }
+
+    let raw = vapor_store::sqlite_ffi::open_raw_for_tests(&db_path).unwrap();
+    let orig_key: Vec<u8> = raw
+        .query_row(
+            "SELECT key FROM file_standalone_key WHERE singleton=1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let orig_binding: Vec<u8> = raw
+        .query_row(
+            "SELECT binding FROM file_library_binding WHERE singleton=1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let orig_disk_binding = std::fs::read(&library_id_path).unwrap();
+
+    // 1. Wrong standalone key fails HMAC verification on fast path.
+    let mut wrong_key = orig_key.clone();
+    wrong_key[0] ^= 0xff;
+    raw.execute(
+        "UPDATE file_standalone_key SET key=?1 WHERE singleton=1",
+        [wrong_key.as_slice()],
+    )
+    .unwrap();
+    assert!(Service::open(&f.state).is_err());
+    raw.execute(
+        "UPDATE file_standalone_key SET key=?1 WHERE singleton=1",
+        [orig_key.as_slice()],
+    )
+    .unwrap();
+    assert!(Service::open(&f.state).is_ok());
+
+    // 2. Tampered file_library_binding row fails closed on fast path.
+    let mut wrong_binding = orig_binding.clone();
+    wrong_binding[0] ^= 0xff;
+    raw.execute(
+        "UPDATE file_library_binding SET binding=?1 WHERE singleton=1",
+        [wrong_binding.as_slice()],
+    )
+    .unwrap();
+    assert!(Service::open(&f.state).is_err());
+    raw.execute(
+        "UPDATE file_library_binding SET binding=?1 WHERE singleton=1",
+        [orig_binding.as_slice()],
+    )
+    .unwrap();
+
+    // 3. Tampered or missing files/library-id fails closed when files exist.
+    let swapped = data_dir.join("files/library-id.swap");
+    let mut wrong_disk = orig_disk_binding.clone();
+    wrong_disk[0] ^= 0xff;
+    std::fs::write(&swapped, &wrong_disk).unwrap();
+    std::fs::rename(&swapped, &library_id_path).unwrap();
+    assert!(Service::open(&f.state).is_err());
+
+    std::fs::remove_file(&library_id_path).unwrap();
+    assert!(Service::open(&f.state).is_err());
+
+    std::fs::write(&library_id_path, &orig_disk_binding).unwrap();
+    assert!(Service::open(&f.state).is_ok());
+
+    // 4. Missing journal table falls back to slow path and restores the schema.
+    raw.execute_batch("DROP TABLE local_file_grant;").unwrap();
+    let reopened = Service::open(&f.state).unwrap();
+    let restored: bool = reopened
+        .db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='local_file_grant')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(restored);
+
+    // 5. Deleted standalone key with existing manifest refuses to mint a replacement key.
+    raw.execute("DELETE FROM file_standalone_key", []).unwrap();
+    let err = Service::open(&f.state)
+        .err()
+        .expect("missing key must fail");
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    assert!(err.to_string().contains("requires its original key"));
+}

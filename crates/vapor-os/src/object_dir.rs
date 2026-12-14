@@ -75,12 +75,15 @@ mod native {
         }
         pub fn child(&self, name: &OsStr) -> io::Result<Self> {
             let name = one(name)?;
-            match fs::mkdirat(&self.0, name, PRIVATE_DIR) {
-                Ok(()) | Err(Errno::EXIST) => (),
+            let created = match fs::mkdirat(&self.0, name, PRIVATE_DIR) {
+                Ok(()) => true,
+                Err(Errno::EXIST) => false,
                 Err(err) => return Err(err.into()),
+            };
+            let (dir, repaired) = self.existing_child(name)?;
+            if created || repaired {
+                self.sync()?;
             }
-            let (dir, _) = self.existing_child(name)?;
-            self.sync()?;
             Ok(dir)
         }
         pub fn existing_child(&self, name: &OsStr) -> io::Result<(Self, bool)> {

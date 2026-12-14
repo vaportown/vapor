@@ -333,20 +333,51 @@ fn a_reviewed_row_is_located_across_pages_and_real_writers_cannot_exceed_the_mem
     std::fs::create_dir(&dir).unwrap();
     let path = dir.join("test.db");
     let db = VaporStore::open(&path, HOST).unwrap();
-    // Only this synthetic writer runs without fsync; the separate authority-recovery test
-    // exercises the production durability settings.
-    db.inner
-        .lock()
-        .unwrap()
-        .conn
-        .exec_batch("PRAGMA main.synchronous=OFF; PRAGMA view_witness.synchronous=OFF")
-        .unwrap();
     let g = grant(&db);
     let mut first = task("first", 1);
     db.create_local_session_task(HOST, &first).unwrap();
     let selected = prepare(&db, &g, "first", SessionViewMode::Live).unwrap();
     assert!(admit(&db, &g, &selected));
-    for i in 1..257 {
+    // Batch the 253 middle filler members in one transaction so setup does not
+    // pay 759 multi-database master-journal commits before the two-connection race.
+    {
+        let origin = format!("h:{HOST}");
+        let guard = db.inner.lock().unwrap();
+        guard
+            .conn
+            .with_tx(|tx| {
+                for i in 1..254_u64 {
+                    let id = format!("record-{i}");
+                    let inc = format!("{i:032x}");
+                    tx.execute_cached(
+                        "INSERT INTO _vapor_view_sources(task,incarnation,live,project,origin,state,updated)
+                         VALUES(?1,?2,1,?3,?4,'launching',?5)",
+                        &[
+                            id.as_str().into(),
+                            inc.as_str().into(),
+                            PROJECT.into(),
+                            origin.as_str().into(),
+                            (i + 1).into(),
+                        ],
+                    )?;
+                    tx.execute_cached(
+                        "INSERT INTO _vapor_view_members(id,grant_id,task,incarnation,mode,name,project_label,status,revision,updated,receipt)
+                         VALUES(?1,?2,?3,?4,'live','Reviewed',NULL,'launching',?5,?6,NULL)",
+                        &[
+                            format!("r-{i:032x}").into(),
+                            g.grant_id.as_str().into(),
+                            id.as_str().into(),
+                            inc.as_str().into(),
+                            format!("v-{i:032x}").into(),
+                            (i + 1).into(),
+                        ],
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+    for i in 254..257 {
         let t = task(&format!("record-{i}"), i + 1);
         db.create_local_session_task(HOST, &t).unwrap();
         if i < 255 {
