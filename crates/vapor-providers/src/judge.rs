@@ -20,8 +20,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{self, BufRead as _, BufReader, Read, Write as _};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{Arc, LazyLock, Mutex, Weak, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -374,14 +373,19 @@ fn end_reviewer(
 
 type StreamLine = Result<String, &'static str>;
 
+// A stream consumes a question at the newline. The writer waits for
+// the reader to account for startup output before finishing the line.
+struct FrameGate {
+    written: mpsc::Sender<()>,
+    release: mpsc::Receiver<()>,
+}
+
 struct StandbyWorker {
     choice: JudgeChoice,
     account_id: AccountId,
     spawned_at: Instant,
     stdin: Option<ChildStdin>,
     process: ReviewProcess,
-    lines: mpsc::Receiver<StreamLine>,
-    submitted: Arc<AtomicBool>,
     _dir: PrivateTempDir,
 }
 
@@ -578,14 +582,14 @@ impl Review<'_> {
 
     // spec[impl approval-request.judge.unavailable]
     // A helper can close stdin and keep stdout open. Only a complete
-    // write and flush can acknowledge the question. Start the readers
-    // first so the helper can write output before consuming its input.
+    // write and flush can acknowledge the question. Both callers drain
+    // output concurrently so a full pipe cannot block the writer.
     fn start_delivery(
         self,
         mut stdin: impl io::Write + Send + 'static,
         input: Vec<u8>,
         deadline: Instant,
-        stream: Option<Arc<AtomicBool>>,
+        stream: Option<FrameGate>,
     ) -> Result<mpsc::Receiver<()>, String> {
         self.check()?;
         if Instant::now() >= deadline {
@@ -600,13 +604,13 @@ impl Review<'_> {
                 if stdin.write_all(&input).is_err() {
                     return;
                 }
-                if let Some(submitted) = stream {
-                    // The newline releases the complete JSON frame. Arm the
-                    // reader first so a fast reply can race this last write.
-                    submitted.store(true, Ordering::Release);
-                    if stdin.write_all(b"\n").is_err() {
-                        return;
-                    }
+                if let Some(gate) = stream
+                    && (gate.written.send(()).is_err()
+                        || gate.release.recv().is_err()
+                        || Instant::now() >= deadline
+                        || stdin.write_all(b"\n").is_err())
+                {
+                    return;
                 }
                 if stdin.flush().is_ok() {
                     drop(stdin);
@@ -1057,12 +1061,6 @@ fn spawn_standby(choice: &JudgeChoice, account: &AccountRecord) -> Result<Standb
     .map_err(|e| format!("cannot start `{}`: {e}", spec.program))?;
     let child = &mut process.child;
     let mut stdin = child.stdin.take().ok_or("no input pipe")?;
-    let stdout = child.stdout.take().ok_or("no output pipe")?;
-    let (tx, lines) = mpsc::channel();
-    let submitted = Arc::new(AtomicBool::new(false));
-    let signal = submitted.clone();
-    let provider = choice.provider;
-    thread::spawn(move || read_standby(stdout, &signal, provider, tx));
     if choice.provider == ProviderKind::Claude {
         // Trigger Claude's startup initialization immediately while sitting in standby.
         let init =
@@ -1079,70 +1077,109 @@ fn spawn_standby(choice: &JudgeChoice, account: &AccountRecord) -> Result<Standb
         spawned_at: Instant::now(),
         stdin: Some(stdin),
         process,
-        lines,
-        submitted,
         _dir: dir,
     })
 }
 
-// Count bytes at the pipe, before buffering. A single read can contain
-// startup messages, several replies, or only the start of a reply.
-struct StandbyReader<'a, R> {
-    stdout: R,
-    submitted: &'a AtomicBool,
-    early_bytes: usize,
+// The idle worker holds the only output handle. Drain it concurrently
+// with the payload write so neither pipe can block the other. Even when
+// the payload is ready on entry, check the pipe itself before releasing
+// the newline. The reader's scheduling cannot move this boundary.
+fn startup_output(
+    stdout: &mut io::Take<ChildStdout>,
+    provider: ProviderKind,
+    written: &mpsc::Receiver<()>,
+    deadline: Instant,
+    review: Review<'_>,
+) -> Result<Vec<u8>, String> {
+    let mut startup = Vec::new();
+    let mut chunk = [0; 8192];
+    let mut ready = false;
+    loop {
+        review.check()?;
+        if Instant::now() >= deadline {
+            return Err(INPUT_TIMEOUT.into());
+        }
+        if !vapor_os::process::wait_readable(stdout.get_ref(), Duration::ZERO)
+            .map_err(|_| "cannot check the reviewer's output")?
+        {
+            if ready {
+                return Ok(startup);
+            }
+            // A normal write wakes us immediately. During a blocked
+            // write, keep draining any output the client needs to send.
+            match written.recv_timeout(Duration::from_millis(1)) {
+                Ok(()) => ready = true,
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Err(INPUT_CLOSED.into()),
+            }
+            continue;
+        }
+        let n = stdout
+            .read(&mut chunk)
+            .map_err(|_| "cannot read the reviewer's output")?;
+        if n == 0 {
+            return Err("the reviewer closed its output".into());
+        }
+        if stdout.limit() == 0 {
+            return Err("the reviewer exceeded its output limit".into());
+        }
+        startup_chunk(provider, &mut startup, &chunk[..n])?;
+    }
 }
 
-impl<R: Read> Read for StandbyReader<'_, R> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let n = self.stdout.read(buf)?;
-        if !self.submitted.load(Ordering::Acquire) {
-            self.early_bytes += n;
+// Only the unfinished line crosses the boundary. A response can
+// consist of several deltas, so reject its first event before trying
+// to assemble a verdict. Initialization and control events are fine.
+fn startup_chunk(
+    provider: ProviderKind,
+    partial: &mut Vec<u8>,
+    bytes: &[u8],
+) -> Result<(), &'static str> {
+    for part in bytes.split_inclusive(|&b| b == b'\n') {
+        partial.extend_from_slice(part);
+        if part.ends_with(b"\n") {
+            check_startup_line(provider, partial)?;
+            partial.clear();
         }
-        Ok(n)
     }
+    Ok(())
+}
+
+fn check_startup_line(provider: ProviderKind, line: &[u8]) -> Result<(), &'static str> {
+    let Ok(frame) = serde_json::from_slice::<Value>(line) else {
+        return Ok(());
+    };
+    let response = match provider {
+        ProviderKind::Claude => frame["type"] == "result",
+        ProviderKind::Antigravity => frame["event"] == "result" || frame["event"] == "step_update",
+        ProviderKind::Codex => false,
+    };
+    if response {
+        return Err(EARLY_REPLY);
+    }
+    Ok(())
 }
 
 fn read_standby(
     stdout: impl Read,
-    submitted: &AtomicBool,
+    mut partial: Vec<u8>,
     provider: ProviderKind,
     tx: mpsc::Sender<StreamLine>,
 ) {
-    let mut reader = BufReader::new(StandbyReader {
-        stdout: stdout.take(MAX_OUTPUT_BYTES as u64),
-        submitted,
-        early_bytes: 0,
-    });
-    let mut offset = 0;
-    loop {
-        let mut line = String::new();
-        let Ok(n) = reader.read_line(&mut line) else {
-            break;
-        };
-        if n == 0 {
-            break;
+    let mut reader = BufReader::new(stdout);
+    if !partial.is_empty() {
+        if reader.read_until(b'\n', &mut partial).is_err() {
+            return;
         }
-        let early = offset < reader.get_ref().early_bytes;
-        offset += n;
-        if early {
-            // Keep control traffic separate from answers. In particular,
-            // an early delta must never enter the next response buffer.
-            let Ok(frame) = serde_json::from_str::<Value>(line.trim()) else {
-                continue;
-            };
-            let response = match provider {
-                ProviderKind::Claude => frame["type"] == "result",
-                ProviderKind::Antigravity => {
-                    frame["event"] == "result" || frame["event"] == "step_update"
-                }
-                ProviderKind::Codex => false,
-            };
-            if response {
-                let _ = tx.send(Err(EARLY_REPLY));
-                break;
-            }
-        } else if tx.send(Ok(line)).is_err() {
+        if let Err(error) = check_startup_line(provider, &partial) {
+            let _ = tx.send(Err(error));
+            return;
+        }
+    }
+    for line in reader.lines() {
+        let Ok(line) = line else { break };
+        if tx.send(Ok(line)).is_err() {
             break;
         }
     }
@@ -1154,20 +1191,36 @@ impl StandbyWorker {
         payload: &Value,
         deadline: Instant,
         review: Review<'_>,
-    ) -> Result<(), String> {
+    ) -> Result<mpsc::Receiver<StreamLine>, String> {
         let stdin = self
             .stdin
             .take()
             .ok_or("standby reviewer has no input pipe")?;
+        let mut stdout = self
+            .process
+            .child
+            .stdout
+            .take()
+            .ok_or("no output pipe")?
+            .take(MAX_OUTPUT_BYTES as u64);
         let line = serde_json::to_vec(payload).map_err(|e| format!("encode prompt: {e}"))?;
-        // The reader discards startup messages. Nothing in the queue
-        // before delivery can be an answer to this question.
-        if self.lines.try_recv().is_ok() {
-            return Err(EARLY_REPLY.into());
-        }
-        let delivery =
-            review.start_delivery(stdin, line, deadline, Some(self.submitted.clone()))?;
-        review.confirm_delivery(delivery, deadline)
+        let (written, ready) = mpsc::channel();
+        let (release, proceed) = mpsc::channel();
+        let gate = FrameGate {
+            written,
+            release: proceed,
+        };
+        let delivery = review.start_delivery(stdin, line, deadline, Some(gate))?;
+        let provider = self.choice.provider;
+        let startup = startup_output(&mut stdout, provider, &ready, deadline, review)?;
+        review.check()?;
+        release.send(()).map_err(|_| INPUT_CLOSED)?;
+        let (tx, lines) = mpsc::channel();
+        thread::Builder::new()
+            .spawn(move || read_standby(stdout, startup, provider, tx))
+            .map_err(|_| "cannot start the reviewer output reader")?;
+        review.confirm_delivery(delivery, deadline)?;
+        Ok(lines)
     }
 
     fn matches(&self, choice: &JudgeChoice, account: &AccountRecord) -> bool {
@@ -1300,8 +1353,8 @@ fn run_claude_warm_or_cold(
             "type": "user",
             "message": { "role": "user", "content": prompt },
         });
-        worker.send(&payload, deadline, review)?;
-        return read_claude_stream_verdict(&worker.lines, deadline, review);
+        let lines = worker.send(&payload, deadline, review)?;
+        return read_claude_stream_verdict(&lines, deadline, review);
     }
     // Cold path: run isolated single-shot and pre-warm standby for the next approval.
     run_isolated_while(
@@ -1353,8 +1406,8 @@ fn run_agy_warm_or_cold(
         "event": "user",
         "message": { "content": prompt },
     });
-    worker.send(&payload, deadline, review)?;
-    read_agy_stream_verdict(&worker.lines, deadline, review)
+    let lines = worker.send(&payload, deadline, review)?;
+    read_agy_stream_verdict(&lines, deadline, review)
 }
 
 fn read_agy_stream_verdict(
@@ -1646,7 +1699,7 @@ fn run_process(
     let status = loop {
         review.check()?;
         match child.try_wait() {
-            Ok(Some(status)) => break status,
+            Ok(Some(status)) => break Some(status),
             Ok(None) if Instant::now() >= deadline => {
                 return Err(format!("timed out after {}s", timeout.as_secs()));
             }
@@ -1655,23 +1708,7 @@ fn run_process(
                     match receipt.try_recv() {
                         Ok(()) => delivery = None,
                         Err(mpsc::TryRecvError::Empty) => {}
-                        Err(mpsc::TryRecvError::Disconnected) => {
-                            // The client may have rejected the requested model
-                            // before reading stdin. Keep its fixed diagnostic
-                            // for fallback without waiting for the client.
-                            drop(process);
-                            let until = deadline.min(Instant::now() + Duration::from_millis(50));
-                            let reason = review
-                                .receive(&diagnostic, until, |_| String::new())
-                                .ok()
-                                .flatten()
-                                .or_else(|| {
-                                    let bytes = review.output(&output, until).ok()?;
-                                    exit_diagnostic(&bytes)
-                                });
-                            review.check()?;
-                            return Err(reason.unwrap_or(INPUT_CLOSED).into());
-                        }
+                        Err(mpsc::TryRecvError::Disconnected) => break None,
                     }
                 }
                 thread::sleep(Duration::from_millis(5));
@@ -1684,26 +1721,41 @@ fn run_process(
     // Whatever the client left running goes with it, so its output pipe closes.
     drop(process);
     review.check()?;
-    if status.success()
-        && let Some(receipt) = delivery
+    if let Some(status) = status
+        && status.success()
     {
-        review.confirm_delivery(receipt, deadline)?;
+        if let Some(receipt) = delivery {
+            review.confirm_delivery(receipt, deadline)?;
+        }
+        return review.output(&output, deadline);
     }
-    let stdout = review.output(&output, deadline)?;
-    if !status.success() {
-        let reason = exit_diagnostic(&stdout).or_else(|| {
+
+    // Prefer a final failure on stdout to earlier warnings on stderr.
+    // On a broken input pipe, collect only diagnostics that arrive as
+    // the process group closes. A quiet helper cannot delay fallback.
+    let until = if status.is_some() {
+        deadline
+    } else {
+        deadline.min(Instant::now() + Duration::from_millis(50))
+    };
+    let stdout = review.output(&output, until);
+    review.check()?;
+    let reason = stdout
+        .as_deref()
+        .ok()
+        .and_then(exit_diagnostic)
+        .or_else(|| {
             review
-                .receive(&diagnostic, deadline, |_| String::new())
+                .receive(&diagnostic, until, |_| String::new())
                 .ok()
                 .flatten()
         });
-        review.check()?;
-        return Err(match reason {
-            Some(reason) => format!("{reason} ({status})"),
-            None => format!("the client exited with {status}"),
-        });
-    }
-    Ok(stdout)
+    review.check()?;
+    Err(match (status, reason) {
+        (Some(status), Some(reason)) => format!("{reason} ({status})"),
+        (Some(status), None) => format!("the client exited with {status}"),
+        (None, reason) => reason.unwrap_or(INPUT_CLOSED).into(),
+    })
 }
 
 // Child output can include terminal content and credentials. Return only fixed
@@ -2714,6 +2766,28 @@ mod tests {
         assert_eq!(error, "model_unavailable");
     }
 
+    #[test]
+    fn reviewer_input_failure_prefers_the_terminal_failure_to_stderr() {
+        // An earlier model warning must not turn a usage limit into a
+        // retry on the default model, even if the client closes stdin.
+        let mut command = Command::new("sh");
+        command.env_clear().args([
+            "-c",
+            r#"printf 'unknown model' >&2
+               printf '%s\n' '{"type":"turn.failed","error":{"message":"rate_limit_error"}}'
+               exec 0<&-
+               kill -STOP "$$""#,
+        ]);
+        let error = run_process(
+            command,
+            &"x".repeat(2 * 1024 * 1024),
+            Duration::from_secs(5),
+            Review::ALWAYS,
+        )
+        .unwrap_err();
+        assert_eq!(error, "the reviewer reported a usage limit");
+    }
+
     // spec[verify approval-request.judge.unavailable]
     #[test]
     fn exiting_does_not_give_a_reviewer_more_time_to_answer() {
@@ -2758,26 +2832,15 @@ mod tests {
         assert_eq!(result.unwrap_err(), "the reviewer closed its input");
     }
 
-    // Input switches phase between two reads, including mid-line. Neither
-    // pipe scheduling nor the host's buffer size determines the order.
     fn streamed_reply(
         provider: ProviderKind,
         before: &str,
         after: &str,
     ) -> Result<Verdict, String> {
-        struct Answer<'a>(&'a AtomicBool, &'a [u8]);
-        impl Read for Answer<'_> {
-            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-                self.0.store(true, Ordering::Release);
-                self.1.read(buf)
-            }
-        }
-        let submitted = AtomicBool::new(false);
-        let stdout = before
-            .as_bytes()
-            .chain(Answer(&submitted, after.as_bytes()));
         let (tx, lines) = mpsc::channel();
-        read_standby(stdout, &submitted, provider, tx);
+        let mut partial = Vec::new();
+        startup_chunk(provider, &mut partial, before.as_bytes())?;
+        read_standby(after.as_bytes(), partial, provider, tx);
         let read = if provider == ProviderKind::Claude {
             read_claude_stream_verdict
         } else {
@@ -2814,7 +2877,7 @@ mod tests {
                 queued.unwrap_err(),
                 "the reviewer answered before the question"
             );
-            for split in [reply.len(), reply.len() / 2, 1] {
+            for split in 1..=reply.len() {
                 let before = format!("{init}{}", &reply[..split]);
                 let after = format!("{}\n{actual}", &reply[split..]);
                 let result = streamed_reply(provider, &before, &after);
@@ -2828,6 +2891,27 @@ mod tests {
 
     // spec[verify approval-request.judge.unavailable]
     #[test]
+    fn standby_accepts_split_control_messages_before_a_current_reply() {
+        let init = "{\"type\":\"control_response\"}\n{\"event\":\"init\"}\n";
+        for (provider, reply) in [
+            (
+                ProviderKind::Claude,
+                r#"{"type":"result","structured_output":{"decision":"escalate","rationale":"current"}}"#,
+            ),
+            (
+                ProviderKind::Antigravity,
+                r#"{"event":"result","result":{"response":"{\"decision\":\"escalate\",\"rationale\":\"current\"}"}}"#,
+            ),
+        ] {
+            for split in 0..=init.len() {
+                let after = format!("{}{reply}", &init[split..]);
+                let answer = streamed_reply(provider, &init[..split], &after).unwrap();
+                assert!(matches!(answer, Verdict::Escalate { .. }));
+            }
+        }
+    }
+
+    #[test]
     fn standby_rejects_a_delta_before_the_question() {
         let before = r#"{"event":"step_update","step_update":{"step_type":"agent_response","state":"ACTIVE","text_delta":"{\"decision\":\"approve\","}}
 "#;
@@ -2839,35 +2923,115 @@ mod tests {
         );
     }
 
-    #[test]
-    fn closed_reviewer_stream_reports_failed_delivery() {
+    fn standby_fixture(script: &str) -> StandbyWorker {
         let mut process = ReviewProcess::spawn(
             Command::new("sh")
                 .env_clear()
-                .args(["-c", "exec 0<&-; printf x"])
+                .args(["-c", script])
                 .stdin(Stdio::piped())
-                .stdout(Stdio::piped()),
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped()),
         )
         .unwrap();
-        // The marker follows the close, so this exercises a broken pipe
-        // without relying on scheduling or the size of a system buffer.
+        // The marker on stderr orders the pipes without a sleep.
         process
             .child
-            .stdout
+            .stderr
             .take()
             .unwrap()
             .read_exact(&mut [0])
             .unwrap();
-        let mut worker = StandbyWorker {
+        StandbyWorker {
             choice: default_judges()[0].clone(),
             account_id: AccountId("fixture".into()),
             spawned_at: Instant::now(),
             stdin: process.child.stdin.take(),
             process,
-            lines: mpsc::channel().1,
-            submitted: Arc::new(AtomicBool::new(false)),
             _dir: PrivateTempDir::create().unwrap(),
+        }
+    }
+
+    #[test]
+    fn standby_rejects_output_already_waiting_in_the_pipe() {
+        let mut worker = standby_fixture(
+            r#"
+            printf '%s\n' '{"type":"control_response"}'
+            printf '%s\n' '{"type":"result","structured_output":{"decision":"approve","rationale":"early"}}'
+            printf x >&2
+            IFS= read -r line &&
+            printf '%s\n' '{"type":"result","structured_output":{"decision":"escalate","rationale":"current"}}'
+        "#,
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let result = worker
+            .send(&Value::String("question".into()), deadline, Review::ALWAYS)
+            .and_then(|lines| read_claude_stream_verdict(&lines, deadline, Review::ALWAYS));
+        assert_eq!(result.unwrap_err(), EARLY_REPLY);
+    }
+
+    #[test]
+    fn standby_rejects_a_queued_reply_even_while_its_input_is_blocked() {
+        let mut worker = standby_fixture(
+            r#"
+            printf '%s\n' '{"type":"result","result":"unexpected"}'
+            printf x >&2
+            kill -STOP "$$"
+        "#,
+        );
+        let checks = std::cell::Cell::new(0);
+        let active = || {
+            checks.set(checks.get() + 1);
+            checks.get() < 8
         };
+        let result = worker.send(
+            &Value::String("x".repeat(2 * 1024 * 1024)),
+            Instant::now() + Duration::from_secs(5),
+            Review(&active),
+        );
+        assert_eq!(result.unwrap_err(), EARLY_REPLY);
+    }
+
+    #[test]
+    fn standby_stops_waiting_for_a_blocked_writer_when_review_ends() {
+        let mut worker = standby_fixture("printf x >&2; kill -STOP $$");
+        let checks = std::cell::Cell::new(0);
+        let active = || {
+            checks.set(checks.get() + 1);
+            checks.get() < 3
+        };
+        let result = worker.send(
+            &Value::String("x".repeat(2 * 1024 * 1024)),
+            Instant::now() + Duration::from_secs(5),
+            Review(&active),
+        );
+        assert_eq!(result.unwrap_err(), "The request left review.");
+    }
+
+    #[test]
+    fn standby_drains_large_startup_and_input_together() {
+        let mut worker = standby_fixture(
+            r#"
+            printf x >&2
+            printf '%196608s\n' '{"type":"control_response"}'
+            cat >/dev/null &&
+            printf '%s\n' '{"type":"result","structured_output":{"decision":"escalate","rationale":"current"}}'
+        "#,
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let lines = worker
+            .send(
+                &Value::String("x".repeat(196_608)),
+                deadline,
+                Review::ALWAYS,
+            )
+            .unwrap();
+        let result = read_claude_stream_verdict(&lines, deadline, Review::ALWAYS).unwrap();
+        assert_eq!(result.rationale(), "current");
+    }
+
+    #[test]
+    fn closed_reviewer_stream_reports_failed_delivery() {
+        let mut worker = standby_fixture("exec 0<&-; printf x >&2; kill -STOP $$");
         let result = worker.send(
             &Value::String("question".into()),
             Instant::now() + Duration::from_secs(5),

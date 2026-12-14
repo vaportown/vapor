@@ -182,9 +182,9 @@ pub fn kill_group(group: u32) -> io::Result<()> {
     }
 }
 
-/// Waits up to `timeout` (at least a millisecond) for `pipe` to have output or to close.
-/// `Ok(false)` when the time passed first or a signal interrupted the wait: the caller
-/// checks its own deadline and asks again.
+/// Waits for output or pipe closure. A zero timeout checks readiness
+/// immediately and reports an interruption as an error. For positive
+/// waits, a timeout or interruption lets the caller check its deadline.
 pub fn wait_readable(pipe: &ChildStdout, timeout: Duration) -> io::Result<bool> {
     #[cfg(unix)]
     {
@@ -194,7 +194,11 @@ pub fn wait_readable(pipe: &ChildStdout, timeout: Duration) -> io::Result<bool> 
             events: libc::POLLIN,
             revents: 0,
         };
-        let wait_ms = timeout.as_millis().clamp(1, i32::MAX as u128) as i32;
+        let wait_ms = if timeout.is_zero() {
+            0
+        } else {
+            timeout.as_millis().clamp(1, i32::MAX as u128) as i32
+        };
         // SAFETY: poll borrows this one initialized descriptor for the call. POLLHUP also
         // wakes it, so the caller drains the end of the output.
         let ready = unsafe { libc::poll(&mut fd, 1, wait_ms) };
@@ -205,7 +209,7 @@ pub fn wait_readable(pipe: &ChildStdout, timeout: Duration) -> io::Result<bool> 
             return Ok(false);
         }
         let error = io::Error::last_os_error();
-        if error.kind() == io::ErrorKind::Interrupted {
+        if !timeout.is_zero() && error.kind() == io::ErrorKind::Interrupted {
             Ok(false)
         } else {
             Err(error)
@@ -747,6 +751,30 @@ fn watch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn zero_wait_distinguishes_buffered_output_an_empty_pipe_and_eof() {
+        use std::io::Read as _;
+        use std::process::Stdio;
+
+        let mut child = Command::new("sh")
+            .env_clear()
+            .args(["-c", "printf a; printf b >&2; cat >/dev/null"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut output = child.stdout.take().unwrap();
+        child.stderr.take().unwrap().read_exact(&mut [0]).unwrap();
+        assert!(wait_readable(&output, Duration::ZERO).unwrap());
+        output.read_exact(&mut [0]).unwrap();
+        assert!(!wait_readable(&output, Duration::ZERO).unwrap());
+        assert!(child.wait().unwrap().success());
+        assert!(wait_readable(&output, Duration::ZERO).unwrap());
+        assert_eq!(output.read(&mut [0]).unwrap(), 0);
+    }
 
     #[test]
     fn program_version_requires_an_executable_file() {
