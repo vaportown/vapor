@@ -132,7 +132,7 @@ Use `vapor field memory search --stdin` with a JSON object containing `project` 
 
 Only the person can enroll a project in retrieval feedback or export its results. Feedback starts off. On an enrolled project, include a new 32-digit lowercase hexadecimal `lookup_id` with each search. Reuse it for retries and pages. After using the results in that pass, `vapor field feedback offer --stdin` takes the project and may return an invitation. Use `vapor field feedback grade --stdin` to answer or skip. Never start another turn to collect a grade.
 
-In the person’s local `vapor tui`, press 6 for Apps. Press `n` to name a new app or `o` to review a file. Each new app starts empty. Press `s` in an app to review the design before saving a copy for someone else. Items stay on the device. Sessions and Mission passes have no access to this library through Vapor.
+In the person’s local `vapor tui`, press 6 for Apps. Press `n` to name a new app or `o` to review a file. Each new app starts empty. Press `s` in an app to review the design before saving a copy for someone else. Sharing the design leaves items on the device. From the Apps list, the person can press `s` for Spaces and review a post before sharing a copy with the group. Sessions and Mission passes have no access to this library through Vapor.
 
 Use `vapor field app inspect FILE` to verify a signed app and preview it with sample records. Compare its publisher key with one you trust. The local person can run `vapor field memory search --stdin --app FILE --digest SHA256` with the digest from the review. The app formats that page of results on the local client. The search request supplies the project and exact revisions. A session or Mission pass can use the standard search formats.
 

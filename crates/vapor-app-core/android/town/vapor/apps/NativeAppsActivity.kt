@@ -44,11 +44,13 @@ internal fun appFilename(name: String, version: Long, proposal: Boolean): String
     return "$stem-v$version.$kind.json"
 }
 
-/** Embed as a non-exported activity. No login, network, or device storage permission. */
+/** Embed as a non-exported activity. Private apps work offline. Only Shared spaces signs in. */
 class NativeAppsActivity : Activity() {
     private val worker = Executors.newSingleThreadExecutor()
     private val library by lazy { AppLibrary(noBackupFilesDir) }
-    private var snapshot = JSONObject()
+    private val spaces by lazy { SharedSpaces(this, spacesApi(applicationContext)) }
+    internal var snapshot = JSONObject()
+        private set
     private lateinit var page: LinearLayout
     private lateinit var retry: Button
     private var busy = false
@@ -73,7 +75,18 @@ class NativeAppsActivity : Activity() {
         outgoing?.let { state.putString("outgoing", it) }
     }
 
+    override fun onResume() {
+        super.onResume()
+        spaces.resume()
+    }
+
+    override fun onPause() {
+        spaces.pause()
+        super.onPause()
+    }
+
     override fun onDestroy() {
+        spaces.close()
         worker.shutdown()
         super.onDestroy()
     }
@@ -85,7 +98,7 @@ class NativeAppsActivity : Activity() {
         if (!busy) back?.invoke() ?: finish()
     }
 
-    private fun notifyUser(message: String) =
+    internal fun notifyUser(message: String) =
         Toast.makeText(this, message, Toast.LENGTH_LONG).show()
 
     private fun <T> perform(work: () -> T, then: (T) -> Unit) {
@@ -113,7 +126,7 @@ class NativeAppsActivity : Activity() {
         }
     }
 
-    private fun update(input: JSONObject, then: () -> Unit = ::showFocus) {
+    internal fun update(input: JSONObject, then: () -> Unit = ::showFocus) {
         val revision = if (input.getString("action") == "list") null else snapshot.getLong("revision")
         perform({ library.request(revision, input) }) {
             snapshot = it
@@ -126,7 +139,7 @@ class NativeAppsActivity : Activity() {
         update(command("list"), ::home)
     }
 
-    private fun home() {
+    internal fun home() {
         screen("Apps", null)
         text("Saved on this device.")
         val actions = actionPair()
@@ -139,6 +152,7 @@ class NativeAppsActivity : Activity() {
             name.requestFocus()
         }
         button("Open app", parent = actions) { chooseFile() }
+        button("Shared spaces") { spaces.open() }
         snapshot.rows("apps").forEach { app ->
             entry(app.getJSONObject("view").getString("name")) { showApp(app) }
         }
@@ -406,7 +420,8 @@ class NativeAppsActivity : Activity() {
         }
     }
 
-    private fun screen(title: String, previous: (() -> Unit)?) {
+    internal fun screen(title: String, previous: (() -> Unit)?) {
+        spaces.screenChanged()
         back = previous
         page = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -446,7 +461,7 @@ class NativeAppsActivity : Activity() {
 
     private fun dp(value: Int) = (value * resources.displayMetrics.density).roundToInt()
 
-    private fun text(content: String, bold: Boolean = false, code: Boolean = false) {
+    internal fun text(content: String, bold: Boolean = false, code: Boolean = false) {
         page.addView(TextView(this).apply {
             text = content
             textSize = if (code) 14f else 16f
@@ -463,7 +478,7 @@ class NativeAppsActivity : Activity() {
     }
 
     // Keep both short actions together when each one fits at the current text size.
-    private fun actionPair(): LinearLayout {
+    internal fun actionPair(): LinearLayout {
         val config = resources.configuration
         if (config.screenWidthDp < 320 * config.fontScale) return page
         return LinearLayout(this).apply {
@@ -472,9 +487,9 @@ class NativeAppsActivity : Activity() {
         }
     }
 
-    private enum class Style { Primary, Secondary, Back, Delete, Row, Card }
+    internal enum class Style { Primary, Secondary, Back, Delete, Row, Card }
 
-    private fun entry(label: CharSequence, card: Boolean = false, action: () -> Unit) {
+    internal fun entry(label: CharSequence, card: Boolean = false, action: () -> Unit) {
         button(label, if (card) Style.Card else Style.Row, action = action).apply {
             setCompoundDrawablesRelativeWithIntrinsicBounds(0, 0, R.drawable.next, 0)
             compoundDrawablePadding = dp(14)
@@ -483,7 +498,7 @@ class NativeAppsActivity : Activity() {
             ViewGroup.LayoutParams.MATCH_PARENT, dp(1))
     }
 
-    private fun button(
+    internal fun button(
         label: CharSequence,
         style: Style = Style.Secondary,
         parent: LinearLayout = page,
@@ -543,7 +558,7 @@ class NativeAppsActivity : Activity() {
             page.addView(this)
         }
 
-    private fun input(label: String, value: String = "", multiline: Boolean = false) =
+    internal fun input(label: String, value: String = "", multiline: Boolean = false) =
         EditText(this).apply {
             hint = label
             contentDescription = label

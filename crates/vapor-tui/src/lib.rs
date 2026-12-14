@@ -14,6 +14,7 @@ mod forum_thread;
 pub mod graphics;
 mod keep_awake;
 mod local_apps;
+pub use local_apps::spaces::{SpaceRequest, SpaceTransport};
 mod pointer;
 mod session_detail;
 pub mod sessions_view;
@@ -45,6 +46,7 @@ pub use graphics::GraphicsMode;
 pub struct TuiConfig {
     /// Only a person using a local terminal can open the device's Apps library.
     pub local_apps: Option<std::path::PathBuf>,
+    pub space_transport: Option<SpaceTransport>,
     pub tick_rate: Duration,
     pub rex_summary: String,
     pub daemon_label: String,
@@ -57,6 +59,7 @@ impl Default for TuiConfig {
     fn default() -> Self {
         Self {
             local_apps: None,
+            space_transport: None,
             initial_snapshot: PoolSnapshot::default(),
             override_graphics: None,
             rex_summary: "rex: local".to_string(),
@@ -253,6 +256,9 @@ where
         config.daemon_label,
     );
     state.apps_directory = config.local_apps;
+    if state.apps_directory.is_some() {
+        state.apps_worker.transport = config.space_transport;
+    }
     let keep_awake = keep_awake::Controller::start();
     state.keep_awake = vapor_os::keep_awake::TERMINAL_CONTROL.then_some(if keep_awake.is_some() {
         keep_awake::Status::Applying

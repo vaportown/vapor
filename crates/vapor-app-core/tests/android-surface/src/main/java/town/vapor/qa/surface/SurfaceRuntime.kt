@@ -27,7 +27,7 @@ class SurfaceRuntime : Instrumentation() {
             verifyReplica()
             verifyApps()
             finish(Activity.RESULT_OK, Bundle().apply {
-                putString("vapor_checks", "session,typed-error,unpaired-forum,sqlite-reopen,apps")
+                putString("vapor_checks", "session,typed-error,unpaired-forum,sqlite-reopen,apps,spaces")
             })
         } catch (failure: Throwable) {
             finish(Activity.RESULT_CANCELED, Bundle().apply {
