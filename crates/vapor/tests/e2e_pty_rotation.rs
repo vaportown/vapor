@@ -4536,6 +4536,100 @@ mod unix_e2e {
         );
     }
 
+    fn real_pty_antigravity_mission_pass_records_presence_source_and_exits_after_second_ctrl_d() {
+        const TEST: &str = "unix_e2e::real_pty_antigravity_mission_pass_records_presence_source_and_exits_after_second_ctrl_d";
+        if std::env::var_os("VAPOR_TEST_AGY_MISSION_CHILD").is_none() {
+            let home = unique_temp_dir("agy-mission-exit");
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--include-ignored", "--exact", TEST])
+                .env("VAPOR_TEST_AGY_MISSION_CHILD", "1")
+                .env("HOME", &*home)
+                .env("PATH", format!("{}:/usr/bin:/bin", home.display()))
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{} {}",
+                String::from_utf8_lossy(&result.stdout),
+                String::from_utf8_lossy(&result.stderr)
+            );
+            return;
+        }
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+        let profile = home.join(".gemini/antigravity-cli");
+        let conv_id = "fa6dff9c-569e-4995-8e06-8cd019952744";
+        let presence = profile.join("presence");
+        let logs = profile
+            .join("brain")
+            .join(conv_id)
+            .join(".system_generated/logs");
+        fs::create_dir_all(&presence).unwrap();
+        fs::create_dir_all(&logs).unwrap();
+        let lock_file = presence.join(format!("{conv_id}.lock"));
+        let transcript_file = logs.join("transcript.jsonl");
+        fs::write(&transcript_file, b"{}\n").unwrap();
+
+        let agy_bin = home.join("agy");
+        let rule = "────────────────────────────────────────────────────────────";
+        write_executable_script(
+            &agy_bin,
+            &format!(
+                r#"#!/bin/sh
+if [ "$1" = "models" ]; then
+    printf 'gemini-4-neon-xhigh\tNeon\n'
+    exit 0
+fi
+stty raw -echo 2>/dev/null || true
+exec 3>>"{lock}"
+printf '\033[2J\033[H{rule}\r\n> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\r\n{rule}\r\n? for shortcuts                       auto · Gemini 4 Neon · xhigh\r\n'
+first=$(dd bs=1 count=1 2>/dev/null | od -An -tx1 | tr -d ' \n')
+if [ "$first" != "04" ]; then
+    exit 11
+fi
+printf '\033[2J\033[H{rule}\r\n> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\r\n{rule}\r\npress ctrl+d again to exit            auto · Gemini 4 Neon · xhigh\r\n'
+second=$(dd bs=1 count=1 2>/dev/null | od -An -tx1 | tr -d ' \n')
+if [ "$second" != "04" ]; then
+    exit 12
+fi
+exit 0
+"#,
+                lock = lock_file.display(),
+                rule = rule,
+            ),
+        );
+
+        let store = LocalPoolStore::in_memory();
+        let installation = vapor_providers::host_identity::load_or_create_host_id(&home).unwrap();
+        let mut account = make_claude_account("antigravity:local", "Antigravity", &profile);
+        account.provider = ProviderKind::Antigravity;
+        account.host_id = Some(installation);
+        account.pinned_host = Some(vapor_proto::HostId("local".into()));
+        store.upsert_account(account).unwrap();
+
+        let run = "mission-333b61576ded2ffc11788523abd2c94c";
+        vapor_providers::mission_receipts::prepare(&home, run).unwrap();
+        vapor_providers::mission_receipts::mark_checkpoint(&home, run).unwrap();
+
+        let mut config = RunnerConfig::new(ProviderKind::Antigravity, home.to_str().unwrap());
+        config.mission_class = Some(vapor_core::WorkClass::Taste);
+        config.mission_run_id = Some(run.into());
+        config.admission_timeout = Duration::from_secs(5);
+
+        let outcome = PtySessionRunner::new(config, store)
+            .run_with_writer(SharedBuf::default(), None)
+            .unwrap();
+        assert_eq!(outcome.exit_code, 0);
+        let sources = vapor_providers::mission_receipts::sources(&home, run)
+            .unwrap()
+            .expect("presence lock names the Antigravity transcript");
+        let [(_, source)] = sources.as_slice() else {
+            panic!("one segment expected: {sources:?}");
+        };
+        assert_eq!(source.harness, "antigravity");
+        assert_eq!(source.id, conv_id);
+        assert_eq!(source.path, transcript_file.canonicalize().unwrap());
+    }
+
     /// Every test in the timed run. The harness at the top refuses to run while a
     /// `real_pty_` function here is missing from this list and from `LONG_RUN`. It starts the tests in this
     /// order, so the list runs from slowest to fastest: a long test started last would
@@ -4605,5 +4699,6 @@ mod unix_e2e {
         real_pty_rotation_sends_no_more_keys_into_a_different_draft,
         real_pty_rotation_keeps_an_unknown_response_unconfirmed,
         real_pty_rotation_resumes_a_reopened_session_on_the_next_harness,
+        real_pty_antigravity_mission_pass_records_presence_source_and_exits_after_second_ctrl_d,
     ];
 }

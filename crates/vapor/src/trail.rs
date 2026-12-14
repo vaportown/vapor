@@ -312,12 +312,18 @@ impl NativeSource {
             ProviderKind::Claude => self
                 .profile
                 .join("projects")
-                .join(vapor_providers::claude::slug_for_cwd(&self.cwd)),
-            ProviderKind::Codex => self.profile.join("sessions"),
-            ProviderKind::Antigravity => self.profile.join("brain"),
-        }
-        .canonicalize()
-        .ok()?;
+                .join(vapor_providers::claude::slug_for_cwd(&self.cwd))
+                .canonicalize()
+                .ok()?,
+            ProviderKind::Codex => self.profile.join("sessions").canonicalize().ok()?,
+            ProviderKind::Antigravity => self.profile.canonicalize().ok()?,
+        };
+        let agy_brain = (self.kind == ProviderKind::Antigravity)
+            .then(|| root.join("brain"))
+            .filter(|p| p.symlink_metadata().is_ok_and(|m| m.file_type().is_dir()));
+        let agy_presence = (self.kind == ProviderKind::Antigravity)
+            .then(|| root.join("presence"))
+            .filter(|p| p.symlink_metadata().is_ok_and(|m| m.file_type().is_dir()));
 
         let mut matches = std::collections::BTreeSet::new();
         #[cfg(test)]
@@ -325,7 +331,31 @@ impl NativeSource {
         #[cfg(not(test))]
         use vapor_os::process::writable_files;
         for path in writable_files(self.pid)? {
-            if path.extension().and_then(|ext| ext.to_str()) != Some("jsonl")
+            if self.kind == ProviderKind::Antigravity
+                && let Some(presence_root) = &agy_presence
+            {
+                let in_presence = path.parent().is_some_and(|parent| {
+                    parent == presence_root.as_path()
+                        || parent.canonicalize().ok().as_deref() == Some(presence_root.as_path())
+                });
+                if in_presence {
+                    if !std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_file()) {
+                        return None;
+                    }
+                    if path.extension().and_then(|ext| ext.to_str()) != Some("lock") {
+                        return None;
+                    }
+                    let id = path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .filter(|s| uuid(s))?;
+                    let transcript = unredirected_antigravity_transcript(&root, id)?;
+                    matches.insert((id.to_owned(), transcript));
+                    continue;
+                }
+            }
+            let ext = path.extension().and_then(|ext| ext.to_str());
+            if ext != Some("jsonl")
                 || !std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_file())
             {
                 continue;
@@ -333,7 +363,14 @@ impl NativeSource {
             let Ok(path) = path.canonicalize() else {
                 continue;
             };
-            if !path.starts_with(&root) {
+            let check_root = match self.kind {
+                ProviderKind::Antigravity => match &agy_brain {
+                    Some(brain) => brain,
+                    None => continue,
+                },
+                ProviderKind::Claude | ProviderKind::Codex => &root,
+            };
+            if !path.starts_with(check_root) {
                 continue;
             }
             let Some(stem) = path.file_stem().and_then(|p| p.to_str()) else {
@@ -343,9 +380,9 @@ impl NativeSource {
                 ProviderKind::Codex if stem.starts_with("rollout-") => {
                     stem.get(stem.len().saturating_sub(36)..)
                 }
-                ProviderKind::Claude if path.parent() == Some(root.as_path()) => Some(stem),
+                ProviderKind::Claude if path.parent() == Some(check_root.as_path()) => Some(stem),
                 ProviderKind::Antigravity if stem == "transcript" => {
-                    let rel = path.strip_prefix(&root).ok()?;
+                    let rel = path.strip_prefix(check_root).ok()?;
                     let mut parts = rel.iter();
                     let id = parts.next().and_then(|s| s.to_str());
                     if parts.eq([".system_generated", "logs", "transcript.jsonl"]
@@ -359,17 +396,39 @@ impl NativeSource {
                 }
                 _ => None,
             };
-            if let Some(id) = id.filter(|s| uuid(s)) {
-                if self.kind == ProviderKind::Codex
-                    && !codex_subscription_rollout(&path, id, &self.cwd)
-                {
-                    continue;
-                }
-                matches.insert((id.to_owned(), path));
+            if let Some(id) = id.filter(|s| uuid(s)).map(str::to_owned) {
+                let resolved = if self.kind == ProviderKind::Antigravity {
+                    unredirected_antigravity_transcript(&root, &id)?
+                } else {
+                    if self.kind == ProviderKind::Codex
+                        && !codex_subscription_rollout(&path, &id, &self.cwd)
+                    {
+                        continue;
+                    }
+                    path
+                };
+                matches.insert((id, resolved));
             }
         }
         (matches.len() == 1).then(|| matches.pop_first()).flatten()
     }
+}
+
+fn unredirected_antigravity_transcript(
+    canonical_profile: &std::path::Path,
+    id: &str,
+) -> Option<std::path::PathBuf> {
+    let mut path = canonical_profile.to_path_buf();
+    for component in ["brain", id, ".system_generated", "logs", "transcript.jsonl"] {
+        path.push(component);
+        match path.symlink_metadata() {
+            Ok(metadata) if metadata.is_symlink() => return None,
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return None,
+        }
+    }
+    Some(path)
 }
 
 fn codex_subscription_rollout(path: &std::path::Path, id: &str, cwd: &str) -> bool {
@@ -947,16 +1006,16 @@ mod tests {
 
     // Keep the rollout and metadata checks. Replace only the OS answer for
     // this PID on the test thread, restoring it even when an assertion fails.
-    type WriterReply = (u32, Option<std::path::PathBuf>);
+    type WriterReply = (u32, Option<Vec<std::path::PathBuf>>);
     thread_local! {
         static WRITER: std::cell::RefCell<Option<WriterReply>> = const { std::cell::RefCell::new(None) };
     }
 
     pub(super) fn writable_files(pid: u32) -> Option<Vec<std::path::PathBuf>> {
-        if let Some((owner, path)) = WRITER.with_borrow(Clone::clone)
+        if let Some((owner, paths)) = WRITER.with_borrow(Clone::clone)
             && pid == owner
         {
-            return path.map(|p| vec![p]);
+            return paths;
         }
         vapor_os::process::writable_files(pid)
     }
@@ -970,7 +1029,11 @@ mod tests {
     }
 
     fn writer_for(pid: u32, path: Option<std::path::PathBuf>) -> RestoreWriter {
-        RestoreWriter(WRITER.replace(Some((pid, path))))
+        writers_for(pid, path.map(|p| vec![p]))
+    }
+
+    fn writers_for(pid: u32, paths: Option<Vec<std::path::PathBuf>>) -> RestoreWriter {
+        RestoreWriter(WRITER.replace(Some((pid, paths))))
     }
 
     // spec[verify health.measurement.content]
@@ -1134,6 +1197,119 @@ mod tests {
             source.receipt_source(),
             Some((id, path.canonicalize().unwrap()))
         );
+        client
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(b"close\n")
+            .unwrap();
+        client
+            .stdout
+            .as_mut()
+            .unwrap()
+            .read_exact(&mut [0])
+            .unwrap();
+        assert!(source.receipt_source().is_none());
+        assert!(client.wait().unwrap().success());
+        std::fs::remove_dir_all(profile).unwrap();
+    }
+
+    #[test]
+    fn uniquely_open_presence_lock_identifies_the_wrapped_antigravity_session() {
+        use std::io::{Read, Write};
+        let id = vapor_providers::trail::new_claude_id(&[]).unwrap();
+        let profile = std::env::temp_dir().join(format!("vapor-trail-agy-presence-{id}"));
+        let presence = profile.join("presence");
+        let logs = profile
+            .join("brain")
+            .join(&id)
+            .join(".system_generated/logs");
+        std::fs::create_dir_all(&presence).unwrap();
+        std::fs::create_dir_all(&logs).unwrap();
+        let lock_path = presence.join(format!("{id}.lock"));
+        let transcript_path = logs.join("transcript.jsonl");
+        std::fs::write(&transcript_path, b"{}\n").unwrap();
+        let mut client = open_rollout(&lock_path);
+        let source = NativeSource {
+            harness: "antigravity:local".into(),
+            mission_run_id: None,
+            kind: ProviderKind::Antigravity,
+            bin: "agy".into(),
+            cwd: "/".into(),
+            explicit_id: None,
+            pid: client.id(),
+            profile_key: vapor_providers::trail::profile_key(&profile).unwrap(),
+            profile: profile.clone(),
+        };
+        assert_eq!(
+            source.receipt_source(),
+            Some((id.clone(), transcript_path.canonicalize().unwrap()))
+        );
+        // Reject a symlinked transcript target under brain/, even when the target is another
+        // open brain/<id_2>/.../transcript.jsonl descriptor.
+        let id_2 = vapor_providers::trail::new_claude_id(&[]).unwrap();
+        assert_ne!(id, id_2);
+        let logs_2 = profile
+            .join("brain")
+            .join(&id_2)
+            .join(".system_generated/logs");
+        std::fs::create_dir_all(&logs_2).unwrap();
+        let transcript_2 = logs_2.join("transcript.jsonl");
+        std::fs::write(&transcript_2, b"{}\n").unwrap();
+        std::fs::remove_file(&transcript_path).unwrap();
+        vapor_os::update::symlink(&transcript_2, &transcript_path).unwrap();
+        assert!(source.receipt_source().is_none());
+        {
+            let _both = writers_for(
+                source.pid,
+                Some(vec![lock_path.clone(), transcript_2.clone()]),
+            );
+            assert!(source.receipt_source().is_none());
+        }
+        // Reject two open presence locks, including when one has a symlinked transcript or non-UUID stem.
+        let lock_2 = presence.join(format!("{id_2}.lock"));
+        std::fs::write(&lock_2, b"").unwrap();
+        {
+            let _two_locks = writers_for(source.pid, Some(vec![lock_path.clone(), lock_2.clone()]));
+            assert!(source.receipt_source().is_none());
+        }
+        std::fs::remove_file(&transcript_path).unwrap();
+        std::fs::write(&transcript_path, b"{}\n").unwrap();
+        {
+            let _two_valid_locks =
+                writers_for(source.pid, Some(vec![lock_path.clone(), lock_2.clone()]));
+            assert!(source.receipt_source().is_none());
+        }
+        let bad_lock = presence.join("not-a-uuid.lock");
+        std::fs::write(&bad_lock, b"").unwrap();
+        {
+            let _bad_plus_good = writers_for(source.pid, Some(vec![lock_path.clone(), bad_lock]));
+            assert!(source.receipt_source().is_none());
+        }
+        // Reject a symlinked presence/ directory.
+        let alt_presence = profile.join("alt_presence");
+        std::fs::create_dir_all(&alt_presence).unwrap();
+        let alt_lock = alt_presence.join(format!("{id}.lock"));
+        std::fs::write(&alt_lock, b"").unwrap();
+        let moved_presence = profile.join("presence.real");
+        std::fs::rename(&presence, &moved_presence).unwrap();
+        vapor_os::update::symlink(&alt_presence, &presence).unwrap();
+        {
+            let _via_symlink_dir =
+                writers_for(source.pid, Some(vec![presence.join(format!("{id}.lock"))]));
+            assert!(source.receipt_source().is_none());
+        }
+        std::fs::remove_file(&presence).unwrap();
+        std::fs::rename(&moved_presence, &presence).unwrap();
+        std::fs::remove_file(&transcript_path).unwrap();
+        // Before the first turn materializes transcript.jsonl, the unredirected path is still named.
+        let expected_unmaterialized = profile
+            .canonicalize()
+            .unwrap()
+            .join("brain")
+            .join(&id)
+            .join(".system_generated/logs/transcript.jsonl");
+        assert_eq!(source.receipt_source(), Some((id, expected_unmaterialized)));
         client
             .stdin
             .as_mut()
