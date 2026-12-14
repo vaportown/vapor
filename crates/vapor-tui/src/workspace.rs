@@ -1157,10 +1157,9 @@ fn missions(frame: &mut Frame, area: Rect, state: &TuiState) {
     if state.missions.is_empty() {
         frame.render_widget(
             Paragraph::new(clean(
-                state
-                    .mission_notice
-                    .as_deref()
-                    .unwrap_or("No Missions on this host. Press n to create one."),
+                state.mission_notice.as_deref().unwrap_or(
+                    "No Missions on this host. Press n to start a setup interview with an agent.",
+                ),
                 false,
             ))
             .wrap(Wrap { trim: true })

@@ -1601,6 +1601,7 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                 ..TuiConfig::default()
             };
 
+            let manual_missions = mission_panel::can_create(&client, personal);
             let handle = tokio::runtime::Handle::current();
             tokio::task::spawn_blocking(move || {
                 let status = std::cell::Cell::new(if feed.is_some() {
@@ -1623,6 +1624,8 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                             | TuiAction::NextMissions
                             | TuiAction::PreviousMissions
                             | TuiAction::SetupMission
+                            | TuiAction::PrepareMission
+                            | TuiAction::CreateMission
                             | TuiAction::MissionControl { .. }),
                         ) => {
                             mission_panel
@@ -1773,6 +1776,9 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                     },
                     |state| {
                         if status.get() != FeedStatus::Denied {
+                            if manual_missions {
+                                state.enable_manual_missions();
+                            }
                             mission_panel.borrow_mut().collect(state, &client, &handle);
                         }
                         if status.get() == FeedStatus::Active

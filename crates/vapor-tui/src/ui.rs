@@ -116,6 +116,11 @@ pub(crate) fn workspace_areas(state: &TuiState, area: Rect) -> [Rect; 3] {
 pub fn draw_frame(frame: &mut Frame, state: &TuiState) {
     state.canvas.borrow_mut().clear_placement();
     state.frame.borrow_mut().clear();
+    state.returning_to_prompt.set(false);
+    if let Some(review) = state.mission_review.as_deref().filter(|r| r.open) {
+        review.draw(frame, state);
+        return;
+    }
     if let Some(reader) = &state.chapters {
         reader.draw(frame, state);
         return;
@@ -155,7 +160,11 @@ pub fn draw_frame(frame: &mut Frame, state: &TuiState) {
 /// Emits a positioned Kitty Graphics Protocol overlay (an anti-aliased `tiny-skia` pooled
 /// capacity gauge in the header) when `state.graphics_mode == GraphicsMode::KittyGraphics`.
 pub fn render_kitty_overlay(state: &TuiState, area: Rect) -> Option<String> {
-    if state.workflows.is_some() || state.apps.is_some() || state.chapters.is_some() {
+    if state.reviewing_mission()
+        || state.workflows.is_some()
+        || state.apps.is_some()
+        || state.chapters.is_some()
+    {
         return None;
     }
     if state.graphics_mode != GraphicsMode::KittyGraphics || area.width < 48 || area.height < 6 {
@@ -582,6 +591,8 @@ fn draw_sessions_table(frame: &mut Frame, area: Rect, state: &TuiState) {
     frame.render_stateful_widget(table, area, &mut table_state);
 }
 
+const MANUAL_MISSION: &str = "Ctrl+N Mission";
+
 fn draw_footer(frame: &mut Frame, area: Rect, state: &TuiState, can_reset: bool) {
     let tab_height = tab_rows(state, frame.area());
     let area = if area.height == 2 + tab_height
@@ -628,6 +639,16 @@ fn draw_footer(frame: &mut Frame, area: Rect, state: &TuiState, can_reset: bool)
                     &["F2 dictate", "Esc close", "Ctrl+G edit"]
                 }
                 _ if state.draft.trim().is_empty() => &["Esc close", "Ctrl+G edit"],
+                _ if state.manual_missions && state.voice.host.is_err() => {
+                    &["Enter send", MANUAL_MISSION, "Esc close", "Ctrl+G edit"]
+                }
+                _ if state.manual_missions => &[
+                    "Enter send",
+                    MANUAL_MISSION,
+                    "Esc close",
+                    "F2 dictate",
+                    "Ctrl+G edit",
+                ],
                 _ if state.voice.host.is_err() => &["Enter send", "Esc close", "Ctrl+G edit"],
                 _ => &["Enter send", "Esc close", "F2 dictate", "Ctrl+G edit"],
             },
@@ -639,7 +660,28 @@ fn draw_footer(frame: &mut Frame, area: Rect, state: &TuiState, can_reset: bool)
                 rows[0],
             );
         }
-        frame.render_widget(shortcuts(rows[1].width, controls), rows[1]);
+        if controls.contains(&MANUAL_MISSION) {
+            let slots = if state.status_message.is_some() {
+                rows[1]
+            } else {
+                area
+            };
+            let help =
+                shortcut_rows_with_targets(slots.width, slots.height, controls, |i, mut rect| {
+                    if controls[i] == MANUAL_MISSION {
+                        rect.y += slots.y;
+                        state.record(
+                            rect,
+                            crate::pointer::WidgetId::MissionKey(crossterm::event::KeyCode::Char(
+                                'n',
+                            )),
+                        );
+                    }
+                });
+            frame.render_widget(Paragraph::new(help), slots);
+        } else {
+            frame.render_widget(shortcuts(rows[1].width, controls), rows[1]);
+        }
         return;
     }
 
@@ -799,7 +841,7 @@ fn workspace_actions(state: &TuiState, can_reset: bool, width: u16) -> Vec<&'sta
                 if state.mission_has_next {
                     keys.push("] next");
                 }
-                keys.push("n new");
+                keys.push("n setup interview");
             }
             keys.push("r refresh");
         }
