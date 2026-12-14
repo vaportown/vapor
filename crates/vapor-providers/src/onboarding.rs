@@ -202,13 +202,20 @@ pub fn managed_readiness_owned(state: &AccountReadiness) -> bool {
         || matches!(state,AccountReadiness::Limited{reason,..} if reason.starts_with("Managed profile: "))
 }
 
+/// A restriction on new launches applies to every verified alias of this seat.
+pub fn managed_blocks_alias(state: &AccountReadiness) -> bool {
+    matches!(
+        state,
+        AccountReadiness::Limited { reason, .. }
+            if matches!(reason.strip_prefix("Managed profile: "),
+                Some("quota_limited" | "reserve_held" | "busy" | "other_machine"))
+    )
+}
+
 /// Managed-seat failure reasons that only affect the manager's local folder or custody
 /// state (not the underlying provider account or a machine/reserve policy).
 pub fn managed_folder_blocked_reason(reason: &str) -> bool {
-    matches!(
-        reason,
-        "needs_reconciliation" | "qualification_expired" | "unavailable"
-    )
+    matches!(reason, "needs_reconciliation" | "qualification_expired")
 }
 
 pub fn managed_folder_blocked_readiness(state: &AccountReadiness) -> bool {
@@ -406,10 +413,8 @@ impl LocalAccountInventory {
             .map(|c| c.login.clone())
             .collect();
         let mut available_unkeyed = std::collections::BTreeSet::new();
-        // Prefer the login already used by leases or an operator hold. Only when a
-        // managed seat is blocked by a local folder/custody fault (not a provider-wide
-        // quota, reserve, machine, or transient busy state) may a previously duplicate
-        // native alias take over.
+        // Apply holds and managed restrictions to the verified login before preferring
+        // a live session or a previous choice. A folder fault can release a native alias.
         self.candidates.sort_by_key(|c| {
             let prior = existing(ledger, &c.record).and_then(|id| ledger.get_account(&id));
             let folder_blocked = c.source == ImportSource::Managed
@@ -417,10 +422,10 @@ impl LocalAccountInventory {
                     .as_deref()
                     .is_some_and(managed_folder_blocked_reason);
             (
+                !(c.source == ImportSource::Managed && managed_blocks_alias(&c.record.readiness)),
+                prior.is_none_or(|p| !vapor_core::ranking::operator_hold(&p.readiness)),
                 prior.is_none(),
-                prior.is_none_or(|p| {
-                    p.active_sessions == 0 && !vapor_core::ranking::operator_hold(&p.readiness)
-                }),
+                prior.is_none_or(|p| p.active_sessions == 0),
                 folder_blocked,
                 prior.is_some_and(|p| duplicate_readiness(&p.readiness)),
                 prior.is_none_or(|p| p.readiness != AccountReadiness::Ready),
@@ -570,19 +575,24 @@ impl LocalAccountInventory {
                 .filter(|other| **other != id);
             let (status, reason) = if let Some(other) = alias {
                 skipped.push(record.id.clone());
+                // Keep an alias's known restriction so another observation of the
+                // same block does not trigger another inventory scan.
+                let next =
+                    if source == ImportSource::Managed && managed_blocks_alias(&record.readiness) {
+                        record.readiness
+                    } else {
+                        AccountReadiness::Limited {
+                            reason: DUPLICATE_SEAT.to_owned(),
+                            resets_at_secs: None,
+                        }
+                    };
                 if known.is_some()
                     && let Some(prior) = ledger.get_account(&id)
                     && let readiness = provider_readiness(prior)
                     && *readiness != AccountReadiness::SignedOut
                     && !vapor_core::ranking::operator_hold(&readiness)
-                    && !duplicate_readiness(&readiness)
-                    && let Some(updated) = ledger.observe_account_readiness(
-                        &id,
-                        AccountReadiness::Limited {
-                            reason: DUPLICATE_SEAT.to_owned(),
-                            resets_at_secs: None,
-                        },
-                    )
+                    && *readiness != next
+                    && let Some(updated) = ledger.observe_account_readiness(&id, next)
                 {
                     changed.push(updated);
                 }

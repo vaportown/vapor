@@ -30,7 +30,7 @@ export const loadConfig=async path=>JSON.parse(readFileSync(path));
 const flag=name=>existsSync(join(base,name));
 export const codexProfileHomes=(_c,id)=>({work:{home:join(base,'codex-profiles',(id==='one'?'1':'2').repeat(64),'home')}});
 export const accountAllowedHere=(c,_f,id)=>id==='one'||c.bothHere===true;
-export const localCodexCapacity=async c=>({accounts:c.localCodex.profiles.map(p=>({id:p.id,usable:true})),holdBack:c.reserveLastAccount===true&&flag('anotherSpent')});
+export const localCodexCapacity=async c=>({accounts:c.localCodex.profiles.map(p=>({id:p.id,usable:true,quotaLimited:flag('quota'),state:flag('cooldown')?'cooldown':'idle'})),holdBack:c.reserveLastAccount===true&&flag('anotherSpent')});
 export const inspectCodexProfileQualification=async({id})=>{
  if(id==='one' && flag('settings-changed')) {
    if(flag('withdraw-before-repair')) {
@@ -41,7 +41,7 @@ export const inspectCodexProfileQualification=async({id})=>{
    }
    throw Object.assign(new Error('Work settings changed'),{reason:'profile_provider_unqualified'});
  }
- return {qualified:!flag('expired'),custody:flag('fenced')||flag('abandoned-passive')?'needs_reconciliation':'available',accountKey:'3'.repeat(64)};
+ return {busy:flag('seat-busy'),qualified:!flag('expired'),custody:flag('fenced')||flag('abandoned-passive')?'needs_reconciliation':'available',accountKey:'3'.repeat(64)};
 };
 export const restoreCodexProfileConfig=flag('legacy-restore')?undefined:async({id})=>{
  if(id!=='one' || process.argv[1]!=='observe') throw new Error('Unexpected settings repair');
@@ -429,6 +429,19 @@ def main(binary):
         assert refused.returncode and b'reserve_held' in refused.stderr and not (home/'record').exists()
         assert all(s['reason']=='reserve_held' for s in read('inventory')) and read('observe',KEY)['reason']=='reserve_held'
         (home/'anotherSpent').unlink(); (home/'enableReserveAtAuth').unlink()
+        # A folder issue cannot hide a restriction that also applies to the native alias.
+        for flag, reason in [('anotherSpent','reserve_held'), ('quota','quota_limited'),
+                             ('cooldown','quota_limited'), ('seat-busy','busy')]:
+            (home/flag).touch()
+            for fault in ['open', 'fenced', 'expired']:
+                (home/fault).touch()
+                blocked=read('inventory')[0]
+                assert not blocked['ready'] and blocked['reason']==reason, (flag, fault, blocked)
+                if fault=='fenced':
+                    # An unsuccessful passive read must also keep the restriction.
+                    assert read('observe',KEY)['reason']==reason, (flag, fault)
+                (home/fault).unlink()
+            (home/flag).unlink()
         assert all(s['ready'] for s in read('inventory'))  # Both seats have room with reserve enabled.
         status, output = run_on_pty(command('launch',KEY,binary,'--model','fixture'),
                                     {**os.environ, 'VAPOR_MANAGED_CODEX_MODEL_BINDING':read('models',KEY)['identity']})

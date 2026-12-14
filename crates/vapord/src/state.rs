@@ -4883,8 +4883,13 @@ impl DaemonState {
                     {
                         let fresh = account.usage.is_some();
                         let readiness = vapor_core::lease::provider_readiness(current);
-                        let was_ready = *readiness == AccountReadiness::Ready;
-                        if *readiness != account.readiness
+                        if vapor_providers::onboarding::duplicate_readiness(&readiness)
+                            && vapor_providers::onboarding::managed_blocks_alias(&account.readiness)
+                        {
+                            // A native alias may have taken over while this folder was blocked.
+                            ledger.observe_account_readiness(&account.id, account.readiness);
+                            needs_seat_comparison = true;
+                        } else if *readiness != account.readiness
                             && vapor_providers::onboarding::managed_readiness_owned(&readiness)
                         {
                             if account.readiness == AccountReadiness::Ready {
@@ -4897,8 +4902,7 @@ impl DaemonState {
                                         &next_readiness,
                                     );
                                 ledger.observe_account_readiness(&account.id, next_readiness);
-                                if was_ready
-                                    && folder_blocked
+                                if folder_blocked
                                     && ledger.accounts().any(|a| {
                                         a.provider == ProviderKind::Codex
                                             && vapor_providers::onboarding::duplicate_readiness(

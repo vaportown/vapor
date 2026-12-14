@@ -284,8 +284,8 @@
   "rotation.order": {
     "assessment": "supported",
     "date": "2026-12-14",
-    "evidence": "On f18adae7 (PR #478), traced replacement admission through CheckOriginalBeforeStop to CommitInPlaceSwap. Only the mode reset and restore logic after active.kill_and_reap() changed; original progress and pending input still cancel before stop. All 7 vapor-core rotation tests (including safety_invariants_hold_for_arbitrary_event_sequences) and real_pty_original_progress_during_admission_cancels_the_rotation passed.",
-    "fingerprint": "aeb4f1b6b3895b785368874ca477c64bf6c9664ee33065ea34c0d1c57d31d06b"
+    "evidence": "On f18adae7 plus the paired Codex changes d8f4588d371d, traced replacement admission and the final terminal, input, and transcript checks before the original stops. A silent quota reset supplies no progress signal. The original-progress PTY retained the active session without a handoff. All seven rotation tests passed, including arbitrary event sequences.",
+    "fingerprint": "eea6db6b38c05ef55c29264fb7bafa45c99bcecfcfb21b71004a01df8f9d5bf8"
   },
   "rotation.reset": {
     "assessment": "supported",

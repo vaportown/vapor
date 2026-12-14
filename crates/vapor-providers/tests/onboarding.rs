@@ -519,11 +519,54 @@ fn healthy_native_alias_recovers_when_managed_seat_needs_reconciliation() {
             .count(),
         1
     );
+
+    // A later managed restriction must stop new launches, even if a native session is live.
+    let request = |id: &str| vapor_proto::AcquireLeaseRequest {
+        session_id: vapor_proto::SessionId(id.into()),
+        host_id: vapor_proto::HostId("host".into()),
+        provider: ProviderKind::Codex,
+        tier: vapor_proto::ModelTier::Hydrogen,
+        exclude_accounts: vec![],
+        allow_model_fallback: false,
+        allow_cross_provider: false,
+        has_queued_images: false,
+        ttl_secs: 60,
+    };
+    let policy = vapor_core::contracts::RoutingPolicy::default();
+    for reason in ["reserve_held", "quota_limited", "busy"] {
+        for active in [false, true] {
+            let mut ledger = ledger.clone();
+            let lease = active.then(|| ledger.acquire(&request("active"), 1, &policy).unwrap());
+            let mut blocked = seat('1', 'a', false);
+            blocked.reason = reason.into();
+            let mut scan = LocalAccountInventory::default();
+            scan.add_managed(blocked);
+            scan.add_native(native.clone(), Some("a".repeat(64)), false);
+            scan.reconcile(
+                &mut ledger,
+                vapor_providers::onboarding::Reconcile::Enrolled,
+                |_| true,
+            );
+            assert!(
+                ledger.acquire(&request("new"), 2, &policy).is_none(),
+                "{reason}, active={active}"
+            );
+            if let Some(lease) = lease {
+                assert_eq!(ledger.get_lease(lease.token), Some(&lease));
+            }
+        }
+    }
 }
 
 #[test]
 fn policy_or_quota_managed_blocks_do_not_promote_duplicate_native_alias() {
-    for reason in ["reserve_held", "quota_limited", "busy", "other_machine"] {
+    for reason in [
+        "reserve_held",
+        "quota_limited",
+        "busy",
+        "other_machine",
+        "unavailable",
+    ] {
         let mut ledger = PoolLedger::new();
         let native = local();
         let managed_id = AccountId(format!("codex:managed:{}", "1".repeat(64)));
@@ -562,6 +605,49 @@ fn policy_or_quota_managed_blocks_do_not_promote_duplicate_native_alias() {
                 &ledger.get_account(&native.id).unwrap().readiness
             ),
             "duplicate native alias must not bypass {reason}"
+        );
+    }
+}
+
+#[test]
+fn repeated_managed_blocks_preserve_the_hold_and_record_each_policy_once() {
+    let mut seed = PoolLedger::new();
+    for digit in ['1', '2'] {
+        let mut inventory = LocalAccountInventory::default();
+        inventory.add_managed(seat(digit, 'a', true));
+        inventory.apply(&mut seed);
+    }
+    let native = local();
+    seed.upsert_account(native.clone());
+    let scan = |ledger: &mut PoolLedger| {
+        let mut inventory = LocalAccountInventory::default();
+        for digit in ['1', '2'] {
+            let mut blocked = seat(digit, 'a', false);
+            blocked.reason = "reserve_held".into();
+            inventory.add_managed(blocked);
+        }
+        inventory.add_native(native.clone(), Some("a".repeat(64)), false);
+        inventory.apply(ledger)
+    };
+    for until in [None, Some(10)] {
+        let mut ledger = seed.clone();
+        let hold = vapor_core::ranking::hold_readiness("paused".into(), until);
+        ledger.set_account_readiness(&native.id, hold.clone());
+        scan(&mut ledger);
+        assert_eq!(ledger.get_account(&native.id).unwrap().readiness, hold);
+        for digit in ['1', '2'] {
+            let managed = AccountId(format!("codex:managed:{}", digit.to_string().repeat(64)));
+            assert_eq!(
+                ledger.get_account(&managed).unwrap().readiness,
+                vapor_providers::onboarding::managed_readiness(false, "reserve_held")
+            );
+        }
+        assert!(scan(&mut ledger).changed.is_empty());
+        ledger.expire_limits(10);
+        assert!(
+            ledger
+                .accounts()
+                .all(|a| a.readiness != AccountReadiness::Ready)
         );
     }
 }
