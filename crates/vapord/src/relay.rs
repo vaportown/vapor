@@ -1079,7 +1079,9 @@ mod tests {
             ("POST", "/v1/sessions/id/inbox/message"),
             ("GET", "/v1/landings"),
             ("POST", "/v1/landings"),
+            ("POST", "/v1/landings/wait"),
             ("DELETE", "/v1/landings/id"),
+            ("POST", "/v1/landings/l-0123456789abcdef/wait"),
         ] {
             assert_eq!(
                 execute_rpc(&app, method, path, Some(serde_json::json!({})))

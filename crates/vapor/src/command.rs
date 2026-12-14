@@ -1299,7 +1299,7 @@ USAGE:
   vapor notification --help               Read and answer what needs you on this host
   vapor ask <question...>                 From a session: ask the person and wait for the answer
   vapor report <title...> [--problem]     From a session: leave the person a report
-  vapor land [<number|url>] [--no-merge]  Watch checks. Use --no-merge to leave merging to you.
+  vapor land [<number|url>] [--no-merge] [--wait]  Watch checks. Use --no-merge to skip merging, or --wait to wait.
   vapor msg send|reply --help             Ask a question or reply to another session on this host
   vapor prs list|track|untrack|sweep      Follow a review or request a reminder after it merges
   vapor forum show post/<id>              Read an attributed Forum post on its host
