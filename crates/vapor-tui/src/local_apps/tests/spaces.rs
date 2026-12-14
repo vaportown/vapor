@@ -350,6 +350,34 @@ fn an_empty_copy_carries_only_the_name_and_the_new_owners_label() {
     assert!(frame(&t, 80, 24).contains("Change saved"));
 }
 
+// spec[verify shared-space.membership]
+#[test]
+fn final_departure_warns_before_deleting_an_archived_space() {
+    fn archived(request: SpaceRequest<'_>) -> Result<(u16, Vec<u8>), String> {
+        let (status, data) = fixture(request)?;
+        if matches!(request, SpaceRequest::Detail { .. }) {
+            let mut d: Value = serde_json::from_slice(&data).unwrap();
+            d["archived"] = json!(true);
+            d["members"].as_array_mut().unwrap().truncate(1);
+            return Ok((status, d.to_string().into_bytes()));
+        }
+        Ok((status, data))
+    }
+    let dir = folder();
+    let mut t = terminal(dir.path(), archived);
+    keys(&mut t, &[Char('s'), Enter, Enter, Enter]);
+    let review = frame(&t, 94, 24);
+    assert!(
+        review.contains("Leave and delete space")
+            && review.contains("last member")
+            && review.contains("posts")
+            && review.contains("designs"),
+        "{review}"
+    );
+    keys(&mut t, &[Esc]);
+    assert!(!frame(&t, 94, 24).contains("y Confirm"));
+}
+
 proptest! {
     #[test]
     fn only_two_canonical_ids_are_a_post_address(value in ".{0,150}") {

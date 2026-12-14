@@ -575,7 +575,13 @@ internal class SharedSpaces(private val ui: NativeAppsActivity, private val api:
                 }
             } else {
                 button("Leave space", Style.Delete) {
-                    confirm("Leave space?", "You’ll lose access. Your posts will stay in the space.", "Leave", "leave")
+                    if (archived && members.size == 1) {
+                        confirm("Leave and delete this space?",
+                            "You’re the last member. Leaving permanently deletes this space, its posts, and its shared app designs.",
+                            "Leave and delete space", "leave")
+                    } else {
+                        confirm("Leave space?", "You’ll lose access. Your posts will stay in the space.", "Leave", "leave")
+                    }
                 }
             }
         }

@@ -1095,7 +1095,12 @@
       ],
       "targets": [
         {"path": "crates/vapor/src/guide.md", "quote": "From the Apps list, the person"},
+        {"path": "docs/field-memory.md", "quote": "then `s` for **Spaces**."},
+        {"path": "docs/field-memory.md", "quote": "Ask a friend for the invitation code"},
+        {"path": "docs/field-memory.md", "quote": "or **Post a copy of a private item**."},
+        {"path": "docs/field-memory.md", "quote": "paste it into **Open post address**."},
         {"path": "docs/field-memory.md", "quote": "Each member can read posts without an app."},
+        {"path": "docs/field-memory.md", "quote": "Choose **Start an empty copy**"},
         {"path": "docs/field-memory.md", "quote": "The owner can revoke invitations"}
       ],
       "review": "Check the Apps shortcut, explicit invitation acceptance, post review, app offers, address reader, and owner controls. Confirm that a retry sends the same fields and private edits stay on the device."

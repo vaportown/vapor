@@ -286,7 +286,23 @@ private fun Instrumentation.verifySpaces(activity: Activity) = with(activity) {
     }
     arrive("New post") {
         check(allText().none { it.text.contains("Next read") || it.text.contains("Books") })
+        press("Members")
+        press("Leave space")
+        check(allText().any { it.text.contains("Your posts will stay") })
+        press("Back")
+    }
+    arrive("New post") { press("Back") }
+    arrive("Book club · Archived") { press("Book club · Archived") }
+    arrive("Members") {
+        press("Members")
+        press("Leave space")
+        check(allText().any { it.text.contains("permanently deletes this space, its posts, and its shared app designs") })
+        check(allText().none { it.text.contains("Your posts will stay") })
+        check(allText().any { it.text.toString() == "Leave and delete space" })
         check(fake.actions == listOf("create", "invite", "add", "retry", "edit", "offer", "create", "accept"))
+        press("Back")
+    }
+    arrive("Members") {
         press("Back")
     }
     arrive("Sign out") {

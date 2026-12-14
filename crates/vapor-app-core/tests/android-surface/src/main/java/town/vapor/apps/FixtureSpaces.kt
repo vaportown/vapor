@@ -51,7 +51,7 @@ internal object FixtureSpaces : SpacesApi {
     override fun index(): JSONObject {
         if (!signedIn) throw SpaceFailure(401)
         val spaces = JSONArray()
-        if (created) spaces.put(summary())
+        if (created) spaces.put(summary().put("archived", joined))
         if (copied) spaces.put(summary().put("id", clone).put("name", "Reading group"))
         val invites = JSONArray()
         if (created && !joined) invites.put(JSONObject().put("name", "Art club").put("spaceId", missing).put("id", inviteId))
@@ -67,6 +67,11 @@ internal object FixtureSpaces : SpacesApi {
         val detail = summary().put("me", "me").put("members", users).put("audience", 7L)
             .put("generation", generation).put("nowMs", 503L)
             .put("items", records).put("invites", invitation).put("offers", offered)
+        // While Alex joins Art club, everyone else leaves the archived Book club.
+        if (space == room && joined) {
+            users.remove(1)
+            detail.put("archived", true).put("audience", 9L).put("invites", JSONArray())
+        }
         if (space == missing || space == clone) {
             detail.put("id", space).put("name", if (space == missing) "Art club" else "Reading group")
                 .put("role", if (space == missing) "member" else "owner")

@@ -198,7 +198,6 @@ Use **Spaces** to keep a reading list with friends or a project log with teammat
 vapor tui
 ```
 
-<!-- claim[spaces.terminal] -->
 1. Press `6` for **Apps**, then `s` for **Spaces**. Choose **New space**, name the space, and enter the name members will see. Press Enter to review and `y` to confirm.
 2. Ask a friend for the invitation code on their **Spaces** screen. Choose **Members**, then **Invite someone**. Paste their code, review the invitation, and confirm. Your friend chooses **Join** in Spaces and confirms.
 3. Choose **New post** or **Post a copy of a private item**. Check the destination, members, and every field. Remove anything private before you confirm. Vapor and present and future members can read the post. Changes to the private item stay on your device.
@@ -208,7 +207,7 @@ Each member can read posts without an app. In a space, choose **Apps** to change
 
 Choose **Start an empty copy** under **Apps** to start another space with the same name. Choose the app again in the new space. Posts, invitations, and members stay in the original.
 
-The owner can revoke invitations, remove members, offer ownership, or archive the space. Members who leave lose access. Their posts remain in the space.
+The owner can revoke invitations, remove members, offer ownership, or archive the space. Leaving removes your access. Other members keep the posts. When the last member leaves an archived space, Vapor permanently deletes the space, its posts, and its shared designs.
 
 ## View selected revisions with an app
 

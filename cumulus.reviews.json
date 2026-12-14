@@ -248,8 +248,8 @@
   "spaces.terminal": {
     "assessment": "supported",
     "date": "2026-12-14",
-    "evidence": "At 29b4f7de with Spaces, inspected the fixed device endpoint, local UI, preview, reader, and request paths. The workspace run passed the two-library design journey, signed offer, empty copy, address access, stale audience, reauthorized draft recovery, and byte-identical retry tests. Refresh keeps the draft and replaces a disconnected snapshot with the empty view.",
-    "fingerprint": "456ddc1d5385c4bb2c2c183d8816249a5d48ba4e296db59ab2622be0b7c43c33"
+    "evidence": "Against 29b4f7de, traced the terminal reader and confirmed request paths. The workspace tests covered invitations, private copies, offers, addresses, audience changes, and retries. The final_departure_warns regression failed on 9d2d9cbc and passed with the last-member warning. The deletion matches the departure trigger in vaportown/vaportown at acbc749f, migration 0008. bash scripts/test-cumulus-field.sh verified the isolated Field evidence claims.",
+    "fingerprint": "d9a6b8778a5d1d53351497fa4ce8779c0a01366de7afb0ed5bbe493d80a7a0bf"
   },
   "sync.session-row": {
     "assessment": "supported",

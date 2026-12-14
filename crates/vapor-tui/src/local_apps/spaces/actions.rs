@@ -195,6 +195,11 @@ impl Spaces {
                         json!({"action":"acceptTransfer"}),
                         vec![],
                     ),
+                    Leave if d.archived && d.members.len() == 1 => (
+                        "Leave and delete space",
+                        json!({"action":"leave"}),
+                        vec!["You are the last member. Leaving permanently deletes this space, its posts, and shared designs.".into()],
+                    ),
                     Leave => (
                         "Leave space",
                         json!({"action":"leave"}),
