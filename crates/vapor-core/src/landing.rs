@@ -477,6 +477,12 @@ pub struct LandingState {
     /// Every name the forge called required on `head_sha`.
     #[serde(default)]
     required_seen: BTreeSet<String>,
+    /// Whether every member of the required set passed on the latest poll of `head_sha`.
+    #[serde(default)]
+    pub required_ready: bool,
+    /// Earlier head commits observed on this landing before `head_sha`.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    seen_heads: BTreeSet<String>,
     /// The fallback set that was complete on the previous poll.
     #[serde(default)]
     stable: Option<BTreeSet<String>>,
@@ -520,6 +526,8 @@ impl LandingState {
             detail: String::new(),
             failed_check: None,
             required_seen: BTreeSet::new(),
+            required_ready: false,
+            seen_heads: BTreeSet::new(),
             stable: None,
             unconfirmed_failure: false,
             merge_attempts: 0,
@@ -549,6 +557,39 @@ impl LandingState {
         self.recalling
     }
 
+    /// Whether this landing is on `sha` or previously observed `sha`.
+    #[must_use]
+    pub fn seen_sha(&self, sha: &str) -> bool {
+        !sha.is_empty()
+            && (self.head_sha == sha
+                || self.seen_heads.contains(sha)
+                || self.notified.iter().any(|key| {
+                    matches!(
+                        Line::parse(key),
+                        Some(
+                            Line::Failed { sha: s }
+                                | Line::MergeFailed { sha: s }
+                                | Line::Conflicting { sha: s }
+                        ) if s == sha
+                    )
+                }))
+    }
+
+    /// Clears a blocked merge on the current head commit so the next passing poll
+    /// queues the merge again without resetting [`Self::created`] or commit history.
+    pub fn retry_merge(&mut self) {
+        (self.merge_attempts, self.merge_blocked) = (0, false);
+        if self.detail == "the merge could not be queued"
+            || self.detail.starts_with("the merge could not be queued; ")
+        {
+            self.detail.clear();
+        }
+        if !self.head_sha.is_empty() {
+            let key = format!("{}/{}", NotifyKind::MergeFailed.as_str(), self.head_sha);
+            self.notified.remove(&key);
+        }
+    }
+
     /// Ends a cancelled landing once its merge was recalled, or was not. A pull
     /// request that merged first is merged, and says so as any merge does.
     fn recalled(&mut self, outcome: MergeRecall, now: u64, out: &mut Vec<Effect>) {
@@ -572,6 +613,9 @@ impl LandingState {
     }
 
     fn finish(&mut self, phase: LandingPhase, detail: &str, out: &mut Vec<Effect>) {
+        if phase == LandingPhase::Abandoned {
+            self.required_ready = false;
+        }
         self.phase = phase;
         self.detail = detail.to_owned();
         out.push(Effect::Stop);
@@ -624,9 +668,13 @@ impl LandingState {
     }
 
     fn new_head(&mut self, sha: String, now: u64) {
+        if !self.head_sha.is_empty() && self.seen_heads.len() < 32 {
+            self.seen_heads.insert(self.head_sha.clone());
+        }
         self.head_sha = sha;
         self.sha_since = now;
         self.required_seen.clear();
+        self.required_ready = false;
         self.stable = None;
         self.unconfirmed_failure = false;
         self.failed_check = None;
@@ -670,10 +718,12 @@ impl LandingState {
             return;
         }
         if self.phase == LandingPhase::Failed {
+            self.required_ready = false;
             return;
         }
         if let Some(check) = worst(checks) {
             self.stable = None;
+            self.required_ready = false;
             let count = checks.iter().filter(|c| c.bucket.failed()).count();
             // A failure with no log to read may be a status that is still settling:
             // it has to be there on two polls in a row.
@@ -693,6 +743,7 @@ impl LandingState {
 
         if pr.conflicting {
             self.stable = None;
+            self.required_ready = false;
             self.phase = LandingPhase::Checking;
             self.detail = CONFLICTING.to_owned();
             let key = format!("{}/{}", NotifyKind::Conflicting.as_str(), self.head_sha);
@@ -708,14 +759,17 @@ impl LandingState {
             return self.finish(LandingPhase::Abandoned, "no checks ran", out);
         }
         if self.phase == LandingPhase::Merging {
+            self.required_ready = self.ready(checks);
             return;
         }
         if pr.auto_merge {
+            self.required_ready = self.ready(checks);
             self.phase = LandingPhase::Merging;
             self.detail.clear();
             return;
         }
         let ready = self.ready(checks);
+        self.required_ready = ready;
         let hold = pr
             .labels
             .iter()
@@ -2334,5 +2388,93 @@ mod tests {
         );
         assert_eq!((s.phase, s.detail.as_str()), (Checking, ""));
         assert_eq!(judge_lines(&[&key], LandingNow::Stored(&s)), [Stale]);
+    }
+
+    #[test]
+    fn required_ready_seen_sha_and_retry_merge_track_commits_and_preserve_created() {
+        let mut s = new();
+        assert!(!s.required_ready);
+        assert!(!s.seen_sha(""));
+        assert!(!s.seen_sha(A));
+
+        // External `auto_merge` enters `Merging` while checks are still pending:
+        // `required_ready` stays false until required checks pass, then flips true.
+        let mut auto = open(A);
+        auto.auto_merge = true;
+        assert!(
+            go(
+                &mut s,
+                poll(auto.clone(), &[check("build", Bucket::Pending)], &["build"]),
+                1_010
+            )
+            .is_empty()
+        );
+        assert_eq!(s.phase, Merging);
+        assert!(!s.required_ready);
+        assert!(s.seen_sha(A));
+
+        assert!(
+            go(
+                &mut s,
+                poll(auto, &[check("build", Bucket::Pass)], &["build"]),
+                1_030
+            )
+            .is_empty()
+        );
+        assert_eq!(s.phase, Merging);
+        assert!(s.required_ready);
+
+        // Moving to commit B resets `required_ready` while remembering that commit A was seen.
+        assert!(
+            go(
+                &mut s,
+                poll(open(B), &[check("build", Bucket::Pending)], &["build"]),
+                1_050
+            )
+            .is_empty()
+        );
+        assert!(!s.required_ready);
+        assert!(s.seen_sha(A));
+        assert!(s.seen_sha(B));
+
+        // Exhausting merge attempts blocks merging; `retry_merge` unblocks without resetting `created`.
+        for (idx, at) in [1_070, 1_090, 1_110].into_iter().enumerate() {
+            assert_eq!(
+                go(
+                    &mut s,
+                    poll(open(B), &[check("build", Bucket::Pass)], &["build"]),
+                    at
+                ),
+                [queue(B)]
+            );
+            let effects = go(&mut s, Observation::MergeFailed { sha: B.into() }, at + 1);
+            if idx == 2 {
+                assert_eq!(
+                    effects,
+                    [notify(
+                        &format!("merge_failed/{B}"),
+                        NotifyKind::MergeFailed
+                    )]
+                );
+            } else {
+                assert!(effects.is_empty());
+            }
+        }
+        assert_eq!(s.detail, "the merge could not be queued");
+        assert_eq!(s.created, 1_000);
+        s.detail.push_str("; no live session to message");
+        s.retry_merge();
+        assert_eq!(s.created, 1_000);
+        assert_eq!(s.head_sha, B);
+        assert_eq!(s.detail, "");
+        assert!(!s.notified(&format!("merge_failed/{B}")));
+        assert_eq!(
+            go(
+                &mut s,
+                poll(open(B), &[check("build", Bucket::Pass)], &["build"]),
+                1_150
+            ),
+            [queue(B)]
+        );
     }
 }

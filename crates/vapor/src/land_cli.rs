@@ -14,15 +14,17 @@ use vapor_core::forge::{FORGE_COVERAGE_MATRIX, parse_change_request_url};
 use vapor_core::landing::valid_repo;
 use vapor_proto::MergeMethod;
 
-const HELP: &str = "Watch a pushed change from a Vapor session.
+const HELP: &str = "Watch a pushed change from a Vapor session or wait for its outcome.
 
-  vapor land [<number> | <url>] [--repo <owner/name>] [--no-merge | --merge] [--method <squash|merge|rebase>]
+  vapor land [<number> | <url>] [--repo <owner/name>] [--no-merge | --merge] [--method <squash|merge|rebase>] [--wait]
   vapor land --list
   vapor land --cancel [<number> | <url>] [--repo <owner/name>]
   vapor land --forges [--json]
 
-Use vapor land --no-merge to watch without requesting a merge. On a new
-landing, omitting that flag requests a merge. After approval, run
+Use vapor land --no-merge to watch without requesting a merge. Add --wait in a
+spawned subagent or outside a session to wait until checks finish or the change
+merges. On a new
+landing, omitting --no-merge requests a merge. After approval, run
 vapor land --merge <url> with the full HTTPS URL of the reviewed change.
 Without a target, gh pr view finds the pull request for this branch.
 If two forges have the same repository path and change number, manage
@@ -64,6 +66,7 @@ enum Plan {
         merge: bool,
         upgrade_merge: bool,
         merge_method: MergeMethod,
+        wait: bool,
     },
     Help,
     Cancel {
@@ -97,8 +100,8 @@ fn number(text: &str) -> Option<u64> {
 fn parse(args: &[String]) -> Result<Plan, String> {
     let mut target = None;
     let mut repo = None;
-    let (mut no_merge, mut explicit_merge, mut list, mut cancel, mut forges, mut json) =
-        (false, false, false, false, false, false);
+    let (mut no_merge, mut explicit_merge, mut list, mut cancel, mut forges, mut json, mut wait) =
+        (false, false, false, false, false, false, false);
     let mut merge_method: Option<MergeMethod> = None;
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
@@ -119,6 +122,7 @@ fn parse(args: &[String]) -> Result<Plan, String> {
             "--cancel" => cancel = true,
             "--forges" | "forges" => forges = true,
             "--json" => json = true,
+            "--wait" => wait = true,
             "--repo" => {
                 let value = iter
                     .next()
@@ -149,7 +153,7 @@ fn parse(args: &[String]) -> Result<Plan, String> {
     }
     let has_merge_flags = no_merge || explicit_merge || merge_method.is_some();
     if forges {
-        if list || cancel || has_merge_flags || target.is_some() || repo.is_some() {
+        if list || cancel || has_merge_flags || wait || target.is_some() || repo.is_some() {
             return Err(format!("--forges takes only --json. {USE}"));
         }
         return Ok(Plan::Forges { json });
@@ -172,13 +176,14 @@ fn parse(args: &[String]) -> Result<Plan, String> {
     }
     match (list, cancel) {
         (true, true) => Err(format!("Use --list or --cancel, not both. {USE}")),
-        (true, false) if target.is_some() || repo.is_some() || has_merge_flags => {
+        (true, false) if target.is_some() || repo.is_some() || has_merge_flags || wait => {
             Err(format!("--list takes nothing else. {USE}"))
         }
         (true, false) => Ok(Plan::List),
         (false, true) if has_merge_flags => {
             Err(format!("Merge flags do not go with --cancel. {USE}"))
         }
+        (false, true) if wait => Err(format!("--wait does not go with --cancel. {USE}")),
         (false, true) => Ok(Plan::Cancel { target, repo }),
         (false, false) => Ok(Plan::Land {
             target,
@@ -186,6 +191,7 @@ fn parse(args: &[String]) -> Result<Plan, String> {
             merge: !no_merge,
             upgrade_merge: explicit_merge,
             merge_method: merge_method.unwrap_or_default(),
+            wait,
         }),
     }
 }
@@ -238,24 +244,38 @@ fn own_landings(who: Result<(Option<String>, Option<String>), String>) -> Result
     Ok(format!("/v1/landings?{}", query.join("&")))
 }
 
-/// Reads what `gh pr view --json number,url` printed, preserving the canonical
-/// URL (including custom GitHub Enterprise hosts).
-fn parse_view(out: &str) -> Option<(String, u64, String)> {
+/// Reads what `gh pr view --json number,url,headRefOid` printed, preserving
+/// the canonical URL (including custom GitHub Enterprise hosts) and optional
+/// head commit SHA.
+fn parse_view_with_head(out: &str) -> Option<(String, u64, String, Option<String>)> {
     let value: Value = serde_json::from_str(out.trim()).ok()?;
     let (repo, pr, url) = parse_any_url(value["url"].as_str()?)?;
-    (value["number"].as_u64() == Some(pr)).then_some((repo, pr, url))
+    if value["number"].as_u64() != Some(pr) {
+        return None;
+    }
+    let head_sha = value
+        .get("headRefOid")
+        .and_then(Value::as_str)
+        .and_then(parse_git_sha40);
+    Some((repo, pr, url, head_sha))
+}
+
+#[cfg(test)]
+fn parse_view(out: &str) -> Option<(String, u64, String)> {
+    let (repo, pr, url, _) = parse_view_with_head(out)?;
+    Some((repo, pr, url))
 }
 
 /// Asks `gh` which pull request the branch in this folder has, or which
-/// repository `pr` belongs to. The arguments go to `gh` as a list.
-async fn view(pr: Option<u64>) -> Result<(String, u64, String), String> {
+/// repository `pr` belongs to, along with its reported head commit when present.
+async fn view_with_head(pr: Option<u64>) -> Result<(String, u64, String, Option<String>), String> {
     let mut command = tokio::process::Command::new("gh");
     command.args(["pr", "view"]);
     if let Some(pr) = pr {
         command.arg(pr.to_string());
     }
     command
-        .args(["--json", "number,url"])
+        .args(["--json", "number,url,headRefOid"])
         .env("GH_PROMPT_DISABLED", "1")
         .env("GH_NO_UPDATE_NOTIFIER", "1")
         .env("NO_COLOR", "1")
@@ -265,7 +285,7 @@ async fn view(pr: Option<u64>) -> Result<(String, u64, String), String> {
         .await
         .map_err(|_| "gh did not answer within 20 seconds.".to_owned())?
         .map_err(|err| format!("Could not run gh: {err}."))?;
-    parse_view(&String::from_utf8_lossy(&out.stdout)).ok_or_else(|| {
+    parse_view_with_head(&String::from_utf8_lossy(&out.stdout)).ok_or_else(|| {
         let reason = terminal_safe(String::from_utf8_lossy(&out.stderr).trim());
         let reason = reason.lines().next().unwrap_or("").to_owned();
         if reason.is_empty() {
@@ -274,6 +294,13 @@ async fn view(pr: Option<u64>) -> Result<(String, u64, String), String> {
             format!("gh found no pull request here: {reason}")
         }
     })
+}
+
+/// Asks `gh` which pull request the branch in this folder has, or which
+/// repository `pr` belongs to. The arguments go to `gh` as a list.
+async fn view(pr: Option<u64>) -> Result<(String, u64, String), String> {
+    let (repo, number, url, _) = view_with_head(pr).await?;
+    Ok((repo, number, url))
 }
 
 /// The repository, number, and optional explicit URL a target names, asking `gh`
@@ -332,13 +359,24 @@ async fn exchange(
     path: &str,
     body: Option<&Value>,
 ) -> Result<(u16, Value), String> {
+    exchange_with_token(client, method, path, body, None).await
+}
+
+async fn exchange_with_token(
+    client: &VaporClient,
+    method: &str,
+    path: &str,
+    body: Option<&Value>,
+    override_token: Option<&str>,
+) -> Result<(u16, Value), String> {
     if !client.endpoint().is_some_and(|e| e.is_local()) {
         return Err(
             "Landings are kept by the daemon on the host the session runs on. Unset VAPOR_DAEMON_URL, or run this command there.".into(),
         );
     }
-    let token = match method {
-        "GET" => client.bearer_token().map(str::to_owned),
+    let token = match (method, override_token) {
+        ("GET", _) => client.bearer_token().map(str::to_owned),
+        (_, Some(tok)) => Some(tok.to_owned()),
         _ => Some(crate::trigger_cli::token(client)?),
     };
     let body = body.map(Value::to_string);
@@ -595,6 +633,186 @@ fn types_lines(marker: Option<String>) -> bool {
     marker.is_some_and(|value| !value.trim().is_empty())
 }
 
+fn parse_git_sha40(out: &str) -> Option<String> {
+    let sha = out.trim();
+    (sha.len() == 40 && sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+        .then(|| sha.to_owned())
+}
+
+async fn resolve_for_land(
+    target: Option<Target>,
+    repo: Option<String>,
+) -> Result<(String, u64, Option<String>, Option<String>), String> {
+    match target {
+        None => {
+            let (found, pr, url, head_sha) = view_with_head(None).await?;
+            if let Some(repo) = repo
+                && !found.eq_ignore_ascii_case(&repo)
+            {
+                return Err(format!(
+                    "The branch in this folder has its pull request in {found}, not {repo}."
+                ));
+            }
+            Ok((found, pr, Some(url), head_sha))
+        }
+        Some(_) => {
+            let (found, pr, explicit_url) = resolve(target, repo).await?;
+            Ok((found, pr, explicit_url, None))
+        }
+    }
+}
+
+async fn git_output_in(
+    cwd: Option<&std::path::Path>,
+    args: &[&str],
+) -> Option<std::process::Output> {
+    let mut command = tokio::process::Command::new("git");
+    command
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    if let Some(dir) = cwd {
+        command.current_dir(dir);
+    }
+    tokio::time::timeout(Duration::from_secs(2), command.output())
+        .await
+        .ok()?
+        .ok()
+}
+
+async fn git_stdout_in(cwd: Option<&std::path::Path>, args: &[&str]) -> Option<String> {
+    let out = git_output_in(cwd, args).await?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    (!text.is_empty()).then_some(text)
+}
+
+/// Returns the local `HEAD` commit when the active branch is pushed to its
+/// same-named remote-tracking ref and supersedes a lagging `forge_head_sha`.
+async fn pushed_branch_head_sha_in(
+    cwd: Option<&std::path::Path>,
+    forge_head_sha: Option<&str>,
+) -> Option<String> {
+    let forge_sha = forge_head_sha.and_then(parse_git_sha40)?;
+    let branch = git_stdout_in(cwd, &["symbolic-ref", "--quiet", "--short", "HEAD"]).await?;
+    let head_sha = git_stdout_in(cwd, &["rev-parse", "--verify", "HEAD"])
+        .await
+        .and_then(|out| parse_git_sha40(&out))?;
+    if head_sha == forge_sha {
+        return None;
+    }
+
+    let push_matches = if let Some(push_ref) =
+        git_stdout_in(cwd, &["rev-parse", "--symbolic-full-name", "@{push}"]).await
+        && let Some(rest) = push_ref.strip_prefix("refs/remotes/")
+        && let Some((remote_part, branch_part)) = rest.split_once('/')
+        && !remote_part.is_empty()
+        && branch_part == branch
+    {
+        git_stdout_in(cwd, &["rev-parse", "--verify", "@{push}"])
+            .await
+            .and_then(|out| parse_git_sha40(&out))
+            .as_deref()
+            == Some(head_sha.as_str())
+    } else {
+        false
+    };
+
+    if !push_matches {
+        let mut remote = None;
+        for key in [
+            format!("branch.{branch}.pushRemote"),
+            "remote.pushDefault".to_owned(),
+            format!("branch.{branch}.remote"),
+        ] {
+            if let Some(val) = git_stdout_in(cwd, &["config", "--get", &key]).await {
+                remote = Some(val);
+                break;
+            }
+        }
+        let remote = remote.unwrap_or_else(|| "origin".to_owned());
+        let tracking_ref = format!("refs/remotes/{remote}/{branch}");
+        let tracked_sha = git_stdout_in(cwd, &["rev-parse", "--verify", &tracking_ref])
+            .await
+            .and_then(|out| parse_git_sha40(&out))?;
+        if tracked_sha != head_sha {
+            return None;
+        }
+    }
+
+    let commit_spec = format!("{forge_sha}^{{commit}}");
+    let has_forge_commit = git_output_in(cwd, &["cat-file", "-e", &commit_spec])
+        .await
+        .is_some_and(|out| out.status.success());
+    if !has_forge_commit {
+        return None;
+    }
+
+    let ancestor =
+        git_output_in(cwd, &["merge-base", "--is-ancestor", &head_sha, &forge_sha]).await?;
+    (ancestor.status.code() == Some(1)).then_some(head_sha)
+}
+
+/// Registers or joins a landing with `--wait` and blocks until `vapord` reports
+/// a terminal or actionable outcome, returning `(exit_code, summary)`.
+async fn wait_until_done(client: &VaporClient, body: &Value) -> Result<(i32, String), String> {
+    wait_until_done_with(client, body, None).await
+}
+
+async fn wait_until_done_with(
+    client: &VaporClient,
+    body: &Value,
+    override_token: Option<&str>,
+) -> Result<(i32, String), String> {
+    let (_, started) = exchange_with_token(
+        client,
+        "POST",
+        "/v1/landings/wait",
+        Some(body),
+        override_token,
+    )
+    .await?;
+    let landing_id = started["landing"]["id"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| "The daemon returned a landing without an id.".to_owned())?;
+    let waiter_id = started["waiter_id"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| "The daemon returned no waiter id.".to_owned())?;
+    let poll_path = format!("/v1/landings/{landing_id}/wait");
+    let mut poll_body = json!({
+        "waiter_id": waiter_id,
+    });
+    if let Some(stale) = started["stale_sha"].as_str().filter(|s| !s.is_empty()) {
+        poll_body["stale_sha"] = stale.into();
+    }
+    loop {
+        let (_, reply) =
+            exchange_with_token(client, "POST", &poll_path, Some(&poll_body), override_token)
+                .await?;
+        if reply["done"] == true {
+            let ack_body = json!({
+                "waiter_id": waiter_id,
+                "ack_seq": reply["ack_seq"].as_u64().unwrap_or(0),
+            });
+            let _ =
+                exchange_with_token(client, "POST", &poll_path, Some(&ack_body), override_token)
+                    .await;
+            let summary = terminal_safe(reply["summary"].as_str().unwrap_or(""));
+            let code = reply["exit_code"]
+                .as_i64()
+                .and_then(|c| i32::try_from(c).ok())
+                .unwrap_or(1);
+            return Ok((code, summary));
+        }
+    }
+}
+
 /// Runs `vapor land ...` and returns the exit code.
 pub async fn run(args: &[String]) -> Result<i32, String> {
     match parse(args)? {
@@ -658,10 +876,17 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
             merge,
             upgrade_merge,
             merge_method,
+            wait,
         } => {
-            let (session, record) = identity_from_env()?;
+            let (session, record) = if wait {
+                identity_from_env().unwrap_or((None, None))
+            } else {
+                identity_from_env()?
+            };
             let failed = |reason: String| format!("{reason} {FALLBACK}");
-            let (repo, pr, explicit_url) = resolve(target, repo).await.map_err(failed)?;
+            let target_was_implicit_branch = target.is_none();
+            let (repo, pr, explicit_url, forge_head_sha) =
+                resolve_for_land(target, repo).await.map_err(failed)?;
             let url =
                 explicit_url.unwrap_or_else(|| format!("https://github.com/{repo}/pull/{pr}"));
             let mut body = json!({
@@ -685,7 +910,20 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
             if types_lines(std::env::var(crate::swap::SESSION_LINES_ENV).ok()) {
                 body["types_lines"] = true.into();
             }
+            if wait
+                && target_was_implicit_branch
+                && let Some(sha) = pushed_branch_head_sha_in(None, forge_head_sha.as_deref()).await
+            {
+                body["expected_head_sha"] = sha.into();
+            }
             let client = VaporClient::from_env().map_err(failed)?;
+            if wait {
+                let (code, summary) = wait_until_done(&client, &body).await.map_err(failed)?;
+                if !summary.is_empty() {
+                    println!("{summary}");
+                }
+                return Ok(code);
+            }
             let (_, reply) = exchange(&client, "POST", "/v1/landings", Some(&body))
                 .await
                 .map_err(failed)?;
@@ -711,6 +949,7 @@ mod tests {
             merge,
             upgrade_merge: false,
             merge_method: MergeMethod::Squash,
+            wait: false,
         }
     }
 
@@ -778,6 +1017,7 @@ mod tests {
                 merge: true,
                 upgrade_merge: true,
                 merge_method: MergeMethod::Squash,
+                wait: false,
             }
         );
         assert_eq!(
@@ -788,6 +1028,7 @@ mod tests {
                 merge: true,
                 upgrade_merge: true,
                 merge_method: MergeMethod::Rebase,
+                wait: false,
             }
         );
         assert_eq!(
@@ -798,6 +1039,18 @@ mod tests {
                 merge: true,
                 upgrade_merge: false,
                 merge_method: MergeMethod::Merge,
+                wait: false,
+            }
+        );
+        assert_eq!(
+            plan("--no-merge --wait 84").unwrap(),
+            Plan::Land {
+                target: Some(Target::Number(84)),
+                repo: None,
+                merge: false,
+                upgrade_merge: false,
+                merge_method: MergeMethod::Squash,
+                wait: true,
             }
         );
 
@@ -827,6 +1080,9 @@ mod tests {
             "--cancel --method rebase",
             "--forges --merge",
             "--forges --method squash",
+            "--forges --wait",
+            "--list --wait",
+            "--cancel --wait",
             "https://github.com/a/b/pull/1 --repo c/d",
         ] {
             let err = plan(bad).unwrap_err();
@@ -1196,5 +1452,330 @@ mod tests {
         assert_eq!(pick(&list, Some(&("C/D".into(), 2))).unwrap(), "l-3");
         assert!(pick(&list, Some(&("a/b".into(), 1))).is_err());
         assert!(pick(&[], None).is_err());
+    }
+
+    #[tokio::test]
+    async fn wait_until_done_polls_loopback_daemon_and_returns_exit_codes() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        async fn serve_script(
+            replies: Vec<(&'static str, Value)>,
+        ) -> (String, tokio::task::JoinHandle<Vec<(String, String)>>) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let handle = tokio::spawn(async move {
+                let mut seen = Vec::new();
+                for (expected_path, reply) in replies {
+                    let (mut stream, _) =
+                        tokio::time::timeout(Duration::from_secs(5), listener.accept())
+                            .await
+                            .expect("accept timed out")
+                            .unwrap();
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    let header_end = loop {
+                        let n =
+                            tokio::time::timeout(Duration::from_secs(5), stream.read(&mut chunk))
+                                .await
+                                .expect("read timed out")
+                                .unwrap();
+                        assert!(n > 0);
+                        buf.extend_from_slice(&chunk[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+                    let req_line = head.lines().next().unwrap().to_owned();
+                    assert!(
+                        req_line.starts_with(&format!("POST {expected_path} ")),
+                        "{req_line}"
+                    );
+                    assert!(
+                        head.to_ascii_lowercase()
+                            .contains("authorization: bearer test-wait-token"),
+                        "{head}"
+                    );
+                    let content_len = head
+                        .lines()
+                        .find_map(|line| {
+                            let (k, v) = line.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().unwrap())
+                        })
+                        .unwrap_or(0);
+                    while buf.len() < header_end + content_len {
+                        let n = stream.read(&mut chunk).await.unwrap();
+                        assert!(n > 0);
+                        buf.extend_from_slice(&chunk[..n]);
+                    }
+                    let req_body =
+                        String::from_utf8_lossy(&buf[header_end..header_end + content_len])
+                            .into_owned();
+                    seen.push((req_line, req_body));
+                    let payload = reply.to_string();
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                        payload.len()
+                    );
+                    stream.write_all(response.as_bytes()).await.unwrap();
+                }
+                seen
+            });
+            (format!("http://{addr}"), handle)
+        }
+
+        // 1. Merge success after one pending poll -> exit 0, with stale_sha forwarded.
+        let (url, server) = serve_script(vec![
+            (
+                "/v1/landings/wait",
+                json!({
+                    "created": false,
+                    "waiter_id": "w-1234",
+                    "watched_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    "stale_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "landing": { "id": "l-84", "repo": "vaportown/vapor", "pr": 84, "merge": true }
+                }),
+            ),
+            (
+                "/v1/landings/l-84/wait",
+                json!({ "done": false, "exit_code": 0, "landing": { "id": "l-84" } }),
+            ),
+            (
+                "/v1/landings/l-84/wait",
+                json!({
+                    "done": true,
+                    "exit_code": 0,
+                    "ack_seq": 7,
+                    "summary": "Pull request vaportown/vapor#84 merged (bbbbbbb).\u{1b}[2J",
+                    "landing": { "id": "l-84" }
+                }),
+            ),
+            (
+                "/v1/landings/l-84/wait",
+                json!({
+                    "done": true,
+                    "exit_code": 0,
+                    "ack_seq": 7,
+                    "landing": { "id": "l-84" }
+                }),
+            ),
+        ])
+        .await;
+        let client = VaporClient::new(&url, None).unwrap();
+        let req_body = json!({
+            "repo": "vaportown/vapor",
+            "pr": 84,
+            "url": "https://github.com/vaportown/vapor/pull/84",
+            "merge": true,
+        });
+        let (code, summary) = wait_until_done_with(&client, &req_body, Some("test-wait-token"))
+            .await
+            .unwrap();
+        assert_eq!(code, 0);
+        assert_eq!(
+            summary,
+            "Pull request vaportown/vapor#84 merged (bbbbbbb).[2J"
+        );
+        let calls = server.await.unwrap();
+        assert_eq!(calls.len(), 4);
+        let poll_json: Value = serde_json::from_str(&calls[1].1).unwrap();
+        assert_eq!(poll_json["waiter_id"], "w-1234");
+        assert_eq!(
+            poll_json["stale_sha"],
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        );
+        let ack_json: Value = serde_json::from_str(&calls[3].1).unwrap();
+        assert_eq!(ack_json, json!({ "waiter_id": "w-1234", "ack_seq": 7 }));
+
+        // 2. Check failure -> exit 1 with check details preserved across newlines.
+        let (url_fail, server_fail) = serve_script(vec![
+            (
+                "/v1/landings/wait",
+                json!({
+                    "created": true,
+                    "waiter_id": "w-5678",
+                    "watched_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "landing": { "id": "l-85", "repo": "vaportown/vapor", "pr": 85, "merge": false }
+                }),
+            ),
+            (
+                "/v1/landings/l-85/wait",
+                json!({
+                    "done": true,
+                    "exit_code": 1,
+                    "summary": "The check Required failed on pull request vaportown/vapor#85 at commit aaaaaaa.\nCheck URL: https://github.com/vaportown/vapor/actions/runs/1/job/2",
+                    "landing": { "id": "l-85" }
+                }),
+            ),
+        ])
+        .await;
+        let client_fail = VaporClient::new(&url_fail, None).unwrap();
+        let (code_fail, summary_fail) =
+            wait_until_done_with(&client_fail, &req_body, Some("test-wait-token"))
+                .await
+                .unwrap();
+        assert_eq!(code_fail, 1);
+        assert!(
+            summary_fail
+                .contains("Check URL: https://github.com/vaportown/vapor/actions/runs/1/job/2")
+        );
+        server_fail.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn pushed_branch_head_sha_handles_upstream_mismatch_force_push_and_remote_ahead() {
+        assert_eq!(parse_git_sha40(""), None);
+        assert_eq!(
+            parse_git_sha40("BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"),
+            None
+        );
+        assert_eq!(
+            parse_git_sha40("  0123456789abcdef0123456789abcdef01234567\n"),
+            Some("0123456789abcdef0123456789abcdef01234567".into())
+        );
+        assert_eq!(
+            parse_view_with_head(
+                r#"{"number":84,"url":"https://github.com/vaportown/vapor/pull/84","headRefOid":"0123456789abcdef0123456789abcdef01234567"}"#
+            ),
+            Some((
+                "vaportown/vapor".into(),
+                84,
+                "https://github.com/vaportown/vapor/pull/84".into(),
+                Some("0123456789abcdef0123456789abcdef01234567".into()),
+            ))
+        );
+        assert_eq!(
+            parse_view_with_head(
+                r#"{"number":84,"url":"https://github.com/vaportown/vapor/pull/84"}"#
+            ),
+            Some((
+                "vaportown/vapor".into(),
+                84,
+                "https://github.com/vaportown/vapor/pull/84".into(),
+                None,
+            ))
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let remote = dir.path().join("remote.git");
+        let local = dir.path().join("local");
+        let other = dir.path().join("other");
+        let git = |cwd: &std::path::Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(cwd)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?}: {:?}", out);
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+
+        git(dir.path(), &["init", "--bare", remote.to_str().unwrap()]);
+        git(
+            dir.path(),
+            &["clone", remote.to_str().unwrap(), local.to_str().unwrap()],
+        );
+        std::fs::write(local.join("a.txt"), "main\n").unwrap();
+        git(&local, &["add", "a.txt"]);
+        git(&local, &["commit", "-m", "main"]);
+        let sha_main = git(&local, &["rev-parse", "HEAD"]);
+        git(&local, &["push", "-u", "origin", "HEAD:main"]);
+        git(&local, &["fetch", "origin"]);
+
+        // 1. `git checkout -b feat/topic origin/main` sets `@{u}` to `origin/main` (`sha_main`).
+        // Before `feat/topic` is pushed, `pushed_branch_head_sha_in` must NOT return `sha_main` or unpushed `sha_b1`.
+        git(&local, &["checkout", "-b", "feat/topic", "origin/main"]);
+        std::fs::write(local.join("a.txt"), "b1\n").unwrap();
+        git(&local, &["add", "a.txt"]);
+        git(&local, &["commit", "-m", "b1"]);
+        let sha_b1 = git(&local, &["rev-parse", "HEAD"]);
+        assert_eq!(git(&local, &["rev-parse", "@{u}"]), sha_main);
+        assert_eq!(
+            pushed_branch_head_sha_in(Some(&local), Some(&sha_main)).await,
+            None
+        );
+
+        // 2. `git push origin HEAD` without `-u` leaves `@{u}` at `origin/main`, while updating
+        // `refs/remotes/origin/feat/topic` to `sha_b1`.
+        git(&local, &["push", "origin", "HEAD"]);
+        assert_eq!(git(&local, &["rev-parse", "@{u}"]), sha_main);
+        // No lag (`forge_head_sha == sha_b1`) -> None.
+        assert_eq!(
+            pushed_branch_head_sha_in(Some(&local), Some(&sha_b1)).await,
+            None
+        );
+
+        // Fast-forward push `sha_b2` via `git push origin HEAD` (still without `-u`) while forge lags on `sha_b1`.
+        std::fs::write(local.join("a.txt"), "b2\n").unwrap();
+        git(&local, &["add", "a.txt"]);
+        git(&local, &["commit", "-m", "b2"]);
+        let sha_b2 = git(&local, &["rev-parse", "HEAD"]);
+        git(&local, &["push", "origin", "HEAD"]);
+        assert_eq!(
+            pushed_branch_head_sha_in(Some(&local), Some(&sha_b1))
+                .await
+                .as_deref(),
+            Some(sha_b2.as_str())
+        );
+
+        // 3. Unpushed local commit `sha_unpushed` -> None.
+        std::fs::write(local.join("a.txt"), "unpushed\n").unwrap();
+        git(&local, &["add", "a.txt"]);
+        git(&local, &["commit", "-m", "unpushed"]);
+        assert_eq!(
+            pushed_branch_head_sha_in(Some(&local), Some(&sha_b2)).await,
+            None
+        );
+
+        // 4. Amend / force-push (`sha_b2 -> sha_b2_amended`) while forge still lags on `sha_b2` -> Some(sha_b2_amended).
+        git(&local, &["reset", "--hard", &sha_b2]);
+        std::fs::write(local.join("a.txt"), "b2-amended\n").unwrap();
+        git(&local, &["add", "a.txt"]);
+        git(&local, &["commit", "--amend", "-m", "b2-amended"]);
+        let sha_b2_amended = git(&local, &["rev-parse", "HEAD"]);
+        assert_ne!(sha_b2, sha_b2_amended);
+        git(&local, &["push", "--force", "origin", "HEAD"]);
+        assert_eq!(
+            pushed_branch_head_sha_in(Some(&local), Some(&sha_b2))
+                .await
+                .as_deref(),
+            Some(sha_b2_amended.as_str())
+        );
+
+        // 5. Remote commit `sha_remote_c` pushed ahead of `local` from another clone/web UI:
+        // must return None both when `sha_remote_c` is unfetched and when its commit object exists locally.
+        git(
+            dir.path(),
+            &["clone", remote.to_str().unwrap(), other.to_str().unwrap()],
+        );
+        git(
+            &other,
+            &["checkout", "-b", "feat/topic", "origin/feat/topic"],
+        );
+        std::fs::write(other.join("a.txt"), "remote-c\n").unwrap();
+        git(&other, &["add", "a.txt"]);
+        git(&other, &["commit", "-m", "remote-c"]);
+        let sha_remote_c = git(&other, &["rev-parse", "HEAD"]);
+        git(&other, &["push", "origin", "HEAD"]);
+
+        // Before fetch: `sha_remote_c` is absent from `local` object store -> None.
+        assert_eq!(
+            pushed_branch_head_sha_in(Some(&local), Some(&sha_remote_c)).await,
+            None
+        );
+
+        // Even if `sha_remote_c` object is present in `local` without updating `refs/remotes/origin/feat/topic`
+        // (`sha_b2_amended` is an ancestor of `sha_remote_c`), `is-ancestor` rejects it -> None.
+        git(&local, &["fetch", "origin", &sha_remote_c]);
+        assert_eq!(
+            pushed_branch_head_sha_in(Some(&local), Some(&sha_remote_c)).await,
+            None
+        );
     }
 }

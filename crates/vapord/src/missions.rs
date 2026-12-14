@@ -258,8 +258,15 @@ async fn read(
         .ok_or_else(|| failure(StatusCode::NOT_FOUND, "Mission not found on this host"))
 }
 
+#[derive(Deserialize)]
+struct CommandOptions {
+    #[serde(default)]
+    reviewed_cwd: bool,
+}
+
 async fn command(
     State(state): State<DaemonState>,
+    Query(options): Query<CommandOptions>,
     Json(cmd): Json<MissionCommand>,
 ) -> Result<Json<Mission>, ApiError> {
     if cmd.host != state.host_id().0 {
@@ -279,11 +286,18 @@ async fn command(
             let path = verified_cwd(&state, brief)
                 .await
                 .map_err(|e| failure(StatusCode::BAD_REQUEST, e))?;
-            cwd = Some(
-                path.to_str()
-                    .ok_or_else(|| failure(StatusCode::BAD_REQUEST, "Invalid project directory"))?
-                    .to_owned(),
-            );
+            let canonical = path
+                .to_str()
+                .ok_or_else(|| failure(StatusCode::BAD_REQUEST, "Invalid project directory"))?;
+            // Reviewed commands bind the path the person saw. Older clients can
+            // submit a project alias and rely on the host to resolve it.
+            if options.reviewed_cwd && canonical != brief.cwd {
+                return Err(failure(
+                    StatusCode::PRECONDITION_FAILED,
+                    "The Mission project directory changed.",
+                ));
+            }
+            cwd = Some(canonical.to_owned());
         }
         if let MissionAction::Create { brief } = &cmd.action
             && let Some(source) = &brief.source_task_id
@@ -996,6 +1010,37 @@ mod tests {
             cursor = next;
         }
         assert_eq!(all, records);
+    }
+
+    #[tokio::test]
+    async fn reviewed_create_rejects_a_redirected_folder_but_replays_a_committed_request() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("src").join("sample");
+        std::fs::create_dir_all(project.join(".git")).unwrap();
+        let project = project.canonicalize().unwrap();
+        let state =
+            DaemonState::new(Default::default(), None, None).with_home_dir(temp.path().to_owned());
+        let host = state.host_id().0.clone();
+        let app = crate::http::router(state);
+        let brief = json!({"title":"Test","project":"sample","cwd":project,"instructions":"Check the directory",
+            "work_class":"taste","daily_microfuel":100,"capacity_microfuel":150,"estimate_microfuel":40,"wake":{"kind":"manual"}});
+        let cmd = json!({"host":host,"mission_id":"docs","request_id":"checked","expected_revision":0,"action":{"kind":"create","brief":brief}});
+        let url = "/v1/missions/commands?reviewed_cwd=true";
+        let moved = temp.path().join("moved");
+        std::fs::rename(&project, &moved).unwrap();
+        if let Err(error) = vapor_os::update::symlink(&moved, &project) {
+            assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
+            return;
+        }
+        assert_eq!(post(app.clone(), url, cmd.clone(), None).await.0, 412);
+        std::fs::remove_file(&project).unwrap();
+        std::fs::rename(&moved, &project).unwrap();
+        let (status, saved) = post(app.clone(), url, cmd.clone(), None).await;
+        assert_eq!(status, 200);
+        assert_eq!(saved["brief"]["cwd"], json!(project));
+        std::fs::rename(&project, &moved).unwrap();
+        vapor_os::update::symlink(&moved, &project).unwrap();
+        assert_eq!(post(app, url, cmd, None).await, (StatusCode::OK, saved));
     }
 
     #[tokio::test]

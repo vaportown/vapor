@@ -11,11 +11,14 @@ use std::{
 struct Directory(PathBuf);
 impl Directory {
     fn new() -> Self {
+        static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let id = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let path = std::env::temp_dir().join(format!("vapor-wal-{}-{id}", std::process::id()));
+        let seq = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path =
+            std::env::temp_dir().join(format!("vapor-wal-{}-{id}-{seq}", std::process::id()));
         fs::create_dir(&path).unwrap();
         Self(path)
     }
@@ -69,6 +72,7 @@ fn each_primary_writer_syncs_the_wal_before_returning() {
         let query = |sql| guard.conn.query(sql, &[]).unwrap().remove(0);
         assert_eq!(query("PRAGMA journal_mode").get_string(0), "wal");
         assert_eq!(query("PRAGMA synchronous").get_i64(0), 2);
+        assert_eq!(query("PRAGMA view_witness.synchronous").get_i64(0), 2);
     }
 }
 

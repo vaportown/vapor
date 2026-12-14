@@ -189,6 +189,7 @@ mod shutdown {
         /// still ends the future: the handler was in place. Run in a child copy of the
         /// test binary, since without a handler the signal ends the process.
         #[test]
+        #[ignore = "after the timed run: re-runs this binary as a child (scripts/long-tests.sh)"]
         fn a_sigterm_right_after_registration_reaches_the_shutdown_path() {
             const CHILD: &str = "VAPORD_SHUTDOWN_SIGNAL_CHILD";
             const NAME: &str = "command::shutdown::tests::a_sigterm_right_after_registration_reaches_the_shutdown_path";
@@ -207,7 +208,7 @@ mod shutdown {
                 std::process::exit(if ended { 42 } else { 1 });
             }
             let out = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", NAME, "--test-threads=1"])
+                .args(["--exact", NAME, "--include-ignored", "--test-threads=1"])
                 .env(CHILD, "1")
                 .stdin(std::process::Stdio::null())
                 .output()

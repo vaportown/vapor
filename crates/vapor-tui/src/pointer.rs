@@ -14,6 +14,7 @@ pub(crate) enum WidgetId {
     MenuItem(usize),
     Tab(char),
     AppKey(KeyCode),
+    MissionKey(KeyCode),
     AppRow(usize),
     Pages,
     Session(Option<vapor_proto::HostId>, String),
@@ -74,6 +75,27 @@ impl TuiState {
             return None;
         }
         let left = event.kind == MouseEventKind::Down(MouseButton::Left);
+        if left
+            && self.editor == InputMode::Composer
+            && !self.reviewing_mission()
+            && matches!(target, Some(WidgetId::MissionKey(KeyCode::Char('n'))))
+        {
+            return self
+                .handle_modified_key(KeyCode::Char('n'), crossterm::event::KeyModifiers::CONTROL);
+        }
+        if self.reviewing_mission() {
+            return match (target, event.kind) {
+                (Some(WidgetId::MissionKey(KeyCode::Char('s'))), _) if left => self
+                    .handle_modified_key(
+                        KeyCode::Char('s'),
+                        crossterm::event::KeyModifiers::CONTROL,
+                    ),
+                (Some(WidgetId::MissionKey(key)), _) if left => self.handle_key(key),
+                (_, MouseEventKind::ScrollUp) => self.handle_key(KeyCode::Up),
+                (_, MouseEventKind::ScrollDown) => self.handle_key(KeyCode::Down),
+                _ => None,
+            };
+        }
         if let Some(page) = &mut self.apps {
             let key = match (target, event.kind) {
                 (Some(WidgetId::AppKey(key)), _) if left => key,
