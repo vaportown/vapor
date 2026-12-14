@@ -116,7 +116,10 @@ export const modelHold=(_ledger,model)=>flag('heldModel')&&model==='gpt-13-astra
 export const readJSON=async()=>null;
 export const applyCodexQuota=()=>true;
 export const writePrivate=async()=>{if (flag('watchQuotaWrite'))writeFileSync(join(base,'quota-written'),'');};
-export const managedSessions=async()=>({live:flag('live')?[{state:'live'}]:[],open:flag('fenced')||flag('open')?[null]:[]});
+export const managedSessions=async(profile)=>{
+ if(!profile?.id||!profile?.profileKey||!profile?.lockDir)throw Error('invalid managedSessions profile');
+ return {live:flag('live')?[{state:'live'}]:[],open:flag('fenced')||flag('open')?[null]:[]};
+};
 export const inspectCodexProfile=async(options)=>{
  if(process.argv[1]==='observe')writeFileSync(join(base,'inspected'),'');
  if(process.argv[1]==='models'){

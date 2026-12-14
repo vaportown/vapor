@@ -202,6 +202,25 @@ pub fn managed_readiness_owned(state: &AccountReadiness) -> bool {
         || matches!(state,AccountReadiness::Limited{reason,..} if reason.starts_with("Managed profile: "))
 }
 
+/// Managed-seat failure reasons that only affect the manager's local folder or custody
+/// state (not the underlying provider account or a machine/reserve policy).
+pub fn managed_folder_blocked_reason(reason: &str) -> bool {
+    matches!(
+        reason,
+        "needs_reconciliation" | "qualification_expired" | "unavailable"
+    )
+}
+
+pub fn managed_folder_blocked_readiness(state: &AccountReadiness) -> bool {
+    matches!(
+        state,
+        AccountReadiness::Limited { reason, .. }
+            if reason
+                .strip_prefix("Managed profile: ")
+                .is_some_and(managed_folder_blocked_reason)
+    )
+}
+
 impl LocalAccountInventory {
     pub fn notice(&mut self, source: ImportSource, reason: &str) {
         self.notices.push(ImportInventoryRow {
@@ -387,19 +406,25 @@ impl LocalAccountInventory {
             .map(|c| c.login.clone())
             .collect();
         let mut available_unkeyed = std::collections::BTreeSet::new();
-        // Prefer the login already used by leases or an operator hold. Among
-        // otherwise unpinned seats, prefer a currently usable candidate over
-        // one blocked by its manager, then keep the previously active row.
+        // Prefer the login already used by leases or an operator hold. Only when a
+        // managed seat is blocked by a local folder/custody fault (not a provider-wide
+        // quota, reserve, machine, or transient busy state) may a previously duplicate
+        // native alias take over.
         self.candidates.sort_by_key(|c| {
             let prior = existing(ledger, &c.record).and_then(|id| ledger.get_account(&id));
+            let folder_blocked = c.source == ImportSource::Managed
+                && c.reason
+                    .as_deref()
+                    .is_some_and(managed_folder_blocked_reason);
             (
                 prior.is_none(),
                 prior.is_none_or(|p| {
                     p.active_sessions == 0 && !vapor_core::ranking::operator_hold(&p.readiness)
                 }),
-                c.reason.is_some(),
+                folder_blocked,
                 prior.is_some_and(|p| duplicate_readiness(&p.readiness)),
                 prior.is_none_or(|p| p.readiness != AccountReadiness::Ready),
+                c.reason.is_some(),
                 c.source != ImportSource::Managed,
             )
         });

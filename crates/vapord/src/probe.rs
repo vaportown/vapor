@@ -351,7 +351,12 @@ pub(crate) async fn probe_observations(
                             if r.verified_chatgpt
                                 && r.ordinary_usage_allowed
                                 && !r.rate_limit_reached
-                                && stale_codex_session_limit(&account.readiness, &r.usage)
+                                && stale_codex_session_limit(
+                                    &account.readiness,
+                                    account.usage.as_ref(),
+                                    &r.usage,
+                                    now_secs,
+                                )
                             {
                                 account.readiness = vapor_proto::AccountReadiness::Ready;
                                 readiness_changed = true;
@@ -437,13 +442,29 @@ pub(crate) fn resolve_codex_bin() -> String {
     "codex".to_string()
 }
 
+fn all_usage_windows(usage: &UsageSnapshot) -> impl Iterator<Item = &QuotaWindow> {
+    usage.five_hour.iter().chain(&usage.weekly).chain(
+        usage
+            .groups
+            .iter()
+            .flat_map(|group| group.five_hour.iter().chain(&group.weekly)),
+    )
+}
+
+const LIMIT_SEEN_FALLBACK_SECS: u64 = 3_600;
+
 /// Returns true when a session-recorded limit (`LIMIT_SEEN`) belongs to a different
-/// quota window than the fresh open window reported by Codex, such as after switching
-/// the login in `~/.codex`. Same-window limits and operator holds are never cleared here.
+/// quota window than the fresh open windows reported by Codex, such as after switching
+/// the login in `~/.codex`. Same-window limits (including 60s reset jitter), 1-hour
+/// fallback limits when no meter was full, per-model group limits, and operator holds
+/// are never cleared here.
 fn stale_codex_session_limit(
     readiness: &vapor_proto::AccountReadiness,
-    usage: &UsageSnapshot,
+    previous_usage: Option<&UsageSnapshot>,
+    fresh_usage: &UsageSnapshot,
+    now_secs: u64,
 ) -> bool {
+    const RESET_JITTER_SECS: u64 = 60;
     let vapor_proto::AccountReadiness::Limited {
         resets_at_secs: Some(limit_until),
         reason,
@@ -454,13 +475,24 @@ fn stale_codex_session_limit(
     if reason != vapor_core::ranking::LIMIT_SEEN {
         return false;
     }
-    let windows: Vec<&QuotaWindow> = [usage.five_hour.as_ref(), usage.weekly.as_ref()]
-        .into_iter()
-        .flatten()
-        .collect();
+    let from_full_window = *limit_until > now_secs.saturating_add(LIMIT_SEEN_FALLBACK_SECS)
+        || previous_usage.is_some_and(|prev| {
+            all_usage_windows(prev).any(|w| {
+                w.used >= BasisPoints::FULL
+                    && w.resets_at_secs
+                        .is_some_and(|at| at.abs_diff(*limit_until) <= RESET_JITTER_SECS)
+            })
+        });
+    if !from_full_window {
+        return false;
+    }
+    let windows: Vec<&QuotaWindow> = all_usage_windows(fresh_usage).collect();
     !windows.is_empty()
+        && windows.iter().any(|w| w.resets_at_secs.is_some())
         && windows.iter().all(|w| {
-            w.used < BasisPoints::FULL && w.resets_at_secs.is_some_and(|at| at != *limit_until)
+            w.used < BasisPoints::FULL
+                && w.resets_at_secs
+                    .is_none_or(|at| at.abs_diff(*limit_until) > RESET_JITTER_SECS)
         })
 }
 
@@ -2027,12 +2059,13 @@ printf '{"type":"result","subtype":"success","num_turns":0,"total_cost_usd":0,"r
 
     #[test]
     fn stale_codex_session_limit_clears_only_on_different_open_window() {
+        let now = 1_797_264_777;
         let limit_seen = AccountReadiness::Limited {
             resets_at_secs: Some(1_797_656_435),
             reason: vapor_core::ranking::LIMIT_SEEN.into(),
         };
         let open_other = UsageSnapshot {
-            observed_at_secs: 1_797_264_777,
+            observed_at_secs: now,
             five_hour: None,
             weekly: Some(QuotaWindow {
                 used: BasisPoints(9_700),
@@ -2042,8 +2075,14 @@ printf '{"type":"result","subtype":"success","num_turns":0,"total_cost_usd":0,"r
             groups: Vec::new(),
             earned_reset_available: false,
         };
-        assert!(stale_codex_session_limit(&limit_seen, &open_other));
+        assert!(stale_codex_session_limit(
+            &limit_seen,
+            None,
+            &open_other,
+            now
+        ));
 
+        // Same window (exact or within 60s clock/rounding jitter) must never clear.
         let same_window = UsageSnapshot {
             weekly: Some(QuotaWindow {
                 used: BasisPoints(9_700),
@@ -2052,7 +2091,82 @@ printf '{"type":"result","subtype":"success","num_turns":0,"total_cost_usd":0,"r
             }),
             ..open_other.clone()
         };
-        assert!(!stale_codex_session_limit(&limit_seen, &same_window));
+        assert!(!stale_codex_session_limit(
+            &limit_seen,
+            None,
+            &same_window,
+            now
+        ));
+        let jittered_window = UsageSnapshot {
+            weekly: Some(QuotaWindow {
+                used: BasisPoints(9_700),
+                resets_at_secs: Some(1_797_656_435 + 45),
+                window_secs: 604_800,
+            }),
+            ..open_other.clone()
+        };
+        assert!(!stale_codex_session_limit(
+            &limit_seen,
+            None,
+            &jittered_window,
+            now
+        ));
+
+        // 1-hour fallback limits (no full window in previous usage) must stay active.
+        let one_hour_fallback = AccountReadiness::Limited {
+            resets_at_secs: Some(now + LIMIT_SEEN_FALLBACK_SECS),
+            reason: vapor_core::ranking::LIMIT_SEEN.into(),
+        };
+        assert!(!stale_codex_session_limit(
+            &one_hour_fallback,
+            Some(&open_other),
+            &open_other,
+            now
+        ));
+
+        // A real short (< 1h remaining) full window from previous usage does clear when replaced.
+        let short_full_prev = UsageSnapshot {
+            observed_at_secs: now - 60,
+            five_hour: Some(QuotaWindow {
+                used: BasisPoints::FULL,
+                resets_at_secs: Some(now + 1_800),
+                window_secs: 18_000,
+            }),
+            weekly: None,
+            groups: Vec::new(),
+            earned_reset_available: false,
+        };
+        let short_limit = AccountReadiness::Limited {
+            resets_at_secs: Some(now + 1_800),
+            reason: vapor_core::ranking::LIMIT_SEEN.into(),
+        };
+        assert!(stale_codex_session_limit(
+            &short_limit,
+            Some(&short_full_prev),
+            &open_other,
+            now
+        ));
+
+        // Per-model group limits must never be cleared while any group window is full or matches.
+        let full_group = UsageSnapshot {
+            groups: vec![vapor_proto::QuotaGroup {
+                name: "Codex-Spark".into(),
+                models: vec!["gpt-5.3-codex-spark".into()],
+                five_hour: Some(QuotaWindow {
+                    used: BasisPoints::FULL,
+                    resets_at_secs: Some(1_797_656_435),
+                    window_secs: 18_000,
+                }),
+                weekly: None,
+            }],
+            ..open_other.clone()
+        };
+        assert!(!stale_codex_session_limit(
+            &limit_seen,
+            None,
+            &full_group,
+            now
+        ));
 
         let full_other = UsageSnapshot {
             weekly: Some(QuotaWindow {
@@ -2062,13 +2176,23 @@ printf '{"type":"result","subtype":"success","num_turns":0,"total_cost_usd":0,"r
             }),
             ..open_other.clone()
         };
-        assert!(!stale_codex_session_limit(&limit_seen, &full_other));
+        assert!(!stale_codex_session_limit(
+            &limit_seen,
+            None,
+            &full_other,
+            now
+        ));
 
         let operator_hold = AccountReadiness::Limited {
             resets_at_secs: Some(1_797_656_435),
             reason: "Held until reset: weekly limit hit".into(),
         };
-        assert!(!stale_codex_session_limit(&operator_hold, &open_other));
+        assert!(!stale_codex_session_limit(
+            &operator_hold,
+            None,
+            &open_other,
+            now
+        ));
     }
 
     #[tokio::test]

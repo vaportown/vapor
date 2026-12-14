@@ -110,7 +110,9 @@ fn is_diocles_claude_profile(home: &Path, profile: &Path) -> bool {
     }
     key_dir.parent().is_some_and(|parent| {
         parent == home.join(".local/state/diocles/claude-profiles")
+            || parent == home.join(".local/state/diocles/claude-personal")
             || parent == home.join(".local/state/oh/claude-profiles")
+            || parent == home.join(".local/state/oh/claude-personal")
     })
 }
 
@@ -230,7 +232,15 @@ mod tests {
         ));
         assert!(local_profile(
             home,
+            &home.join(format!(".local/state/diocles/claude-personal/{key}/config"))
+        ));
+        assert!(local_profile(
+            home,
             &home.join(format!(".local/state/oh/claude-profiles/{key}/config"))
+        ));
+        assert!(local_profile(
+            home,
+            &home.join(format!(".local/state/oh/claude-personal/{key}/config"))
         ));
         assert!(!local_profile(home, &home.join("custom")));
         assert!(!local_profile(

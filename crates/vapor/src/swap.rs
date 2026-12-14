@@ -4499,34 +4499,30 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 } => {
                     let from_account = active.account.id.clone();
 
-                    // Stop Child A and reset any private terminal modes (alternate screen,
-                    // mouse tracking, focus reporting, hidden cursor) it could not tear down
-                    // after SIGKILL so a primary-screen replacement like `agy` or `claude` is
-                    // never trapped inside Codex's killed alternate screen.
+                    // Stop Child A and reset any private/keyboard modes it could not tear
+                    // down after SIGKILL, print the swap banner on the primary screen so it
+                    // lands in host scrollback, then restore the exact modes Child B enabled
+                    // before painting Child B's screen.
                     active.kill_and_reap();
-                    const RESET_HOST_MODES: &[u8] = b"\x1b[?1049l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1004l\x1b[?1006l\x1b[?2004l\x1b[?25h";
                     host_out
-                        .write_all(RESET_HOST_MODES)
+                        .write_all(TermModes::HOST_RESET)
                         .map_err(|e| format!("failed to reset host terminal modes: {e}"))?;
                     let replacement = pending_pty
                         .take()
                         .ok_or_else(|| "missing replacement PTY during commit".to_string())?;
                     *active = replacement;
-                    if active.modes.bracketed_paste {
-                        host_out
-                            .write_all(b"\x1b[?2004h")
-                            .map_err(|e| format!("failed to restore bracketed paste mode: {e}"))?;
-                    }
                     self.keep_conversation_files();
                     let attached_at = retargeted_at.unwrap_or_else(Instant::now);
                     self.record_native_copy(active, attached_at);
 
-                    // The banner goes under the old client's rows; the repaint scrolls both
-                    // into the host's scrollback.
+                    // The banner goes onto the primary screen so it lands in host scrollback;
+                    // restoring Child B's modes afterward re-enters alternate screen (if Child
+                    // B uses it) before painting Child B's frame.
                     let banner_line =
                         format!("\r\n── Continued on {} ──\r\n", active.account.label);
                     host_out
                         .write_all(banner_line.as_bytes())
+                        .and_then(|()| host_out.write_all(&active.modes.restore_bytes()))
                         .and_then(|()| host_out.flush())
                         .map_err(|e| format!("failed to write swap banner: {e}"))?;
                     active
@@ -5242,7 +5238,8 @@ fn strip_cli_initial_prompt(provider: ProviderKind, args: &[String]) -> Vec<Stri
                 i += 2;
                 continue;
             }
-            if arg.starts_with("--prompt-interactive=") {
+            if arg.starts_with("--prompt-interactive=") || (arg.starts_with("-i") && arg.len() > 2)
+            {
                 i += 1;
                 continue;
             }
@@ -5298,6 +5295,7 @@ fn strip_cli_initial_prompt(provider: ProviderKind, args: &[String]) -> Vec<Stri
                         | "--cloud"
                         | "--strict-config"
                         | "--no-daemon"
+                        | "--worktree"
                 )
             {
                 out.push(arg.clone());
@@ -10878,6 +10876,7 @@ esac
             &format!(
                 "#!/bin/sh\n\
                  stty -echo\n\
+                 printf '\\033[?1049h\\033[?1000h\\033[?1006h\\033[>7u'\n\
                  cat '{idle}'\n\
                  IFS= read -r line || exit 1\n\
                  printf \"\\033[2J\\033[HRECEIVED_HANDOFF: %s\\r\\n\" \"$line\"\n\
@@ -11023,9 +11022,14 @@ esac
         assert_eq!(
             strip_cli_initial_prompt(
                 ProviderKind::Codex,
-                &s(&["-c=sandbox_mode=read-only", "-mfoo", "continue"])
+                &s(&[
+                    "-c=sandbox_mode=read-only",
+                    "--worktree",
+                    "-mfoo",
+                    "continue"
+                ])
             ),
-            s(&["-c=sandbox_mode=read-only", "-mfoo"])
+            s(&["-c=sandbox_mode=read-only", "--worktree", "-mfoo"])
         );
         assert_eq!(
             strip_cli_initial_prompt(
@@ -11038,6 +11042,13 @@ esac
             strip_cli_initial_prompt(
                 ProviderKind::Antigravity,
                 &s(&["--model", "gemini", "--prompt-interactive=do it"])
+            ),
+            s(&["--model", "gemini"])
+        );
+        assert_eq!(
+            strip_cli_initial_prompt(
+                ProviderKind::Antigravity,
+                &s(&["--model", "gemini", "-i=do it"])
             ),
             s(&["--model", "gemini"])
         );
@@ -11075,6 +11086,7 @@ esac
             &format!(
                 "#!/bin/sh\n\
                  stty -echo\n\
+                 printf '\\033[?1049h\\033[?1000h\\033[?1006h\\033[>7u'\n\
                  cat '{idle}'\n\
                  IFS= read -r line || exit 1\n\
                  printf \"\\033[2J\\033[HRECEIVED_HANDOFF: %s\\r\\n\" \"$line\"\n\
@@ -11138,13 +11150,19 @@ esac
         assert_eq!(outcome.active_account_id, AccountId("codex:b".into()));
         let output = out.text();
         assert!(output.contains("RECEIVED_HANDOFF: "));
+        let reset = std::str::from_utf8(TermModes::HOST_RESET).unwrap();
         let reset_at = output
-            .find("\x1b[?1049l\x1b[?1000l")
-            .expect("swap must exit Child A's alternate screen and mouse modes");
+            .find(reset)
+            .expect("swap must reset Child A's private and keyboard modes");
         let banner_at = output
             .find("── Continued on Codex B ──")
             .expect("swap banner must follow mode reset");
         assert!(reset_at < banner_at);
+        let restore_at = output[banner_at..]
+            .find("\x1b[?1049h\x1b[?1000h\x1b[?1006h\x1b[>7u")
+            .map(|offset| banner_at + offset)
+            .expect("swap must restore Child B's alt-screen, mouse, and Kitty modes after banner");
+        assert!(banner_at < restore_at);
 
         let argvs = observed_argvs.lock().unwrap();
         assert_eq!(argvs.len(), 2);

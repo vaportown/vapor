@@ -138,17 +138,33 @@ impl Pace {
 const BRACKETED_PASTE_START: &[u8] = b"\x1b[200~";
 const BRACKETED_PASTE_END: &[u8] = b"\x1b[201~";
 
-/// The two private modes that change how typed input must be encoded: application cursor
-/// keys (`DECCKM`, mode 1) and bracketed paste (mode 2004).
+/// Private terminal and keyboard modes tracked from a child's output so Vapor can
+/// encode typed input accurately and cleanly reset/restore host terminal modes across
+/// an in-place swap.
 #[derive(Debug, Default)]
 pub struct TermModes {
     pub app_cursor: bool,
+    pub alt_screen: bool,
+    pub mouse_x10: bool,
+    pub mouse_button: bool,
+    pub mouse_any: bool,
+    pub focus_events: bool,
+    pub mouse_sgr: bool,
     pub bracketed_paste: bool,
-    /// An unfinished `CSI ? …` sequence from the end of the previous chunk.
+    pub cursor_hidden: bool,
+    pub kitty_keyboard: Option<u8>,
+    /// An unfinished `CSI ? …` / `CSI > …` / `CSI < …` sequence from the end of the previous chunk.
     carry: Vec<u8>,
 }
 
 impl TermModes {
+    /// Reset sequence written to the host terminal after SIGKILLing Child A so private
+    /// modes Child A could not tear down (synchronized output, application cursor keys,
+    /// alternate screen, mouse tracking, focus reporting, bracketed paste, Kitty
+    /// keyboard protocol, hidden cursor) never leak into Child B.
+    pub const HOST_RESET: &'static [u8] =
+        b"\x1b[?2026l\x1b[?1l\x1b[?1049l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1004l\x1b[?1006l\x1b[?2004l\x1b[<u\x1b[?25h";
+
     /// Follows mode changes in a chunk of the child's output; chunk boundaries may fall
     /// anywhere.
     pub fn feed(&mut self, chunk: &[u8]) {
@@ -160,16 +176,24 @@ impl TermModes {
                 i += 1;
                 continue;
             }
-            // `ESC [ ? params h|l`
             let rest = &data[i..];
-            if rest.len() < 3 && b"\x1b[?".starts_with(rest) {
+            if rest.len() < 3
+                && (b"\x1b[?".starts_with(rest)
+                    || b"\x1b[>".starts_with(rest)
+                    || b"\x1b[<".starts_with(rest))
+            {
                 self.carry = rest.to_vec();
                 return;
             }
-            if !rest.starts_with(b"\x1b[?") {
-                i += 1;
-                continue;
-            }
+            let prefix = match rest.get(..3) {
+                Some(b"\x1b[?") => b'?',
+                Some(b"\x1b[>") => b'>',
+                Some(b"\x1b[<") => b'<',
+                _ => {
+                    i += 1;
+                    continue;
+                }
+            };
             let params_len = rest[3..]
                 .iter()
                 .take_while(|b| b.is_ascii_digit() || **b == b';')
@@ -181,18 +205,77 @@ impl TermModes {
                 }
                 return;
             };
-            if matches!(final_byte, b'h' | b'l') {
-                let on = final_byte == b'h';
-                for param in rest[3..3 + params_len].split(|b| *b == b';') {
-                    match param {
-                        b"1" => self.app_cursor = on,
-                        b"2004" => self.bracketed_paste = on,
-                        _ => {}
+            let params = &rest[3..3 + params_len];
+            match (prefix, final_byte) {
+                (b'?', b'h' | b'l') => {
+                    let on = final_byte == b'h';
+                    for param in params.split(|b| *b == b';') {
+                        match param {
+                            b"1" => self.app_cursor = on,
+                            b"25" => self.cursor_hidden = !on,
+                            b"47" | b"1047" | b"1049" => self.alt_screen = on,
+                            b"1000" => self.mouse_x10 = on,
+                            b"1002" => self.mouse_button = on,
+                            b"1003" => self.mouse_any = on,
+                            b"1004" => self.focus_events = on,
+                            b"1006" => self.mouse_sgr = on,
+                            b"2004" => self.bracketed_paste = on,
+                            _ => {}
+                        }
                     }
                 }
+                (b'>', b'u') => {
+                    let flags = std::str::from_utf8(params)
+                        .ok()
+                        .and_then(|s| s.parse::<u8>().ok())
+                        .unwrap_or(0);
+                    self.kitty_keyboard = (flags != 0).then_some(flags);
+                }
+                (b'<', b'u') => {
+                    self.kitty_keyboard = None;
+                }
+                _ => {}
             }
             i += 3 + params_len + 1;
         }
+    }
+
+    /// Sequences needed to put the host terminal into the exact private/keyboard modes
+    /// this child enabled before it was attached.
+    #[must_use]
+    pub fn restore_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        if self.alt_screen {
+            out.extend_from_slice(b"\x1b[?1049h");
+        }
+        if self.app_cursor {
+            out.extend_from_slice(b"\x1b[?1h");
+        }
+        if self.mouse_x10 {
+            out.extend_from_slice(b"\x1b[?1000h");
+        }
+        if self.mouse_button {
+            out.extend_from_slice(b"\x1b[?1002h");
+        }
+        if self.mouse_any {
+            out.extend_from_slice(b"\x1b[?1003h");
+        }
+        if self.focus_events {
+            out.extend_from_slice(b"\x1b[?1004h");
+        }
+        if self.mouse_sgr {
+            out.extend_from_slice(b"\x1b[?1006h");
+        }
+        if self.bracketed_paste {
+            out.extend_from_slice(b"\x1b[?2004h");
+        }
+        if let Some(flags) = self.kitty_keyboard {
+            out.extend_from_slice(format!("\x1b[>{flags}u").as_bytes());
+        }
+        if self.cursor_hidden {
+            out.extend_from_slice(b"\x1b[?25l");
+        }
+        out
     }
 
     /// The bytes of `step` in the cursor-key mode the child is in.
@@ -1587,6 +1670,20 @@ mod tests {
         assert!(!modes.bracketed_paste && !modes.app_cursor);
         assert_eq!(modes.key_for(FolderStep::MoveUp), b"\x1b[A");
         assert_eq!(modes.typed_text("go"), Ok(b"go".to_vec()));
+
+        // Alternate screen, mouse tracking, focus reporting, hidden cursor, and Kitty keyboard.
+        modes.feed(b"\x1b[?1049h\x1b[?1000;1006h\x1b[?1004h\x1b[?25l\x1b[>");
+        modes.feed(b"7u");
+        assert!(modes.alt_screen && modes.mouse_x10 && modes.mouse_sgr && modes.focus_events);
+        assert!(modes.cursor_hidden);
+        assert_eq!(modes.kitty_keyboard, Some(7));
+        assert_eq!(
+            modes.restore_bytes(),
+            b"\x1b[?1049h\x1b[?1000h\x1b[?1004h\x1b[?1006h\x1b[>7u\x1b[?25l"
+        );
+        modes.feed(b"\x1b[?1049l\x1b[?25h\x1b[<1u");
+        assert!(!modes.alt_screen && !modes.cursor_hidden);
+        assert_eq!(modes.kitty_keyboard, None);
     }
 
     /// One representative of each class the typing rules refuse, as a code point.

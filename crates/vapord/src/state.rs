@@ -4891,8 +4891,14 @@ impl DaemonState {
                                 // Check native and work aliases together before making a seat available.
                                 needs_seat_comparison = true;
                             } else {
-                                ledger.observe_account_readiness(&account.id, account.readiness);
+                                let next_readiness = account.readiness;
+                                let folder_blocked =
+                                    vapor_providers::onboarding::managed_folder_blocked_readiness(
+                                        &next_readiness,
+                                    );
+                                ledger.observe_account_readiness(&account.id, next_readiness);
                                 if was_ready
+                                    && folder_blocked
                                     && ledger.accounts().any(|a| {
                                         a.provider == ProviderKind::Codex
                                             && vapor_providers::onboarding::duplicate_readiness(
@@ -4946,11 +4952,11 @@ impl DaemonState {
                         updated = ledger.confirm_account_quota_reset(&account.id).or_else(|| {
                             ledger.set_account_readiness(&account.id, AccountReadiness::Ready)
                         });
-                        if updated.as_ref().is_some_and(|row| {
-                            vapor_providers::onboarding::duplicate_readiness(
-                                &vapor_core::lease::provider_readiness(row),
-                            )
-                        }) {
+                        if updated.is_some()
+                            && ledger
+                                .accounts()
+                                .any(|a| a.provider == ProviderKind::Codex && a.id != account.id)
+                        {
                             needs_seat_comparison = true;
                         }
                     }

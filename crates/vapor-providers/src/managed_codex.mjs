@@ -115,28 +115,33 @@ async function run() {
           config: cfg,
           id: p.id,
         });
-        const sessionProfile = qualification.lockDir
-          ? qualification
-          : {
-              id: p.id,
-              profileKey,
-              accountKey: qualification.accountKey ?? null,
-              lockDir: join(dirname(homes.work.home), "runtime"),
-            };
-        const managed =
-          typeof sessions?.managedSessions === "function"
-            ? await sessions.managedSessions(sessionProfile)
-            : null;
         const row = pool?.accounts?.find((a) => a.id === p.id);
-        if (qualification.custody === "needs_reconciliation" || managed?.open?.length)
+        if (qualification.custody === "needs_reconciliation")
           reason = "needs_reconciliation";
-        else if (qualification.busy) reason = "busy";
-        else if (!qualification.qualified) reason = "qualification_expired";
-        else if (row?.quotaLimited || row?.state === "cooldown")
-          reason = "quota_limited";
-        else if (pool?.holdBack) reason = "reserve_held";
-        else if (row?.usable === true && qualification.custody === "available")
-          reason = "ready";
+        else {
+          const sessionProfile = {
+            ...qualification,
+            id: p.id,
+            profileKey,
+            accountKey: qualification.accountKey ?? null,
+            lockDir:
+              qualification.lockDir ??
+              homes.work.lockDir ??
+              join(dirname(homes.work.home), "runtime"),
+          };
+          const managed =
+            typeof sessions?.managedSessions === "function"
+              ? await sessions.managedSessions(sessionProfile)
+              : null;
+          if (managed?.open?.length) reason = "needs_reconciliation";
+          else if (qualification.busy) reason = "busy";
+          else if (!qualification.qualified) reason = "qualification_expired";
+          else if (row?.quotaLimited || row?.state === "cooldown")
+            reason = "quota_limited";
+          else if (pool?.holdBack) reason = "reserve_held";
+          else if (row?.usable === true && qualification.custody === "available")
+            reason = "ready";
+        }
       } catch (error) {
         if (error?.reason === "profile_busy" || error?.code === "ELOCKED") reason = "busy";
         if (error?.reason === "profile_quarantined") reason = "needs_reconciliation";
