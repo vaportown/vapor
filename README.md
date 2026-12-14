@@ -229,7 +229,8 @@ Run `vapor mission setup` in your project directory. The agent asks about the br
 
 Set a daily fuel allowance, a savings cap, and an estimate for each pass. One fuel represents one cent of API-equivalent usage at Trail’s standard rates. If a pass spends more than estimated, it can finish. Future passes wait until the allowance covers their estimate. For a one-time allowance, set the daily rate to zero. To share an allowance across Missions, use `vapor mission share` with a weight for each member.
 
-Use `vapor routing setup` to discuss the models you prefer for taste, complex work, and routine work. Vapor checks which models an enrolled CLI can run and requests the highest supported effort in the first available family. [Set up and steer a Mission](docs/missions.md) · [Walk through the app](https://vapor.town/app#missions)
+Use `vapor routing setup` to discuss the models you prefer for taste, complex work, and routine work. Vapor selects the newest eligible model in the first available family.
+If Codex offers Astra with both `persistent` and `max`, Vapor requests `persistent`. [Set up and steer a Mission](docs/missions.md) · [Walk through the app](https://vapor.town/app#missions)
 
 [Open a reviewed Sessions view](docs/reviewed-sessions.md) to follow selected work in a personal terminal table.
 

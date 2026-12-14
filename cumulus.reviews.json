@@ -14,8 +14,8 @@
   "development.checks": {
     "assessment": "supported",
     "date": "2026-12-14",
-    "evidence": "Setup d980473d installs Cumulus 0.12.0. The native spec command with no Python on PATH matched the pinned accepted rule for one trail per session and the sibling lookup. The Field command found line 118 and the two validation sites for one through eight observations. The vlint 0.9.2 walk passed, including the two status groups and the compact search and recovery screens.",
-    "fingerprint": "a8c7968b628e2d139ec03aa026fbca27a5a06673e11d45dc91b0c7c1f79042c4"
+    "evidence": "Cumulus 0.13.0 matched the trail rule and Field limit at guide line 118. Both --verify-pin and the pinned gate passed at dd70bb04. Changing only the lock commit to 96dcc8ce left the local checksum valid but both comparisons rejected the different index. Both guides and the justfile point at the same vlint 0.9.3 archive. Its map included find-session and the walk passed at both widths.",
+    "fingerprint": "51927cd5decc74c45a408ff8e0ce15e1708de1704d5989a696e6cc7168d3ccce"
   },
   "development.diagram": {
     "assessment": "supported",
@@ -56,8 +56,8 @@
   "field.replay": {
     "assessment": "supported",
     "date": "2026-12-14",
-    "evidence": "Cumulus 0.12.0 matched the limit in valid_body to the passage at docs/field-memory.md line 118. The shell and Rust replays covered a move, changed qualifiers and limits, duplicate text, absent and expired reviews, and Field permission checks. Restoring support between two reads reproduced a stale citation before the fix. One strict export supplies a healthy refresh. Missing assessments, invalid output, and interrupted refreshes withheld citations. Pending text remained searchable for repair.",
-    "fingerprint": "50b3c28267ce61ca26c45225ed9c54f08195eb8137ce27d90a2f4cfd72511e21"
+    "evidence": "The signed Cumulus 0.13.0 release located docs/field-memory.md line 118 and the one-to-eight limit in valid_body. The shell and Rust replays passed for moves, duplicate passages, edits to evidence limits and text, missing, expired, and restored assessments, and interrupted refreshes. A healthy refresh read the CLI once. Pending text stayed searchable without citations. Purpose, expiry, protection, and revocation checks denied access.",
+    "fingerprint": "a8d51eefbd9050b3763712f467b193f722830873bd4f5b183460e74f0003566c"
   },
   "field.search": {
     "assessment": "supported",
@@ -149,6 +149,18 @@
     "evidence": "At 3e70c6a the service checks the opt-in value and the wrapper requires automatic continuation and current approval. The store test claimed a pass once. The daemon refused an invalidated preview and a reused process ID. Wrapper tests required the exact draft and rechecked freshness before typing and pressing Enter. The deadline tests rejected ten seconds on either clock. The shared input loop defers a retry while a reminder holds the composer.",
     "fingerprint": "9e6679276af6477585ea0c182815fc0295ce3e9535e577de65f097c31ebb4947"
   },
+  "mission.effort": {
+    "assessment": "supported",
+    "date": "2026-12-14",
+    "evidence": "The 16 provider routing tests at 6f1b63e selected persistent for Astra over max and ultra, max for Sol over persistent, and ultra for Astra with medium and ultra. The selectors passed 256 subsets in ascending and descending order and with duplicates and unknowns. Launch arguments and preview use the chosen effort. The setup test failed when the prompt asked for the highest supported effort. It passed after the prompt asked for each route’s requested effort. All five Mission CLI tests passed. The routed PTY test observed max on Claude and high on Antigravity. Dropping the route, its extra arguments, or the preview request reopens the effort review. Adjacent prompt and resume edits stay quiet.",
+    "fingerprint": "48d993ff53af2352468d2770ae1ec5b71ad60b7912f57a09cb86e1a1984ce837"
+  },
+  "mission.families": {
+    "assessment": "supported",
+    "date": "2026-12-14",
+    "evidence": "At 6f1b63e, the eight vapor-core mission_routing tests and 16 vapor-providers routing tests passed. All three guide rows match the complete default orders, including Carbon after Fable for complex work. The simulated CLIs returned Fable first for taste, Astra for complex work, and Opus for routine work. Astra 12.11 outranked 12.9. Returning the sorted routes in reverse reopened both routing reviews.",
+    "fingerprint": "97936b85e81e721a8920bec3ad9f2a42f52c5e158fa6ac8d8efd22e07160015b"
+  },
   "mission.replay": {
     "assessment": "supported",
     "date": "2026-12-13",
@@ -206,8 +218,8 @@
   "review.passages": {
     "assessment": "supported",
     "date": "2026-12-14",
-    "evidence": "The CI action d980473d returned the signed 0.12.0 release. In a disposable checkout, three rollback qualifiers reopened only update.rollback, with no source findings. The source filter and two heading controls stayed empty. Removing, expiring, or contradicting pro.monthly blocked the gate and even a filtered export. I replayed the commands, changed the inline and fenced examples, changed each CI pin separately, and restored the identical 390 passages.",
-    "fingerprint": "332903f93054875ca2312382741442b0d8f777f5f5e93e7747a62963589aefa7"
+    "evidence": "CI setup 54335460 and the tap agree on the signed 0.13.0 release. In a disposable checkout the rollback qualifier reopened only update.rollback. The heading edits added no claims. The source filter skipped both kinds of edit. Missing or expired pro.monthly evidence blocked the required check and a filtered strict export. 50 edits on disk matched their cases, including the two action pins and the fenced and inline commands.",
+    "fingerprint": "1090c3d9bac0aeda0402815e50bfaf9be92a698a5f37ea61348dac7fe69a8f5f"
   },
   "rotation.handoff": {
     "assessment": "supported",
@@ -284,8 +296,8 @@
   "terminal.replay": {
     "assessment": "supported",
     "date": "2026-12-14",
-    "evidence": "The first SVG showed only Working. Requiring both labels failed until the waiting fixture had a pending approval. With vlint 0.9.2, the 110-column list showed Needs you, Search receipts, Working, and Review sidebar in order. At 54 columns the prompt and headline, empty result, and recovered list matched steps two through four. Both output variables produced identical SVGs and VLINT_WALK_DIR took priority.",
-    "fingerprint": "8adc05ed6f1989f9a978e5b2937c9b37c05ed0e99f08c495a48f2e8737611a4f"
+    "evidence": "The vlint 0.9.3 find-session replay passed 61 journey tests and 14 render tests. At 110 columns, the list showed Needs you, Search receipts, Working, and Review sidebar in order. At 54 columns, the selected prompt and headline, empty search, and restored pair matched the guide. The focused replay produced four byte-identical SVGs for both output variables and the pinned walk. VLINT_WALK_DIR took priority.",
+    "fingerprint": "51eeb8dd8959ac53c901868efde1d2d516b10b7d05423c91328408253ef92313"
   },
   "trail.approvals": {
     "assessment": "supported",
