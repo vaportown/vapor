@@ -531,7 +531,17 @@ impl From<String> for ReviewFailure {
     }
 }
 
+impl From<&str> for ReviewFailure {
+    fn from(error: &str) -> Self {
+        Self::Unavailable(error.to_owned())
+    }
+}
+
 impl ReviewFailure {
+    fn late_decision() -> Self {
+        Self::Deadline("The judge missed its deadline.".into())
+    }
+
     #[must_use]
     pub fn into_message(self) -> String {
         match self {
@@ -541,6 +551,7 @@ impl ReviewFailure {
 }
 
 pub type ReviewResult = Result<(Verdict, ApprovalJudge), ReviewFailure>;
+type Attempt<T = Verdict> = Result<T, ReviewFailure>;
 
 impl StandbyTicket {
     /// Run the configured judges in order. A missed or disabled standby uses
@@ -632,6 +643,7 @@ const INPUT_CLOSED: &str = "the reviewer closed its input";
 const INPUT_TIMEOUT: &str = "timed out sending the review request";
 const EARLY_REPLY: &str = "the reviewer answered before the question";
 const OUTPUT_CLOSED: &str = "the reviewer closed its output";
+const OUTPUT_TIMEOUT: &str = "timed out waiting for the reviewer's output";
 const OUTPUT_LIMIT: &str = "the reviewer exceeded its output limit";
 
 // spec[impl approval-request.reread]
@@ -698,6 +710,26 @@ impl Review<'_> {
         })
     }
 
+    // spec[impl approval-request.judge.unavailable]
+    // A complete decision that crosses the deadline while we verify
+    // delivery must leave the request to the person. Retrying here could
+    // replace a request for help with another reviewer's approval.
+    fn finish<T>(
+        self,
+        answer: T,
+        delivery: Option<mpsc::Receiver<()>>,
+        deadline: Instant,
+    ) -> Attempt<T> {
+        if let Some(receipt) = delivery {
+            self.confirm_delivery(receipt, deadline)?;
+        }
+        self.check()?;
+        if Instant::now() >= deadline {
+            return Err(ReviewFailure::late_decision());
+        }
+        Ok(answer)
+    }
+
     fn receive<T>(
         self,
         replies: &mpsc::Receiver<T>,
@@ -707,18 +739,13 @@ impl Review<'_> {
         loop {
             self.check()?;
             let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                return Err(failure(mpsc::RecvTimeoutError::Timeout));
-            }
-            // A reply wakes the receiver immediately. A quiet worker must
-            // also notice a takeover, a new menu, or a policy change.
+            // Bound the wait. Keep a reply or receipt already in hand if
+            // checking the session crosses the deadline. Only finish()
+            // can admit the decoded answer, after checking the time.
             match replies.recv_timeout(left.min(Duration::from_millis(50))) {
                 Err(mpsc::RecvTimeoutError::Timeout) if Instant::now() < deadline => continue,
                 result => {
                     self.check()?;
-                    if Instant::now() >= deadline {
-                        return Err(failure(mpsc::RecvTimeoutError::Timeout));
-                    }
                     return result.map_err(failure);
                 }
             }
@@ -730,10 +757,12 @@ impl Review<'_> {
         output: &mpsc::Receiver<Result<Vec<u8>, String>>,
         deadline: Instant,
     ) -> Result<Vec<u8>, String> {
-        // An exit between polls can arrive after the allotted time.
-        // Finishing the output must respect the same deadline as delivery.
+        // An exit between polls cannot begin a new read after expiry.
+        if Instant::now() >= deadline {
+            return Err(OUTPUT_TIMEOUT.into());
+        }
         self.receive(output, deadline, |error| match error {
-            mpsc::RecvTimeoutError::Timeout => "timed out waiting for the reviewer's output".into(),
+            mpsc::RecvTimeoutError::Timeout => OUTPUT_TIMEOUT.into(),
             mpsc::RecvTimeoutError::Disconnected => "the client's output did not end".into(),
         })?
     }
@@ -745,7 +774,7 @@ fn run_judge_with(
     session: Option<&AccountId>,
     review: Review<'_>,
     local: impl Fn(&AccountRecord) -> bool,
-    run: impl FnMut(&JudgeChoice, &AccountRecord, Duration) -> Result<Verdict, String>,
+    run: impl FnMut(&JudgeChoice, &AccountRecord, Duration) -> Attempt,
     local_ml: impl FnOnce() -> Option<Result<(Verdict, ApprovalJudge), String>>,
 ) -> ReviewResult {
     review.check()?;
@@ -779,7 +808,7 @@ fn try_judges<'a, I: Iterator<Item = (&'a AccountRecord, bool)>>(
     review: Review<'_>,
     mut failures: Vec<String>,
     pool: impl Fn(&JudgeChoice) -> I,
-    mut run: impl FnMut(&JudgeChoice, &AccountRecord, Duration) -> Result<Verdict, String>,
+    mut run: impl FnMut(&JudgeChoice, &AccountRecord, Duration) -> Attempt,
     clock: impl Fn() -> Instant,
 ) -> ReviewResult {
     // spec[impl approval-request.judge.unavailable]
@@ -839,17 +868,10 @@ fn try_judges<'a, I: Iterator<Item = (&'a AccountRecord, bool)>>(
             let result = run(choice, account, budget);
             review.check()?;
             let elapsed = clock().saturating_duration_since(attempt_started);
-            if elapsed >= budget {
-                timed_out = true;
-                // A late decision cannot authorize a key or be retried
-                // for a different answer, including a request for help.
-                if result.is_ok() {
-                    return Err(ReviewFailure::Deadline(
-                        "The judge missed its deadline.".into(),
-                    ));
-                }
-            }
+            timed_out |= elapsed >= budget;
             match result {
+                Err(error @ ReviewFailure::Deadline(_)) => return Err(error),
+                Ok(_) if elapsed >= budget => return Err(ReviewFailure::late_decision()),
                 Ok(verdict) => {
                     return Ok((
                         verdict,
@@ -860,7 +882,7 @@ fn try_judges<'a, I: Iterator<Item = (&'a AccountRecord, bool)>>(
                         },
                     ));
                 }
-                Err(e) => failures.push(format!(
+                Err(ReviewFailure::Unavailable(e)) => failures.push(format!(
                     "{name}: attempt {}/{count} failed after {} ms: {e}",
                     index + 1,
                     elapsed.as_millis(),
@@ -1099,7 +1121,7 @@ fn run_one(
     timeout: Duration,
     allow_model_fallback: bool,
     review: Review<'_>,
-) -> Result<Verdict, String> {
+) -> Attempt {
     review.check()?;
     let verdict = match choice.provider {
         ProviderKind::Claude => {
@@ -1269,7 +1291,7 @@ impl StandbyReader<'_> {
         }
     }
 
-    fn verdict(&mut self) -> Result<Verdict, String> {
+    fn verdict(&mut self) -> Attempt {
         let provider = self.provider;
         let answer = read_standby(
             (&mut *self).take(MAX_OUTPUT_BYTES as u64 + 1),
@@ -1278,11 +1300,8 @@ impl StandbyReader<'_> {
         )
         .map_err(|e| self.failure.take().unwrap_or(e))?;
         // A decision, unlike a failure, needs the writer's receipt.
-        if let Some(delivery) = self.delivery.take() {
-            self.review.confirm_delivery(delivery, self.deadline)?;
-        }
-        self.remaining()?;
-        Ok(answer)
+        self.review
+            .finish(answer, self.delivery.take(), self.deadline)
     }
 }
 
@@ -1397,12 +1416,7 @@ fn read_standby<R: Read>(
 }
 
 impl StandbyWorker {
-    fn send(
-        &mut self,
-        payload: &Value,
-        deadline: Instant,
-        review: Review<'_>,
-    ) -> Result<Verdict, String> {
+    fn send(&mut self, payload: &Value, deadline: Instant, review: Review<'_>) -> Attempt {
         let stdin = self
             .stdin
             .take()
@@ -1556,7 +1570,7 @@ fn run_claude_warm_or_cold(
     prompt: &str,
     timeout: Duration,
     review: Review<'_>,
-) -> Result<Verdict, String> {
+) -> Attempt {
     if let Some(mut worker) = standby.take(choice, account) {
         let deadline = Instant::now() + timeout;
         let payload = serde_json::json!({
@@ -1586,7 +1600,7 @@ fn run_agy_warm_or_cold(
     prompt: &str,
     timeout: Duration,
     review: Review<'_>,
-) -> Result<Verdict, String> {
+) -> Attempt {
     let deadline = Instant::now() + timeout;
     let mut worker = match standby.take(choice, account) {
         Some(worker) => worker,
@@ -1695,13 +1709,13 @@ fn run_codex_isolated(
     timeout: Duration,
     allow_model_fallback: bool,
     review: Review<'_>,
-) -> Result<Verdict, String> {
+) -> Attempt {
     let dir = PrivateTempDir::create()?;
     let schema_path = dir.path().join("verdict-schema.json");
     fs::write(&schema_path, VERDICT_SCHEMA)
         .map_err(|e| format!("cannot write verdict schema: {e}"))?;
     let model = (!choice.model.trim().is_empty()).then_some(choice.model.as_str());
-    let attempt = |model: Option<&str>, budget: Duration| -> Result<Verdict, String> {
+    let attempt = |model: Option<&str>, budget: Duration| -> Attempt {
         let args = codex_judge_argv(model, &schema_path);
         review.check()?;
         let (command, _dir) = isolated_command(choice.provider, account, None, &args)?;
@@ -1717,12 +1731,12 @@ fn run_codex_isolated(
     let started = Instant::now();
     match attempt(model, timeout) {
         Ok(verdict) => Ok(verdict),
-        Err(first_err)
+        Err(ReviewFailure::Unavailable(first_err))
             if allow_model_fallback && model.is_some() && first_err == "model_unavailable" =>
         {
             let remaining = timeout.saturating_sub(started.elapsed());
             if remaining.is_zero() {
-                return Err(first_err);
+                return Err(first_err.into());
             }
             attempt(None, remaining)
         }
@@ -2193,6 +2207,10 @@ fn run_process(
     run_decoded(command, prompt, timeout, review, Purpose::Raw, |bytes| {
         Ok(bytes.to_vec())
     })
+    .map_err(|failure| match failure {
+        ReviewFailure::Unavailable(reason) => reason,
+        ReviewFailure::Deadline(_) => OUTPUT_TIMEOUT.into(),
+    })
 }
 
 /// Send the question on stdin. Parse at EOF so an unusable reply can end
@@ -2205,7 +2223,7 @@ fn run_decoded<T>(
     review: Review<'_>,
     purpose: Purpose,
     decode: fn(&[u8]) -> Result<T, String>,
-) -> Result<T, String> {
+) -> Attempt<T> {
     review.check()?;
     let deadline = Instant::now() + timeout;
     let mut process = ReviewProcess::spawn(
@@ -2256,7 +2274,8 @@ fn run_decoded<T>(
         }
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
-            return Err(format!("timed out after {}s", timeout.as_secs()));
+            // Without a successful exit a one-shot response is incomplete.
+            return Err(format!("timed out after {}s", timeout.as_secs()).into());
         }
         if let Some(receipt) = &delivery {
             match receipt.try_recv() {
@@ -2312,21 +2331,15 @@ fn run_decoded<T>(
         if let Some(status) = status
             && !status.success()
         {
-            return Err(format!("the client exited with {status}"));
+            return Err(format!("the client exited with {status}").into());
         }
         return Err(OUTPUT_CLOSED.into());
     };
     let status = status.ok_or(INPUT_CLOSED)?;
     if !status.success() {
-        return Err(format!("the client exited with {status}"));
+        return Err(format!("the client exited with {status}").into());
     }
-    if let Some(receipt) = delivery {
-        review.confirm_delivery(receipt, deadline)?;
-    }
-    if Instant::now() >= deadline {
-        return Err("timed out waiting for the reviewer's output".into());
-    }
-    Ok(answer)
+    review.finish(answer, delivery, deadline)
 }
 
 fn codex_error(event: &Value) -> Option<&'static str> {
@@ -4033,7 +4046,10 @@ mod tests {
         let mut worker = standby_fixture("printf x; printf x >&2; kill -STOP $$");
         let (_sent, delivery) = mpsc::channel();
         let mut stream = released_stream(&mut worker, Review(&|| false), delivery);
-        assert_eq!(stream.verdict().unwrap_err(), "The request left review.");
+        assert_eq!(
+            stream.verdict().unwrap_err(),
+            ReviewFailure::Unavailable("The request left review.".into())
+        );
         let mut marker = [0];
         stream.stdout.read_exact(&mut marker).unwrap();
         assert_eq!(marker, *b"x");
@@ -4267,6 +4283,90 @@ mod tests {
             );
             assert_eq!(grants, expected.map(secs), "{timeout}/{first}");
             assert!(matches!(result, Err(ReviewFailure::Deadline(_))));
+        }
+    }
+
+    // spec[verify approval-request.judge.unavailable]
+    #[test]
+    fn no_receipt_and_a_late_receipt_are_different_failures() {
+        let deadline = Instant::now();
+        let (sent, receipt) = mpsc::channel();
+        let absent = Review::ALWAYS.finish((), Some(receipt), deadline);
+        assert_eq!(
+            absent.unwrap_err(),
+            ReviewFailure::Unavailable(INPUT_TIMEOUT.into())
+        );
+        drop(sent);
+
+        let (sent, receipt) = mpsc::channel();
+        drop(sent);
+        let failed = Review::ALWAYS.finish((), Some(receipt), deadline);
+        assert_eq!(
+            failed.unwrap_err(),
+            ReviewFailure::Unavailable(INPUT_CLOSED.into())
+        );
+
+        let (sent, receipt) = mpsc::channel();
+        sent.send(()).unwrap();
+        let late = Review::ALWAYS.finish((), Some(receipt), deadline);
+        assert!(matches!(late, Err(ReviewFailure::Deadline(_))));
+    }
+
+    // spec[verify approval-request.reread]
+    #[test]
+    fn a_takeover_after_receipt_discards_the_answer() {
+        let (sent, receipt) = mpsc::channel();
+        sent.send(()).unwrap();
+        let first = std::cell::Cell::new(true);
+        let current = || first.replace(false);
+        let result = Review(&current).finish((), Some(receipt), Instant::now());
+        assert_eq!(
+            result.unwrap_err(),
+            ReviewFailure::Unavailable("The request left review.".into())
+        );
+    }
+
+    // spec[verify approval-request.judge.unavailable]
+    #[test]
+    fn the_last_delivery_check_cannot_turn_a_decision_into_a_retry() {
+        let config = JudgeConfig::default();
+        let fixture = account("claude:review", ProviderKind::Claude);
+        for delivered in [true, false] {
+            for advice in [true, false] {
+                let mut calls = 0;
+                let now = std::cell::Cell::new(Instant::now());
+                let result = try_judges(
+                    &config,
+                    Review::ALWAYS,
+                    vec![],
+                    |_| std::iter::once((&fixture, false)),
+                    |_, _, budget| {
+                        calls += 1;
+                        if calls > 1 {
+                            return Ok(Verdict::Approve {
+                                rationale: "other".into(),
+                            });
+                        }
+                        let (sent, receipt) = mpsc::channel();
+                        sent.send(()).unwrap();
+                        let rationale = "at deadline".into();
+                        let decision = if advice {
+                            Verdict::Escalate { rationale }
+                        } else {
+                            Verdict::Approve { rationale }
+                        };
+                        now.set(now.get() + budget);
+                        Review::ALWAYS.finish(
+                            decision,
+                            (!delivered).then_some(receipt),
+                            Instant::now(),
+                        )
+                    },
+                    || now.get(),
+                );
+                assert_eq!(calls, 1, "{result:?}");
+                assert!(matches!(result, Err(ReviewFailure::Deadline(_))));
+            }
         }
     }
 
@@ -4516,7 +4616,10 @@ mod tests {
             parse_codex_jsonl,
         )
         .unwrap_err();
-        assert_eq!(error, "the reviewer reported a usage limit");
+        assert_eq!(
+            error,
+            ReviewFailure::Unavailable("the reviewer reported a usage limit".into())
+        );
     }
 
     // spec[verify approval-request.judge.unavailable]
@@ -4766,7 +4869,7 @@ mod tests {
         let mut pipe = released_stream(&mut worker, Review::ALWAYS, delivery);
         assert_eq!(
             pipe.verdict().unwrap_err(),
-            "the reviewer reported an error"
+            ReviewFailure::Unavailable("the reviewer reported an error".into())
         );
     }
 
@@ -4789,7 +4892,10 @@ mod tests {
             true
         };
         let mut pipe = released_stream(&mut worker, Review(&current), delivery);
-        assert_eq!(pipe.verdict().unwrap_err(), INPUT_CLOSED);
+        assert_eq!(
+            pipe.verdict().unwrap_err(),
+            ReviewFailure::Unavailable(INPUT_CLOSED.into())
+        );
     }
 
     // spec[verify approval-request.judge.unavailable]
@@ -4799,7 +4905,10 @@ mod tests {
         let (sent, delivery) = mpsc::channel();
         drop(sent);
         let mut pipe = released_stream(&mut worker, Review::ALWAYS, delivery);
-        assert_eq!(pipe.verdict().unwrap_err(), INPUT_CLOSED);
+        assert_eq!(
+            pipe.verdict().unwrap_err(),
+            ReviewFailure::Unavailable(INPUT_CLOSED.into())
+        );
     }
 
     #[test]
@@ -4815,7 +4924,10 @@ mod tests {
         );
         let deadline = Instant::now() + Duration::from_secs(5);
         let result = worker.send(&Value::String("question".into()), deadline, Review::ALWAYS);
-        assert_eq!(result.unwrap_err(), EARLY_REPLY);
+        assert_eq!(
+            result.unwrap_err(),
+            ReviewFailure::Unavailable(EARLY_REPLY.into())
+        );
     }
 
     #[test]
@@ -4837,7 +4949,10 @@ mod tests {
                 checks.get() < 32
             }),
         );
-        assert_eq!(result.unwrap_err(), "the reviewer reported an error");
+        assert_eq!(
+            result.unwrap_err(),
+            ReviewFailure::Unavailable("the reviewer reported an error".into())
+        );
     }
 
     #[test]
@@ -4859,7 +4974,10 @@ mod tests {
             Instant::now() + Duration::from_secs(5),
             Review(&active),
         );
-        assert_eq!(result.unwrap_err(), EARLY_REPLY);
+        assert_eq!(
+            result.unwrap_err(),
+            ReviewFailure::Unavailable(EARLY_REPLY.into())
+        );
     }
 
     #[test]
@@ -4875,7 +4993,10 @@ mod tests {
             Instant::now() + Duration::from_secs(5),
             Review(&active),
         );
-        assert_eq!(result.unwrap_err(), "The request left review.");
+        assert_eq!(
+            result.unwrap_err(),
+            ReviewFailure::Unavailable("The request left review.".into())
+        );
     }
 
     #[test]
@@ -4919,7 +5040,10 @@ mod tests {
             Instant::now() + Duration::from_secs(5),
             Review::ALWAYS,
         );
-        assert_eq!(result.unwrap_err(), "the reviewer closed its input");
+        assert_eq!(
+            result.unwrap_err(),
+            ReviewFailure::Unavailable("the reviewer closed its input".into())
+        );
     }
 
     #[test]
@@ -4990,7 +5114,10 @@ mod tests {
             Purpose::Review,
             parse_codex_jsonl,
         );
-        assert_eq!(result.unwrap_err(), "the reviewer reported a usage limit");
+        assert_eq!(
+            result.unwrap_err(),
+            ReviewFailure::Unavailable("the reviewer reported a usage limit".into())
+        );
     }
 
     // spec[verify approval-request.judge.unavailable]
@@ -5009,7 +5136,10 @@ mod tests {
             Purpose::Review,
             parse_codex_jsonl,
         );
-        assert_eq!(result.unwrap_err(), "the reviewer closed its output");
+        assert_eq!(
+            result.unwrap_err(),
+            ReviewFailure::Unavailable("the reviewer closed its output".into())
+        );
     }
 
     // spec[verify approval-request.judge.unavailable]
@@ -5118,7 +5248,7 @@ mod tests {
         );
         assert_eq!(
             result.unwrap_err(),
-            "the reviewer did not return a valid verdict"
+            ReviewFailure::Unavailable("the reviewer did not return a valid verdict".into())
         );
     }
 
@@ -5155,7 +5285,11 @@ mod tests {
                     Purpose::Review,
                     parse_codex_jsonl,
                 );
-                assert_eq!(result.unwrap_err(), expected, "{end}");
+                assert_eq!(
+                    result.unwrap_err(),
+                    ReviewFailure::Unavailable(expected.into()),
+                    "{end}"
+                );
             }
         }
     }
