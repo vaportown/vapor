@@ -1066,6 +1066,14 @@ mod tests {
         }
     }
 
+    // An inherited managed CODEX_HOME would cause the daemon to skip these probes.
+    fn codex_account(home: &Path, name: &str) -> AccountRecord {
+        AccountRecord {
+            config_dir: Some(home.join(".codex").to_string_lossy().into_owned()),
+            ..sample_account(&format!("codex:{name}"), name, ProviderKind::Codex)
+        }
+    }
+
     #[tokio::test]
     async fn cached_reset_offer_requires_current_native_payer() {
         let account = sample_account("claude:reset-payer-test", "Old label", ProviderKind::Claude);
@@ -1158,8 +1166,8 @@ mod tests {
 
         let accounts = vec![
             sample_account("claude:hraness", "hraness", ProviderKind::Claude),
-            sample_account("codex:team-codex", "team-codex", ProviderKind::Codex),
-            sample_account("codex:unknown", "unknown", ProviderKind::Codex),
+            codex_account(&home, "team-codex"),
+            codex_account(&home, "unknown"),
         ];
 
         let updated = probe_local_usage_with_bins(
@@ -1697,7 +1705,7 @@ fi
         let state_path = home.join("pool.json");
         let state = DaemonState::new(RoutingPolicy::default(), Some(state_path.clone()), None);
         state
-            .upsert_account(sample_account("codex:work", "work", ProviderKind::Codex))
+            .upsert_account(codex_account(&home, "work"))
             .await
             .unwrap();
 
@@ -1811,6 +1819,7 @@ printf '{"type":"result","subtype":"success","num_turns":0,"total_cost_usd":0,"r
         vapor_test_support::write_executable(
             &fake_codex,
             r#"#!/bin/sh
+[ "$CODEX_HOME" = "${0%/*}/.codex" ] || exit 1
 while IFS= read -r line; do
   case "$line" in
     *'"method":"initialize"'*)
@@ -1833,7 +1842,7 @@ done
 
         let accounts = vec![
             sample_account("claude:native-c", "native-c", ProviderKind::Claude),
-            sample_account("codex:native-x", "native-x", ProviderKind::Codex),
+            codex_account(&home, "native-x"),
         ];
 
         // 1. Native Claude and Codex succeed and take precedence over usage.json.
@@ -1899,11 +1908,7 @@ done
         );
 
         // 2. When codex binary is missing, gracefully falls back to usage.json.
-        let fallback_accounts = vec![sample_account(
-            "codex:fallback-x",
-            "fallback-x",
-            ProviderKind::Codex,
-        )];
+        let fallback_accounts = vec![codex_account(&home, "fallback-x")];
         let fallback = probe_local_usage_with_bins(
             &fallback_accounts,
             &home,
