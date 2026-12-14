@@ -486,13 +486,28 @@ fn stale_codex_session_limit(
     if !from_full_window {
         return false;
     }
-    let windows: Vec<&QuotaWindow> = all_usage_windows(fresh_usage).collect();
-    !windows.is_empty()
-        && windows.iter().any(|w| w.resets_at_secs.is_some())
-        && windows.iter().all(|w| {
+    // A missing window can leave the other meter unchanged. Look for a new
+    // reset on an ordinary Codex meter before lifting the session limit.
+    let moved = fresh_usage
+        .five_hour
+        .iter()
+        .chain(&fresh_usage.weekly)
+        .filter_map(|w| w.resets_at_secs)
+        .any(|at| {
+            previous_usage
+                .into_iter()
+                .flat_map(all_usage_windows)
+                .all(|old| {
+                    old.resets_at_secs
+                        .is_none_or(|before| at.abs_diff(before) > RESET_JITTER_SECS)
+                })
+        });
+    moved
+        && all_usage_windows(fresh_usage).all(|w| {
             w.used < BasisPoints::FULL
-                && w.resets_at_secs
-                    .is_none_or(|at| at.abs_diff(*limit_until) > RESET_JITTER_SECS)
+                && w.resets_at_secs.is_some_and(|at| {
+                    at > now_secs && at.abs_diff(*limit_until) > RESET_JITTER_SECS
+                })
         })
 }
 
@@ -2112,17 +2127,36 @@ printf '{"type":"result","subtype":"success","num_turns":0,"total_cost_usd":0,"r
             now
         ));
 
-        // 1-hour fallback limits (no full window in previous usage) must stay active.
+        // An open weekly meter cannot clear a session limit without a fresh primary reset.
+        for reset in [None, Some(now - 1), Some(now)] {
+            let mut partial = open_other.clone();
+            partial.five_hour = Some(QuotaWindow {
+                used: BasisPoints(2_000),
+                resets_at_secs: reset,
+                window_secs: FIVE_HOUR_WINDOW_SECS,
+            });
+            assert!(!stale_codex_session_limit(&limit_seen, None, &partial, now));
+        }
+
+        // A session limit can end before the next reset an open meter names.
+        let mut account = sample_account("codex:default", "Default", ProviderKind::Codex);
+        account.usage = Some(open_other.clone());
+        let until = vapor_core::ranking::limit_seen_until(&account, now);
+        assert!(until < open_other.weekly.as_ref().unwrap().resets_at_secs.unwrap());
         let one_hour_fallback = AccountReadiness::Limited {
-            resets_at_secs: Some(now + LIMIT_SEEN_FALLBACK_SECS),
+            resets_at_secs: Some(until),
             reason: vapor_core::ranking::LIMIT_SEEN.into(),
         };
-        assert!(!stale_codex_session_limit(
-            &one_hour_fallback,
-            Some(&open_other),
-            &open_other,
-            now
-        ));
+        for at in [now, now + 1] {
+            let mut fresh = open_other.clone();
+            fresh.observed_at_secs = at;
+            assert!(!stale_codex_session_limit(
+                &one_hour_fallback,
+                account.usage.as_ref(),
+                &fresh,
+                at
+            ));
+        }
 
         // A real short (< 1h remaining) full window from previous usage does clear when replaced.
         let short_full_prev = UsageSnapshot {
@@ -2146,6 +2180,22 @@ printf '{"type":"result","subtype":"success","num_turns":0,"total_cost_usd":0,"r
             &open_other,
             now
         ));
+
+        // A missing primary leaves the same weekly meter on this and later probes.
+        let mut both = open_other.clone();
+        both.five_hour = Some(QuotaWindow {
+            used: BasisPoints::FULL,
+            resets_at_secs: Some(1_797_656_435),
+            window_secs: FIVE_HOUR_WINDOW_SECS,
+        });
+        for previous in [&both, &open_other] {
+            assert!(!stale_codex_session_limit(
+                &limit_seen,
+                Some(previous),
+                &open_other,
+                now
+            ));
+        }
 
         // Per-model group limits must never be cleared while any group window is full or matches.
         let full_group = UsageSnapshot {

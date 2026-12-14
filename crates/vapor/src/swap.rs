@@ -5088,7 +5088,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             Some(route) => route.extra_args(),
             None if foreign => Vec::new(),
             None if !include_initial_prompt => {
-                strip_cli_initial_prompt(account.provider, &self.config.extra_args)
+                replacement_cli_args(account.provider, &self.config.extra_args).ok_or(
+                    "Cannot separate Codex options from the prompt. Use -- before the prompt.",
+                )?
             }
             None => self.config.extra_args.clone(),
         };
@@ -5224,15 +5226,15 @@ enum AdmissionResult {
 /// Drops one-shot CLI initial prompts from `extra_args` on replacement launches so a
 /// rotated client opens at an empty prompt and takes Vapor's staged handoff instead of
 /// replaying the first turn's prompt.
-fn strip_cli_initial_prompt(provider: ProviderKind, args: &[String]) -> Vec<String> {
+fn replacement_cli_args(provider: ProviderKind, args: &[String]) -> Option<Vec<String>> {
+    let end = args.iter().position(|a| a == "--").unwrap_or(args.len());
+    let delimited_prompt = end + 1 < args.len();
+    let args = &args[..end];
     let mut out = Vec::with_capacity(args.len());
     let mut i = 0;
-    let mut unknown_flag = false;
+    let mut removed_prompt = false;
     while i < args.len() {
         let arg = &args[i];
-        if arg == "--" {
-            break;
-        }
         if provider == ProviderKind::Antigravity {
             if arg == "--prompt-interactive" || arg == "-i" {
                 i += 2;
@@ -5244,7 +5246,7 @@ fn strip_cli_initial_prompt(provider: ProviderKind, args: &[String]) -> Vec<Stri
                 continue;
             }
         }
-        if provider == ProviderKind::Codex && !unknown_flag {
+        if provider == ProviderKind::Codex {
             if matches!(
                 arg.as_str(),
                 "-m" | "--model"
@@ -5269,10 +5271,7 @@ fn strip_cli_initial_prompt(provider: ProviderKind, args: &[String]) -> Vec<Stri
                     | "--env"
                     | "--color"
             ) {
-                out.push(arg.clone());
-                if let Some(val) = args.get(i + 1) {
-                    out.push(val.clone());
-                }
+                out.extend_from_slice(args.get(i..i + 2)?);
                 i += 2;
                 continue;
             }
@@ -5302,15 +5301,29 @@ fn strip_cli_initial_prompt(provider: ProviderKind, args: &[String]) -> Vec<Stri
                 i += 1;
                 continue;
             }
+            // Codex accepts a single positional prompt before or after options.
             if !arg.starts_with('-') {
+                if removed_prompt {
+                    return None;
+                }
+                removed_prompt = true;
+                i += 1;
+                continue;
+            }
+            // A word after an unfamiliar switch may be its value or the prompt.
+            // Copy the remaining options only when we know where the prompt went.
+            if args.get(i + 1).is_some_and(|v| !v.starts_with('-')) {
+                if !removed_prompt && !delimited_prompt {
+                    return None;
+                }
+                out.extend_from_slice(&args[i..]);
                 break;
             }
-            unknown_flag = true;
         }
         out.push(arg.clone());
         i += 1;
     }
-    out
+    Some(out)
 }
 
 /// Waits for a replacement client to reach an empty prompt. It is not attached to the host
@@ -9991,12 +10004,14 @@ mod tests {
             let runner = PtySessionRunner::new(config, LocalPoolStore::in_memory());
             (
                 runner.build_spawn_spec(&account, true).unwrap().argv,
-                runner.build_spawn_spec(&account, false).unwrap().argv,
+                runner
+                    .build_spawn_spec(&account, false)
+                    .map(|spec| spec.argv),
             )
         };
         let launch = |args: &[&str], mode, requested| {
             let (initial, replacement) = build(args, mode, requested);
-            assert_eq!(initial, replacement);
+            assert_eq!(initial, replacement.unwrap());
             initial
         };
         assert_eq!(
@@ -10019,12 +10034,47 @@ mod tests {
         }
         for prompt in [
             &["--", "--not-so-yolo"][..],
+            &["--", "review", "--sandbox", "read-only"][..],
             &["--", "sandbox_mode=read-only"][..],
             &["approval_policy=untrusted"][..],
         ] {
             let (initial, replacement) = build(prompt, ApprovalMode::Auto, true);
             assert_eq!(initial, [permissions.as_slice(), prompt].concat());
-            assert_eq!(replacement, permissions);
+            assert_eq!(replacement.unwrap(), permissions);
+        }
+        for (before, after) in [
+            (
+                &[][..],
+                &[
+                    "--sandbox",
+                    "read-only",
+                    "-a",
+                    "untrusted",
+                    "--model",
+                    "astra-v2",
+                ][..],
+            ),
+            (
+                &["-m", "astra-v3"],
+                &["-c", "sandbox_mode=read-only", "--search"],
+            ),
+            (&["--profile", "work"], &["--model=astra-v4", "-auntrusted"]),
+            (&["--future=value"], &["--sandbox", "read-only"]),
+            (&["-s", "read-only"], &["--future", "value", "-mastra-v5"]),
+        ] {
+            let args = [before, &["Review this"], after].concat();
+            let (initial, replacement) = build(&args, ApprovalMode::Auto, true);
+            assert_eq!(initial, args);
+            assert_eq!(replacement.unwrap(), [before, after].concat());
+        }
+        for args in [
+            ["--future", "value or prompt"],
+            ["--sandbox", "--"],
+            ["resume", "conversation-id"],
+        ] {
+            let (initial, replacement) = build(&args, ApprovalMode::Review, false);
+            assert_eq!(initial, args);
+            assert!(replacement.is_err());
         }
         assert_eq!(launch(&model_args, ApprovalMode::Review, true), model_args);
         assert_eq!(launch(&model_args, ApprovalMode::Auto, false), model_args);
@@ -10985,6 +11035,8 @@ esac
     #[test]
     fn strip_cli_initial_prompt_keeps_flags_and_drops_one_shot_prompts() {
         let s = |xs: &[&str]| xs.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+        let strip_cli_initial_prompt =
+            |provider, args: &[String]| replacement_cli_args(provider, args).unwrap();
         assert_eq!(
             strip_cli_initial_prompt(
                 ProviderKind::Codex,
