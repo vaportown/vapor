@@ -7826,6 +7826,79 @@ mod tests {
         }
     }
 
+    fn reviewing_second_choice(pty: &mut LivePty, start: Instant) -> Approver {
+        use crate::approvals::ApprovalMode;
+        let menu = vapor_vt::samples::CLAUDE_COMMAND_APPROVAL
+            .replace("❯ 1.", "  1.")
+            .replace("  2.", "❯ 2.");
+        pty.draw(menu.as_bytes());
+        let mut approver = Approver::new(
+            ApprovalMode::Auto,
+            SessionId("fixture".into()),
+            Pace::default(),
+        );
+        let (id, prompt) = sample_step(&mut approver, pty, start).judge.unwrap();
+        assert!(approver.judged(&id, approves(&prompt), 1_000).is_none());
+        approver
+    }
+
+    #[test]
+    fn approval_arrow_withheld_for_output_does_not_spend_a_move() {
+        // spec[verify approval-request.reread]
+        let (mut pty, reader, written, _) = idle_handoff_client();
+        let start = Instant::now() + Duration::from_secs(60);
+        let mut approver = reviewing_second_choice(&mut pty, start);
+        let at = |ms| start + Duration::from_millis(ms);
+        // More redraws than the move limit. None reached the writer.
+        for frame in 0..=5 {
+            let step = sample_step(&mut approver, &pty, at(400 + frame * 20));
+            assert_eq!(step.keys, Some(&b"\x1b[A"[..]), "frame {frame}");
+            pty.send_approval_key(
+                step.keys.unwrap(),
+                || {
+                    if frame < 5 {
+                        reader
+                            .send(PtyEvent::Output(b"\x1b[?2026h\x1b[?2026l".to_vec()))
+                            .unwrap();
+                    }
+                    true
+                },
+                &mut approver,
+            );
+            assert!(pty.drain_before_key(&mut io::sink(), false).unwrap());
+        }
+        assert_eq!(written.text(), "\x1b[A");
+        assert!(approver.written_answer().is_none());
+        pty.draw(vapor_vt::samples::CLAUDE_COMMAND_APPROVAL.as_bytes());
+        assert!(sample_step(&mut approver, &pty, at(520)).keys.is_none());
+        let key = sample_step(&mut approver, &pty, at(540)).keys.unwrap();
+        assert_eq!(key, b"\r");
+        pty.send_approval_key(key, || true, &mut approver);
+        assert_eq!(written.text(), "\x1b[A\r");
+        assert!(approver.written_answer().is_some());
+    }
+
+    #[test]
+    fn approval_arrow_failed_flush_cannot_lead_to_enter() {
+        // spec[verify approval-request.reread]
+        let (mut pty, _, written, _) = idle_handoff_client();
+        pty.writer = Arc::new(Mutex::new(Box::new(FlushFails(written.clone()))));
+        let start = Instant::now() + Duration::from_secs(60);
+        let mut approver = reviewing_second_choice(&mut pty, start);
+        let at = |ms| start + Duration::from_millis(ms);
+        let arrow = sample_step(&mut approver, &pty, at(400)).keys.unwrap();
+        assert_eq!(arrow, b"\x1b[A");
+        pty.send_approval_key(arrow, || true, &mut approver);
+        // The pointer moves despite the failed flush. Delivery is uncertain.
+        pty.draw(vapor_vt::samples::CLAUDE_COMMAND_APPROVAL.as_bytes());
+        for ms in [420, 440, 1_900, 3_400] {
+            assert!(sample_step(&mut approver, &pty, at(ms)).keys.is_none());
+        }
+        assert_eq!(written.text(), "\x1b[A");
+        assert!(approver.waiting_on_person().is_some());
+        assert!(approver.written_answer().is_none());
+    }
+
     struct FlushFails(BufWriter);
 
     impl Write for FlushFails {
