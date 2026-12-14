@@ -125,8 +125,8 @@ pub struct VtScreen {
     osc_buf: Vec<u8>,
     osc_overflow: bool,
     status_frames: VecDeque<StatusFrame>,
-    /// The child is inside a synchronized update (DEC private mode 2026).
-    synchronized: bool,
+    /// The last displayed grid when the child began a synchronized update.
+    synchronized_since: Option<u64>,
     /// The screen epoch right after the last change of width, until something is drawn.
     resize_epoch: Option<u64>,
     /// Monotonically incremented whenever the visible screen changes.
@@ -159,7 +159,7 @@ impl VtScreen {
             osc_buf: Vec::new(),
             osc_overflow: false,
             status_frames: VecDeque::new(),
-            synchronized: false,
+            synchronized_since: None,
             resize_epoch: None,
             screen_epoch: 0,
         }
@@ -226,13 +226,20 @@ impl VtScreen {
         self.resize_epoch != Some(self.screen_epoch)
     }
 
+    /// The screen epoch at the start of the current synchronized update (DEC
+    /// private mode 2026). The grid can change before the terminal shows it.
+    #[must_use]
+    pub const fn synchronized_since(&self) -> Option<u64> {
+        self.synchronized_since
+    }
+
     /// Whether the bytes fed so far end between frames: outside a synchronized update (DEC
     /// private mode 2026), outside an escape sequence and at a whole character. A screen
     /// read at any other moment may be half drawn. More output can always start another
     /// frame.
     #[must_use]
     pub fn frame_complete(&self) -> bool {
-        !self.synchronized && self.state == ParserState::Ground && self.utf8_len == 0
+        self.synchronized_since.is_none() && self.state == ParserState::Ground && self.utf8_len == 0
     }
 
     /// Returns the number of visible rows.
@@ -461,7 +468,7 @@ impl VtScreen {
                 self.cursor_row = 0;
                 self.cursor_col = 0;
                 self.wrap_pending = false;
-                self.synchronized = false;
+                self.synchronized_since = None;
                 self.resize_epoch = None;
                 self.state = ParserState::Ground;
                 return Some(TerminalStatusEvent::FullReset);
@@ -579,7 +586,11 @@ impl VtScreen {
                     .take(self.csi.param_count)
                     .any(|param| *param == 2026)
             {
-                self.synchronized = final_byte == b'h';
+                if final_byte == b'h' {
+                    self.synchronized_since.get_or_insert(self.screen_epoch);
+                } else {
+                    self.synchronized_since = None;
+                }
             }
             return;
         }
@@ -931,6 +942,33 @@ mod tests {
 
         s.feed(b"\x1b[2J");
         assert_eq!(s.visible_lines(), vec!["", "", ""]);
+    }
+
+    #[test]
+    fn synchronized_redraws_retain_the_epoch_of_the_displayed_grid() {
+        let mut s = VtScreen::new(3, 10, 0);
+        s.feed(b"first");
+        let first = s.screen_epoch();
+        for bytes in [
+            b"\x1b[?2026h\x1b[2J".as_slice(),
+            b"second",
+            b"\x1b[?25;2026h",
+            b"\x1b[?20",
+        ] {
+            s.feed(bytes);
+            assert_eq!(s.synchronized_since(), Some(first));
+            assert!(!s.frame_complete());
+        }
+        s.feed(b"26l");
+        assert_eq!(s.synchronized_since(), None);
+        assert!(s.frame_complete());
+        let second = s.screen_epoch();
+        assert!(second > first);
+        s.feed(b"\x1b[?2026h");
+        assert_eq!(s.synchronized_since(), Some(second));
+        s.feed(b"\x1bc");
+        assert_eq!(s.synchronized_since(), None);
+        assert!(s.frame_complete());
     }
 
     #[test]
