@@ -526,9 +526,47 @@ pub fn fast_allow_for_oversight(
     facts: &FloorFacts<'_>,
     oversight: OversightLevel,
 ) -> Option<&'static str> {
-    if hard_floor_with(kind, request, facts).is_some() {
-        return None;
+    match check_reading(kind, request, facts, Some(oversight)) {
+        ReadingDecision::Allow(reason) => Some(reason),
+        ReadingDecision::Block(_) | ReadingDecision::Review => None,
     }
+}
+
+/// The fixed rules for one possible reading of a request. Any block applies
+/// to the whole request. Automatic approval requires every reading to allow it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReadingDecision {
+    Block(&'static str),
+    Allow(&'static str),
+    Review,
+}
+
+/// Check the floor once, even when fast approval is available. Passing
+/// `None` disables fast approval but keeps the floor in force.
+// spec[impl approval-request.floor]
+// spec[impl approval-request.vapor-answers+3]
+#[must_use]
+pub fn check_reading(
+    kind: ApprovalActionKind,
+    request: &str,
+    facts: &FloorFacts<'_>,
+    fast: Option<OversightLevel>,
+) -> ReadingDecision {
+    if let Some(reason) = hard_floor_with(kind, request, facts) {
+        return ReadingDecision::Block(reason);
+    }
+    match fast.and_then(|level| allow_after_floor(kind, request, facts, level)) {
+        Some(reason) => ReadingDecision::Allow(reason),
+        None => ReadingDecision::Review,
+    }
+}
+
+fn allow_after_floor(
+    kind: ApprovalActionKind,
+    request: &str,
+    facts: &FloorFacts<'_>,
+    oversight: OversightLevel,
+) -> Option<&'static str> {
     let cwd = facts.cwd.trim_end_matches('/');
     let broad_cwd = broad_folder(cwd, facts.home);
     let safe_workspace_path = |target: &str, active_cwd: &str| -> bool {
@@ -3525,6 +3563,31 @@ mod tests {
     }
 
     proptest::proptest! {
+        // spec[verify approval-request.floor]
+        // spec[verify approval-request.vapor-answers+3]
+        #[test]
+        fn every_reading_keeps_the_floor_and_its_reason(
+            kind in proptest::sample::select(vec![Command, Edit, Fetch, Tool]),
+            prefix in proptest::sample::select(vec!["cat ", "Edit file: ", "Read ", "git status ", ""]),
+            tail in "[a-zA-Z0-9./_ -]{1,36}",
+            suffix in proptest::sample::select(vec!["", " && wc file", "\ncat notes", " '", " && rm -rf ~"]),
+        ) {
+            let facts = FloorFacts { cwd: CWD, home: HOME, branch: Some("topic") };
+            let text = format!("{prefix}{tail}{suffix}");
+            let floor = hard_floor_with(kind, &text, &facts);
+            for fast in [None, Some(OversightLevel::Fast), Some(OversightLevel::Elevated)] {
+                let result = check_reading(kind, &text, &facts, fast);
+                match (floor, fast) {
+                    (Some(reason), _) => proptest::prop_assert_eq!(result, ReadingDecision::Block(reason)),
+                    (None, None) => proptest::prop_assert_eq!(result, ReadingDecision::Review),
+                    (None, Some(level)) => {
+                        let allow = allow_after_floor(kind, &text, &facts, level);
+                        proptest::prop_assert_eq!(result, allow.map_or(ReadingDecision::Review, ReadingDecision::Allow));
+                    }
+                }
+            }
+        }
+
         #[test]
         fn the_floor_and_the_parser_never_panic(text in "\\PC{0,200}", cwd in "/[a-z/]{0,20}") {
             for kind in [Command, Edit, Fetch, Tool] {

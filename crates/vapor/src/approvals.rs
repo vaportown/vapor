@@ -26,8 +26,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use vapor_core::approval::{
-    ApprovalContext, FloorFacts, MAX_REQUEST_CHARS, OversightLevel, Verdict,
-    fast_allow_for_oversight, hard_floor_with, judge_prompt, redact_secrets,
+    ApprovalContext, FloorFacts, MAX_REQUEST_CHARS, OversightLevel, ReadingDecision, Verdict,
+    check_reading, hard_floor_with, judge_prompt, redact_secrets,
 };
 use vapor_proto::{
     AccountId, ApprovalActionKind, ApprovalJudge, ApprovalRecord, ApprovalState, ProviderKind,
