@@ -27,7 +27,7 @@ import org.json.JSONObject
 import town.vapor.apps.rows
 import uniffi.vapor_app_core.SurfaceException
 
-// spec[verify app.native.local]
+// spec[verify app.native.local+3]
 internal fun Instrumentation.verifyApps() {
     check(appFilename("Night trains", 2L, false) == "Night-trains-v2.vapor-app.json")
     check(appFilename("../Café: Notes", 3L, true) == "Café-Notes-v3.vapor-proposal.json")
@@ -159,7 +159,7 @@ private fun Activity.await(label: String) {
 // spec[verify shared-space.private.choices]
 // spec[verify shared-space.post.address]
 // spec[verify shared-space.reader]
-// spec[verify shared-space.separate]
+// spec[verify shared-space.separate+2]
 private fun Instrumentation.verifySpaces(activity: Activity) = with(activity) {
     // Match JSON.stringify exactly, including literal slashes next to a backslash.
     val values = JSONObject().put("url", "https://example.com/a/b").put("note", "a/b \"book\" \\ and \\/\nTwo")

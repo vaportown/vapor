@@ -34,7 +34,7 @@ pub(super) fn label(text: &str, limit: usize) -> bool {
         })
 }
 
-// spec[impl app.definition.portable]
+// spec[impl app.definition.portable+2]
 pub(super) fn supported(app: &AppDefinition) -> bool {
     app.format == "vapor-app-v1"
         && app.id.len() <= 64
@@ -89,7 +89,7 @@ pub(super) fn signing_input(release: &AppRelease) -> Result<Vec<u8>, &'static st
 }
 
 /// Check one compact UTF-8 release, including the exact bytes the publisher signed.
-// spec[impl app.revision.signed]
+// spec[impl app.revision.signed+3]
 pub fn verify_release(bytes: &[u8]) -> Result<VerifiedApp, &'static str> {
     if bytes.len() > MAX_APP_BYTES {
         return Err("App release exceeds the file size limit.");

@@ -991,7 +991,6 @@ impl VaporStore {
                 let reason = if row.life.state == State::Resolved {
                     Some("resolved")
                 } else if row.content.urgency == Urgency::Passive {
-                    // spec[impl needs-you.detected.followup-passive]
                     Some("passive")
                 } else if row.life.snoozed_until.is_some_and(|until| until > now) {
                     Some("snoozed")

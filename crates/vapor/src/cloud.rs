@@ -28,7 +28,7 @@ pub const DEFAULT_CLOUD_URL: &str = "https://vapor.town";
 /// Public comparison of Vapor plans.
 pub const PRICING_URL: &str = "https://vapor.town/pricing";
 
-/// spec[ref vapor-pro.hosted.required]
+/// spec[ref vapor-pro.hosted.required+2]
 /// The portal signs in separately. Never include a device token, address, or return URL.
 fn plan_action(endpoint: &DaemonEndpoint, active: Option<bool>) -> Option<String> {
     if !matches!(endpoint, DaemonEndpoint::Tcp { host, port: 443, tls: true, .. }
@@ -1007,7 +1007,7 @@ mod tests {
         fs::write(path, format!("{id}\n")).unwrap();
     }
 
-    // spec[verify vapor-pro.hosted.required]
+    // spec[verify vapor-pro.hosted.required+2]
     #[test]
     fn hosted_plans_link_to_the_portal_without_passing_login_state() {
         for origin in [DEFAULT_CLOUD_URL, "https://VAPOR.TOWN:443/"] {
