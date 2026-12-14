@@ -6,7 +6,6 @@ use crate::native_codex_display::{ManagedCodexDisplay, NativeCodexDisplay, Profi
 use std::collections::BTreeMap;
 use vapor_core::PoolLedger;
 use vapor_core::lease::provider_readiness;
-use vapor_core::ranking::{lifts_at, operator_hold};
 use vapor_proto::{
     AccountId, AccountReadiness, AccountRecord, ImportAccountsResponse, ImportInventoryRow,
     ImportSource, ImportStatus, ProviderKind,
@@ -183,9 +182,53 @@ use crate::managed_codex::valid_key as digest;
 
 const DUPLICATE_SEAT: &str = "Duplicate provider seat";
 const UNVERIFIED_SEAT: &str = "Local seat identity unavailable";
+const RECHECK_SEAT: &str = "Checking local login";
 
 pub fn duplicate_readiness(state: &AccountReadiness) -> bool {
     matches!(state, AccountReadiness::Limited { reason, .. } if reason == DUPLICATE_SEAT)
+}
+
+fn blocked_until(row: &AccountRecord, now: u64) -> Option<u64> {
+    vapor_core::lease::account_quota_deadline(row, now)
+        .max(vapor_core::ranking::lifts_at(&row.readiness).filter(|t| *t > now))
+}
+
+/// A fresh meter or a confirmed reset can move a deadline earlier than a
+/// pause on another profile. Withhold the login under the same lock until
+/// inventory has established which profiles actually share a seat.
+pub fn defer_early_recovery(
+    ledger: &mut PoolLedger,
+    id: &AccountId,
+    previous_limit: Option<u64>,
+    now_secs: u64,
+) -> bool {
+    let Some(previous) = previous_limit else {
+        return false;
+    };
+    let Some(row) = ledger.get_account(id) else {
+        return false;
+    };
+    let remaining = blocked_until(row, now_secs);
+    if row.provider != ProviderKind::Codex
+        || remaining >= Some(previous)
+        || *provider_readiness(row) != AccountReadiness::Ready
+        || !ledger.accounts().any(|other| {
+            other.provider == ProviderKind::Codex
+                && other.id != *id
+                && (matches!(other.readiness, AccountReadiness::Held { .. })
+                    || blocked_until(other, now_secs) > remaining)
+        })
+    {
+        return false;
+    }
+    ledger.observe_account_readiness(
+        id,
+        AccountReadiness::Limited {
+            reason: RECHECK_SEAT.into(),
+            resets_at_secs: None,
+        },
+    );
+    true
 }
 
 pub fn managed_readiness(ready: bool, reason: &str) -> AccountReadiness {
@@ -218,6 +261,18 @@ pub fn managed_blocks_alias(state: &AccountReadiness) -> bool {
 /// state (not the underlying provider account or a machine/reserve policy).
 pub fn managed_folder_blocked_reason(reason: &str) -> bool {
     matches!(reason, "needs_reconciliation" | "qualification_expired")
+}
+
+/// A folder fault normally allows a different local profile to take over.
+/// During a cooldown keep the original profile responsible for the login.
+/// After reset the next folder observation triggers a fresh comparison.
+pub fn managed_folder_limited(
+    row: &AccountRecord,
+    observed: &AccountReadiness,
+    now_secs: u64,
+) -> bool {
+    managed_folder_blocked_readiness(observed)
+        && vapor_core::lease::account_quota_deadline(row, now_secs).is_some()
 }
 
 pub fn managed_folder_blocked_readiness(state: &AccountReadiness) -> bool {
@@ -356,8 +411,8 @@ impl LocalAccountInventory {
         });
     }
 
-    pub fn apply(self, ledger: &mut PoolLedger) -> AppliedImport {
-        self.reconcile(ledger, Reconcile::Import, |row| {
+    pub fn apply(self, ledger: &mut PoolLedger, now_secs: u64) -> AppliedImport {
+        self.reconcile(ledger, Reconcile::Import, now_secs, |row| {
             row.host_id.is_none() && row.pinned_host.is_none()
         })
     }
@@ -366,6 +421,7 @@ impl LocalAccountInventory {
         mut self,
         ledger: &mut PoolLedger,
         scope: Reconcile<'_>,
+        now_secs: u64,
         local: impl Fn(&AccountRecord) -> bool,
     ) -> AppliedImport {
         let target = if let Reconcile::Qualify(id) = scope {
@@ -384,8 +440,17 @@ impl LocalAccountInventory {
         let mut checked = std::collections::BTreeSet::new();
         let mut uncertain = BTreeMap::new();
         let mut restricted_logins = std::collections::BTreeSet::new();
-        let mut limits = BTreeMap::<String, u64>::new();
-        for c in &self.candidates {
+        for c in &mut self.candidates {
+            if c.source == ImportSource::Managed
+                && let Some(row) = ledger.get_account(&c.record.id)
+                && local(row)
+                && row.provider == ProviderKind::Codex
+                && row.config_dir.is_none()
+                && managed_folder_limited(row, &c.record.readiness, now_secs)
+            {
+                c.record.readiness = managed_readiness(false, "quota_limited");
+                c.reason = Some("quota_limited".into());
+            }
             // A denied or busy profile can return a configured login without a seat key.
             // Keep a native fallback with that login out of rotation until we can compare.
             if c.source == ImportSource::Managed
@@ -398,22 +463,6 @@ impl LocalAccountInventory {
             if c.record.provider == ProviderKind::Codex
                 && let Some(id) = existing(ledger, &c.record)
             {
-                // A folder failure can change which profile represents a seat.
-                // Only the previous owner can supply a limit, never a retired alias.
-                if c.source == ImportSource::Managed
-                    && managed_folder_blocked_readiness(&c.record.readiness)
-                    && let Some(key) = &c.identity
-                    && let Some(row) = ledger.get_account(&id)
-                    && local(row)
-                    && row.provider == ProviderKind::Codex
-                    && row.config_dir.is_none()
-                    && let Some(until) = lifts_at(&row.readiness)
-                    && !operator_hold(&row.readiness)
-                    && !duplicate_readiness(&provider_readiness(row))
-                {
-                    let deadline = limits.entry(key.clone()).or_default();
-                    *deadline = (*deadline).max(until);
-                }
                 checked.insert(id.clone());
                 if c.identity.is_none() {
                     uncertain.insert(id, c.login.clone());
@@ -450,13 +499,16 @@ impl LocalAccountInventory {
                 && c.reason
                     .as_deref()
                     .is_some_and(managed_folder_blocked_reason);
+            // The owner must stay unavailable until the last restriction on
+            // this login lifts, even if another profile has a live session.
             (
                 !(c.source == ImportSource::Managed && managed_blocks_alias(&c.record.readiness)),
-                prior.is_none_or(|p| !vapor_core::ranking::operator_hold(&p.readiness)),
+                prior.is_none_or(|p| !matches!(p.readiness, AccountReadiness::Held { .. })),
+                std::cmp::Reverse(prior.and_then(|p| blocked_until(p, now_secs))),
                 prior.is_none(),
                 prior.is_none_or(|p| p.active_sessions == 0),
                 folder_blocked,
-                prior.is_some_and(|p| duplicate_readiness(&p.readiness)),
+                prior.is_some_and(|p| duplicate_readiness(&provider_readiness(p))),
                 prior.is_none_or(|p| p.readiness != AccountReadiness::Ready),
                 c.reason.is_some(),
                 c.source != ImportSource::Managed,
@@ -681,9 +733,20 @@ impl LocalAccountInventory {
                     {
                         let readiness = provider_readiness(prior);
                         // A missing or inconclusive comparison cannot clear a prior block.
-                        let needs_identity = duplicate_readiness(&readiness)
+                        let rechecking = matches!(readiness.as_ref(),
+                            AccountReadiness::Limited { reason, .. } if reason == RECHECK_SEAT);
+                        let needs_identity = rechecking
+                            || duplicate_readiness(&readiness)
                             || matches!(readiness.as_ref(), AccountReadiness::Limited { reason, .. } if reason == UNVERIFIED_SEAT);
-                        let recovered = needs_identity && complete_comparison && identity.is_some();
+                        // Only a previously eligible login can reuse the initial
+                        // distinct-email check. Duplicate seats need a verified key.
+                        let distinct_native = rechecking
+                            && source != ImportSource::Managed
+                            && login.is_some()
+                            && record.readiness == AccountReadiness::Ready;
+                        let recovered = needs_identity
+                            && complete_comparison
+                            && (identity.is_some() || distinct_native);
                         let uncertain_promotion = source == ImportSource::Managed
                             && record.readiness == AccountReadiness::Ready
                             && *readiness != AccountReadiness::Ready
@@ -705,24 +768,11 @@ impl LocalAccountInventory {
                             && (recovered
                                 || *readiness == AccountReadiness::Ready
                                 || matches!(readiness.as_ref(), AccountReadiness::Limited { reason, .. } if reason == "Local login unavailable"));
-                        let mut update = if (refresh_managed || refresh_native)
+                        if (refresh_managed || refresh_native)
                             && *readiness != record.readiness
+                            && let Some(updated) =
+                                ledger.observe_account_readiness(&id, record.readiness)
                         {
-                            ledger.observe_account_readiness(&id, record.readiness.clone())
-                        } else {
-                            None
-                        };
-                        // Publish one update for the verified login. Only the
-                        // deadline follows it, never the other profile's credits.
-                        if refresh_native
-                            && record.readiness == AccountReadiness::Ready
-                            && let Some(&until) = identity.as_ref().and_then(|k| limits.get(k))
-                            && let Some(limited) = ledger.inherit_account_limit(&id, until)
-                        {
-                            update = Some(limited);
-                            reason = Some("quota_limited".into());
-                        }
-                        if let Some(updated) = update {
                             changed.push(updated);
                         }
                     }

@@ -464,7 +464,7 @@ impl LocalPoolStore {
             .state
             .lock()
             .map_err(|_| "pool mutex poisoned".to_string())?;
-        let applied = discovered.apply(&mut guard.ledger);
+        let applied = discovered.apply(&mut guard.ledger, now_secs());
         if !applied.changed.is_empty() {
             self.persist_locked(&guard)?;
         }

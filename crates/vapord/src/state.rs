@@ -4910,14 +4910,22 @@ impl DaemonState {
                             .starts_with(vapor_providers::managed_codex::PREFIX)
                     {
                         let fresh = account.usage.is_some();
-                        let folder_blocked =
-                            vapor_providers::onboarding::managed_folder_blocked_readiness(
-                                &account.readiness,
+                        let previous_limit =
+                            vapor_core::lease::account_quota_deadline(current, now);
+                        let mut account = account;
+                        if vapor_providers::onboarding::managed_folder_limited(
+                            current,
+                            &account.readiness,
+                            now,
+                        ) {
+                            account.readiness = vapor_providers::onboarding::managed_readiness(
+                                false,
+                                "quota_limited",
                             );
-                        // A missing reading from a broken folder is not a quota reset.
-                        // Keep the full window through the seat comparison and restart.
-                        let keep_limit =
-                            folder_blocked && vapor_core::ranking::account_limit(current, now);
+                        }
+                        // A missing sample is not a reset. Retain only a full,
+                        // unexpired window until a new reading or its deadline.
+                        let keep_limit = vapor_core::ranking::account_limit(current, now);
                         let readiness = vapor_core::lease::provider_readiness(current);
                         if vapor_providers::onboarding::duplicate_readiness(&readiness)
                             && vapor_providers::onboarding::managed_blocks_alias(&account.readiness)
@@ -4937,7 +4945,9 @@ impl DaemonState {
                                 needs_seat_comparison |=
                                     vapor_providers::onboarding::managed_blocks_alias(
                                         &account.readiness,
-                                    ) || folder_blocked;
+                                    ) || vapor_providers::onboarding::managed_folder_blocked_readiness(
+                                        &account.readiness,
+                                    );
                                 ledger.observe_account_readiness(&account.id, account.readiness);
                             }
                         }
@@ -4946,7 +4956,15 @@ impl DaemonState {
                             None if keep_limit => ledger.get_account(&account.id).cloned(),
                             None => ledger.clear_account_usage(&account.id),
                         };
-                        if ledger.sync_meter_readiness(&account.id, now) {
+                        let synced = ledger.sync_meter_readiness(&account.id, now);
+                        let recheck = vapor_providers::onboarding::defer_early_recovery(
+                            &mut ledger,
+                            &account.id,
+                            previous_limit,
+                            now,
+                        );
+                        needs_seat_comparison |= recheck;
+                        if synced || recheck {
                             stored_row = ledger.get_account(&account.id).cloned();
                         }
                         if let (Some(row), Some(version)) =
@@ -4969,6 +4987,13 @@ impl DaemonState {
                         && account.usage.is_none()
                         && current.usage.is_some()
                         && current.usage == before.usage;
+                    // A cached reading can shorten a meter deadline too.
+                    // Only a native observation may authorize a credit claim.
+                    let previous_limit = if account.provider == ProviderKind::Codex {
+                        vapor_core::lease::account_quota_deadline(current, now)
+                    } else {
+                        None
+                    };
                     let clear_stale_codex_limit = native
                         && account.readiness == AccountReadiness::Ready
                         && current.readiness != AccountReadiness::Ready
@@ -5001,7 +5026,15 @@ impl DaemonState {
                     } else if clear {
                         updated = ledger.clear_account_usage(&account.id);
                     }
-                    if ledger.sync_meter_readiness(&account.id, now) {
+                    let synced = ledger.sync_meter_readiness(&account.id, now);
+                    let recheck = vapor_providers::onboarding::defer_early_recovery(
+                        &mut ledger,
+                        &account.id,
+                        previous_limit,
+                        now,
+                    );
+                    needs_seat_comparison |= recheck;
+                    if synced || recheck {
                         updated = ledger.get_account(&account.id).cloned();
                     }
                     if let Some(row) = updated {
@@ -5298,7 +5331,7 @@ impl DaemonState {
                         claim_url: None,
                         source: "native:codex".into(),
                     };
-                    let committed = {
+                    let (committed, recheck) = {
                         let mut ledger = self.inner.ledger.write().await;
                         if ledger.account_revision(&account.id) != Some(revision) {
                             return Ok(changed());
@@ -5307,6 +5340,9 @@ impl DaemonState {
                             .get_account(&account.id)
                             .cloned()
                             .expect("enrolled harness");
+                        let now = Self::now_secs();
+                        let previous_limit =
+                            vapor_core::lease::account_quota_deadline(&updated, now);
                         if let Some(usage) = claim.updated_usage {
                             updated.usage = Some(usage);
                         }
@@ -5314,9 +5350,18 @@ impl DaemonState {
                         // login or hold that was in effect beneath it.
                         ledger.upsert_account(updated);
                         ledger.confirm_account_quota_reset(&account.id);
-                        ledger
-                            .account_revision(&account.id)
-                            .expect("enrolled harness")
+                        let recheck = vapor_providers::onboarding::defer_early_recovery(
+                            &mut ledger,
+                            &account.id,
+                            previous_limit,
+                            now,
+                        );
+                        (
+                            ledger
+                                .account_revision(&account.id)
+                                .expect("enrolled harness"),
+                            recheck,
+                        )
                     };
 
                     self.persist().await?;
@@ -5328,6 +5373,16 @@ impl DaemonState {
                         != Some(committed)
                     {
                         return Ok(changed());
+                    }
+                    if recheck {
+                        // The provider has already committed this reset. A failed
+                        // comparison must not turn success into a second claim.
+                        let _ = self
+                            .reconcile_local_accounts(
+                                &default_home_dir(),
+                                vapor_providers::onboarding::Reconcile::Enrolled,
+                            )
+                            .await;
                     }
                 }
 
@@ -6353,7 +6408,7 @@ mod tests {
             reason: "ready".into(),
             identity: None,
         });
-        let applied = inventory.apply(&mut PoolLedger::new());
+        let applied = inventory.apply(&mut PoolLedger::new(), DaemonState::now_secs());
         assert!(
             !serde_json::to_string(&applied.response)
                 .unwrap()

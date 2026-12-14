@@ -64,9 +64,11 @@ pub(crate) fn apply_inventory(
             io::Error::new(kind, message)
         })?;
     }
-    Ok(inventory.reconcile(ledger, scope, |row| {
-        crate::trail::local_enrollment(row, state.host_id())
-    }))
+    Ok(
+        inventory.reconcile(ledger, scope, DaemonState::now_secs(), |row| {
+            crate::trail::local_enrollment(row, state.host_id())
+        }),
+    )
 }
 
 pub(crate) async fn qualify(
