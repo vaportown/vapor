@@ -72,6 +72,41 @@ location="$(cumulus chunks field.evidence --jsonl | jq -ser --slurpfile all orig
 cumulus explain field.evidence > explanation.txt
 grep -Fq "$location " explanation.txt
 
+# A new heading can make a promise outside the reviewed paragraph. Compare
+# both revisions so an edit that removes the only search term stays visible.
+mkdir -p prior/docs
+cp cumulus.json prior/
+cp "$guide" "prior/$guide"
+heading='## A Field claim accepts eight observations'
+printf '\n%s\n' "$heading" >> "$guide"
+collect_chunks --require-reviews > unmarked.json
+cmp original.json unmarked.json
+title_line="$(grep -nFx "$heading" "$guide" | cut -d: -f1)"
+compare_headings() {
+  cumulus coverage --against prior --candidates --fail-on-loss --json
+}
+compare_headings | jq -e --arg guide "$guide" --argjson n "$title_line" '
+  .gaps == [] and .candidates == [{
+    path: $guide, matches: ["field.evidence"], change: "added",
+    count: 1, previousLines: [], currentLines: [$n]
+  }]' > /dev/null
+cp "$guide" "prior/$guide"
+sed '$d' "prior/$guide" > "$guide"
+printf '%s\n' '## How to read the evidence' >> "$guide"
+compare_headings | jq -e --arg guide "$guide" --argjson n "$title_line" '
+  .gaps == [] and .candidates == [{
+    path: $guide, matches: ["field.evidence"], change: "removed",
+    count: 1, previousLines: [$n], currentLines: []
+  }]' > /dev/null
+cp "$root/$guide" "prior/$guide"
+cp "prior/$guide" "$guide"
+printf '\n%s\n%s\n' '<!-- watch[field.evidence] -->' "$heading" >> "$guide"
+compare_headings | jq -e '.gaps == [] and .candidates == []' > /dev/null
+cumulus probe "$guide" --before "$heading" --after '## A Field claim accepts ten observations' --json |
+  jq -e '.document == ["field.evidence"]' > /dev/null
+expect_withheld 1 field.evidence --jsonl
+cp "prior/$guide" "$guide"
+
 # The text after the first sentence can move to another guide while the
 # original quote stays intact. Project globs see the destination once staged.
 (

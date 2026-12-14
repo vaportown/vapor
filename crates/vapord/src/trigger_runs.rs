@@ -3747,9 +3747,13 @@ mod tests {
         assert_eq!(detail["stdout"], "x\n[10 more bytes not kept]");
         assert!(failed.is_none());
         assert_eq!(event, json!({"exit_code": 0, "outcome": "exited"}));
-        let (_, failed, event) = summarize(&Ran::ended(Ended::TimedOut), 5, 9);
+        let (detail, failed, event) = summarize(&Ran::ended(Ended::TimedOut), 5, 9);
         assert!(failed.unwrap().contains("timeout of 9 seconds"));
-        assert_eq!(event["outcome"], "timed_out");
+        assert_eq!(detail["run"], "timed_out");
+        assert_eq!(detail["ms"], 5);
+        assert_eq!(detail["stdout"], "");
+        assert_eq!(detail["stderr"], "");
+        assert_eq!(event, json!({"outcome": "timed_out"}));
     }
 
     // The start action. Every test here gives the daemon a Rex client that opens no
