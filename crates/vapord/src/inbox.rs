@@ -36,7 +36,9 @@ use axum::{
     routing::post,
 };
 use serde::Deserialize;
-use vapor_core::messaging::{DeliveryDecision, can_deliver, format_courteous_message};
+use vapor_core::messaging::{
+    DeliveryDecision, can_deliver, format_courteous_message, max_inbox_text_chars,
+};
 use vapor_proto::{
     InboxMessage, InboxSettle, MessageDeliveryMode, ReplySessionMessageRequest,
     SendSessionMessageRequest, SendSessionMessageResponse, SessionDeliveryState, TaskState,
@@ -103,6 +105,34 @@ fn one_line(text: &str) -> Result<String, vapor_core::typed_input::TypedTextRefu
 
 fn valid_key(key: &str) -> bool {
     !key.is_empty() && key.len() <= MAX_KEY && !key.chars().any(char::is_control)
+}
+
+/// Ensures an inbox payload with delivery etiquette fits within the wrapper's
+/// inline typing budget without silent truncation, returning the sanitized line
+/// so `one_line` never truncates it afterwards.
+fn validate_exact_inline_line(raw: &str, mode: MessageDeliveryMode) -> Result<String, io::Error> {
+    let checked = vapor_core::typed_input::typed_line(raw, false)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.reason()))?;
+    let limit = max_inbox_text_chars(mode);
+    let sanitized =
+        vapor_proto::selection_effects::inbox_line_exact(&checked, limit).map_err(|actual| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "message is {actual} characters after formatting, exceeding the {limit}-character inline limit for {}; shorten or split it",
+                    mode.as_str()
+                ),
+            )
+        })?;
+    if sanitized.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "a session message needs a key and a line of text",
+        ));
+    }
+    vapor_core::typed_input::check(&sanitized)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.reason()))?;
+    Ok(sanitized)
 }
 
 impl DaemonState {
@@ -242,8 +272,7 @@ impl DaemonState {
         text: &str,
         meta: InboxMessageMeta,
     ) -> io::Result<Queued> {
-        let text = one_line(text)
-            .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.reason()))?;
+        let text = validate_exact_inline_line(text, meta.delivery_mode)?;
         if !valid_key(key) || text.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -1100,5 +1129,111 @@ mod tests {
             MessageDeliveryMode::UrgentInterrupt
         );
         assert!(urgent_msg.text.contains("Stop build now."));
+    }
+
+    #[tokio::test]
+    async fn oversized_courteous_messages_are_rejected_instead_of_silently_truncated() {
+        let (state, _asker) = adopted("wrapper-asker").await;
+        let _target = state
+            .adopt_session(AdoptSessionRequest {
+                native_session_id: None,
+                pid: std::process::id(),
+                host_id: Some(state.host_id().clone()),
+                session_id: SessionId("wrapper-target".into()),
+                account_id: AccountId("claude:work".into()),
+                provider: ProviderKind::Claude,
+                cwd: "/work/project".into(),
+                rex_session: None,
+                rex_block: None,
+            })
+            .await
+            .unwrap()
+            .id;
+        let token = "test-secret";
+        state.set_local_token(token.to_string());
+        let router = crate::http::router(state);
+
+        // 489 chars total after "[from wrapper-asker] " (21 chars) -> exceeds 488 btw limit.
+        let over_btw = "a".repeat(488 - "[from wrapper-asker] ".len() + 1);
+        let body = serde_json::json!({
+            "text": over_btw,
+            "delivery_mode": "btw_side_chat",
+            "from_session": "wrapper-asker"
+        })
+        .to_string();
+        let (status, err) = call(
+            &router,
+            post_guarded("/v1/sessions/wrapper-target/messages", &body, token),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{err}");
+        assert!(err.contains("489") && err.contains("488"), "{err}");
+
+        // Exact 488-char btw message succeeds.
+        let exact_btw = "b".repeat(488 - "[from wrapper-asker] ".len());
+        let body = serde_json::json!({
+            "text": exact_btw,
+            "delivery_mode": "btw_side_chat",
+            "from_session": "wrapper-asker",
+            "expects_reply": false
+        })
+        .to_string();
+        let (status, ok) = call(
+            &router,
+            post_guarded("/v1/sessions/wrapper-target/messages", &body, token),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{ok}");
+        let sent: SendSessionMessageResponse = serde_json::from_str(&ok).unwrap();
+
+        // Exact 493-char main_turn succeeds; 494-char main_turn is rejected.
+        let exact_main = "c".repeat(493 - "[from wrapper-asker] ".len());
+        let body = serde_json::json!({
+            "text": exact_main,
+            "delivery_mode": "main_turn",
+            "from_session": "wrapper-asker"
+        })
+        .to_string();
+        let (status, ok) = call(
+            &router,
+            post_guarded("/v1/sessions/wrapper-target/messages", &body, token),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{ok}");
+
+        let over_main = "c".repeat(494 - "[from wrapper-asker] ".len());
+        let body = serde_json::json!({
+            "text": over_main,
+            "delivery_mode": "main_turn",
+            "from_session": "wrapper-asker"
+        })
+        .to_string();
+        let (status, err) = call(
+            &router,
+            post_guarded("/v1/sessions/wrapper-target/messages", &body, token),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{err}");
+        assert!(err.contains("494") && err.contains("493"), "{err}");
+
+        // Oversized reply is also rejected.
+        let over_reply = "d".repeat(490);
+        let body = serde_json::json!({
+            "text": over_reply,
+            "delivery_mode": "btw_side_chat",
+            "from_session": "wrapper-target"
+        })
+        .to_string();
+        let (status, err) = call(
+            &router,
+            post_guarded(
+                &format!("/v1/messages/{}/reply", sent.correlation_id),
+                &body,
+                token,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{err}");
+        assert!(err.contains("488"), "{err}");
     }
 }
