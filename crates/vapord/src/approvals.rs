@@ -404,6 +404,7 @@ mod tests {
     // each one.
     #[cfg(unix)]
     #[tokio::test]
+    #[ignore = "after the timed run: starts mock trail scripts (scripts/long-tests.sh)"]
     async fn a_trail_without_record_approvals_is_detected() {
         let dir = std::env::temp_dir().join(format!("vapord-trail-probe-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();

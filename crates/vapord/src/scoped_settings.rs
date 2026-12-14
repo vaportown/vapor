@@ -511,6 +511,7 @@ mod tests {
 
     // spec[ref routing.router.single] A preview is advisory even for an unpinned Mission.
     #[tokio::test]
+    #[ignore = "after the timed run: re-runs this binary as a child (scripts/long-tests.sh)"]
     async fn mission_selection_uses_the_release_available_after_preview() {
         use vapor_proto::{AccountId, AccountReadiness, ProviderKind};
         const HOME: &str = "VAPOR_TEST_MISSION_CATALOG_HOME";
@@ -530,7 +531,9 @@ fi
             );
             let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .args([
-                    "mission_selection_uses_the_release_available_after_preview",
+                    "--exact",
+                    "scoped_settings::tests::mission_selection_uses_the_release_available_after_preview",
+                    "--include-ignored",
                     "--nocapture",
                 ])
                 .env("HOME", dir.path())

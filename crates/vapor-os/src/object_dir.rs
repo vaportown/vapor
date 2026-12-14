@@ -73,15 +73,42 @@ mod native {
             let parent = Self(File::from(fs::open(data, DIR, Mode::empty())?));
             parent.child(store.as_ref())
         }
+        /// Opens an existing store folder without creating directories, repairing modes, or syncing.
+        /// Returns `Ok(None)` when `data` or `store` is missing or `store` is not mode `0700`.
+        pub fn open_existing(data: &Path, store: &str) -> io::Result<Option<Self>> {
+            let fd = match fs::open(data, DIR, Mode::empty()) {
+                Ok(fd) => fd,
+                Err(Errno::NOENT) => return Ok(None),
+                Err(err) => return Err(err.into()),
+            };
+            Self(File::from(fd)).child_existing(store.as_ref())
+        }
         pub fn child(&self, name: &OsStr) -> io::Result<Self> {
             let name = one(name)?;
             match fs::mkdirat(&self.0, name, PRIVATE_DIR) {
                 Ok(()) | Err(Errno::EXIST) => (),
                 Err(err) => return Err(err.into()),
             }
-            let (dir, _) = self.existing_child(name)?;
+            let (dir, repaired) = self.existing_child(name)?;
+            if repaired {
+                dir.sync()?;
+            }
             self.sync()?;
             Ok(dir)
+        }
+        /// Opens an existing `0700` child folder without creating, repairing, or syncing.
+        pub fn child_existing(&self, name: &OsStr) -> io::Result<Option<Self>> {
+            let fd = match fs::openat(&self.0, one(name)?, DIR, Mode::empty()) {
+                Ok(fd) => fd,
+                Err(Errno::NOENT) => return Ok(None),
+                Err(err) => return Err(err.into()),
+            };
+            let file = File::from(fd);
+            owner(&file)?;
+            if file.metadata()?.mode() & 0o7777 != 0o700 {
+                return Ok(None);
+            }
+            Ok(Some(Self(file)))
         }
         pub fn existing_child(&self, name: &OsStr) -> io::Result<(Self, bool)> {
             let file = File::from(fs::openat(&self.0, one(name)?, DIR, Mode::empty())?);
@@ -208,7 +235,7 @@ mod native {
             Err(e) => Err(e.into()),
         }
     }
-    pub fn read_only(file: &File) -> io::Result<bool> {
+    pub fn is_read_only(file: &File) -> io::Result<bool> {
         owner(file)?;
         let m = file.metadata()?;
         if !m.is_file() || m.nlink() != 1 {
@@ -217,16 +244,19 @@ mod native {
                 "invalid store file",
             ));
         }
-        let repaired = m.mode() & 0o7777 != 0o400;
-        if repaired {
-            fs::fchmod(file, Mode::RUSR)?;
+        Ok(m.mode() & 0o7777 == 0o400)
+    }
+    pub fn read_only(file: &File) -> io::Result<bool> {
+        if is_read_only(file)? {
+            return Ok(false);
         }
-        Ok(repaired)
+        fs::fchmod(file, Mode::RUSR)?;
+        Ok(true)
     }
 }
 
 #[cfg(unix)]
-pub use native::{read_only, same_file, try_own};
+pub use native::{is_read_only, read_only, same_file, try_own};
 
 #[cfg(not(unix))]
 mod other {
@@ -238,6 +268,9 @@ mod other {
         pub fn open(_: &Path, _: &str) -> io::Result<Self> {
             unavailable()
         }
+        pub fn open_existing(_: &Path, _: &str) -> io::Result<Option<Self>> {
+            unavailable()
+        }
         pub fn lock(&self) -> io::Result<File> {
             unavailable()
         }
@@ -245,6 +278,9 @@ mod other {
             unavailable()
         }
         pub fn child(&self, _: &OsStr) -> io::Result<Self> {
+            unavailable()
+        }
+        pub fn child_existing(&self, _: &OsStr) -> io::Result<Option<Self>> {
             unavailable()
         }
         pub fn create(&self, _: &OsStr) -> io::Result<File> {
@@ -266,6 +302,9 @@ mod other {
             unavailable()
         }
     }
+    pub fn is_read_only(_: &File) -> io::Result<bool> {
+        unavailable()
+    }
     pub fn read_only(_: &File) -> io::Result<bool> {
         unavailable()
     }
@@ -277,4 +316,110 @@ mod other {
     }
 }
 #[cfg(not(unix))]
-pub use other::{read_only, same_file, try_own};
+pub use other::{is_read_only, read_only, same_file, try_own};
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+
+    struct Temp(PathBuf);
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    fn temp(label: &str) -> Temp {
+        let dir = std::env::temp_dir().join(format!(
+            "vapor-os-object-dir-{label}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        Temp(dir)
+    }
+
+    fn mode(path: &Path) -> u32 {
+        std::fs::symlink_metadata(path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777
+    }
+
+    #[test]
+    fn open_existing_and_child_existing_require_ready_private_directories_without_mutating() {
+        let tmp = temp("existing");
+        let data = tmp.0.join("data");
+
+        // Missing data root or store subtree returns Ok(None) without creating anything.
+        assert!(ObjectDir::open_existing(&data, "files").unwrap().is_none());
+        assert!(!data.exists());
+        std::fs::create_dir(&data).unwrap();
+        assert!(ObjectDir::open_existing(&data, "files").unwrap().is_none());
+        assert!(!data.join("files").exists());
+
+        // Initialized 0700 store and child succeed on the read-only path.
+        let files = ObjectDir::open(&data, "files").unwrap();
+        files.child("delivery".as_ref()).unwrap();
+        let reopened = ObjectDir::open_existing(&data, "files")
+            .unwrap()
+            .expect("0700 store exists");
+        assert!(
+            reopened
+                .child_existing("delivery".as_ref())
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            reopened
+                .child_existing("missing".as_ref())
+                .unwrap()
+                .is_none()
+        );
+
+        // Non-0700 modes return Ok(None) without mutating permissions; child/open repair and sync.
+        let delivery_path = data.join("files/delivery");
+        std::fs::set_permissions(&delivery_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            reopened
+                .child_existing("delivery".as_ref())
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(mode(&delivery_path), 0o755);
+        reopened.child("delivery".as_ref()).unwrap();
+        assert_eq!(mode(&delivery_path), 0o700);
+
+        let files_path = data.join("files");
+        std::fs::set_permissions(&files_path, std::fs::Permissions::from_mode(0o750)).unwrap();
+        assert!(ObjectDir::open_existing(&data, "files").unwrap().is_none());
+        assert_eq!(mode(&files_path), 0o750);
+        ObjectDir::open(&data, "files").unwrap();
+        assert_eq!(mode(&files_path), 0o700);
+
+        // Symlinks and non-directory entries fail closed with Err rather than Ok(None).
+        let target = tmp.0.join("elsewhere");
+        std::fs::create_dir(&target).unwrap();
+        std::os::unix::fs::symlink(&target, files_path.join("link")).unwrap();
+        assert!(reopened.child_existing("link".as_ref()).is_err());
+
+        std::fs::write(files_path.join("regular"), b"x").unwrap();
+        assert!(reopened.child_existing("regular".as_ref()).is_err());
+
+        let data_link = tmp.0.join("data-link");
+        std::os::unix::fs::symlink(&data, &data_link).unwrap();
+        assert!(ObjectDir::open_existing(&data_link, "files").is_err());
+
+        // is_read_only observes non-0400 files without mutating; read_only repairs to 0400.
+        let created = reopened.create("binding".as_ref()).unwrap();
+        assert!(!is_read_only(&created).unwrap());
+        assert_eq!(mode(&files_path.join("binding")), 0o600);
+        assert!(read_only(&created).unwrap());
+        assert_eq!(mode(&files_path.join("binding")), 0o400);
+        assert!(is_read_only(&created).unwrap());
+        assert!(!read_only(&created).unwrap());
+    }
+}

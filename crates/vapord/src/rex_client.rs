@@ -2218,6 +2218,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[ignore = "after the timed run: starts fake rex script processes (scripts/long-tests.sh)"]
     fn cli_rex_client_list_sessions_inspects_and_focus_skips_cli_clients() {
         let dir =
             std::env::temp_dir().join(format!("vapor-rex-client-test-{}", std::process::id()));
@@ -2383,6 +2384,7 @@ esac
     /// lasts as long as the process. Time is up here once the fake `rex` has started.
     #[cfg(unix)]
     #[test]
+    #[ignore = "after the timed run: polls and stops a hung fake rex script (scripts/long-tests.sh)"]
     fn a_rex_query_that_never_answers_is_stopped_at_the_deadline() {
         let (dir, bin) = fake_rex(
             "hung",
@@ -2468,6 +2470,7 @@ esac
     /// more, one after another.
     #[cfg(unix)]
     #[test]
+    #[ignore = "after the timed run: starts fake rex script process (scripts/long-tests.sh)"]
     fn focus_is_one_rex_call() {
         let (dir, bin) = focus_script_rex(
             "focus-one-call",
@@ -2508,6 +2511,7 @@ esac
     /// keeps the recorded one so the caller can say which pane closed.
     #[cfg(unix)]
     #[test]
+    #[ignore = "after the timed run: starts fake rex script processes (scripts/long-tests.sh)"]
     fn focus_reports_an_app_that_did_not_switch_and_a_closed_session() {
         let (dir, bin) = focus_script_rex(
             "focus-refused",
@@ -2543,6 +2547,7 @@ esac
     /// With no Rex server running, nothing is open in Rex, and one call says so.
     #[cfg(unix)]
     #[test]
+    #[ignore = "after the timed run: starts fake rex script process (scripts/long-tests.sh)"]
     fn focus_with_no_rex_server_finds_no_session() {
         let (dir, bin) = focus_script_rex(
             "focus-no-server",
@@ -2567,6 +2572,7 @@ esac
         /// A `rex` that runs out of time is not Rex saying the session closed. The request
         /// fails with that reason, and no further `rex` is started to run out of time too.
         #[test]
+        #[ignore = "after the timed run: polls and stops a hung fake rex script (scripts/long-tests.sh)"]
         fn focus_that_gets_no_answer_fails_and_starts_nothing_more() {
             let (dir, bin) = fake_rex(
                 "focus-hung",
@@ -2590,6 +2596,7 @@ exec sleep 30
         }
 
         #[test]
+        #[ignore = "after the timed run: polls and stops a hung fake rex script (scripts/long-tests.sh)"]
         fn an_unresponsive_initial_resume_leaves_the_launch_uncertain() {
             let (dir, bin) = fake_rex(
                 "resume-initial-hung",
@@ -2622,6 +2629,7 @@ printf '%s\n' '{"session_id":"sess","initial_windows":[{"block_ids":["pane"],"wi
         }
 
         #[test]
+        #[ignore = "after the timed run: starts fake rex script processes (scripts/long-tests.sh)"]
         fn a_recorded_launch_recovers_the_same_request_on_the_same_rex_instance() {
             let (dir, bin) = fake_rex(
                 "dispatch-replay",
@@ -2684,6 +2692,7 @@ fi
         }
 
         #[test]
+        #[ignore = "after the timed run: starts fake rex script processes (scripts/long-tests.sh)"]
         fn a_split_never_confirms_or_closes_the_anchor_as_the_new_pane() {
             let (dir, bin) = fake_rex(
                 "dispatch-anchor",
@@ -2763,6 +2772,7 @@ printf '%s\n' "$answer"
         }
 
         #[test]
+        #[ignore = "after the timed run: starts fake rex script processes (scripts/long-tests.sh)"]
         fn refusal_or_lost_reply_then_restart_does_not_fall_back_to_another_launch() {
             for (label, initial, expected) in [
                 (
@@ -2821,6 +2831,7 @@ INITIAL
         }
 
         #[test]
+        #[ignore = "after the timed run: starts fake rex script processes (scripts/long-tests.sh)"]
         fn a_legacy_rex_gets_only_one_launch_after_a_lost_reply() {
             let (dir, bin) = fake_rex(
                 "dispatch-legacy",
@@ -2855,6 +2866,7 @@ exit 1
         }
 
         #[test]
+        #[ignore = "after the timed run: starts fake rex script processes (scripts/long-tests.sh)"]
         fn a_resume_retries_the_exact_rex_request_after_a_lost_acknowledgement() {
             let (dir, bin) = fake_rex(
                 "resume-idempotent",
@@ -2893,6 +2905,7 @@ printf '%s\n' '{"result":{"session_id":"sess","initial_windows":[{"block_ids":["
         }
 
         #[test]
+        #[ignore = "after the timed run: starts fake rex script processes (scripts/long-tests.sh)"]
         fn a_post_send_disconnect_uses_the_guarded_replay() {
             let (dir, bin) = fake_rex(
                 "resume-disconnected",
@@ -2926,6 +2939,7 @@ printf '%s\n' '{"result":{"session_id":"sess","initial_windows":[{"block_ids":["
         }
 
         #[test]
+        #[ignore = "after the timed run: starts fake rex script processes (scripts/long-tests.sh)"]
         fn retry_failure_does_not_turn_a_missing_launch_receipt_into_a_rejection() {
             let (dir, bin) = fake_rex(
                 "resume-unknown",

@@ -276,6 +276,7 @@ done
     }
 
     #[tokio::test]
+    #[ignore = "after the timed run: starts a mock app-server script (scripts/long-tests.sh)"]
     async fn probe_refreshes_the_native_login_display() {
         let fixture = Fixture::new();
         fixture.set("used", "10");

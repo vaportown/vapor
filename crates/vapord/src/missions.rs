@@ -1051,6 +1051,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "after the timed run: starts a mock Rex script (scripts/long-tests.sh)"]
     async fn lost_launch_claim_refunds_once_and_fences_a_late_wrapper() {
         let temp = tempfile::tempdir().unwrap();
         let cwd = temp.path().join("src").join("sample");
@@ -1167,6 +1168,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "after the timed run: starts a mock Rex script (scripts/long-tests.sh)"]
     async fn mission_authority_checkpoint_and_incomplete_receipt_survive_recovery() {
         let temp = tempfile::tempdir().unwrap();
         let project = temp.path().join("src").join("sample");

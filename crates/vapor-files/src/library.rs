@@ -34,6 +34,9 @@ impl Library {
     /// The caller supplies the name key for this library. No address may leave a
     /// standalone library until it has been associated with its account's key.
     pub fn open(data_dir: &Path, db: &mut Connection, name_key: [u8; 32]) -> io::Result<Self> {
+        if let Some(existing) = Self::try_open_existing(data_dir, db, name_key)? {
+            return Ok(existing);
+        }
         let objects = Objects::open(data_dir)?;
         let binding = crate::binding::Binding::open(&objects, db, &name_key)?;
         Ok(Self {
@@ -41,6 +44,26 @@ impl Library {
             name_key,
             binding,
         })
+    }
+    /// Opens an already-initialized and `0700`-verified library without creating folders,
+    /// taking `files.lock()`, or starting a SQLite write transaction.
+    pub fn try_open_existing(
+        data_dir: &Path,
+        db: &Connection,
+        name_key: [u8; 32],
+    ) -> io::Result<Option<Self>> {
+        let Some(objects) = Objects::open_existing(data_dir)? else {
+            return Ok(None);
+        };
+        let Some(binding) = crate::binding::Binding::try_open_existing(&objects, db, &name_key)?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            objects,
+            name_key,
+            binding,
+        }))
     }
     pub fn audit(&self, db: &Connection) -> io::Result<crate::Audit> {
         self.binding.check(db)?;
