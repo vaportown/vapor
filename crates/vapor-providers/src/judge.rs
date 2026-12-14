@@ -1329,7 +1329,7 @@ fn run_codex_isolated(
 fn parse_codex_jsonl(stdout: &[u8]) -> Result<Verdict, String> {
     let text = std::str::from_utf8(stdout).map_err(|_| "the reviewer returned invalid UTF-8")?;
     let mut last_message: Option<String> = None;
-    let mut last_error: Option<String> = None;
+    let mut last_error = None;
     for line in text.lines() {
         let Ok(event) = serde_json::from_str::<Value>(line.trim()) else {
             continue;
@@ -1346,16 +1346,10 @@ fn parse_codex_jsonl(stdout: &[u8]) -> Result<Verdict, String> {
                     last_message = Some(msg.to_string());
                 }
             }
-            Some("error" | "turn.failed") => {
-                let raw = event.to_string();
-                if let Some(diag) = exit_diagnostic(raw.as_bytes()) {
-                    last_error = Some(diag.to_string());
-                } else if raw.to_ascii_lowercase().contains("not supported")
-                    || raw.to_ascii_lowercase().contains("not found")
-                {
-                    last_error = Some("model_unavailable".into());
-                }
-            }
+            // One invocation reviews one turn. Its failure supersedes
+            // any earlier answer or transient error from this invocation.
+            Some("turn.failed") => return Err(failed_turn_reason(&event).into()),
+            Some("error") => last_error = codex_error(&event).or(last_error),
             _ => {}
         }
     }
@@ -1365,7 +1359,7 @@ fn parse_codex_jsonl(stdout: &[u8]) -> Result<Verdict, String> {
         return Ok(verdict);
     }
     if let Some(err) = last_error {
-        return Err(err);
+        return Err(err.into());
     }
     parse_verdict(&answer_text(text))
         .map_err(|_| "the reviewer did not return a valid verdict".into())
@@ -1546,10 +1540,37 @@ fn run_process(
     Ok(stdout)
 }
 
-// Child output can include terminal content and credentials. Return only fixed
-// diagnostics and only use them after a nonzero exit.
+fn codex_error(event: &Value) -> Option<&'static str> {
+    let error = event.get("error").unwrap_or(event);
+    error
+        .as_str()
+        .or_else(|| error.get("message")?.as_str())
+        .and_then(failure_reason)
+        .or_else(|| failure_reason(error.get("code")?.as_str()?))
+}
+
+fn failed_turn_reason(event: &Value) -> &'static str {
+    codex_error(event).unwrap_or("the reviewer reported an error")
+}
+
+// A nonzero exit can carry the same Codex events as a successful exit.
+// Give the terminal failure priority over earlier events and stderr.
 fn exit_diagnostic(output: &[u8]) -> Option<&'static str> {
-    let output = String::from_utf8_lossy(output).to_ascii_lowercase();
+    let output = String::from_utf8_lossy(output);
+    for line in output.lines().filter(|line| line.contains("turn.failed")) {
+        if let Ok(event) = serde_json::from_str::<Value>(line)
+            && event["type"] == "turn.failed"
+        {
+            return Some(failed_turn_reason(&event));
+        }
+    }
+    failure_reason(&output)
+}
+
+// Child output can include terminal content and credentials. Return only fixed
+// diagnostics and only use them for reported failures.
+fn failure_reason(output: &str) -> Option<&'static str> {
+    let output = output.to_ascii_lowercase();
     if [
         "rate_limit_error",
         "hit your limit",
@@ -1569,15 +1590,16 @@ fn exit_diagnostic(output: &[u8]) -> Option<&'static str> {
     .any(|phrase| output.contains(phrase))
     {
         Some("the reviewer could not sign in")
-    } else if [
-        "model_not_found",
-        "model is not supported",
-        "not supported when using",
-        "does not exist",
-        "unknown model",
-    ]
-    .iter()
-    .any(|phrase| output.contains(phrase))
+    } else if output.contains("model_not_found")
+        || output.contains("unknown model")
+        || output.lines().any(|line| {
+            // A missing file or thread is no reason to switch models.
+            line.split_once("model ").is_some_and(|(_, detail)| {
+                ["not supported", "not found", "does not exist"]
+                    .iter()
+                    .any(|phrase| detail.contains(phrase))
+            })
+        })
     {
         Some("model_unavailable")
     } else {
@@ -2040,8 +2062,9 @@ mod tests {
         assert!(try_local_ml_judge_at(Path::new("/"), &prompt, Review::ALWAYS).is_none());
     }
 
+    // spec[verify approval-request.judge.unavailable]
     #[test]
-    fn codex_jsonl_extracts_final_agent_message_verdict() {
+    fn codex_jsonl_rejects_a_verdict_from_a_failed_turn() {
         let jsonl = concat!(
             "{\"type\":\"thread.started\",\"thread_id\":\"t1\"}\n",
             "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"{\\\"decision\\\":\\\"approve\\\",\\\"rationale\\\":\\\"Runs unit tests.\\\"}\"}}\n"
@@ -2051,6 +2074,43 @@ mod tests {
             Ok(Verdict::Approve {
                 rationale: "Runs unit tests.".into()
             })
+        );
+        for (reason, expected) in [
+            ("rate_limit_error", "the reviewer reported a usage limit"),
+            ("model_not_found", "model_unavailable"),
+            ("private diagnostic", "the reviewer reported an error"),
+            ("thread not found", "the reviewer reported an error"),
+            ("thread does not exist", "the reviewer reported an error"),
+            ("model not supported", "model_unavailable"),
+        ] {
+            let failed = serde_json::json!({"type":"turn.failed","error":{"message":reason}});
+            let output = format!("{jsonl}{failed}\n");
+            assert_eq!(parse_codex_jsonl(output.as_bytes()), Err(expected.into()));
+            assert_eq!(exit_diagnostic(output.as_bytes()), Some(expected));
+        }
+        assert_eq!(exit_diagnostic(b"thread does not exist"), None);
+        assert_eq!(
+            exit_diagnostic(b"model selected\nfile does not exist"),
+            None
+        );
+        assert_eq!(
+            exit_diagnostic(b"The model `unlisted` does not exist"),
+            Some("model_unavailable")
+        );
+        // An intermediate connection error can precede a successful response.
+        let recovered = format!("{{\"type\":\"error\",\"message\":\"reconnecting\"}}\n{jsonl}");
+        assert!(parse_codex_jsonl(recovered.as_bytes()).is_ok());
+        // A stale model error must not retry a later failure on another model.
+        let stale = format!(
+            "{{\"type\":\"error\",\"message\":\"model_not_found\"}}\n{jsonl}{{\"type\":\"turn.failed\"}}\n"
+        );
+        assert_eq!(
+            parse_codex_jsonl(stale.as_bytes()),
+            Err("the reviewer reported an error".into())
+        );
+        assert_eq!(
+            exit_diagnostic(stale.as_bytes()),
+            Some("the reviewer reported an error")
         );
     }
 
