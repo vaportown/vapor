@@ -2134,7 +2134,7 @@ fn judge_with_accounts(
     policy: SessionPolicy,
     pending: impl Fn() -> bool,
     lookup: impl FnOnce() -> Result<Vec<AccountRecord>, String>,
-    judge: impl FnOnce(&[AccountRecord]) -> JudgeResult,
+    judge: impl FnOnce(&[AccountRecord], &dyn Fn() -> bool) -> JudgeResult,
 ) -> Option<JudgeResult> {
     // Admit the call under the policy lock. A running judge must never delay
     // the switch, and the reader checks the revision again on its verdict.
@@ -2146,10 +2146,11 @@ fn judge_with_accounts(
     if !current() {
         return None;
     }
-    Some(match accounts {
-        Ok(accounts) => judge(&accounts),
-        Err(err) => judge(&[]).map_err(|_| err),
-    })
+    let answer = match accounts {
+        Ok(accounts) => judge(&accounts, &current),
+        Err(err) => judge(&[], &current).map_err(|_| err),
+    };
+    current().then_some(answer)
 }
 
 fn unquote_toml_str(value: &str) -> &str {
@@ -3636,13 +3637,14 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                                 mark(health::ReviewStage::LookupFinished);
                                 accounts
                             },
-                            |accounts| match &judge {
+                            |accounts, current| match &judge {
                                 Some(judge) => judge(&prompt),
-                                None => standby.run_judge(
+                                None => standby.run_judge_while(
                                     &judges,
                                     accounts,
                                     Some(&session_account),
                                     &prompt,
+                                    current,
                                 ),
                             },
                         );
@@ -6543,7 +6545,7 @@ mod tests {
                             Ok(Vec::new())
                         }
                     },
-                    |_| {
+                    |_, _| {
                         starts += 1;
                         Err("judge".into())
                     },
@@ -6552,6 +6554,44 @@ mod tests {
                 assert_eq!(starts, usize::from(updates.is_empty()));
                 let error = if lookup_failed { "lookup" } else { "judge" };
                 assert_eq!(result, updates.is_empty().then(|| Err(error.into())));
+            }
+        }
+    }
+
+    // spec[verify approval-request.reread]
+    #[test]
+    fn retired_review_does_not_queue_a_late_result() {
+        for change_policy in [false, true] {
+            for failed_lookup in [false, true] {
+                let gate = SessionApproval::new(true);
+                let pending = std::cell::Cell::new(true);
+                let mut ran = false;
+                let result = judge_with_accounts(
+                    &gate,
+                    gate.current(),
+                    || pending.get(),
+                    || {
+                        if failed_lookup {
+                            Err("lookup".into())
+                        } else {
+                            Ok(Vec::new())
+                        }
+                    },
+                    |_, current| {
+                        ran = true;
+                        assert!(current());
+                        if change_policy {
+                            gate.set_enabled(false);
+                            gate.set_enabled(true);
+                        } else {
+                            pending.set(false);
+                        }
+                        assert!(!current());
+                        Err("late".into())
+                    },
+                );
+                assert!(ran);
+                assert!(result.is_none());
             }
         }
     }
@@ -6569,7 +6609,7 @@ mod tests {
                 pending.set(false);
                 Ok(Vec::new())
             },
-            |_| panic!("the request left while lookup was running"),
+            |_, _| panic!("the request left while lookup was running"),
         );
         assert!(result.is_none());
     }
@@ -8042,7 +8082,7 @@ mod tests {
                 queued = Some(router.input.observe(b"\x1b[B".as_slice()));
                 Ok(Vec::new())
             },
-            |_| panic!("a key arrived before judging"),
+            |_, _| panic!("a key arrived before judging"),
         );
         assert!(result.is_none());
         assert!(!selection.current());

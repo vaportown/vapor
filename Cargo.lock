@@ -4452,6 +4452,7 @@ dependencies = [
  "seccompiler",
  "serde",
  "sha2 0.10.9",
+ "socket2",
  "windows-sys 0.61.2",
  "zeroize",
 ]
