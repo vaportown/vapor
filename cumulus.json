@@ -252,6 +252,7 @@
       "maxAgeDays": 120,
       "statement": "The default family order starts with Fable for taste, Astra for complex work, and Opus for routine work. Vapor uses the newest eligible release in the first available family.",
       "sources": [
+        {"path": "crates/vapor-providers/src/mission_routing.rs", "line": "Ok(routes.into_iter().map(|(_, route)| route).collect())"},
         {"path": "crates/vapor-core/src/mission_routing.rs", "range": {"start": "impl Default for MissionRoutingPreferences {", "end": "WorkClass::Routine => &self.routine,"}},
         {"path": "crates/vapor-core/src/mission_routing.rs", "range": {"start": "fn orders_preserve_the_owner_floor_and_taste_exception() {", "end": "assert_eq!(prefs.order(WorkClass::Routine), [Opus, Neon, Sol]);"}},
         {"path": "crates/vapor-providers/src/mission_routing.rs", "line": "let order = prefs.order(class);"},
@@ -264,12 +265,19 @@
         {"path": "docs/missions.md", "quote": "Run `vapor routing preview taste` in the project"},
         {"path": "README.md", "quote": "Use `vapor routing setup` to discuss", "context": "line"}
       ],
-      "review": "Run the mission_routing tests in vapor-core and vapor-providers. Compare all three rows in the guide with the complete default orders. Check the family order and numeric release comparison in the simulated CLI catalogs."
+      "review": "Run the mission_routing tests in vapor-core and vapor-providers. Reverse the returned list in a probe and check both routing claims. Compare all three rows in the guide with the complete default orders. Check the family order and numeric release comparison in the simulated CLI catalogs."
     },
     "mission.effort": {
       "maxAgeDays": 120,
       "statement": "When Codex offers persistent for Astra, Vapor requests it even alongside max or ultra. Otherwise Vapor requests the highest advertised effort level it recognizes. Setup asks the agent to report the requested effort from each route in the preview.",
       "sources": [
+        {"path": "crates/vapor-providers/src/mission_routing.rs", "line": "Ok(routes.into_iter().map(|(_, route)| route).collect())"},
+        {"path": "crates/vapor/src/mission.rs", "range": {"start": "[action, name, options @ ..] if action == \"preview\" => {", "end": "let (project, cwd) = match options {"}},
+        {"path": "crates/vapor/src/mission.rs", "range": {"start": "&serde_json::json!({\"cwd\":cwd, \"project\":project, \"work_class\":class}),", "end": ".mission_request(\"POST\", \"/v1/routing/preview\", host.as_deref(), Some(&body))"}},
+        {"path": "crates/vapor/src/swap.rs", "line": "self.mission_route.replace(Some(route));"},
+        {"path": "crates/vapor/src/swap.rs", "line": "Some(route) => route.extra_args(),"},
+        {"path": "crates/vapor/src/swap.rs", "range": {"start": "let mut spec = adapter.build_spawn_spec(", "end": "r.bind_spawn(&mut spec)?;"}},
+        {"path": "crates/vapor/src/swap.rs", "line": "assert!(second.contains(\"--effort\\nhigh\"));"},
         {"path": "crates/vapor-providers/src/mission_routing.rs", "range": {"start": "const EFFORTS: [&str; 8] = [", "end": "\"ultra\","}},
         {"path": "crates/vapor-providers/src/mission_routing.rs", "range": {"start": "fn highest(levels: impl Iterator<Item = impl AsRef<str>>) -> Option<&'static str> {", "end": ".map(|i| EFFORTS[i])"}},
         {"path": "crates/vapor-providers/src/mission_routing.rs", "range": {"start": "fn codex_default_effort(", "end": "offer(ProviderKind::Codex, id, effort, id)"}},
@@ -293,7 +301,7 @@
         {"path": "crates/vapor/src/guide.md", "quote": "During `vapor routing setup`"},
         {"path": "crates/vapor-providers/src/mission_routing.rs", "quote": "//! Select a harness and a released model."}
       ],
-      "review": "Run the vapor-providers mission_routing tests and the vapor routing setup prompt test. Compare Astra and Sol with persistent and max available, then Astra with only medium and ultra. Follow the requested effort into the launch arguments and the preview. Check what setup asks the agent to say when no route is available."
+      "review": "Run the vapor-providers mission_routing tests and the vapor routing setup prompt test. Compare Astra and Sol with persistent and max available, then Astra with only medium and ultra. Trace the preview class and request. Run the routed PTY test and follow the requested effort from route selection to the launch arguments. Check what setup asks the agent to say when no route is available."
     },
     "mission.checkpoint": {
       "statement": "Checkpoint reminders start disabled. For an opted-in Mission pass, the wrapper needs Vapor Approve, automatic continuation, a fresh host response, and an idle prompt to send the reminder. A pass gets at most one claim.",

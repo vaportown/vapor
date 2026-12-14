@@ -1274,6 +1274,76 @@
       "after": "d.purpose.len() > 128",
       "expect": []
     },
+    "mission.return-order": {
+      "path": "crates/vapor-providers/src/mission_routing.rs",
+      "before": "Ok(routes.into_iter().map(|(_, route)| route).collect())",
+      "after": "Ok(routes.into_iter().rev().map(|(_, route)| route).collect())",
+      "expect": ["mission.families", "mission.effort"],
+      "expectBroken": ["mission.families", "mission.effort"]
+    },
+    "mission.effort-preview-class": {
+      "path": "crates/vapor/src/mission.rs",
+      "before": "let class = match name.as_str() {\n                \"taste\" => WorkClass::Taste,",
+      "after": "let class = match name.as_str() {\n                \"taste\" => WorkClass::Routine,",
+      "expect": ["mission.effort"],
+      "expectBroken": []
+    },
+    "mission.effort-preview-body": {
+      "path": "crates/vapor/src/mission.rs",
+      "before": "\"work_class\":class",
+      "after": "\"work_class\":\"routine\"",
+      "expect": ["mission.effort"],
+      "expectBroken": ["mission.effort"]
+    },
+    "mission.effort-preview-endpoint": {
+      "path": "crates/vapor/src/mission.rs",
+      "before": "\"POST\", \"/v1/routing/preview\"",
+      "after": "\"POST\", \"/v1/routing/missing\"",
+      "expect": ["mission.effort"],
+      "expectBroken": ["mission.effort"]
+    },
+    "mission.effort-preview-neighbor": {
+      "path": "crates/vapor/src/mission.rs",
+      "before": "Open a project directory.",
+      "after": "Run this in a project directory.",
+      "expect": [],
+      "expectBroken": []
+    },
+    "mission.effort-selected-route": {
+      "path": "crates/vapor/src/swap.rs",
+      "before": "self.mission_route.replace(Some(route));",
+      "after": "self.mission_route.replace(None);",
+      "expect": ["mission.effort"],
+      "expectBroken": ["mission.effort"]
+    },
+    "mission.effort-forwarded": {
+      "path": "crates/vapor/src/swap.rs",
+      "before": "Some(route) => route.extra_args(),",
+      "after": "Some(route) => Vec::new(),",
+      "expect": ["mission.effort"],
+      "expectBroken": ["mission.effort"]
+    },
+    "mission.effort-adapter": {
+      "path": "crates/vapor/src/swap.rs",
+      "before": "&extra,\n        )?;",
+      "after": "&[],\n        )?;",
+      "expect": ["mission.effort"],
+      "expectBroken": []
+    },
+    "mission.effort-adapter-test": {
+      "path": "crates/vapor/src/swap.rs",
+      "before": "assert!(second.contains(\"--effort\\nhigh\"));",
+      "after": "assert!(!second.is_empty());",
+      "expect": ["mission.effort"],
+      "expectBroken": ["mission.effort"]
+    },
+    "mission.effort-spawn-control": {
+      "path": "crates/vapor/src/swap.rs",
+      "before": "A fork is made once, under an id Vapor gives it",
+      "after": "Vapor gives the fork its own id",
+      "expect": [],
+      "expectBroken": []
+    },
     "mission.taste": {
       "path": "crates/vapor-core/src/mission_routing.rs",
       "before": "taste: vec![Fable, Opus, Astra, Carbon, Sol, Neon]",

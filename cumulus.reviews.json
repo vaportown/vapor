@@ -152,14 +152,14 @@
   "mission.effort": {
     "assessment": "supported",
     "date": "2026-12-14",
-    "evidence": "The 16 provider routing tests at 6f1b63e selected persistent for Astra over max and ultra, max for Sol over persistent, and ultra for Astra with medium and ultra. The selectors passed 256 subsets in ascending and descending order and with duplicates and unknowns. Launch arguments and preview use the chosen effort. The setup test failed when the prompt asked for the highest supported effort. It passed after the prompt asked for each route’s requested effort. All five Mission CLI tests passed.",
-    "fingerprint": "995cecb60e845002322a3254a351da9aa8047c9887947cbe75d33e9ba55cfbe8"
+    "evidence": "The 16 provider routing tests at 6f1b63e selected persistent for Astra over max and ultra, max for Sol over persistent, and ultra for Astra with medium and ultra. The selectors passed 256 subsets in ascending and descending order and with duplicates and unknowns. Launch arguments and preview use the chosen effort. The setup test failed when the prompt asked for the highest supported effort. It passed after the prompt asked for each route’s requested effort. All five Mission CLI tests passed. The routed PTY test observed max on Claude and high on Antigravity. Dropping the route, its extra arguments, or the preview request reopens the effort review. Adjacent prompt and resume edits stay quiet.",
+    "fingerprint": "48d993ff53af2352468d2770ae1ec5b71ad60b7912f57a09cb86e1a1984ce837"
   },
   "mission.families": {
     "assessment": "supported",
     "date": "2026-12-14",
-    "evidence": "At 6f1b63e, the eight vapor-core mission_routing tests and 16 vapor-providers routing tests passed. All three guide rows match the complete default orders, including Carbon after Fable for complex work. The simulated CLIs returned Fable first for taste, Astra for complex work, and Opus for routine work. Astra 12.11 outranked 12.9.",
-    "fingerprint": "e7037c6f51b35f052cadb2827fa563a091126cdcfeaaa3374686431f2f5af7dd"
+    "evidence": "At 6f1b63e, the eight vapor-core mission_routing tests and 16 vapor-providers routing tests passed. All three guide rows match the complete default orders, including Carbon after Fable for complex work. The simulated CLIs returned Fable first for taste, Astra for complex work, and Opus for routine work. Astra 12.11 outranked 12.9. Returning the sorted routes in reverse reopened both routing reviews.",
+    "fingerprint": "97936b85e81e721a8920bec3ad9f2a42f52c5e158fa6ac8d8efd22e07160015b"
   },
   "mission.replay": {
     "assessment": "supported",
