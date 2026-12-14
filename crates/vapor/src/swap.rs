@@ -804,6 +804,7 @@ struct ApprovalProgress {
     class: ScreenClassification,
     menu: Option<ApprovalRequest>,
     since: Instant,
+    epoch: u64,
     digest: u64,
 }
 
@@ -1161,13 +1162,18 @@ impl LivePty {
             || !self.screen.drawn_since_resize()
             || !self.output_current()
         {
-            // Split color or cursor controls can leave the visible grid
-            // untouched. They neither prove progress nor erase its start.
-            if self
-                .approval_progress
-                .as_ref()
-                .is_some_and(|frame| frame.digest != self.screen_digest)
-            {
+            // During a synchronized update the terminal keeps showing the
+            // previous frame. Preserve its age only if that grid was on
+            // screen at the start. On close, compare the full menu or the
+            // client's work state again. A split cursor control can also
+            // leave a grid unchanged outside synchronized updates.
+            // spec[impl approval-request.reread]
+            if self.approval_progress.as_ref().is_some_and(|frame| {
+                match self.screen.synchronized_since() {
+                    Some(epoch) => frame.epoch != epoch,
+                    None => frame.digest != self.screen_digest,
+                }
+            }) {
                 self.approval_progress = None;
             }
             return ApprovalFrame::Incomplete;
@@ -1195,9 +1201,11 @@ impl LivePty {
                 class: view.classification,
                 menu: view.approval.clone(),
                 since: now,
+                epoch: self.screen.screen_epoch(),
                 digest: self.screen_digest,
             });
         let visible_for = now.saturating_duration_since(progress.since);
+        progress.epoch = self.screen.screen_epoch();
         progress.digest = self.screen_digest;
         self.approval_progress = Some(progress);
         if let Some(request) = &view.approval {
@@ -8400,6 +8408,84 @@ mod tests {
                 ANTIGRAVITY_IDLE,
             ),
         ]
+    }
+
+    // spec[verify approval-request.reread]
+    #[test]
+    fn synchronized_redraws_cannot_starve_an_unchanged_menu_or_its_confirmation() {
+        // spec[verify health.review.outcomes]
+        use crate::approvals::{ApprovalMode, ApproverStep};
+        let (mut pty, _reader, _written, pace) = idle_handoff_client();
+        for (provider, menu, work, idle) in approval_screens() {
+            pty.provider = provider;
+            for next in [work, idle] {
+                let start = Instant::now();
+                let at = |ms| start + Duration::from_millis(ms);
+                let mut approver =
+                    Approver::new(ApprovalMode::Auto, SessionId("busy".into()), pace);
+                pty.draw(menu.as_bytes());
+                let (id, prompt) = terminal_step(&mut approver, &mut pty, start).judge.unwrap();
+                assert!(approver.judged(&id, approves(&prompt), 1_000).is_none());
+                // Each frame takes 4 ms to draw. None lasts the entire settle window.
+                let mut redraw = |approver: &mut Approver, ms, screen: &str| {
+                    pty.draw(b"\x1b[?2026h\x1b[2J\x1b[H");
+                    assert_eq!(
+                        terminal_step(approver, &mut pty, at(ms)),
+                        ApproverStep::default()
+                    );
+                    pty.draw(screen.as_bytes());
+                    assert_eq!(
+                        terminal_step(approver, &mut pty, at(ms + 3)),
+                        ApproverStep::default()
+                    );
+                    pty.draw(b"\x1b[?2026l");
+                    terminal_step(approver, &mut pty, at(ms + 4))
+                };
+                assert_eq!(redraw(&mut approver, 4, menu), ApproverStep::default());
+                assert_eq!(redraw(&mut approver, 12, menu).keys, Some(&b"\r"[..]));
+                approver.key_written(at(16));
+                assert_eq!(redraw(&mut approver, 20, menu), ApproverStep::default());
+                assert_eq!(redraw(&mut approver, 28, next), ApproverStep::default());
+                assert_eq!(redraw(&mut approver, 36, next), ApproverStep::default());
+                let step = redraw(&mut approver, 44, next);
+                assert_eq!(step.records.len(), 1, "{provider:?}");
+                assert_eq!(step.records[0].state, ApprovalState::Approved);
+                assert_eq!(step.records[0].approval_id, id);
+                assert!(step.keys.is_none() && step.judge.is_none());
+            }
+        }
+    }
+
+    // spec[verify approval-request.reread]
+    #[test]
+    fn a_redraw_cannot_hide_a_visible_change_before_it_started() {
+        use crate::approvals::{ApprovalMode, ApproverStep};
+        let (mut pty, _reader, _written, pace) = idle_handoff_client();
+        for (provider, menu, _, _) in approval_screens() {
+            pty.provider = provider;
+            let start = Instant::now();
+            let at = |ms| start + Duration::from_millis(ms);
+            let mut approver = Approver::new(ApprovalMode::Auto, SessionId("gap".into()), pace);
+            pty.draw(menu.as_bytes());
+            let (id, prompt) = terminal_step(&mut approver, &mut pty, start).judge.unwrap();
+            assert!(approver.judged(&id, approves(&prompt), 1_000).is_none());
+            // The clear reached the display before the client began its update.
+            pty.draw(b"\x1b[2J\x1b[H\x1b[?2026h");
+            assert_eq!(
+                terminal_step(&mut approver, &mut pty, at(19)),
+                ApproverStep::default()
+            );
+            pty.draw(menu.as_bytes());
+            pty.draw(b"\x1b[?2026l");
+            assert_eq!(
+                terminal_step(&mut approver, &mut pty, at(20)),
+                ApproverStep::default()
+            );
+            assert_eq!(
+                terminal_step(&mut approver, &mut pty, at(40)).keys,
+                Some(&b"\r"[..])
+            );
+        }
     }
 
     // spec[verify approval-request.reread]
