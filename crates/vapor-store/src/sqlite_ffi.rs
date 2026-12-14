@@ -190,6 +190,43 @@ pub(crate) fn sqlite_init() {
     });
 }
 
+/// Read a live database, including committed WAL frames, without creating or
+/// migrating it. Backup never attaches the independent session-view witness.
+pub fn open_for_backup(path: &Path) -> rusqlite::Result<Connection> {
+    sqlite_init();
+    let db = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON;")?;
+    Ok(db)
+}
+
+/// Open a fresh private target for SQLite Online Backup. Leave the page size
+/// and journal mode unset so SQLite can match a source with a different layout.
+pub fn create_backup_target(path: &Path) -> std::io::Result<Connection> {
+    use vapor_os::private_file::{self, Create};
+    sqlite_init();
+    let file = private_file::open(path, Create::New)?;
+    let target = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .map_err(std::io::Error::other)?;
+    if !private_file::owned_private_regular(&file)?
+        || !vapor_os::object_dir::same_file(&file, &std::fs::File::open(path)?)?
+    {
+        return Err(std::io::Error::other(
+            "expected a new private database file",
+        ));
+    }
+    Ok(target)
+}
+
 /// Opens a raw second connection to a store's file, for a test that needs one (another
 /// process's lock, or a write the store's API refuses). Test builds only.
 #[cfg(any(test, feature = "test-template"))]
@@ -392,6 +429,15 @@ impl SqliteConn {
         Ok(db)
     }
 
+    /// Authoritative writers, including the file manifest in the same WAL.
+    /// SQLite's synchronous setting belongs to each connection independently.
+    pub fn open_durable(path: &Path) -> Result<Self, String> {
+        let conn = Self::open_file(path)?;
+        conn.exec_batch("PRAGMA synchronous=FULL;")?;
+        Ok(conn)
+    }
+
+    /// Derived stores can use WAL without syncing each regenerable change.
     pub fn open_file(path: &Path) -> Result<Self, String> {
         sqlite_init();
         let parent = path.parent().filter(|p| !p.as_os_str().is_empty());

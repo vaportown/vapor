@@ -188,6 +188,12 @@ const COMMANDS: &[CommandSpec] = &[
         flags: &["--type", "--json", "-h", "--help"],
     },
     CommandSpec {
+        name: "backup",
+        description: "Back up, verify, and recover local data",
+        subcommands: &["create", "verify", "restore"],
+        flags: &["--from", "--to", "--key-file", "-h", "--help"],
+    },
+    CommandSpec {
         name: "files",
         description: "Add, read, and restore local files",
         subcommands: &["add", "ls", "show", "restore"],
@@ -366,6 +372,23 @@ const COMMANDS: &[CommandSpec] = &[
         description: "Sign out of Vapor Cloud",
         subcommands: &[],
         flags: &["-h", "--help"],
+    },
+    CommandSpec {
+        name: "sync",
+        description: "Inspect the local sync queue and recover edits",
+        subcommands: &["status", "retry", "export", "answers", "select-answer"],
+        flags: &[
+            "--json",
+            "--to",
+            "--after",
+            "--questions-after",
+            "--project",
+            "--expected",
+            "--version",
+            "--choose",
+            "-h",
+            "--help",
+        ],
     },
     CommandSpec {
         name: "cloud",

@@ -92,12 +92,11 @@ impl std::fmt::Debug for RelayConfig {
 }
 
 impl RelayConfig {
-    /// Builds the full WebSocket agent URL:
-    /// `<ws_origin>/api/relay/agent/ws?hostId=<host_id>&hostName=<host_name>`.
+    /// Advertise that this host can refresh its projection when the relay wakes.
     pub fn agent_ws_url(&self) -> Result<String, String> {
         let ws_origin = http_to_ws_origin(&self.relay_url)?;
         Ok(format!(
-            "{ws_origin}/api/relay/agent/ws?hostId={}&hostName={}",
+            "{ws_origin}/api/relay/agent/ws?hostId={}&hostName={}&snapshotRefresh=1",
             percent_encode_query(&self.host_id),
             percent_encode_query(&self.host_name),
         ))
@@ -505,6 +504,18 @@ pub async fn run_relay_session(
                         #[derive(Deserialize)]
                         struct MessageType { #[serde(rename="type")] kind: String }
                         let kind = serde_json::from_str::<MessageType>(&text).ok().map(|m| m.kind);
+                        if kind.as_deref() == Some("request_host_hello") {
+                            // Rebuild from the same redacted source as initial
+                            // discovery. The relay never supplies a target or filter.
+                            let Ok(hello) = encode_host_hello(cfg, state).await else {
+                                return RelaySessionOutcome::Disconnected("failed to refresh the host snapshot".into());
+                            };
+                            if let Err(err) = ws_tx.send(Message::Text(hello.into())).await {
+                                return RelaySessionOutcome::Disconnected(format!("host refresh failed: {err}"));
+                            }
+                            refresh.reset();
+                            continue;
+                        }
                         if kind.as_deref() == Some("sync_delta") {
                             state.sync_wake().notify_one();
                             continue;
@@ -981,7 +992,7 @@ mod tests {
         };
         assert_eq!(
             cfg.agent_ws_url().unwrap(),
-            "wss://vapor.town/api/relay/agent/ws?hostId=mac%20book&hostName=MacBook%20Pro"
+            "wss://vapor.town/api/relay/agent/ws?hostId=mac%20book&hostName=MacBook%20Pro&snapshotRefresh=1"
         );
 
         let local_cfg = RelayConfig {
@@ -992,7 +1003,7 @@ mod tests {
         };
         assert_eq!(
             local_cfg.agent_ws_url().unwrap(),
-            "ws://127.0.0.1:8787/api/relay/agent/ws?hostId=dev&hostName=dev"
+            "ws://127.0.0.1:8787/api/relay/agent/ws?hostId=dev&hostName=dev&snapshotRefresh=1"
         );
     }
 
@@ -1190,6 +1201,7 @@ mod tests {
         assert_eq!(auth_hdr, "Bearer secret-relay-token");
         assert!(query.contains("hostId=mac-relay-test"));
         assert!(query.contains("hostName=MacBook-Test"));
+        assert!(query.contains("snapshotRefresh=1"));
 
         // 2. Verify host_hello frame contains enrolled account and hostId.
         let hello = tokio::time::timeout(Duration::from_secs(2), observed_rx.recv())
@@ -1204,6 +1216,19 @@ mod tests {
         assert_eq!(hello["accounts"].as_array().unwrap().len(), 1);
         assert_eq!(hello["accounts"][0]["id"], "claude:work");
         assert!(hello["accounts"][0]["config_dir"].is_null());
+
+        // The relay can discard its copy while idle. Refresh uses the same
+        // projection and reveals no additional local fields.
+        server_cmd_tx
+            .send(r#"{"type":"request_host_hello"}"#.into())
+            .unwrap();
+        let resumed = tokio::time::timeout(Duration::from_secs(2), observed_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(resumed["type"], "host_hello");
+        assert_eq!(resumed["accounts"], hello["accounts"]);
+        assert_eq!(resumed["hostId"], hello["hostId"]);
 
         // 3. Emit a PoolEvent and verify pool_event forwarding.
         state.emit_event(PoolEvent::TaskRemoved {

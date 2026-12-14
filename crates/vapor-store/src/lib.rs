@@ -15,7 +15,10 @@ pub mod definitions;
 pub mod events;
 pub mod facets;
 pub mod field_memory;
+pub mod forum_answers;
 mod forum_claims;
+#[cfg(test)]
+mod forum_clocks;
 pub mod forum_events;
 mod forum_merge;
 mod forum_prime;
@@ -145,36 +148,41 @@ struct StoreInner {
     fuel_previews: fuel_field::Previews,
 }
 
-// Replace the original trigger once, atomically, so reopening an existing database
-// writes JSON objects even when SQLite drops a subquery's JSON subtype.
+// Replace the trigger atomically. Keep the v2 marker so an older installation
+// reuses these triggers without installing a second, conflicting one.
 fn migrate_forum_clocks(conn: &SqliteConn) -> Result<(), String> {
     const CLOCKS: &str = include_str!("forum_clocks.sql");
     if conn
         .query(
-            "SELECT 1 FROM _vapor_meta WHERE key='forum_clock_json_v2'",
+            "SELECT 1 FROM _vapor_meta WHERE key='forum_clock_append_v3'",
             &[],
         )?
         .is_empty()
     {
-        return conn.with_tx(|tx| {
-            tx.exec_batch("DROP TRIGGER IF EXISTS trg_forum_change_clocks")?;
-            tx.exec_batch(CLOCKS)?;
-            tx.execute(
-                "INSERT OR IGNORE INTO _vapor_meta(key,value) VALUES('forum_clock_json_v2','1')",
-                &[],
-            )?;
-            Ok(())
-        });
+        conn.exec_batch(
+            "DROP TRIGGER IF EXISTS trg_forum_change_clocks;
+             DROP TRIGGER IF EXISTS trg_forum_append_clocks;",
+        )?;
+        conn.exec_batch(CLOCKS)?;
+        conn.execute(
+            "INSERT OR IGNORE INTO _vapor_meta(key,value)
+             VALUES('forum_clock_json_v2','1'),('forum_clock_append_v3','1')",
+            &[],
+        )?;
+        return Ok(());
     }
     conn.exec_batch(CLOCKS)
 }
 
-/// Brings a database to the current schema and reports whether FTS5 search is available.
-fn migrate(conn: &SqliteConn) -> Result<bool, String> {
+// Commit the tables, indexes and replacement triggers together. On a fresh
+// host this pays for one durable flush instead of one per schema statement.
+fn migrate_schema(conn: &SqliteConn) -> Result<(), String> {
     conn.exec_batch(SCHEMA_SQL)?;
     migrate_forum_clocks(conn)?;
     conn.exec_batch(include_str!("forum_quotes.sql"))?;
     conn.exec_batch(include_str!("forum_claims/receipts.sql"))?;
+    conn.exec_batch(include_str!("replication/queue.sql"))?;
+    conn.exec_batch(include_str!("forum_answers.sql"))?;
     conn.exec_batch(include_str!("session_views.sql"))?;
     conn.exec_batch(include_str!("missions.sql"))?;
     missions::migrate_price_basis(conn)?;
@@ -190,9 +198,15 @@ fn migrate(conn: &SqliteConn) -> Result<bool, String> {
     conn.exec_batch(include_str!("missions/request_wait.sql"))?;
     conn.exec_batch(include_str!("definitions.sql"))?;
     conn.exec_batch(include_str!("harness_health.sql"))?;
-    conn.exec_batch(include_str!("shepherd.sql"))?;
+    conn.exec_batch(include_str!("shepherd.sql"))
+}
+
+/// Brings a database to the current schema and reports whether FTS5 search is available.
+fn migrate(conn: &SqliteConn) -> Result<bool, String> {
+    conn.with_tx(migrate_schema)?;
     shepherd::migrate(conn)?;
     facets::restore_older_client_records(conn)?;
+    forum_answers::replay_parked(conn)?;
     rewrite_queued_sent_forms(conn)?;
     let fts5_enabled = conn.exec_batch(FTS5_SQL).is_ok();
     search_source::repair(conn);
@@ -739,9 +753,9 @@ impl VaporStore {
     pub fn open(path: &Path, device_id: &str) -> Result<Self, String> {
         #[cfg(any(test, feature = "test-template"))]
         if !path.exists() {
-            return template::fill(SqliteConn::open_file(path)?, device_id);
+            return template::fill(SqliteConn::open_durable(path)?, device_id);
         }
-        let conn = SqliteConn::open_file(path)?;
+        let conn = SqliteConn::open_durable(path)?;
         Self::from_conn(conn, device_id)
     }
 
@@ -1048,62 +1062,16 @@ impl VaporStore {
             after = last.get_i64(0);
             let mut deferred = false;
             for row in rows {
-                let changed_cols: Vec<String> = row.json(7).unwrap_or_default();
-                let mut envelope: Value = row.json(8).unwrap_or(Value::Object(Default::default()));
-                let namespace = row.get_string(1);
-                let table = row.get_string(2);
-                let pk = row.get_string(3);
-                let op = row.get_string(4);
-                // Older Forum triggers on newer SQLite stored the per-field clock object
-                // as JSON text. Preserve already queued edits without rewriting the outbox.
-                if namespace == "plugin:forum"
-                    && op == "upsert"
-                    && let Some(clocks) = envelope.get_mut("_col_hlcs")
-                    && let Some(raw) = clocks.as_str()
-                    && let Ok(Value::Object(fields)) = serde_json::from_str(raw)
-                    && fields.values().all(Value::is_string)
-                {
-                    *clocks = Value::Object(fields);
-                }
-                if namespace == "core" && table == "core_tasks" && op == "upsert" {
-                    scrub::scrub_task_envelope(&pk, &mut envelope);
-                } else {
-                    scrub_secrets(&mut envelope);
-                }
-                // Every push reads its ops here, so this is where a session record and a
-                // session facet row take their sent form. It also covers rows queued by a
-                // build that sent them readable.
-                blank_sent_envelope(&namespace, &table, &pk, &mut envelope);
-                if namespace == "core"
-                    && table == "core_plugins"
-                    && op == "upsert"
-                    && (changed_cols != ["package"] || !offers::sendable(&pk, &envelope))
-                {
-                    // Keep older unreviewable bytes local. A newly queued replacement
-                    // gets its own sequence and can sync normally.
-                    guard.conn.execute("INSERT OR IGNORE INTO _vapor_sync_deferred SELECT local_seq,'package needs review' FROM _vapor_outbox WHERE local_seq=?1",
-                    &[row.get_i64(0).into()])?;
-                    deferred = true;
-                    continue;
-                }
-                ops.push(SyncOp {
-                    local_seq: row.get_i64(0),
-                    namespace,
-                    table,
-                    pk,
-                    op,
-                    hlc: HlcStamp(row.get_string(5)),
-                    fence: row.get_i64(6),
-                    changed_cols: changed_cols
-                        .into_iter()
-                        .filter(|k| k != "pid")
-                        .map(|k| {
-                            let v = envelope.get(&k).cloned().unwrap_or(Value::Null);
-                            (k, v)
-                        })
-                        .collect(),
-                    envelope,
-                });
+                let op = match replication::queued_op(&row) {
+                    Ok(op) => op,
+                    Err(reason) => {
+                        guard.conn.execute("INSERT OR IGNORE INTO _vapor_sync_deferred SELECT local_seq,?2 FROM _vapor_outbox WHERE local_seq=?1",
+                            &[row.get_i64(0).into(), reason.into()])?;
+                        deferred = true;
+                        continue;
+                    }
+                };
+                ops.push(op);
             }
             if !deferred {
                 break;
@@ -1683,21 +1651,9 @@ impl VaporStore {
             let now_ms = now_secs.saturating_mul(1000).max(now_ms_system());
             let (clean_ans, _) = scrub_text_secrets(answer);
 
-            let promoted = if promote_to_kept_decision {
-                Some(insert_decision_locked(
-                    guard,
-                    &project,
-                    &question_text,
-                    &clean_ans,
-                    ForumDecisionStatus::Kept,
-                    answered_by,
-                    now_secs,
-                    now_ms,
-                )?)
-            } else {
-                None
-            };
-
+            let decision_stamp = promote_to_kept_decision
+                .then(|| guard.stamp(now_ms))
+                .transpose()?;
             let hlc = guard.stamp(now_ms)?;
             let updated = ForumQuestion {
                 id: question_id.to_string(),
@@ -1707,12 +1663,30 @@ impl VaporStore {
                 question: question_text.clone(),
                 answer: Some(clean_ans.clone()),
                 answered_by: Some(answered_by.to_string()),
-                promoted_decision_id: promoted.as_ref().map(|d| d.id.clone()),
+                promoted_decision_id: decision_stamp
+                    .as_ref()
+                    .map(|stamp| format!("dec-{}", stamp.as_str())),
                 created_at_secs,
                 updated_at_secs: now_secs,
             };
             let mut env = serde_json::to_value(&updated).unwrap_or_default();
             scrub_secrets(&mut env);
+            let revision = forum_answers::publish(&guard.conn, &mut env, &hlc)?;
+            let promoted = decision_stamp
+                .map(|stamp| {
+                    insert_decision_locked(
+                        guard,
+                        &project,
+                        &question_text,
+                        &clean_ans,
+                        ForumDecisionStatus::Kept,
+                        answered_by,
+                        now_secs,
+                        stamp,
+                        Some(&revision),
+                    )
+                })
+                .transpose()?;
             guard.conn.execute(
             "UPDATE plugin_forum__questions
              SET answer = ?2, answered_by = ?3, promoted_decision_id = ?4, hlc = ?5, envelope_json = ?6, updated_at_secs = ?7
@@ -1765,8 +1739,9 @@ impl VaporStore {
     ) -> Result<ForumDecision, String> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let now_ms = (now_secs.saturating_mul(1000)).max(now_ms_system());
+        let stamp = guard.stamp(now_ms)?;
         insert_decision_locked(
-            &mut guard, project, title, summary, status, author, now_secs, now_ms,
+            &mut guard, project, title, summary, status, author, now_secs, stamp, None,
         )
     }
     /// Lookup by identity also finds questions older than the snapshot window.
@@ -1774,7 +1749,7 @@ impl VaporStore {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         Ok(guard.conn.query(
             "SELECT id, project, audience, author, question, answer, answered_by, promoted_decision_id, created_at_secs, updated_at_secs
-             FROM plugin_forum__questions WHERE id=?1 AND project=?2", &[id.into(), project.into()]
+             FROM _vapor_forum_questions WHERE id=?1 AND project=?2", &[id.into(), project.into()]
         )?.pop().map(forum_question_from_row))
     }
 
@@ -1954,13 +1929,13 @@ impl VaporStore {
         let q_rows = if filter_all {
             guard.conn.query(
                 "SELECT id, project, audience, author, question, answer, answered_by, promoted_decision_id, created_at_secs, updated_at_secs
-                 FROM plugin_forum__questions ORDER BY updated_at_secs DESC LIMIT 100",
+                 FROM _vapor_forum_questions ORDER BY updated_at_secs DESC LIMIT 100",
                 &[],
             )?
         } else {
             guard.conn.query(
                 "SELECT id, project, audience, author, question, answer, answered_by, promoted_decision_id, created_at_secs, updated_at_secs
-                 FROM plugin_forum__questions WHERE project = ?1 ORDER BY updated_at_secs DESC LIMIT 100",
+                 FROM _vapor_forum_questions WHERE project = ?1 ORDER BY updated_at_secs DESC LIMIT 100",
                 &[SqlVal::from(project)],
             )?
         };
@@ -2553,6 +2528,14 @@ fn apply_change(
     if ch.namespace == "core" && ch.table == "core_record_facets" {
         return facets::apply(conn, device, ch, report);
     }
+    if ch.namespace == "plugin:forum"
+        && ch.table == "answer_revisions"
+        && ch.op == "upsert"
+        && forum_answers::ingest(conn, &ch.pk, &ch.envelope)?
+    {
+        report.applied_rows += 1;
+        return Ok(());
+    }
     let known_forum = ch.namespace == "plugin:forum"
         && matches!(
             ch.table.as_str(),
@@ -2640,9 +2623,14 @@ fn apply_change(
         report.skipped_stale_fields += 1;
         return Ok(());
     }
+    let canonical_claim = known_forum
+        && ch.table == "tasks"
+        && ch.op == "upsert"
+        && !timed_claim
+        && forum_merge::canonical_claim(conn, ch)?;
     let merged;
     let ch = if known_forum && ch.op == "upsert" && ch.table != "posts" && !timed_claim {
-        merged = forum_merge::merge(conn, ch)?;
+        merged = forum_merge::merge(conn, ch, canonical_claim)?;
         &merged
     } else {
         ch
@@ -2659,12 +2647,26 @@ fn apply_change(
         }
         ("plugin:forum", "tasks") => {
             apply_remote_forum_task(conn, ch, report, timed_claim)?;
+            if canonical_claim {
+                forum_merge::rebase_title(conn, &ch.pk, ch.server_seq)?;
+            }
         }
         ("plugin:forum", "questions") => {
             apply_remote_forum_question(conn, fts5_enabled, ch, report)?;
+            if ch.envelope["answer_selection"].is_object() {
+                forum_answers::wake_ready(conn, &ch.pk)?;
+            }
         }
         ("plugin:forum", "decisions") => {
             apply_remote_forum_decision(conn, fts5_enabled, ch, report)?;
+            // A promoted decision may arrive on a later page than the question.
+            conn.execute_cached(
+                "UPDATE mission_records SET due=affordable_at WHERE waiting_question IS NOT NULL
+                 AND EXISTS (SELECT 1 FROM _vapor_mission_answers a JOIN plugin_forum__questions q
+                     ON a.id=q.id WHERE q.promoted_decision_id=?1 AND q.id=mission_records.waiting_question
+                     AND a.project=mission_records.project)",
+                &[ch.pk.as_str().into()],
+            )?;
         }
         _ => {}
     }
@@ -3295,9 +3297,9 @@ fn insert_decision_locked(
     status: ForumDecisionStatus,
     author: &str,
     now_secs: u64,
-    now_ms: u64,
+    hlc: HlcStamp,
+    revision: Option<&str>,
 ) -> Result<ForumDecision, String> {
-    let hlc = guard.stamp(now_ms)?;
     let did = format!("dec-{}", hlc.as_str());
     let (clean_title, _) = scrub_text_secrets(title);
     let (clean_summary, _) = scrub_text_secrets(summary);
@@ -3317,6 +3319,9 @@ fn insert_decision_locked(
         ForumDecisionStatus::Retired => "retired",
     };
     let mut env = serde_json::to_value(&rec).unwrap_or_default();
+    if let Some(revision) = revision {
+        env["answer_revision_id"] = Value::String(revision.into());
+    }
     scrub_secrets(&mut env);
     guard.conn.execute(
         "INSERT INTO plugin_forum__decisions
@@ -3461,6 +3466,9 @@ mod session_facet_tests;
 
 #[cfg(test)]
 mod facet_blank_tests;
+
+#[cfg(test)]
+mod local_durability;
 
 #[cfg(test)]
 mod tests {

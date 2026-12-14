@@ -37,12 +37,14 @@ enum Command {
     Trail(Vec<String>),
     History(Vec<String>),
     Field(Vec<String>),
+    Sync(Vec<String>),
     SessionsView(Vec<String>),
     SessionApproval(Vec<String>),
     FuelView(Vec<String>),
     Workflow(Vec<String>),
     Event(Vec<String>),
     Trigger(Vec<String>),
+    Backup(Vec<String>),
     Files(Vec<String>),
     Notification(Vec<String>),
     Connection(Vec<String>),
@@ -210,8 +212,10 @@ where
         "history" => Ok(Command::History(iter.collect())),
         "workflow" => Ok(Command::Workflow(iter.collect())),
         "field" => Ok(Command::Field(iter.collect())),
+        "sync" => Ok(Command::Sync(iter.collect())),
         "trail" => Ok(Command::Trail(iter.collect())),
         "event" | "events" => Ok(Command::Event(iter.collect())),
+        "backup" => Ok(Command::Backup(iter.collect())),
         "files" => Ok(Command::Files(iter.collect())),
         "trigger" | "triggers" => Ok(Command::Trigger(iter.collect())),
         "notification" | "notifications" => Ok(Command::Notification(iter.collect())),
@@ -1288,7 +1292,9 @@ USAGE:
   vapor routing --help                    Choose models for your work
   vapor mission --help                    Create and steer a project Mission
   vapor event ls | show | tail | types    Read what happened on this host, in order
+  vapor backup --help                     Back up, verify, and recover local data
   vapor files --help                      Add, read, and restore local files
+  vapor sync --help                       Inspect the local queue and recover edits
   vapor trigger --help                    Run actions when events happen on this host
   vapor notification --help               Read and answer what needs you on this host
   vapor ask <question...>                 From a session: ask the person and wait for the answer
@@ -1410,6 +1416,8 @@ pub async fn run_from_env() -> ExitCode {
         && !matches!(
             cmd,
             Command::Update(_)
+                | Command::Backup(_)
+                | Command::Sync(_)
                 | Command::Version
                 | Command::Help
                 | Command::Completions(_)
@@ -1498,11 +1506,13 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
         Command::History(args) => crate::history_cli::run(&args).await,
         Command::Workflow(args) => crate::workflow_cli::run(&args),
         Command::Field(args) => crate::field_cli::run(&args).await,
+        Command::Sync(args) => crate::sync_cli::run(&args).await,
         Command::FuelView(args) => crate::fuel_view::run(&args).await,
         Command::SessionsView(args) => crate::sessions_view::run(&args).await,
         Command::SessionApproval(args) => crate::session_approval::run(&args).await,
         Command::Trail(args) => crate::trail::run(args).await,
         Command::Event(args) => crate::event_cli::run(&args).await,
+        Command::Backup(args) => crate::backup_cli::run(&args),
         Command::Files(args) => crate::file_cli::run(&args).await,
         Command::Trigger(args) => crate::trigger_cli::run(&args).await,
         Command::Notification(args) => crate::notification_cli::run(&args).await,

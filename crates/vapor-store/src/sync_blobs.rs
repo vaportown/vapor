@@ -1,7 +1,8 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-//! JSON fields above the inline threshold travel as authenticated, immutable blobs.
+//! Size the relay row in UTF-8 after JSON escaping, then replace large columns with
+//! immutable references. The client's original row stays in the outbox.
 use crate::{VaporStore, hex_encode};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -9,6 +10,7 @@ use sha2::{Digest, Sha256};
 use vapor_proto::SyncOp;
 
 pub const MAX_BLOB: usize = 8 * 1024 * 1024;
+const MAX_INLINE: usize = 8192;
 
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
@@ -45,33 +47,92 @@ impl JsonBlob {
     }
 }
 
-/// Returns false if a single column exceeds the blob limit. Keep that row queued.
+/// Returns false when the row cannot be represented within the relay's limits.
 pub fn externalize(db: &VaporStore, op: &mut SyncOp, now: u64) -> Result<bool, String> {
-    let Some(columns) = op.envelope.as_object_mut() else {
+    externalize_row(db, op, now, false)
+}
+
+/// A relay may carry a sibling field that this client has never seen. On a 413,
+/// retry with every eligible column that shrinks the row.
+pub(crate) fn externalize_row(
+    db: &VaporStore,
+    op: &mut SyncOp,
+    now: u64,
+    compact: bool,
+) -> Result<bool, String> {
+    if op.op == "delete" {
         return Ok(true);
+    }
+    let Some(columns) = op.envelope.as_object() else {
+        return Ok(false);
     };
-    for (key, value) in columns {
-        if key == "_col_hlcs" {
+    // The merge stores clocks separately. Changed values take precedence, including
+    // an explicit null for an optional field absent from the envelope.
+    let mut fields = columns
+        .iter()
+        .chain(&op.changed_cols)
+        .collect::<std::collections::BTreeMap<_, _>>();
+    fields.retain(|key, _| {
+        !matches!(key.as_str(), "_col_hlcs" | "__deleted") && !key.starts_with("~u:")
+    });
+    let mut size = serde_json::to_vec(&fields)
+        .map_err(|e| e.to_string())?
+        .len();
+    if !compact && size <= MAX_INLINE {
+        return Ok(true);
+    }
+    let mut candidates = Vec::new();
+    for (key, value) in fields {
+        // The relay validates and blanks the session's bag as an object. Sending a
+        // reference in its place would erase the bag and hide the icon digest.
+        // spec[impl sync.facets.relay-same]
+        if (op.namespace == "core" && op.table == "core_tasks" && key == "facets")
+            || matches!(
+                key.as_str(),
+                "id" | "answer_revision_id"
+                    | "answer_selection"
+                    | "question_id"
+                    | "promoted_decision_id"
+            )
+            || JsonBlob::from_value(value)?.is_some()
+        {
             continue;
         }
         let raw = serde_json::to_vec(value).map_err(|e| e.to_string())?;
-        if raw.len() <= 8192 {
-            continue;
-        }
         if raw.len() > MAX_BLOB {
             return Ok(false);
         }
+        if raw.len() > 64 {
+            candidates.push((key.clone(), raw));
+        }
+    }
+    // Sorting a stable input by size gives identical bytes on a retry. Prefer
+    // changed columns at equal sizes, so an older sibling clock cannot undo it.
+    candidates.sort_by_key(|(key, raw)| {
+        std::cmp::Reverse((raw.len(), op.changed_cols.contains_key(key)))
+    });
+    for (key, raw) in candidates {
+        if !compact && size <= MAX_INLINE {
+            break;
+        }
         let sha = hex_encode(&Sha256::digest(&raw));
+        let reference = serde_json::json!({"_vapor_blob":JsonBlob{sha256:sha.clone(),bytes:raw.len(),mime:"application/json".into()}});
+        let Some(saved) = raw.len().checked_sub(reference.to_string().len()) else {
+            continue;
+        };
+        if saved == 0 {
+            continue;
+        }
         if db.get_blob(&sha)?.is_none() {
             db.put_blob("application/json", &raw, now)?;
         }
-        let reference = serde_json::json!({"_vapor_blob":JsonBlob{sha256:sha,bytes:raw.len(),mime:"application/json".into()}});
-        *value = reference.clone();
-        if let Some(changed) = op.changed_cols.get_mut(key) {
+        size -= saved;
+        op.envelope[&key] = reference.clone();
+        if let Some(changed) = op.changed_cols.get_mut(&key) {
             *changed = reference;
         }
     }
-    Ok(true)
+    Ok(size <= MAX_INLINE)
 }
 
 pub fn column_refs(envelope: &Value) -> Result<Vec<JsonBlob>, String> {

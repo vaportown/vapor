@@ -12,6 +12,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use vapor_os::object_dir::{ObjectDir, read_only};
 
+pub mod backup;
+
 const BLOCK: usize = 1 << 20;
 
 pub(crate) fn hex(bytes: &[u8]) -> String {
@@ -87,7 +89,7 @@ impl Objects {
             file,
             facts: None,
         };
-        let facts = stage.copy(reader, key, cap.min(DEFAULT_MAX_BYTES))?;
+        let facts = Facts::copy(reader, &mut stage.file, key, cap)?;
         stage.facts = Some(facts);
         Ok(stage)
     }
@@ -292,7 +294,16 @@ impl Staged {
             .as_ref()
             .expect("copy completed before admission")
     }
-    fn copy(&mut self, mut reader: impl Read, key: &[u8; 32], cap: u64) -> io::Result<Facts> {
+}
+impl Facts {
+    /// Hash exactly the bytes transferred, including the empty file's single block.
+    fn copy(
+        mut reader: impl Read,
+        mut writer: impl Write,
+        key: &[u8; 32],
+        cap: u64,
+    ) -> io::Result<Self> {
+        let cap = cap.min(DEFAULT_MAX_BYTES);
         let mut buf = vec![0u8; BLOCK];
         let mut bytes = 0u64;
         let mut hash = Sha256::new();
@@ -322,7 +333,7 @@ impl Staged {
                 break;
             }
             let chunk = &buf[..part];
-            self.file.write_all(chunk)?;
+            writer.write_all(chunk)?;
             hash.update(chunk);
             blocks.push(address(
                 "b_",
@@ -344,6 +355,8 @@ impl Staged {
             blocks,
         })
     }
+}
+impl Staged {
     pub fn reader(&self) -> io::Result<File> {
         let mut source = self
             .dir

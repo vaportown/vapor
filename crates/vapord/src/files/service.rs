@@ -121,7 +121,7 @@ impl Service {
             .parent()
             .ok_or_else(|| io::Error::other("missing data directory"))?;
         let store = state.vapor_store()?;
-        let mut db = SqliteConn::open_file(&path)
+        let mut db = SqliteConn::open_durable(&path)
             .map_err(sql)?
             .into_companion_connection();
         if let Some(files) = vapor_os::object_dir::ObjectDir::open_existing(dir, "files")?

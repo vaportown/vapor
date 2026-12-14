@@ -114,7 +114,27 @@ impl Transport {
                 .map_err(|_| "invalid sync request")?;
             let resp = send.send_request(req).await.map_err(|e| e.to_string())?;
             if !resp.status().is_success() {
-                return Err(format!("relay returned HTTP {}", resp.status().as_u16()));
+                let status = resp.status().as_u16();
+                let delay = resp
+                    .headers()
+                    .get(hyper::header::RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .filter(|_| matches!(status, 429 | 503));
+                let body = if matches!(status, 400 | 409 | 413 | 422) {
+                    Limited::new(resp.into_body(), 4096)
+                        .collect()
+                        .await
+                        .map(|b| b.to_bytes())
+                        .unwrap_or_default()
+                } else {
+                    Bytes::new()
+                };
+                let mut failure = vapor_proto::sync_http_error(status, &body);
+                if let Some(seconds) = delay {
+                    failure.push_str(&format!(" retryAfter={}", seconds.clamp(1, 3600)));
+                }
+                return Err(failure);
             }
             Limited::new(resp.into_body(), 8 * 1024 * 1024)
                 .collect()

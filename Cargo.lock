@@ -4287,6 +4287,7 @@ dependencies = [
  "libc",
  "miniz_oxide 0.9.1",
  "portable-pty",
+ "ring",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -4306,6 +4307,7 @@ dependencies = [
  "vapor-tui",
  "vapor-update",
  "vapor-vt",
+ "zeroize",
 ]
 
 [[package]]

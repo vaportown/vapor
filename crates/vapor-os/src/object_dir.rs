@@ -52,6 +52,14 @@ mod native {
     }
 
     impl ObjectDir {
+        /// Publish a staged archive or recovery directory beside its final name.
+        /// The parent can be a user's export directory. Do not change its mode.
+        pub fn publish_sibling(parent: &Path, staged: &OsStr, target: &OsStr) -> io::Result<()> {
+            let dir = Self(File::from(fs::open(parent, DIR, Mode::empty())?));
+            dir.move_to(staged, &dir, target)?;
+            dir.sync()
+        }
+
         /// The caller supplies Vapor's data folder. Only its named store subtree is repaired.
         pub fn open(data: &Path, store: &str) -> io::Result<Self> {
             // If the application's data directory is new, make each new name durable.
@@ -265,6 +273,9 @@ mod other {
         Err(crate::unsupported("private file storage"))
     }
     impl ObjectDir {
+        pub fn publish_sibling(_: &Path, _: &OsStr, _: &OsStr) -> io::Result<()> {
+            unavailable()
+        }
         pub fn open(_: &Path, _: &str) -> io::Result<Self> {
             unavailable()
         }
@@ -347,6 +358,22 @@ mod tests {
             .permissions()
             .mode()
             & 0o7777
+    }
+
+    #[test]
+    fn publishing_a_quarantine_cannot_replace_even_an_empty_directory() {
+        let temp = temp("publish");
+        let parent = &temp.0;
+        let before = mode(parent);
+        std::fs::create_dir(parent.join("staged")).unwrap();
+        std::fs::create_dir(parent.join("empty")).unwrap();
+        let publish = |to: &str| ObjectDir::publish_sibling(parent, "staged".as_ref(), to.as_ref());
+        assert!(publish("empty").is_err());
+        assert!(publish("../other").is_err());
+        assert!(parent.join("staged").is_dir());
+        publish("new").unwrap();
+        assert!(parent.join("new").is_dir());
+        assert_eq!(before, mode(parent));
     }
 
     #[test]

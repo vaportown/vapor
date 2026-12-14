@@ -41,6 +41,8 @@ fn passive(command: &str) -> bool {
     matches!(
         command,
         "telemetry"
+            | "backup"
+            | "sync"
             | "workflow"
             | "facts"
             | "describe"
@@ -187,6 +189,7 @@ pub(crate) fn command_name(args: &[String]) -> &'static str {
         "-h" | "--help" | "help" => "help",
         "-V" | "--version" | "version" => "version",
         "tui" => "tui",
+        "backup" => "backup",
         "workflow" => "workflow",
         "describe" => "describe",
         "facts" => "facts",
@@ -217,6 +220,7 @@ pub(crate) fn command_name(args: &[String]) -> &'static str {
         "login" => "login",
         "logout" => "logout",
         "cloud" => sub(second, CLOUD, "cloud"),
+        "sync" => "sync",
         "update" => "update",
         "telemetry" => "telemetry",
         _ => "unknown",
@@ -355,6 +359,11 @@ mod tests {
 
     #[test]
     fn command_names_are_enumerated_and_never_carry_argument_values() {
+        for command in ["sync", "backup"] {
+            let action = name(&[command, "export", "private filename"]);
+            assert_eq!(action, command);
+            assert!(passive(action));
+        }
         assert_eq!(name(&[]), "tui");
         assert_eq!(name(&["harness", "ls"]), "harness ls");
         assert_eq!(name(&["harness", "rm", "claude:work"]), "harness rm");

@@ -7,6 +7,11 @@ use crate::VaporStore;
 use serde::{Deserialize, Serialize};
 use vapor_proto::{SyncChange, SyncPullResponse, SyncPushRequest, SyncPushResponse};
 
+#[cfg(test)]
+mod icon_tests;
+#[cfg(test)]
+mod recovery_tests;
+
 /// A credentialed transport bound to one configured relay origin.
 pub trait ReplicaTransport: Sync {
     fn call(
@@ -26,100 +31,15 @@ pub struct ExchangePage {
     pub write_error: Option<String>,
 }
 
-fn icon_digest(value: &serde_json::Value) -> Option<&str> {
-    value
-        .pointer("/facets/session-art/icon_sha256")?
-        .as_str()
-        .filter(|s| {
-            s.len() == 64
-                && s.bytes()
-                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        })
-}
-const MAX_PUSH: usize = 1024 * 1024;
-
-fn make_push(db: &VaporStore, device: &str, cursor: i64) -> Result<SyncPushRequest, String> {
-    pack_push(db, device, cursor, db.pending_outbox_ops(40)?)
-}
-
-fn pack_push(
-    db: &VaporStore,
-    device: &str,
-    cursor: i64,
-    candidates: Vec<vapor_proto::SyncOp>,
-) -> Result<SyncPushRequest, String> {
-    let mut request = SyncPushRequest {
-        device_id: device.into(),
-        watermark_seq: cursor,
-        ops: vec![],
-    };
-    let mut bytes = serde_json::to_vec(&request)
-        .map_err(|e| e.to_string())?
-        .len();
-    for mut op in candidates {
-        if !crate::sync_blobs::externalize(db, &mut op, crate::now_ms_system() / 1000)? {
-            db.defer_oversize_op(op.local_seq)?;
-            continue;
-        }
-        let delta = serde_json::to_vec(&op).map_err(|e| e.to_string())?.len()
-            + usize::from(!request.ops.is_empty());
-        if bytes + delta > MAX_PUSH {
-            if request.ops.is_empty() {
-                db.defer_oversize_op(op.local_seq)?;
-                continue;
-            }
-            break;
-        }
-        bytes += delta;
-        request.ops.push(op);
-    }
-    Ok(request)
-}
-
-async fn push(
-    client: &impl ReplicaTransport,
-    db: &VaporStore,
-    device: &str,
-    cursor: i64,
-) -> Result<(), String> {
-    let request = make_push(db, device, cursor)?;
-    let Some(last) = request.ops.last().map(|op| op.local_seq) else {
-        return Ok(());
-    };
-    let mut uploads = std::collections::BTreeSet::new();
-    for op in &request.ops {
-        if let Some(sha) = icon_digest(&op.envelope) {
-            uploads.insert(sha.to_owned());
-        }
-        for reference in crate::sync_blobs::column_refs(&op.envelope)? {
-            uploads.insert(reference.sha256);
-        }
-    }
-    for sha in uploads {
-        let blob = db.get_blob(&sha)?.ok_or("missing outgoing blob")?;
-        client
-            .call(
-                "PUT",
-                &format!("/api/relay/v1/blobs/{sha}"),
-                blob.data,
-                &blob.mime,
-            )
-            .await?;
-    }
-    let raw = serde_json::to_vec(&request).map_err(|e| e.to_string())?;
-    let ack = client
-        .call("POST", "/api/relay/v1/sync/push", raw, "application/json")
-        .await?;
-    let ack: SyncPushResponse = serde_json::from_slice(&ack).map_err(|e| e.to_string())?;
-    if ack.rejected_quota {
-        return Err("relay sync quota reached".into());
-    }
-    if ack.accepted > request.ops.len() || ack.server_seq < cursor {
-        return Err("invalid relay acknowledgement".into());
-    }
-    db.ack_pushed_ops(last)?;
-    Ok(())
-}
+mod icons;
+mod push;
+mod queue;
+mod receipts;
+#[cfg(test)]
+use push::{MAX_PUSH, make_push, pack_push};
+use push::{icon_digest, push, verify_bytes};
+pub(crate) use queue::queued_op;
+pub use queue::{SyncIssue, SyncQueueStatus};
 
 pub async fn exchange(
     client: &impl ReplicaTransport,
@@ -135,6 +55,7 @@ pub async fn exchange(
         None
     };
     if pull {
+        let scope = icons::Scope::read(db)?;
         let mut limit = 40usize;
         let page: SyncPullResponse = loop {
             match client
@@ -169,15 +90,10 @@ pub async fn exchange(
                 return Err("invalid ordered sync page".into());
             }
             seq = ch.server_seq;
-            let mut refs = crate::sync_blobs::column_refs(&ch.envelope)?
-                .into_iter()
-                .map(|r| (r.sha256, r.mime, Some(r.bytes)))
-                .collect::<Vec<_>>();
-            if let Some(icon) = icon_digest(&ch.envelope) {
-                refs.push((icon.into(), "image/png".into(), None));
-            }
-            for (sha, mime, len) in refs {
-                if db.get_blob(&sha)?.is_some() {
+            for reference in crate::sync_blobs::column_refs(&ch.envelope)? {
+                let sha = reference.sha256;
+                if let Some(blob) = db.get_blob(&sha)? {
+                    verify_bytes(&sha, Some(reference.bytes), &blob.data)?;
                     continue;
                 }
                 let bytes = client
@@ -188,15 +104,12 @@ pub async fn exchange(
                         "application/octet-stream",
                     )
                     .await?;
-                use sha2::{Digest, Sha256};
-                if len.is_some_and(|len| len != bytes.len())
-                    || crate::hex_encode(&Sha256::digest(&bytes)) != sha
-                {
-                    return Err("relay blob failed integrity check".into());
-                }
-                db.put_blob(&mime, &bytes, crate::now_ms_system() / 1000)?;
+                verify_bytes(&sha, Some(reference.bytes), &bytes)?;
+                db.put_blob(&reference.mime, &bytes, crate::now_ms_system() / 1000)?;
             }
         }
+        // An icon is optional. A JSON column with the same digest is not.
+        icons::receive(client, db, &scope, &page.changes, crate::now_ms_system()).await?;
         if !page.changes.is_empty() {
             return Ok(ExchangePage {
                 device: device.to_owned(),
@@ -297,6 +210,11 @@ mod tests {
         assert_eq!(ops.len(), 40);
         let part = json!("x".repeat(7800));
         for op in &mut ops {
+            // Clocks take request bytes even though the relay stores them
+            // separately. Keep this test large enough to exercise the 1 MiB cap.
+            for i in 0..520 {
+                op.envelope["_col_hlcs"][format!("extra_clock_{i}")] = json!(op.hlc);
+            }
             for field in ["project", "body", "summary", "title"] {
                 op.envelope[field] = part.clone();
                 op.changed_cols.insert(field.into(), part.clone());

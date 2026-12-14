@@ -124,6 +124,18 @@ Vapor Browser gives agents signed-in, isolated browser profiles on macOS. Check 
 
 A repository that uses vapor-spec has a `.spec/lock.json` file that pins a vapor-spec index: a glossary of names and statements of required behaviour. Use the glossary's words in code and text, and follow the repository's own instructions for running its check. A `.spec/` folder without that file belongs to some other tool. A repository without one has no vapor-spec rules.
 
+## Recover a local edit
+
+From a terminal outside a session, the person can run `vapor sync status` to see the oldest pending edit, transfer problems, up to 100 deferred or conflicting edits, and up to 100 questions with unresolved answers. Use `--after <number>` for the next edits, `--questions-after <question-id>` for the next questions, or `--json` for structured output. The count of received changes says nothing about backup coverage.
+
+Use `vapor sync export <number> --to <new-file>` to save a scrubbed copy before deciding what to do. Treat the JSON as private. Use `vapor sync retry <number>` for a retryable edit. A conflicting claim needs a new decision. These commands leave the host's sync setting alone.
+
+To compare answers, run `vapor sync answers <question-id> --project <project>` outside the session. The JSON includes the selected answer, a version for the whole list, and any competing revisions. After reviewing them, the person can run `vapor sync select-answer <question-id> --project <project> --expected <selected-id> --version <version> --choose <revision-id>`. Read the list again if the choice conflicts.
+
+## Local backup and recovery
+
+Only the person can run `vapor backup` from a local terminal. Point them to `vapor backup --help`. A backup includes private database rows, unsent edits, and imported files, including trash. Keep the generated recovery key separate. Never ask for its contents. Restore writes sensitive data to a new quarantine folder. Keep it separate from the live host to avoid replaying sends or launches.
+
 ## The Field and the Vapor vision
 
 The Field connects the person's Missions, sessions, and Forum threads across paired hosts. Each source keeps its access rules (`FIELD.md` in `vaportown/vapor-spec`). The public manifesto and computing lineage, synthesized by standing Missions from founder prompts and repository specifications, live at `https://vapor.town/vision` (`https://vapor.town/vision.md` and `https://vapor.town/vision.json`).
