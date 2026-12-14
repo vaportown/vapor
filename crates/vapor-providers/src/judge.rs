@@ -1197,14 +1197,15 @@ fn read_standby(
     let mut line = Vec::new();
     loop {
         line.clear();
-        if next_nonspace(&mut reader, &mut line)? != Some(b'{') {
+        let next = next_nonspace(&mut reader, &mut line, Padding::Stream)?;
+        if next != Some(b'{') {
+            if response.step.is_some() && next.is_some() {
+                return Err(INCOMPLETE_MESSAGE.into());
+            }
             if !read_frame(&mut reader, &mut line)? {
                 return Err(OUTPUT_CLOSED.into());
             }
             std::str::from_utf8(&line).map_err(|_| "the reviewer returned invalid UTF-8")?;
-            if response.step.is_some() {
-                return Err(INCOMPLETE_MESSAGE.into());
-            }
             continue;
         }
         let frame = review_object(&mut reader, &mut line, false)?;
@@ -1856,18 +1857,57 @@ enum Purpose {
     Raw,
 }
 
+// Keep the framing reader in step with each final decoder. Codex trims
+// lines with str::trim. The single JSON decoder accepts just JSON space.
+#[derive(Clone, Copy)]
+enum Padding {
+    Stream,
+    Codex,
+    Json,
+}
+
+// A non-ASCII scalar can span reads. Save each byte in the original
+// buffer so that the line decoder also sees a possible banner.
+fn unicode_space(reader: &mut impl io::BufRead, bytes: &mut Vec<u8>) -> Result<bool, &'static str> {
+    const INVALID: &str = "the reviewer returned invalid UTF-8";
+    let start = bytes.len();
+    for byte in reader.bytes().take(4) {
+        bytes.push(byte.map_err(|_| "cannot read the reviewer's output")?);
+        match std::str::from_utf8(&bytes[start..]) {
+            Ok(scalar) => return Ok(scalar.trim().is_empty()),
+            Err(e) if e.error_len().is_some() => return Err(INVALID),
+            Err(_) => {}
+        }
+    }
+    Err(INVALID)
+}
+
 fn next_nonspace(
     reader: &mut impl io::BufRead,
     bytes: &mut Vec<u8>,
+    padding: Padding,
 ) -> Result<Option<u8>, &'static str> {
     loop {
         let chunk = reader
             .fill_buf()
             .map_err(|_| "cannot read the reviewer's output")?;
-        let trimmed = chunk.trim_ascii_start();
-        let skip = chunk.len() - trimmed.len();
+        let skip = chunk
+            .iter()
+            .take_while(|&&b| match padding {
+                Padding::Stream => b.is_ascii_whitespace(),
+                Padding::Codex => b.is_ascii_whitespace() || b == b'\x0b',
+                Padding::Json => matches!(b, b' ' | b'\t' | b'\r' | b'\n'),
+            })
+            .count();
         if skip == 0 {
-            return Ok(chunk.first().copied());
+            let next = chunk.first().copied();
+            if matches!(padding, Padding::Codex)
+                && next.is_some_and(|b| !b.is_ascii())
+                && unicode_space(reader, bytes)?
+            {
+                continue;
+            }
+            return Ok(next);
         }
         bytes.extend_from_slice(&chunk[..skip]);
         reader.consume(skip);
@@ -1922,13 +1962,18 @@ fn read_final_output(stdout: impl Read, purpose: Purpose) -> Result<Vec<u8>, Str
     let mut reply = CodexReply::Waiting(None);
     loop {
         let previous_end = bytes.len();
+        let single_json = matches!(purpose, Purpose::Single)
+            && matches!(reply, CodexReply::Finished(_))
+            && bytes.trim_ascii_start().starts_with(b"{");
         let next = match purpose {
             Purpose::Raw => None,
-            Purpose::Single | Purpose::Review => next_nonspace(&mut reader, &mut bytes)?,
+            Purpose::Review => next_nonspace(&mut reader, &mut bytes, Padding::Codex)?,
+            Purpose::Single if single_json => {
+                next_nonspace(&mut reader, &mut bytes, Padding::Json)?
+            }
+            Purpose::Single => next_nonspace(&mut reader, &mut bytes, Padding::Stream)?,
         };
-        // Only a banner before the first message can be non-JSON. Leave
-        // possible Unicode whitespace to the complete line decoder.
-        if let Some(byte) = next.filter(u8::is_ascii) {
+        if let Some(byte) = next {
             match purpose {
                 Purpose::Review => {
                     // Adjacent objects cannot turn a bad line into a model retry.
@@ -1943,12 +1988,7 @@ fn read_final_output(stdout: impl Read, purpose: Purpose) -> Result<Vec<u8>, Str
                     }
                 }
                 // A single-shot client can also wrap a verdict in text.
-                Purpose::Single
-                    if matches!(reply, CodexReply::Finished(_))
-                        && bytes.trim_ascii_start().starts_with(b"{") =>
-                {
-                    return Err(INVALID_VERDICT.into());
-                }
+                Purpose::Single if single_json => return Err(INVALID_VERDICT.into()),
                 _ => {}
             }
         }
@@ -1957,7 +1997,6 @@ fn read_final_output(stdout: impl Read, purpose: Purpose) -> Result<Vec<u8>, Str
             reply = reply.event(event)?;
             continue;
         }
-        let start = bytes.len();
         if !read_frame(&mut reader, &mut bytes)? {
             if bytes.iter().all(u8::is_ascii_whitespace) {
                 bytes.clear();
@@ -1965,7 +2004,7 @@ fn read_final_output(stdout: impl Read, purpose: Purpose) -> Result<Vec<u8>, Str
             return Ok(bytes);
         }
         if matches!(purpose, Purpose::Review) {
-            let line = std::str::from_utf8(&bytes[start..])
+            let line = std::str::from_utf8(&bytes[previous_end..])
                 .map_err(|_| "the reviewer returned invalid UTF-8")?;
             reply = reply.line(line)?;
         }
@@ -3057,6 +3096,89 @@ mod tests {
             let data = format!("{event}{suffix}");
             let input = data.as_bytes().chain(NoMoreReads);
             assert!(read_final_output(input, Purpose::Review).is_err());
+        }
+    }
+
+    // spec[verify approval-request.judge.unavailable]
+    #[test]
+    fn record_padding_rejects_impossible_utf8_or_text_without_waiting() {
+        let item = r#"{"type":"item.completed","item":{"type":"agent_message","text":"{\"decision\":\"approve\",\"rationale\":\"Tests.\"}"}}"#;
+        let answer =
+            r#"{"type":"result","structured_output":{"decision":"approve","rationale":"Tests."}}"#;
+        for (event, purpose) in [
+            (item, Purpose::Review),
+            (answer, Purpose::Review),
+            (answer, Purpose::Single),
+        ] {
+            for suffix in [
+                "É".as_bytes(),
+                "\n🧪".as_bytes(),
+                "\u{a0}X".as_bytes(),
+                b"\xff",
+                b"\n\xe2\x80X",
+            ] {
+                let data = [event.as_bytes(), suffix].concat();
+                for at in event.len()..=data.len() {
+                    let input = data[..at].chain(&data[at..]).chain(NoMoreReads);
+                    assert!(read_final_output(input, purpose).is_err());
+                }
+            }
+        }
+    }
+
+    // spec[verify approval-request.judge.unavailable]
+    #[test]
+    fn record_padding_matches_the_final_decoders() {
+        let answer =
+            r#"{"type":"result","structured_output":{"decision":"approve","rationale":"Tests."}}"#;
+        for space in [
+            "\u{b}",
+            "\u{c}",
+            "\u{a0}",
+            "\u{2003}",
+            "\u{3000}",
+            "\n \u{a0}\n",
+        ] {
+            let data = format!("{answer}{space}");
+            let expected = parse_codex_jsonl(data.as_bytes()).unwrap();
+            for at in answer.len()..=data.len() {
+                let input = data.as_bytes()[..at].chain(&data.as_bytes()[at..]);
+                let output = read_final_output(input, Purpose::Review).unwrap();
+                assert_eq!(parse_codex_jsonl(&output).unwrap(), expected);
+            }
+            assert!(review_verdict(data.as_bytes()).is_err());
+            let input = data.as_bytes().chain(NoMoreReads);
+            assert!(read_final_output(input, Purpose::Single).is_err());
+        }
+    }
+
+    // spec[verify approval-request.judge.unavailable]
+    #[test]
+    fn record_padding_after_a_live_step_must_lead_to_an_object() {
+        let active = r#"{"event":"step_update","step_update":{"step_type":"agent_response","state":"ACTIVE","text_delta":"draft"}}"#;
+        for suffix in ["X", "\n  X", "\u{a0}", "é"] {
+            let data = format!("{active}\n{suffix}");
+            let input = data.as_bytes().chain(NoMoreReads);
+            assert_eq!(
+                live_reply(ProviderKind::Antigravity, input).unwrap_err(),
+                INCOMPLETE_MESSAGE
+            );
+        }
+    }
+
+    // spec[verify approval-request.judge.unavailable]
+    #[test]
+    fn record_padding_preserves_banners_and_next_events_across_reads() {
+        let message = r#"{"type":"item.completed","item":{"type":"agent_message","text":"{\"decision\":\"approve\",\"rationale\":\"Tests.\"}"}}"#;
+        let done = r#"{"type":"turn.completed"}"#;
+        let data = format!("État 🧪\n{message}\u{b}\r\n\u{a0}{done}\u{2003}");
+        let expected = parse_codex_jsonl(data.as_bytes()).unwrap();
+        for at in 0..=data.len() {
+            let bytes = data.as_bytes();
+            let input = bytes[..at].chain(&bytes[at..]);
+            let out = read_final_output(input, Purpose::Review).unwrap();
+            assert_eq!(out, bytes);
+            assert_eq!(parse_codex_jsonl(&out).unwrap(), expected);
         }
     }
 

@@ -67,7 +67,7 @@ Vapor names each session automatically. The title follows the latest chapter. Th
 
 ## Health
 
-Run `vapor health` for this machine's readings and the current build's observed outcomes. Add `--json` for distributions and a separate comparison window. Restrict measurements with `--session ID`, `--mission ID`, `--harness ID`, `--model ID`, or `--client VERSION`. A missing observation means the client or build supplied no evidence. For a withdrawn approval, look at `development.current.approvals.withdrawn_at` in `vapor health --json`. An entry under `after_write` means Vapor sent Enter and could not confirm the result. Check the session before trying again.
+Run `vapor health` for this machine's readings and the current build's observed outcomes. Add `--json` for distributions and a separate comparison window. Restrict measurements with `--session ID`, `--mission ID`, `--harness ID`, `--model ID`, or `--client VERSION`. A missing observation means the client or build supplied no evidence. For withdrawals, read `development.current.approvals` in `vapor health --json`. The field `withdrawn_at` groups them by stage and `withdrawn_on` groups the same requests by closing event. An entry under `after_write` means Vapor sent Enter and could not confirm the result. Check the session before trying again.
 
 Development measurements stay on this machine. Only the person can turn them on or off. In Vapor for Mac, open Settings > General > Health. In a terminal outside a Vapor session, run `vapor health development on`. Vapor measures approvals in new sessions. `vapor health development off` stops capture and clears the local measurements.
 

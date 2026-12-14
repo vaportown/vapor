@@ -1099,6 +1099,12 @@ fn interpreter(name: &str) -> bool {
 /// closing line never comes counts as open. This only decides whether to ask: every line,
 /// bodies included, is still read as commands.
 fn open_quoting(text: &str) -> bool {
+    // Only a quote, backquote, $(...) or here-document can remain open.
+    // Most joined readings have none of their opening characters.
+    text.contains(['\'', '"', '`', '$', '<']) && scan_open_quoting(text)
+}
+
+fn scan_open_quoting(text: &str) -> bool {
     let lines: Vec<&str> = text.split('\n').collect();
     let mut quote: Option<char> = None;
     let mut escaped = false;
@@ -1230,8 +1236,12 @@ fn command_forms(
 }
 
 /// Remove each backslash and the newline that follows it before reading the command.
-fn join_continuations(text: &str) -> String {
-    text.replace("\\\r\n", "").replace("\\\n", "")
+fn join_continuations(text: &str) -> Cow<'_, str> {
+    if text.contains('\n') && text.contains('\\') {
+        Cow::Owned(text.replace("\\\r\n", "").replace("\\\n", ""))
+    } else {
+        Cow::Borrowed(text)
+    }
 }
 
 /// [`hard_floor`] for one command line.
@@ -1251,7 +1261,7 @@ fn command_floor(line: &str, facts: &FloorFacts<'_>, depth: usize) -> Option<&'s
     let mut branch = facts.branch;
     let mut variables: Vec<(String, String)> = Vec::new();
     for segment in segments(line) {
-        let raw = fill_variables(&words(&segment), &variables);
+        let raw = fill_variables(words(&segment), &variables);
         if let Some(assigned) = assignments(&raw) {
             for (name, value) in assigned {
                 variables.retain(|(n, _)| *n != name);
@@ -1377,11 +1387,13 @@ fn assignments(words: &[String]) -> Option<Vec<(String, String)>> {
 }
 
 /// `words` with `$NAME` and `${NAME}` of the variables set earlier in the line filled in.
-fn fill_variables(words: &[String], variables: &[(String, String)]) -> Vec<String> {
+fn fill_variables(words: Vec<String>, variables: &[(String, String)]) -> Vec<String> {
+    if variables.is_empty() {
+        return words;
+    }
     words
-        .iter()
-        .map(|word| {
-            let mut word = word.clone();
+        .into_iter()
+        .map(|mut word| {
             for (name, value) in variables {
                 word = word.replace(&format!("${{{name}}}"), value);
                 let plain = format!("${name}");
@@ -1456,6 +1468,13 @@ fn split_redirects(words: &[String]) -> (Vec<String>, Vec<(bool, String)>) {
 
 /// The command lines inside `$(…)` and backquotes in `word`, which the shell runs first.
 fn substitutions(word: &str) -> Vec<String> {
+    if !word.contains('$') && !word.contains('`') {
+        return Vec::new();
+    }
+    scan_substitutions(word)
+}
+
+fn scan_substitutions(word: &str) -> Vec<String> {
     let mut out = Vec::new();
     let chars: Vec<char> = word.chars().collect();
     let mut i = 0;
@@ -2827,6 +2846,16 @@ mod tests {
 
     // spec[verify approval-request.floor]
     #[test]
+    fn checking_a_single_line_keeps_the_original_bytes() {
+        for text in ["cargo test", "printf 'a b'", "cat a\\ b", "wc 文書"] {
+            let joined = join_continuations(text);
+            assert_eq!(joined.as_ptr(), text.as_ptr());
+            assert_eq!(joined, text);
+        }
+    }
+
+    // spec[verify approval-request.floor]
+    #[test]
     fn single_line_commands_check_each_distinct_form_once() {
         for (text, expected) in [
             ("cargo test", vec!["cargo test"]),
@@ -2850,7 +2879,7 @@ mod tests {
             chars in proptest::collection::vec(
                 proptest::prop_oneof![
                     proptest::sample::select(vec!['a', ' ', '\t', '\n', '\r', '\u{2003}', '\\',
-                        '\'', '"', '`', '&', ';', '|', '<', '>', '(', ')']),
+                        '\'', '"', '`', '$', '&', ';', '|', '<', '>', '(', ')']),
                     proptest::prelude::any::<char>()
                 ], 0..64
             )
@@ -2858,6 +2887,8 @@ mod tests {
             let input: String = chars.into_iter().collect();
             let unsplit: String = input.chars().filter(|&ch| !command_separator(ch)).collect();
             for text in [&input, &unsplit] {
+                proptest::prop_assert_eq!(open_quoting(text), scan_open_quoting(text));
+                proptest::prop_assert_eq!(substitutions(text), scan_substitutions(text));
                 let parts = segments(text);
                 proptest::prop_assert_eq!(&parts, &scan_segments(text));
                 for part in parts {
@@ -2876,7 +2907,8 @@ mod tests {
             )
         ) {
             let raw: String = chars.into_iter().collect();
-            let line = join_continuations(&raw);
+            let line = join_continuations(&raw).into_owned();
+            proptest::prop_assert_eq!(&line, &raw.replace("\\\r\n", "").replace("\\\n", ""));
             let blind = line.replace(['\'', '"'], " ");
             let original = raw.replace(['\'', '"'], " ");
             // Reference order for an arbitrary deterministic rule that stops at
