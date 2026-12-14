@@ -27,7 +27,7 @@ impl Identity {
     }
 
     pub(crate) fn from_key(key: String, plan: Option<&str>) -> Option<Self> {
-        if !vapor_providers::managed_codex::valid_key(&key) {
+        if !vapor_providers::trail::valid_account_key(&key) {
             return None;
         }
         let plan = plan

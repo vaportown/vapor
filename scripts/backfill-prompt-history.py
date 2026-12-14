@@ -86,20 +86,6 @@ def native_paths(source_keys):
         ("claude", home / ".claude/projects"),
         ("antigravity", home / ".gemini/antigravity-cli/brain"),
     ]
-    for harness, folders in [
-        ("claude", ["config/projects"]),
-        ("codex", ["home/sessions", "home/archived_sessions"]),
-    ]:
-        for family in ("profiles", "personal"):
-            root = home / ".local/state/diocles" / f"{harness}-{family}"
-            if root.is_dir():
-                for p in root.iterdir():
-                    if (
-                        not p.is_symlink()
-                        and len(p.name) == 64
-                        and all(c in "0123456789abcdef" for c in p.name)
-                    ):
-                        roots.extend((harness, p / folder) for folder in folders)
     paths = {}
     for harness, root in roots:
         if not root.is_dir() or root.is_symlink():

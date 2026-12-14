@@ -61,7 +61,7 @@ Each stage answers a different question. A wrapper can attach before the first t
 
 For each matched function or custom tool call, Vapor measures the time from the request to the result. Within each turn, overlapping calls count once. The report adds these durations across measured turns, separating milliseconds with only calls pending, only message output, both, and neither. Pending calls can include approval waits. Gaps can include other work. Keep this breakdown separate from `work`, which uses screen labels.
 
-A launch can reach the client without a first token measurement. Managed Codex keeps its conversation files outside Vapor’s reader. When the service and client run different builds, Health reports their observations separately. It cannot combine timestamps across builds. A failure rate stays unavailable until a matching outcome enters the count.
+A launch can reach the client without a first token measurement. When the service and client run different builds, Health reports their observations separately. It cannot combine timestamps across builds. A failure rate stays unavailable until a matching outcome enters the count.
 
 Vapor reads timing data from a Codex conversation while the client holds its file open. It samples on the background timer and when the client returns to idle. A client that exits before the sample, two writers in the same profile, or a missing timing field can leave a turn out of a distribution. If storage is busy, the session continues and the sample can be lost.
 

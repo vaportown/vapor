@@ -112,9 +112,6 @@ enum Command {
         /// Lift the hold by itself at this time (Unix seconds).
         until: Option<u64>,
     },
-    PoolQualify {
-        account_id: String,
-    },
     PoolUnhold {
         account_id: String,
     },
@@ -482,7 +479,7 @@ where
 {
     let Some(sub) = iter.next() else {
         return Err(
-            "missing `harness` subcommand (expected: ls, add, import, status, health, switch, hold, unhold, qualify, rm, claim-reset, renew)"
+            "missing `harness` subcommand (expected: ls, add, import, status, health, switch, hold, unhold, rm, claim-reset, renew)"
                 .to_string(),
         );
     };
@@ -553,23 +550,19 @@ where
                 until,
             })
         }
-        "unhold" | "qualify" => {
+        "unhold" => {
             let Some(account_id) = iter.next().filter(|v| !v.is_empty()) else {
-                return Err(format!("missing `<harness-id>` for `vapor harness {sub}`"));
+                return Err("missing `<harness-id>` for `vapor harness unhold`".into());
             };
             if matches!(account_id.as_str(), "-h" | "--help") {
                 return Ok(Command::Help);
             }
             if let Some(extra) = iter.next() {
                 return Err(format!(
-                    "unexpected argument `{extra}` for `vapor harness {sub}`"
+                    "unexpected argument `{extra}` for `vapor harness unhold`"
                 ));
             }
-            Ok(if sub == "qualify" {
-                Command::PoolQualify { account_id }
-            } else {
-                Command::PoolUnhold { account_id }
-            })
+            Ok(Command::PoolUnhold { account_id })
         }
         "rm" | "remove" => {
             let mut account_id: Option<String> = None;
@@ -673,7 +666,7 @@ where
         }
         "-h" | "--help" => Ok(Command::Help),
         other => Err(format!(
-            "unknown `harness` subcommand `{other}` (expected: ls, add, import, status, health, switch, hold, unhold, qualify, rm, claim-reset, renew)"
+            "unknown `harness` subcommand `{other}` (expected: ls, add, import, status, health, switch, hold, unhold, rm, claim-reset, renew)"
         )),
     }
 }
@@ -1331,7 +1324,6 @@ USAGE:
       Vapor Browser profile after active sessions on the slot finish.
   vapor harness hold <harness-id> [--reason <reason>] [--until <time>]
   vapor harness unhold <harness-id>
-  vapor harness qualify <managed-codex-id>
   vapor harness rm <harness-id> [--force]
   vapor harness claim-reset <harness-id>
   vapor harness renew <harness-id>
@@ -1391,13 +1383,6 @@ pub async fn run_from_env() -> ExitCode {
     // A daemon may probe a co-installed wrapper before creating a task.
     if args == ["model-wrapper", "--probe"] {
         return ExitCode::SUCCESS;
-    }
-    #[cfg(unix)]
-    if args
-        .first()
-        .is_some_and(|a| a == "__diocles-codex-foreground")
-    {
-        return crate::managed_foreground::run(&args[1..]);
     }
     if let Some(hint) = crate::compat::aliases::hint(&args)
         && std::io::IsTerminal::is_terminal(&std::io::stderr())
@@ -1989,16 +1974,6 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                                 .map(|a| a.label.as_str())
                         })
                         .unwrap_or_else(|| row.provider.as_str());
-                    if row.reason.as_deref() == Some("qualification_expired")
-                        && let Some(id) = &row.account_id
-                    {
-                        println!(
-                            "{name} · {} · Verify with `vapor harness qualify {}`",
-                            row.provider.as_str(),
-                            id.0
-                        );
-                        continue;
-                    }
                     println!(
                         "{} · {} · {}",
                         name,
@@ -2029,19 +2004,6 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                 },
                 resp.skipped.len()
             );
-            Ok(0)
-        }
-        Command::PoolQualify { account_id } => {
-            let client = VaporClient::from_env()?;
-            let response = client.qualify_account(&AccountId(account_id)).await?;
-            let row = response
-                .inventory
-                .first()
-                .ok_or("Missing harness verification result")?;
-            if row.status == vapor_proto::ImportStatus::Unavailable {
-                return Err(import_outcome(row).into());
-            }
-            println!("Verified the work login. Run `vapor codex` to start a session.");
             Ok(0)
         }
         Command::PoolHold {
@@ -3203,18 +3165,7 @@ fn import_outcome(row: &vapor_proto::ImportInventoryRow) -> &'static str {
         ImportStatus::Imported => "Added to the pool",
         ImportStatus::Existing => "Already in the pool",
         ImportStatus::Alias => "Shares a provider login with a harness already in the pool",
-        ImportStatus::Unavailable => match row.reason.as_deref() {
-            Some("authority_offline") => "Open your profile manager, then sync again",
-            Some("qualification_expired") => {
-                "Verify the work login with `vapor harness qualify <harness-id>`"
-            }
-            Some("needs_reconciliation") => "Check the last session in your profile manager",
-            Some("busy") => "In use by another session",
-            Some("quota_limited") => "Waiting for the provider quota to reset",
-            Some("reserve_held") => "Reserved by your profile manager",
-            Some("other_machine") => "Assigned to another machine",
-            _ => "Check the local sign-in, then sync again",
-        },
+        ImportStatus::Unavailable => "Check the local sign-in, then sync again",
     }
 }
 
@@ -3845,14 +3796,6 @@ mod tests {
 
     #[test]
     fn parses_pool_and_rex_commands() {
-        assert_eq!(
-            parse_args(vec_s(&["pool", "qualify", "codex:managed:test"])).unwrap(),
-            Command::PoolQualify {
-                account_id: "codex:managed:test".into()
-            }
-        );
-        assert!(parse_args(vec_s(&["pool", "qualify"])).is_err());
-        assert!(parse_args(vec_s(&["pool", "qualify", "one", "two"])).is_err());
         assert_eq!(
             parse_args(vec_s(&["trail", "--db", "/tmp/fixture", "status"])).unwrap(),
             Command::Trail(vec_s(&["--db", "/tmp/fixture", "status"]))
@@ -4747,11 +4690,6 @@ mod tests {
             &["pool", "unhold", "claude:work"],
             &["harness", "unhold", "claude:work"],
         ),
-        (
-            &["pool", "qualify", "codex:managed:k"],
-            &["harness", "qualify", "codex:managed:k"],
-        ),
-        (&["pool", "qualify"], &["harness", "qualify"]),
         (
             &["pool", "rm", "claude:work", "-f"],
             &["harness", "rm", "claude:work", "-f"],

@@ -1312,7 +1312,8 @@ pub struct HealthResponse {
 pub enum ImportSource {
     Local,
     VaporProfile,
-    Managed,
+    #[serde(other)]
+    Unknown,
 }
 
 /// Outcome of one discovery candidate, including candidates with no routable login.

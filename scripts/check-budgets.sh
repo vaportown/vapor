@@ -98,8 +98,6 @@ import os, subprocess, sys
 root, release = sys.argv[1], sys.argv[2]
 suites = [
     (["python3", "-u", f"{root}/scripts/test-surface-session.py", release], 180),
-    (["python3", "-u", f"{root}/scripts/test-managed-codex.py", "--vapor", f"{release}/vapor"], 180),
-    (["python3", "-u", f"{root}/scripts/test-account-onboarding.py", release], 180),
     (["python3", "-u", f"{root}/scripts/test-install-target.py", f"{root}/scripts/install.sh"], 120),
     (["python3", "-u", f"{root}/scripts/test-install-release-choice.py", f"{root}/scripts/install.sh"], 120),
     (["python3", "-u", f"{root}/scripts/test-install.py", f"{root}/scripts/install.sh", f"{release}/vapord", f"{release}/vapor"], 180),

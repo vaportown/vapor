@@ -408,6 +408,9 @@ impl LocalPoolStore {
                 let persisted: PersistedPool = serde_json::from_str(&raw)
                     .map_err(|e| format!("failed to parse local pool `{}`: {e}", path.display()))?;
                 for acc in persisted.accounts {
+                    if vapor_providers::onboarding::is_retired_managed_codex(&acc) {
+                        continue;
+                    }
                     ledger.upsert_account(acc);
                 }
                 policy = persisted.policy;
@@ -996,37 +999,6 @@ impl VaporClient {
             .await
             .map_err(|e| e.to_string())?;
         fb.import_accounts(discovered)
-    }
-
-    pub async fn qualify_account(
-        &self,
-        account_id: &AccountId,
-    ) -> Result<ImportAccountsResponse, String> {
-        let endpoint = self
-            .endpoint
-            .as_ref()
-            .ok_or("Start the local Vapor daemon to verify a work login")?;
-        let path = format!(
-            "/v1/accounts/{}/qualify",
-            encode_path_segment(&account_id.0)
-        );
-        let response = http_request_async_with_auth(
-            endpoint,
-            "POST",
-            &path,
-            Some(b"{}"),
-            self.bearer_token.as_deref(),
-            CONNECT_TIMEOUT,
-            Duration::from_secs(110),
-        )
-        .await?;
-        if response.status != 200 {
-            return Err(format!(
-                "Harness verification returned HTTP {}. Sync the harnesses to check the work profile.",
-                response.status
-            ));
-        }
-        serde_json::from_slice(&response.body).map_err(|e| e.to_string())
     }
 
     /// Renews a Claude Code sign-in through Vapor Browser

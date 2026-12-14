@@ -31,7 +31,7 @@ pub(crate) fn unattended_allowed(row: &AccountRecord) -> bool {
 
 fn exhausted(row: &AccountRecord, now: u64) -> bool {
     row.provider == ProviderKind::Codex
-        && !row.id.0.starts_with(vapor_providers::managed_codex::PREFIX)
+        && !vapor_providers::onboarding::is_retired_managed_codex(row)
         && unattended_allowed(row)
         && row.usage.as_ref().is_some_and(|usage| {
             usage.earned_reset_available
@@ -302,8 +302,9 @@ done
             ..Default::default()
         });
         assert!(super::exhausted(&row, now));
-        let mut managed = row.clone();
-        managed.id = AccountId(format!("codex:managed:{}", "a".repeat(64)));
+        let mut retired = row.clone();
+        retired.id = AccountId(format!("codex:managed:{}", "a".repeat(64)));
+        retired.config_dir = None;
         let mut ledger = vapor_core::PoolLedger::new();
         ledger.upsert_account(row.clone());
         assert!(ledger.sync_meter_readiness(&row.id, now));
@@ -336,7 +337,7 @@ done
         let mut timed_hold = row.clone();
         timed_hold.readiness =
             vapor_core::ranking::hold_readiness("maintenance".into(), Some(now + 4_000));
-        for other in [managed, signed_out, unknown_reset, timed_hold] {
+        for other in [retired, signed_out, unknown_reset, timed_hold] {
             assert!(!super::exhausted(&other, now), "{other:?}");
         }
     }

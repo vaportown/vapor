@@ -9,54 +9,21 @@ use std::{
 };
 
 pub(crate) fn read(
-    command: Command,
-    timeout: Duration,
-    limit: usize,
-) -> io::Result<(ExitStatus, Vec<u8>)> {
-    read_and_reap(command, timeout, limit, None)
-}
-
-/// A passive authority owns the app-server and its journal. Closing its stdin
-/// asks it to cancel and collect its child before the final process watchdog.
-pub(crate) fn read_observer(
-    command: Command,
-    timeout: Duration,
-    limit: usize,
-    cleanup: Duration,
-) -> io::Result<(ExitStatus, Vec<u8>)> {
-    read_and_reap(command, timeout, limit, Some(cleanup))
-}
-
-fn read_and_reap(
     mut command: Command,
     timeout: Duration,
     limit: usize,
-    cleanup: Option<Duration>,
 ) -> io::Result<(ExitStatus, Vec<u8>)> {
     let deadline = Instant::now() + timeout;
     let mut child = command
-        .stdin(if cleanup.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()?;
     let output = child.stdout.take().expect("requested piped stdout");
     let result = collect(output, &mut child, deadline, limit);
     if result.is_err() && child.try_wait()?.is_none() {
-        if let Some(grace) = cleanup {
-            drop(child.stdin.take());
-            let deadline = Instant::now() + grace;
-            while child.try_wait()?.is_none() && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(10));
-            }
-        }
-        if child.try_wait()?.is_none() {
-            child.kill()?;
-            child.wait()?;
-        }
+        child.kill()?;
+        child.wait()?;
     }
     result
 }
@@ -115,30 +82,6 @@ mod tests {
         let (status, bytes) = read(command, Duration::from_secs(3), 65536).unwrap();
         assert_eq!(status.code(), Some(1));
         assert_eq!(bytes, b"{\"loggedIn\":false}\n");
-    }
-
-    #[test]
-    fn observer_can_finalize_after_the_read_deadline() {
-        let directory =
-            std::env::temp_dir().join(format!("vapor-observer-{:x}", rand::random::<u128>()));
-        fs::create_dir(&directory).unwrap();
-        let mut command = Command::new("/bin/sh");
-        command
-            .current_dir(&directory)
-            .args(["-c", "read -r control; echo collected > result"]);
-        let error = read_observer(
-            command,
-            Duration::from_millis(100),
-            1024,
-            Duration::from_secs(1),
-        )
-        .unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
-        assert_eq!(
-            fs::read_to_string(directory.join("result")).unwrap(),
-            "collected\n"
-        );
-        fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
