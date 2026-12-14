@@ -3758,6 +3758,13 @@
       "expect": ["trail.approvals"],
       "expectBroken": []
     },
+    "trail.approval-at-exit": {
+      "path": "crates/vapord/src/state.rs",
+      "before": ".send_to_trail(row.receipt.clone());",
+      "after": ".send_to_trail(row.receipt.without_text());",
+      "expect": ["trail.approvals"],
+      "expectBroken": ["trail.approvals"]
+    },
     "trail.approval-probe": {
       "path": "crates/vapord/src/approvals.rs",
       "before": ".args([\"record-approvals\", \"--help\"])",

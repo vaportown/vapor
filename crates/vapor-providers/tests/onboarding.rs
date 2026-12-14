@@ -496,6 +496,7 @@ fn healthy_native_alias_recovers_when_managed_seat_needs_reconciliation() {
         &ledger.get_account(&native.id).unwrap().readiness
     ));
 
+    let before_failure = ledger.clone();
     // When the managed seat needs reconciliation while native is healthy, native recovers
     // to Ready and the pool still has only one routable harness for that login.
     let mut broken = seat('1', 'a', false);
@@ -533,6 +534,129 @@ fn healthy_native_alias_recovers_when_managed_seat_needs_reconciliation() {
         ttl_secs: 60,
     };
     let policy = vapor_core::contracts::RoutingPolicy::default();
+    // A folder failure cannot move a limited login into a second slot.
+    for metered in [false, true] {
+        let meter = |used, until| vapor_proto::UsageSnapshot {
+            observed_at_secs: 10,
+            earned_reset_available: true,
+            five_hour: Some(vapor_proto::QuotaWindow {
+                used: vapor_proto::BasisPoints(used),
+                resets_at_secs: Some(until),
+                window_secs: 18_000,
+            }),
+            ..Default::default()
+        };
+        let mut limited = before_failure.clone();
+        if metered {
+            limited
+                .update_account_usage(&managed_id, meter(10_000, 7_200))
+                .unwrap();
+            assert!(limited.sync_meter_readiness(&managed_id, 10));
+        } else {
+            limited.note_account_limit(&managed_id, 7_200, 10).unwrap();
+        }
+        let observe = |ledger: &mut PoolLedger| {
+            let mut broken = seat('1', 'a', false);
+            broken.reason = "needs_reconciliation".into();
+            let mut scan = LocalAccountInventory::default();
+            scan.add_managed(broken);
+            scan.add_native(native.clone(), Some("a".repeat(64)), false);
+            scan.apply(ledger)
+        };
+        // An open reading for the same native window cannot disprove
+        // a separate limit on the seat that owned this login.
+        for until in [600, 7_200, 9_500] {
+            let mut alias = limited.clone();
+            let duplicate = alias.get_account(&native.id).unwrap().readiness.clone();
+            alias.set_account_readiness(&native.id, AccountReadiness::Ready);
+            alias
+                .update_account_usage(&native.id, meter(10_000, until))
+                .unwrap();
+            assert!(alias.sync_meter_readiness(&native.id, 10));
+            alias.observe_account_readiness(&native.id, duplicate);
+            observe(&mut alias);
+            let mut open = meter(100, until);
+            open.observed_at_secs = 12;
+            alias.update_account_usage(&native.id, open).unwrap();
+            alias.sync_meter_readiness(&native.id, 12);
+            assert!(
+                alias.acquire(&request("meter"), 12, &policy).is_none(),
+                "prior reset {until}"
+            );
+        }
+        let mut shorter = limited.clone();
+        shorter.set_account_readiness(
+            &native.id,
+            AccountReadiness::Limited {
+                reason: vapor_core::ranking::LIMIT_SEEN.into(),
+                resets_at_secs: Some(600),
+            },
+        );
+        observe(&mut shorter);
+        shorter.expire_limits(600);
+        assert!(shorter.acquire(&request("shorter"), 601, &policy).is_none());
+
+        // Lifting a pause cannot restore capacity early. A previous
+        // session limit may already outlast the incoming deadline.
+        for prior in [None, Some(400), Some(9_500)] {
+            let mut paused = limited.clone();
+            if let Some(until) = prior {
+                paused.set_account_readiness(&native.id, AccountReadiness::Ready);
+                paused.note_account_limit(&native.id, until, 8).unwrap();
+            }
+            let hold = vapor_core::ranking::hold_readiness("pause".into(), Some(600));
+            paused.set_account_readiness(&native.id, hold.clone());
+            observe(&mut paused);
+            assert_eq!(paused.get_account(&native.id).unwrap().readiness, hold);
+            assert!(observe(&mut paused).changed.is_empty());
+            let until = prior.unwrap_or(0).max(7_200);
+            paused.expire_limits(600);
+            assert!(paused.acquire(&request("held"), 601, &policy).is_none());
+            assert!(
+                paused
+                    .acquire(&request("held"), until - 1, &policy)
+                    .is_none()
+            );
+            paused.expire_limits(until);
+            assert_eq!(
+                paused
+                    .acquire(&request("released"), until, &policy)
+                    .unwrap()
+                    .account_id,
+                native.id
+            );
+        }
+
+        let changes = observe(&mut limited);
+        assert!(limited.get_account(&native.id).unwrap().usage.is_none());
+        limited.sync_meter_readiness(&native.id, 11);
+        assert!(
+            limited.acquire(&request("new"), 11, &policy).is_none(),
+            "metered={metered}"
+        );
+        assert!(
+            changes
+                .changed
+                .iter()
+                .all(|row| row.readiness != AccountReadiness::Ready)
+        );
+        assert!(observe(&mut limited).changed.is_empty());
+        let mut reset = limited.clone();
+        reset.confirm_account_quota_reset(&native.id).unwrap();
+        observe(&mut reset);
+        assert_eq!(
+            reset
+                .acquire(&request("reset"), 12, &policy)
+                .unwrap()
+                .account_id,
+            native.id
+        );
+        assert!(limited.acquire(&request("early"), 7_199, &policy).is_none());
+        limited.expire_limits(7_200);
+        let fresh = limited.acquire(&request("after"), 7_200, &policy).unwrap();
+        assert_eq!(fresh.account_id, native.id);
+    }
+
     for reason in ["reserve_held", "quota_limited", "busy"] {
         for active in [false, true] {
             let mut ledger = ledger.clone();

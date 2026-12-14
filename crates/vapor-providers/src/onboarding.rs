@@ -6,6 +6,7 @@ use crate::native_codex_display::{ManagedCodexDisplay, NativeCodexDisplay, Profi
 use std::collections::BTreeMap;
 use vapor_core::PoolLedger;
 use vapor_core::lease::provider_readiness;
+use vapor_core::ranking::{lifts_at, operator_hold};
 use vapor_proto::{
     AccountId, AccountReadiness, AccountRecord, ImportAccountsResponse, ImportInventoryRow,
     ImportSource, ImportStatus, ProviderKind,
@@ -383,6 +384,7 @@ impl LocalAccountInventory {
         let mut checked = std::collections::BTreeSet::new();
         let mut uncertain = BTreeMap::new();
         let mut restricted_logins = std::collections::BTreeSet::new();
+        let mut limits = BTreeMap::<String, u64>::new();
         for c in &self.candidates {
             // A denied or busy profile can return a configured login without a seat key.
             // Keep a native fallback with that login out of rotation until we can compare.
@@ -396,6 +398,22 @@ impl LocalAccountInventory {
             if c.record.provider == ProviderKind::Codex
                 && let Some(id) = existing(ledger, &c.record)
             {
+                // A folder failure can change which profile represents a seat.
+                // Only the previous owner can supply a limit, never a retired alias.
+                if c.source == ImportSource::Managed
+                    && managed_folder_blocked_readiness(&c.record.readiness)
+                    && let Some(key) = &c.identity
+                    && let Some(row) = ledger.get_account(&id)
+                    && local(row)
+                    && row.provider == ProviderKind::Codex
+                    && row.config_dir.is_none()
+                    && let Some(until) = lifts_at(&row.readiness)
+                    && !operator_hold(&row.readiness)
+                    && !duplicate_readiness(&provider_readiness(row))
+                {
+                    let deadline = limits.entry(key.clone()).or_default();
+                    *deadline = (*deadline).max(until);
+                }
                 checked.insert(id.clone());
                 if c.identity.is_none() {
                     uncertain.insert(id, c.login.clone());
@@ -687,11 +705,24 @@ impl LocalAccountInventory {
                             && (recovered
                                 || *readiness == AccountReadiness::Ready
                                 || matches!(readiness.as_ref(), AccountReadiness::Limited { reason, .. } if reason == "Local login unavailable"));
-                        if (refresh_managed || refresh_native)
+                        let mut update = if (refresh_managed || refresh_native)
                             && *readiness != record.readiness
-                            && let Some(updated) =
-                                ledger.observe_account_readiness(&id, record.readiness)
                         {
+                            ledger.observe_account_readiness(&id, record.readiness.clone())
+                        } else {
+                            None
+                        };
+                        // Publish one update for the verified login. Only the
+                        // deadline follows it, never the other profile's credits.
+                        if refresh_native
+                            && record.readiness == AccountReadiness::Ready
+                            && let Some(&until) = identity.as_ref().and_then(|k| limits.get(k))
+                            && let Some(limited) = ledger.inherit_account_limit(&id, until)
+                        {
+                            update = Some(limited);
+                            reason = Some("quota_limited".into());
+                        }
+                        if let Some(updated) = update {
                             changed.push(updated);
                         }
                     }

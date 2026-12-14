@@ -356,8 +356,8 @@
   "trail.approvals": {
     "assessment": "supported",
     "date": "2026-12-14",
-    "evidence": "Traced the capability probe and record-approvals writer on 29c1bf3 with the release path pinned at startup. The daemon requests --include-text when supported. A skipped or failed write can leave a gap. In twelve disposable Trail 0.6.7 databases, the flag controlled all four text fields. Missing and open escalations gave unknown durations, an immediate answer took zero seconds, and answered, withdrawn, and overlapping waits took 12, 7, and 12 seconds.",
-    "fingerprint": "1fa91d94f4c1984f72ae4eb0fc8b32b6c2d70ad0391ff9e299425db0ddf59ccb"
+    "evidence": "Traced the writer and capability probe on 6ebd2cf1 with vapord state.rs and approvals.rs at SHA-256 prefixes 61bbb3e1 and f297b0b7. The host requests --include-text for reports and session closures. A late request for attention after exit produces no Trail entry. A confirmed answer can follow the exit. A skipped or failed write can leave a gap. Tested Trail 0.6.7 (SHA-256 prefix 214133a3) in 34 disposable databases. The flag controlled all four text fields. Replays preserved the handoff reason with text enabled. The reader ignored the optional closing event. Missing and open escalations gave unknown waits. An immediate answer took zero seconds. Answered, withdrawn, and overlapping waits took 12, 7, and 12 seconds.",
+    "fingerprint": "51eaac15fe1573fca9739de30938b00dcfe56e5090ebdf9dd185902f69104657"
   },
   "trail.bundle": {
     "assessment": "supported",

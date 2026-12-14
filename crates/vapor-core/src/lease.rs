@@ -278,6 +278,21 @@ impl PoolLedger {
         until: u64,
         now_secs: u64,
     ) -> Option<AccountRecord> {
+        self.record_account_limit(id, until, Some(now_secs))
+    }
+
+    /// Keeps a verified login's deadline when another profile takes over.
+    /// Its own meter is checked independently and a timed hold stays visible.
+    pub fn inherit_account_limit(&mut self, id: &AccountId, until: u64) -> Option<AccountRecord> {
+        self.record_account_limit(id, until, None)
+    }
+
+    fn record_account_limit(
+        &mut self,
+        id: &AccountId,
+        until: u64,
+        observed_at: Option<u64>,
+    ) -> Option<AccountRecord> {
         let (revision, account) = self.accounts.get_mut(id)?;
         let mut saved =
             TemporaryReadiness::current(account).unwrap_or_else(|| TemporaryReadiness {
@@ -286,22 +301,24 @@ impl PoolLedger {
                 limit_noted_at: None,
                 meter_derived: false,
             });
-        if saved.provider != AccountReadiness::Ready
-            || (!saved.meter_derived && saved.limit_until.is_some_and(|at| at > now_secs))
-        {
+        if saved.provider != AccountReadiness::Ready {
             return None;
         }
-        let until = saved
-            .limit_until
-            .filter(|_| saved.meter_derived)
-            .map_or(until, |prior| prior.max(until));
+        // Repeated observations in one session cannot extend its cooldown.
+        // A handoff keeps the later of the two sessions' deadlines.
+        let until = match (saved.limit_until, saved.meter_derived, observed_at) {
+            (Some(prior), false, Some(now)) if prior > now => return None,
+            (Some(prior), false, None) if prior >= until => return None,
+            (Some(prior), true, Some(_)) => prior.max(until),
+            _ => until,
+        };
         if !timed_hold(&account.readiness) {
             account.readiness = quota_readiness_for(until, false);
         }
         self.last_account_edit += 1;
         *revision = self.last_account_edit;
         saved.limit_until = Some(until);
-        saved.limit_noted_at = Some(now_secs);
+        saved.limit_noted_at = observed_at;
         saved.meter_derived = false;
         saved.remember(account);
         Some(account.clone())
@@ -1627,6 +1644,29 @@ mod tests {
     }
 
     proptest! {
+        #[test]
+        fn a_login_keeps_the_last_of_both_limits_and_its_hold_after_restart(
+            local in 10u64..10_000, inherited in 10u64..10_000, pause in 10u64..10_000,
+        ) {
+            let mut ledger = PoolLedger::new();
+            let account = make_account("codex:a", ProviderKind::Codex);
+            let id = account.id.clone();
+            ledger.upsert_account(account);
+            ledger.note_account_limit(&id, local, 1).unwrap();
+            let hold = crate::ranking::hold_readiness("pause".into(), Some(pause));
+            ledger.set_account_readiness(&id, hold.clone());
+            ledger.inherit_account_limit(&id, inherited);
+            prop_assert!(ledger.inherit_account_limit(&id, inherited).is_none());
+            let saved = serde_json::to_vec(ledger.get_account(&id).unwrap()).unwrap();
+            let mut restarted = PoolLedger::new();
+            restarted.upsert_account(serde_json::from_slice(&saved).unwrap());
+            prop_assert_eq!(restarted.snapshot(2).accounts.remove(0).readiness, hold);
+            let until = local.max(inherited).max(pause);
+            prop_assert_ne!(restarted.snapshot(until - 1).accounts.remove(0).readiness, AccountReadiness::Ready);
+            prop_assert_eq!(restarted.snapshot(until).accounts.remove(0).readiness, AccountReadiness::Ready);
+            restarted.verify_invariants().unwrap();
+        }
+
         #[test]
         fn preferred_account_cannot_bypass_eligibility(
             held in any::<bool>(), pinned_elsewhere in any::<bool>(),
