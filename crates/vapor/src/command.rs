@@ -54,6 +54,7 @@ enum Command {
     Land(Vec<String>),
     Msg(Vec<String>),
     Prs(Vec<String>),
+    ApproveHook(Vec<String>),
     ForumShow {
         id: String,
         location_only: bool,
@@ -223,6 +224,7 @@ where
         "land" => Ok(Command::Land(iter.collect())),
         "msg" | "message" => Ok(Command::Msg(iter.collect())),
         "prs" | "pr" => Ok(Command::Prs(iter.collect())),
+        "approve-hook" => Ok(Command::ApproveHook(iter.collect())),
         "forum" => {
             let usage = "usage: vapor forum show post/<id> [--json | --location-json] or vapor forum start post/<id> --json-stdin";
             let action = iter.next().ok_or(usage)?;
@@ -1511,6 +1513,7 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
         Command::Land(args) => crate::land_cli::run(&args).await,
         Command::Msg(args) => crate::msg_cli::run(&args).await,
         Command::Prs(args) => crate::prs_cli::run(&args).await,
+        Command::ApproveHook(args) => crate::approve_hook::run(&args).await,
         Command::ForumStart(id) => {
             let result = crate::client::start_forum_session(&id).await?;
             println!(

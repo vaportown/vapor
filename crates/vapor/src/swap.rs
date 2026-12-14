@@ -5213,12 +5213,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             }
             None => self.config.extra_args.clone(),
         };
-        if !self.config.private_mailbox
+        let owned_auto_review = !self.config.private_mailbox
             && self.config.native_auto_review
             && self.config.approvals.mode == crate::approvals::ApprovalMode::Auto
-        {
-            crate::approvals::default_native_permissions(account.provider, &mut extra);
-        }
+            && crate::approvals::default_native_permissions(account.provider, &mut extra);
         if include_initial_prompt
             && let Some(prompt) = self
                 .config
@@ -5313,19 +5311,28 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             r.bind_spawn(&mut spec)?;
         }
         // Every client of the session gets it, the first and each one after a switch.
+        let home = spec
+            .env
+            .iter()
+            .rev()
+            .find(|(k, _)| k == "HOME")
+            .map(|(_, v)| std::ffi::OsString::from(v))
+            .or_else(|| std::env::var_os("HOME"))
+            .filter(|h| !h.is_empty());
         if self.config.primer {
-            // The client's own home: a launch can set HOME for an isolated profile.
-            let home = spec
-                .env
-                .iter()
-                .rev()
-                .find(|(k, _)| k == "HOME")
-                .map(|(_, v)| std::ffi::OsString::from(v))
-                .or_else(|| std::env::var_os("HOME"))
-                .filter(|h| !h.is_empty());
             vapor_providers::primer::apply(
                 account.provider,
                 &mut spec,
+                home.as_deref().map(Path::new),
+            );
+        }
+        // Wire native structured approval hooks (`PreToolUse` on Antigravity,
+        // `PermissionRequest` on Claude Code) whenever Vapor owns native auto-review.
+        if owned_auto_review && let Ok(vapor_exe) = std::env::current_exe() {
+            vapor_providers::approval_hook::apply(
+                account.provider,
+                &mut spec,
+                &vapor_exe,
                 home.as_deref().map(Path::new),
             );
         }
@@ -10659,13 +10666,14 @@ mod tests {
         };
 
         let claude_settings = ["--settings", r#"{"skipWorkflowUsageWarning":true}"#];
+        let claude_auto = launch(&claude, &["--model", "opus"], ApprovalMode::Auto, true);
         assert_eq!(
-            launch(&claude, &["--model", "opus"], ApprovalMode::Auto, true),
-            [
-                &["--permission-mode", "auto", "--model", "opus"][..],
-                &claude_settings,
-            ]
-            .concat()
+            &claude_auto[..5],
+            ["--permission-mode", "auto", "--model", "opus", "--settings"]
+        );
+        assert!(
+            vapor_providers::approval_hook::is_vapor_claude_settings(&claude_auto[5]),
+            "{claude_auto:?}"
         );
         for explicit in [
             &["--permission-mode", "plan"][..],
@@ -10683,14 +10691,20 @@ mod tests {
             [&["--model", "opus"][..], &claude_settings].concat()
         );
 
+        let agy_auto = launch(
+            &agy,
+            &["--model", "gemini-4-neon"],
+            ApprovalMode::Auto,
+            true,
+        );
+        assert_eq!(agy_auto[0], "--add-dir");
+        assert!(
+            vapor_providers::approval_hook::is_vapor_agy_hook_dir(&agy_auto[1]),
+            "{agy_auto:?}"
+        );
         assert_eq!(
-            launch(
-                &agy,
-                &["--model", "gemini-4-neon"],
-                ApprovalMode::Auto,
-                true
-            ),
-            vec!["--mode", "auto", "--model", "gemini-4-neon"]
+            &agy_auto[2..],
+            ["--mode", "auto", "--model", "gemini-4-neon"]
         );
         for explicit in [
             &["--mode", "plan"][..],

@@ -71,7 +71,7 @@ impl Default for JudgeConfig {
             judges: default_judges(),
             elevated_judges: elevated_judges(),
             timeout: Duration::from_secs(30),
-            local_ml: true,
+            local_ml: false,
             allow_model_fallback: true,
         }
     }
@@ -115,25 +115,11 @@ impl JudgeConfig {
     }
 }
 
-/// Fast small-model judges across all three providers so fallback works in any available
-/// harness configuration: Claude Sonnet (fast tier, zero tools), Antigravity Hydrogen
-/// (sandboxed `stream-json`), and Codex Terra (`exec --sandbox read-only`).
+/// Mid-tier (`Opus`/`Neon`/`Sol`) judges across all three providers so fallback works in
+/// any available harness configuration with reliable judgment and few false escalations.
 #[must_use]
 pub fn default_judges() -> Vec<JudgeChoice> {
-    vec![
-        JudgeChoice {
-            provider: ProviderKind::Claude,
-            model: "sonnet".into(),
-        },
-        JudgeChoice {
-            provider: ProviderKind::Antigravity,
-            model: "gemini-4-hydrogen-low".into(),
-        },
-        JudgeChoice {
-            provider: ProviderKind::Codex,
-            model: "gpt-6.1-terra".into(),
-        },
-    ]
+    elevated_judges()
 }
 
 /// Standard-tier (`Opus`/`Neon`/`Sol`) judges across all three providers, used when
@@ -171,6 +157,10 @@ const LOCAL_ML_DECIDE_TIMEOUT: Duration = Duration::from_secs(4);
 
 /// Timeout for a local `ml.sock` completion call.
 const LOCAL_ML_COMPLETE_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// Minimum viable budget for one remote judge attempt so having several enrolled
+/// accounts for a provider never slices a 15s provider share into 3s cold-start timeouts.
+const MIN_ATTEMPT_BUDGET: Duration = Duration::from_secs(10);
 
 /// Maximum lifetime of an idle pre-warmed standby judge process.
 const MAX_STANDBY_AGE: Duration = Duration::from_secs(300);
@@ -1076,7 +1066,16 @@ fn try_judges<'a, I: Iterator<Item = (&'a AccountRecord, bool)>>(
             let remaining =
                 share.saturating_sub(attempt_started.saturating_duration_since(started));
             let remaining_candidates = u32::try_from(count - index).unwrap_or(u32::MAX);
-            let budget = remaining / remaining_candidates;
+            let budget = if remaining >= MIN_ATTEMPT_BUDGET {
+                let max_slices =
+                    u32::try_from((remaining.as_millis() / MIN_ATTEMPT_BUDGET.as_millis()).max(1))
+                        .unwrap_or(u32::MAX);
+                remaining / remaining_candidates.min(max_slices)
+            } else if index == 0 {
+                remaining
+            } else {
+                Duration::ZERO
+            };
             if budget.is_zero() {
                 timed_out = true;
                 failures.push(format!("{name}: review budget expired"));
@@ -1252,16 +1251,13 @@ fn try_local_ml_judge_at(
                         && prob >= LOCAL_DECIDE_CONFIDENCE
                     {
                         let pct = (prob * 100.0).round();
+                        // Local ML is fast-approve-only when explicitly opted in: an
+                        // `escalate` verdict falls through to a mid-tier remote judge
+                        // instead of interrupting the person unilaterally.
                         let verdict = match parsed.selected.as_str() {
                             "approve" => Some(Verdict::Approve {
                                 rationale: format!(
                                     "Local decision model ({}, {pct:.0}% confidence).",
-                                    parsed.model_id
-                                ),
-                            }),
-                            "escalate" => Some(Verdict::Escalate {
-                                rationale: format!(
-                                    "Local decision model ({}, {pct:.0}% confidence) left this for you.",
                                     parsed.model_id
                                 ),
                             }),
@@ -1303,7 +1299,7 @@ fn try_local_ml_judge_at(
                 _ if review.check().is_err() => return None,
                 Ok((200, resp_body)) => {
                     if let Ok(parsed) = serde_json::from_slice::<MlCompleteWireResponse>(&resp_body)
-                        && let Ok(verdict) = parse_verdict(&parsed.text)
+                        && let Ok(verdict @ Verdict::Approve { .. }) = parse_verdict(&parsed.text)
                     {
                         return Some(Ok((
                             verdict,
@@ -2905,7 +2901,10 @@ mod tests {
 
     #[test]
     fn prewarm_requires_exact_harness_model_and_lifetime() {
-        let fast = default_judges()[1].clone();
+        let fast = JudgeChoice {
+            provider: ProviderKind::Antigravity,
+            model: "gemini-4-hydrogen-low".into(),
+        };
         let elevated = elevated_judges()[1].clone();
         let first = AccountId("first".into());
         let second = AccountId("second".into());
@@ -2993,9 +2992,11 @@ mod tests {
         let defaults = default_judges();
         assert_eq!(defaults.len(), 3);
         assert_eq!(defaults[0].provider, ProviderKind::Claude);
-        assert_eq!(defaults[0].model, "sonnet");
+        assert_eq!(defaults[0].model, "opus");
         assert_eq!(defaults[1].provider, ProviderKind::Antigravity);
+        assert_eq!(defaults[1].model, "gemini-4-neon-low");
         assert_eq!(defaults[2].provider, ProviderKind::Codex);
+        assert_eq!(defaults[2].model, "gpt-6.2-sol");
 
         let agy = agy_judge_argv("gemini-4-hydrogen-low");
         assert!(agy.contains(&"--sandbox".to_string()));
@@ -3060,7 +3061,10 @@ mod tests {
 
     #[test]
     fn local_ml_verdict_short_circuits_remote_harnesses() {
-        let config = JudgeConfig::default();
+        let config = JudgeConfig {
+            local_ml: true,
+            ..JudgeConfig::default()
+        };
         let (verdict, judge) = run_judge_with(
             &config,
             &[],
@@ -5681,9 +5685,11 @@ mod tests {
     #[test]
     fn elevated_oversight_switches_to_standard_tier_judges_and_skips_small_local_ml() {
         let base = JudgeConfig::default();
-        assert!(base.local_ml);
+        assert!(!base.local_ml);
         assert!(base.allow_model_fallback);
-        assert_eq!(base.judges[0].model, "sonnet");
+        assert_eq!(base.judges[0].model, "opus");
+        assert_eq!(base.judges[1].model, "gemini-4-neon-low");
+        assert_eq!(base.judges[2].model, "gpt-6.2-sol");
 
         let elevated = base.effective_for(OversightLevel::Elevated);
         assert!(!elevated.local_ml);
@@ -5695,6 +5701,55 @@ mod tests {
         assert_eq!(elevated.judges[1].model, "gemini-4-neon-low");
         assert_eq!(elevated.judges[2].provider, ProviderKind::Codex);
         assert_eq!(elevated.judges[2].model, "gpt-6.2-sol");
+    }
+
+    #[test]
+    fn multiple_accounts_per_provider_do_not_starve_attempt_budget() {
+        use std::cell::Cell;
+        let config = JudgeConfig::default();
+        let claude_accounts = [
+            account("claude:1", ProviderKind::Claude),
+            account("claude:2", ProviderKind::Claude),
+            account("claude:3", ProviderKind::Claude),
+            account("claude:4", ProviderKind::Claude),
+            account("claude:5", ProviderKind::Claude),
+        ];
+        let agy_account = [account("agy:1", ProviderKind::Antigravity)];
+        let codex_account = [account("codex:1", ProviderKind::Codex)];
+        let now = Cell::new(Instant::now());
+        let mut seen_budgets = Vec::new();
+        let result = try_judges(
+            &config,
+            Review::ALWAYS,
+            vec![],
+            |choice| {
+                let slice: &[AccountRecord] = match choice.provider {
+                    ProviderKind::Claude => &claude_accounts,
+                    ProviderKind::Antigravity => &agy_account,
+                    ProviderKind::Codex => &codex_account,
+                };
+                slice.iter().map(|a| (a, false))
+            },
+            |choice, account, budget| {
+                seen_budgets.push((choice.provider, account.id.0.clone(), budget));
+                if choice.provider == ProviderKind::Claude && account.id.0 == "claude:1" {
+                    // Fail fast on first Claude account (e.g. transient error); second
+                    // Claude account still receives a full viable budget (>= 12s).
+                    now.set(now.get() + Duration::from_secs(1));
+                    Err(ReviewFailure::Unavailable("rate limited".into()))
+                } else {
+                    now.set(now.get() + Duration::from_secs(2));
+                    Ok(Verdict::Approve {
+                        rationale: "Approved.".into(),
+                    })
+                }
+            },
+            || now.get(),
+        );
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(seen_budgets.len(), 2);
+        assert_eq!(seen_budgets[0].2, Duration::from_secs(15));
+        assert_eq!(seen_budgets[1].2, Duration::from_secs(14));
     }
 
     #[test]
@@ -5752,23 +5807,32 @@ mod tests {
         );
 
         let fake_ml_sock = tmp.path().join("ml.sock");
+        let ml_enabled = JudgeConfig {
+            local_ml: true,
+            ..JudgeConfig::default()
+        };
         assert!(skip_agy_standby(
-            &JudgeConfig::default(),
+            &ml_enabled,
             ProviderKind::Antigravity,
             Some(&fake_ml_sock),
         ));
         assert!(!skip_agy_standby(
             &JudgeConfig::default(),
+            ProviderKind::Antigravity,
+            Some(&fake_ml_sock),
+        ));
+        assert!(!skip_agy_standby(
+            &ml_enabled,
             ProviderKind::Claude,
             Some(&fake_ml_sock),
         ));
         assert!(!skip_agy_standby(
-            &JudgeConfig::default().effective_for(OversightLevel::Elevated),
+            &ml_enabled.effective_for(OversightLevel::Elevated),
             ProviderKind::Antigravity,
             Some(&fake_ml_sock),
         ));
         assert!(!skip_agy_standby(
-            &JudgeConfig::default(),
+            &ml_enabled,
             ProviderKind::Antigravity,
             Some(&tmp.path().join("missing.sock")),
         ));

@@ -505,6 +505,35 @@ pub struct ApprovalJudge {
     pub account_id: AccountId,
 }
 
+/// Structured tool permission request forwarded by a native harness hook
+/// (`PreToolUse` on Antigravity or `PermissionRequest` on Claude Code) to the local
+/// daemon for fast-floor + mid-tier judge evaluation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApproveHookRequest {
+    pub provider: ProviderKind,
+    pub tool_name: String,
+    /// Action category: `"command"`, `"edit"`, `"fetch"`, or `"tool"`.
+    pub kind: String,
+    /// Exact untruncated command line, file path, URL, or tool call summary.
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_input: Option<String>,
+}
+
+/// Local daemon verdict returned to a native harness approval hook.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApproveHookResponse {
+    /// `"allow"` to auto-approve or `"ask"` to fall back to the harness's interactive prompt.
+    pub decision: String,
+    pub rationale: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub judge: Option<ApprovalJudge>,
+}
+
 /// One approval request from a wrapped client, from the moment Vapor read it off the
 /// screen to the moment it was answered or went away.
 ///

@@ -232,6 +232,10 @@ fn scoped_router(
                 "/v1/sessions/{id}/inbox/{message}",
                 post(crate::inbox::settle),
             )
+            .route(
+                "/v1/sessions/{id}/approve-hook",
+                post(crate::approvals::evaluate_hook),
+            )
             // Courteous session messaging, PR shepherding, and landings either
             // inject prompts into live sessions or run `gh` with the person's
             // forge sign-in, so their routes sit behind the local page guard.

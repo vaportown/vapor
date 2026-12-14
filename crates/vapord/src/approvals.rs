@@ -15,14 +15,28 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use axum::{
+    Json,
+    extract::{Path, State},
+    http::StatusCode,
+};
 use futures_util::future::BoxFuture;
 use tokio::process::Command;
 use tokio::sync::mpsc;
+use vapor_core::approval::{
+    ApprovalContext, FloorFacts, OversightLevel, Verdict, fast_allow_for_oversight,
+    hard_floor_with, judge_prompt,
+};
 use vapor_events::Trust;
-use vapor_proto::{ApprovalRecord, ApprovalState, WithdrawalEvent};
+use vapor_proto::{
+    AccountId, ApprovalActionKind, ApprovalRecord, ApprovalState, ApproveHookRequest,
+    ApproveHookResponse, PoolEvent, SessionId, WithdrawalEvent,
+};
+use vapor_providers::judge::JudgeConfig;
 
 /// Requests kept per session.
 const PER_SESSION: usize = 200;
@@ -330,6 +344,242 @@ pub(crate) async fn append_to_trail(record: ApprovalRecord) {
     }
 }
 
+static HOOK_APPROVAL_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn parse_action_kind(raw: &str) -> ApprovalActionKind {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "command" | "bash" | "run_command" => ApprovalActionKind::Command,
+        "edit" | "write" => ApprovalActionKind::Edit,
+        "fetch" | "web_fetch" => ApprovalActionKind::Fetch,
+        _ => ApprovalActionKind::Tool,
+    }
+}
+
+/// Local-only HTTP handler for native harness approval hooks (`POST /v1/sessions/{id}/approve-hook`).
+///
+/// Evaluates the exact, untruncated tool call from Antigravity (`PreToolUse`) or Claude Code
+/// (`PermissionRequest`) against:
+/// 1. The live session's per-session Vapor Approve policy (`enabled`);
+/// 2. Deterministic safety floor (`hard_floor_with`) and fast-allow (`fast_allow_with_oversight`);
+/// 3. The daemon's persistent warm mid-tier judge (`opus` / `gemini-4-neon-low` / `gpt-6.2-sol`).
+///
+/// Always fails safe to `"ask"` if the session is unknown, Vapor Approve is off, the safety floor
+/// blocks, or no judge can decide.
+pub(crate) async fn evaluate_hook(
+    State(state): State<crate::state::DaemonState>,
+    Path(session_id): Path<String>,
+    Json(req): Json<ApproveHookRequest>,
+) -> Result<Json<ApproveHookResponse>, (StatusCode, String)> {
+    let summary = req.summary.trim().to_owned();
+    if summary.is_empty() {
+        return Ok(Json(ApproveHookResponse {
+            decision: "ask".into(),
+            rationale: "Empty tool request; deferring to interactive prompt.".into(),
+            judge: None,
+        }));
+    }
+
+    let Some((task_id, wrapper_session)) = state.resolve_live_session(&session_id) else {
+        return Ok(Json(ApproveHookResponse {
+            decision: "ask".into(),
+            rationale: "Session is not active on this daemon; deferring to interactive prompt."
+                .into(),
+            judge: None,
+        }));
+    };
+    let task = state.get_task(&task_id);
+    let session_account = task
+        .as_ref()
+        .and_then(|t| t.account_id.clone())
+        .unwrap_or_else(|| AccountId(format!("{}:local", req.provider.as_str())));
+    let cwd = task
+        .as_ref()
+        .map(|t| t.cwd.trim())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            req.cwd
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| ".".to_owned());
+
+    // Respect live per-session Vapor Approve toggle (stored in vapor_store).
+    if let Some(task_ref) = task.as_ref() {
+        let subject = vapor_proto::session_approval::Subject {
+            host_id: state.host_id().0.clone(),
+            task_id: task_ref.id.clone(),
+            created_at_secs: task_ref.created_at_secs,
+            session_id: wrapper_session.clone(),
+        };
+        if let Ok(db) = state.vapor_store()
+            && let Ok((_, enabled)) = db.session_approval(&subject)
+            && !enabled
+        {
+            return Ok(Json(ApproveHookResponse {
+                decision: "ask".into(),
+                rationale: "Vapor Approve is turned off for this session.".into(),
+                judge: None,
+            }));
+        }
+    }
+
+    let kind = parse_action_kind(&req.kind);
+    let requested_at = crate::state::DaemonState::now_secs();
+    let seq = 1_000_000 + HOOK_APPROVAL_SEQ.fetch_add(1, Ordering::Relaxed);
+    let approval_id = format!("{wrapper_session}/{seq}");
+    let home = std::env::var("HOME").ok();
+    let facts = FloorFacts {
+        cwd: &cwd,
+        home: home.as_deref(),
+        branch: None,
+    };
+
+    let record_decision = |state_ref: &crate::state::DaemonState,
+                           approval_state: ApprovalState,
+                           judge: Option<vapor_proto::ApprovalJudge>,
+                           rationale: &str| {
+        let now = crate::state::DaemonState::now_secs();
+        state_ref.emit_event(PoolEvent::ApprovalUpdated(ApprovalRecord {
+            approval_id: approval_id.clone(),
+            session_id: SessionId(wrapper_session.clone()),
+            provider: req.provider,
+            account_id: session_account.clone(),
+            kind,
+            summary: summary.clone(),
+            client_reason: req.reason.clone(),
+            cwd: cwd.clone(),
+            state: approval_state,
+            judge,
+            rationale: Some(rationale.to_owned()),
+            withdrawn_on: None,
+            requested_at_secs: requested_at,
+            decided_at_secs: Some(now),
+        }));
+    };
+
+    // 1. Hard safety floor: always ask the person directly.
+    if let Some(reason) = hard_floor_with(kind, &summary, &facts) {
+        record_decision(&state, ApprovalState::Escalated, None, reason);
+        return Ok(Json(ApproveHookResponse {
+            decision: "ask".into(),
+            rationale: reason.into(),
+            judge: None,
+        }));
+    }
+
+    // 2. Deterministic fast-allow for obviously benign workspace operations.
+    if let Some(reason) = fast_allow_for_oversight(kind, &summary, &facts, OversightLevel::Fast) {
+        record_decision(&state, ApprovalState::Approved, None, reason);
+        return Ok(Json(ApproveHookResponse {
+            decision: "allow".into(),
+            rationale: reason.into(),
+            judge: None,
+        }));
+    }
+
+    // 3. Mid-tier remote judge (`opus` / `gemini-4-neon-low` / `gpt-6.2-sol`) via warm standby.
+    let task_desc = match (
+        task.as_ref()
+            .map(|t| t.title.trim())
+            .filter(|s| !s.is_empty()),
+        req.user_input
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+    ) {
+        (Some(title), Some(input)) if title != input => Some(format!("{title} — {input}")),
+        (Some(title), _) => Some(title.to_owned()),
+        (None, Some(input)) => Some(input.to_owned()),
+        (None, None) => None,
+    };
+    let prompt = judge_prompt(&ApprovalContext {
+        client: req.provider.as_str(),
+        kind,
+        request: &summary,
+        client_reason: req.reason.as_deref(),
+        cwd: &cwd,
+        task: task_desc.as_deref(),
+        screen_tail: "",
+    });
+    let accounts = state.accounts().await;
+    let config = JudgeConfig::default();
+    let ticket = {
+        let mut standby = state
+            .hook_judge_standby()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let accounts_for_prewarm = accounts.clone();
+        standby.activate(
+            config.clone(),
+            session_account.clone(),
+            || true,
+            move || Some(accounts_for_prewarm),
+        );
+        standby.ticket()
+    };
+    let session_for_judge = session_account.clone();
+    let review_outcome = tokio::task::spawn_blocking(move || {
+        ticket.review_while(
+            &config,
+            &accounts,
+            Some(&session_for_judge),
+            &prompt,
+            || true,
+        )
+    })
+    .await;
+
+    match review_outcome {
+        Ok(Ok((Verdict::Approve { rationale }, judge))) => {
+            record_decision(
+                &state,
+                ApprovalState::Approved,
+                Some(judge.clone()),
+                &rationale,
+            );
+            Ok(Json(ApproveHookResponse {
+                decision: "allow".into(),
+                rationale,
+                judge: Some(judge),
+            }))
+        }
+        Ok(Ok((Verdict::Escalate { rationale }, judge))) => {
+            record_decision(
+                &state,
+                ApprovalState::Escalated,
+                Some(judge.clone()),
+                &rationale,
+            );
+            Ok(Json(ApproveHookResponse {
+                decision: "ask".into(),
+                rationale,
+                judge: Some(judge),
+            }))
+        }
+        Ok(Err(err)) => {
+            let rationale = format!("No judge could decide: {}", err.into_message());
+            record_decision(&state, ApprovalState::Escalated, None, &rationale);
+            Ok(Json(ApproveHookResponse {
+                decision: "ask".into(),
+                rationale,
+                judge: None,
+            }))
+        }
+        Err(_) => {
+            let rationale = "Approval judge task failed.".to_owned();
+            record_decision(&state, ApprovalState::Escalated, None, &rationale);
+            Ok(Json(ApproveHookResponse {
+                decision: "ask".into(),
+                rationale,
+                judge: None,
+            }))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -630,5 +880,110 @@ mod tests {
         // `s` was changed longest ago and is gone.
         assert!(history.for_session("s").is_empty());
         assert_eq!(history.for_session(&format!("x{SESSIONS}")).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn approve_hook_endpoint_enforces_floor_fast_allow_and_session_toggle() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use http_body_util::BodyExt as _;
+        use tower::ServiceExt as _;
+        use vapor_proto::AdoptSessionRequest;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::state::DaemonState::new(
+            vapor_core::RoutingPolicy::default(),
+            Some(dir.path().join("state.json")),
+            None,
+        );
+        let task = state
+            .adopt_session(AdoptSessionRequest {
+                native_session_id: None,
+                pid: std::process::id(),
+                host_id: Some(state.host_id().clone()),
+                session_id: SessionId("wrapper-hook-1".into()),
+                account_id: AccountId("antigravity:local".into()),
+                provider: ProviderKind::Antigravity,
+                cwd: "/work/app".into(),
+                rex_session: None,
+                rex_block: None,
+            })
+            .await
+            .unwrap();
+        let router = crate::http::router(state.clone());
+
+        let post_hook = |session: &str, req: ApproveHookRequest| {
+            let router = router.clone();
+            let session = session.to_owned();
+            async move {
+                let body = serde_json::to_vec(&req).unwrap();
+                let resp = router
+                    .oneshot(
+                        Request::post(format!("/v1/sessions/{session}/approve-hook"))
+                            .header("content-type", "application/json")
+                            .body(Body::from(body))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(resp.status(), StatusCode::OK);
+                let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+                serde_json::from_slice::<ApproveHookResponse>(&bytes).unwrap()
+            }
+        };
+
+        // 1. Safe workspace command -> fast-allowed without waiting on remote judge.
+        let allowed = post_hook(
+            "wrapper-hook-1",
+            ApproveHookRequest {
+                provider: ProviderKind::Antigravity,
+                tool_name: "run_command".into(),
+                kind: "command".into(),
+                summary: "cargo test --workspace".into(),
+                cwd: Some("/work/app".into()),
+                reason: None,
+                user_input: Some("Run the tests".into()),
+            },
+        )
+        .await;
+        assert_eq!(allowed.decision, "allow", "{allowed:?}");
+
+        // 2. Hard-floor destructive command -> escalated (`ask`).
+        let blocked = post_hook(
+            "wrapper-hook-1",
+            ApproveHookRequest {
+                provider: ProviderKind::Antigravity,
+                tool_name: "run_command".into(),
+                kind: "command".into(),
+                summary: "rm -rf ~".into(),
+                cwd: Some("/work/app".into()),
+                reason: None,
+                user_input: None,
+            },
+        )
+        .await;
+        assert_eq!(blocked.decision, "ask", "{blocked:?}");
+
+        // 3. Unknown session -> fails safe to `ask`.
+        let unknown = post_hook(
+            "wrapper-missing",
+            ApproveHookRequest {
+                provider: ProviderKind::Antigravity,
+                tool_name: "run_command".into(),
+                kind: "command".into(),
+                summary: "cargo test".into(),
+                cwd: Some("/work/app".into()),
+                reason: None,
+                user_input: None,
+            },
+        )
+        .await;
+        assert_eq!(unknown.decision, "ask", "{unknown:?}");
+
+        // 4. Both hook decisions were recorded in session approval history.
+        let history = state.session_approvals(&task.id).unwrap();
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0].state, ApprovalState::Approved);
+        assert_eq!(history[1].state, ApprovalState::Escalated);
     }
 }

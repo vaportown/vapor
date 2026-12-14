@@ -92,7 +92,7 @@ pub(crate) const ANTIGRAVITY_AUTO_REVIEW_ARGS: [&str; 2] = ["--mode", "auto"];
 
 /// Give a Codex session native automatic review within the workspace sandbox
 /// when the caller has left permissions to Vapor.
-pub(crate) fn default_codex_permissions(args: &mut Vec<String>) {
+pub(crate) fn default_codex_permissions(args: &mut Vec<String>) -> bool {
     let explicit = args
         .iter()
         .take_while(|arg| arg.as_str() != "--")
@@ -131,11 +131,12 @@ pub(crate) fn default_codex_permissions(args: &mut Vec<String>) {
     if !explicit {
         args.splice(0..0, CODEX_AUTO_REVIEW_ARGS.map(str::to_owned));
     }
+    !explicit
 }
 
 /// Give a Claude Code session native automatic permission review when the caller
 /// has left permissions to Vapor.
-pub(crate) fn default_claude_permissions(args: &mut Vec<String>) {
+pub(crate) fn default_claude_permissions(args: &mut Vec<String>) -> bool {
     let explicit = args
         .iter()
         .take_while(|arg| arg.as_str() != "--")
@@ -153,11 +154,12 @@ pub(crate) fn default_claude_permissions(args: &mut Vec<String>) {
     if !explicit {
         args.splice(0..0, CLAUDE_AUTO_REVIEW_ARGS.map(str::to_owned));
     }
+    !explicit
 }
 
 /// Give an Antigravity session native automatic mode when the caller has left
 /// permissions to Vapor.
-pub(crate) fn default_antigravity_permissions(args: &mut Vec<String>) {
+pub(crate) fn default_antigravity_permissions(args: &mut Vec<String>) -> bool {
     let explicit = args
         .iter()
         .take_while(|arg| arg.as_str() != "--")
@@ -168,11 +170,12 @@ pub(crate) fn default_antigravity_permissions(args: &mut Vec<String>) {
     if !explicit {
         args.splice(0..0, ANTIGRAVITY_AUTO_REVIEW_ARGS.map(str::to_owned));
     }
+    !explicit
 }
 
 /// Apply the provider's native automatic permission mode when the caller has
-/// left permissions to Vapor.
-pub(crate) fn default_native_permissions(provider: ProviderKind, args: &mut Vec<String>) {
+/// left permissions to Vapor. Returns `true` when Vapor owns native auto-review.
+pub(crate) fn default_native_permissions(provider: ProviderKind, args: &mut Vec<String>) -> bool {
     match provider {
         ProviderKind::Codex => default_codex_permissions(args),
         ProviderKind::Claude => default_claude_permissions(args),

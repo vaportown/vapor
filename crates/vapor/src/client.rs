@@ -2380,6 +2380,37 @@ impl VaporClient {
         Some(message)
     }
 
+    /// Evaluates a native harness approval hook (`POST /v1/sessions/{id}/approve-hook`)
+    /// against the local daemon's safety floor and warm mid-tier judge.
+    pub async fn evaluate_approve_hook(
+        &self,
+        session: &str,
+        request: &vapor_proto::ApproveHookRequest,
+    ) -> Result<Option<vapor_proto::ApproveHookResponse>, String> {
+        let Some(ep) = self.endpoint.as_ref().filter(|ep| ep.is_local()) else {
+            return Ok(None);
+        };
+        let path = format!("/v1/sessions/{}/approve-hook", encode_path_segment(session));
+        let body = serde_json::to_vec(request)
+            .map_err(|e| format!("failed to serialize approve-hook request: {e}"))?;
+        let resp = http_request_async_with_auth(
+            ep,
+            "POST",
+            &path,
+            Some(&body),
+            self.bearer_token.as_deref(),
+            CONNECT_TIMEOUT,
+            Duration::from_secs(60),
+        )
+        .await?;
+        if resp.status != 200 {
+            return Err(format!("vapord approve-hook returned HTTP {}", resp.status));
+        }
+        serde_json::from_slice(&resp.body)
+            .map(Some)
+            .map_err(|e| format!("invalid approve-hook JSON from vapord: {e}"))
+    }
+
     pub(crate) async fn receive_selection(
         &self,
         session: &str,

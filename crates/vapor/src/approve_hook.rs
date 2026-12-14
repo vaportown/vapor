@@ -1,0 +1,365 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+//! `vapor approve-hook`: native `PreToolUse` (Antigravity) and `PermissionRequest`
+//! (Claude Code) hook runner.
+//!
+//! Reads the harness's structured JSON payload on stdin, asks the local `vapord`
+//! daemon (`POST /v1/sessions/{VAPOR_SESSION_ID}/approve-hook`) to evaluate it via
+//! safety floor + mid-tier judge (`opus` / `gemini-4-neon-low` / `gpt-6.2-sol`), and
+//! prints the harness-native decision JSON to stdout.
+//!
+//! Always fails safe:
+//! - Antigravity: emits `{"decision":"ask"}` on any error/escalation (never fails open).
+//! - Claude Code `PermissionRequest`: emits nothing on error/escalation (clean fallback
+//!   to Claude's interactive prompt).
+
+use std::io::Read;
+
+use serde_json::{Value, json};
+use vapor_proto::{ApproveHookRequest, ProviderKind};
+
+use crate::VaporClient;
+
+/// Maximum stdin payload read from the harness (1 MiB).
+const MAX_STDIN_BYTES: u64 = 1024 * 1024;
+
+fn parse_provider(args: &[String]) -> Option<ProviderKind> {
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--provider" {
+            let val = iter.next()?;
+            return match val.as_str() {
+                "antigravity" | "agy" => Some(ProviderKind::Antigravity),
+                "claude" => Some(ProviderKind::Claude),
+                "codex" => Some(ProviderKind::Codex),
+                _ => None,
+            };
+        }
+        if let Some(val) = arg.strip_prefix("--provider=") {
+            return match val {
+                "antigravity" | "agy" => Some(ProviderKind::Antigravity),
+                "claude" => Some(ProviderKind::Claude),
+                "codex" => Some(ProviderKind::Codex),
+                _ => None,
+            };
+        }
+    }
+    None
+}
+
+fn compact_json_summary(name: &str, value: &Value) -> String {
+    let args = serde_json::to_string(value).unwrap_or_default();
+    if args.is_empty() || args == "null" || args == "{}" {
+        name.to_owned()
+    } else {
+        let clipped: String = args.chars().take(1_000).collect();
+        format!("{name}({clipped})")
+    }
+}
+
+/// Extract a canonical [`ApproveHookRequest`] from Antigravity's `PreToolUse` JSON.
+pub(crate) fn parse_antigravity_payload(payload: &Value) -> Option<ApproveHookRequest> {
+    let tool = payload.get("toolCall")?;
+    let name = tool.get("name")?.as_str()?.trim();
+    if name.is_empty() {
+        return None;
+    }
+    let args = tool.get("args").unwrap_or(&Value::Null);
+    let cwd = payload
+        .get("cwd")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let user_input = payload
+        .get("lastUserInput")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    let (kind, summary, reason) = match name {
+        "run_command" => {
+            let cmd = args
+                .get("CommandLine")
+                .or_else(|| args.get("command"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())?
+                .to_owned();
+            let summary_hint = args
+                .get("toolSummary")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            ("command", cmd, summary_hint)
+        }
+        "write_file"
+        | "write_to_file"
+        | "edit_file"
+        | "replace_file_content"
+        | "multi_replace_file_content" => {
+            let path = args
+                .get("Path")
+                .or_else(|| args.get("TargetFile"))
+                .or_else(|| args.get("path"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| compact_json_summary(name, args));
+            ("edit", path, None)
+        }
+        "read_url_content" | "search_web" => {
+            let target = args
+                .get("Url")
+                .or_else(|| args.get("url"))
+                .or_else(|| args.get("query"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| compact_json_summary(name, args));
+            ("fetch", target, None)
+        }
+        _ => ("tool", compact_json_summary(name, args), None),
+    };
+
+    Some(ApproveHookRequest {
+        provider: ProviderKind::Antigravity,
+        tool_name: name.to_owned(),
+        kind: kind.to_owned(),
+        summary,
+        cwd,
+        reason,
+        user_input,
+    })
+}
+
+/// Extract a canonical [`ApproveHookRequest`] from Claude Code's `PermissionRequest` JSON.
+pub(crate) fn parse_claude_payload(payload: &Value) -> Option<ApproveHookRequest> {
+    let name = payload.get("tool_name")?.as_str()?.trim();
+    if name.is_empty() {
+        return None;
+    }
+    let input = payload.get("tool_input").unwrap_or(&Value::Null);
+    let cwd = payload
+        .get("cwd")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    let (kind, summary, reason) = match name {
+        "Bash" => {
+            let cmd = input
+                .get("command")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())?
+                .to_owned();
+            let desc = input
+                .get("description")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            ("command", cmd, desc)
+        }
+        "Edit" | "Write" | "MultiEdit" | "NotebookEdit" => {
+            let path = input
+                .get("file_path")
+                .or_else(|| input.get("notebook_path"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| compact_json_summary(name, input));
+            ("edit", path, None)
+        }
+        "WebFetch" | "WebSearch" => {
+            let target = input
+                .get("url")
+                .or_else(|| input.get("query"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| compact_json_summary(name, input));
+            ("fetch", target, None)
+        }
+        _ => ("tool", compact_json_summary(name, input), None),
+    };
+
+    Some(ApproveHookRequest {
+        provider: ProviderKind::Claude,
+        tool_name: name.to_owned(),
+        kind: kind.to_owned(),
+        summary,
+        cwd,
+        reason,
+        user_input: None,
+    })
+}
+
+/// Format the harness-specific stdout JSON for a verdict (`allow` vs `ask`).
+/// Returns `None` when the harness expects empty stdout to fall back to its interactive prompt.
+pub(crate) fn format_hook_output(
+    provider: ProviderKind,
+    allow: bool,
+    rationale: Option<&str>,
+) -> Option<String> {
+    match (provider, allow) {
+        (ProviderKind::Antigravity, true) => Some(json!({ "decision": "allow" }).to_string()),
+        (ProviderKind::Antigravity, false) => {
+            let mut obj = serde_json::Map::new();
+            obj.insert("decision".into(), Value::String("ask".into()));
+            if let Some(reason) = rationale.map(str::trim).filter(|s| !s.is_empty()) {
+                obj.insert("reason".into(), Value::String(reason.to_owned()));
+            }
+            Some(Value::Object(obj).to_string())
+        }
+        (ProviderKind::Claude, true) => Some(
+            json!({
+                "hookSpecificOutput": {
+                    "hookEventName": "PermissionRequest",
+                    "decision": {
+                        "behavior": "allow"
+                    }
+                }
+            })
+            .to_string(),
+        ),
+        (ProviderKind::Claude, false) | (ProviderKind::Codex, _) => None,
+    }
+}
+
+pub async fn run(args: &[String]) -> Result<i32, String> {
+    let Some(provider) = parse_provider(args) else {
+        return Ok(0);
+    };
+    let emit_fallback = |reason: Option<&str>| {
+        if let Some(line) = format_hook_output(provider, false, reason) {
+            println!("{line}");
+        }
+    };
+
+    let session_id = match std::env::var(crate::swap::SESSION_ID_ENV) {
+        Ok(id) if !id.trim().is_empty() => id,
+        _ => {
+            emit_fallback(Some("No active Vapor session."));
+            return Ok(0);
+        }
+    };
+
+    let mut raw = Vec::new();
+    if std::io::stdin()
+        .take(MAX_STDIN_BYTES)
+        .read_to_end(&mut raw)
+        .is_err()
+    {
+        emit_fallback(None);
+        return Ok(0);
+    }
+    let Ok(payload) = serde_json::from_slice::<Value>(&raw) else {
+        emit_fallback(None);
+        return Ok(0);
+    };
+    let req = match provider {
+        ProviderKind::Antigravity => parse_antigravity_payload(&payload),
+        ProviderKind::Claude => parse_claude_payload(&payload),
+        ProviderKind::Codex => None,
+    };
+    let Some(req) = req else {
+        emit_fallback(None);
+        return Ok(0);
+    };
+
+    let Ok(client) = VaporClient::from_env() else {
+        emit_fallback(None);
+        return Ok(0);
+    };
+    match client.evaluate_approve_hook(&session_id, &req).await {
+        Ok(Some(resp)) => {
+            let allow = resp.decision == "allow";
+            if let Some(line) = format_hook_output(provider, allow, Some(&resp.rationale)) {
+                println!("{line}");
+            }
+        }
+        Ok(None) | Err(_) => {
+            emit_fallback(None);
+        }
+    }
+    Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_antigravity_pre_tool_use_run_command() {
+        let payload = json!({
+            "cwd": "/work/app",
+            "lastUserInput": "Run the test suite",
+            "hookEventName": "PreToolUse",
+            "toolCall": {
+                "id": "toolu_01",
+                "name": "run_command",
+                "args": {
+                    "CommandLine": "python3 -IB candidate-339/suite.py run",
+                    "toolSummary": "Run candidate suite"
+                }
+            }
+        });
+        let req = parse_antigravity_payload(&payload).unwrap();
+        assert_eq!(req.provider, ProviderKind::Antigravity);
+        assert_eq!(req.kind, "command");
+        assert_eq!(req.summary, "python3 -IB candidate-339/suite.py run");
+        assert_eq!(req.cwd.as_deref(), Some("/work/app"));
+        assert_eq!(req.user_input.as_deref(), Some("Run the test suite"));
+        assert_eq!(req.reason.as_deref(), Some("Run candidate suite"));
+    }
+
+    #[test]
+    fn parses_claude_permission_request_bash() {
+        let payload = json!({
+            "tool_name": "Bash",
+            "cwd": "/work/app",
+            "tool_input": {
+                "command": "cargo test --workspace",
+                "description": "Run workspace tests"
+            }
+        });
+        let req = parse_claude_payload(&payload).unwrap();
+        assert_eq!(req.provider, ProviderKind::Claude);
+        assert_eq!(req.kind, "command");
+        assert_eq!(req.summary, "cargo test --workspace");
+        assert_eq!(req.reason.as_deref(), Some("Run workspace tests"));
+    }
+
+    #[test]
+    fn formats_allow_and_fail_safe_ask_outputs() {
+        let agy_allow = format_hook_output(ProviderKind::Antigravity, true, None).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&agy_allow).unwrap()["decision"],
+            "allow"
+        );
+        let agy_ask =
+            format_hook_output(ProviderKind::Antigravity, false, Some("Needs human review"))
+                .unwrap();
+        let parsed: Value = serde_json::from_str(&agy_ask).unwrap();
+        assert_eq!(parsed["decision"], "ask");
+        assert_eq!(parsed["reason"], "Needs human review");
+
+        let claude_allow = format_hook_output(ProviderKind::Claude, true, None).unwrap();
+        let parsed: Value = serde_json::from_str(&claude_allow).unwrap();
+        assert_eq!(
+            parsed["hookSpecificOutput"]["decision"]["behavior"],
+            "allow"
+        );
+        assert_eq!(format_hook_output(ProviderKind::Claude, false, None), None);
+    }
+}

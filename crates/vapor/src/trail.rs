@@ -717,6 +717,46 @@ pub(crate) fn local_subscription(spec: &vapor_core::SpawnSpec, kind: ProviderKin
     // A queued prompt follows "--". It can contain arbitrary prose. The primer is the
     // same in every launch, so it does not change what the launch is billed as.
     let mut options = vapor_providers::primer::launch_options(kind, &spec.argv);
+    // Vapor's ephemeral approval hook flags do not change billing.
+    if kind == ProviderKind::Antigravity {
+        let mut stripped = Vec::with_capacity(options.len());
+        let mut i = 0;
+        while i < options.len() {
+            if options[i] == "--add-dir"
+                && options
+                    .get(i + 1)
+                    .is_some_and(|dir| vapor_providers::approval_hook::is_vapor_agy_hook_dir(dir))
+            {
+                i += 2;
+                continue;
+            }
+            stripped.push(options[i]);
+            i += 1;
+        }
+        options = stripped;
+    } else if kind == ProviderKind::Claude {
+        let mut stripped = Vec::with_capacity(options.len());
+        let mut i = 0;
+        while i < options.len() {
+            if options[i] == "--settings"
+                && options.get(i + 1).is_some_and(|raw| {
+                    vapor_providers::approval_hook::is_vapor_claude_settings(raw)
+                })
+            {
+                i += 2;
+                continue;
+            }
+            if let Some(raw) = options[i].strip_prefix("--settings=")
+                && vapor_providers::approval_hook::is_vapor_claude_settings(raw)
+            {
+                i += 1;
+                continue;
+            }
+            stripped.push(options[i]);
+            i += 1;
+        }
+        options = stripped;
+    }
     // The automatic reviewer changes permission handling, not billing.
     // The adapter may prepend the model before the generated permission options.
     let reviewer: Option<&[&str]> = match kind {

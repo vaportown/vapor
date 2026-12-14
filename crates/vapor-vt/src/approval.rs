@@ -415,11 +415,11 @@ fn command_lines(rows: &[&str], cols: usize) -> Option<String> {
     (out.chars().count() <= MAX_TEXT).then_some(out)
 }
 
-/// Most doubtful row breaks whose every mix of joins is read.
+/// Most doubtful row breaks whose every mix of joins is read without byte-cap checking.
 const MAX_MIXES: usize = 6;
-/// Additional Codex joins are allowed only when all their readings fit.
-const MAX_CODEX_MIXES: usize = 10;
-const MAX_CODEX_READING_BYTES: usize = 1024 * 1024;
+/// Additional doubtful row joins are allowed across all providers when all their readings fit.
+const MAX_EXPANDED_MIXES: usize = 10;
+const MAX_EXPANDED_READING_BYTES: usize = 1024 * 1024;
 
 /// Columns a client may keep free around a command's rows. A row that ends within this
 /// many columns of the edge, plus the next word, may have been wrapped.
@@ -434,7 +434,7 @@ const WRAP_SLACK: usize = 8;
 fn row_readings(
     rows: &[&str],
     cols: usize,
-    provider: ProviderKind,
+    _provider: ProviderKind,
 ) -> Result<Vec<String>, &'static str> {
     let rows: Vec<&str> = rows
         .iter()
@@ -449,36 +449,30 @@ fn row_readings(
     if doubtful == 0 {
         return Ok(Vec::new());
     }
-    let codex = provider == ProviderKind::Codex;
-    let limit = if codex { MAX_CODEX_MIXES } else { MAX_MIXES };
-    if doubtful > limit {
+    if doubtful > MAX_EXPANDED_MIXES {
         return Err(TOO_MANY_BREAKS);
     }
     let count = 1usize << doubtful;
     // Each break adds at most one byte and one character. Bound the longest
     // reading before allocating the set, even when the summary used no spaces.
-    let capacity = if codex {
-        let bytes = rows
+    let bytes = rows
+        .iter()
+        .try_fold(breaks.len(), |len, row| len.checked_add(row.len()))
+        .ok_or(CUT_SHORT)?;
+    if doubtful > MAX_MIXES && bytes > MAX_EXPANDED_READING_BYTES / count {
+        return Err(TOO_MANY_BREAKS);
+    }
+    if bytes > MAX_TEXT
+        && rows
             .iter()
-            .try_fold(breaks.len(), |len, row| len.checked_add(row.len()))
-            .ok_or(CUT_SHORT)?;
-        if doubtful > MAX_MIXES && bytes > MAX_CODEX_READING_BYTES / count {
-            return Err(TOO_MANY_BREAKS);
-        }
-        if bytes > MAX_TEXT
-            && rows
-                .iter()
-                .try_fold(breaks.len(), |len, row| {
-                    len.checked_add(row.chars().count())
-                })
-                .is_none_or(|chars| chars > MAX_TEXT)
-        {
-            return Err(CUT_SHORT);
-        }
-        bytes
-    } else {
-        rows[0].len()
-    };
+            .try_fold(breaks.len(), |len, row| {
+                len.checked_add(row.chars().count())
+            })
+            .is_none_or(|chars| chars > MAX_TEXT)
+    {
+        return Err(CUT_SHORT);
+    }
+    let capacity = bytes;
     let mut readings = Vec::with_capacity(count);
     for mut mix in 0..count {
         let mut text = String::with_capacity(capacity);
@@ -494,11 +488,7 @@ fn row_readings(
             }
             text.push_str(row);
         }
-        readings.push(if codex {
-            text
-        } else {
-            text.chars().take(MAX_TEXT).collect()
-        });
+        readings.push(text);
     }
     readings.sort_unstable();
     readings.dedup();
@@ -1022,7 +1012,7 @@ fn codex_choices_end(rows: &[&str], after_blank: &[bool], cols: usize) -> Option
                 expected,
             )
     };
-    let (mut end, open_thread) = CODEX_KEY_ROWS.iter().enumerate().find_map(|(i, hint)| {
+    let (mut end, open_thread) = match CODEX_KEY_ROWS.iter().enumerate().find_map(|(i, hint)| {
         if eq_norm_words(rows[last], hint) {
             Some((last, i == 1))
         } else if last > 0 && wraps(last, rows[last - 1], hint) {
@@ -1030,8 +1020,41 @@ fn codex_choices_end(rows: &[&str], after_blank: &[bool], cols: usize) -> Option
         } else {
             None
         }
-    })?;
-    if end >= 2
+    }) {
+        Some(found) => found,
+        None => {
+            // Newer Codex versions show inline shortcuts `(y)`/`(p)`/`(esc)` on the
+            // numbered choices themselves and omit the `Press enter to confirm...` footer.
+            // Recognize the menu only when the final row(s) match the exact numbered
+            // refusal option ending in `(esc)`.
+            const REFUSAL: &str = "No, and tell Codex what to do differently (esc)";
+            fn numbered_refusal(row: &str) -> Option<&str> {
+                let body = row
+                    .trim_start()
+                    .strip_prefix('›')
+                    .unwrap_or(row)
+                    .trim_start();
+                let (num, label) = body.split_once(". ")?;
+                if !num.is_empty() && num.chars().all(|c| c.is_ascii_digit()) {
+                    Some(label)
+                } else {
+                    None
+                }
+            }
+            if numbered_refusal(rows[last]).is_some_and(|label| eq_norm_words(label, REFUSAL)) {
+                (rows.len(), false)
+            } else if last > 0
+                && let Some(label) = numbered_refusal(rows[last - 1])
+                && wraps(last, label, REFUSAL)
+            {
+                (last, false)
+            } else {
+                return None;
+            }
+        }
+    };
+    if end < rows.len()
+        && end >= 2
         && let Some((_, label)) = rows[end - 2].split_once(". ")
         && wraps(
             end - 1,
@@ -1167,9 +1190,18 @@ fn codex(rows: &[&str], after_blank: &[bool], cols: usize) -> Option<ApprovalReq
             break;
         }
         // A `$` or label row right after a row that may have wrapped may be the rest of
-        // that row's value, drawn to look like a field of its own.
+        // that row's value, drawn to look like a field of its own. Client-generated
+        // metadata headers (`Thread:` / `Environment:`) cannot be forged by model-controlled
+        // `Reason:` text, so a known header directly following them is not a wrap collision.
+        let prev_is_client_meta = fields
+            .last()
+            .is_some_and(|(label, _)| matches!(label.as_str(), "Thread" | "Environment"));
+        let next_is_known_header = text.starts_with("$ ")
+            || field_label(text)
+                .is_some_and(|(label, _)| matches!(label, "Thread" | "Environment" | "Reason"));
         if !in_command
             && !after_blank[question_row + 1 + at]
+            && !(prev_is_client_meta && next_is_known_header)
             && previous.is_some_and(|above| may_wrap_into(above, text, cols))
             && (text.starts_with("$ ") || field_label(text).is_some())
         {
@@ -1192,6 +1224,16 @@ fn codex(rows: &[&str], after_blank: &[bool], cols: usize) -> Option<ApprovalReq
             if label != "Destination" && fields.iter().any(|(seen, _)| seen == label) {
                 unclear = Some(AMBIGUOUS);
             }
+            // Client metadata (`Thread:` / `Environment:`) must precede model-controlled
+            // fields (`Reason:`, `$`, `Destination:`, `Permission rule:`) so wrapped
+            // prose can never spoof a thread or environment header.
+            if matches!(label, "Thread" | "Environment")
+                && fields
+                    .iter()
+                    .any(|(seen, _)| !matches!(seen.as_str(), "Thread" | "Environment"))
+            {
+                unclear = Some(AMBIGUOUS);
+            }
             fields.push((label.to_string(), vec![value]));
         } else if let Some((_, values)) = fields.last_mut() {
             values.push(text);
@@ -1207,10 +1249,16 @@ fn codex(rows: &[&str], after_blank: &[bool], cols: usize) -> Option<ApprovalReq
     };
     let thread = field("Thread");
     let environment = field("Environment");
-    if thread.is_some() != open_thread
+    // Codex sometimes shows `Thread:` without the `or o to open thread` footer hint,
+    // which is valid. Seeing `open_thread` without a `Thread:` header remains ambiguous.
+    // Wrapped `Thread:`/`Environment:` headers are allowed up to 4 rows when non-empty.
+    if (open_thread && thread.is_none())
         || fields.iter().any(|(label, parts)| {
             matches!(label.as_str(), "Thread" | "Environment")
-                && (parts.len() != 1 || parts[0].is_empty() || parts[0].chars().count() > MAX_TEXT)
+                && (parts.is_empty()
+                    || parts.len() > 4
+                    || parts[0].is_empty()
+                    || joined(parts, cols).chars().count() > MAX_TEXT)
         })
     {
         unclear = Some(AMBIGUOUS);
@@ -1985,7 +2033,11 @@ fn leading_control_keyword_len(tail: &[u8]) -> Option<usize> {
         .then_some(len)
 }
 
-fn contains_single_active_subcommand_bytes(bytes: &[u8], sub_bytes: &[u8]) -> bool {
+fn contains_single_active_subcommand_bytes(
+    bytes: &[u8],
+    sub_bytes: &[u8],
+    allow_prefix: bool,
+) -> bool {
     if sub_bytes.is_empty() {
         return false;
     }
@@ -2061,6 +2113,9 @@ fn contains_single_active_subcommand_bytes(bytes: &[u8], sub_bytes: &[u8]) -> bo
             continue;
         }
         if at_cmd_start && bytes[i..].starts_with(sub_bytes) {
+            if allow_prefix {
+                return true;
+            }
             let end = i + sub_bytes.len();
             if end == bytes.len()
                 || matches!(
@@ -2146,7 +2201,7 @@ fn contains_active_subcommand(full: &str, sub: &str) -> bool {
         return false;
     }
     let full_bytes = full.as_bytes();
-    if contains_single_active_subcommand_bytes(full_bytes, sub_trimmed.as_bytes()) {
+    if contains_single_active_subcommand_bytes(full_bytes, sub_trimmed.as_bytes(), false) {
         return true;
     }
     let mut has_part = false;
@@ -2156,11 +2211,19 @@ fn contains_active_subcommand(full: &str, sub: &str) -> bool {
             continue;
         }
         has_part = true;
-        if !contains_single_active_subcommand_bytes(full_bytes, trimmed.as_bytes()) {
+        if !contains_single_active_subcommand_bytes(full_bytes, trimmed.as_bytes(), false) {
             return false;
         }
     }
     has_part
+}
+
+fn contains_active_subcommand_prefix(full: &str, prefix: &str) -> bool {
+    let trimmed = prefix.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    contains_single_active_subcommand_bytes(full.as_bytes(), trimmed.as_bytes(), true)
 }
 
 /// Antigravity's command request: an optional `Reason:` paragraph, "Requesting permission
@@ -2276,9 +2339,26 @@ fn antigravity_command(
             } else {
                 build_agy_command_section(&full_rows, cols)
             };
-            unclear = unclear.or(full_unclear).or(req_unclear);
-            let subcommand_matches =
-                std::iter::once(&full_summary)
+            let req_abbreviated_matches_full = full_unclear.is_none()
+                && !raw_full.iter().any(|row| is_agy_hidden_lines_row(row))
+                && !raw_req.iter().any(|row| is_agy_hidden_lines_row(row))
+                && req_unclear == Some(AMBIGUOUS)
+                && req_summary
+                    .trim_end()
+                    .strip_suffix('…')
+                    .map(str::trim)
+                    .filter(|prefix| !prefix.is_empty() && !prefix.contains('#'))
+                    .is_some_and(|prefix| {
+                        std::iter::once(&full_summary)
+                            .chain(&full_readings)
+                            .any(|f_cand| contains_active_subcommand_prefix(f_cand, prefix))
+                    });
+            unclear = unclear.or(full_unclear);
+            if !req_abbreviated_matches_full {
+                unclear = unclear.or(req_unclear);
+            }
+            let subcommand_matches = req_abbreviated_matches_full
+                || std::iter::once(&full_summary)
                     .chain(&full_readings)
                     .any(|f_cand| {
                         std::iter::once(&req_summary)
@@ -2526,7 +2606,20 @@ mod tests {
         rows.push("in".into());
         let rows: Vec<&str> = rows.iter().map(String::as_str).collect();
         let claude = claude_bash("Bash command", &rows).unwrap();
-        assert_eq!(claude.unclear, Some(TOO_MANY_BREAKS));
+        assert_eq!(claude.unclear, None);
+        assert_eq!(claude.readings.len(), 512);
+        assert!(
+            claude
+                .readings
+                .iter()
+                .any(|text| text.contains("refs/heads/main"))
+        );
+        // Past MAX_EXPANDED_MIXES (10), Claude also marks TOO_MANY_BREAKS.
+        let mut too_many = rows.clone();
+        too_many.insert(1, rows[1]);
+        too_many.insert(1, rows[1]);
+        let claude_over = claude_bash("Bash command", &too_many).unwrap();
+        assert_eq!(claude_over.unclear, Some(TOO_MANY_BREAKS));
         let mut codex: Vec<String> = vec![format!("$ {}", rows[0])];
         codex.extend(rows[1..].iter().map(|r| (*r).to_string()));
         let mut codex: Vec<&str> = codex.iter().map(String::as_str).collect();
@@ -4266,5 +4359,76 @@ mod tests {
             proptest::prop_assert!(!contains_active_subcommand(&single_quoted, &word));
             proptest::prop_assert!(!contains_active_subcommand(&commented, &word));
         }
+    }
+
+    #[test]
+    fn codex_subagent_prompt_without_open_thread_footer_is_clear() {
+        let screen = vec![
+            "Would you like to run the following command?".to_string(),
+            "".to_string(),
+            "Thread: /root/host_release".to_string(),
+            "".to_string(),
+            "Environment: local".to_string(),
+            "".to_string(),
+            "Reason: May I run the verified 0.7.35 candidate in isolated offline homes?"
+                .to_string(),
+            "".to_string(),
+            "$ /opt/homebrew/bin/python3 -IB candidate-339-release-f27/suite.py run rel339-035a"
+                .to_string(),
+            "".to_string(),
+            "› 1. Yes, proceed (y)".to_string(),
+            "  2. Yes, and don't ask again for commands that start with `python3` (p)".to_string(),
+            "  3. No, and tell Codex what to do differently (esc)".to_string(),
+        ];
+        let req = read_approval_request_lines(ProviderKind::Codex, &screen, 100)
+            .expect("Codex subagent prompt should be read");
+        assert_eq!(req.unclear, None);
+        assert_eq!(req.kind, ApprovalKind::Command);
+        assert_eq!(
+            req.codex_context.as_ref().and_then(|c| c.thread.as_deref()),
+            Some("/root/host_release")
+        );
+        assert_eq!(
+            req.codex_context
+                .as_ref()
+                .and_then(|c| c.environment.as_deref()),
+            Some("local")
+        );
+        assert!(req.summary.contains("candidate-339-release-f27/suite.py"));
+    }
+
+    #[test]
+    fn codex_thread_after_reason_remains_ambiguous() {
+        let screen = vec![
+            "Would you like to run the following command?".to_string(),
+            "Reason: Fake metadata test".to_string(),
+            "Thread: /root/spoofed".to_string(),
+            "$ echo hi".to_string(),
+            "› 1. Yes, proceed (y)".to_string(),
+            "  2. No, and tell Codex what to do differently (esc)".to_string(),
+        ];
+        let req = read_approval_request_lines(ProviderKind::Codex, &screen, 100).unwrap();
+        assert_eq!(req.unclear, Some(AMBIGUOUS));
+    }
+
+    #[test]
+    fn antigravity_abbreviated_request_preview_matching_full_command_is_clear() {
+        let screen = vec![
+            "● Antigravity".to_string(),
+            "────────────────────────────────────────────────────────────".to_string(),
+            "Requesting permission for:".to_string(),
+            "  python3 -IB candidate-339…".to_string(),
+            "Full command:".to_string(),
+            "  cd /work/app && python3 -IB candidate-339-release-f27/suite.py run".to_string(),
+            "Run this command?".to_string(),
+            "> 1. Yes, run command".to_string(),
+            "  2. No, cancel".to_string(),
+            "  ↑/↓ navigate · tab amend · enter confirm".to_string(),
+            "esc to cancel                         auto · Gemini 4 Neon · high".to_string(),
+        ];
+        let req = read_approval_request_lines(ProviderKind::Antigravity, &screen, 80)
+            .expect("Antigravity prompt should be read");
+        assert_eq!(req.unclear, None);
+        assert!(req.summary.contains("candidate-339-release-f27/suite.py"));
     }
 }
