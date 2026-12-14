@@ -1556,15 +1556,27 @@ fn failed_turn_reason(event: &Value) -> &'static str {
 // A nonzero exit can carry the same Codex events as a successful exit.
 // Give the terminal failure priority over earlier events and stderr.
 fn exit_diagnostic(output: &[u8]) -> Option<&'static str> {
-    let output = String::from_utf8_lossy(output);
-    for line in output.lines().filter(|line| line.contains("turn.failed")) {
-        if let Ok(event) = serde_json::from_str::<Value>(line)
-            && event["type"] == "turn.failed"
-        {
-            return Some(failed_turn_reason(&event));
-        }
+    let mut reason = None;
+    for line in String::from_utf8_lossy(output).lines().map(str::trim) {
+        let diagnostic = if line.starts_with('{') {
+            // Answers can quote errors. Only a failure event can report one.
+            let Ok(event) = serde_json::from_str::<Value>(line) else {
+                continue;
+            };
+            match event.get("type").and_then(Value::as_str) {
+                Some("turn.failed") => return Some(failed_turn_reason(&event)),
+                Some("error") => codex_error(&event),
+                _ if event["is_error"] == true || event["status"] == "ERROR" => {
+                    failure_reason(line)
+                }
+                _ => None,
+            }
+        } else {
+            failure_reason(line)
+        };
+        reason = diagnostic.or(reason);
     }
-    failure_reason(&output)
+    reason
 }
 
 // Child output can include terminal content and credentials. Return only fixed
@@ -1592,13 +1604,19 @@ fn failure_reason(output: &str) -> Option<&'static str> {
         Some("the reviewer could not sign in")
     } else if output.contains("model_not_found")
         || output.contains("unknown model")
-        || output.lines().any(|line| {
-            // A missing file or thread is no reason to switch models.
-            line.split_once("model ").is_some_and(|(_, detail)| {
-                ["not supported", "not found", "does not exist"]
-                    .iter()
-                    .any(|phrase| detail.contains(phrase))
-            })
+        || output.split_once("model ").is_some_and(|(_, detail)| {
+            // Accept a quoted model ID between the noun and the error.
+            // A later missing file or thread is not a model rejection.
+            let detail = match detail.chars().next() {
+                Some(quote @ ('\'' | '"' | '`')) => detail[1..]
+                    .split_once(quote)
+                    .map_or("", |(_, rest)| rest.trim_start()),
+                _ => detail,
+            };
+            let detail = detail.strip_prefix("is ").unwrap_or(detail);
+            ["not supported", "not found", "does not exist"]
+                .iter()
+                .any(|phrase| detail.starts_with(phrase))
         })
     {
         Some("model_unavailable")
@@ -2082,12 +2100,28 @@ mod tests {
             ("thread not found", "the reviewer reported an error"),
             ("thread does not exist", "the reviewer reported an error"),
             ("model not supported", "model_unavailable"),
+            (
+                "model selected: thread not found",
+                "the reviewer reported an error",
+            ),
+            (
+                "model configuration file not found",
+                "the reviewer reported an error",
+            ),
+            (
+                "The 'example' model is not supported when using Codex",
+                "model_unavailable",
+            ),
         ] {
             let failed = serde_json::json!({"type":"turn.failed","error":{"message":reason}});
             let output = format!("{jsonl}{failed}\n");
             assert_eq!(parse_codex_jsonl(output.as_bytes()), Err(expected.into()));
             assert_eq!(exit_diagnostic(output.as_bytes()), Some(expected));
         }
+        // A reviewer can discuss an unknown model in its answer. The answer
+        // is not a diagnostic, even if the process subsequently exits with 1.
+        let discussed = jsonl.replace("Runs unit tests.", "Unknown model in proposed config");
+        assert_eq!(exit_diagnostic(discussed.as_bytes()), None);
         assert_eq!(exit_diagnostic(b"thread does not exist"), None);
         assert_eq!(
             exit_diagnostic(b"model selected\nfile does not exist"),
