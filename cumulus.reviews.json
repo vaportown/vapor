@@ -55,9 +55,9 @@
   },
   "field.replay": {
     "assessment": "supported",
-    "date": "2026-12-13",
-    "evidence": "The Rust search example on Vapor 081af79 withheld stale, missing, or expired assessments and kept duplicate locations. With the 0528ec5 guide the shell replay followed all four citations across a move, replaced one text key after editing its meaning, and withheld support after the Rust evidence limit changed. All three grant citations were unchanged by both edits.",
-    "fingerprint": "36db3cc758d588ad1dd69ed0c9003663d0ba8cbf5d4caa1881df5e70de320cc9"
+    "date": "2026-12-14",
+    "evidence": "On Vapor 98f1ef4 with Cumulus 0.10.1 and 0.11.0, the README led to the Field lookup. The updated shell replay matched chunks and explain at docs/field-memory.md line 118 with the one-to-eight limit in valid_body. A move preserved keys, a qualifier changed one key, and a higher limit invalidated only field.evidence. The offline Rust example indexed and embedded the same passage text. Both searches found stale wording for repair. Duplicate locations survived, and stale, absent, expired, or failed reviews withheld citations.",
+    "fingerprint": "0690eae8a4552b74e95533f0f6c2f988cf5cf5cef3cfd4794e172d04a17c83fe"
   },
   "field.search": {
     "assessment": "supported",
