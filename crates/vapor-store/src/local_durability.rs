@@ -27,6 +27,38 @@ impl Drop for Directory {
 }
 
 #[test]
+fn a_failed_schema_upgrade_keeps_the_old_tables_and_trigger_set() {
+    let dir = Directory::new();
+    let path = dir.0.join("legacy.db");
+    let conn = super::SqliteConn::open_durable(&path).unwrap();
+    // A table from a different version cannot support the notification
+    // indexes. A failed upgrade must leave the prior schema intact.
+    conn.exec_batch(
+        "CREATE TABLE notifications(id TEXT);
+        INSERT INTO notifications VALUES ('retained');
+        CREATE TRIGGER trg_forum_change_clocks AFTER INSERT ON notifications
+        BEGIN SELECT 1; END;",
+    )
+    .unwrap();
+    let catalog = || {
+        conn.query("SELECT sql FROM sqlite_schema ORDER BY type,name", &[])
+            .unwrap()
+            .into_iter()
+            .map(|r| r.get_string(0))
+            .collect::<Vec<_>>()
+    };
+    let before = catalog();
+    assert!(super::migrate(&conn).is_err());
+    let after = catalog();
+    assert_eq!(after.len(), before.len());
+    assert_eq!(after, before);
+    assert_eq!(
+        conn.query("SELECT id FROM notifications", &[]).unwrap()[0].get_string(0),
+        "retained"
+    );
+}
+
+#[test]
 fn each_primary_writer_syncs_the_wal_before_returning() {
     let dir = Directory::new();
     let path = dir.0.join("vapor.db");

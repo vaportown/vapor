@@ -13,7 +13,7 @@ fn immutable_forum_rows_keep_the_v2_wire_shape_without_copying_the_body() {
          BEGIN SELECT 1; END;",
     )
     .unwrap();
-    migrate_forum_clocks(&conn).unwrap();
+    conn.with_tx(migrate_forum_clocks).unwrap();
     conn.exec_batch(
         "INSERT INTO _vapor_forum_fields VALUES('posts','old','body','null','unchanged');
          INSERT INTO _vapor_outbox(namespace, table_name, pk, op, hlc, envelope_json)
@@ -38,7 +38,7 @@ fn immutable_forum_rows_keep_the_v2_wire_shape_without_copying_the_body() {
     assert_eq!(before[0], before[1]);
     assert_eq!(before[0], before[2]);
     assert!(before[0].1.contains(r#""_col_hlcs":{"a":"stamp""#));
-    migrate_forum_clocks(&conn).unwrap();
+    conn.with_tx(migrate_forum_clocks).unwrap();
     assert_eq!(wire(), before);
     let fields = conn.query("SELECT pk,stamp FROM _vapor_forum_fields WHERE table_name IN ('posts','answer_revisions')", &[]).unwrap();
     assert_eq!(fields.len(), 1);

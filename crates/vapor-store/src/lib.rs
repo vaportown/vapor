@@ -159,25 +159,24 @@ fn migrate_forum_clocks(conn: &SqliteConn) -> Result<(), String> {
         )?
         .is_empty()
     {
-        return conn.with_tx(|tx| {
-            tx.exec_batch(
-                "DROP TRIGGER IF EXISTS trg_forum_change_clocks;
-                 DROP TRIGGER IF EXISTS trg_forum_append_clocks;",
-            )?;
-            tx.exec_batch(CLOCKS)?;
-            tx.execute(
-                "INSERT OR IGNORE INTO _vapor_meta(key,value)
-                 VALUES('forum_clock_json_v2','1'),('forum_clock_append_v3','1')",
-                &[],
-            )?;
-            Ok(())
-        });
+        conn.exec_batch(
+            "DROP TRIGGER IF EXISTS trg_forum_change_clocks;
+             DROP TRIGGER IF EXISTS trg_forum_append_clocks;",
+        )?;
+        conn.exec_batch(CLOCKS)?;
+        conn.execute(
+            "INSERT OR IGNORE INTO _vapor_meta(key,value)
+             VALUES('forum_clock_json_v2','1'),('forum_clock_append_v3','1')",
+            &[],
+        )?;
+        return Ok(());
     }
     conn.exec_batch(CLOCKS)
 }
 
-/// Brings a database to the current schema and reports whether FTS5 search is available.
-fn migrate(conn: &SqliteConn) -> Result<bool, String> {
+// Commit the tables, indexes and replacement triggers together. On a fresh
+// host this pays for one durable flush instead of one per schema statement.
+fn migrate_schema(conn: &SqliteConn) -> Result<(), String> {
     conn.exec_batch(SCHEMA_SQL)?;
     migrate_forum_clocks(conn)?;
     conn.exec_batch(include_str!("forum_quotes.sql"))?;
@@ -199,7 +198,12 @@ fn migrate(conn: &SqliteConn) -> Result<bool, String> {
     conn.exec_batch(include_str!("missions/request_wait.sql"))?;
     conn.exec_batch(include_str!("definitions.sql"))?;
     conn.exec_batch(include_str!("harness_health.sql"))?;
-    conn.exec_batch(include_str!("shepherd.sql"))?;
+    conn.exec_batch(include_str!("shepherd.sql"))
+}
+
+/// Brings a database to the current schema and reports whether FTS5 search is available.
+fn migrate(conn: &SqliteConn) -> Result<bool, String> {
+    conn.with_tx(migrate_schema)?;
     shepherd::migrate(conn)?;
     facets::restore_older_client_records(conn)?;
     forum_answers::replay_parked(conn)?;
