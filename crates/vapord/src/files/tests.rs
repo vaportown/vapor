@@ -1677,3 +1677,163 @@ async fn session_file_access_is_scoped_blocks_uncleared_holds_hides_object_paths
         StatusCode::OK
     );
 }
+
+#[tokio::test]
+async fn dispatch_attachment_grant_is_written_before_rex_spawn_and_fails_closed_on_error() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct GrantCheckingRex {
+        state: DaemonState,
+        spawns: Arc<AtomicUsize>,
+        saw_grant_before_spawn: Arc<AtomicBool>,
+    }
+
+    impl crate::rex_client::RexClient for GrantCheckingRex {
+        fn for_selected_model(&self) -> Result<Arc<dyn crate::rex_client::RexClient>, String> {
+            Ok(Arc::new(Self {
+                state: self.state.clone(),
+                spawns: Arc::clone(&self.spawns),
+                saw_grant_before_spawn: Arc::clone(&self.saw_grant_before_spawn),
+            }))
+        }
+
+        fn list_sessions(&self) -> Result<Vec<vapor_core::RexSessionInfo>, String> {
+            Ok(vec![])
+        }
+
+        fn create_session(
+            &self,
+            _label: &str,
+            _cwd: &str,
+            _window_label: &str,
+            _pane_label: &str,
+            task_id: &str,
+            _provider: vapor_proto::ProviderKind,
+        ) -> Result<crate::rex_client::RexSpawnResult, String> {
+            self.spawns.fetch_add(1, Ordering::SeqCst);
+            let s = Service::open(&self.state).map_err(|e| e.to_string())?;
+            let count: i64 =
+                s.db.query_row(
+                    "SELECT COUNT(*) FROM local_file_grant WHERE session=?1",
+                    [task_id],
+                    |r| r.get(0),
+                )
+                .map_err(|e| e.to_string())?;
+            if count == 1 {
+                self.saw_grant_before_spawn.store(true, Ordering::SeqCst);
+            }
+            Ok(crate::rex_client::RexSpawnResult {
+                session_id: "rex-s".into(),
+                window_id: Some("rex-w".into()),
+                block_id: Some("rex-b".into()),
+            })
+        }
+
+        fn create_window(
+            &self,
+            _session_id: &str,
+            _cwd: &str,
+            _window_label: &str,
+            _pane_label: &str,
+            _task_id: &str,
+            _provider: vapor_proto::ProviderKind,
+        ) -> Result<crate::rex_client::RexSpawnResult, String> {
+            Err("unexpected create_window".into())
+        }
+
+        fn split_block(
+            &self,
+            _session_id: &str,
+            _window_id: &str,
+            _anchor_block_id: &str,
+            _direction: vapor_core::SplitDirection,
+            _cwd: &str,
+            _pane_label: &str,
+            _task_id: &str,
+            _provider: vapor_proto::ProviderKind,
+        ) -> Result<crate::rex_client::RexSpawnResult, String> {
+            Err("unexpected split_block".into())
+        }
+
+        fn focus_block(
+            &self,
+            _rex_session: &str,
+            _rex_window: Option<&str>,
+            _rex_block: Option<&str>,
+        ) -> Result<vapor_proto::FocusTaskResponse, String> {
+            Err("unexpected focus_block".into())
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let spawns = Arc::new(AtomicUsize::new(0));
+    let saw_grant = Arc::new(AtomicBool::new(false));
+    let base_state = DaemonState::new(
+        Default::default(),
+        Some(dir.path().join("state.json")),
+        None,
+    )
+    .with_home_dir(dir.path().to_path_buf());
+    let rex = GrantCheckingRex {
+        state: base_state.clone(),
+        spawns: Arc::clone(&spawns),
+        saw_grant_before_spawn: Arc::clone(&saw_grant),
+    };
+    let state = base_state.with_rex_client(Arc::new(rex));
+    let paired = crate::http::relay_router(state.clone());
+
+    {
+        let s = Service::open(&state).unwrap();
+        s.db.execute_batch(
+            "CREATE TRIGGER fail_file_grant BEFORE INSERT ON local_file_grant
+             BEGIN SELECT RAISE(ABORT, 'synthetic grant failure'); END;",
+        )
+        .unwrap();
+    }
+
+    let body = json!({
+        "host_id": state.host_id(),
+        "prompt": "Read the attachment",
+        "cwd": dir.path(),
+        "route": {"choice": "auto", "ultra": false},
+        "capture": {"kind": "text", "data": "aGk="}
+    });
+    let (status, _, _) = fetch(
+        &paired,
+        Method::POST,
+        "/v2/dispatch",
+        None,
+        &[JSON],
+        Body::from(body.to_string()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert_eq!(spawns.load(Ordering::SeqCst), 0);
+    assert!(state.list_tasks().is_empty());
+
+    {
+        let s = Service::open(&state).unwrap();
+        s.db.execute_batch("DROP TRIGGER fail_file_grant;").unwrap();
+    }
+
+    let (status, _, resp_bytes) = fetch(
+        &paired,
+        Method::POST,
+        "/v2/dispatch",
+        None,
+        &[JSON],
+        Body::from(body.to_string()),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&resp_bytes)
+    );
+    assert_eq!(spawns.load(Ordering::SeqCst), 1);
+    assert!(
+        saw_grant.load(Ordering::SeqCst),
+        "local_file_grant must exist in SQLite before Rex spawns the session pane"
+    );
+}

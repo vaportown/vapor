@@ -611,9 +611,8 @@ async fn status(
     })
     .await
 }
-fn named(s: &Service, id: &FileId) -> io::Result<manifest::FileMeta> {
-    manifest::get(&s.db, id)?
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "file not found"))
+fn named(db: &vapor_os::rusqlite::Connection, id: &FileId) -> io::Result<manifest::FileMeta> {
+    manifest::get(db, id)?.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "file not found"))
 }
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields, default)]
@@ -627,22 +626,24 @@ async fn meta(
     Query(q): Query<Meta>,
 ) -> Result<Json<Value>, HttpError> {
     run(state, move |s, state| {
-        caller.confirm(&s.db, state.host_id().0.as_str())?;
+        let tx = s.db.unchecked_transaction().map_err(service::sql)?;
+        caller.confirm(&tx, state.host_id().0.as_str())?;
         if matches!(caller, Caller::Session { .. }) && q.path {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "file action is not permitted",
             ));
         }
-        let row = named(s, &id)?;
+        let row = named(&tx, &id)?;
         if let Caller::Session { record, .. } = &caller
-            && !session_may_see(&s.db, &row, record)?
+            && !session_may_see(&tx, &row, record)?
         {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "file action is not permitted",
             ));
         }
+        tx.commit().map_err(service::sql)?;
         let mut object = serde_json::to_value(&row)?;
         if q.path {
             object["path"] = serde_json::to_value(s.library.read(&row)?.1)?;
@@ -668,16 +669,18 @@ async fn read(
         return Err(error(StatusCode::RANGE_NOT_SATISFIABLE, "send one range"));
     }
     let (row, verified) = run(state, move |s, state| {
-        caller.confirm(&s.db, state.host_id().0.as_str())?;
-        let row = named(s, &id)?;
+        let tx = s.db.unchecked_transaction().map_err(service::sql)?;
+        caller.confirm(&tx, state.host_id().0.as_str())?;
+        let row = named(&tx, &id)?;
         if let Caller::Session { record, .. } = &caller
-            && (!session_may_see(&s.db, &row, record)? || has_uncleared_hold(&s.db, &id)?)
+            && (!session_may_see(&tx, &row, record)? || has_uncleared_hold(&tx, &id)?)
         {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "file action is not permitted",
             ));
         }
+        tx.commit().map_err(service::sql)?;
         let (file, _) = s.library.read(&row)?;
         Ok((row, file))
     })
