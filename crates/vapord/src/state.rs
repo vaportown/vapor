@@ -1305,11 +1305,18 @@ impl DaemonState {
             }
         }
         let closed = match &event {
-            PoolEvent::SessionEnded { session_id, .. } => self
-                .inner
-                .runtime
-                .approvals
-                .settle_open(&session_id.0, Self::now_secs()),
+            PoolEvent::SessionStarted { session_id, .. } => {
+                self.inner
+                    .runtime
+                    .approvals
+                    .started(&session_id.0, origin.trust);
+                Vec::new()
+            }
+            PoolEvent::SessionEnded { session_id, .. } => self.inner.runtime.approvals.settle_open(
+                &session_id.0,
+                Self::now_secs(),
+                origin.trust,
+            ),
             _ => Vec::new(),
         };
         // The log names a session by its record; a wrapper report names the wrapper's
@@ -5909,11 +5916,11 @@ impl DaemonState {
         };
         for session in &ended_sessions {
             let _order = self.approval_order();
-            let closed = self
-                .inner
-                .runtime
-                .approvals
-                .settle_open(session, Self::now_secs());
+            let closed = self.inner.runtime.approvals.settle_open(
+                session,
+                Self::now_secs(),
+                vapor_events::Trust::Internal,
+            );
             self.publish_withdrawals(
                 closed,
                 vapor_events::Origin::INTERNAL,

@@ -38,7 +38,7 @@ use crate::tokens::Writer;
 const MAX_BODY: usize = 64 * 1024;
 /// The longest report id and wrapper session id a report may name.
 const MAX_REPORT_ID: usize = 64;
-const MAX_SESSION_ID: usize = 128;
+pub(crate) const MAX_SESSION_ID: usize = 128;
 /// The longest native session id a report may name.
 const MAX_NATIVE_ID: usize = 128;
 
@@ -529,6 +529,55 @@ mod tests {
         record["approval_id"] = json!(id);
         record["state"] = json!(status);
         serde_json::from_value(record).unwrap()
+    }
+
+    // spec[verify timeline.approval.shown]
+    #[test]
+    fn an_exit_before_the_first_report_cannot_leave_an_approval_waiting() {
+        use vapor_proto::ApprovalState;
+        let (state, dir) = file_state("late-approval");
+        state.emit_event(PoolEvent::SessionEnded {
+            session_id: SessionId("s1".into()),
+            account_id: AccountId("claude:a".into()),
+            provider: ProviderKind::Claude,
+            cwd: "/w".into(),
+            exit_code: 1,
+            transcript_path: None,
+            duration_secs: 3,
+        });
+        let mut rx = state.subscribe();
+        for (status, kind) in [
+            ("reviewing", "approval.requested"),
+            ("escalated", "approval.decided"),
+        ] {
+            let late = body(status, kind, &approval("s1", "s1/1", status));
+            for _ in 0..2 {
+                accepted(&state, &Writer::Person, &late);
+            }
+        }
+        assert_eq!(broadcasts(&mut rx), 0);
+        assert!(state.session_approvals("s1").unwrap_or_default().is_empty());
+        let answer = body(
+            "answer",
+            "approval.decided",
+            &approval("s1", "s1/1", "approved"),
+        );
+        accepted(&state, &Writer::Person, &answer);
+        assert_eq!(broadcasts(&mut rx), 1);
+        assert_eq!(
+            state.session_approvals("s1").unwrap()[0].state,
+            ApprovalState::Approved
+        );
+
+        // Once the wrapper reports a fresh start it may open another request.
+        state.emit_event(started());
+        state.emit_event(approval("s1", "s1/2", "reviewing"));
+        assert_eq!(
+            state.session_approvals("s1").unwrap()[1].state,
+            ApprovalState::Reviewing
+        );
+        drop(state);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     // spec[verify timeline.approval.shown]
