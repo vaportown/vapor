@@ -53,7 +53,11 @@ verify_apk() {
   "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify "$apk"
   "$ANDROID_HOME/build-tools/35.0.0/zipalign" -c -P 16 4 "$apk"
   permissions=$("$ANDROID_HOME/build-tools/35.0.0/aapt" dump permissions "$apk")
-  [[ "$permissions" == "package: $package" ]]
+  local expected="package: $package"
+  if [[ $package == town.vapor.apps.preview ]]; then
+    expected+=$'\n'"uses-permission: name='android.permission.INTERNET'"
+  fi
+  [[ "$permissions" == "$expected" ]]
   "$ANDROID_HOME/cmdline-tools/latest/bin/apkanalyzer" manifest print "$apk" > "$work/manifest.xml"
   python3 -I scripts/platforms/check-android-apps.py "$work/manifest.xml" "$apk" "$abi"
 }

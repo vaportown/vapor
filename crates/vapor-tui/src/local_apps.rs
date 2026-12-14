@@ -7,6 +7,7 @@
 
 mod files;
 mod form;
+pub(crate) mod spaces;
 #[cfg(test)]
 mod tests;
 mod view;
@@ -29,6 +30,7 @@ use worker::{Operation, Pending};
 enum Screen {
     Pending(Pending),
     Library,
+    Spaces,
     Items,
     Form(Box<Form>),
     RemoveApp,
@@ -61,6 +63,8 @@ pub(crate) struct AppsPage {
     item: usize,
     screen: Screen,
     preview: Option<Preview>,
+    transport: Option<spaces::SpaceTransport>,
+    spaces: Box<spaces::Spaces>,
     notice: Option<Result<String, String>>,
 }
 
@@ -110,18 +114,22 @@ impl AppsPage {
             item: 0,
             screen: Screen::Library,
             preview: None,
+            transport: None,
+            spaces: Box::default(),
             notice: None,
         }
     }
 
     pub(crate) fn open(directory: PathBuf, worker: &mut Worker) -> Self {
         let mut page = Self::empty(directory);
+        page.transport = worker.transport;
         worker.submit(&mut page, Operation::Run(Command::List));
         page
     }
 
     pub(crate) fn editing(&self) -> bool {
         matches!(self.screen, Screen::Form(_))
+            || (matches!(self.screen, Screen::Spaces) && self.spaces.editing())
     }
 
     pub(crate) fn waiting(&self) -> bool {
@@ -129,7 +137,9 @@ impl AppsPage {
     }
 
     pub(crate) fn paste(&mut self, text: &str) {
-        if let Screen::Form(form) = &mut self.screen {
+        if matches!(self.screen, Screen::Spaces) {
+            self.notice = self.spaces.paste(text).err().map(Err);
+        } else if let Screen::Form(form) = &mut self.screen {
             self.notice = form.insert(text).err().map(Err);
         }
     }
@@ -336,7 +346,10 @@ impl AppsPage {
 
     fn back(&mut self) -> bool {
         self.screen = match &self.screen {
+            Screen::Pending(p) if p.writing => return false,
             Screen::Pending(_) | Screen::Library => return true,
+            Screen::Spaces if self.spaces.back() => Screen::Spaces,
+            Screen::Spaces => Screen::Library,
             Screen::Items | Screen::RemoveApp => Screen::Library,
             Screen::Form(form) => match form.purpose {
                 Purpose::Create | Purpose::Open => Screen::Library,
@@ -353,6 +366,7 @@ impl AppsPage {
 
     pub(crate) fn select(&mut self, index: usize) -> Option<Key> {
         match &mut self.screen {
+            Screen::Spaces => return self.spaces.select(index),
             Screen::Library if index < self.library.len() => self.app = index,
             Screen::Items if index < self.library[self.app].items.len() => self.item = index,
             Screen::History(selected) if index < self.library[self.app].history.len() => {
@@ -396,9 +410,14 @@ impl AppsPage {
     fn action(&mut self, key: Key, mods: Mods) -> Result<Option<Operation>, String> {
         let count = self.library.len();
         match &mut self.screen {
+            Screen::Spaces => return self.spaces.key(key, mods, &self.library),
             Screen::Library => match key {
                 Key::Char('r') => return Ok(Some(Operation::Run(Command::List))),
                 _ if self.revision.is_none() => {}
+                Key::Char('s') if self.transport.is_some() => {
+                    self.screen = Screen::Spaces;
+                    return Ok(Some(Operation::Space(spaces::Job::Index)));
+                }
                 Key::Char('n') => self.form(Purpose::Create),
                 Key::Char('o') => self.form(Purpose::Open),
                 Key::Enter if count != 0 => {

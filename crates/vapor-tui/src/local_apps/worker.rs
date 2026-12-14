@@ -14,6 +14,7 @@ use std::sync::{
 };
 
 pub(super) enum Operation {
+    Space(super::spaces::Job),
     Run(Command),
     ReviewFile(String),
     ReviewShare(Option<Vec<AppProperty>>),
@@ -23,6 +24,7 @@ pub(super) enum Operation {
 impl Operation {
     fn label(&self) -> &'static str {
         match self {
+            Self::Space(job) => job.label(),
             Self::Run(Command::List) => "Loading apps…",
             Self::ReviewFile(_) => "Opening app…",
             Self::ReviewShare(_) => "Preparing preview…",
@@ -33,6 +35,7 @@ impl Operation {
 
     fn perform(self, page: &mut AppsPage) -> Result<(), String> {
         match self {
+            Self::Space(job) => job.run(page),
             Self::Run(command) => page.run(command),
             Self::ReviewFile(path) => page.review(Some(files::read(&path)?), None),
             Self::ReviewShare(selection) => page.review(None, selection),
@@ -49,12 +52,23 @@ struct Job {
 
 #[derive(Clone)]
 pub(super) struct Pending {
+    pub writing: bool,
     pub label: &'static str,
     reply: Arc<Mutex<Receiver<AppsPage>>>,
 }
 
+impl Pending {
+    pub(super) fn try_read(&self) -> Result<AppsPage, TryRecvError> {
+        self.reply
+            .try_lock()
+            .map_err(|_| TryRecvError::Empty)?
+            .try_recv()
+    }
+}
+
 #[derive(Default, Debug, Clone)]
 pub(crate) struct Worker {
+    pub(crate) transport: Option<super::spaces::SpaceTransport>,
     sender: Option<SyncSender<Job>>,
 }
 
@@ -94,6 +108,7 @@ impl Worker {
         let (reply, result) = mpsc::sync_channel(1);
         let mut loading = AppsPage::empty(page.directory.clone());
         loading.screen = Screen::Pending(Pending {
+            writing: matches!(operation, Operation::Space(super::spaces::Job::Send)),
             label: operation.label(),
             reply: Arc::new(Mutex::new(result)),
         });
@@ -124,6 +139,12 @@ impl TuiState {
     /// operation must never hold up terminal input, repaint, or shutdown.
     pub(crate) fn poll_apps(&mut self) {
         self.receive_apps(false);
+        if let Some(page) = &mut self.apps
+            && matches!(page.screen, Screen::Spaces)
+            && super::spaces::Spaces::refresh(page, &mut self.apps_worker)
+        {
+            self.frame.borrow_mut().clear();
+        }
     }
 
     /// Headless journeys can wait for an issued command before their next
@@ -165,6 +186,42 @@ mod tests {
     use super::*;
     use crate::GraphicsMode;
     use crossterm::event::KeyCode;
+
+    #[test]
+    fn a_refresh_does_not_replace_a_new_draft_or_send_the_library() {
+        use super::super::spaces::{Job as SpaceJob, SpaceRequest};
+        let (sender, jobs) = mpsc::sync_channel(1);
+        let mut state = TuiState::new(Default::default(), GraphicsMode::UnicodeTruecolor, "", "")
+            .with_local_apps(Default::default());
+        state.apps_worker.sender = Some(sender);
+        let mut page = AppsPage::empty(Default::default());
+        page.transport = Some(|request| {
+            assert!(matches!(request, SpaceRequest::Index));
+            Ok((
+                200,
+                br#"{"code":"vps_0123456789abcdef0123456789abcdef","spaces":[],"invites":[]}"#
+                    .to_vec(),
+            ))
+        });
+        page.screen = Screen::Spaces;
+        SpaceJob::Index.run(&mut page).unwrap();
+        state.apps = Some(page);
+        state.apps.as_mut().unwrap().spaces.expire();
+        state.poll_apps();
+        let refresh = jobs.try_recv().unwrap();
+        assert!(refresh.page.library.is_empty());
+        assert!(matches!(
+            refresh.operation,
+            Operation::Space(SpaceJob::Index)
+        ));
+        assert!(!state.apps.as_ref().unwrap().waiting());
+        state.handle_key(KeyCode::Enter);
+        assert!(state.apps.as_ref().unwrap().editing());
+        assert!(refresh.reply.send(refresh.page).is_err());
+        state.poll_apps();
+        assert!(state.apps.as_ref().unwrap().editing());
+        assert!(jobs.try_recv().is_err());
+    }
 
     #[test]
     fn live_poll_does_not_wait_or_accept_a_reply_from_an_earlier_page() {

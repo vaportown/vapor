@@ -1,6 +1,7 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
+mod spaces;
 use super::*;
 use crate::{GraphicsMode, TuiState, ui};
 use Key::{Char, Enter, Esc, Right, Tab};
@@ -409,7 +410,7 @@ proptest! {
         state.apps = Some(AppsPage {
             directory: PathBuf::new(), revision: None, library: vec![], app: 0, item: 0,
             screen: Screen::Form(Box::new(Form::new(Purpose::Create, None))),
-            preview: None, notice: None,
+            preview: None, notice: None, spaces:Box::default(),transport:None,
         });
         for ch in input {
             let key = match (ch as u32) % 10 {

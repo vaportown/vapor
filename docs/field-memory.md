@@ -190,6 +190,26 @@ Send the file to a friend. They press `6`, then `o` for **Open app**, enter the 
 
 Your friend can edit their copy and press `p` for **Suggest edits**. They choose which edits to send. Open their suggestion with `o` and choose which changes to keep. Press `s` in your app to share the next version. Your friend can accept the update and keep their items and personal edits. Press `h` to see previous designs.
 
+## Share posts with a group
+
+Use **Spaces** to keep a reading list with friends or a project log with teammates. Each person signs in on their own device. If you need to sign in, run `vapor login` first.
+
+```sh
+vapor tui
+```
+
+<!-- claim[spaces.terminal] -->
+1. Press `6` for **Apps**, then `s` for **Spaces**. Choose **New space**, name the space, and enter the name members will see. Press Enter to review and `y` to confirm.
+2. Ask a friend for the invitation code on their **Spaces** screen. Choose **Members**, then **Invite someone**. Paste their code, review the invitation, and confirm. Your friend chooses **Join** in Spaces and confirms.
+3. Choose **New post** or **Post a copy of a private item**. Check the destination, members, and every field. Remove anything private before you confirm. Vapor and present and future members can read the post. Changes to the private item stay on your device.
+4. Open a post to read it or copy its address. A member can paste it into **Open post address**. The address grants no access. Press `r` to refresh.
+
+Each member can read posts without an app. In a space, choose **Apps** to change your view for this visit or share a signed design. Opening the design and joining the space are separate decisions. Neither gives anyone access to your harnesses, sessions, or fuel.
+
+Choose **Start an empty copy** under **Apps** to start another space with the same name. Choose the app again in the new space. Posts, invitations, and members stay in the original.
+
+The owner can revoke invitations, remove members, offer ownership, or archive the space. Members who leave lose access. Their posts remain in the space.
+
 ## View selected revisions with an app
 
 Preview a signed app file with sample records. Find the publisher key and SHA-256 digest above the sample.

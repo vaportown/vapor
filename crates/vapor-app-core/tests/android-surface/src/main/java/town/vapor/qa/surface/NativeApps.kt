@@ -17,9 +17,13 @@ import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import town.vapor.apps.AppLibrary
+import town.vapor.apps.DeviceCredential
 import town.vapor.apps.NativeAppsActivity
+import town.vapor.apps.FixtureSpaces
 import town.vapor.apps.appFilename
 import town.vapor.apps.command
+import town.vapor.apps.compact
+import org.json.JSONObject
 import town.vapor.apps.rows
 import uniffi.vapor_app_core.SurfaceException
 
@@ -30,6 +34,7 @@ internal fun Instrumentation.verifyApps() {
     check(appFilename(".../", 4L, false) == "App-v4.vapor-app.json")
     check(appFilename("日".repeat(47), 5L, false) == "App-v5.vapor-app.json")
     val context = targetContext
+    verifyCredential(context.noBackupFilesDir)
     val intent = Intent(context, NativeAppsActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
     val activity = startActivitySync(intent)
     try {
@@ -51,7 +56,10 @@ internal fun Instrumentation.verifyApps() {
         runOnMainSync {
             activity.press("Show details")
             check(activity.allText().none { it.text.contains("Private note") })
+            activity.press("Back")
+            activity.press("Back")
         }
+        verifySpaces(activity)
     } finally {
         runOnMainSync { activity.finish() }
     }
@@ -60,6 +68,7 @@ internal fun Instrumentation.verifyApps() {
     val list = library.request(null, command("list"))
     val app = list.rows("apps").single()
     check(app.rows("items").single().getJSONObject("values").getString("title") == "Private note")
+    library.request(list.getLong("revision"), command("preview_share", app.getString("id")))
     val signed = library.request(list.getLong("revision"), command("share", app.getString("id")))
     val output = ByteArrayOutputStream()
     AppLibrary.write(output, signed.getString("file"))
@@ -90,6 +99,24 @@ internal fun Instrumentation.verifyApps() {
     } finally {
         check(other.deleteRecursively())
     }
+}
+
+private fun verifyCredential(folder: File) {
+    val vault = DeviceCredential(folder)
+    val sample = "vpt_" + "a".repeat(64)
+    vault.save(sample)
+    try {
+        check(DeviceCredential(folder).read() == sample)
+        val file = File(folder, "spaces.bin")
+        val stored = file.readBytes()
+        check(!String(stored).contains(sample))
+        stored[0] = (stored[0].toInt() xor 1).toByte()
+        file.writeBytes(stored)
+        check(runCatching { vault.read() }.isFailure)
+    } finally {
+        vault.clear()
+    }
+    check(runCatching { vault.read() }.isFailure)
 }
 
 private fun View.texts(): List<TextView> = when (this) {
@@ -125,4 +152,146 @@ private fun Activity.await(label: String) {
         listener.onGlobalLayout()
     }
     check(ready.await(15, TimeUnit.SECONDS)) { "Missing screen control $label" }
+}
+
+// spec[verify shared-space.copy.empty]
+// spec[verify shared-space.post.preview]
+// spec[verify shared-space.private.choices]
+// spec[verify shared-space.post.address]
+// spec[verify shared-space.reader]
+// spec[verify shared-space.separate]
+private fun Instrumentation.verifySpaces(activity: Activity) = with(activity) {
+    // Match JSON.stringify exactly, including literal slashes next to a backslash.
+    val values = JSONObject().put("url", "https://example.com/a/b").put("note", "a/b \"book\" \\ and \\/\nTwo")
+    check(values.compact() == """{"url":"https://example.com/a/b","note":"a/b \"book\" \\ and \\/\nTwo"}""")
+    val fake = FixtureSpaces
+    fun arrive(button: String, action: () -> Unit) {
+        await(button)
+        runOnMainSync(action)
+    }
+    arrive("Shared spaces") { press("Shared spaces") }
+    arrive("Sign in") { press("Sign in") }
+    arrive("New space") {
+        press("My code")
+        check(allText().any { it.text.toString() == fake.code })
+        press("Back")
+    }
+    arrive("New space") {
+        press("New space")
+        enter("Space name", "Book club")
+        enter("Your name", "Alex")
+        press("Create space")
+    }
+    arrive("New post") {
+        press("Members")
+        press("Invite someone")
+        enter("Their code", fake.recipient)
+        press("Review invitation")
+        check(allText().any { it.text.toString() == fake.recipient })
+        press("Invite")
+    }
+    arrive("New post") {
+        press("Members")
+        check(allText().any { it.text.toString().startsWith("Revoke") })
+        press("Back")
+    }
+    arrive("New post") {
+        press("New post")
+        press("Use a private item")
+        press("Books")
+        press("Private note")
+        press("Review post")
+        check(allText().any { it.text.toString() == "Private note" })
+        check(fake.actions == listOf("create", "invite"))
+        press("Back")
+        enter("Title", "Next read")
+        enter("Note", "One\nTwo")
+        enter("Link", "https://example.com/a")
+        enter("Date (YYYY-MM-DD)", "2028-02-29")
+        enter("Tag", "Book")
+        press("Review post")
+        val visible = allText().map { it.text.toString() }
+        check(visible.containsAll(listOf("Next read", "One\nTwo", "https://example.com/a", "Book",
+            "2028-02-29", "Book club", "Alex · Taylor")))
+        check(visible.any { it.contains("future members") })
+        check(visible.none { it.contains("Private note") })
+        check(fake.actions == listOf("create", "invite"))
+        press("Post")
+    }
+    arrive("Retry") { press("Retry") }
+    arrive("Next read · Alex") { press("Next read · Alex") }
+    val address = "vapor://spaces/${fake.room}/items/${fake.item}"
+    arrive("Favorite") {
+        press("Favorite")
+        press("Post address")
+        check(allText().any { it.text.toString() == address })
+        press("Back")
+    }
+    arrive("Remove favorite") {
+        press("Edit post")
+        enter("Title", "Later")
+        press("Review post")
+        press("Save changes")
+    }
+    arrive("Open spaces") {
+        check(allText().any { it.text.contains("review expired") })
+        press("Open spaces")
+    }
+    arrive("Open post") {
+        press("Open post")
+        enter("Post address", address.replace(fake.room, fake.missing))
+        press("Open")
+    }
+    arrive("Open spaces") {
+        check(fake.reads.last() == fake.missing)
+        check(allText().none { it.text.contains("Next read") })
+        press("Open spaces")
+    }
+    arrive("Open post") {
+        press("Open post")
+        enter("Post address", address)
+        press("Open")
+    }
+    arrive("Remove favorite") { press("Back") }
+    arrive("★ Next read · Alex") {
+        press("List")
+        press("Books")
+    }
+    arrive("Books") {
+        check(allText().none { it.text.contains("Private note") })
+        press("Books")
+        press("Share an app")
+        press("Books")
+    }
+    arrive("Share app") {
+        check(allText().none { it.text.contains("Private note") || it.text.contains("Next read") })
+        press("Share app")
+    }
+    arrive("Shared apps · 1") {
+        press("Members")
+        press("Copy setup")
+        enter("Space name", "Reading group")
+        enter("Your name", "Alex")
+        press("Create space")
+    }
+    arrive("New post") {
+        check(allText().any { it.text.toString() == "Books" })
+        check(allText().none { it.text.contains("Next read") || it.text.contains("Shared apps") })
+        press("Back")
+    }
+    arrive("Art club") {
+        press("Art club")
+        enter("Your name", "Alex")
+        press("Join space")
+    }
+    arrive("New post") {
+        check(allText().none { it.text.contains("Next read") || it.text.contains("Books") })
+        check(fake.actions == listOf("create", "invite", "add", "retry", "edit", "offer", "create", "accept"))
+        press("Back")
+    }
+    arrive("Sign out") {
+        press("Sign out")
+        press("Sign out")
+    }
+    arrive("Sign in") { press("Back") }
 }

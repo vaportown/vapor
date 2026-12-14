@@ -12,11 +12,15 @@ android {
         targetSdk 35
         ndk { abiFilters providers.gradleProperty('abi').get() }
     }
+    // A local preview uses the developer signing key but holds an account
+    // credential. Keep the debugger and run-as out of the installed app.
+    buildTypes { debug { debuggable false } }
     flavorDimensions += 'edition'
     productFlavors {
         preview {
             dimension 'edition'
             applicationId 'town.vapor.apps.preview'
+            versionCode 2
         }
         fixture {
             dimension 'edition'

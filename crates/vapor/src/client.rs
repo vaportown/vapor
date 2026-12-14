@@ -4,6 +4,7 @@
 //! Zero-dependency HTTP/1.1 client for `vapord` (TCP + Unix domain socket)
 //! with optional standalone `LocalPoolStore` fallback (`~/.config/vapor/pool.json`).
 
+pub(crate) mod spaces;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
@@ -3555,7 +3556,9 @@ where
     // response before parsing headers or decoding chunks. Allow 1 MiB for
     // framing above the largest decoded mailbox page. Other callers, including
     // snapshots and downloads, keep their own response contracts.
-    let bounded = raw_req.starts_with(b"POST /v2/dispatch ")
+    let bounded = raw_req.starts_with(b"GET /api/native/spaces ")
+        || raw_req.starts_with(b"POST /api/native/spaces ")
+        || raw_req.starts_with(b"POST /v2/dispatch ")
         || raw_req.starts_with(b"GET /v2/meta ")
         || raw_req.starts_with(b"POST /v2/session-approval/")
         || raw_req.starts_with(b"POST /v2/selection-effects/")

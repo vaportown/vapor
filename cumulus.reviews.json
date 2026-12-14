@@ -1,9 +1,9 @@
 {
   "apps.terminal": {
     "assessment": "supported",
-    "date": "2026-12-13",
-    "evidence": "Apps terminal review at 984ca3de with the worker and grouped field fixes. The native-apps journey showed a named app, a private item, and a signed file opening empty on a second device. Ten terminal tests exercised suggestions, grouped inputs, and pending commands. Store tests covered updates, favorites, and selected fields.",
-    "fingerprint": "371621df273615403863eb850e9f0f232b6ceecce0bbd29d87050b048b584a6b"
+    "date": "2026-12-14",
+    "evidence": "Against 6e36fc1f, checked command.rs, local_apps.rs, form.rs, files.rs, worker.rs, view.rs, and the app store. cargo test -p vapor-tui --lib local_apps:: passed the private item, signed design, selected edits, and second-library update tests. The Spaces key is scoped to the library and Share to the app.",
+    "fingerprint": "c0116c58cfb25545c176a5118a64261dc48fcd85c0ef5d5c64ba745564513ecb"
   },
   "cli.doctor": {
     "assessment": "supported",
@@ -244,6 +244,12 @@
     "date": "2026-12-13",
     "evidence": "Compared the guide and CONTINUE_PROMPT after 3e70c6a. The retry starts at 15 seconds, doubles to a 30-minute ceiling, and rejects a thirteenth attempt in six hours. The wrapper tests covered one reply after the delay, refusal, and the exact echo before Enter. A checkpoint reminder holding the composer excludes the retry on that frame. Removing either the approval or the reminder guard reopened review.",
     "fingerprint": "a2410161291c5c6dd6d02885306fbab48354604bd593f04b048a7a8ac77db5c3"
+  },
+  "spaces.terminal": {
+    "assessment": "supported",
+    "date": "2026-12-14",
+    "evidence": "At 29b4f7de with Spaces, inspected the fixed device endpoint, local UI, preview, reader, and request paths. The workspace run passed the two-library design journey, signed offer, empty copy, address access, stale audience, reauthorized draft recovery, and byte-identical retry tests. Refresh keeps the draft and replaces a disconnected snapshot with the empty view.",
+    "fingerprint": "456ddc1d5385c4bb2c2c183d8816249a5d48ba4e296db59ab2622be0b7c43c33"
   },
   "sync.session-row": {
     "assessment": "supported",
