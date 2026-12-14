@@ -42,6 +42,7 @@ CREATE TABLE IF NOT EXISTS samples (
     data TEXT NOT NULL,
     review_timing TEXT,
     review_end TEXT,
+    turn_clock TEXT,
     UNIQUE (build, operation)
 );
 CREATE INDEX IF NOT EXISTS expiry ON samples(at_secs);
@@ -68,7 +69,7 @@ END;";
 // continue to use the original strict JSON schema, including on rollback.
 fn ensure_schema(db: &SqliteConn) -> Result<(), String> {
     db.exec_batch(SCHEMA)?;
-    for column in ["review_timing", "review_end"] {
+    for column in ["review_timing", "review_end", "turn_clock"] {
         if db
             .query(
                 "SELECT 1 FROM pragma_table_info('samples') WHERE name=?1",
@@ -185,7 +186,7 @@ impl Development {
             "SELECT generation, EXISTS(SELECT 1 FROM sqlite_schema
                 WHERE type='table' AND name='build_order')
                 AND (SELECT COUNT(*) FROM pragma_table_info('samples')
-                     WHERE name IN ('review_timing','review_end'))=2
+                     WHERE name IN ('review_timing','review_end','turn_clock'))=3
              FROM development WHERE id=1 AND enabled=1",
             &[],
         )?;
@@ -269,7 +270,7 @@ impl Development {
              ), measured AS (
                  SELECT s.seq, s.at_secs, s.build, s.data, s.session, s.mission, s.harness, s.submitted,
                         COALESCE(s.model,t.model) AS model, COALESCE(s.client,t.client) AS client,
-                        t.data AS timing, s.review_timing, s.review_end
+                        t.data AS timing, s.review_timing, s.review_end, s.turn_clock
                  FROM samples s LEFT JOIN launches l
                    ON s.stage=2 AND s.operation=l.origin AND s.build=l.build
                  LEFT JOIN samples t ON t.seq=l.native_seq AND t.session=s.session AND t.harness=s.harness
@@ -277,7 +278,7 @@ impl Development {
                    AND (s.client IS NULL OR s.client=t.client)
              )
              SELECT at_secs, build, data, ordinal, harness, model, client,
-                    COALESCE((SELECT ordinal FROM build_order WHERE build=?10),9223372036854775807), timing, COALESCE(submitted,0), review_timing, review_end
+                    COALESCE((SELECT ordinal FROM build_order WHERE build=?10),9223372036854775807), timing, COALESCE(submitted,0), review_timing, review_end, turn_clock
              FROM measured JOIN build_order USING(build)
              WHERE at_secs BETWEEN ?1 AND ?2 AND (?3 IS NULL OR ?3=session)
              AND (?4 IS NULL OR ?4=mission) AND (?5 IS NULL OR ?5=harness)
@@ -325,6 +326,11 @@ impl Development {
                     .get_opt_string(11)
                     .and_then(|event| serde_json::from_str(&event).ok());
                 *timing = Some(measured);
+            }
+            if let Sample::Generation { clock, .. } = &mut sample {
+                *clock = row
+                    .get_opt_string(12)
+                    .and_then(|data| serde_json::from_str(&data).ok());
             }
             if let Sample::Dispatch {
                 received_at_ms: Some(received),
@@ -498,6 +504,12 @@ impl Writer {
         let [session, mission, harness, model, client] = self.dimensions(scope);
         let key = self.digest(kind, operation);
         let data = serde_json::to_string(sample).map_err(|e| e.to_string())?;
+        let clock = match sample {
+            Sample::Generation {
+                clock: Some(clock), ..
+            } => SqlVal::from(serde_json::to_string(clock).map_err(|e| e.to_string())?),
+            _ => SqlVal::Null,
+        };
         let (timing, end) = match sample {
             Sample::Approval {
                 timing: Some(t), ..
@@ -515,16 +527,16 @@ impl Writer {
         self.db.with_tx(|db| {
             self.expire(db, time)?;
             let written = db.execute(
-                "INSERT INTO samples(at_secs,build,session,mission,harness,model,client,operation,stage,data,origin,review_timing,review_end)
-                 SELECT ?1,?2,?3,COALESCE(?4,(SELECT mission FROM membership WHERE session=?3 AND joined<=?1)),?5,?6,?7,?8,?9,?10,?12,?13,?14
+                "INSERT INTO samples(at_secs,build,session,mission,harness,model,client,operation,stage,data,origin,review_timing,review_end,turn_clock)
+                 SELECT ?1,?2,?3,COALESCE(?4,(SELECT mission FROM membership WHERE session=?3 AND joined<=?1)),?5,?6,?7,?8,?9,?10,?12,?13,?14,?15
                  FROM development WHERE enabled=1 AND generation=?11
                  ON CONFLICT(build,operation) DO UPDATE SET at_secs=excluded.at_secs, stage=excluded.stage, data=excluded.data, review_timing=excluded.review_timing,
-                 review_end=excluded.review_end,
+                 review_end=excluded.review_end, turn_clock=excluded.turn_clock,
                  session=COALESCE(samples.session,excluded.session), mission=COALESCE(samples.mission,excluded.mission),
                  harness=COALESCE(samples.harness,excluded.harness), model=COALESCE(samples.model,excluded.model),
                  client=COALESCE(samples.client,excluded.client)
                  WHERE samples.stage < excluded.stage",
-                &[time.into(), version.into(), session,mission,harness,model,client,key,stage.into(),data.into(),self.generation.clone().into(),self.digest("dispatch",origin),timing,end])?;
+                &[time.into(), version.into(), session,mission,harness,model,client,key,stage.into(),data.into(),self.generation.clone().into(),self.digest("dispatch",origin),timing,end,clock])?;
             if written == 0 {
                 return Ok(false);
             }

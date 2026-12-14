@@ -4,7 +4,10 @@
 //! Native client timing facts only. A turn covers model work, input tools,
 //! and waits, so its duration is never a token-generation interval.
 
+mod spans;
+pub use spans::CallTiming;
 use std::io::{self, Read, Seek};
+
 const MAX_BYTES: u64 = 1024 * 1024;
 const MAX_TURNS: usize = 64;
 
@@ -18,6 +21,7 @@ pub struct MessageOutput {
 #[derive(Debug)]
 pub struct TurnTiming {
     pub output: Option<MessageOutput>,
+    pub clock: Option<CallTiming>,
     pub turn: String,
     pub model: Option<String>,
     pub version: Option<String>,
@@ -41,6 +45,7 @@ struct OpenTurn {
     model: Option<String>,
     ambiguous_model: bool,
     messages: Option<Messages>,
+    calls: Option<spans::Calls>,
 }
 
 /// Only the completion event pairs a message's native content-token count
@@ -70,7 +75,7 @@ struct Item<'a> {
 
 #[derive(Default)]
 struct Messages {
-    ids: Vec<String>,
+    spans: Vec<(String, u64, u64)>,
     first: u64,
     last: u64,
     tokens: u64,
@@ -92,23 +97,23 @@ impl Messages {
         if event.thread_id != Some(source)
             || end <= start
             || start < self.last
-            || self.ids.len() >= 64
-            || self.ids.iter().any(|seen| seen == id)
+            || self.spans.len() >= 64
+            || self.spans.iter().any(|(seen, _, _)| seen == id)
         {
             return None;
         }
-        if self.ids.is_empty() {
+        if self.spans.is_empty() {
             self.first = start;
         }
-        self.ids.push(id.to_owned());
+        self.spans.push((id.to_owned(), start, end));
         self.last = end;
         self.tokens = self.tokens.checked_add(tokens)?;
         self.elapsed = self.elapsed.checked_add(end - start)?;
         Some(())
     }
 
-    fn finish(self, start: u64, end: u64, duration: u64) -> Option<MessageOutput> {
-        if self.ids.is_empty() {
+    fn finish(&self, start: u64, end: u64, duration: u64) -> Option<MessageOutput> {
+        if self.spans.is_empty() {
             return None;
         }
         // The two wall-clock seconds and native duration must permit one
@@ -244,6 +249,13 @@ impl CodexTiming {
             return None;
         };
         let p = row.payload;
+        // Codex call edges normally omit the turn ID. A conflicting turn
+        // anywhere in the stream breaks that implicit association.
+        if let Some(turn) = &mut self.turn
+            && p.turn_id.is_some_and(|id| id != turn.id)
+        {
+            turn.calls = None;
+        }
         match (row.kind, p.kind) {
             ("event_msg", Some("task_started" | "turn_started")) => {
                 self.turn = None;
@@ -257,7 +269,28 @@ impl CodexTiming {
                     model: None,
                     ambiguous_model: false,
                     messages: Some(Messages::default()),
+                    calls: Some(spans::Calls::default()),
                 });
+            }
+            (
+                "response_item",
+                Some(
+                    kind @ ("function_call"
+                    | "function_call_output"
+                    | "custom_tool_call"
+                    | "custom_tool_call_output"
+                    | "web_search_call"),
+                ),
+            ) => {
+                if let Some(turn) = &mut self.turn
+                    && let Some(calls) = &mut turn.calls
+                    && (turn.model.is_none()
+                        || p.model.is_some() && p.model != turn.model.as_deref()
+                        || kind == "web_search_call"
+                        || calls.observe(buf, source, kind).is_none())
+                {
+                    turn.calls = None;
+                }
             }
             ("event_msg", Some("item_completed")) => {
                 self.seen_turn = true;
@@ -316,13 +349,20 @@ impl CodexTiming {
                 }
                 let output = active
                     .messages
+                    .as_ref()
                     .and_then(|m| m.finish(active.started, end, duration));
+                let clock = output.and_then(|_| {
+                    active
+                        .calls?
+                        .finish(active.messages.as_ref()?, active.started, end, duration)
+                });
                 let first_token_ms = p.time_to_first_token_ms.filter(|n| *n <= duration);
                 if first_token_ms.is_none() && output.is_none() {
                     return None;
                 }
                 return Some(TurnTiming {
                     output,
+                    clock,
                     turn: active.id,
                     model: active.model,
                     version: None,
@@ -615,8 +655,121 @@ mod tests {
         }
     }
 
+    fn tool(kind: &str, id: &str, at: u64) -> String {
+        let stamp = format!("1970-01-01T00:00:{:02}.{:03}Z", at / 1000, at % 1000);
+        let row = serde_json::json!({
+            "timestamp":stamp,"type":"response_item",
+            "payload":{"type":kind, "call_id":id,"arguments":"secret body", "output":"secret body"}
+        });
+        format!("{row}\n")
+    }
+
+    fn timing_for(events: &str) -> TurnTiming {
+        let mut reader = CodexTiming::default();
+        let mut input = format!("{HEADER}{BEGIN}{events}");
+        assert!(read(&mut reader, &input).is_empty());
+        input.push_str(END);
+        let mut out = read(&mut reader, &input);
+        assert!(read(&mut reader, &input).is_empty());
+        assert_eq!(out.len(), 1);
+        let timing = out.pop().unwrap();
+        assert_eq!(timing.first_token_ms, Some(213));
+        assert_eq!(timing.output.unwrap().elapsed_ms, 800);
+        assert!(!format!("{timing:?}").contains("secret"));
+        timing
+    }
+
+    // spec[ref health.intervals.active-union] spec[verify health.session.work]
+    #[test]
+    fn merged_calls_and_messages_preserve_overlaps_and_gaps() {
+        let a = tool("function_call", "secret-a", 10500);
+        let b = tool("custom_tool_call", "secret-b", 10800);
+        let first = message("m1", 10400, 10700, 12);
+        let c = tool("function_call_output", "secret-a", 11200);
+        let d = tool("custom_tool_call_output", "secret-b", 12300);
+        let last = message("m2", 12000, 12500, 28);
+        let timing = timing_for(&format!("{a}{first}{b}{c}{d}{last}"));
+        let window = timing.clock.unwrap();
+        assert_eq!(
+            (window.tool_ms, window.overlap_ms, window.turn_ms),
+            (1800, 500, 3050)
+        );
+    }
+
+    // spec[verify health.sample.evidence]
+    #[test]
+    fn unusable_tool_clocks_leave_independent_generation_and_latency_intact() {
+        let call = tool("function_call", "a", 10900);
+        let done = tool("function_call_output", "a", 11400);
+        let pair = format!("{call}{done}");
+        let output = message("m1", 10400, 11200, 12);
+        for bad in [
+            String::new(),
+            call.clone(),
+            done.clone(),
+            format!("{done}{call}"),
+            format!("{pair}{pair}"),
+            format!("{call}{call}{done}"),
+            format!("{pair}{done}"),
+            pair.replace("function_call_output", "custom_tool_call_output"),
+            pair.replace("10.900Z", "10Z"),
+            pair.replace("10.900Z", "oops"),
+            pair.replace("T00:00:10.900Z", "T00:+0:10.900Z"),
+            pair.replace("\"call_id\":", "\"model\":\"foreign\",\"call_id\":"),
+            pair.replace("T00:00:10.900Z", " 00:00:10.900Z"),
+            format!(
+                r#"{pair}{{"type":"turn_context","payload":{{"turn_id":"foreign","model":"gpt-6.3-astra"}}}}
+"#
+            ),
+            format!(
+                r#"{pair}{{"type":"response_item","payload":{{"type":"web_search_call"}}}}
+"#
+            ),
+            pair.replace("11.400Z", "10.899Z"),
+            pair.replace("11.400Z", "10.900Z"),
+            pair.replace("11.400Z", "13.500Z"),
+            pair.replace("10.900Z", "09.850Z"),
+            pair.replace("\"call_id\":", "\"thread_id\":\"foreign\",\"call_id\":"),
+            pair.replace("\"call_id\":", "\"turn_id\":\"foreign\",\"call_id\":"),
+            pair.replace("\"call_id\":\"a\"", "\"call_id\":[]"),
+            pair.replace("\"call_id\":\"a\"", "\"call_id\":\"invalid id\""),
+            (0..65)
+                .map(|n| {
+                    let id = n.to_string();
+                    tool("function_call", &id, 10900 + 2 * n)
+                        + &tool("function_call_output", &id, 10901 + 2 * n)
+                })
+                .collect(),
+        ] {
+            assert!(
+                timing_for(&format!("{output}{bad}")).clock.is_none(),
+                "{bad}"
+            );
+        }
+    }
+
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(36))]
+        #[test]
+        fn call_overlap_counts_each_millisecond_once(
+            calls in prop::collection::vec((0_u64..1200,1_u64..250), 1..12),
+        ) {
+            let mut rows = vec![];
+            let mut active = [false; 1450];
+            for (id, (start, duration)) in calls.into_iter().enumerate() {
+                let end = start + duration;
+                active[start as usize..end as usize].fill(true);
+                rows.push((start, tool("function_call", &id.to_string(), start+10000)));
+                rows.push((end, tool("function_call_output", &id.to_string(), end+10000)));
+            }
+            rows.sort_unstable();
+            let mut text = rows.into_iter().map(|(_, line)| line).collect::<String>();
+            text.push_str(&message("m1", 10200, 11000, 12));
+            let clock = timing_for(&text).clock.unwrap();
+            prop_assert_eq!(clock.tool_ms, active.iter().filter(|&&v| v).count() as u64);
+            prop_assert_eq!(clock.overlap_ms, active[200..1000].iter().filter(|&&v| v).count() as u64);
+        }
+
         #[test]
         fn the_windows_contain_the_original_instant(start in 0..10_000_000_u64, wait in 0..30_000_u64, tail in 0..300_000_u64) {
             let duration=wait+tail;

@@ -12,7 +12,6 @@ use vapor_core::contracts::SpawnSpec;
 use vapor_proto::{AccountRecord, UsageSnapshot};
 
 pub const PREFIX: &str = "codex:managed:";
-const BRIDGE: &str = include_str!("managed_codex.mjs");
 
 #[derive(Debug, Deserialize)]
 pub struct ManagedCodexSeat {
@@ -72,21 +71,30 @@ fn node() -> io::Result<PathBuf> {
     ))
 }
 
-fn arguments(home: &Path, op: &str) -> Vec<String> {
-    vec![
+fn arguments(home: &Path, op: &str) -> io::Result<Vec<String>> {
+    const LEN: usize = include_bytes!("managed_codex.mjs").len();
+    let bytes = include_bytes!(concat!(env!("OUT_DIR"), "/managed_codex.z"));
+    let script = miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(bytes, LEN)
+        .ok()
+        .filter(|text| text.len() == LEN)
+        .and_then(|text| String::from_utf8(text).ok())
+        .ok_or_else(|| {
+            io::Error::other("Cannot read the managed Codex client. Reinstall Vapor.")
+        })?;
+    Ok(vec![
         "--input-type=module".into(),
         "-e".into(),
-        BRIDGE.into(),
+        script,
         "--".into(),
         op.into(),
         home.to_string_lossy().into_owned(),
-    ]
+    ])
 }
 
 fn read_output(home: &Path, op: &str, key: Option<&str>) -> io::Result<Vec<u8>> {
     let mut command = Command::new(node()?);
     command
-        .args(arguments(home, op))
+        .args(arguments(home, op)?)
         .args(key)
         .current_dir(std::env::temp_dir())
         .env("HOME", home)
@@ -145,7 +153,7 @@ pub(crate) fn models(home: &Path, key: &str, deadline: Instant) -> io::Result<St
     }
     let mut command = Command::new(node()?);
     command
-        .args(arguments(home, "models"))
+        .args(arguments(home, "models")?)
         .arg(key)
         .current_dir(std::env::temp_dir())
         .env_remove("NODE_OPTIONS")
@@ -265,7 +273,7 @@ pub fn spawn_spec(
         .map(PathBuf::from)
         .ok_or("No local home")?;
     let exe = vapor_os::update::running_program().map_err(|e| e.to_string())?;
-    let mut argv = arguments(&home, "launch");
+    let mut argv = arguments(&home, "launch").map_err(|e| e.to_string())?;
     argv.push(key.into());
     argv.push(exe.to_string_lossy().into_owned());
     argv.extend(args);
@@ -288,6 +296,25 @@ pub fn spawn_spec(
 #[cfg(test)]
 mod catalog_tests {
     use super::*;
+
+    #[test]
+    fn pass_the_exact_managed_client_script_to_node() {
+        let home = Path::new("mock home");
+        for op in ["launch", "models", "qualify"] {
+            let args = arguments(home, op).unwrap();
+            assert_eq!(
+                args,
+                [
+                    "--input-type=module",
+                    "-e",
+                    include_str!("managed_codex.mjs"),
+                    "--",
+                    op,
+                    "mock home"
+                ]
+            );
+        }
+    }
 
     #[test]
     fn expired_preview_leaves_the_authority_time_to_close_its_work_profile() {
