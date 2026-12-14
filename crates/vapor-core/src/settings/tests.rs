@@ -480,7 +480,7 @@ fn golden_rows() -> Vec<(&'static str, Value, &'static str, bool, bool, char)> {
         ("route.cwd", Value::Null, "GPM", true, false, 'R'),
         ("route.work_class", Value::Null, "M", true, false, 'R'),
         ("route.class_orders", json!({"taste": ["fable", "opus", "astra", "carbon", "sol", "neon"],
-                                      "complex": ["astra", "fable", "opus", "neon", "sol"],
+                                      "complex": ["astra", "fable", "carbon", "opus", "neon", "sol"],
                                       "routine": ["opus", "neon", "sol"]}), "GPM", true, false, 'K'),
         ("spare_capacity", json!(false), "M", true, false, 'R'),
         ("placement.buckets", json!({}), "GP", false, false, 'K'),

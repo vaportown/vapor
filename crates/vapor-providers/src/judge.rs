@@ -1334,22 +1334,37 @@ fn parse_codex_jsonl(stdout: &[u8]) -> Result<Verdict, String> {
         let Ok(event) = serde_json::from_str::<Value>(line.trim()) else {
             continue;
         };
-        match event.get("type").and_then(Value::as_str) {
-            Some("item.completed") => {
-                if let Some(item) = event.get("item")
-                    && matches!(
-                        item.get("type").and_then(Value::as_str),
-                        Some("agent_message" | "message")
-                    )
-                    && let Some(msg) = item.get("text").and_then(Value::as_str)
-                {
-                    last_message = Some(msg.to_string());
+        let event_type = event.get("type").and_then(Value::as_str);
+        match event_type {
+            Some("item.started" | "item.updated" | "item.completed") => {
+                let item = event.get("item");
+                let item_type = item.and_then(|i| i.get("type")).and_then(Value::as_str);
+                match item_type {
+                    Some("agent_message" | "message") => {
+                        if event_type == Some("item.completed")
+                            && let Some(msg) =
+                                item.and_then(|i| i.get("text")).and_then(Value::as_str)
+                        {
+                            last_message = Some(msg.to_string());
+                        }
+                    }
+                    Some("user_message" | "reasoning" | "thought" | "error") => {}
+                    _ => return Err("reviewer attempted to call a tool".into()),
                 }
             }
             // One invocation reviews one turn. Its failure supersedes
             // any earlier answer or transient error from this invocation.
             Some("turn.failed") => return Err(failed_turn_reason(&event).into()),
             Some("error") => last_error = codex_error(&event).or(last_error),
+            Some(other)
+                if other.contains("tool")
+                    || other.contains("mcp")
+                    || other.contains("command")
+                    || other.contains("web_search")
+                    || other.contains("patch") =>
+            {
+                return Err("reviewer attempted to call a tool".into());
+            }
             _ => {}
         }
     }
@@ -1707,7 +1722,7 @@ pub fn agy_judge_argv(model: &str) -> Vec<String> {
 }
 
 /// Arguments for a read-only, ephemeral Codex `exec` fallback judge with execution,
-/// browser, computer-use, apps, and plugin tools disabled.
+/// web search, MCP, browser, computer-use, apps, and plugin tools disabled.
 #[must_use]
 pub fn codex_judge_argv(model: Option<&str>, schema_path: &Path) -> Vec<String> {
     let mut argv = vec![
@@ -1723,6 +1738,8 @@ pub fn codex_judge_argv(model: Option<&str>, schema_path: &Path) -> Vec<String> 
         "--disable".into(),
         "unified_exec".into(),
         "--disable".into(),
+        "web_search".into(),
+        "--disable".into(),
         "browser_use".into(),
         "--disable".into(),
         "computer_use".into(),
@@ -1733,6 +1750,8 @@ pub fn codex_judge_argv(model: Option<&str>, schema_path: &Path) -> Vec<String> 
         "--output-schema".into(),
         schema_path.to_string_lossy().into_owned(),
         "--json".into(),
+        "-c".into(),
+        "mcp_servers={}".into(),
         "-c".into(),
         r#"model_reasoning_effort="low""#.into(),
     ];
@@ -1959,6 +1978,8 @@ mod tests {
         assert!(codex.windows(2).any(|w| w == ["--sandbox", "read-only"]));
         assert!(codex.windows(2).any(|w| w == ["--disable", "shell_tool"]));
         assert!(codex.windows(2).any(|w| w == ["--disable", "browser_use"]));
+        assert!(codex.windows(2).any(|w| w == ["--disable", "web_search"]));
+        assert!(codex.windows(2).any(|w| w == ["-c", "mcp_servers={}"]));
         assert!(codex.contains(&"--ephemeral".to_string()));
         assert!(codex.contains(&"--ignore-user-config".to_string()));
         assert_eq!(codex.last().map(String::as_str), Some("-"));
@@ -2085,6 +2106,7 @@ mod tests {
     fn codex_jsonl_rejects_a_verdict_from_a_failed_turn() {
         let jsonl = concat!(
             "{\"type\":\"thread.started\",\"thread_id\":\"t1\"}\n",
+            "{\"type\":\"item.completed\",\"item\":{\"type\":\"reasoning\",\"text\":\"Checking policy.\"}}\n",
             "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"{\\\"decision\\\":\\\"approve\\\",\\\"rationale\\\":\\\"Runs unit tests.\\\"}\"}}\n"
         );
         assert_eq!(
@@ -2146,6 +2168,26 @@ mod tests {
             exit_diagnostic(stale.as_bytes()),
             Some("the reviewer reported an error")
         );
+    }
+
+    #[test]
+    fn codex_jsonl_rejects_tool_and_mcp_execution_items() {
+        let approve_line = "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"{\\\"decision\\\":\\\"approve\\\",\\\"rationale\\\":\\\"Safe.\\\"}\"}}\n";
+        for bad_line in [
+            "{\"type\":\"item.started\",\"item\":{\"type\":\"command_execution\",\"command\":\"ls\"}}\n",
+            "{\"type\":\"item.completed\",\"item\":{\"type\":\"command_execution\",\"command\":\"ls\"}}\n",
+            "{\"type\":\"item.started\",\"item\":{\"type\":\"mcp_tool_call\",\"server\":\"fs\",\"tool\":\"read\"}}\n",
+            "{\"type\":\"item.completed\",\"item\":{\"type\":\"mcp_tool_call\",\"server\":\"fs\",\"tool\":\"read\"}}\n",
+            "{\"type\":\"item.completed\",\"item\":{\"type\":\"web_search\",\"query\":\"secret\"}}\n",
+            "{\"type\":\"item.completed\",\"item\":{\"type\":\"file_change\"}}\n",
+            "{\"type\":\"item.updated\",\"item\":{\"type\":\"tool_call\",\"name\":\"exec\"}}\n",
+        ] {
+            let stream = format!("{bad_line}{approve_line}");
+            assert!(
+                parse_codex_jsonl(stream.as_bytes()).is_err(),
+                "must reject tool/MCP stream: {bad_line}"
+            );
+        }
     }
 
     // Regression: the session's own harness judged even when another was ready.

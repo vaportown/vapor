@@ -104,6 +104,24 @@ impl Capture {
     }
 }
 
+pub(crate) async fn grant_to_session(
+    state: DaemonState,
+    id: FileId,
+    session_record: String,
+) -> Result<(), HttpError> {
+    run(state, move |service, _| {
+        service
+            .db
+            .execute(
+                "INSERT OR IGNORE INTO local_file_grant(file_id,session) VALUES(?1,?2)",
+                vapor_os::rusqlite::params![id.as_str(), session_record],
+            )
+            .map_err(service::sql)?;
+        Ok(())
+    })
+    .await
+}
+
 #[test]
 fn dispatch_capture_rejects_invalid_text_before_admission() {
     for invalid in [

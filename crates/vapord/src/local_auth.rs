@@ -5,8 +5,10 @@
 //! only the person's user can read, beside its database. The person's own programs
 //! read the file and send the token on `/v2` requests that change state.
 
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+
+use ring::rand::{SecureRandom, SystemRandom};
 
 /// The token file's name inside the daemon's data folder.
 pub const TOKEN_FILE: &str = "local-token";
@@ -14,7 +16,9 @@ pub const TOKEN_FILE: &str = "local-token";
 /// Makes a new token: 32 random bytes from the system, written as 64 hex digits.
 pub fn generate() -> io::Result<String> {
     let mut bytes = [0u8; 32];
-    std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    SystemRandom::new()
+        .fill(&mut bytes)
+        .map_err(|_| io::Error::other("system random source unavailable"))?;
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
@@ -96,6 +100,11 @@ mod tests {
         let first = issue(&dir).unwrap();
         let second = issue(&dir).unwrap();
         assert_eq!(first.len(), 64);
+        assert!(
+            first
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        );
         assert_ne!(first, second);
         let path = dir.join(TOKEN_FILE);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), second);
