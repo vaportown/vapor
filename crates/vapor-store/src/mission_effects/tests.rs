@@ -381,6 +381,77 @@ fn keyed_fixture(store: &VaporStore, request_id: &str) -> MissionEffect {
         .unwrap()
 }
 
+// spec[verify mission.fuel.parts] spec[verify mission.fuel.daily-weekly]
+#[test]
+fn a_session_start_leaves_the_summary_allowance_to_the_summary() {
+    // A grant can be fully reserved for a pending call, or large enough to
+    // fund the whole session. Neither affects the session's own allowance.
+    for (grant, pending) in [(500_000_i64, 500_000_i64), (10_000_000, 0)] {
+        let store = VaporStore::open_in_memory("fixture").unwrap();
+        store.enable_mission_shadow("fixture").unwrap();
+        store.enable_mission_effects().unwrap();
+        let effect = keyed_fixture(&store, "session");
+        let task = crate::tests::sample_task(effect.target.as_deref().unwrap(), "synthetic", 2);
+        store.inner.lock().unwrap().conn.execute(
+            "INSERT INTO mission_budgets(owner,budget_id,limit_microfuel,reserved,window_start)
+             VALUES(?1,'turn.summarize',?2,?3,0), (?1,'daily',7000000,0,0), (?1,'weekly',14000000,0,0)",
+            &[effect.mission.as_str().into(), grant.into(), pending.into()],
+        ).unwrap();
+        assert!(
+            store
+                .record_mission_launch(&effect, &task, &LaunchPolicy::default(), 3)
+                .unwrap()
+        );
+        let inner = store.inner.lock().unwrap();
+        let rows = inner
+            .conn
+            .query(
+                "SELECT b.budget_id,b.reserved,count(e.seq) FROM mission_budgets b
+                 LEFT JOIN mission_budget_entries e ON b.owner=e.owner AND b.budget_id=e.budget_id
+                 GROUP BY b.budget_id ORDER BY b.budget_id",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(
+            rows.iter()
+                .map(|r| (r.get_string(0), r.get_i64(1), r.get_i64(2)))
+                .collect::<Vec<_>>(),
+            [
+                ("daily".to_owned(), 7_000_000, 1),
+                ("turn.summarize".to_owned(), pending, 0),
+                ("weekly".to_owned(), 7_000_000, 1)
+            ]
+        );
+    }
+}
+
+#[test]
+fn a_zero_start_floor_does_not_make_spent_fuel_available() {
+    let store = VaporStore::open_in_memory("fixture").unwrap();
+    store.enable_mission_shadow("fixture").unwrap();
+    store.enable_mission_effects().unwrap();
+    let effect = keyed_fixture(&store, "empty");
+    let task = crate::tests::sample_task(effect.target.as_deref().unwrap(), "synthetic", 2);
+    store.inner.lock().unwrap().conn.execute(
+        "INSERT INTO mission_budgets(owner,budget_id,limit_microfuel,spent,window_start,start_floor)
+         VALUES(?1,'daily',100,100,0,0)",
+        &[effect.mission.as_str().into()],
+    ).unwrap();
+    assert!(
+        !store
+            .record_mission_launch(&effect, &task, &LaunchPolicy::default(), 3)
+            .unwrap()
+    );
+    assert_eq!(
+        store
+            .mission_request("root", CommandWriter::Person, "empty")
+            .unwrap()
+            .body["effect"]["reason"],
+        "fuel"
+    );
+    assert!(store.get_task(&task.id).unwrap().is_none());
+}
+
 #[test]
 fn a_keyed_launch_commits_its_reservation_stay_and_record_exactly_once() {
     let store = VaporStore::open_in_memory("fixture").unwrap();
