@@ -139,8 +139,11 @@ impl VaporStore {
                 effect.fail(conn, "settings", at)?;
                 return Ok(false);
             }
+            // spec[impl mission.fuel.parts]
+            // Only the summary call may reserve its grant or settle it against a receipt.
             let budgets = conn.query_cached(
-                "SELECT budget_id,limit_microfuel,spent,reserved,debt,start_floor FROM mission_budgets WHERE owner=?1",
+                "SELECT budget_id,limit_microfuel,spent,reserved,debt,start_floor
+                 FROM mission_budgets WHERE owner=?1 AND budget_id!='turn.summarize'",
                 &[effect.mission.as_str().into()],
             )?;
             let available = budgets
@@ -160,7 +163,7 @@ impl VaporStore {
                 .map(|budget| budget.get_i64(5))
                 .max()
                 .unwrap_or(0);
-            if available.is_some_and(|amount| amount < floor) {
+            if available.is_some_and(|amount| amount <= 0 || amount < floor) {
                 effect.fail(conn, "fuel", at)?;
                 return Ok(false);
             }
