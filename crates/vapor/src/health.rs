@@ -12,7 +12,7 @@ use std::fmt::Write;
 use vapor_os::host_health::HostHealth;
 use vapor_store::local_health::{
     Comparison, Development, Distribution, Fraction, Metric, Report, ReviewCause, Scope, Signal,
-    WithdrawalStage,
+    WithdrawalEvent, WithdrawalStage,
 };
 
 const USAGE: &str = "usage: vapor health [--json] [--session ID] [--mission ID] [--harness ID] [--model ID] [--client VERSION] | development on|off";
@@ -371,6 +371,22 @@ impl Snapshot {
             };
             let _ = writeln!(text, "  Withdrawn {when}  {count}");
         }
+        if !approvals.withdrawn_on.is_empty() {
+            let _ = writeln!(text, "What Vapor saw at withdrawal");
+            for (event, count) in &approvals.withdrawn_on {
+                let observed = match event {
+                    WithdrawalEvent::ClientMovedOn => "Client moved on",
+                    WithdrawalEvent::DifferentRequest => "Another request appeared",
+                    WithdrawalEvent::MenuDisappeared => "Menu disappeared",
+                    WithdrawalEvent::OtherDialog => "Another dialog appeared",
+                    WithdrawalEvent::ClientExited => "Client exited",
+                    WithdrawalEvent::ClientSwitched => "Session switched clients",
+                    WithdrawalEvent::Interrupted => "Session ended without a complete screen",
+                    WithdrawalEvent::Unmeasured => "No closing event recorded",
+                };
+                let _ = writeln!(text, "  {observed}  {count}");
+            }
+        }
         if approvals.answer_expired > 0 {
             let _ = writeln!(
                 text,
@@ -525,6 +541,11 @@ mod tests {
             (WithdrawalStage::AfterWrite, 2),
             (WithdrawalStage::Unmeasured, 1),
         ]);
+        current.approvals.withdrawn_on.extend([
+            (WithdrawalEvent::MenuDisappeared, 1),
+            (WithdrawalEvent::ClientExited, 1),
+            (WithdrawalEvent::Unmeasured, 1),
+        ]);
         let report = Snapshot {
             version: 1,
             host: None,
@@ -543,6 +564,10 @@ mod tests {
         assert!(text.contains("3 withdrawn"));
         assert!(text.contains("Withdrawn after Enter without confirmation  2"));
         assert!(text.contains("Withdrawn with no stage recorded  1"));
+        assert!(text.contains("Menu disappeared  1"));
+        assert!(text.contains("Client exited  1"));
+        assert!(text.contains("No closing event recorded  1"));
+        assert!(!text.contains("Session switched clients"));
         assert!(!text.contains("Withdrawn during review"));
     }
 

@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use vapor_proto::{ApprovalState, LiveActivity, PoolEvent, SessionActivity};
 use vapor_store::local_health::{
     Observer, ReviewCause, ReviewMode, ReviewOutcome, ReviewTiming, Sample, Scope, SwitchOutcome,
+    WithdrawalEvent,
 };
 
 fn ms(duration: Duration) -> u64 {
@@ -97,6 +98,11 @@ impl Health {
                     self.intervention(id, cause, approver.answer_expired(id));
                 }
             }
+            ApprovalState::Withdrawn => self.with(|state| {
+                if let Some(review) = state.review_for(id) {
+                    review.withdrawn_on = approver.withdrawal_event(id);
+                }
+            }),
             _ => {}
         }
     }
@@ -257,6 +263,7 @@ struct Review {
     written: Option<Instant>,
     answer_expired: bool,
     cause: Option<ReviewCause>,
+    withdrawn_on: Option<WithdrawalEvent>,
     started: Option<Instant>,
     escalated: Option<Instant>,
 }
@@ -293,6 +300,11 @@ impl Review {
                 (state == ApprovalState::Withdrawn).then_some(now),
             ),
             answer_expired: self.answer_expired,
+            withdrawn_on: if state == ApprovalState::Withdrawn {
+                self.withdrawn_on
+            } else {
+                None
+            },
         };
         (timing != ReviewTiming::default()).then_some(timing)
     }

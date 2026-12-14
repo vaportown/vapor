@@ -73,6 +73,22 @@ pub enum ReviewCause {
     PersonTookOver,
 }
 
+/// What the wrapper saw when a request closed without a confirmed answer.
+/// This is separate from the stage it reached and any earlier handoff.
+// spec[impl health.review.outcomes]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+pub enum WithdrawalEvent {
+    ClientMovedOn,
+    DifferentRequest,
+    MenuDisappeared,
+    OtherDialog,
+    ClientExited,
+    ClientSwitched,
+    Interrupted,
+    Unmeasured,
+}
+
 /// Keep only measured intervals. A stage that never ran has no duration.
 // spec[impl health.sample.evidence]
 #[derive(Default, Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -87,6 +103,9 @@ pub struct ReviewTiming {
     pub acceptance_ms: Option<u64>,
     pub withdrawn_ms: Option<u64>,
     pub answer_expired: bool,
+    // Older clients read the timing JSON with deny_unknown_fields.
+    #[serde(skip)]
+    pub withdrawn_on: Option<WithdrawalEvent>,
 }
 
 impl ReviewOutcome {

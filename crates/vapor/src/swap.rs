@@ -2076,6 +2076,7 @@ fn compute_inbox_readiness(
 /// the last screen was never read. The normal end settles it first, from the last screen.
 struct ApproverAtExit {
     approver: Approver,
+    health: health::Health,
     on_event: Option<EventCallback>,
     activation: JudgeActivation,
     standby: vapor_providers::judge::JudgeStandby,
@@ -2095,12 +2096,54 @@ impl std::ops::DerefMut for ApproverAtExit {
     }
 }
 
+impl ApproverAtExit {
+    // The last event can arrive on any exit path, before a switch, or
+    // alongside the next request. Attach its observation before the callback.
+    fn emit(&self, record: vapor_proto::ApprovalRecord) {
+        if let Some(cb) = &self.on_event {
+            self.health.approval_context(&record, &self.approver);
+            cb(PoolEvent::ApprovalUpdated(record));
+        }
+    }
+
+    /// Reports a change to an approval request: the event for the daemon, and for a client
+    /// that does not report its own status, the status line the terminal shows.
+    fn report_approval<W: Write>(
+        &self,
+        record: vapor_proto::ApprovalRecord,
+        active: &LivePty,
+        host_out: &mut W,
+        last_osc_status: &mut Option<ProgramStatus>,
+    ) -> Result<(), String> {
+        // The daemon is told first: a host terminal that is gone must not keep the record
+        // from it.
+        self.emit(record.clone());
+        if !active.native_status {
+            let summary: String = record.summary.chars().take(120).collect();
+            match record.state {
+                ApprovalState::Approved => emit_osc_force(
+                    host_out,
+                    ProgramStatus::Working,
+                    &format!("Vapor approved: {summary}"),
+                    last_osc_status,
+                )?,
+                ApprovalState::Escalated => emit_osc_force(
+                    host_out,
+                    ProgramStatus::Blocked,
+                    &format!("Needs you: approve {summary}"),
+                    last_osc_status,
+                )?,
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+}
+
 impl Drop for ApproverAtExit {
     fn drop(&mut self) {
-        if let Some(record) = self.approver.client_exited(now_secs(), LastScreen::Unread)
-            && let Some(cb) = &self.on_event
-        {
-            cb(PoolEvent::ApprovalUpdated(record));
+        if let Some(record) = self.approver.client_exited(now_secs(), LastScreen::Unread) {
+            self.emit(record);
         }
     }
 }
@@ -2621,6 +2664,16 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         self
     }
 
+    fn guard_approver(&self, approver: Approver) -> ApproverAtExit {
+        ApproverAtExit {
+            approver,
+            health: self.health.clone(),
+            on_event: self.on_event.clone(),
+            activation: JudgeActivation::default(),
+            standby: vapor_providers::judge::JudgeStandby::default(),
+        }
+    }
+
     fn emit_event(&self, event: PoolEvent) {
         if let Some(cb) = &self.on_event {
             cb(event);
@@ -2866,8 +2919,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             && self.judge.is_none()
             && self.spawn_customizer.is_none();
         // Dropped when the session is over, however this function is left.
-        let mut approver = ApproverAtExit {
-            approver: Approver::new(
+        let mut approver = self.guard_approver(
+            Approver::new(
                 self.config.approvals.mode,
                 self.config.session_id.clone(),
                 self.config.pace,
@@ -2875,10 +2928,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             .with_judge_deadline(judge_deadline)
             .with_fast_allow(self.config.approvals.fast_allow && self.judge.is_none())
             .with_oversight(oversight),
-            on_event: self.on_event.clone(),
-            activation: JudgeActivation::default(),
-            standby: vapor_providers::judge::JudgeStandby::default(),
-        };
+        );
         approver.apply_session_policy(last_policy.enabled, false, now_secs());
         let (judged_tx, judged_rx) = mpsc::channel::<(SessionPolicy, String, JudgeResult)>();
         let mut facts = SessionFacts {
@@ -2999,7 +3049,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         && active.screen.drawn_since_resize()
                         && let Some(record) = approver.displaced(now_secs())
                     {
-                        self.emit_event(PoolEvent::ApprovalUpdated(record));
+                        approver.emit(record);
                     }
                     router.set_at_limit(
                         limit_reason.is_some()
@@ -3307,8 +3357,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         consumed_transcript_failures.insert(fid);
                     }
                     // A verdict for the old PTY cannot answer a prompt in its replacement.
-                    if let Some(record) = approver.client_exited(now_secs(), LastScreen::Unread) {
-                        self.emit_event(PoolEvent::ApprovalUpdated(record));
+                    if let Some(record) = approver.client_switched(now_secs()) {
+                        approver.emit(record);
                     }
                     oversight = session_oversight(active.provider);
                     approver.set_oversight(oversight);
@@ -3399,9 +3449,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     approver.apply_session_policy(policy.enabled, interrupted, now_secs())
                 {
                     refresh_work |= record.state.is_final();
-                    self.report_approval(
+                    approver.report_approval(
                         record,
-                        &approver,
                         &active,
                         &mut host_out,
                         &mut last_osc_status,
@@ -3529,9 +3578,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 }
                 if let Some(record) = decision {
                     refresh_work |= record.state.is_final();
-                    self.report_approval(
+                    approver.report_approval(
                         record,
-                        &approver,
                         &active,
                         &mut host_out,
                         &mut last_osc_status,
@@ -3667,9 +3715,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 }
                 for record in step.records {
                     refresh_work |= record.state.is_final();
-                    self.report_approval(
+                    approver.report_approval(
                         record,
-                        &approver,
                         &active,
                         &mut host_out,
                         &mut last_osc_status,
@@ -4033,13 +4080,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         );
         if let Some(record) = approver.client_exited(now_secs(), last_screen) {
             // The daemon hears of it even if the host terminal is gone.
-            let _ = self.report_approval(
-                record,
-                &approver,
-                &active,
-                &mut host_out,
-                &mut last_osc_status,
-            );
+            let _ = approver.report_approval(record, &active, &mut host_out, &mut last_osc_status);
         }
         // A title the client set shortly before it exited is its last name.
         if let Some(title) = titles.take_last().filter(|_| !self.config.private_mailbox) {
@@ -4856,41 +4897,6 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             copied_at_secs: unix_secs(left.copied_at),
             outcome: left.outcome,
         }));
-    }
-
-    /// Reports a change to an approval request: the event for the daemon, and for a client
-    /// that does not report its own status, the status line the terminal shows.
-    fn report_approval<W: Write>(
-        &self,
-        record: vapor_proto::ApprovalRecord,
-        approver: &Approver,
-        active: &LivePty,
-        host_out: &mut W,
-        last_osc_status: &mut Option<ProgramStatus>,
-    ) -> Result<(), String> {
-        self.health.approval_context(&record, approver);
-        // The daemon is told first: a host terminal that is gone must not keep the record
-        // from it.
-        self.emit_event(PoolEvent::ApprovalUpdated(record.clone()));
-        if !active.native_status {
-            let summary: String = record.summary.chars().take(120).collect();
-            match record.state {
-                ApprovalState::Approved => emit_osc_force(
-                    host_out,
-                    ProgramStatus::Working,
-                    &format!("Vapor approved: {summary}"),
-                    last_osc_status,
-                )?,
-                ApprovalState::Escalated => emit_osc_force(
-                    host_out,
-                    ProgramStatus::Blocked,
-                    &format!("Needs you: approve {summary}"),
-                    last_osc_status,
-                )?,
-                _ => {}
-            }
-        }
-        Ok(())
     }
 
     fn find_account(&self, id: &AccountId) -> Result<AccountRecord, String> {
@@ -8342,14 +8348,15 @@ mod tests {
         store.configure(true).unwrap();
         let (mut pty, _reader, written, _) = idle_handoff_client();
         let start = Instant::now() - Duration::from_secs(10);
-        let mut approver = approved_sample(&mut pty, start, Pace::default());
+        let approver = approved_sample(&mut pty, start, Pace::default());
         let config = RunnerConfig::new(ProviderKind::Claude, dir.path().to_string_lossy().as_ref());
         let mut runner = PtySessionRunner::new(config, LocalPoolStore::in_memory());
         runner.health = health::Health::fixture(&store);
         let runner = runner.with_event_callback(|_| {});
-        let report = |record, current: &Approver| {
-            runner
-                .report_approval(record, current, &pty, &mut io::sink(), &mut None)
+        let mut approver = runner.guard_approver(approver);
+        let report = |record, current: &ApproverAtExit| {
+            current
+                .report_approval(record, &pty, &mut io::sink(), &mut None)
                 .unwrap();
         };
         report(approver.current_record().unwrap().clone(), &approver);
@@ -8358,8 +8365,9 @@ mod tests {
         assert!(written.text().is_empty());
         let mut expired = sample_step(&mut approver, &pty, Instant::now());
         report(expired.records.pop().unwrap(), &approver);
-        let done = approver.client_exited(1_002, LastScreen::Unread).unwrap();
-        report(done, &approver);
+        // Leave the loop before a final screen can be read. The guard
+        // must publish the withdrawal with the earlier handoff intact.
+        drop(approver);
         drop(runner);
         let a = store
             .report(vapor_store::local_health::Scope::default())
@@ -8368,6 +8376,12 @@ mod tests {
             .approvals;
         assert_eq!((a.withdrawn, a.failed, a.answer_expired), (1, 1, 1));
         assert_eq!((a.request_to_write_ms.count, a.acceptance_ms.count), (0, 0));
+        let data = serde_json::to_value(a).unwrap();
+        assert_eq!(
+            data["withdrawn_at"],
+            serde_json::json!({"after_handoff": 1})
+        );
+        assert_eq!(data["withdrawn_on"], serde_json::json!({"interrupted": 1}));
     }
 
     fn terminal_step(
