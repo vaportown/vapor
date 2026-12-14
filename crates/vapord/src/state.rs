@@ -6973,14 +6973,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn state_load_and_usage_probes_sync_meter_readiness_without_clobbering_holds() {
+    async fn state_load_syncs_meter_readiness_without_clobbering_holds() {
         use vapor_proto::{BasisPoints, QuotaWindow, UsageSnapshot};
 
-        let dir = unique_test_dir("meter-readiness-sync");
+        let dir = unique_test_dir("meter-readiness-load");
         let state_path = dir.join("pool.json");
-        let home = dir.join("home");
-        let agy_profile = home.join(".gemini/antigravity-cli");
-        std::fs::create_dir_all(&agy_profile).unwrap();
         let now = DaemonState::now_secs();
 
         let full_usage = UsageSnapshot {
@@ -7025,28 +7022,10 @@ mod tests {
             active_frontier_sessions: 0,
             supports_images: true,
         };
-        let agy_ready = AccountRecord {
-            facets: Default::default(),
-            id: AccountId("antigravity:local".into()),
-            label: "AGY Local".into(),
-            provider: ProviderKind::Antigravity,
-            host_id: Some(HostId("local".into())),
-            pinned_host: None,
-            config_dir: Some(agy_profile.to_string_lossy().into_owned()),
-            readiness: AccountReadiness::Ready,
-            usage: None,
-            active_sessions: 0,
-            active_frontier_sessions: 0,
-            supports_images: false,
-        };
 
         let seeded = PoolSnapshot {
             generated_at_secs: now,
-            accounts: vec![
-                codex_ready_but_full,
-                claude_held_and_full.clone(),
-                agy_ready,
-            ],
+            accounts: vec![codex_ready_but_full, claude_held_and_full.clone()],
             leases: vec![],
             metadata: Default::default(),
         };
@@ -7054,13 +7033,11 @@ mod tests {
 
         let state = DaemonState::load_for_host(
             RoutingPolicy::default(),
-            Some(state_path.clone()),
+            Some(state_path),
             None,
             HostId("local".into()),
         )
-        .unwrap()
-        .with_home_dir(home.clone())
-        .with_plugins(PluginRegistry::from_manifests(Vec::new()));
+        .unwrap();
 
         let loaded = state.snapshot().await;
         let codex = loaded
@@ -7081,6 +7058,52 @@ mod tests {
             .find(|a| a.id.0 == "claude:held")
             .unwrap();
         assert_eq!(held.readiness, claude_held_and_full.readiness);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    #[ignore = "after the timed run: starts a mock agy script (scripts/long-tests.sh)"]
+    async fn usage_probes_sync_meter_readiness_across_exhaustion_and_recovery() {
+        let dir = unique_test_dir("meter-readiness-probe");
+        let state_path = dir.join("pool.json");
+        let home = dir.join("home");
+        let agy_profile = home.join(".gemini/antigravity-cli");
+        std::fs::create_dir_all(&agy_profile).unwrap();
+        let now = DaemonState::now_secs();
+
+        let agy_ready = AccountRecord {
+            facets: Default::default(),
+            id: AccountId("antigravity:local".into()),
+            label: "AGY Local".into(),
+            provider: ProviderKind::Antigravity,
+            host_id: Some(HostId("local".into())),
+            pinned_host: None,
+            config_dir: Some(agy_profile.to_string_lossy().into_owned()),
+            readiness: AccountReadiness::Ready,
+            usage: None,
+            active_sessions: 0,
+            active_frontier_sessions: 0,
+            supports_images: false,
+        };
+
+        let seeded = PoolSnapshot {
+            generated_at_secs: now,
+            accounts: vec![agy_ready],
+            leases: vec![],
+            metadata: Default::default(),
+        };
+        std::fs::write(&state_path, serde_json::to_vec(&seeded).unwrap()).unwrap();
+
+        let state = DaemonState::load_for_host(
+            RoutingPolicy::default(),
+            Some(state_path),
+            None,
+            HostId("local".into()),
+        )
+        .unwrap()
+        .with_home_dir(home.clone())
+        .with_plugins(PluginRegistry::from_manifests(Vec::new()));
 
         // Probe reporting 100% transitions `antigravity:local` Ready -> Limited, and a
         // subsequent probe reporting 20% restores Ready.
