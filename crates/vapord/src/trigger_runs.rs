@@ -2401,14 +2401,10 @@ mod tests {
         panic!("the failures at {at:?} never happened");
     }
 
-    /// A trigger in a file-backed store whose first firing's command runs while a
-    /// second firing waits for it; troubled firings wait `retry`.
-    async fn one_running_one_waiting(
-        label: &str,
+    async fn prepare_running_and_waiting(
+        state: DaemonState,
         retry: Duration,
-    ) -> (DaemonState, Started, oneshot::Sender<Ran>, PathBuf) {
-        let dir = temp_dir(label);
-        let state = file_state(&dir);
+    ) -> (DaemonState, Started, oneshot::Sender<Ran>) {
         let mut started = held(&state);
         *state.triggers().runs.retry.lock().unwrap() = Some(retry);
         *state.triggers().runs.floor.lock().unwrap() = Some(retry.min(Duration::from_millis(1)));
@@ -2425,6 +2421,27 @@ mod tests {
             states(&state, "r"),
             vec![("running".into(), 1), ("starting".into(), 1)]
         );
+        (state, started, first)
+    }
+
+    /// A trigger in an in-memory store whose first firing's command runs while a
+    /// second firing waits for it; troubled firings wait `retry`.
+    async fn one_running_one_waiting_in_memory(
+        retry: Duration,
+    ) -> (DaemonState, Started, oneshot::Sender<Ran>) {
+        let state = DaemonState::new(RoutingPolicy::default(), None, None);
+        prepare_running_and_waiting(state, retry).await
+    }
+
+    /// A trigger in a file-backed store whose first firing's command runs while a
+    /// second firing waits for it; troubled firings wait `retry`.
+    async fn one_running_one_waiting(
+        label: &str,
+        retry: Duration,
+    ) -> (DaemonState, Started, oneshot::Sender<Ran>, PathBuf) {
+        let dir = temp_dir(label);
+        let state = file_state(&dir);
+        let (state, started, first) = prepare_running_and_waiting(state, retry).await;
         (state, started, first, dir)
     }
 
@@ -2435,8 +2452,8 @@ mod tests {
     #[tokio::test]
     async fn a_failed_admission_is_tried_again_and_the_waiting_firing_runs_once() {
         for at in [FailAt::Scan, FailAt::Start] {
-            let (state, mut started, first, dir) =
-                one_running_one_waiting(&format!("admit-{at:?}"), Duration::from_millis(5)).await;
+            let (state, mut started, first) =
+                one_running_one_waiting_in_memory(Duration::from_millis(5)).await;
             fail(&state, at, 1);
             first.send(exited(0, "")).unwrap();
             let (job, second) = next_start(&mut started)
@@ -2452,7 +2469,6 @@ mod tests {
                 vec![("done".into(), 1), ("done".into(), 1)],
                 "{at:?}"
             );
-            let _ = std::fs::remove_dir_all(dir);
         }
     }
 
@@ -2461,8 +2477,8 @@ mod tests {
     // answers.
     #[tokio::test]
     async fn an_admission_that_keeps_failing_keeps_trying_and_runs_the_firing_once() {
-        let (state, mut started, first, dir) =
-            one_running_one_waiting("admit-repeated", Duration::from_micros(100)).await;
+        let (state, mut started, first) =
+            one_running_one_waiting_in_memory(Duration::from_micros(100)).await;
         fail(&state, FailAt::Scan, MAX_ATTEMPTS + 2);
         first.send(exited(0, "")).unwrap();
         let (_, second) = next_start(&mut started)
@@ -2480,7 +2496,6 @@ mod tests {
             states(&state, "r"),
             vec![("done".into(), 1), ("done".into(), 1)]
         );
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     // A claim whose write landed but whose result was lost: the firing counts as
@@ -2488,8 +2503,8 @@ mod tests {
     // wait is over it is put back and run once.
     #[tokio::test]
     async fn a_claim_written_but_reported_failed_runs_its_firing_once() {
-        let (state, mut started, first, dir) =
-            one_running_one_waiting("claim-written", Duration::from_secs(30)).await;
+        let (state, mut started, first) =
+            one_running_one_waiting_in_memory(Duration::from_secs(30)).await;
         fail(&state, FailAt::ClaimWritten, 1);
         first.send(exited(0, "")).unwrap();
         failed(&state, FailAt::ClaimWritten).await;
@@ -2527,7 +2542,6 @@ mod tests {
             vec![("done".into(), 1), ("done".into(), 1)]
         );
         assert!(state.triggers().runs.live().troubled.is_empty());
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     // A firing recorded while a failed admission waits to be tried again folds into
@@ -2535,8 +2549,8 @@ mod tests {
     // nothing more. The retry's wait is long, and the admission it runs is run here.
     #[tokio::test]
     async fn a_firing_recorded_during_the_wait_runs_once_with_the_waiting_one() {
-        let (state, mut started, first, dir) =
-            one_running_one_waiting("admit-during-wait", Duration::from_secs(30)).await;
+        let (state, mut started, first) =
+            one_running_one_waiting_in_memory(Duration::from_secs(30)).await;
         fail(&state, FailAt::Scan, 1);
         first.send(exited(0, "")).unwrap();
         failed(&state, FailAt::Scan).await;
@@ -2570,7 +2584,6 @@ mod tests {
             states(&state, "r"),
             vec![("done".into(), 1), ("done".into(), 2)]
         );
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     // The daemon stops after an admission failed and before its retry: the next
@@ -2676,11 +2689,8 @@ mod tests {
     #[tokio::test]
     async fn a_claim_that_keeps_meeting_a_passing_store_error_waits_then_runs_once() {
         for fault in [StoreFault::Busy] {
-            let (state, mut started, first, dir) = one_running_one_waiting(
-                &format!("claim-waits-{fault:?}"),
-                Duration::from_micros(10),
-            )
-            .await;
+            let (state, mut started, first) =
+                one_running_one_waiting_in_memory(Duration::from_micros(10)).await;
             fail_with(&state, FailAt::Claim, MAX_ATTEMPTS + 2, fault);
             first.send(exited(0, "")).unwrap();
             let (job, second) = next_start(&mut started)
@@ -2707,7 +2717,6 @@ mod tests {
                 "{fault:?}"
             );
             assert!(state.triggers().runs.live().troubled.is_empty());
-            let _ = std::fs::remove_dir_all(dir);
         }
     }
 

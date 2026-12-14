@@ -245,3 +245,37 @@ pub fn inbox_line_with_limit(text: &str, max_chars: usize) -> String {
     }
     out
 }
+
+/// Sanitizes `text` into one inbox line without truncating. Returns `Ok(line)` when the
+/// sanitized line fits within `max_chars` characters, or `Err(actual_chars)` with the
+/// full sanitized character count when it exceeds `max_chars`.
+pub fn inbox_line_exact(text: &str, max_chars: usize) -> Result<String, usize> {
+    let mut out = String::new();
+    let mut count = 0;
+    let mut gap = false;
+    for ch in text.chars() {
+        if ch.is_whitespace() || ch.is_control() {
+            gap = true;
+            continue;
+        }
+        if ch == '@' || is_format_char(ch) {
+            continue;
+        }
+        if gap && count > 0 {
+            if count < max_chars {
+                out.push(' ');
+            }
+            count += 1;
+        }
+        gap = false;
+        if count < max_chars {
+            out.push(ch);
+        }
+        count += 1;
+    }
+    if count <= max_chars {
+        Ok(out)
+    } else {
+        Err(count)
+    }
+}

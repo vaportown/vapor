@@ -2103,6 +2103,7 @@ struct InboxLink {
 fn compute_inbox_readiness(
     seen: Observed,
     view_at_empty_prompt: bool,
+    view_at_empty_working_composer: bool,
     frame_complete: bool,
     no_dialogs_or_block: bool,
     tracker_idle: bool,
@@ -2111,9 +2112,10 @@ fn compute_inbox_readiness(
     has_readiness_channel: bool,
 ) -> (Observed, SessionDeliveryState, bool) {
     let inbox_seen = Observed {
-        at_empty_prompt: view_at_empty_prompt
+        at_empty_prompt: (view_at_empty_prompt || view_at_empty_working_composer)
             && frame_complete
             && (tracker_idle || tracker_working),
+        working: seen.working || view_at_empty_working_composer,
         clear_to_submit: no_dialogs_or_block && (tracker_idle || tracker_working),
         ..seen
     };
@@ -3912,7 +3914,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             }
             // Both automatic paths need the complete sentence in the focused
             // editor. A different draft, a dialog or a clipped echo cannot submit.
-            let mut draft_shown = |text: &str| {
+            let draft_shown = |text: &str| {
                 view.approval.is_none()
                     && vapor_vt::prompt_echo(to_vt_provider(active.provider), &active.screen, text)
                         == Some(vapor_vt::PromptEcho::Complete)
@@ -4038,6 +4040,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 let (mut inbox_seen, _, _) = compute_inbox_readiness(
                     seen,
                     view.at_empty_prompt,
+                    view.at_empty_working_composer,
                     active.screen.frame_complete() && rotation.phase() == RotationPhase::Running,
                     no_dialogs_or_block,
                     tracker.is_idle(),
@@ -4057,15 +4060,22 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 };
                 inbox.verify_selection_recipient(child, active.provider, &active.account.id.0);
                 if inbox.confirming_reply() {
-                    inbox_seen.at_empty_prompt = active.output_current()
-                        && (inbox_seen.at_empty_prompt
-                            || (inbox_seen.working
-                                && vapor_vt::working_composer_cleared(
-                                    to_vt_provider(active.provider),
-                                    &active.screen,
-                                )));
+                    inbox_seen.at_empty_prompt &= active.output_current();
                 }
-                match inbox.tick(inbox_seen, &active.modes, &mut draft_shown) {
+                let allow_working_draft = inbox.typing_allows_working();
+                let mut inbox_draft_shown = |text: &str| {
+                    let echo = if allow_working_draft {
+                        vapor_vt::prompt_echo_while_working(
+                            to_vt_provider(active.provider),
+                            &active.screen,
+                            text,
+                        )
+                    } else {
+                        vapor_vt::prompt_echo(to_vt_provider(active.provider), &active.screen, text)
+                    };
+                    view.approval.is_none() && matches!(echo, Some(vapor_vt::PromptEcho::Complete))
+                };
+                match inbox.tick(inbox_seen, &active.modes, &mut inbox_draft_shown) {
                     InboxAction::Type(bytes) => {
                         match active.send_turn(&bytes, &router, input_at_detection) {
                             Ok(true) => {}
@@ -4079,6 +4089,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 let (_, delivery_state, poll_ready) = compute_inbox_readiness(
                     seen,
                     view.at_empty_prompt,
+                    view.at_empty_working_composer,
                     active.screen.frame_complete() && rotation.phase() == RotationPhase::Running,
                     no_dialogs_or_block,
                     tracker.is_idle(),
@@ -5473,6 +5484,8 @@ struct ScreenView {
     /// Claude Code's question about a conversation another account started.
     account_copy: Option<AccountCopyQuestion>,
     at_empty_prompt: bool,
+    /// Active turn in progress with an empty focused composer (for `/btw` / urgent delivery).
+    at_empty_working_composer: bool,
 }
 
 impl Default for ScreenView {
@@ -5483,6 +5496,7 @@ impl Default for ScreenView {
             approval: None,
             account_copy: None,
             at_empty_prompt: false,
+            at_empty_working_composer: false,
         }
     }
 }
@@ -5506,6 +5520,7 @@ impl ScreenView {
                 approval: None,
                 account_copy: None,
                 at_empty_prompt: false,
+                at_empty_working_composer: false,
             }
         };
         if !pty.screen.frame_complete() || !pty.screen.drawn_since_resize() {
@@ -5513,8 +5528,8 @@ impl ScreenView {
         }
         let lines = pty.screen.visible_lines();
         let cols = pty.screen.cols();
-        let classification =
-            classify_lines(provider, &lines, Some(cols), Some(pty.screen.cursor()));
+        let cursor = Some(pty.screen.cursor());
+        let classification = classify_lines(provider, &lines, Some(cols), cursor);
         if is_limit_state(classification).is_some() && !pty.limit_frame_current() {
             return unknown();
         }
@@ -5526,6 +5541,12 @@ impl ScreenView {
                 .then(|| read_account_copy_question_lines(&lines, cols))
                 .flatten(),
             at_empty_prompt: is_admitted_state(classification),
+            at_empty_working_composer: vapor_vt::has_empty_working_composer_lines(
+                provider,
+                &lines,
+                Some(cols),
+                cursor,
+            ),
         }
     }
 }
@@ -11693,7 +11714,7 @@ esac
                 last_typed_ms: None,
                 clear_to_submit: false,
             };
-            compute_inbox_readiness(base_seen, true, true, true, false, true, false, true)
+            compute_inbox_readiness(base_seen, false, true, true, true, false, true, false, true)
         };
 
         let (seen0, state0, poll0) = make_working(Duration::ZERO);
@@ -11720,10 +11741,158 @@ esac
             last_typed_ms: None,
             clear_to_submit: false,
         };
-        let (_, blocked_state, blocked_poll) =
-            compute_inbox_readiness(base_blocked, true, true, false, false, true, false, true);
+        let (_, blocked_state, blocked_poll) = compute_inbox_readiness(
+            base_blocked,
+            false,
+            true,
+            true,
+            false,
+            false,
+            true,
+            false,
+            true,
+        );
         assert_eq!(blocked_state, SessionDeliveryState::HumanActive);
         assert!(!blocked_poll);
+    }
+
+    #[test]
+    fn antigravity_working_screen_delivers_and_submits_btw_with_real_vt_readback() {
+        let start = Instant::now();
+        let pace = Pace::default();
+        let mut inbox = Inbox::new(pace);
+        let mut btw = InboxMessage::simple("msg/btw-agy", "Quick status check on #478?");
+        btw.delivery_mode = vapor_proto::MessageDeliveryMode::BtwSideChat;
+        inbox.offer(btw);
+
+        let rule = "────────────────────────────────────────────────────────────────";
+        let working_footer = "esc to cancel                     auto · Gemini 4 Neon · high";
+        let screen_for = |composer_lines: &[&str]| {
+            let mut rows = vec!["● Ran 2 commands", rule];
+            rows.extend_from_slice(composer_lines);
+            rows.push(rule);
+            rows.push(working_footer);
+            let mut screen = VtScreen::new(rows.len() + 2, 80, 16);
+            screen.feed(rows.join("\r\n").as_bytes());
+            screen
+        };
+
+        // 1. Working with empty composer -> ActivelyWorking, types /btw.
+        let empty_screen = screen_for(&["> "]);
+        assert!(vapor_vt::has_empty_working_composer(
+            vapor_vt::ProviderKind::Antigravity,
+            &empty_screen
+        ));
+        let make_seen = |after: Duration, empty_working: bool, holding: bool| {
+            let base = Observed {
+                now: start + after,
+                now_ms: 10_000 + u64::try_from(after.as_millis()).unwrap(),
+                at_empty_prompt: false,
+                working: true,
+                last_typed_ms: None,
+                clear_to_submit: false,
+            };
+            compute_inbox_readiness(
+                base,
+                false,
+                empty_working,
+                true,
+                true,
+                false,
+                true,
+                holding,
+                true,
+            )
+        };
+
+        let (seen0, _, _) = make_seen(Duration::ZERO, true, inbox.holding());
+        assert_eq!(
+            inbox.tick(seen0, &TermModes::default(), &mut |_| false),
+            InboxAction::Nothing
+        );
+        let (seen1, _, _) = make_seen(pace.idle_settle, true, inbox.holding());
+        let expected = "/btw Vapor: Quick status check on #478?";
+        assert_eq!(
+            inbox.tick(seen1, &TermModes::default(), &mut |_| false),
+            InboxAction::Type(expected.as_bytes().to_vec())
+        );
+        assert!(inbox.typing_allows_working());
+
+        // 2. Client draws the /btw draft while still working -> prompt_echo_while_working
+        // confirms it and Inbox presses Enter (previously stuck in LEFT_IN_EDITOR).
+        let draft_screen = screen_for(&["> /btw Vapor: Quick status check on #478?"]);
+        assert!(!vapor_vt::has_empty_working_composer(
+            vapor_vt::ProviderKind::Antigravity,
+            &draft_screen
+        ));
+        let (seen2, _, _) = make_seen(pace.idle_settle + pace.enter_delay, false, inbox.holding());
+        let mut draft_shown = |text: &str| {
+            matches!(
+                vapor_vt::prompt_echo_while_working(
+                    vapor_vt::ProviderKind::Antigravity,
+                    &draft_screen,
+                    text,
+                ),
+                Some(vapor_vt::PromptEcho::Complete)
+            )
+        };
+        assert_eq!(
+            inbox.tick(seen2, &TermModes::default(), &mut draft_shown),
+            InboxAction::Type(b"\r".to_vec())
+        );
+
+        // 3. After Enter, client clears composer while still working -> settles SENT.
+        let (seen3, _, _) = make_seen(
+            pace.idle_settle + pace.enter_delay + pace.answer_grace,
+            true,
+            inbox.holding(),
+        );
+        let mut cleared = |text: &str| {
+            matches!(
+                vapor_vt::prompt_echo_while_working(
+                    vapor_vt::ProviderKind::Antigravity,
+                    &empty_screen,
+                    text,
+                ),
+                Some(vapor_vt::PromptEcho::Complete)
+            )
+        };
+        assert_eq!(
+            inbox.tick(seen3, &TermModes::default(), &mut cleared),
+            InboxAction::Settled {
+                id: "msg/btw-agy".to_string(),
+                outcome: vapor_proto::InboxSettle::SENT,
+            }
+        );
+
+        // MainTurn must never slip into a working composer even if seen.working lags false.
+        let mut main_inbox = Inbox::new(pace);
+        main_inbox.offer(InboxMessage::simple("msg/main-wait", "Wait for idle."));
+        let lagging_base = Observed {
+            now: start + pace.idle_settle,
+            now_ms: 20_000,
+            at_empty_prompt: false,
+            working: false,
+            last_typed_ms: None,
+            clear_to_submit: false,
+        };
+        let (lagging_seen, lagging_state, _) = compute_inbox_readiness(
+            lagging_base,
+            false,
+            true,
+            true,
+            true,
+            true,
+            false,
+            false,
+            true,
+        );
+        assert_eq!(lagging_state, SessionDeliveryState::ActivelyWorking);
+        assert!(lagging_seen.working);
+        assert_eq!(
+            main_inbox.tick(lagging_seen, &TermModes::default(), &mut |_| false),
+            InboxAction::Nothing
+        );
     }
 
     #[test]
