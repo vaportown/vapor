@@ -561,7 +561,7 @@ Use the [developer tools](https://vapor.town/developers) to review a change befo
 
 - [Cumulus](https://vapor.town/cumulus) finds instructions that depend on a changed file. [Trace a Field memory limit](docs/field-memory.md#find-the-passage-behind-a-claim) with `cumulus explain field.evidence`.
 
-- [vapor-spec](https://github.com/vaportown/vapor-spec) checks names and references to behaviour rules. With a sibling checkout, run `python3 ../vapor-spec/tool/vapor_spec show trail.identity.one-per-session` to read a rule.
+- [vapor-spec](https://github.com/vaportown/vapor-spec) checks names and references to behaviour rules. Run `cumulus spec show trail.identity.one-per-session` here to see why each session has one trail.
 
 - [vlint](https://vapor.town/vlint) replays a terminal journey and saves the rendered screens. Run `vlint walk find-session` or use the [pinned command](AGENTS.md#terminal-session-replays-and-ui-token-generation).
 

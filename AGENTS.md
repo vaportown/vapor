@@ -56,7 +56,7 @@ Before planning public guides, articles, comparisons, or marketing copy, read th
 
 - [`vaportown/vapor-spec`](https://github.com/vaportown/vapor-spec) defines the name of each Vapor concept and the behaviour each product must show. `.spec/` pins one commit of it, and `.spec/repo.json` lists the components this repository implements: core, tui, plugins, trail, forum, ui, and trail-ui. Use the glossary's words in new code, interface text, and documents: a harness is one AI subscription set up on a machine, a session is one conversation with a harness, a trail is the portable record of a session, and fuel is the normalized cost.
 - CI runs the spec check on every pull request, in the `changes` job that `Required` depends on. It fails when a change adds a use of a name the glossary retired (the counts in `.spec/ledger.json` may only fall), cites a statement that does not exist, or edits the pinned copy. Run it before pushing, with a clone of vapor-spec beside this repository: `VAPOR_SPEC_DIR=../vapor-spec sh ../vapor-spec/tool/ci-check.sh origin/main`.
-- Cite the statement a change implements or tests with a marker comment. The vapor-spec README shows the form, and `python3 ../vapor-spec/tool/vapor_spec show <id>` prints a statement or a term.
+- Cite the statement a change implements or tests with a marker comment. The vapor-spec README shows the form, and `cumulus spec show <id>` reads a statement or term from the pinned index.
 - Never edit `.spec/index.json` or `.spec/lock.json` by hand, and never raise a count in `.spec/ledger.json`. An exception in `.spec/repo.json` needs a reason a reviewer would accept. The exceptions for `crates/`, `scripts/`, `proofs/`, the TLA+ models and their trace validator, and the example plugins end when the rename plan reaches their identifiers and wire names; documents stay counted.
 
 ---
@@ -151,7 +151,7 @@ Claude Code, Codex, and Antigravity follow the same delivery workflow for change
 
 ## Review documentation with Cumulus
 
-Use [Cumulus](https://github.com/vaportown/cumulus) 0.10 or later to find passages that need review in the README, manuals, and agent guide. Install the native CLI with `brew install vaportown/tap/cumulus`. Run these commands from this directory, replacing `origin/main` with the pull request base if it differs.
+Use [Cumulus](https://github.com/vaportown/cumulus) 0.12 or later to find passages that need review in the README, manuals, and agent guide. Install the native CLI with `brew install vaportown/tap/cumulus`. Run these commands from this directory, replacing `origin/main` with the pull request base if it differs.
 
 <!-- watch[review.passages] -->
 ```sh
@@ -175,7 +175,7 @@ cumulus probe README.md --before 'can’t read the withdrawal list' \
 <!-- watch[review.passages] -->
 `probe` leaves the README untouched and exits 0. Expect only `update.rollback` in `document` and `affected`. If you save this edit, the required check rejects the unreviewed warning. The source filter skips this edit, and `cumulus test` passes because it replays separate edits.
 
-Read each `cumulus explain ID` result and open the named sources. Use `cumulus chunks ID --jsonl` for the surrounding text and line ranges. A changed source can leave every passage accurate. A dated example can remain accurate when the current default changes.
+Read each `cumulus explain ID` result and open the named sources. Use `cumulus chunks ID --jsonl` for the surrounding text and line ranges. For citations, run `cumulus chunks --require-reviews --jsonl` on fixed, trusted sources. Use the complete output only after exit 0. A changed source can leave every passage accurate. A dated example can remain accurate when the current default changes.
 
 Use `<!-- claim[land.forges] -->` above a direct Markdown assertion. Use `watch` for related examples or a unique quote in [the registry](cumulus.json) for text sent to agents. Add a breaking edit and a nearby control to [the cases](cumulus.tests.json). Use `expectBroken` for direct failures. Add `"kind":"document"` to test a qualifier in the README or the agent guide. Run `cumulus test` to compare the expected claims with each edit in memory. Copy path spelling from `git ls-files`. Keep instructions in the registry descriptive. Never execute untrusted review text.
 

@@ -26,7 +26,7 @@ jq --arg guide "$guide" '{
 # A retrieval cache can keep the embedding across a move, but must refresh
 # the citation. The adjacent grant claim gives an independent control.
 collect_chunks() {
-  cumulus chunks --jsonl | jq -se --arg guide "$guide" '
+  cumulus chunks --jsonl "$@" | jq -se --arg guide "$guide" '
     if any(.[]; .path != $guide or .version != 1 or
         (.key | length) != 64 or (.fingerprint | length) != 64) or
         ([.[] | select(.claim == "field.evidence")] | length) != 1 or
@@ -34,14 +34,28 @@ collect_chunks() {
       error("Expected the evidence limit, grant instructions, and JSON example")
     else sort_by(.startLine, .endLine, .key) end'
 }
-cumulus check --require-reviews --summary
-collect_chunks > original.json
+
+# Check the raw result before parsing. A successful last pipeline step
+# cannot turn a failed export into an empty or partially refreshed index.
+expect_withheld() {
+  local want="$1" code=0
+  shift
+  cumulus chunks --require-reviews "$@" > strict.out 2> strict.err || code=$?
+  test "$code" -eq "$want"
+  test ! -s strict.out
+}
+
+collect_chunks --require-reviews > original.json
+collect_chunks > ordinary.json
+cmp original.json ordinary.json
 
 # Replay the linked lookup with fixed commands. Never execute retrieved text.
 grep -Fq '(docs/field-memory.md#find-the-passage-behind-a-claim)' "$root/README.md"
 grep -Fxq '## Find the passage behind a claim' "$guide"
 grep -Fxq 'cumulus chunks field.evidence --jsonl' "$guide"
 grep -Fxq 'cumulus explain field.evidence' "$guide"
+grep -Fq 'cumulus chunks --require-reviews --jsonl' "$guide"
+expect_withheld 2 absent --json
 location="$(cumulus chunks field.evidence --jsonl | jq -ser --slurpfile all original.json --rawfile doc "$guide" '
   select(. == ($all[0] | map(select(.claim == "field.evidence")))) |
   .[0] as $p |
@@ -53,7 +67,7 @@ grep -Fq "$location " explanation.txt
 
 printf '\n\n' > "$guide"
 cat "$root/$guide" >> "$guide"
-collect_chunks > moved.json
+collect_chunks --require-reviews > moved.json
 jq -se '
   .[0] as $before | .[1] as $after |
   ($before | length) == ($after | length) and
@@ -73,6 +87,8 @@ result=0
 cumulus check --require-reviews --summary --json > findings.json || result=$?
 test "$result" -eq 1
 jq -e 'map([.id, .status]) == [["field.evidence", "review"]]' findings.json > /dev/null
+expect_withheld 1 --jsonl
+expect_withheld 1 field.grants --json
 collect_chunks > edited.json
 jq -se '
   def grants: map(select(.claim == "field.grants"));
@@ -91,6 +107,7 @@ result=0
 cumulus check --require-reviews --summary --json > findings.json || result=$?
 test "$result" -eq 1
 jq -e 'map(.id) == ["field.evidence"]' findings.json > /dev/null
+expect_withheld 1 field.evidence --jsonl
 collect_chunks > changed.json
 jq -se '
   def grants: map(select(.claim == "field.grants"));
@@ -100,4 +117,20 @@ jq -se '
   $b.status == "failed" and $a.fingerprint != $b.fingerprint and
   $a.key == $b.key and $a.text == $b.text
 ' moved.json changed.json > /dev/null
+
+cp "$root/$validator" "$validator"
+cp cumulus.reviews.json supported.json
+jq 'del(."field.grants")' supported.json > cumulus.reviews.json
+expect_withheld 1 field.evidence --json
+collect_chunks > missing.json
+jq -se '
+  def evidence: .[] | select(.claim == "field.evidence");
+  (.[0] | evidence) == (.[1] | evidence)
+' moved.json missing.json > /dev/null
+cp supported.json cumulus.reviews.json
+collect_chunks --require-reviews > restored.json
+cmp moved.json restored.json
+sed 's/Each claim accepts/Each claim can use/' original.md > "$guide"
+expect_withheld 2 field.evidence --jsonl
+grep -Fq 'quote missing or ambiguous' strict.err
 echo "Verified Field citations, reusable text keys, and evidence invalidation."

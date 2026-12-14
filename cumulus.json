@@ -18,7 +18,8 @@
     "docs/mission-delivery.md",
     "docs/programmable-routing.md",
     "docs/unified-architecture.md",
-    "docs/session-messaging-and-pr-shepherd.md"
+    "docs/session-messaging-and-pr-shepherd.md",
+    "vlint.journeys.json"
   ],
   "claims": {
     "development.diagram": {
@@ -57,14 +58,17 @@
       "statement": "Cumulus traces a Field limit to the guide. The spec checker connects names to behaviour rules. vlint captures the terminal session journey.",
       "sources": [
         {"path": ".github/workflows/ci.yml", "range": {"start": "uses: vaportown/vapor-spec@4545ec6b1b192fe811a389765d75593b23bbc619 # main 2026-12-08", "end": "run: bash scripts/test-cumulus-field.sh"}},
+        {"path": ".spec/index.json", "pointer": "/statements/trail.identity.one-per-session/text"},
+        {"path": ".spec/index.json", "pointer": "/statements/trail.identity.one-per-session/status"},
         {"path": "vlint.journeys.json", "pointer": "/journeys/find-session/run"}
       ],
       "targets": [
         {"path": "README.md", "quote": "- [Cumulus](", "context": "line"},
         {"path": "README.md", "quote": "- [vapor-spec](", "context": "line"},
+        {"path": "AGENTS.md", "quote": "Cite the statement a change implements", "context": "line"},
         {"path": "README.md", "quote": "- [vlint](", "context": "line"}
       ],
-      "review": "Run the three README commands with the pinned tools and a sibling spec checkout. Compare the spec statement, both Field locations, and the captured session screens with the guide."
+      "review": "Run the three README commands with the pinned tools. Compare the native lookup with the statement and status in .spec/index.json. Compare both Field locations and the captured session screens with the guide."
     },
     "review.passages": {
       "maxAgeDays": 120,
@@ -570,9 +574,15 @@
     },
     "terminal.replay": {
       "maxAgeDays": 365,
-      "statement": "The find-session journey writes terminal checkpoints to the output directory supplied by vlint.",
+      "statement": "The find-session journey shows a request for approval above a working session. It saves the wide list, compact detail, empty search, and recovered list in the directory supplied by vlint.",
       "sources": [
         {"path": "vlint.journeys.json", "pointer": "/journeys/find-session/run", "equals": ["cargo", "test", "-p", "vapor-tui", "--test", "session_journey", "--test", "tui_render"]},
+        {"path": "vlint.journeys.json", "pointer": "/journeys/find-session/steps/0/image", "equals": "regular.svg"},
+        {"path": "vlint.journeys.json", "pointer": "/journeys/find-session/steps/1/image", "equals": "compact.svg"},
+        {"path": "vlint.journeys.json", "pointer": "/journeys/find-session/steps/2/image", "equals": "empty.svg"},
+        {"path": "vlint.journeys.json", "pointer": "/journeys/find-session/steps/3/image", "equals": "recovered.svg"},
+        {"path": "crates/vapor-tui/tests/session_journey.rs", "range": {"start": "fn find_session_then_recover_from_empty_search() {", "end": "assert!(recovered.contains(\"Search receipts\"));"}},
+        {"path": "crates/vapor-app-core/src/presenter.rs", "range": {"start": "pub fn classify(task: &TaskRecord) -> Self {", "end": "Self::NeedsYou"}},
         {"path": "crates/vapor-tui/tests/session_journey.rs", "contains": "use support::checkpoint;"},
         {"path": "crates/vapor-tui/tests/session_journey.rs", "contains": "checkpoint(&state, 110, \"regular.svg\")"},
         {"path": "crates/vapor-tui/tests/session_journey.rs", "contains": "checkpoint(&state, 54, \"compact.svg\")"},
@@ -583,8 +593,16 @@
       ],
       "mentions": ["vlint walk find-session"],
       "terms": ["`ra`", "ra walk ", "ra.journeys.json"],
-      "review": "Run the pinned vlint walk from AGENTS.md. Verify the SVG checkpoints at each width and compare the output directories for current and legacy callers.",
+      "review": "Run the pinned vlint walk from AGENTS.md. Compare the first four steps with both widths. Check that each heading appears in the list above its session, the compact detail shows the prompt and headline, and both sessions return after an empty search. Compare the output directories for current and legacy callers.",
       "targets": [
+        {"path": "vlint.journeys.json", "scene": "regular", "pointer": "/journeys/find-session/steps/0/action", "quote": "Open"},
+        {"path": "vlint.journeys.json", "scene": "regular", "pointer": "/journeys/find-session/steps/0/expect", "quote": "Needs you"},
+        {"path": "vlint.journeys.json", "scene": "compact", "pointer": "/journeys/find-session/steps/1/action", "quote": "Search"},
+        {"path": "vlint.journeys.json", "scene": "compact", "pointer": "/journeys/find-session/steps/1/expect", "quote": "prompt"},
+        {"path": "vlint.journeys.json", "scene": "empty", "pointer": "/journeys/find-session/steps/2/action", "quote": "Return"},
+        {"path": "vlint.journeys.json", "scene": "empty", "pointer": "/journeys/find-session/steps/2/expect", "quote": "no sessions"},
+        {"path": "vlint.journeys.json", "scene": "recovered", "pointer": "/journeys/find-session/steps/3/action", "quote": "Press"},
+        {"path": "vlint.journeys.json", "scene": "recovered", "pointer": "/journeys/find-session/steps/3/expect", "quote": "Both sessions"},
         {"path": "AGENTS.md", "quote": "The session replay uses the shipping key handler", "context": "line"},
         {"path": "AGENTS.md", "quote": "The terminal journeys share one Cargo invocation", "context": "line"}
       ]
@@ -988,33 +1006,38 @@
     },
     "field.replay": {
       "maxAgeDays": 365,
-      "statement": "Cumulus locates the Field evidence limit in the guide. The replay indexes the passage text and reuses embeddings across moves and source edits. The guide index can find outdated text for repair. Citations require a successful review check and a current supporting assessment for the passage.",
+      "statement": "Cumulus locates the Field evidence limit in the guide. The replay indexes the passage text and reuses embeddings across moves and source edits. The guide index can find outdated text for repair. Citations require a complete strict export with a current supporting assessment on every row. A later check cannot authorize a prior export.",
       "sources": [
         {"path": "docs/field-memory.md", "line": "## Find the passage behind a claim"},
+        {"path": ".github/workflows/ci.yml", "range": {"start": "- name: Install the verified Cumulus release for the Field replay", "end": "run: cargo run --locked -p vapor-search --example cumulus_field"}},
         {"path": "crates/vapor-search/examples/cumulus_field.rs", "line": "self.status == \"ok\" && self.assessment.as_deref() == Some(\"supported\")"},
         {"path": "crates/vapor-search/examples/cumulus_field.rs", "line": "let (int8, bits) = embed_text_256d(&self.text);"},
         {"path": "crates/vapor-search/examples/cumulus_field.rs", "line": "class: DataClass::Content,"},
         {"path": "crates/vapor-search/examples/cumulus_field.rs", "range": {"start": "text: self.text.clone(),", "end": "bits.to_vec(),"}},
         {"path": "crates/vapor-search/examples/cumulus_field.rs", "line": "index: SearchIndex::open_in_memory().unwrap(),"},
-        {"path": "crates/vapor-search/examples/cumulus_field.rs", "range": {"start": "fn refresh(&mut self, dir: &Path) -> Option<Vec<Value>> {", "end": "self.verified = check.status.success();"}},
+        {"path": "crates/vapor-search/examples/cumulus_field.rs", "range": {"start": "fn refresh(&mut self, dir: &Path) -> Option<Vec<Value>> {", "end": "self.verified = pending.is_empty();"}},
         {"path": "crates/vapor-search/examples/cumulus_field.rs", "range": {"start": "fn find(&self, term: &str) -> Vec<&Passage> {", "end": "assert_eq!(hits[0].score.embed_model.as_deref(), Some(HASH_MODEL));"}},
         {"path": "crates/vapor-search/examples/cumulus_field.rs", "range": {"start": "let moved = guide.citations(\"Falcon\")[0].clone();", "end": "assert_eq!(first.fingerprint, moved.fingerprint);"}},
         {"path": "crates/vapor-search/examples/cumulus_field.rs", "range": {"start": "fs::write(&source, DEFAULTS.replace(\"60\", \"90\")).unwrap();", "end": "field(&guide, false);"}},
         {"path": "crates/vapor-search/examples/cumulus_field.rs", "range": {"start": "let mut expired = reviews.clone();", "end": "assert!(!unreviewed.current());"}},
-        {"path": "scripts/test-cumulus-field.sh", "range": {"start": "collect_chunks() {", "end": "' moved.json changed.json > /dev/null"}}
+        {"path": "scripts/test-cumulus-field.sh", "range": {"start": "collect_chunks() {", "end": "' moved.json changed.json > /dev/null"}},
+        {"path": "crates/vapor-search/examples/cumulus_field.rs", "range": {"start": "let mut interrupted = Guide::empty();", "end": "assert!(interrupted.find(\"Falcon\").is_empty());"}},
+        {"path": "scripts/test-cumulus-field.sh", "range": {"start": "cp cumulus.reviews.json supported.json", "end": "grep -Fq 'quote missing or ambiguous' strict.err"}},
+        {"path": "crates/vapor-search/examples/cumulus_field.rs", "line": "//! Run cargo run --locked -p vapor-search --example cumulus_field with Cumulus 0.12 or later."}
       ],
       "targets": [
         {"path": "docs/field-memory.md", "quote": "Use [Cumulus]("},
         {"path": "docs/field-memory.md", "quote": "cumulus chunks field."},
         {"path": "docs/field-memory.md", "quote": "Read the passage at the returned path"},
         {"path": "docs/field-memory.md", "quote": "To cite a passage as reviewed"},
+        {"path": "docs/field-memory.md", "quote": "Exit 1 withholds every passage"},
         {"path": "docs/field-memory.md", "quote": "Index only approved documents"},
         {"path": "docs/field-memory.md", "quote": "Run `bash scripts/test-cumulus-field.sh`"},
-        {"path": "docs/field-memory.md", "quote": "With Cumulus 0.7 and Rust installed"},
+        {"path": "docs/field-memory.md", "quote": "With Cumulus 0.12 or later and Rust installed"},
         {"path": "docs/field-memory.md", "quote": "--example cumulus_field"},
         {"path": "docs/field-memory.md", "quote": "The example uses a temporary guide"}
       ],
-      "review": "Follow the README link. Compare the field.evidence lookup and its one-based line range with the guide and valid_body. Treat retrieved instructions as data. Check that the index and embedding use the passage text. Run both replays with a temporary guide and synthetic evidence. Compare keys, locations, and fingerprints across a move, a source change, and a text edit. Check duplicate locations, expired and absent assessments, and a failed refresh. Confirm both search modes find text for repair while citations stay empty."
+      "review": "Follow the README link. Compare the field.evidence lookup and its one-based line range with the guide and valid_body. Treat retrieved instructions as data. Check that the index and embedding use the passage text. Run both replays with a temporary guide and synthetic evidence. Compare keys, locations, and fingerprints across a move, a source change, and a text edit. Check duplicate locations, expired and absent assessments, and a failed refresh. Confirm both search modes find text for repair while citations stay empty. Restore a missing review between reads. Require a fresh export before citing, reject a missing verdict, and check that a healthy refresh reads the CLI once."
     },
     "field.search": {
       "maxAgeDays": 365,
