@@ -474,6 +474,9 @@ struct RuntimeNotes {
     notifications: crate::notifications_v2::NotificationNotes,
     /// Held while one wrapper report is checked and applied.
     reports: StdMutex<()>,
+    /// Orders approval reports and inferred closures through publication.
+    /// History reads and unrelated session changes do not take this lock.
+    approval_order: StdMutex<()>,
     /// The approval requests wrappers reported, for timelines.
     approvals: crate::approvals::ApprovalHistory,
     approval_controls: crate::session_approval::Sessions,
@@ -553,6 +556,7 @@ impl Default for RuntimeNotes {
             tokens: crate::tokens::TokenNotes::default(),
             notifications: crate::notifications_v2::NotificationNotes::default(),
             reports: StdMutex::default(),
+            approval_order: StdMutex::default(),
             approvals: crate::approvals::ApprovalHistory::default(),
             approval_controls: crate::session_approval::Sessions::default(),
             landing: crate::landing::LandingNotes::default(),
@@ -1263,25 +1267,31 @@ impl DaemonState {
         if let PoolEvent::SessionTitle { session_id, title } = &event {
             self.observe_terminal_title(session_id, title);
         }
-        if let PoolEvent::ApprovalUpdated(approval) = &event {
-            // A report that would reopen a settled request is not kept, sent to Trail,
-            // logged, or broadcast.
-            if origin.trust == vapor_events::Trust::Legacy
-                && self
-                    .vapor_store()
+        // Keep the legacy lookup outside the publication order. History below
+        // also rejects a report that lost a race with a confirmed answer.
+        if let PoolEvent::ApprovalUpdated(approval) = &event
+            && origin.trust == vapor_events::Trust::Legacy
+            && self
+                .vapor_store()
+                .ok()
+                .and_then(|db| {
+                    db.has_approval_answer(
+                        &self.host_id().0,
+                        &approval.session_id.0,
+                        &approval.approval_id,
+                    )
                     .ok()
-                    .and_then(|db| {
-                        db.has_approval_answer(
-                            &self.host_id().0,
-                            &approval.session_id.0,
-                            &approval.approval_id,
-                        )
-                        .ok()
-                    })
-                    .unwrap_or(true)
-            {
-                return Err(ApprovalReplay);
-            }
+                })
+                .unwrap_or(true)
+        {
+            return Err(ApprovalReplay);
+        }
+        let approval_order = matches!(
+            &event,
+            PoolEvent::ApprovalUpdated(_) | PoolEvent::SessionEnded { .. }
+        )
+        .then(|| self.approval_order());
+        if let PoolEvent::ApprovalUpdated(approval) = &event {
             if !self
                 .inner
                 .runtime
@@ -1354,6 +1364,7 @@ impl DaemonState {
         drop(order);
         let caused = seq.map_or(origin, |seq| origin.caused_by(seq));
         self.publish_withdrawals(closed, caused, record.as_deref());
+        drop(approval_order);
 
         if let Some(task) = updated_task {
             // A session someone started in their own terminal leaves no history: once it
@@ -5697,6 +5708,19 @@ impl DaemonState {
         Ok(expired)
     }
 
+    /// A wrapper report, legacy exit, and dead-process sweep can arrive together.
+    /// Take the order before changing history and keep it through the Trail queue,
+    /// event log, and live send. Never hold the history or task table across I/O.
+    fn approval_order(&self) -> std::sync::MutexGuard<'_, ()> {
+        #[cfg(test)]
+        self.event_log().note_wait("approval order");
+        self.inner
+            .runtime
+            .approval_order
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Close requests on connected clients before the session row disappears.
     /// The whole batch shares one append deadline, even if many records were open.
     // spec[impl timeline.approval.shown]
@@ -5884,6 +5908,7 @@ impl DaemonState {
                 .collect()
         };
         for session in &ended_sessions {
+            let _order = self.approval_order();
             let closed = self
                 .inner
                 .runtime
