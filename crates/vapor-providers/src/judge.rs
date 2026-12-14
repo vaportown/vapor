@@ -1197,7 +1197,7 @@ fn read_standby(
     let mut line = Vec::new();
     loop {
         line.clear();
-        if !starts_object(&mut reader, &mut line)? {
+        if next_nonspace(&mut reader, &mut line)? != Some(b'{') {
             if !read_frame(&mut reader, &mut line)? {
                 return Err(OUTPUT_CLOSED.into());
             }
@@ -1217,11 +1217,7 @@ fn read_standby(
             ProviderKind::Antigravity => agy_response(frame, &mut response)?,
             ProviderKind::Codex => return Err(INVALID_VERDICT.into()),
         };
-        let end = line.len();
-        read_frame(&mut reader, &mut line)?;
-        if !line[end..].iter().all(u8::is_ascii_whitespace) {
-            return Err(INCOMPLETE_EVENT.into());
-        }
+        finish_event(&mut reader)?;
         if let Some(verdict) = answer {
             return Ok(verdict);
         }
@@ -1860,7 +1856,10 @@ enum Purpose {
     Raw,
 }
 
-fn starts_object(reader: &mut impl io::BufRead, bytes: &mut Vec<u8>) -> Result<bool, &'static str> {
+fn next_nonspace(
+    reader: &mut impl io::BufRead,
+    bytes: &mut Vec<u8>,
+) -> Result<Option<u8>, &'static str> {
     loop {
         let chunk = reader
             .fill_buf()
@@ -1868,25 +1867,39 @@ fn starts_object(reader: &mut impl io::BufRead, bytes: &mut Vec<u8>) -> Result<b
         let trimmed = chunk.trim_ascii_start();
         let skip = chunk.len() - trimmed.len();
         if skip == 0 {
-            return Ok(chunk.starts_with(b"{"));
+            return Ok(chunk.first().copied());
         }
         bytes.extend_from_slice(&chunk[..skip]);
         reader.consume(skip);
     }
 }
 
-fn review_object(
-    reader: &mut io::Take<impl Read>,
-    bytes: &mut Vec<u8>,
-    multiline: bool,
-) -> Result<Value, &'static str> {
-    let start = bytes.len();
-    let object = reply::read_object(&mut *reader, bytes);
+// Only whitespace can follow an object on its line. Reject a bad suffix
+// immediately, but require the delimiter or EOF for a successful frame.
+fn finish_event(reader: &mut io::Take<impl io::BufRead>) -> Result<(), &'static str> {
+    for byte in reader.by_ref().bytes() {
+        let byte = byte.map_err(|_| "cannot read the reviewer's output")?;
+        if byte == b'\n' {
+            break;
+        }
+        if !byte.is_ascii_whitespace() {
+            return Err(INCOMPLETE_EVENT);
+        }
+    }
     if reader.limit() == 0 {
         return Err(OUTPUT_LIMIT);
     }
-    if !multiline && bytes[start..].contains(&b'\n') {
-        return Err(INCOMPLETE_EVENT);
+    Ok(())
+}
+
+fn review_object(
+    reader: &mut io::Take<impl io::BufRead>,
+    bytes: &mut Vec<u8>,
+    multiline: bool,
+) -> Result<Value, &'static str> {
+    let object = reply::read_object(&mut *reader, bytes, multiline);
+    if reader.limit() == 0 {
+        return Err(OUTPUT_LIMIT);
     }
     object.map_err(|error| {
         if error.is_io() {
@@ -1909,16 +1922,37 @@ fn read_final_output(stdout: impl Read, purpose: Purpose) -> Result<Vec<u8>, Str
     let mut reply = CodexReply::Waiting(None);
     loop {
         let previous_end = bytes.len();
-        if !matches!(purpose, Purpose::Raw) && starts_object(&mut reader, &mut bytes)? {
-            // Codex uses one JSON value per line. Adjacent objects
-            // cannot turn an invalid line into a model retry.
-            let start = bytes.len();
-            if matches!(purpose, Purpose::Review)
-                && previous_end > 0
-                && !bytes[previous_end - 1..start].contains(&b'\n')
-            {
-                return Err(INCOMPLETE_EVENT.into());
+        let next = match purpose {
+            Purpose::Raw => None,
+            Purpose::Single | Purpose::Review => next_nonspace(&mut reader, &mut bytes)?,
+        };
+        // Only a banner before the first message can be non-JSON. Leave
+        // possible Unicode whitespace to the complete line decoder.
+        if let Some(byte) = next.filter(u8::is_ascii) {
+            match purpose {
+                Purpose::Review => {
+                    // Adjacent objects cannot turn a bad line into a model retry.
+                    if previous_end > 0 && !bytes[previous_end - 1..].contains(&b'\n') {
+                        return Err(INCOMPLETE_EVENT.into());
+                    }
+                    if matches!(reply, CodexReply::Finished(_)) {
+                        return Err(INCOMPLETE_MESSAGE.into());
+                    }
+                    if byte != b'{' && !matches!(reply, CodexReply::Waiting(_)) {
+                        return Err(INCOMPLETE_EVENT.into());
+                    }
+                }
+                // A single-shot client can also wrap a verdict in text.
+                Purpose::Single
+                    if matches!(reply, CodexReply::Finished(_))
+                        && bytes.trim_ascii_start().starts_with(b"{") =>
+                {
+                    return Err(INVALID_VERDICT.into());
+                }
+                _ => {}
             }
+        }
+        if next == Some(b'{') {
             let event = review_object(&mut reader, &mut bytes, matches!(purpose, Purpose::Single))?;
             reply = reply.event(event)?;
             continue;
@@ -2958,6 +2992,99 @@ mod tests {
         fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
             panic!("waited for output after a terminal failure")
         }
+    }
+
+    // spec[verify approval-request.judge.unavailable]
+    #[test]
+    fn a_broken_frame_stops_at_the_first_impossible_line_break() {
+        for prefix in ["{\n", "{\"type\":\r\n", "{\"nested\":[1,\n"] {
+            let input = || prefix.as_bytes().chain(NoMoreReads);
+            assert_eq!(
+                read_final_output(input(), Purpose::Review).unwrap_err(),
+                INCOMPLETE_EVENT
+            );
+            for provider in [ProviderKind::Claude, ProviderKind::Antigravity] {
+                assert_eq!(live_reply(provider, input()).unwrap_err(), INCOMPLETE_EVENT);
+            }
+        }
+    }
+
+    // spec[verify approval-request.judge.unavailable]
+    #[test]
+    fn a_broken_frame_rejects_an_invalid_suffix_on_a_live_pipe() {
+        for (provider, event) in [
+            (
+                ProviderKind::Claude,
+                r#"{"type":"result","structured_output":{"decision":"approve","rationale":"Tests."}}"#,
+            ),
+            (
+                ProviderKind::Antigravity,
+                r#"{"event":"result","result":{"decision":"approve","rationale":"Tests."}}"#,
+            ),
+        ] {
+            let valid = format!("{event} \r\n");
+            assert!(matches!(
+                live_reply(provider, valid.as_bytes()),
+                Ok(Verdict::Approve { .. })
+            ));
+            for suffix in ["X", " \t{", "\r0"] {
+                let data = format!("{event}{suffix}");
+                let input = data.as_bytes().chain(NoMoreReads);
+                assert_eq!(live_reply(provider, input).unwrap_err(), INCOMPLETE_EVENT);
+            }
+        }
+    }
+
+    // spec[verify approval-request.judge.unavailable]
+    #[test]
+    fn a_broken_frame_rejects_a_trailer_after_a_final_answer_without_waiting_for_exit() {
+        let event =
+            r#"{"type":"result","structured_output":{"decision":"approve","rationale":"Tests."}}"#;
+        for purpose in [Purpose::Review, Purpose::Single] {
+            assert!(read_final_output(event.as_bytes(), purpose).is_ok());
+            for suffix in ["X", "\t{", "\nmore", "\n  {"] {
+                let data = format!("{event}{suffix}");
+                assert!(read_final_output(data.as_bytes().chain(NoMoreReads), purpose).is_err());
+            }
+        }
+    }
+
+    // spec[verify approval-request.judge.unavailable]
+    #[test]
+    fn a_broken_frame_cannot_add_text_to_a_codex_item() {
+        let event = r#"{"type":"item.completed","item":{"type":"agent_message","text":"{\"decision\":\"approve\",\"rationale\":\"Tests.\"}"}}"#;
+        for suffix in ["X", "\t0", "\nmore"] {
+            let data = format!("{event}{suffix}");
+            let input = data.as_bytes().chain(NoMoreReads);
+            assert!(read_final_output(input, Purpose::Review).is_err());
+        }
+    }
+
+    // spec[verify approval-request.judge.unavailable]
+    #[test]
+    fn a_framed_answer_preserves_legal_terminators_on_both_readers() {
+        let answer =
+            r#"{"type":"result","structured_output":{"decision":"approve","rationale":"Tests."}}"#;
+        for tail in ["", "\n", " \r\n", "\t\n"] {
+            let data = format!("{answer}{tail}");
+            let bytes = data.as_bytes();
+            for at in 0..=bytes.len() {
+                let input = || bytes[..at].chain(&bytes[at..]);
+                assert!(matches!(
+                    live_reply(ProviderKind::Claude, input()),
+                    Ok(Verdict::Approve { .. })
+                ));
+                for purpose in [Purpose::Single, Purpose::Review] {
+                    assert_eq!(read_final_output(input(), purpose).unwrap(), bytes);
+                }
+            }
+        }
+        let wrapped = b"review\n{\"decision\":\"approve\",\"rationale\":\"Tests.\"}\nend";
+        let out = read_final_output(&wrapped[..], Purpose::Single).unwrap();
+        assert_eq!(out, wrapped);
+        assert!(matches!(review_verdict(&out), Ok(Verdict::Approve { .. })));
+        let raw = b"{\nnot a review";
+        assert_eq!(read_final_output(&raw[..], Purpose::Raw).unwrap(), raw);
     }
 
     // spec[verify approval-request.judge.unavailable]

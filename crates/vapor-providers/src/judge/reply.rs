@@ -1,7 +1,7 @@
 //! Decode review frames without losing repeated fields. A plain JSON map
 //! would silently keep the last value before we could check the decision.
 
-use std::io::{self, Read};
+use std::io::{self, BufRead, Read};
 
 use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value};
@@ -13,18 +13,43 @@ pub(super) fn decode(bytes: &[u8]) -> serde_json::Result<Value> {
 // Read exactly one object. The caller keeps the original bytes for the
 // final check, including any suffix the client writes before exiting.
 // Deserializing one value stops at its closing brace, even on a pipe.
-pub(super) fn read_object(input: impl Read, saved: &mut Vec<u8>) -> serde_json::Result<Value> {
-    struct Capture<'a, R>(R, &'a mut Vec<u8>);
+pub(super) fn read_object(
+    input: impl BufRead,
+    saved: &mut Vec<u8>,
+    multiline: bool,
+) -> serde_json::Result<Value> {
+    struct Capture<'a, R> {
+        input: R,
+        saved: &'a mut Vec<u8>,
+        multiline: bool,
+    }
 
-    impl<R: Read> Read for Capture<'_, R> {
+    impl<R: BufRead> Read for Capture<'_, R> {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            let n = self.0.read(buf)?;
-            self.1.extend_from_slice(&buf[..n]);
+            if buf.is_empty() {
+                return Ok(0);
+            }
+            // For a line protocol the decoder must see EOF at the first
+            // newline. A partial object cannot borrow the next record.
+            let chunk = self.input.fill_buf()?;
+            let mut n = chunk.len().min(buf.len());
+            if !self.multiline
+                && let Some(end) = chunk[..n].iter().position(|&b| b == b'\n')
+            {
+                n = end;
+            }
+            buf[..n].copy_from_slice(&chunk[..n]);
+            self.saved.extend_from_slice(&chunk[..n]);
+            self.input.consume(n);
             Ok(n)
         }
     }
 
-    let mut decoder = serde_json::Deserializer::from_reader(Capture(input, saved));
+    let mut decoder = serde_json::Deserializer::from_reader(Capture {
+        input,
+        saved,
+        multiline,
+    });
     Frame::deserialize(&mut decoder).map(|frame| frame.0)
 }
 
@@ -96,6 +121,27 @@ mod tests {
 
     // spec[verify approval-request.judge.unavailable]
     proptest! {
+        #[test]
+        fn a_chunk_boundary_never_changes_the_end_of_an_object(
+            text in ".{0,64}", size in 1usize..64, multiline: bool
+        ) {
+            let frame = serde_json::json!({ "result": [text, "a\n}b", null] });
+            let mut data = if multiline {
+                serde_json::to_vec_pretty(&frame).unwrap()
+            } else {
+                serde_json::to_vec(&frame).unwrap()
+            };
+            let end = data.len();
+            data.extend_from_slice(b" \r\n{\"next\":true}\n");
+            let mut reader = io::BufReader::with_capacity(size, data.as_slice());
+            let mut saved = Vec::new();
+            prop_assert_eq!(read_object(&mut reader, &mut saved, multiline).unwrap(), frame);
+            prop_assert_eq!(saved.as_slice(), &data[..end]);
+            let mut tail = Vec::new();
+            reader.read_to_end(&mut tail).unwrap();
+            prop_assert_eq!(tail.as_slice(), &data[end..]);
+        }
+
         #[test]
         fn nested_frames_keep_distinct_values_and_reject_a_repeated_key(
             name in ".{0,32}", text in ".{0,64}", count: u64, offset: i64, flag: bool
