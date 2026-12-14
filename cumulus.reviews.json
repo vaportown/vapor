@@ -44,8 +44,8 @@
   "event.log": {
     "assessment": "supported",
     "date": "2026-12-14",
-    "evidence": "At 3dfbaa23, the session fixture used the record ID for a known session and wrapper-session/sess-01 for an early report. The SQLite cursor tests covered ordered appends, exact and family filters, and retention. CLI tests confirmed that tail starts over on a new log. The 11 daemon event tests passed, including restart, page waits, and stream shutdown.",
-    "fingerprint": "2f9b63014d062402c8824d646b38d294c574cce80927a55b760de3d50014709d"
+    "evidence": "At 3dfbaa23, the v1 session.started fixture used the session record ID when available and wrapper-session/sess-01 without one. The limit and approval subjects kept their own IDs. The expanded map test compared both paths for every fixture with a wrapper ID. The SQLite cursor and CLI tests covered order, exact and family filters, retention, and a change of log. The 11 daemon event tests passed, including restart, page waits, and shutdown.",
+    "fingerprint": "1f9522d3d4ec14841bb822e3feffed38b074ec7ccdad4587178bfdf13a4a95bc"
   },
   "field.coverage": {
     "assessment": "supported",
@@ -404,8 +404,8 @@
   "trigger.output": {
     "assessment": "supported",
     "date": "2026-12-14",
-    "evidence": "At 3dfbaa23 the trigger command test kept 2,048 of 5,000 bytes and counted 2,952 dropped bytes. Exactly 2,048 bytes lost none. The firing kept the clipped output and duration. The event contained the exit code and outcome. The CLI tests filtered terminal control sequences. The sandboxed command fixture reported its nonzero status and omitted byte count.",
-    "fingerprint": "c87af30587146ce6bde04175776a59e312bc35808ea2ee11e737c090a01cd5a7"
+    "evidence": "At 3dfbaa23 a sandboxed command printed 5,000 bytes per stream. Exits 0 and 3 kept 2,048 per stream and marked 2,952 omitted. The timeout fired after both writes and kept neither stream. All three events recorded the outcome without output. The trigger_runs tests confirmed an exact 2,048-byte write lost nothing and the timed_out result had empty fields and a duration. collect_output reserves cleanup time. The CLI tests filtered control sequences.",
+    "fingerprint": "bc7a4e187971c7a0c3fdc9374f30c828d08f809a27d722c959df2a07fcb20fe5"
   },
   "update.interval": {
     "assessment": "supported",

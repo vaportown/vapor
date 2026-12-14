@@ -6315,6 +6315,20 @@
       "expect": ["event.log"],
       "expectBroken": []
     },
+    "event.start-fixture": {
+      "path": "crates/vapor-events/src/map.rs",
+      "before": "(\"session_started\", \"session.started\", \"session/task-01\"),",
+      "after": "(\"session_started\", \"session.started\", \"wrapper-session/sess-01\"),",
+      "expect": ["event.log"],
+      "expectBroken": ["event.log"]
+    },
+    "event.early-scope": {
+      "path": "crates/vapor-events/src/map.rs",
+      "before": "let expected = if subject.starts_with(\"session/\") {",
+      "after": "let expected = if true {",
+      "expect": ["event.log"],
+      "expectBroken": []
+    },
     "event.list": {
       "path": "crates/vapor/src/event_cli.rs",
       "before": "\"ls\" | \"list\" => no_positional(EventCommand::Ls { query, json }),",
@@ -6402,8 +6416,15 @@
     "docs.event-subject": {
       "kind": "document",
       "path": "docs/events.md",
-      "before": "An early report uses `wrapper-session/<id>`",
-      "after": "An early report uses `session/<id>`",
+      "before": "its subject is `wrapper-session/<id>`",
+      "after": "its subject is `session/<id>`",
+      "expect": ["event.log"]
+    },
+    "docs.event-subject-scope": {
+      "kind": "document",
+      "path": "docs/events.md",
+      "before": "If `session.started` arrives",
+      "after": "If any wrapper report arrives",
       "expect": ["event.log"]
     },
     "docs.event-page": {
@@ -6446,20 +6467,20 @@
       "before": "read_stream(child_stderr, keep, MAX_HOOK_OUTPUT_BYTES, \"stderr\"),",
       "after": "read_stream(child_stderr, keep, 512, \"stderr\"),",
       "expect": ["plugin.output", "trigger.output"],
-      "expectBroken": ["trigger.output"]
+      "expectBroken": []
     },
     "hooks.deadline": {
       "path": "crates/vapord/src/plugins.rs",
       "before": "let io_deadline = deadline - grace * 2;",
       "after": "let io_deadline = deadline;",
-      "expect": ["plugin.output"],
+      "expect": ["plugin.output", "trigger.output"],
       "expectBroken": []
     },
     "hooks.timeout": {
       "path": "crates/vapord/src/plugins.rs",
       "before": "let stop_result = group.force_stop();",
       "after": "let stop_result = Ok(());",
-      "expect": ["plugin.output"],
+      "expect": ["plugin.output", "trigger.output"],
       "expectBroken": []
     },
     "hooks.cancel": {
@@ -6693,6 +6714,41 @@
       "expect": ["trigger.output"],
       "expectBroken": []
     },
+    "trigger.output-timeout": {
+      "path": "crates/vapord/src/trigger_runs.rs",
+      "before": "Err(crate::plugins::Stopped::TimedOut(_)) => Ran::ended(Ended::TimedOut),",
+      "after": "Err(crate::plugins::Stopped::TimedOut(_)) => keep_partial_output(),",
+      "expect": ["trigger.output"],
+      "expectBroken": ["trigger.output"]
+    },
+    "trigger.output-empty": {
+      "path": "crates/vapord/src/trigger_runs.rs",
+      "before": "stdout: String::new(),",
+      "after": "stdout: String::from(\"timed out\"),",
+      "expect": ["trigger.output"],
+      "expectBroken": []
+    },
+    "trigger.output-omissions": {
+      "path": "crates/vapord/src/trigger_runs.rs",
+      "before": "stderr_dropped: 0,",
+      "after": "stderr_dropped: 1,",
+      "expect": ["trigger.output"],
+      "expectBroken": ["trigger.output"]
+    },
+    "trigger.output-payload": {
+      "path": "crates/vapord/src/trigger_runs.rs",
+      "before": "data.extend(outcome.clone());",
+      "after": "data.extend(outcome.clone()); data.insert(\"stdout\".into(), json!(firing.result));",
+      "expect": ["trigger.output"],
+      "expectBroken": []
+    },
+    "trigger.output-timeout-fixture": {
+      "path": "crates/vapord/src/trigger_runs.rs",
+      "before": "assert_eq!(detail[\"stderr\"], \"\");",
+      "after": "assert!(!detail[\"stderr\"].is_null());",
+      "expect": ["trigger.output"],
+      "expectBroken": []
+    },
     "trigger.output-event": {
       "path": "crates/vapord/src/trigger_runs.rs",
       "before": "data[\"outcome\"] = json!(outcome);",
@@ -6726,6 +6782,27 @@
       "path": "docs/triggers.md",
       "before": "the first 2,048 bytes of each output stream",
       "after": "the last 2,048 bytes of each output stream",
+      "expect": ["trigger.output"]
+    },
+    "docs.trigger.output-finished": {
+      "kind": "document",
+      "path": "docs/triggers.md",
+      "before": "When a command finishes, even with a nonzero exit",
+      "after": "Even when a command times out",
+      "expect": ["trigger.output"]
+    },
+    "docs.trigger.output-timeout": {
+      "kind": "document",
+      "path": "docs/triggers.md",
+      "before": "Both output fields are empty",
+      "after": "Both output fields keep partial results",
+      "expect": ["trigger.output"]
+    },
+    "docs.trigger.output-timeout-table": {
+      "kind": "document",
+      "path": "docs/triggers.md",
+      "before": "None on timeout",
+      "after": "The same limit applies on timeout",
       "expect": ["trigger.output"]
     },
     "docs.trigger.output-table": {

@@ -61,7 +61,7 @@ Here is a session start as it appears in the log. The two timestamps distinguish
 ### Identify the session
 
 <!-- claim[event.log] -->
-At position `412`, `subject` is `session/7f2c9a`. Look up `7f2c9a` in the session list. The wrapper calls the same run `sess-01`. You can follow that name in `data.wrapper_session` even if a report arrived before the daemon had a session record. An early report uses `wrapper-session/<id>` as its subject.
+At position `412`, `subject` is `session/7f2c9a`. Look up `7f2c9a` in the session list. If `session.started` arrives before the daemon has a session record, its subject is `wrapper-session/<id>`. In either case, `data.wrapper_session` holds the wrapper’s ID, `sess-01` in this example.
 
 Other subjects follow the same `<kind>/<id>` convention. A harness change can refer to `harness/<id>` and a lease to `lease/<token>`.
 

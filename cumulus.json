@@ -1495,7 +1495,7 @@
     },
     "event.log": {
       "maxAgeDays": 180,
-      "statement": "The host returns events in position order. Listing after a position excludes it. Tail starts with new events by default. A wrapper report names the session record when known and uses a wrapper-session subject for an early report. A type ending in a dot selects a family. Tail starts from zero if the log identity changes.",
+      "statement": "The host returns events in position order. Listing after a position excludes it. Tail starts with new events by default. A session.started event names the session record when known and uses a wrapper-session subject before the record exists. A type ending in a dot selects a family. Tail starts from zero if the log identity changes.",
       "sources": [
         {"path": ".spec/index.json", "pointer": "/statements/event.log.order/text"},
         {"path": ".spec/index.json", "pointer": "/statements/event.log.order/status"},
@@ -1506,6 +1506,8 @@
         {"path": "crates/vapor-store/src/events.rs", "range": {"start": "pub fn events_after(", "end": "log: log_id(conn)?,"}},
         {"path": "crates/vapor-events/src/map.rs", "range": {"start": "fn reported(wrapper: &str, record: Option<&str>) -> Option<Subject> {", "end": "map.insert(\"wrapper_session\".into(), json!(wrapper));"}},
         {"path": "crates/vapor-events/src/map.rs", "range": {"start": "PoolEvent::SessionStarted {", "end": "json!({ \"provider\": provider.as_str(), \"harness\": account_id.0 }),"}},
+        {"path": "crates/vapor-events/src/map.rs", "line": "(\"session_started\", \"session.started\", \"session/task-01\"),"},
+        {"path": "crates/vapor-events/src/map.rs", "range": {"start": "for (name, event_type, subject) in expected {", "end": "assert_eq!(early.subject.to_string(), expected, \"{name}\");"}},
         {"path": "crates/vapor-events/src/map.rs", "range": {"start": "fn a_wrapper_report_without_a_record_is_not_a_session_subject() {", "end": "assert_eq!(record[0].refs.session, resolved[0].refs.session);"}},
         {"path": "crates/vapor/src/event_cli.rs", "line": "!page.log.is_empty() && page.log != known"},
         {"path": "crates/vapor/src/event_cli.rs", "range": {"start": "EventCommand::Types { json } => {", "end": "for spec in &meta.event_types {"}},
@@ -1521,7 +1523,7 @@
         {"path": "docs/events.md", "quote": "as `vapor event tail` does", "context": "line"}
       ],
       "terms": ["wrapper-session/<id>", "data.wrapper_session", "vapor event tail"],
-      "review": "Read the ls and tail paths and the store query. Compare the sample JSON to a session start with and without a record. Test an after cursor, retention, a restart, and an early wrapper report. Compare an exact filter with a family. Check tail after a database replacement and shutdown with a reader waiting."
+      "review": "Read the ls and tail paths and the store query. Compare the sample JSON to a session start with and without a record. Compare its subject with a limit or approval report. Test an after cursor, retention, and a restart. Compare an exact filter with a family. Check tail after a database replacement and shutdown with a reader waiting."
     },
     "event.content": {
       "maxAgeDays": 180,
@@ -1577,22 +1579,24 @@
     },
     "trigger.output": {
       "maxAgeDays": 180,
-      "statement": "A trigger firing keeps the first 2,048 bytes of each command stream and reports omitted bytes. Its event names the outcome and omits the output. The CLI filters terminal control characters.",
+      "statement": "When a command finishes, a trigger firing keeps the first 2,048 bytes of each stream and reports omitted bytes. The host reserves time for cleanup within the timeout. A timeout leaves both streams empty. The event names the outcome and omits the output. The CLI filters terminal control characters.",
       "sources": [
         {"path": "crates/vapord/src/trigger_runs.rs", "line": "pub(crate) const KEEP_OUTPUT: u64 = 2048;"},
         {"path": "crates/vapord/src/trigger_runs.rs", "line": "const KEEP: crate::plugins::Keep = crate::plugins::Keep::Truncate(KEEP_OUTPUT);"},
-        {"path": "crates/vapord/src/trigger_runs.rs", "range": {"start": "let keep = KEEP;", "end": "stderr_dropped: out.stderr_dropped,"}},
+        {"path": "crates/vapord/src/trigger_runs.rs", "range": {"start": "pub(crate) fn ended(ended: Ended) -> Self {", "end": "stderr_dropped: 0,"}},
+        {"path": "crates/vapord/src/trigger_runs.rs", "range": {"start": "command.process_group(0);", "end": "Err(crate::plugins::Stopped::TimedOut(_)) => Ran::ended(Ended::TimedOut),"}},
         {"path": "crates/vapord/src/plugins.rs", "range": {"start": "pub(crate) async fn read_stream(", "end": "async fn read_tail("}},
-        {"path": "crates/vapord/src/plugins.rs", "range": {"start": "read_stream(child_stdout, keep, max_stdout, \"stdout\"),", "end": "read_stream(child_stderr, keep, MAX_HOOK_OUTPUT_BYTES, \"stderr\"),"}},
-        {"path": "crates/vapord/src/trigger_runs.rs", "range": {"start": "fn kept(text: &str, dropped: u64) -> String {", "end": "(detail, failed, event)"}},
+        {"path": "crates/vapord/src/plugins.rs", "range": {"start": "pub(crate) async fn collect_output(", "end": "Err(error)"}},
+        {"path": "crates/vapord/src/trigger_runs.rs", "range": {"start": "fn kept(text: &str, dropped: u64) -> String {", "end": "action_append(host, firing, index, event_type, data)"}},
         {"path": "crates/vapord/src/trigger_runs.rs", "range": {"start": "let (summary, failed, outcome) = summarize(&ran, ms, timeout_secs);", "end": "let ended = db.end_run(&id, &[report], failed.as_deref(), &results, now())?;"}},
+        {"path": "crates/vapord/src/trigger_runs.rs", "range": {"start": "fn a_result_keeps_bounded_output_with_a_mark_and_names_how_it_ended() {", "end": "assert_eq!(event, json!({\"outcome\": \"timed_out\"}));"}},
         {"path": "crates/vapor/src/trigger_cli.rs", "range": {"start": "pub(crate) fn answer(status: u16, reply: &[u8]) -> Result<String, String> {", "end": ".filter(|&c| c == '\\n' || c == '\\t' || !(c.is_control()))"}}
       ],
       "targets": [
         {"path": "docs/triggers.md", "quote": "Output kept per command", "context": "line"}
       ],
       "terms": ["2,048 bytes of each output stream", "2,048 bytes of standard output"],
-      "review": "Compare a 2,048-byte write with a 5,000-byte write. Check the stored result and the event for the same command. Replay the CLI tests for terminal control characters."
+      "review": "Compare a 2,048-byte write with a 5,000-byte write on each stream. Check the stored result and the event after a zero exit, a nonzero exit, and a timeout after printing. Check the cleanup deadline. Replay the CLI tests for terminal control characters."
     },
     "land.wait": {
       "maxAgeDays": 365,
