@@ -17,7 +17,7 @@ pub struct AppsRequest {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AppsCommand {
-    #[serde(deserialize_with = "empty_list_request")]
+    #[serde(deserialize_with = "crate::no_variant_fields")]
     List,
     Create {
         name: String,
@@ -67,15 +67,6 @@ pub enum AppsCommand {
         file: String,
         selection: Option<Vec<AppProperty>>,
     },
-}
-
-// Serde's internally tagged unit visitor skips unknown fields even under
-// deny_unknown_fields. List accepts only its action, like every other command.
-fn empty_list_request<'de, D: serde::Deserializer<'de>>(d: D) -> Result<(), D::Error> {
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Empty {}
-    Empty::deserialize(d).map(|_| ())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
