@@ -14,8 +14,8 @@
   "development.checks": {
     "assessment": "supported",
     "date": "2026-12-14",
-    "evidence": "Cumulus 0.14.0 matched the trail rule and the Field limit on guide line 118. Both --verify-pin and the historical gate passed at dd70bb04. Substituting commit 96dcc8ce preserved local checksum validation but both comparisons rejected the different index. Both agent guides and the justfile pin vlint 0.9.4. The map showed 21 journeys. The pinned session walk passed at both widths.",
-    "fingerprint": "4767ca51fc058aafb58780a4fbc4c5d58ec6e0f44ecd2f3710f47d06b0aa1482"
+    "evidence": "On 15416179 the signed Cumulus 0.15.0 CLI matched field.evidence to docs/field-memory.md line 118 and valid_body. The accepted trail rule matched behaviour/trail.md line 9. Both trusted checks passed at dd70bb04. Substituting bafa013e passed the local checksum and failed both comparisons. The two agent guides and justfile pin vlint 0.9.4. The map listed 21 journeys. The four search screens matched under both output variables.",
+    "fingerprint": "f48360fedd639c4f0fc47f2f6b864e65a07ddc994f9624f093d939748e20e0a9"
   },
   "development.diagram": {
     "assessment": "supported",
@@ -86,14 +86,20 @@
   "field.replay": {
     "assessment": "supported",
     "date": "2026-12-14",
-    "evidence": "Cumulus 0.14.0 located the one-to-eight limit at guide line 118. Moving the qualification to an untracked file gave no report. Staging it gave one gap in the nested guide. Selecting the new text restored coverage. The shell and Rust replays exercised source and text edits, duplicate locations, absent and expired reviews, and an interrupted refresh. A healthy refresh read the CLI once. After the delay changed from 60 to 90 seconds, keyword and vector search found the old words for repair and withheld citations. The temporary store denied access for a different purpose, protection, expiry, and revocation.",
-    "fingerprint": "ef03a7bee603da2abceda4740421b61e1b060bc804bdeb15e418711d88b0e717"
+    "evidence": "Cumulus 0.12 through 0.15 retrieved the six expected locations and roles with four embeddings. A duplicate with a changed kind or anchor field discarded the export, as did a cached key paired with different text. Identical watches folded once. A moved paragraph reused the embedding. Interrupted, missing, expired, and disputed reviews withheld citations. Making the replay optional reopened review and editing the nearby logind command stayed quiet.",
+    "fingerprint": "03e0c522705979249b30ada59b3367ae40d892fe3c1baf975c305aa9e3e5c1c8"
   },
   "field.search": {
     "assessment": "supported",
     "date": "2026-12-13",
     "evidence": "On c38f5c6c with the app flags in field_cli.rs, the field_evidence tests passed the 16-pin bound and two-position pages. The field_memory tests passed direct links and read restrictions. The cumulus_field example ranked a later match first, kept ties in pin order, followed both empty-page cases, counted one witness, and denied wrong purpose, protected sources, expiry, and revocation. The host reuses the authorized search before any rendering.",
     "fingerprint": "884b683c022ea5dc2c1d75fbdfef55303782dc790a746e9c8621fa772faba674"
+  },
+  "field.write": {
+    "assessment": "supported",
+    "date": "2026-12-14",
+    "evidence": "The writer check in Reader::commit rejects a revision from another actor. The entry records the actor and producing pass. The active pass test read back that attribution. The guide replay decoded both JSON requests in memory. A retry returned its receipt, reuse with another body conflicted, and a stale revision failed. The correction saved revision 2 and the withdrawal saved revision 3. The shell replay withheld citations for a duplicate ID.",
+    "fingerprint": "368f0663d0485f3a21cec30f642095a72bad15f8da144c6de02594e92315ccdf"
   },
   "forum.navigation": {
     "assessment": "supported",
@@ -248,8 +254,8 @@
   "review.passages": {
     "assessment": "supported",
     "date": "2026-12-14",
-    "evidence": "The 0.14.0 asset matched the action and tap. In a disposable checkout, the rollback qualifier reopened only update.rollback. The heading changed no review. The source filter skipped both edits. An expired or absent pro.monthly review blocked the full check and withheld the filtered export. The staged Markdown move reported the former and new locations, then passed with the selector moved. Variants of the base, job, checkout, trigger, and error policy all reopened review. Nearby label changes stayed quiet.",
-    "fingerprint": "cbe8f1a0bdb0673f1cd3db61d5fd08b93da00e29327d450ab9fcbdf88ee6724d"
+    "evidence": "With Cumulus 0.15, an exact move outside the Markdown pattern blocked coverage. Registering the destination and a move between guides both passed. An edited move reported the old path as unregistered. The rollback edit reopened update.rollback and the heading control stayed quiet. Of 128 combinations of change detection, code scope, and both fast jobs, Required accepted only two. Skipping the result check or ignoring a failed job reopened review.",
+    "fingerprint": "f20f0767fd3f9d942d17bc67c3d7da9fa1c9922fe5071415817b68758b26186e"
   },
   "rotation.handoff": {
     "assessment": "supported",
