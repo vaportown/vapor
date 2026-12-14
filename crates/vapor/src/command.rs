@@ -1498,6 +1498,7 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
             Ok(0)
         }
         Command::Tui { override_graphics } => {
+            let _release = crate::update_cli::hold_release();
             let client = VaporClient::from_env()?;
             let mut feed = client.surface_feed().await;
             let initial_snapshot = if feed.is_some() {
@@ -2470,6 +2471,7 @@ async fn run_session_command(
     extra_args: Vec<String>,
     launch: SessionLaunch,
 ) -> Result<i32, String> {
+    let _release = crate::update_cli::hold_release();
     let client = VaporClient::from_env()?;
     let spawned = Arc::new(AtomicBool::new(false));
     let result = run_provider(

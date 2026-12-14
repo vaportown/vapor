@@ -6,8 +6,34 @@
 //! program.
 
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
+
+/// Resolve only the installer's release folders. A standalone program may
+/// intentionally keep helpers beside a link in a different directory.
+pub fn release_program(versions: &Path, program: &Path) -> Option<PathBuf> {
+    let versions = versions.canonicalize().ok()?;
+    let program = program.canonicalize().ok()?;
+    (program.parent()?.parent()? == versions).then_some(program)
+}
+
+/// On macOS current_exe can name the link through `current`. Resolve it once
+/// when the process marks its release, before looking up any sibling helpers.
+pub fn running_program() -> io::Result<PathBuf> {
+    static PROGRAM: OnceLock<PathBuf> = OnceLock::new();
+    if let Some(program) = PROGRAM.get() {
+        return Ok(program.clone());
+    }
+    let exe = std::env::current_exe()?;
+    Ok(PROGRAM
+        .get_or_init(|| {
+            crate::paths::Folders::current()
+                .and_then(|folders| release_program(&folders.data.join("versions"), &exe))
+                .unwrap_or(exe)
+        })
+        .clone())
+}
 
 /// The release archive target this program was built as, the name the release workflow
 /// gives its archive (`aarch64-apple-darwin`, `x86_64-unknown-linux-gnu`, and so on).
@@ -165,8 +191,15 @@ mod tests {
         std::fs::create_dir_all(dir.join("b")).unwrap();
         let link = dir.join("current");
         replace_with_symlink(Path::new("a"), &link).unwrap();
+        let exe = link.join("vapor");
+        std::fs::write(&exe, "old").unwrap();
+        let old = release_program(&dir, &exe).unwrap();
+        assert_eq!(release_program(&dir.join("a"), &exe), None);
         assert_eq!(std::fs::read_link(&link).unwrap(), Path::new("a"));
         replace_with_symlink(Path::new("b"), &link).unwrap();
+        std::fs::write(&exe, "new").unwrap();
+        assert_eq!(std::fs::read(old).unwrap(), b"old");
+        assert_eq!(std::fs::read(exe).unwrap(), b"new");
         assert_eq!(std::fs::read_link(&link).unwrap(), Path::new("b"));
         // A plain file at the name is replaced too.
         let file = dir.join("vapor");

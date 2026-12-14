@@ -347,6 +347,15 @@ pub(crate) fn is_live(state: vapor_proto::TaskState) -> bool {
     matches!(state, Launching | Working | Waiting | Idle)
 }
 
+/// A session can start a sibling helper long after the next update. Keep its
+/// release until the wrapper exits. Pruning clears markers left by a crash.
+pub(crate) fn hold_release() -> Option<tempfile::TempPath> {
+    let program = vapor_os::update::running_program().ok()?;
+    let layout = Context::discover(VERSION).ok()?.layout;
+    let marker = layout.mark_running(&program, VERSION)?;
+    tempfile::TempPath::try_from_path(marker).ok()
+}
+
 /// At most once a day, one line on an interactive terminal about a release the
 /// background check found or installed. Reads only local files.
 pub fn daily_notice() {

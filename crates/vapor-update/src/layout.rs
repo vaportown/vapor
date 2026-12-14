@@ -66,7 +66,7 @@ pub fn is_program(name: &str) -> bool {
             .is_some_and(|rest| rest.is_empty() || rest.starts_with('-'))
 }
 
-/// The prefix of the marker a running `vapord` leaves in its release folder.
+/// The prefix of the marker a running program leaves in its release folder.
 const RUNNING_MARKER: &str = ".running.";
 
 impl Layout {
@@ -277,12 +277,8 @@ impl Layout {
     /// marker, which the process removes when it exits; `None` when `program` is not in
     /// a release folder.
     pub fn mark_running(&self, program: &Path, version: &str) -> Option<PathBuf> {
-        let versions = std::fs::canonicalize(self.versions_dir()).ok()?;
-        let program = std::fs::canonicalize(program).ok()?;
+        let program = vapor_os::update::release_program(&self.versions_dir(), program)?;
         let folder = program.parent()?;
-        if folder.parent() != Some(versions.as_path()) {
-            return None;
-        }
         let marker = folder.join(format!("{RUNNING_MARKER}{}", std::process::id()));
         std::fs::write(&marker, version).ok()?;
         Some(marker)
@@ -312,7 +308,7 @@ impl Layout {
 
     /// Removes release folders no longer needed and returns them. Kept: the one
     /// `current` names, every folder of a version in `keep` (the versions running now),
-    /// every folder a running `vapord` marked, every release newer than `current` (one
+    /// every folder a running program marked, every release newer than `current` (one
     /// rolled back from, or one an installer made and has yet to switch to), and the
     /// [`PREVIOUS_KEPT`] newest versions older than `current`. Without a `current`
     /// nothing is removed. Call it holding the update lock.
