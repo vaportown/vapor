@@ -1,7 +1,7 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-//! Select an enrolled account, a released model, and its highest advertised effort.
+//! Select a harness and a released model. Prefer persistent effort for Astra when offered.
 use crate::{adapter_for, antigravity, claude_usage, codex_rpc, managed_codex, trail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

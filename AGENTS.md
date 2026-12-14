@@ -55,8 +55,9 @@ Before planning public guides, articles, comparisons, or marketing copy, read th
 ## Names and required behaviour (`vapor-spec`)
 
 - [`vaportown/vapor-spec`](https://github.com/vaportown/vapor-spec) defines the name of each Vapor concept and the behaviour each product must show. `.spec/` pins one commit of it, and `.spec/repo.json` lists the components this repository implements: core, tui, plugins, trail, forum, ui, and trail-ui. Use the glossary's words in new code, interface text, and documents: a harness is one AI subscription set up on a machine, a session is one conversation with a harness, a trail is the portable record of a session, and fuel is the normalized cost.
-- CI runs the spec check on every pull request, in the `changes` job that `Required` depends on. It fails when a change adds a use of a name the glossary retired (the counts in `.spec/ledger.json` may only fall), cites a statement that does not exist, or edits the pinned copy. Run it before pushing, with a clone of vapor-spec beside this repository: `VAPOR_SPEC_DIR=../vapor-spec sh ../vapor-spec/tool/ci-check.sh origin/main`.
-- Cite the statement a change implements or tests with a marker comment. The vapor-spec README shows the form, and `cumulus spec show <id>` reads a statement or term from the pinned index.
+- Cite the statement a change implements or tests with a marker comment. The vapor-spec README shows the form. Run `cumulus spec show trail.identity.one-per-session` to read the pinned rule for a session’s trail.
+- With a trusted vapor-spec clone beside this repository, run `cumulus spec check --verify-pin ../vapor-spec --diff-base origin/main`. It compares `.spec/index.json` with the index at the commit in `.spec/lock.json`. A local checksum alone can miss a change to the commit.
+- CI runs the spec check on every pull request, in the `changes` job that `Required` depends on. It fails when a change adds a use of a name the glossary retired (the counts in `.spec/ledger.json` may only fall), cites a statement that does not exist, or edits the pinned copy. Before pushing, run `VAPOR_SPEC_DIR=../vapor-spec sh ../vapor-spec/tool/ci-check.sh origin/main` with the trusted clone. This gate runs the checker from the pinned commit.
 - Never edit `.spec/index.json` or `.spec/lock.json` by hand, and never raise a count in `.spec/ledger.json`. An exception in `.spec/repo.json` needs a reason a reviewer would accept. The exceptions for `crates/`, `scripts/`, `proofs/`, the TLA+ models and their trace validator, and the example plugins end when the rename plan reaches their identifiers and wire names; documents stay counted.
 
 ---
@@ -151,7 +152,7 @@ Claude Code, Codex, and Antigravity follow the same delivery workflow for change
 
 ## Review documentation with Cumulus
 
-Use [Cumulus](https://github.com/vaportown/cumulus) 0.12 or later to find passages that need review in the README, manuals, and agent guide. Install the native CLI with `brew install vaportown/tap/cumulus`. Run these commands from this directory, replacing `origin/main` with the pull request base if it differs.
+Use [Cumulus](https://github.com/vaportown/cumulus) 0.13 or later to compare the spec pin and find passages that need review in the README, manuals, and agent guide. Install the native CLI with `brew install vaportown/tap/cumulus`. Run these commands from this directory, replacing `origin/main` with the pull request base if it differs.
 
 <!-- watch[review.passages] -->
 ```sh
@@ -186,8 +187,8 @@ CI requires evidence for every claim. Changes to the source, the passage around 
 From this directory, inspect the fixtures, then run a headless session replay with Bun and Node.js 22.18 or later.
 
 ```bash
-bunx --package https://github.com/vaportown/vlint/releases/download/v0.9.2/vaportown-vlint-0.9.2.tgz vlint map --summary
-bunx --package https://github.com/vaportown/vlint/releases/download/v0.9.2/vaportown-vlint-0.9.2.tgz vlint walk find-session
+bunx --package https://github.com/vaportown/vlint/releases/download/v0.9.3/vaportown-vlint-0.9.3.tgz vlint map --summary
+bunx --package https://github.com/vaportown/vlint/releases/download/v0.9.3/vaportown-vlint-0.9.3.tgz vlint walk find-session
 ```
 
 The session replay uses the shipping key handler and renderer. It saves SVG cell grids under `.vlint/walks/`. For a group, replace `walk find-session` with `walk find-session inspect-pool read-forum`. The runner executes a shared command once and checks each requested goal against its own steps.

@@ -100,7 +100,10 @@ On Mac, select a Mission and choose **Discuss routing** under **Routing**. The i
 | Complex reasoning and engineering | Astra, Fable, Carbon, Opus, Neon, Sol |
 | Routine work | Opus, Neon, Sol |
 
-Run `vapor routing preview taste` in the project to see the models available through that host's harnesses. At launch, Vapor asks the eligible provider CLIs for their current models. It selects the newest supported release in the first available family and requests its highest advertised effort.
+Run `vapor routing preview taste` in the project to see the models available through that host's harnesses. At launch, Vapor asks the eligible provider CLIs for their current models. It selects the newest supported release in the first available family.
+
+<!-- claim[mission.effort] -->
+For Astra, Vapor requests `persistent` whenever Codex offers it, even alongside `max` or `ultra`. If Astra lacks `persistent`, Vapor follows the same rule as for other models. It requests the highest effort level it recognizes in the model’s advertised list.
 
 Vapor checks managed CLI installations for updates before launch, up to once every six hours after a successful check. A failed update can retry after a minute. Package-manager installations follow their own update channel. Each harness must advertise a model before Vapor can select it. A new goal can use a different work class, and harness switches follow your family order.
 
