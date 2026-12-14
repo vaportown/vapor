@@ -1383,7 +1383,14 @@ fn run_claude_warm_or_cold(
     review.check()?;
     let (command, _dir) =
         isolated_command(choice.provider, account, None, &judge_argv(&choice.model))?;
-    run_decoded(command, prompt, timeout, review, review_verdict)
+    run_decoded(
+        command,
+        prompt,
+        timeout,
+        review,
+        Purpose::Review,
+        review_verdict,
+    )
 }
 
 fn read_claude_stream_verdict(
@@ -1504,7 +1511,14 @@ fn run_codex_isolated(
         let args = codex_judge_argv(model, &schema_path);
         review.check()?;
         let (command, _dir) = isolated_command(choice.provider, account, None, &args)?;
-        run_decoded(command, prompt, budget, review, parse_codex_jsonl)
+        run_decoded(
+            command,
+            prompt,
+            budget,
+            review,
+            Purpose::Review,
+            parse_codex_jsonl,
+        )
     };
     let started = Instant::now();
     match attempt(model, timeout) {
@@ -1700,11 +1714,18 @@ fn inherited_config_dir(
     inherited.filter(|dir| !dir.is_empty())
 }
 
+#[derive(Clone, Copy)]
+enum Purpose {
+    Review,
+    // A failed summary can still carry a valid usage receipt.
+    Raw,
+}
+
 // spec[impl approval-request.judge.unavailable]
 // A single-shot client can report a final failure and stall while exiting.
 // Only a failure can end the wait early. A verdict needs the complete
 // output, a successful exit, and the input receipt.
-fn read_final_output(stdout: impl Read) -> Result<Vec<u8>, String> {
+fn read_final_output(stdout: impl Read, purpose: Purpose) -> Result<Vec<u8>, String> {
     let mut reader = BufReader::new(stdout).take(MAX_OUTPUT_BYTES as u64 + 1);
     let mut bytes = Vec::new();
     loop {
@@ -1714,6 +1735,9 @@ fn read_final_output(stdout: impl Read) -> Result<Vec<u8>, String> {
                 bytes.clear();
             }
             return Ok(bytes);
+        }
+        if matches!(purpose, Purpose::Raw) {
+            continue;
         }
         let line = &bytes[start..];
         let Ok(event) = serde_json::from_slice::<Value>(line) else {
@@ -1741,7 +1765,9 @@ fn run_process(
     timeout: Duration,
     review: Review<'_>,
 ) -> Result<Vec<u8>, String> {
-    run_decoded(command, prompt, timeout, review, |bytes| Ok(bytes.to_vec()))
+    run_decoded(command, prompt, timeout, review, Purpose::Raw, |bytes| {
+        Ok(bytes.to_vec())
+    })
 }
 
 /// Send the question on stdin. Parse at EOF so an unusable reply can end
@@ -1752,6 +1778,7 @@ fn run_decoded<T>(
     prompt: &str,
     timeout: Duration,
     review: Review<'_>,
+    purpose: Purpose,
     decode: fn(&[u8]) -> Result<T, String>,
 ) -> Result<T, String> {
     review.check()?;
@@ -1782,7 +1809,7 @@ fn run_decoded<T>(
     });
     let (sent, output) = mpsc::channel();
     thread::spawn(move || {
-        let _ = sent.send(read_final_output(stdout));
+        let _ = sent.send(read_final_output(stdout, purpose));
     });
 
     // An exited client can leave its input pipe open in another process.
@@ -3024,11 +3051,13 @@ mod tests {
                exec 0<&-
                kill -STOP "$$""#,
         ]);
-        let error = run_process(
+        let error = run_decoded(
             command,
             &"x".repeat(2 * 1024 * 1024),
             Duration::from_secs(5),
             Review::ALWAYS,
+            Purpose::Review,
+            parse_codex_jsonl,
         )
         .unwrap_err();
         assert_eq!(error, "the reviewer reported a usage limit");
@@ -3363,7 +3392,14 @@ mod tests {
                printf '%s\n' '{"type":"turn.failed","error":{"message":"rate_limit_error"}}'
                kill -STOP "$$""#,
         ]);
-        let result = run_process(command, "question", Duration::from_secs(2), Review::ALWAYS);
+        let result = run_decoded(
+            command,
+            "question",
+            Duration::from_secs(2),
+            Review::ALWAYS,
+            Purpose::Review,
+            parse_codex_jsonl,
+        );
         assert_eq!(result.unwrap_err(), "the reviewer reported a usage limit");
     }
 
@@ -3375,7 +3411,14 @@ mod tests {
             "-c",
             r#"cat >/dev/null; printf ' \n'; exec 1>&-; kill -STOP "$$""#,
         ]);
-        let result = run_process(command, "question", Duration::from_secs(2), Review::ALWAYS);
+        let result = run_decoded(
+            command,
+            "question",
+            Duration::from_secs(2),
+            Review::ALWAYS,
+            Purpose::Review,
+            parse_codex_jsonl,
+        );
         assert_eq!(result.unwrap_err(), "the reviewer closed its output");
     }
 
@@ -3411,13 +3454,13 @@ mod tests {
         // The returned diagnostic stays independent of the client's text.
         let error = br#"{"type":"result","is_error":true,"result":"rate_limit_error details"}"#;
         assert_eq!(
-            read_final_output(&error[..]).unwrap_err(),
+            read_final_output(&error[..], Purpose::Review).unwrap_err(),
             "the reviewer reported a usage limit"
         );
         let recovered = br#"{"type":"error","message":"retrying"}
 {"type":"item.completed","item":{"type":"agent_message","text":"{\"decision\":\"approve\",\"rationale\":\"ok\"}"}}
 "#;
-        let reply = read_final_output(&recovered[..]).unwrap();
+        let reply = read_final_output(&recovered[..], Purpose::Review).unwrap();
         assert_eq!(reply, recovered);
         assert!(matches!(
             parse_codex_jsonl(&reply),
@@ -3476,6 +3519,7 @@ mod tests {
             "question",
             Duration::from_secs(2),
             Review::ALWAYS,
+            Purpose::Review,
             parse_codex_jsonl,
         );
         assert_eq!(
@@ -3514,6 +3558,7 @@ mod tests {
                     "question",
                     Duration::from_secs(2),
                     Review::ALWAYS,
+                    Purpose::Review,
                     parse_codex_jsonl,
                 );
                 assert_eq!(result.unwrap_err(), expected, "{end}");
@@ -3570,7 +3615,7 @@ mod tests {
 {"type":"turn.failed","error":{"message":"model_not_found"}}
 "#;
         assert_eq!(
-            read_final_output(&stream[..]).unwrap_err(),
+            read_final_output(&stream[..], Purpose::Review).unwrap_err(),
             parse_codex_jsonl(stream).unwrap_err()
         );
     }
@@ -3596,10 +3641,41 @@ mod tests {
     fn reviewer_output_intermediate_error_cannot_end_a_recovered_turn() {
         let stream = br#"{"type":"error","is_error":true,"message":"retrying"}
 {"type":"item.completed","item":{"type":"agent_message","text":"{\"decision\":\"escalate\",\"rationale\":\"ask\"}"}}"#;
-        let output = read_final_output(&stream[..]).unwrap();
+        let output = read_final_output(&stream[..], Purpose::Review).unwrap();
         assert!(matches!(
             parse_codex_jsonl(&output),
             Ok(Verdict::Escalate { .. })
+        ));
+    }
+
+    // spec[verify mission.system.receipt] spec[verify approval-request.judge.unavailable]
+    #[test]
+    fn raw_digest_transport_keeps_metered_errors_on_successful_exit() {
+        let receipt = serde_json::json!({
+            "type": "result", "is_error": true, "subtype": "error_max_turns",
+            "structured_output": {"decision": "approve", "rationale": "Tests only."},
+            "num_turns": 1, "modelUsage": {"claude-sonnet-4-6": {}},
+            "usage": {"input_tokens": 120, "output_tokens": 27,
+                      "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0},
+            "duration_api_ms": 500
+        });
+        let mut command = Command::new("sh");
+        command.env_clear().args([
+            "-c",
+            r#"/bin/cat >/dev/null && printf '%s\n' "$1""#,
+            "digest",
+            &receipt.to_string(),
+        ]);
+        let raw = run_process(command, "question", Duration::from_secs(2), Review::ALWAYS)
+            .expect("a metered result must reach the digest parser");
+        assert_eq!(serde_json::from_slice::<Value>(&raw).unwrap(), receipt);
+        assert!(review_verdict(&raw).is_err());
+        let mut success = receipt;
+        success["is_error"] = Value::Bool(false);
+        success["subtype"] = Value::from("success");
+        assert!(matches!(
+            review_verdict(&serde_json::to_vec(&success).unwrap()),
+            Ok(Verdict::Approve { .. })
         ));
     }
 
