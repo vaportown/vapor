@@ -41,7 +41,6 @@ pub fn post_json(
 }
 
 /// Like [`post_json`], with a check that the caller needs the reply.
-#[cfg(unix)]
 pub fn post_json_while(
     socket: &Path,
     path: &str,
@@ -49,6 +48,22 @@ pub fn post_json_while(
     timeout: Duration,
     max_bytes: usize,
     current: impl Fn() -> bool,
+) -> io::Result<(u16, Vec<u8>)> {
+    post_json_with_body_if(socket, path, body, timeout, max_bytes, current, |_| true)
+}
+
+/// Like [`post_json_while`], but read a response body only for selected statuses.
+/// For other statuses, return the status and an empty buffer as soon as the
+/// complete header passes the usual checks.
+#[cfg(unix)]
+pub fn post_json_with_body_if(
+    socket: &Path,
+    path: &str,
+    body: &[u8],
+    timeout: Duration,
+    max_bytes: usize,
+    current: impl Fn() -> bool,
+    read_body: impl Fn(u16) -> bool,
 ) -> io::Result<(u16, Vec<u8>)> {
     use socket2::{Domain, SockAddr, Socket, Type};
     use std::io::{Read as _, Write as _};
@@ -102,6 +117,23 @@ pub fn post_json_while(
         }
     }
 
+    read_response(max_bytes, read_body, |buf| {
+        loop {
+            stream.set_read_timeout(Some(remaining_or_timeout()?))?;
+            match stream.read(buf) {
+                Err(e) if retry(&e) => continue,
+                result => return result,
+            }
+        }
+    })
+}
+
+#[cfg(any(unix, test))]
+fn read_response(
+    max_bytes: usize,
+    read_body: impl Fn(u16) -> bool,
+    mut receive: impl FnMut(&mut [u8]) -> io::Result<usize>,
+) -> io::Result<(u16, Vec<u8>)> {
     let mut raw = Vec::new();
     let mut parsed_head: Option<ParsedHead> = None;
     let mut buf = [0u8; 4096];
@@ -128,6 +160,9 @@ pub fn post_json_while(
             }
         } else if let Some(sep) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
             let head = parse_http_head(&raw[..sep], sep + 4, max_bytes)?;
+            if !read_body(head.status) {
+                return Ok((head.status, Vec::new()));
+            }
             parsed_head = Some(head);
             continue;
         } else if raw.len() > MAX_HEADER_BYTES {
@@ -144,27 +179,25 @@ pub fn post_json_while(
             ));
         }
 
-        let rem = remaining_or_timeout()?;
-        stream.set_read_timeout(Some(rem))?;
-        match stream.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => raw.extend_from_slice(&buf[..n]),
-            Err(e) if retry(&e) => continue,
-            Err(e) => return Err(e),
+        let n = receive(&mut buf)?;
+        if n == 0 {
+            break;
         }
+        raw.extend_from_slice(&buf[..n]);
     }
 
     parse_http_response(&raw, max_bytes)
 }
 
 #[cfg(not(unix))]
-pub fn post_json_while(
+pub fn post_json_with_body_if(
     _socket: &Path,
     path: &str,
     _body: &[u8],
     _timeout: Duration,
     _max_bytes: usize,
     _current: impl Fn() -> bool,
+    _read_body: impl Fn(u16) -> bool,
 ) -> io::Result<(u16, Vec<u8>)> {
     validate_path(path)?;
     Err(crate::unsupported("local Unix socket HTTP"))
@@ -459,6 +492,48 @@ mod tests {
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
         assert!(sent.get());
         assert_eq!(connection.into_inner().unwrap().read(&mut [0]).unwrap(), 0);
+    }
+
+    // spec[verify approval-request.judge.unavailable]
+    #[test]
+    fn a_local_review_does_not_wait_for_an_unusable_body() {
+        for (status, headers) in [
+            (503, "Content-Length: 20\r\n"),
+            (404, "Connection: keep-alive\r\n"),
+            (429, "Transfer-Encoding: chunked\r\n"),
+            (204, ""),
+        ] {
+            let head = format!("HTTP/1.1 {status} Status\r\n{headers}\r\n");
+            // Deliver one byte per read. Fail if the client asks for a body.
+            let mut bytes = head.bytes();
+            let result = read_response(
+                4096,
+                |s| s == 200,
+                |buf| {
+                    buf[0] = bytes.next().expect("read past the header");
+                    Ok(1)
+                },
+            );
+            assert_eq!(result.unwrap(), (status, Vec::new()));
+            assert_eq!(bytes.next(), None);
+        }
+    }
+
+    #[test]
+    fn selected_bodies_must_finish_and_unfiltered_calls_keep_error_bodies() {
+        use std::io::Read as _;
+        let read =
+            |mut input: &[u8], all| read_response(4096, |s| all || s == 200, |buf| input.read(buf));
+        let error = b"HTTP/1.1 503 Busy\r\nContent-Length: 4\r\n\r\nbusy";
+        assert_eq!(read(error, true).unwrap(), (503, b"busy".to_vec()));
+        assert_eq!(read(error, false).unwrap(), (503, Vec::new()));
+        let ok = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ntrue";
+        assert_eq!(read(ok, false).unwrap(), (200, b"true".to_vec()));
+        assert_eq!(
+            read(&ok[..ok.len() - 1], false).unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+        assert!(read(b"HTTP/1.1 503 Busy\r\nContent-Length: bad\r\n\r\n", false).is_err());
     }
 
     #[cfg(unix)]
