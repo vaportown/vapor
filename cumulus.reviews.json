@@ -283,9 +283,9 @@
   },
   "rotation.order": {
     "assessment": "supported",
-    "date": "2026-12-13",
-    "evidence": "On cc1bb8e7 with #404, traced admission through CheckOriginalBeforeStop to the input and output checks under the target lock. Original progress and pending input prevent a stop. The original-progress PTY, queued writer checks, and all seven rotation tests including the arbitrary-event property passed on the same sources.",
-    "fingerprint": "6e4123cf4479bcba97975ca96a34017554d25ae16fc53e1024dbeb791658e0d7"
+    "date": "2026-12-14",
+    "evidence": "On f18adae7 (PR #478), traced replacement admission through CheckOriginalBeforeStop to CommitInPlaceSwap. Only the mode reset and restore logic after active.kill_and_reap() changed; original progress and pending input still cancel before stop. All 7 vapor-core rotation tests (including safety_invariants_hold_for_arbitrary_event_sequences) and real_pty_original_progress_during_admission_cancels_the_rotation passed.",
+    "fingerprint": "aeb4f1b6b3895b785368874ca477c64bf6c9664ee33065ea34c0d1c57d31d06b"
   },
   "rotation.reset": {
     "assessment": "supported",
