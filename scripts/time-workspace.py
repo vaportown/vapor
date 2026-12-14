@@ -16,8 +16,7 @@ from pathlib import Path
 
 CRATES = Path(__file__).resolve().parents[1] / "crates"
 PTY = "e2e_pty_rotation"
-# Start the longest suites first so either worker can pick up smaller
-# targets as it finishes.
+# Start the longest suites first. Each free worker takes the next target.
 EARLY = (
     ("vapor-store", "lib"), ("vapord", "lib"), ("vapor", "lib"),
     ("vapord", "daemon_api"), ("vapor-sim", "dst_suite"),
@@ -213,7 +212,7 @@ def run_suites(groups, pty):
             print(f"Could not start {label or 'Cargo tests'} ({reason})", file=sys.stderr)
             return 1, []
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
         results = list(pool.map(invoke, groups))
     # The PTY tests already schedule their own workers. Run them alone,
     # inside the timer, even when an earlier suite failed.
