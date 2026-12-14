@@ -21,16 +21,53 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # second run of their own binary. The guard in crates/vapord/src/long_run.rs checks that
 # this list is exactly the ignored unit tests (but one needing a Rex install).
 VAPORD_LONG_RUN=(
+  approvals::tests::a_trail_without_record_approvals_is_detected
   auto_claim::tests::probe_claims_once_for_an_exhausted_native_account
   auto_claim::tests::probe_keeps_the_credit_when_a_condition_is_missing
+  auto_claim::tests::probe_refreshes_the_native_login_display
   auto_claim::tests::uncertain_or_unconfirmed_claims_are_not_retried_after_the_cooldown
+  claude_login::tests::a_browser_error_never_reaches_the_response_or_the_record
+  claude_login::tests::a_different_browser_login_aborts_without_a_click_and_opens_the_record
+  claude_login::tests::a_panicking_renewal_is_a_failure_with_the_retry_wait
+  claude_login::tests::a_probe_pass_reads_the_expiry_of_a_profile_one_harness_owns
+  claude_login::tests::a_renewal_clicks_authorize_once_verifies_the_new_expiry_and_clears_the_record
+  claude_login::tests::a_sign_in_that_lands_inside_the_window_counts_as_a_failure
+  claude_login::tests::an_unreachable_browser_stops_before_claude_code_starts
+  missions::tests::lost_launch_claim_refunds_once_and_fences_a_late_wrapper
+  missions::tests::mission_authority_checkpoint_and_incomplete_receipt_survive_recovery
   plugins::tests::cancelled_routing_hook_stops_its_owned_descendant
+  plugins::tests::capability_plugin_handles_claim_reset_and_diagnostic_stdout
+  plugins::tests::hook_group_rejects_a_live_child_outside_its_owned_group
+  plugins::tests::invalid_action_diagnostics_do_not_echo_response_values
   plugins::tests::max_concurrency_serializes_parallel_invocations
+  plugins::tests::observer_plugin_receives_exact_session_ended_json
+  plugins::tests::plugin_processes_do_not_inherit_daemon_auth_or_relay_tokens
+  plugins::tests::routing_execution_deadline_kills_and_reaps_the_owned_child
   plugins::tests::routing_timeout_stops_descendant_after_its_parent_exits
   plugins::tests::slow_plugin_is_killed_on_timeout
+  plugins::tests::test_plugin_runs_named_hook_and_returns_stdout_summary
+  plugins::tests::the_example_plugins_load_and_the_example_namer_answers
+  probe::tests::a_global_agy_meter_cannot_be_copied_to_multiple_accounts
+  probe::tests::probes_antigravity_via_agy_usage_json
   probe::tests::probes_multiple_accounts_concurrently
+  probe::tests::probes_native_claude_and_codex_with_json_fallback
   probe::tests::refresh_respects_native_claude_signout_and_profile_scope
+  rex_client::tests::a_rex_query_that_never_answers_is_stopped_at_the_deadline
+  rex_client::tests::cli_rex_client_list_sessions_inspects_and_focus_skips_cli_clients
+  rex_client::tests::focus_is_one_rex_call
+  rex_client::tests::focus_reports_an_app_that_did_not_switch_and_a_closed_session
+  rex_client::tests::focus_with_no_rex_server_finds_no_session
   rex_client::tests::list_sessions_inspects_sessions_together
+  rex_client::tests::missing_replies::a_legacy_rex_gets_only_one_launch_after_a_lost_reply
+  rex_client::tests::missing_replies::a_post_send_disconnect_uses_the_guarded_replay
+  rex_client::tests::missing_replies::a_recorded_launch_recovers_the_same_request_on_the_same_rex_instance
+  rex_client::tests::missing_replies::a_resume_retries_the_exact_rex_request_after_a_lost_acknowledgement
+  rex_client::tests::missing_replies::a_split_never_confirms_or_closes_the_anchor_as_the_new_pane
+  rex_client::tests::missing_replies::an_unresponsive_initial_resume_leaves_the_launch_uncertain
+  rex_client::tests::missing_replies::focus_that_gets_no_answer_fails_and_starts_nothing_more
+  rex_client::tests::missing_replies::refusal_or_lost_reply_then_restart_does_not_fall_back_to_another_launch
+  rex_client::tests::missing_replies::retry_failure_does_not_turn_a_missing_launch_receipt_into_a_rejection
+  scoped_settings::tests::mission_selection_uses_the_release_available_after_preview
 )
 
 # Every step selects what the timed run selects, so the test binaries it built are

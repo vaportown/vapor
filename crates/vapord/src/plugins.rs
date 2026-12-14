@@ -1970,6 +1970,7 @@ enabled = false
 
     #[cfg(unix)]
     #[tokio::test]
+    #[ignore = "after the timed run: starts a plugin script and polls its output (scripts/long-tests.sh)"]
     async fn observer_plugin_receives_exact_session_ended_json() {
         let tmp = TempDir::new("observer");
         let script = tmp.path().join("tokscale-mock.sh");
@@ -2026,6 +2027,7 @@ enabled = false
 
     #[cfg(unix)]
     #[tokio::test]
+    #[ignore = "after the timed run: starts a plugin script (scripts/long-tests.sh)"]
     async fn capability_plugin_handles_claim_reset_and_diagnostic_stdout() {
         let tmp = TempDir::new("capability");
         let script = tmp.path().join("claude-reset-mock.sh");
@@ -2197,6 +2199,7 @@ echo '{{"status":"submitted"}}'
 
     #[cfg(unix)]
     #[tokio::test]
+    #[ignore = "after the timed run: starts a plugin script (scripts/long-tests.sh)"]
     async fn test_plugin_runs_named_hook_and_returns_stdout_summary() {
         let tmp = TempDir::new("test_plugin");
         let script = tmp.path().join("echo-hook.sh");
@@ -2271,6 +2274,7 @@ echo '{{"status":"submitted"}}'
     }
     #[cfg(unix)]
     #[tokio::test]
+    #[ignore = "after the timed run: starts a plugin script (scripts/long-tests.sh)"]
     async fn invalid_action_diagnostics_do_not_echo_response_values() {
         let tmp = TempDir::new("response-redaction");
         let script = tmp.path().join("hook.sh");
@@ -2309,6 +2313,7 @@ printf '%s\n' '{"provider":"sensitive-plugin-output"}'
     }
     #[cfg(unix)]
     #[tokio::test]
+    #[ignore = "after the timed run: waits on a plugin timeout and reaps its child (scripts/long-tests.sh)"]
     async fn routing_execution_deadline_kills_and_reaps_the_owned_child() {
         // The child has no way to exit until the routing deadline stops it.
         let mut child = Command::new("/bin/sh")
@@ -2464,6 +2469,7 @@ with socket.socket(socket.AF_UNIX) as connection:
 
     #[cfg(unix)]
     #[tokio::test]
+    #[ignore = "after the timed run: starts a child process (scripts/long-tests.sh)"]
     async fn hook_group_rejects_a_live_child_outside_its_owned_group() {
         let mut child = Command::new("/bin/cat")
             .stdin(Stdio::piped())
@@ -2507,6 +2513,7 @@ with socket.socket(socket.AF_UNIX) as connection:
     }
     #[cfg(unix)]
     #[tokio::test]
+    #[ignore = "after the timed run: starts the example plugin script (scripts/long-tests.sh)"]
     async fn the_example_plugins_load_and_the_example_namer_answers() {
         use std::os::unix::fs::PermissionsExt;
 
@@ -2640,6 +2647,7 @@ with socket.socket(socket.AF_UNIX) as connection:
 
     #[cfg(unix)]
     #[tokio::test]
+    #[ignore = "after the timed run: re-runs this binary as a child (scripts/long-tests.sh)"]
     async fn plugin_processes_do_not_inherit_daemon_auth_or_relay_tokens() {
         if std::env::var_os("VAPOR_TEST_SCRUB_SUBPROC").is_none() {
             let exe = std::env::current_exe().expect("current test binary");
@@ -2647,6 +2655,7 @@ with socket.socket(socket.AF_UNIX) as connection:
                 .args([
                     "--exact",
                     "plugins::tests::plugin_processes_do_not_inherit_daemon_auth_or_relay_tokens",
+                    "--include-ignored",
                     "--nocapture",
                 ])
                 .env("VAPOR_TEST_SCRUB_SUBPROC", "1")
@@ -2654,10 +2663,10 @@ with socket.socket(socket.AF_UNIX) as connection:
                 .env("VAPOR_AUTH_TOKEN", "secret-auth-token")
                 .output()
                 .expect("spawn child test process");
+            let stdout = String::from_utf8_lossy(&out.stdout);
             assert!(
-                out.status.success(),
-                "subproc test failed:\nstdout: {}\nstderr: {}",
-                String::from_utf8_lossy(&out.stdout),
+                out.status.success() && stdout.contains("test result: ok. 1 passed;"),
+                "subproc test failed:\nstdout: {stdout}\nstderr: {}",
                 String::from_utf8_lossy(&out.stderr)
             );
             return;

@@ -379,6 +379,7 @@ fn browser_with(f: &Fixture, email: &'static str, mode: &'static str) -> Seen {
 }
 
 #[tokio::test]
+#[ignore = "after the timed run: starts mock Claude and browser scripts (scripts/long-tests.sh)"]
 async fn a_renewal_clicks_authorize_once_verifies_the_new_expiry_and_clears_the_record() {
     let f = fixture().await;
     let now = DaemonState::now_secs();
@@ -431,6 +432,7 @@ async fn a_renewal_clicks_authorize_once_verifies_the_new_expiry_and_clears_the_
 // Regression: a browser profile signed in to another Claude login is never
 // authorized for this harness; the person gets the record instead.
 #[tokio::test]
+#[ignore = "after the timed run: starts mock Claude and browser scripts (scripts/long-tests.sh)"]
 async fn a_different_browser_login_aborts_without_a_click_and_opens_the_record() {
     let f = fixture().await;
     let (browser, clicks, shown, closed) = browser_for(&f, "someone@example.org");
@@ -501,6 +503,7 @@ async fn one_profile_folder_runs_one_login_at_a_time() {
 }
 
 #[tokio::test]
+#[ignore = "after the timed run: starts mock Claude script for each probe (scripts/long-tests.sh)"]
 async fn a_probe_pass_reads_the_expiry_of_a_profile_one_harness_owns() {
     let f = fixture().await;
     let home = f.profile.parent().unwrap().to_path_buf();
@@ -589,6 +592,7 @@ async fn the_renew_action_starts_a_renewal() {
 // Regression: Vapor Browser's navigation errors quote the sign-in URL, which carries
 // OAuth state. Neither the response nor the record may repeat them.
 #[tokio::test]
+#[ignore = "after the timed run: starts mock Claude and browser scripts (scripts/long-tests.sh)"]
 async fn a_browser_error_never_reaches_the_response_or_the_record() {
     let f = fixture().await;
     let (browser, ..) = browser_with(&f, EMAIL, "open-error");
@@ -612,6 +616,7 @@ async fn a_browser_error_never_reaches_the_response_or_the_record() {
 }
 
 #[tokio::test]
+#[ignore = "after the timed run: starts mock Claude and browser scripts (scripts/long-tests.sh)"]
 async fn a_sign_in_that_lands_inside_the_window_counts_as_a_failure() {
     let f = fixture().await;
     let status = |at: &str| {
@@ -634,6 +639,7 @@ async fn a_sign_in_that_lands_inside_the_window_counts_as_a_failure() {
 }
 
 #[tokio::test]
+#[ignore = "after the timed run: starts mock Claude script (scripts/long-tests.sh)"]
 async fn an_unreachable_browser_stops_before_claude_code_starts() {
     let f = fixture().await;
     let (browser, ..) = browser_with(&f, EMAIL, "down");
@@ -648,6 +654,7 @@ async fn an_unreachable_browser_stops_before_claude_code_starts() {
 }
 
 #[tokio::test]
+#[ignore = "after the timed run: starts mock Claude script (scripts/long-tests.sh)"]
 async fn a_panicking_renewal_is_a_failure_with_the_retry_wait() {
     let f = fixture().await;
     let (browser, ..) = browser_with(&f, EMAIL, "panic");
