@@ -338,8 +338,8 @@
   "session.continuation": {
     "assessment": "supported",
     "date": "2026-12-14",
-    "evidence": "At 56ec6ece, 34 interruption and 40 autopilot tests covered the initial 15-second wait, 30-minute cap, six-hour window, thirteenth failure, provider limits, intervening input, and changed drafts. The command test confirmed opt-out by flag and environment. Compared the trigger guide and continuation prompt with the client settings.",
-    "fingerprint": "467a1720abae6f7c12600ac8477ef0a614f6492154bcf3eb7be740c8a418e496"
+    "evidence": "crates/vapor/src/swap.rs, rebased on origin/main eaddd2bc, cargo test -p vapor --lib (515 passed) and cumulus test (1071 passed); only removed unused mut from draft_shown binding while continuation retry schedule, idle-only prompt_echo, and guide/README wording remain unchanged.",
+    "fingerprint": "d71011ed075305a4e54b43d577780a43909c2dd52ba67b0b74a48d52b16d61dd"
   },
   "spaces.terminal": {
     "assessment": "supported",

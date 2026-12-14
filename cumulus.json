@@ -1077,7 +1077,7 @@
         {"path": "crates/vapor-providers/src/interrupted.rs", "range": {"start": "/// The first retry waits this long after the failure. Each further failure of the", "end": "/// What kind of failure ended the latest turn."}},
         {"path": "crates/vapor-providers/src/interrupted.rs", "range": {"start": "use ContinuationDecision::{Continue, LeaveToPerson, WaitUntil};", "end": "WaitUntil(due)"}},
         {"path": "crates/vapor/src/autopilot.rs", "range": {"start": "if let Some((due, typed_ms)) = self.pending_enter {", "end": "return ContinueAction::Type(b\"\\r\".to_vec());"}},
-        {"path": "crates/vapor/src/swap.rs", "range": {"start": "let mut draft_shown = |text: &str| {", "end": "continuation.tick_in_editor("}},
+        {"path": "crates/vapor/src/swap.rs", "range": {"start": "let draft_shown = |text: &str| {", "end": "continuation.tick_in_editor("}},
         {"path": "crates/vapor/src/command.rs", "line": "config.auto_continue = autopilot.continue_turns;"},
         {"path": "crates/vapor/src/swap.rs", "line": "Continuation::new(self.config.auto_continue, unix_ms(active.started_at))"},
         {"path": "crates/vapor-providers/src/interrupted.rs", "line": "pub const CONTINUE_PROMPT: &str = \"Continue the interrupted turn from the last confirmed result. Check completed work before repeating any action.\";"},

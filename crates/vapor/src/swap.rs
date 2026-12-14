@@ -4024,20 +4024,16 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 inbox.verify_selection_recipient(child, active.provider, &active.account.id.0);
                 let allow_working_draft = inbox.typing_allows_working();
                 let mut inbox_draft_shown = |text: &str| {
-                    view.approval.is_none()
-                        && if allow_working_draft {
-                            vapor_vt::prompt_echo_while_working(
-                                to_vt_provider(active.provider),
-                                &active.screen,
-                                text,
-                            )
-                        } else {
-                            vapor_vt::prompt_echo(
-                                to_vt_provider(active.provider),
-                                &active.screen,
-                                text,
-                            )
-                        } == Some(vapor_vt::PromptEcho::Complete)
+                    let echo = if allow_working_draft {
+                        vapor_vt::prompt_echo_while_working(
+                            to_vt_provider(active.provider),
+                            &active.screen,
+                            text,
+                        )
+                    } else {
+                        vapor_vt::prompt_echo(to_vt_provider(active.provider), &active.screen, text)
+                    };
+                    view.approval.is_none() && matches!(echo, Some(vapor_vt::PromptEcho::Complete))
                 };
                 match inbox.tick(inbox_seen, &active.modes, &mut inbox_draft_shown) {
                     InboxAction::Type(bytes) => {
@@ -11750,11 +11746,14 @@ esac
         ));
         let (seen2, _, _) = make_seen(pace.idle_settle + pace.enter_delay, false, inbox.holding());
         let mut draft_shown = |text: &str| {
-            vapor_vt::prompt_echo_while_working(
-                vapor_vt::ProviderKind::Antigravity,
-                &draft_screen,
-                text,
-            ) == Some(vapor_vt::PromptEcho::Complete)
+            matches!(
+                vapor_vt::prompt_echo_while_working(
+                    vapor_vt::ProviderKind::Antigravity,
+                    &draft_screen,
+                    text,
+                ),
+                Some(vapor_vt::PromptEcho::Complete)
+            )
         };
         assert_eq!(
             inbox.tick(seen2, &TermModes::default(), &mut draft_shown),
@@ -11768,11 +11767,14 @@ esac
             inbox.holding(),
         );
         let mut cleared = |text: &str| {
-            vapor_vt::prompt_echo_while_working(
-                vapor_vt::ProviderKind::Antigravity,
-                &empty_screen,
-                text,
-            ) == Some(vapor_vt::PromptEcho::Complete)
+            matches!(
+                vapor_vt::prompt_echo_while_working(
+                    vapor_vt::ProviderKind::Antigravity,
+                    &empty_screen,
+                    text,
+                ),
+                Some(vapor_vt::PromptEcho::Complete)
+            )
         };
         assert_eq!(
             inbox.tick(seen3, &TermModes::default(), &mut cleared),
