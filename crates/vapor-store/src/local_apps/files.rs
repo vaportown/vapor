@@ -40,7 +40,7 @@ pub fn edit(source: &str, current: &AppDefinition) -> Result<AppDefinition> {
     Ok(next)
 }
 
-// spec[impl app.revision.signed]
+// spec[impl app.revision.signed+3]
 pub fn release(publisher: &str, definition: AppDefinition) -> Result<AppRelease> {
     if !supported(&definition) {
         return Err("This design cannot be shared.");

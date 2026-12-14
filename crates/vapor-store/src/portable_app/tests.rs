@@ -36,7 +36,7 @@ fn signed(mut release: AppRelease) -> Vec<u8> {
     encode(&release)
 }
 
-// spec[verify app.revision.signed]
+// spec[verify app.revision.signed+3]
 #[test]
 fn accepts_both_published_releases_but_no_proposal_or_unsigned_definition() {
     assert_eq!(
@@ -73,7 +73,7 @@ fn verifies_nonreusable_apps_and_counts_unicode_scalars() {
     assert_eq!(verified.release().definition.name.chars().count(), 80);
 }
 
-// spec[verify app.definition.portable]
+// spec[verify app.definition.portable+2]
 #[test]
 fn a_signature_cannot_extend_the_definition() {
     let mutations: &[fn(&mut AppRelease)] = &[

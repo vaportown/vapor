@@ -36,8 +36,8 @@ use serde_json::{Map, Value};
 
 pub use definition::{
     CLASS_ORDERS_KEY, DEFINITION_FORMAT, MAX_DEFINITION_BYTES, MAX_DIFF_BYTES, PLACEMENT_KEYS,
-    SeedRefusal, SeededGlobal, canonical_bytes, class_orders, global_document, json_patch,
-    placement, resolve_global, seed_global, set_by_keys,
+    SeedRefusal, SeededGlobal, built_in_ephemeral_settings, canonical_bytes, class_orders,
+    global_document, json_patch, placement, resolve_global, seed_global, set_by_keys,
 };
 pub use table::{
     EFFORTS, FAMILIES, Field, KEYS, Key, Merge, SIZES, Scopes, Shape, Wider, default_class_orders,
@@ -112,9 +112,20 @@ pub struct Layers<'a> {
     pub child: Option<&'a Value>,
     pub global: Option<&'a Value>,
     pub start: Option<&'a Value>,
+    /// Whether the mission runs under the built-in ephemeral definition with no
+    /// rules or program of its own, exempting it from outer global and project
+    /// `fuel.budgets` caps and project `manager.mode` fallback defaults.
+    pub built_in_ephemeral: bool,
 }
 
 impl<'a> Layers<'a> {
+    /// Marks this resolution chain as an ephemeral mission under the built-in
+    /// ephemeral definition with no rules or program of its own.
+    #[must_use]
+    pub const fn for_built_in_ephemeral(mut self) -> Self {
+        self.built_in_ephemeral = true;
+        self
+    }
     /// The document of one supplied layer.
     #[must_use]
     pub fn get(&self, layer: Layer) -> Option<&'a Value> {
@@ -226,8 +237,9 @@ fn child_pointer(pointer: &str, segment: &str) -> String {
 /// Resolves every key through the layers. Never panics; problems are returned as data.
 #[must_use]
 // spec[impl definition.scopes]
-// spec[impl settings.resolve.layers]
+// spec[impl settings.resolve.layers+2]
 // spec[impl settings.resolve.set-by]
+// spec[impl mission.ephemeral.no-fuel-stop+2]
 pub fn resolve(layers: &Layers<'_>) -> Resolved {
     let mut problems = Vec::new();
     // Per key, the valid value of each supplied layer, farthest first.
@@ -246,11 +258,22 @@ pub fn resolve(layers: &Layers<'_>) -> Resolved {
         let mut leaves = BTreeMap::new();
         let mut value: Option<Value> = None;
         let mut nearest = None;
-        let supplied = if key.name == "route.manager" {
+        let mut supplied = if key.name == "route.manager" {
             manager_within_mid(&keys, supplied, &mut problems)
         } else {
             supplied
         };
+        if layers.built_in_ephemeral {
+            match key.name {
+                "fuel.budgets" => {
+                    supplied.retain(|(layer, _)| !matches!(layer, Layer::Global | Layer::Project));
+                }
+                "manager.mode" => {
+                    supplied.retain(|(layer, _)| *layer != Layer::Project);
+                }
+                _ => {}
+            }
+        }
         let defaults = key.default.map(|d| (Layer::Default, d()));
         for (layer, v) in defaults.into_iter().chain(supplied) {
             nearest = Some(layer);

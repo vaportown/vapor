@@ -12,7 +12,7 @@ import java.util.concurrent.Executors
 import org.json.JSONObject
 import town.vapor.apps.NativeAppsActivity.Style
 
-// spec[impl shared-space.separate]
+// spec[impl shared-space.separate+2]
 // Server records live only on the active screen. A navigation invalidates every
 // in-flight read. Refresh only browsing screens, never a draft or confirmation.
 internal class SharedSpaces(private val ui: NativeAppsActivity, private val api: SpacesApi) {

@@ -91,7 +91,7 @@ The resolver reads the following layers in order. The nearest layer allowed to s
 
 - Objects merge key by key at every depth. Setting `route.thresholds.taste` preserves the parent’s `complexity` and `parallel` thresholds.
 - A `route.pin` replaces the entire parent pin. A harness from one layer cannot accidentally inherit a model pinned at another.
-- A list, string, number, or boolean replaces the previous value. `fuel.budgets` collects budgets from every layer and applies them all.
+- A list, string, number, or boolean replaces the previous value. `fuel.budgets` collects budgets from the global, project, and Mission layers. An ephemeral Mission under the built-in definition with no rules or program skips outer global and project budgets.
 - To inherit a value, omit the key. The resolver rejects `null`.
 
 The resolver stores grades, thresholds, and quota fractions in hundredths. A grade of 6.5 becomes `650`. Conversion reads the decimal text and rounds halves away from zero, so `1.005` becomes `101`.
@@ -112,7 +112,7 @@ Here is part of the map for the full test fixture, which also supplies a daily b
 }
 ```
 
-An unknown key, the wrong type, or a key set at a forbidden scope produces a problem with the layer and pointer. The resolver skips that value and keeps reading other layers. It also reports a manager whose selected model set includes a family outside `mid` and skips the offending setting.
+An unknown key, a wrong type, or a forbidden scope (such as `manager.mode` in `global`) produces a problem with the layer and pointer. The resolver skips that value and keeps reading other layers. It also reports a manager whose selected model set includes a family outside `mid` and skips the offending setting.
 
 ## Settings that spend
 

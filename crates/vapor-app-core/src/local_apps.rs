@@ -7,7 +7,7 @@ pub use vapor_store::local_apps::execute;
 
 /// Apple and Android call the same operations as the terminal. The path comes
 /// from the client, never from an imported file. Run this off the UI thread.
-// spec[impl app.native.local]
+// spec[impl app.native.local+3]
 #[cfg(feature = "surface")]
 #[uniffi::export]
 pub fn native_apps(
@@ -68,7 +68,7 @@ mod tests {
         assert!(!path.exists());
     }
 
-    // spec[verify app.native.local]
+    // spec[verify app.native.local+3]
     #[test]
     fn a_signed_file_takes_only_the_design_to_a_second_client() {
         let temp =

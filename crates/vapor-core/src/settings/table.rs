@@ -185,6 +185,7 @@ const ALL: Scopes = &[
 const GPM: Scopes = &[Scope::Global, Scope::Project, Scope::Mission];
 const GP: Scopes = &[Scope::Global, Scope::Project];
 const GM: Scopes = &[Scope::Global, Scope::Mission];
+const PM: Scopes = &[Scope::Project, Scope::Mission];
 const G: Scopes = &[Scope::Global];
 const M: Scopes = &[Scope::Mission];
 
@@ -724,13 +725,14 @@ pub const KEYS: &[Key] = &[
         merge: Merge::ByKey,
         wider: Wider::AnyChangeExceptToDefault,
     },
+    // spec[impl manager.mission.every+4]
     Key {
         name: "manager.mode",
         path: &["manager", "mode"],
         about: "Whether a manager model answers what rules and the program leave open.",
         shape: Shape::Word(&["none", "judge"]),
         default: Some(|| json!("none")),
-        scopes: GM,
+        scopes: PM,
         session_person_only: false,
         spend_bearing: true,
         merge: Merge::Replace,
@@ -752,7 +754,7 @@ pub const KEYS: &[Key] = &[
                 "mailbox.overflow"
             ])
         }),
-        scopes: GM,
+        scopes: PM,
         session_person_only: false,
         spend_bearing: true,
         merge: Merge::Replace,
@@ -855,7 +857,7 @@ pub const KEYS: &[Key] = &[
         about: "Fuel budget rows. Every scope's budgets apply together, each charged separately.",
         shape: Shape::List(&FUEL_BUDGET),
         default: Some(|| json!([])),
-        scopes: GM,
+        scopes: GPM,
         session_person_only: false,
         spend_bearing: true,
         merge: Merge::Collect,

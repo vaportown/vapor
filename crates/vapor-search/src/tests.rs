@@ -106,7 +106,7 @@ fn fts5_and_the_trigram_tokenizer_come_from_the_linked_sqlite() {
     );
 }
 
-// spec[verify search.index.derived]
+// spec[verify search.index.derived+2]
 // spec[verify search.index.local]
 #[test]
 fn the_log_carries_every_change_and_a_gap_in_it_rebuilds() {
@@ -656,7 +656,7 @@ fn follow_with_burst(index: &mut SearchIndex, db: &VaporStore, n: u8) {
         .unwrap();
 }
 
-// spec[verify search.index.derived]
+// spec[verify search.index.derived+2]
 #[test]
 fn a_log_trimmed_between_two_batches_of_one_follow_rebuilds() {
     let db = VaporStore::open_in_memory("trim").unwrap();
@@ -685,7 +685,7 @@ fn a_log_trimmed_between_two_batches_of_one_follow_rebuilds() {
     assert_eq!(snapshot(&index), snapshot(&synced(&db)));
 }
 
-// spec[verify search.index.derived]
+// spec[verify search.index.derived+2]
 #[test]
 fn a_log_dropped_while_the_store_is_open_never_fails_a_write_and_rebuilds() {
     let dir = tempfile::tempdir().unwrap();
@@ -851,7 +851,7 @@ fn a_search_never_seeds_and_catches_up_only_within_its_budget() {
     assert!(handle.read(&db, READ_BUDGET, count).unwrap().1);
 }
 
-// spec[verify search.index.derived]
+// spec[verify search.index.derived+2]
 #[test]
 fn search_db_is_owner_only_and_only_corruption_rebuilds_it() {
     for (message, corrupt) in [
@@ -1021,4 +1021,109 @@ fn a_forge_reference_or_path_in_the_query_ranks_documents_carrying_that_fact() {
         .query(&SearchQuery::new("opus relay"), None, 0, "aa")
         .unwrap();
     assert!(page.hits.iter().all(|h| h.score.ranks.facts.is_none()));
+}
+
+// spec[verify search.index.derived+2]
+// spec[verify search.memory.excluded]
+#[test]
+fn field_memory_stays_out_of_search_db_and_prompt_history_stays_isolated() {
+    use vapor_proto::field_memory::{MemoryBody, MemoryEdge, MemorySource, MemoryWrite, Relation};
+    let dir = tempfile::tempdir().unwrap();
+    let vapor_db = dir.path().join("vapor.db");
+    let search_db = dir.path().join("search.db");
+    let history_db = history::path(&vapor_db);
+    assert_eq!(history_db, dir.path().join("prompt-history/search.db"));
+    assert_ne!(history_db, search_db);
+
+    let db = VaporStore::open(&vapor_db, "derived-only").unwrap();
+    db.enable_search_log().unwrap();
+    db.forum_post(
+        "vapor",
+        None,
+        "Personal note",
+        "owner",
+        "Derived Forum search stays separate.",
+        100,
+    )
+    .unwrap();
+    db.write_field_memory(
+        "derived-only",
+        None,
+        &MemoryWrite {
+            project: "vapor".into(),
+            scope: "cli".into(),
+            operation_id: "op-1".into(),
+            reference: "observation/firsthand-canary".into(),
+            expected_revision: 0,
+            reported_at: None,
+            effective_at: Some(10),
+            body: MemoryBody::Observation {
+                text: "exclusive_field_observation_canary".into(),
+                source: MemorySource::Firsthand,
+            },
+        },
+        || 10,
+        &|_| Ok(true),
+    )
+    .unwrap();
+    db.write_field_memory(
+        "derived-only",
+        None,
+        &MemoryWrite {
+            project: "vapor".into(),
+            scope: "cli".into(),
+            operation_id: "op-2".into(),
+            reference: "claim/firsthand-claim".into(),
+            expected_revision: 0,
+            reported_at: None,
+            effective_at: Some(11),
+            body: MemoryBody::Claim {
+                proposition: "canary-prop".into(),
+                statement: "exclusive_field_claim_canary".into(),
+                evidence: vec![MemoryEdge {
+                    observation: "observation/firsthand-canary#r1".into(),
+                    relation: Relation::Supports,
+                }],
+            },
+        },
+        || 11,
+        &|_| Ok(true),
+    )
+    .unwrap();
+
+    let handle = SearchHandle::new(Some(search_db.clone()));
+    handle
+        .refresh(&db, Duration::from_secs(2), &|| false)
+        .unwrap();
+    assert_eq!(
+        read_current(&handle, &db, |index| index.counts()),
+        vec![("post".to_owned(), 1)]
+    );
+    for needle in [
+        "exclusive_field_observation_canary",
+        "exclusive_field_claim_canary",
+    ] {
+        let hits = read_current(&handle, &db, |index| {
+            Ok(index
+                .query(&SearchQuery::new(needle), None, 0, "derived-only")?
+                .hits)
+        });
+        assert!(hits.is_empty(), "{needle}: {hits:?}");
+        let legacy_hits = handle.forum_search(&db, None, needle, None, 10).unwrap();
+        assert!(
+            legacy_hits
+                .iter()
+                .all(|h| h.doc_id.starts_with("forum_post:") && !h.snippet.contains(needle)),
+            "{needle}: {legacy_hits:?}"
+        );
+    }
+    drop(handle);
+
+    // Deleting and rebuilding search.db loses neither Forum posts nor Field memory.
+    std::fs::remove_file(&search_db).unwrap();
+    let rebuilt = SearchHandle::new(Some(search_db));
+    assert_eq!(
+        read_current(&rebuilt, &db, |index| Ok(ids(index, "Derived"))).len(),
+        1
+    );
 }

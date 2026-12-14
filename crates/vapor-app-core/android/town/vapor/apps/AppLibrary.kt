@@ -10,7 +10,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import uniffi.vapor_app_core.nativeApps
 
-// spec[impl app.native.local]
+// spec[impl app.native.local+3]
 // The host supplies its no-backup directory. Only this adapter calls into Rust.
 // Run request() and document I/O on a worker, pass the displayed revision back.
 internal class AppLibrary(parent: File) {

@@ -27,7 +27,7 @@ pub enum AppLayout {
     Author,
 }
 
-// spec[impl app.definition.portable]
+// spec[impl app.definition.portable+2]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct AppDefinition {

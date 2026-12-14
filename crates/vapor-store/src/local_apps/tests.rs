@@ -139,7 +139,7 @@ impl Client {
     }
 }
 
-// spec[verify app.native.local]
+// spec[verify app.native.local+3]
 // spec[verify app.share.definition]
 // spec[verify app.revision.proposal]
 // spec[verify app.revision.update]
@@ -221,7 +221,7 @@ fn wire(name: &str) -> &'static str {
         .trim_end_matches(',')
 }
 
-// spec[verify app.revision.signed]
+// spec[verify app.revision.signed+3]
 // spec[verify app.revision.proposal]
 #[test]
 fn the_shared_files_match_generated_release_and_proposal_bodies() {
@@ -665,7 +665,7 @@ fn history_is_bounded_even_after_repeated_restores() {
     assert!(app.restore(20).is_err());
 }
 
-// spec[verify app.revision.signed]
+// spec[verify app.revision.signed+3]
 // spec[verify app.revision.proposal]
 #[test]
 fn native_signed_bytes_match_independent_ed25519_and_json_stringify_vectors() {

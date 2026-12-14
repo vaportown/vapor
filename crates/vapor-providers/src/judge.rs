@@ -1857,13 +1857,17 @@ enum Purpose {
     Raw,
 }
 
-// Keep the framing reader in step with each final decoder. Codex trims
-// lines with str::trim. The single JSON decoder accepts just JSON space.
+// Both final decoders use str::trim to recognize the start of a
+// response. The single JSON decoder only accepts JSON space around it.
 #[derive(Clone, Copy)]
 enum Padding {
     Stream,
-    Codex,
+    Text,
     Json,
+}
+
+fn json_space(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t' | b'\r' | b'\n')
 }
 
 // A non-ASCII scalar can span reads. Save each byte in the original
@@ -1895,13 +1899,13 @@ fn next_nonspace(
             .iter()
             .take_while(|&&b| match padding {
                 Padding::Stream => b.is_ascii_whitespace(),
-                Padding::Codex => b.is_ascii_whitespace() || b == b'\x0b',
-                Padding::Json => matches!(b, b' ' | b'\t' | b'\r' | b'\n'),
+                Padding::Text => b.is_ascii_whitespace() || b == b'\x0b',
+                Padding::Json => json_space(b),
             })
             .count();
         if skip == 0 {
             let next = chunk.first().copied();
-            if matches!(padding, Padding::Codex)
+            if matches!(padding, Padding::Text)
                 && next.is_some_and(|b| !b.is_ascii())
                 && unicode_space(reader, bytes)?
             {
@@ -1962,39 +1966,46 @@ fn read_final_output(stdout: impl Read, purpose: Purpose) -> Result<Vec<u8>, Str
     let mut reply = CodexReply::Waiting(None);
     loop {
         let previous_end = bytes.len();
-        let single_json = matches!(purpose, Purpose::Single)
-            && matches!(reply, CodexReply::Finished(_))
-            && bytes.trim_ascii_start().starts_with(b"{");
-        let next = match purpose {
-            Purpose::Raw => None,
-            Purpose::Review => next_nonspace(&mut reader, &mut bytes, Padding::Codex)?,
-            Purpose::Single if single_json => {
-                next_nonspace(&mut reader, &mut bytes, Padding::Json)?
+        let next = match (purpose, previous_end) {
+            (Purpose::Raw, _) => None,
+            (Purpose::Review, _) | (Purpose::Single, 0) => {
+                next_nonspace(&mut reader, &mut bytes, Padding::Text)?
             }
-            Purpose::Single => next_nonspace(&mut reader, &mut bytes, Padding::Stream)?,
+            (Purpose::Single, _) => next_nonspace(&mut reader, &mut bytes, Padding::Stream)?,
         };
-        if let Some(byte) = next {
-            match purpose {
-                Purpose::Review => {
-                    // Adjacent objects cannot turn a bad line into a model retry.
-                    if previous_end > 0 && !bytes[previous_end - 1..].contains(&b'\n') {
-                        return Err(INCOMPLETE_EVENT.into());
-                    }
-                    if matches!(reply, CodexReply::Finished(_)) {
-                        return Err(INCOMPLETE_MESSAGE.into());
-                    }
-                    if byte != b'{' && !matches!(reply, CodexReply::Waiting(_)) {
-                        return Err(INCOMPLETE_EVENT.into());
-                    }
-                }
-                // A single-shot client can also wrap a verdict in text.
-                Purpose::Single if single_json => return Err(INVALID_VERDICT.into()),
-                _ => {}
+        if let (Purpose::Review, Some(byte)) = (purpose, next) {
+            // Adjacent objects cannot turn a bad line into a model retry.
+            if previous_end > 0 && !bytes[previous_end - 1..].contains(&b'\n') {
+                return Err(INCOMPLETE_EVENT.into());
+            }
+            if matches!(reply, CodexReply::Finished(_)) {
+                return Err(INCOMPLETE_MESSAGE.into());
+            }
+            if byte != b'{' && !matches!(reply, CodexReply::Waiting(_)) {
+                return Err(INCOMPLETE_EVENT.into());
             }
         }
         if next == Some(b'{') {
-            let event = review_object(&mut reader, &mut bytes, matches!(purpose, Purpose::Single))?;
+            // review_verdict treats a leading object as the whole response.
+            // A text wrapper can have many lines. Never rescan its prefix.
+            let single = matches!(purpose, Purpose::Single);
+            let bare = single && previous_end == 0;
+            if bare && !bytes.iter().copied().all(json_space) {
+                return Err(INVALID_VERDICT.into());
+            }
+            let event = review_object(&mut reader, &mut bytes, single)?;
             reply = reply.event(event)?;
+            if bare {
+                if !matches!(reply, CodexReply::Finished(_))
+                    || next_nonspace(&mut reader, &mut bytes, Padding::Json)?.is_some()
+                {
+                    return Err(INVALID_VERDICT.into());
+                }
+                if reader.limit() == 0 {
+                    return Err(OUTPUT_LIMIT.into());
+                }
+                return Ok(bytes);
+            }
             continue;
         }
         if !read_frame(&mut reader, &mut bytes)? {
@@ -3122,6 +3133,60 @@ mod tests {
                     let input = data[..at].chain(&data[at..]).chain(NoMoreReads);
                     assert!(read_final_output(input, purpose).is_err());
                 }
+            }
+        }
+    }
+
+    // spec[verify approval-request.judge.unavailable]
+    #[test]
+    fn a_single_object_cannot_start_with_non_json_padding() {
+        let answer = r#"{"decision":"approve","rationale":"Tests."}"#;
+        for space in [
+            "\u{b}",
+            "\u{c}",
+            "\u{85}",
+            "\u{a0}",
+            "\u{2003}",
+            "\n \u{3000}",
+        ] {
+            let text = format!("{space}{answer}");
+            assert!(review_verdict(text.as_bytes()).is_err());
+            for at in 0..=space.len() {
+                let (left, right) = text.as_bytes().split_at(at);
+                let input = left.chain(right).chain(NoMoreReads);
+                assert_eq!(
+                    read_final_output(input, Purpose::Single).unwrap_err(),
+                    INVALID_VERDICT
+                );
+            }
+        }
+    }
+
+    // spec[verify approval-request.judge.unavailable]
+    #[test]
+    fn a_single_object_cannot_be_the_start_of_an_event_stream() {
+        for first in [r#"{"type":"thread.started"}"#, r#"{"type":"turn.started"}"#] {
+            assert!(review_verdict(first.as_bytes()).is_err());
+            let input = first.as_bytes().chain(NoMoreReads);
+            assert_eq!(
+                read_final_output(input, Purpose::Single).unwrap_err(),
+                INVALID_VERDICT
+            );
+        }
+    }
+
+    // spec[verify approval-request.judge.unavailable]
+    #[test]
+    fn a_single_text_wrapper_keeps_its_prefix_and_all_trailer_lines() {
+        let answer = r#"{"decision":"approve","rationale":"Tests."}"#;
+        for prefix in ["\n \t", "\u{b}", "\u{a0}", "\u{2003}", "é", "  \u{3000}"] {
+            let text = format!("{prefix}review\n{answer}\n{}\n", "end\n".repeat(128));
+            let expected = review_verdict(text.as_bytes()).unwrap();
+            for at in 0..=prefix.len() {
+                let (left, right) = text.as_bytes().split_at(at);
+                let output = read_final_output(left.chain(right), Purpose::Single).unwrap();
+                assert_eq!(output, text.as_bytes());
+                assert_eq!(review_verdict(&output).unwrap(), expected);
             }
         }
     }
