@@ -267,10 +267,15 @@ impl Snapshot {
             if let Some(cpu) = host.cpu_busy_basis_points {
                 readings.push(format!("{:.1}% CPU", f64::from(cpu) / 100.0));
             }
-            if let Some(available) = host.memory_available_bytes.or(host.memory_free_bytes) {
+            if let Some(bytes) = host.memory_available_bytes.or(host.memory_free_bytes) {
+                let kind = if host.memory_available_bytes.is_some() {
+                    "available"
+                } else {
+                    "free"
+                };
                 readings.push(format!(
-                    "{:.1} GiB memory available",
-                    available as f64 / 1073741824.0
+                    "{:.1} GiB memory {kind}",
+                    bytes as f64 / 1073741824.0
                 ));
             }
             if let Some(disk) = &host.vapor_data_filesystem {
@@ -311,6 +316,22 @@ impl Snapshot {
             "Last seven days  {} matching observations",
             current.observations
         );
+        // The failure denominator excludes refusals and changes the client could not confirm.
+        // spec[impl health.delivery.outcomes]
+        let changes = &current.account_changes;
+        if changes.failure.denominator > 0 || changes.refused > 0 || changes.unconfirmed > 0 {
+            let _ = writeln!(text, "Sign-in failure rate  {}", percent(&changes.failure));
+            let unit = if changes.wrong_account == 1 {
+                "sign-in"
+            } else {
+                "sign-ins"
+            };
+            let _ = writeln!(
+                text,
+                "  {} failed, {} wrong {unit}, {} refused, {} unconfirmed",
+                changes.failed, changes.wrong_account, changes.refused, changes.unconfirmed
+            );
+        }
         let _ = writeln!(
             text,
             "Autonomy  {} automatic decisions without a person",
@@ -432,6 +453,14 @@ impl Snapshot {
             switches.unconfirmed,
             switches.exhausted
         );
+        if switches.withdrawn > 0 {
+            let unit = if switches.withdrawn == 1 {
+                "switch"
+            } else {
+                "switches"
+            };
+            let _ = writeln!(text, "  {} withdrawn {unit}", switches.withdrawn);
+        }
         let _ = writeln!(
             text,
             "Time to continue  {}",
@@ -480,6 +509,78 @@ impl Snapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn snapshot() -> Snapshot {
+        Snapshot {
+            version: 1,
+            host: None,
+            development: Report {
+                enabled: true,
+                at_secs: 0,
+                retention_secs: 604_800,
+                max_observations: 8_192,
+                current: Default::default(),
+                previous: None,
+                comparisons: Vec::new(),
+                other_build_observations: 0,
+            },
+        }
+    }
+
+    // spec[verify health.delivery.outcomes]
+    #[test]
+    fn health_reports_sign_in_outcomes_and_withdrawn_switches_separately() {
+        let mut report = snapshot();
+        let window = &mut report.development.current;
+        window.observations = 18;
+        window.switches.withdrawn = 2;
+        let changes = &mut window.account_changes;
+        changes.verified = 6;
+        changes.failed = 1;
+        changes.wrong_account = 3;
+        changes.refused = 4;
+        changes.unconfirmed = 2;
+        changes.failure = Fraction {
+            numerator: 4,
+            denominator: 10,
+            percent: Some(40.0),
+        };
+        let text = report.text();
+        assert!(text.contains("2 withdrawn switches"), "{text}");
+        assert!(text.contains("40.0% (4 of 10)"));
+        assert!(text.contains("1 failed") && text.contains("3 wrong sign-ins"));
+        assert!(text.contains("4 refused") && text.contains("2 unconfirmed"));
+    }
+
+    #[test]
+    fn health_omits_prior_failures_and_keeps_unconfirmed_changes_out_of_the_rate() {
+        let mut report = snapshot();
+        let mut previous = vapor_store::local_health::Window::default();
+        previous.account_changes.wrong_account = 1;
+        previous.switches.withdrawn = 1;
+        report.development.previous = Some(previous);
+        report.development.current.observations = 1;
+        let text = report.text();
+        assert!(!text.contains("Sign-in failure rate"));
+        assert!(!text.contains("withdrawn switch"));
+        report.development.current.account_changes.unconfirmed = 1;
+        let text = report.text();
+        assert!(text.contains("Sign-in failure rate  unavailable"));
+        assert!(text.contains("0 refused, 1 unconfirmed"));
+    }
+
+    // spec[verify health.sample.evidence]
+    #[test]
+    fn health_distinguishes_free_pages_from_available_memory() {
+        let mut report = snapshot();
+        report.host = Some(HostHealth {
+            memory_free_bytes: Some(1 << 30),
+            ..Default::default()
+        });
+        assert!(report.text().contains("1.0 GiB memory free"));
+        report.host.as_mut().unwrap().memory_available_bytes = Some(3 << 30);
+        assert!(report.text().contains("3.0 GiB memory available"));
+    }
 
     // spec[verify health.development.revisions]
     #[test]
@@ -546,20 +647,8 @@ mod tests {
             (WithdrawalEvent::ClientExited, 1),
             (WithdrawalEvent::Unmeasured, 1),
         ]);
-        let report = Snapshot {
-            version: 1,
-            host: None,
-            development: Report {
-                enabled: true,
-                at_secs: 0,
-                retention_secs: 60,
-                max_observations: 10,
-                current,
-                previous: None,
-                comparisons: Vec::new(),
-                other_build_observations: 0,
-            },
-        };
+        let mut report = snapshot();
+        report.development.current = current;
         let text = report.text();
         assert!(text.contains("3 withdrawn"));
         assert!(text.contains("Withdrawn after Enter without confirmation  2"));

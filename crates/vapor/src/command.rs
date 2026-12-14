@@ -1439,6 +1439,60 @@ pub async fn run_from_env() -> ExitCode {
     }
 }
 
+// spec[impl health.sample.evidence]
+fn harness_health_row(row: &vapor_proto::HarnessHealthSummary) -> String {
+    use std::fmt::Write;
+    use vapor_proto::ExclusiveSlotState;
+
+    let slot = match row.slot_state {
+        Some(ExclusiveSlotState::Active) => " · active slot",
+        Some(ExclusiveSlotState::Parked) => " · parked slot",
+        Some(ExclusiveSlotState::Switching) => " · switching slot",
+        None => "",
+    };
+    let mut text = format!("{}  {}{slot}", row.account_id.0, row.provider.as_str());
+    let problems = [
+        ("transient errors", row.transient_errors_5m),
+        ("early rate limits", row.early_rate_limits_5m),
+        ("sign-in failures", row.auth_failures_5m),
+        ("stalls", row.stalls_5m),
+    ]
+    .into_iter()
+    .filter(|(_, count)| *count > 0)
+    .map(|(label, count)| format!("{label} {count}"))
+    .collect::<Vec<_>>();
+    // A harness without observations gets the full routing score by default.
+    if row.attempts_5m == 0 && problems.is_empty() && row.ttft_p95_ms.is_none() {
+        text.push_str("\n  5 min   No observations");
+    } else {
+        let _ = write!(
+            text,
+            "\n  5 min   Routing score {}% · attempts {}",
+            row.health_score_bps.0 / 100,
+            row.attempts_5m
+        );
+        if let Some(ms) = row.ttft_p95_ms {
+            let _ = write!(text, " · first token p95 {ms} ms");
+        }
+        if !problems.is_empty() {
+            let _ = write!(text, "\n          {}", problems.join(" · "));
+        }
+    }
+
+    // Only positive Fuel debits contribute to the aggregate. No sample count is available.
+    let fuel = if row.measured_fuel_7d_micro > 0 {
+        (row.measured_fuel_7d_micro as f64 / 1e6).to_string()
+    } else {
+        "unavailable".into()
+    };
+    let _ = write!(
+        text,
+        "\n  7 days  Measured Fuel {fuel} · resets observed {} · earned {}",
+        row.resets_observed_7d, row.earned_resets_7d
+    );
+    text
+}
+
 async fn run_command(cmd: Command) -> Result<i32, String> {
     match cmd {
         Command::History(args) => crate::history_cli::run(&args).await,
@@ -1864,42 +1918,8 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                 println!("No harnesses registered.");
                 return Ok(0);
             }
-            println!(
-                "{:<24} {:<12} {:<8} {:<8} {:<10} {:<10} {:<8} {:<10}",
-                "HARNESS",
-                "PROVIDER",
-                "SLOT",
-                "SCORE",
-                "5M ERR/429",
-                "TTFT P95",
-                "RESETS",
-                "7D FUEL"
-            );
             for row in &report.harnesses {
-                let slot = match row.slot_state {
-                    Some(vapor_proto::ExclusiveSlotState::Active) => "active",
-                    Some(vapor_proto::ExclusiveSlotState::Parked) => "parked",
-                    Some(vapor_proto::ExclusiveSlotState::Switching) => "switching",
-                    None => "-",
-                };
-                let score = format!("{}%", row.health_score_bps.0 / 100);
-                let errs = format!("{}/{}", row.transient_errors_5m, row.early_rate_limits_5m);
-                let ttft = row
-                    .ttft_p95_ms
-                    .map_or_else(|| "-".to_string(), |ms| format!("{ms}ms"));
-                let resets = format!("{}/{}", row.resets_observed_7d, row.earned_resets_7d);
-                let fuel = format!("{:.1}", row.measured_fuel_7d_micro as f64 / 1e6);
-                println!(
-                    "{:<24} {:<12} {:<8} {:<8} {:<10} {:<10} {:<8} {:<10}",
-                    row.account_id.0,
-                    row.provider.as_str(),
-                    slot,
-                    score,
-                    errs,
-                    ttft,
-                    resets,
-                    fuel,
-                );
+                println!("{}", harness_health_row(row));
             }
             Ok(0)
         }
@@ -3973,6 +3993,66 @@ mod tests {
         ] {
             assert!(parse_args(vec_s(&args)).is_err());
         }
+    }
+
+    // spec[verify health.sample.evidence]
+    #[test]
+    fn harness_health_separates_routing_defaults_from_measured_activity() {
+        use vapor_core::health::summarize_harness_health;
+        use vapor_proto::{HarnessHealthEvent, HarnessHealthEventKind as Kind};
+        let account: AccountRecord = serde_json::from_value(serde_json::json!({
+            "id": "codex:demo", "label": "private label", "provider": "codex",
+            "readiness": "ready", "active_sessions": 0, "active_frontier_sessions": 0,
+            "supports_images": true
+        }))
+        .unwrap();
+        let sample = |kind, when, value| HarnessHealthEvent {
+            account_id: account.id.clone(),
+            provider: account.provider,
+            recorded_at_secs: when,
+            kind,
+            value,
+        };
+        let render = |events: &[HarnessHealthEvent]| {
+            harness_health_row(&summarize_harness_health(&account, events, 1000))
+        };
+        let fresh = render(&[]);
+        assert!(!fresh.contains("100%"), "{fresh}");
+        assert!(!fresh.contains("private label"));
+        assert!(fresh.contains("No observations"));
+        assert!(fresh.contains("Measured Fuel unavailable"));
+        let old = render(&[
+            sample(Kind::Attempt, 699, 1),
+            sample(Kind::FuelMeasuredMicro, 600, 1),
+            sample(Kind::ResetObserved, 600, 1),
+        ]);
+        assert!(
+            old.contains("No observations") && old.contains("0.000001"),
+            "{old}"
+        );
+        assert!(old.contains("resets observed 1"));
+        let active = render(&[sample(Kind::Attempt, 700, 1)]);
+        assert!(
+            active.contains("100%") && active.contains("attempts 1"),
+            "{active}"
+        );
+        for (kind, expected) in [
+            (Kind::AuthFailure, "sign-in failures 1"),
+            (Kind::Stall, "stalls 1"),
+            (Kind::TransientError, "transient errors 1"),
+            (Kind::EarlyRateLimit, "early rate limits 1"),
+        ] {
+            let fault = render(&[sample(kind, 1000, 1)]);
+            assert!(
+                fault.contains(expected) && !fault.contains("100%"),
+                "{fault}"
+            );
+        }
+        let zero = render(&[sample(Kind::LatencyMs, 1000, 0)]);
+        assert!(
+            zero.contains("0 ms") && !zero.contains("No observations"),
+            "{zero}"
+        );
     }
 
     #[test]
