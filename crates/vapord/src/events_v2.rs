@@ -854,6 +854,7 @@ pub(crate) fn routes(
             .merge(crate::session_approval::routes().layer(axum::Extension(guard.clone())))
             .merge(
                 crate::session_views::management(guard.state.clone())
+                    .merge(crate::sync::management(guard.state.clone()))
                     .merge(crate::selection_effects::routes())
                     .layer(axum::Extension(guard.clone())),
             )

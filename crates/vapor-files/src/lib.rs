@@ -13,7 +13,7 @@ mod binding;
 pub mod library;
 pub mod manifest;
 mod objects;
-pub use objects::{Audit, Facts, Staged};
+pub use objects::{Audit, Facts, Staged, backup};
 pub mod screening;
 
 pub use vapor_os::import_file::{ImportFile, open_for_import};

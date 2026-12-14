@@ -115,6 +115,10 @@ fn verify_binding_bytes(key: &[u8; 32], raw: &[u8]) -> io::Result<[u8; 64]> {
     Ok(data)
 }
 impl Binding {
+    pub(crate) fn bytes(&self) -> &[u8; 64] {
+        &self.0
+    }
+
     pub(crate) fn check(&self, db: &Connection) -> io::Result<()> {
         if database_binding(db)?.as_deref() == Some(&self.0[..]) {
             Ok(())

@@ -438,6 +438,11 @@ fn range_is_bounded_to_the_whole_verified_object() {
 async fn file_delivery_reconciles_an_uncertain_commit_after_a_restart_and_preserves_quotas() {
     let f = Fixture::new();
     let s = Service::open(&f.state).unwrap();
+    // The file library opens its own writer on the same WAL as the primary store.
+    let synchronous: i64 =
+        s.db.query_row("PRAGMA synchronous", [], |r| r.get(0))
+            .unwrap();
+    assert_eq!(synchronous, 2);
     s.db.execute_batch("CREATE TRIGGER synthetic_lost_ack BEFORE UPDATE OF delivered ON local_file_intent BEGIN SELECT RAISE(ABORT,'synthetic lost acknowledgement'); END;").unwrap();
     let raw = "API_KEY=only-a-fixture";
     let (code, _, _) = fetch(

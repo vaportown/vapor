@@ -1734,12 +1734,95 @@ pub struct SyncPushRequest {
     pub ops: Vec<SyncOp>,
 }
 
+/// The outcome of one operation, in request order. A stale claim has to be
+/// reconciled even when the rest of its batch committed.
+// spec[impl forum.hold.stale-fence]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncOpStatus {
+    Applied,
+    Identical,
+    Superseded,
+    StaleFence,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncOpOutcome {
+    pub local_seq: i64,
+    pub status: SyncOpStatus,
+    pub server_seq: i64,
+    pub fence: i64,
+}
+
+/// Return bounded routing information for the queue. Never propagate a relay's
+/// diagnostic text or unknown error codes into logs or the local issue list.
+pub fn sync_http_error(status: u16, body: &[u8]) -> String {
+    let mut message = format!("relay returned HTTP {status}");
+    if !matches!(status, 400 | 409 | 413 | 422) || body.len() > 4096 {
+        return message;
+    }
+    let Ok(reply) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return message;
+    };
+    let error = &reply["error"];
+    match (status, error["code"].as_str()) {
+        (409, Some("APPEND_ONLY_VIOLATION")) => message.push_str(" APPEND_ONLY_VIOLATION"),
+        (409, Some("BLOB_METADATA_MISMATCH")) => {
+            return format!("{message} BLOB_METADATA_MISMATCH");
+        }
+        (413, Some("USE_BLOB_STORAGE")) => message.push_str(" USE_BLOB_STORAGE"),
+        (409 | 413, _) => return message,
+        _ => {}
+    }
+    if let Some(seq) = error["localSeq"].as_i64().filter(|v| *v > 0) {
+        message.push_str(&format!(" localSeq={seq}"));
+    }
+    message
+}
+
+#[test]
+fn sync_failure_classifies_known_refusals_without_echoing_private_text() {
+    assert_eq!(
+        sync_http_error(
+            413,
+            br#"{"error":{"localSeq":9,"code":"USE_BLOB_STORAGE","message":"private"}}"#
+        ),
+        "relay returned HTTP 413 USE_BLOB_STORAGE localSeq=9"
+    );
+    assert_eq!(
+        sync_http_error(409, br#"{"error":{"code":"APPEND_ONLY_VIOLATION"}}"#),
+        "relay returned HTTP 409 APPEND_ONLY_VIOLATION"
+    );
+    assert_eq!(
+        sync_http_error(
+            409,
+            br#"{"error":{"code":"BLOB_METADATA_MISMATCH","message":"private"}}"#
+        ),
+        "relay returned HTTP 409 BLOB_METADATA_MISMATCH"
+    );
+    for body in [
+        b"bad".as_slice(),
+        br#"{"error":{"code":"BLOB_NOT_READY","localSeq":9}}"#,
+        &[42; 4097],
+    ] {
+        assert_eq!(sync_http_error(409, body), "relay returned HTTP 409");
+    }
+    assert_eq!(
+        sync_http_error(400, br#"{"error":{"localSeq":-2}}"#),
+        "relay returned HTTP 400"
+    );
+}
+
 /// Response payload for `POST /api/relay/v1/sync/push`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SyncPushResponse {
     pub accepted: usize,
     pub server_seq: i64,
+    /// Older relays return only the aggregate count.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcomes: Option<Vec<SyncOpOutcome>>,
     #[serde(default)]
     pub rejected_quota: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2798,12 +2881,39 @@ mod tests {
         let push_resp = SyncPushResponse {
             accepted: 1,
             server_seq: 108,
+            outcomes: None,
             rejected_quota: false,
             quota: None,
         };
         let push_resp_json = serde_json::to_value(&push_resp).unwrap();
         assert_eq!(push_resp_json["serverSeq"], 108);
         assert_eq!(push_resp_json["rejectedQuota"], false);
+        assert!(push_resp_json.get("outcomes").is_none());
+        assert_eq!(
+            serde_json::from_value::<SyncPushResponse>(push_resp_json).unwrap(),
+            push_resp
+        );
+        let response = SyncPushResponse {
+            outcomes: Some(vec![SyncOpOutcome {
+                local_seq: 9,
+                status: SyncOpStatus::StaleFence,
+                server_seq: 107,
+                fence: 4,
+            }]),
+            accepted: 0,
+            ..push_resp
+        };
+        let json = serde_json::to_value(&response).unwrap();
+        assert_eq!(
+            json["outcomes"][0],
+            serde_json::json!({
+                "localSeq":9,"status":"stale_fence","serverSeq":107,"fence":4
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<SyncPushResponse>(json).unwrap(),
+            response
+        );
 
         let pull_resp = SyncPullResponse {
             changes: vec![SyncChange {

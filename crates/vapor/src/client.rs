@@ -3567,15 +3567,27 @@ where
         || raw_req.starts_with(b"GET /v2/notifications/")
         || raw_req.starts_with(b"POST /v2/paired-notifications/")
         || raw_req.starts_with(b"POST /v2/notifications/");
-    const LIMIT: u64 = 4 * 1024 * 1024;
+    // One scrubbed, oversized pending edit can include the same value twice,
+    // in the row and in its changes. Bound an explicit local recovery read.
+    let limit: u64 =
+        if raw_req.starts_with(b"GET /v2/sync/") || raw_req.starts_with(b"POST /v2/sync/") {
+            64 * 1024 * 1024
+        } else if bounded {
+            4 * 1024 * 1024
+        } else {
+            u64::MAX
+        };
     let mut raw_resp = Vec::new();
     stream
-        .take(if bounded { LIMIT + 1 } else { u64::MAX })
+        .take(limit.saturating_add(1))
         .read_to_end(&mut raw_resp)
         .await
         .map_err(|e| format!("failed to read HTTP response: {e}"))?;
-    if bounded && raw_resp.len() as u64 > LIMIT {
-        return Err("The host response exceeded 4 MiB.".to_owned());
+    if raw_resp.len() as u64 > limit {
+        return Err(format!(
+            "The host response exceeded {} MiB.",
+            limit / (1024 * 1024)
+        ));
     }
     parse_http_response(&raw_resp)
 }

@@ -448,6 +448,7 @@ struct RuntimeNotes {
     trail_leases: RwLock<BTreeMap<LeaseToken, (String, String)>>,
     trail_bindings: RwLock<BTreeMap<AccountId, crate::trail::Binding>>,
     sync_wake: tokio::sync::Notify,
+    sync_activity: StdMutex<crate::sync::Activity>,
     mission_wake: tokio::sync::Notify,
     database: StdMutex<Option<VaporStore>>,
     /// `search.db` beside `vapor.db`, opened on first use.
@@ -528,6 +529,7 @@ impl Default for RuntimeNotes {
             database: StdMutex::default(),
             search: std::sync::OnceLock::new(),
             sync_wake: tokio::sync::Notify::new(),
+            sync_activity: StdMutex::default(),
             mission_wake: tokio::sync::Notify::new(),
             naming: StdMutex::default(),
             seen: StdMutex::default(),
@@ -758,6 +760,14 @@ impl DaemonState {
 
     pub(crate) fn sync_wake(&self) -> &tokio::sync::Notify {
         &self.inner.runtime.sync_wake
+    }
+
+    pub(crate) fn sync_activity(&self) -> std::sync::MutexGuard<'_, crate::sync::Activity> {
+        self.inner
+            .runtime
+            .sync_activity
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
     }
 
     pub(crate) fn database_path(&self) -> Option<PathBuf> {

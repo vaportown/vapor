@@ -334,7 +334,10 @@ mod network {
                 self.denied.store(response.status, Ordering::Relaxed);
             }
             if !(200..300).contains(&response.status) {
-                return Err(format!("Relay returned HTTP {}", response.status));
+                return Err(vapor_proto::sync_http_error(
+                    response.status,
+                    &response.body,
+                ));
             }
             Ok(response.body)
         }

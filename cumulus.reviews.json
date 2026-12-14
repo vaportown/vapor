@@ -227,6 +227,18 @@
     "evidence": "Both t08 engine tests ran with synthetic entries. Before the fix, constructor appeared as a built-in function. All six completion orders returned z=1, constructor=2, a=3 exactly once. Duplicates and stale rounds stayed out. The tests rejected eight mutations, including sorting and reporting by arrival. A comment edit left the results unchanged. Reversing the heading to arrival order reopened this claim. The adjacent heading stayed quiet.",
     "fingerprint": "e1f33e1411aeb16d230a5cc8b9317569e19f4bce44e370ad8693c9f4e723fbd1"
   },
+  "recovery.backup": {
+    "assessment": "supported",
+    "date": "2026-12-14",
+    "evidence": "Compared backup help with the CLI and its private archive reader. The backup tests recovered WAL changes, a pending edit, and trash after source removal. They rejected damage, truncation, a wrong key, occupied destinations, and scoped callers. Restore used a separate new directory.",
+    "fingerprint": "d405eea35ce4d6b899d744d0df0a2676c584369924cdaeb078681fe26272bac3"
+  },
+  "recovery.queue": {
+    "assessment": "supported",
+    "date": "2026-12-14",
+    "evidence": "Compared the guide with the built sync help. The CLI parser and private export tests passed, including an occupied file. Both vapord management tests rejected scoped access and a stale answer choice. The queue test showed a scrubbed export, a retry, and disabled sync. Status omits answer text.",
+    "fingerprint": "a5d83532471e5329affa1e361fc2da723f338fdab301b8f5a6acdd0faaf9a8b1"
+  },
   "release.archive": {
     "assessment": "supported",
     "date": "2026-12-14",
@@ -307,9 +319,9 @@
   },
   "sync.session-row": {
     "assessment": "supported",
-    "date": "2026-12-13",
-    "evidence": "The host replaces a pinned title and drops text in the outgoing session envelope. The 14 sent_text_tests passed. Compared the local facet filters, separate blob references, the Cloud Relay guide, and the relay session-fields implementation with a live request and a saved row described separately.",
-    "fingerprint": "0e71c753e5e518949b83d24852af41a19baafa174b99214a8efc70966e197255"
+    "date": "2026-12-14",
+    "evidence": "The sent_text_tests passed for a pinned title, queued legacy rows, origin records, and wire capture. Compared scrub.rs, sync_blobs.rs, and the relay session-fields filter. The row carries the neutral unpinned title. A large prompt was absent from uploads. Separate uploads and live traffic have distinct lifetimes.",
+    "fingerprint": "e7a1cd93e1128ef6ecad067470d0541ea29997b74bc7ae11ef7e54e932f31647"
   },
   "telemetry.consent": {
     "assessment": "supported",
@@ -325,9 +337,9 @@
   },
   "telemetry.events": {
     "assessment": "supported",
-    "date": "2026-12-13",
-    "evidence": "All 55 vapor-telemetry tests passed on a copy of f7da852. Synthetic crashes kept a relative source path or file name and line 37 without the absolute prefix. Disabling the path, email, URL, or credential filter separately failed the scrubber test. Removing the 1,024-byte limit failed its test. The CLI classifier replay covered 27 command forms. Each omitted finish call reopened the event and consent reviews. A fixture passed one worker and two main thread panics through the recorder. It wrote three exceptions and one command_run for doctor with exit class panic. The pending, opt-out, and development cases wrote no events. The startup code passes the classified name to the recorder before the command runs.",
-    "fingerprint": "fc4393cf2130ebb99bb62f7dc530ecb2b40e315425520cee0c462c87ca8f3c3d"
+    "date": "2026-12-14",
+    "evidence": "Checked the event table and notice against the CLI classifier, envelope, and panic filters. The passive command test includes sync and backup. A synthetic isolated worker panic and two main thread panics produced three filtered exceptions and one command_run on the first main panic. The relative file and line remained. A synthetic absolute path, address, and credential were removed. The message cap and enumeration tests passed.",
+    "fingerprint": "f1c95d9e1569b61c0b253606c3ebb098c4fb5a6f6bc122f76bec13b8eaba081d"
   },
   "telemetry.identity": {
     "assessment": "supported",

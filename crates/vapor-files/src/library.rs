@@ -194,6 +194,67 @@ mod tests {
             signed_in_page: false,
         }
     }
+    // spec[verify files.store.checked]
+    #[test]
+    fn a_backup_locks_publication_and_detects_a_removed_or_replaced_object() {
+        use crate::backup::Capture;
+        use std::io::Write;
+        struct Interrupt<'a> {
+            dir: &'a Path,
+            object: &'a Path,
+            remove: bool,
+            calls: u8,
+        }
+        impl Write for Interrupt<'_> {
+            fn write(&mut self, chunk: &[u8]) -> io::Result<usize> {
+                self.calls += 1;
+                if self.calls == 2 {
+                    // Binding was written. The object is open and its bytes
+                    // have been read, but the copy has not yet finished.
+                    assert!(
+                        matches!(Capture::lock(self.dir), Err(e) if e.kind() == io::ErrorKind::WouldBlock)
+                    );
+                    if !self.remove {
+                        return Err(io::Error::other("interrupted backup"));
+                    }
+                    fs::rename(self.object, self.dir.join("removed"))?;
+                    fs::write(self.object, chunk)?;
+                }
+                Ok(chunk.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let root = tempdir().unwrap();
+        let dir = root.path();
+        let mut db = open_raw_for_tests(":memory:").unwrap();
+        db.execute_batch(
+            "CREATE TABLE file_standalone_key(singleton INTEGER PRIMARY KEY, key BLOB);
+                          INSERT INTO file_standalone_key VALUES(1,zeroblob(32));",
+        )
+        .unwrap();
+        let library = Library::open(dir, &mut db, [0; 32]).unwrap();
+        let (meta, _) = library
+            .ingest(&mut db, b"test".as_slice(), admission("note.md"), 4)
+            .unwrap();
+        let (_, object) = library.read(&meta).unwrap();
+        for remove in [false, true] {
+            let mut output = Interrupt {
+                dir,
+                object: &object,
+                remove,
+                calls: 0,
+            };
+            assert!(Capture::lock(dir).unwrap().write(&db, &mut output).is_err());
+            assert_eq!(output.calls, 2);
+            assert_eq!(fs::read(&object).unwrap(), b"test");
+            assert!(Capture::lock(dir).is_ok());
+        }
+        assert_eq!(fs::read(dir.join("removed")).unwrap(), b"test");
+    }
+
     #[test]
     fn only_a_bound_manifest_may_reconcile_the_object_directory() {
         let t = tempdir().unwrap();

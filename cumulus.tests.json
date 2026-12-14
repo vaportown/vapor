@@ -1,6 +1,41 @@
 {
   "version": 1,
   "cases": {
+    "recovery.local": {
+      "path": "crates/vapor/src/sync_cli.rs",
+      "before": "client::local_history_home(\"Sync recovery\")?;",
+      "after": "client::local_person_home(\"Sync recovery\")?;",
+      "expect": ["recovery.queue"],
+      "expectBroken": ["recovery.queue"]
+    },
+    "recovery.page": {
+      "kind": "document",
+      "path": "crates/vapor/src/guide.md",
+      "before": "up to 100 deferred or conflicting edits",
+      "after": "up to 500 deferred or conflicting edits",
+      "expect": ["recovery.queue"]
+    },
+    "recovery.destination": {
+      "kind": "document",
+      "path": "crates/vapor/src/guide.md",
+      "before": "a new quarantine folder",
+      "after": "the live data folder",
+      "expect": ["recovery.backup"]
+    },
+    "recovery.key": {
+      "path": "crates/vapor/src/backup_cli.rs",
+      "before": "let home = crate::client::local_history_home(\"Local backup\")?;",
+      "after": "let home = crate::client::local_person_home(\"Local backup\")?;",
+      "expect": ["recovery.backup"],
+      "expectBroken": ["recovery.backup"]
+    },
+    "recovery.nearby": {
+      "kind": "document",
+      "path": "crates/vapor/src/guide.md",
+      "before": "## Local backup and recovery",
+      "after": "## Back up your work",
+      "expect": []
+    },
     "architecture.style": {
       "path": "docs/diagrams/architecture-light.svg",
       "before": "viewBox=\"0 0 960 548\"",

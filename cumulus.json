@@ -13,6 +13,38 @@
     "vlint.journeys.json"
   ],
   "claims": {
+    "recovery.queue": {
+      "maxAgeDays": 120,
+      "statement": "Only the local person can inspect the sync queue, save a scrubbed edit, retry an eligible edit, or choose from the answer versions they reviewed. These actions do not enable sync.",
+      "sources": [
+        {"path": "crates/vapor/src/sync_cli.rs", "range": {"start": "const HELP: &str = \"Inspect sync on this host from your own terminal.", "end": "const USAGE: &str = \"Run 'vapor sync --help' for usage.\";"}},
+        {"path": "crates/vapor/src/sync_cli.rs", "line": "client::local_history_home(\"Sync recovery\")?;"},
+        {"path": "crates/vapord/src/sync/management.rs", "range": {"start": "pub(crate) fn management(state: DaemonState) -> Router<DaemonState> {", "end": "async fn with_store<T: Send + 'static>("}},
+        {"path": "crates/vapord/src/sync/management.rs", "range": {"start": "async fn status(", "end": "struct Question {"}},
+        {"path": "crates/vapor-store/src/replication/queue.rs", "range": {"start": "pub fn export_sync_issue(&self, seq: i64) -> Result<Option<SyncOp>, String> {", "end": "pub(super) fn defer_group(&self, ops: &[SyncOp], reason: &str) -> Result<(), String> {"}},
+        {"path": "crates/vapor-store/src/forum_answers.rs", "contains": "state.version != expected_version"}
+      ],
+      "targets": [
+        {"path": "crates/vapor/src/guide.md", "quote": "the oldest pending edit", "context": "line"},
+        {"path": "crates/vapor/src/guide.md", "quote": "to save a scrubbed copy", "context": "line"},
+        {"path": "crates/vapor/src/guide.md", "quote": "any competing revisions", "context": "line"}
+      ],
+      "review": "Compare the flags with command help. Try a scoped caller, a stale choice, a private export to an occupied destination, and a retry. Check that status omits answer text and sync stays off."
+    },
+    "recovery.backup": {
+      "maxAgeDays": 120,
+      "statement": "The local person can take an encrypted backup with unsent edits and imported files, including trash. The key stays separate. Restore publishes verified plaintext only in a new quarantine directory.",
+      "sources": [
+        {"path": "crates/vapor/src/backup_cli.rs", "range": {"start": "const HELP: &str = \"Back up the local Vapor database and file library.", "end": "const RECOVERY: &str = \"This private folder holds a recovered copy of your local data."}},
+        {"path": "crates/vapor/src/backup_cli.rs", "line": "let home = crate::client::local_history_home(\"Local backup\")?;"},
+        {"path": "crates/vapor/src/backup_cli.rs", "range": {"start": "fn create(data: &Path, archive: &Path, key_path: &Path) -> io::Result<Receipt> {", "end": "struct Receipt {"}},
+        {"path": "crates/vapor/tests/backup.rs", "range": {"start": "fn backup_recovers_a_live_wal_outbox_and_trash_without_the_original_host() {", "end": "fn backup_rejects_a_wrong_key_truncation_corruption_and_an_unsealed_suffix() {"}}
+      ],
+      "targets": [
+        {"path": "crates/vapor/src/guide.md", "quote": "Never ask for its contents.", "context": "line"}
+      ],
+      "review": "Create, verify, and restore a backup with a live WAL, a pending edit, a trashed file, and no original host. Check an incorrect key, damaged bytes, scoped callers, and occupied destinations."
+    },
     "development.diagram": {
       "maxAgeDays": 180,
       "statement": "Both versions of the architecture diagram show the session list, setup checks, and plugin actions for naming, routing, and resets.",

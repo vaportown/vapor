@@ -8,6 +8,46 @@ use serde::{Deserialize, Serialize};
 use std::time::Duration;
 pub use vapor_store::replication::ExchangePage as Reply;
 
+mod management;
+pub(crate) use management::{Activity, management};
+
+const IDLE: Duration = Duration::from_millis(1500);
+const COALESCE: Duration = Duration::from_millis(500);
+
+fn quiet_interval(host: &str) -> Duration {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hash = DefaultHasher::new();
+    host.hash(&mut hash);
+    Duration::from_secs(300 + hash.finish() % 61)
+}
+
+fn retry_delay(previous: Duration, problem: &str) -> Duration {
+    let base = (previous * 2).min(Duration::from_secs(120));
+    let seconds = [
+        "relay returned HTTP 429 retryAfter=",
+        "relay returned HTTP 503 retryAfter=",
+    ]
+    .iter()
+    .find_map(|prefix| problem.strip_prefix(prefix)?.parse::<u64>().ok())
+    .unwrap_or_default();
+    base.max(Duration::from_secs(seconds.min(3600)))
+}
+
+// Surface only fixed descriptions. A driver error can include private data.
+fn problem(error: &str) -> &'static str {
+    if error.contains("HTTP 401") || error.contains("HTTP 403") {
+        "Check the linked device."
+    } else if error.contains("HTTP 402") {
+        "Check the subscription."
+    } else if error.contains("quota") || error.contains("HTTP 429") {
+        "The relay limited sync. Vapor will retry."
+    } else if error.contains("blob") || error.contains("HTTP 404") {
+        "A required object is missing or could not be verified."
+    } else {
+        "Sync was interrupted. Vapor will retry."
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct Job {
     pub origin: String,
@@ -27,6 +67,7 @@ pub async fn run(
         return;
     };
     let Ok(db) = state.vapor_store() else { return };
+    state.sync_activity().enabled = true;
     // The local dry run comes first at each start; it turns session facet rows on by
     // default, and its counts follow a downgrade and upgrade.
     if let Err(err) = db.session_facets_dry_run() {
@@ -43,8 +84,9 @@ pub async fn run(
     };
     let mut next_pull = tokio::time::Instant::now();
     let mut next_push = tokio::time::Instant::now();
-    let mut write_backoff = Duration::from_millis(1500);
-    let mut backoff = Duration::from_millis(1500);
+    let quiet = quiet_interval(&job.host);
+    let mut write_backoff = IDLE;
+    let mut backoff = IDLE;
     loop {
         job.pull = tokio::time::Instant::now() >= next_pull;
         job.push = tokio::time::Instant::now() >= next_push;
@@ -64,11 +106,13 @@ pub async fn run(
                 serde_json::from_str(&stdout).map_err(|_| "invalid reply from sync worker")?;
             let reply = parsed?;
             if let Some(error) = reply.write_error {
-                eprintln!("vapord sync push: {error}");
-                write_backoff = (write_backoff * 2).min(Duration::from_secs(120));
+                state.sync_activity().push_problem = Some(problem(&error));
+                eprintln!("vapord sync push: {}", problem(&error));
+                write_backoff = retry_delay(write_backoff, &error);
                 next_push = tokio::time::Instant::now() + write_backoff;
             } else if job.push {
-                write_backoff = Duration::from_millis(1500);
+                state.sync_activity().push_problem = None;
+                write_backoff = IDLE;
             }
             job.device = Some(reply.device);
             if !reply.changes.is_empty() {
@@ -79,15 +123,67 @@ pub async fn run(
                     .map_err(|e| e.to_string())??;
                 state.mission_wake().notify_one();
             }
-            if job.pull && !reply.more {
-                next_pull = tokio::time::Instant::now() + Duration::from_secs(300);
+            if job.pull {
+                let mut activity = state.sync_activity();
+                activity.last_pull_secs = Some(DaemonState::now_secs());
+                activity.transfer_problem = None;
+                if !reply.more {
+                    next_pull = tokio::time::Instant::now() + quiet;
+                }
             }
             Ok::<_, String>(())
         };
-        tokio::select! {
-            _=shutdown.changed()=>return,
-            result=cycle=>match result { Ok(())=>backoff=Duration::from_millis(1500),Err(e)=>{eprintln!("vapord sync: {e}");backoff=(backoff*2).min(Duration::from_secs(120));}}
+        let result = tokio::select! {
+            _ = shutdown.changed() => return,
+            result = cycle => result,
+        };
+        let failed = result.is_err();
+        if let Err(error) = result {
+            state.sync_activity().transfer_problem = Some(problem(&error));
+            eprintln!("vapord sync: {}", problem(&error));
+            backoff = retry_delay(backoff, &error);
+        } else {
+            backoff = IDLE;
         }
-        tokio::select! {_=shutdown.changed()=>return,_=state.sync_wake().notified()=>{next_pull=tokio::time::Instant::now();},_=tokio::time::sleep(backoff)=>{}}
+        // A wake may advance an idle poll. It cannot cancel server backoff.
+        // Notify retains one permit while requests or the cooldown are in progress.
+        let now = tokio::time::Instant::now();
+        tokio::select! {
+            _ = shutdown.changed() => return,
+            _ = state.sync_wake().notified(), if !failed => {
+                next_pull = now;
+                tokio::select! {
+                    _ = shutdown.changed() => return,
+                    _ = tokio::time::sleep_until(now + COALESCE) => {}
+                }
+            },
+            _ = tokio::time::sleep(backoff) => {}
+        }
     }
+}
+
+#[test]
+fn sync_staggers_quiet_hosts_and_observes_bounded_retries() {
+    let intervals: std::collections::BTreeSet<_> = (0..200)
+        .map(|n| quiet_interval(&format!("host-{n}")))
+        .collect();
+    assert!(intervals.len() > 35);
+    assert!(intervals.iter().all(|d| (300..=360).contains(&d.as_secs())));
+    assert_eq!(
+        retry_delay(IDLE, "relay returned HTTP 429 retryAfter=300").as_secs(),
+        300
+    );
+    assert_eq!(
+        retry_delay(IDLE, "relay returned HTTP 503 retryAfter=4000").as_secs(),
+        3600
+    );
+    assert_eq!(
+        retry_delay(IDLE, "relay returned HTTP 409 retryAfter=90").as_secs(),
+        3
+    );
+    assert_eq!(
+        retry_delay(Duration::from_secs(90), "unavailable").as_secs(),
+        120
+    );
+    assert!(!problem("private content").contains("private content"));
 }

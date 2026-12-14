@@ -11,6 +11,7 @@ pub use command::run_from_env;
 
 pub mod approvals;
 pub mod autopilot;
+mod backup_cli;
 mod checkpoint_reminder;
 pub mod client;
 pub mod cloud;
@@ -43,6 +44,7 @@ pub mod session_approval;
 mod sessions_view;
 pub mod surface_session;
 pub mod swap;
+mod sync_cli;
 pub mod systemd;
 mod telemetry;
 pub mod title;

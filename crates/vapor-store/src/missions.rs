@@ -24,7 +24,7 @@ const MISSION_READ: &str = "SELECT m.data,
         SELECT 1 FROM _vapor_mission_mailboxes b WHERE b.key=json_extract(m.data,'$.mission.brief.wake.key') AND b.host=m.host
         AND b.mission=m.id AND b.generation=json_extract(m.data,'$.brief_generation')
         AND b.reason IN ('answered','expired')) ELSE q.answer IS NOT NULL END FROM mission_records AS m
-    LEFT JOIN plugin_forum__questions AS q ON q.id=m.waiting_question AND q.project=m.project";
+    LEFT JOIN _vapor_mission_answers AS q ON q.id=m.waiting_question AND q.project=m.project";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct StoredMissionRun {
@@ -278,8 +278,7 @@ impl Ledger {
     }
 }
 fn answered(db: &SqliteConn, project: &str, question: &str) -> Result<bool, String> {
-    let sql =
-        "SELECT 1 FROM plugin_forum__questions WHERE id=?1 AND project=?2 AND answer IS NOT NULL";
+    let sql = "SELECT 1 FROM _vapor_mission_answers WHERE id=?1 AND project=?2";
     let rows = db.query(sql, &[question.into(), project.into()])?;
     Ok(!rows.is_empty())
 }
@@ -702,7 +701,7 @@ impl VaporStore {
         Ok(guard
             .conn
             .query(
-                "SELECT answer FROM plugin_forum__questions WHERE project=?1 AND id=?2",
+                "SELECT answer FROM _vapor_mission_answers WHERE project=?1 AND id=?2",
                 &[project.into(), id.into()],
             )?
             .first()
