@@ -44,6 +44,11 @@ pub struct JudgeChoice {
     pub model: String,
 }
 
+/// Hard stop for an unanswered request, including local review and lookup.
+pub const REVIEW_LIMIT: Duration = Duration::from_secs(90);
+/// Extra time shared by all eligible judges beyond one configured timeout.
+const FALLBACK_ALLOWANCE: Duration = Duration::from_secs(15);
+
 /// The judges to try, in order, and how long each may take.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JudgeConfig {
@@ -73,6 +78,23 @@ impl Default for JudgeConfig {
 }
 
 impl JudgeConfig {
+    // spec[impl approval-request.judge.unavailable]
+    // A single judge keeps its full timeout. Additional judges share one
+    // reserve, even when many models or harnesses are configured.
+    fn remote_budget(&self) -> Duration {
+        let choices = u32::try_from(self.judges.len().max(1)).unwrap_or(u32::MAX);
+        self.timeout
+            .saturating_mul(choices)
+            .min(self.timeout.saturating_add(FALLBACK_ALLOWANCE))
+            .min(REVIEW_LIMIT)
+    }
+
+    /// Include lookup, local review, and dispatch in the wrapper's deadline.
+    #[must_use]
+    pub fn review_deadline(&self) -> Duration {
+        (self.remote_budget() + Duration::from_secs(15)).min(REVIEW_LIMIT)
+    }
+
     /// Returns the effective judge configuration for a session's [`OversightLevel`].
     ///
     /// Under [`OversightLevel::Elevated`] (Hydrogen-tier, open-source, or unknown session
@@ -477,8 +499,9 @@ fn select_standby(
 }
 
 /// Tries local on-device ML (when enabled and available), then each configured judge in
-/// order, sharing its timeout across eligible harnesses. The session's own harness comes
-/// last for each judge.
+/// order. Eligible judges share one timeout plus up to 15 seconds for fallback.
+/// Each gets at most its configured timeout, split across its ready harnesses.
+/// The session's own harness comes last for each judge.
 ///
 /// # Errors
 /// Every judge failed: had no ready harness, failed, timed out, or did not answer with a
@@ -493,6 +516,31 @@ pub fn run_judge(
         .ticket()
         .run_judge(config, accounts, session, prompt)
 }
+
+/// Why no reviewer supplied a usable verdict. Keep the cause separate
+/// from the explanation, which may contain text from the reviewer.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ReviewFailure {
+    Deadline(String),
+    Unavailable(String),
+}
+
+impl From<String> for ReviewFailure {
+    fn from(error: String) -> Self {
+        Self::Unavailable(error)
+    }
+}
+
+impl ReviewFailure {
+    #[must_use]
+    pub fn into_message(self) -> String {
+        match self {
+            Self::Deadline(message) | Self::Unavailable(message) => message,
+        }
+    }
+}
+
+pub type ReviewResult = Result<(Verdict, ApprovalJudge), ReviewFailure>;
 
 impl StandbyTicket {
     /// Run the configured judges in order. A missed or disabled standby uses
@@ -523,6 +571,22 @@ impl StandbyTicket {
         prompt: &str,
         current: impl Fn() -> bool,
     ) -> Result<(Verdict, ApprovalJudge), String> {
+        self.review_while(config, accounts, session, prompt, current)
+            .map_err(ReviewFailure::into_message)
+    }
+
+    /// Keep the cause when the caller needs to distinguish a missed deadline.
+    ///
+    /// # Errors
+    /// Returns a failure if the review ends without a timely verdict.
+    pub fn review_while(
+        &self,
+        config: &JudgeConfig,
+        accounts: &[AccountRecord],
+        session: Option<&AccountId>,
+        prompt: &str,
+        current: impl Fn() -> bool,
+    ) -> ReviewResult {
         let slot = self.slot.upgrade();
         let active = || {
             current()
@@ -681,9 +745,9 @@ fn run_judge_with(
     session: Option<&AccountId>,
     review: Review<'_>,
     local: impl Fn(&AccountRecord) -> bool,
-    mut run: impl FnMut(&JudgeChoice, &AccountRecord, Duration) -> Result<Verdict, String>,
+    run: impl FnMut(&JudgeChoice, &AccountRecord, Duration) -> Result<Verdict, String>,
     local_ml: impl FnOnce() -> Option<Result<(Verdict, ApprovalJudge), String>>,
-) -> Result<(Verdict, ApprovalJudge), String> {
+) -> ReviewResult {
     review.check()?;
     let mut failures = Vec::new();
     if config.local_ml
@@ -699,18 +763,46 @@ fn run_judge_with(
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
+    let pool = |choice: &JudgeChoice| {
+        let family = judge_family(&choice.model);
+        judge_harnesses(choice.provider, accounts, session, &local).map(move |account| {
+            let limited = vapor_core::ranking::account_limit(account, now)
+                || family.is_some_and(|f| crate::claude_usage::model_limit(account, Some(f), now));
+            (account, limited)
+        })
+    };
+    try_judges(config, review, failures, pool, run, Instant::now)
+}
+
+fn try_judges<'a, I: Iterator<Item = (&'a AccountRecord, bool)>>(
+    config: &JudgeConfig,
+    review: Review<'_>,
+    mut failures: Vec<String>,
+    pool: impl Fn(&JudgeChoice) -> I,
+    mut run: impl FnMut(&JudgeChoice, &AccountRecord, Duration) -> Result<Verdict, String>,
+    clock: impl Fn() -> Instant,
+) -> ReviewResult {
+    // spec[impl approval-request.judge.unavailable]
+    // Both passes use the same pool snapshot and quota timestamp. Count
+    // only runnable choices, without retaining every choice's harness list.
+    let start = clock();
+    let window = config.remote_budget();
+    let mut eligible = 0_u32;
+    for choice in &config.judges {
+        review.check()?;
+        if pool(choice).any(|(_, limited)| !limited) {
+            eligible = eligible.saturating_add(1);
+        }
+    }
+    let mut timed_out = false;
     for choice in &config.judges {
         review.check()?;
         let name = choice.provider.as_str();
         let mut exhausted = 0;
-        let candidates: Vec<_> = judge_harnesses(choice.provider, accounts, session, &local)
-            .filter(|account| {
-                let limited = vapor_core::ranking::account_limit(account, now)
-                    || judge_family(&choice.model).is_some_and(|family| {
-                        crate::claude_usage::model_limit(account, Some(family), now)
-                    });
+        let candidates: Vec<_> = pool(choice)
+            .filter_map(|(account, limited)| {
                 exhausted += usize::from(limited);
-                !limited
+                (!limited).then_some(account)
             })
             .collect();
         if exhausted > 0 {
@@ -725,20 +817,38 @@ fn run_judge_with(
             }
             continue;
         }
-        let started = Instant::now();
+        // Recompute from elapsed time so an early failure gives its
+        // unused share to the remaining judges. Run only one at a time.
+        let started = clock();
+        let left = window.saturating_sub(started.saturating_duration_since(start));
+        let share = config.timeout.min(left / eligible.max(1));
+        eligible = eligible.saturating_sub(1);
         let count = candidates.len();
         for (index, account) in candidates.into_iter().enumerate() {
-            let remaining = config.timeout.saturating_sub(started.elapsed());
-            if remaining.is_zero() {
+            review.check()?;
+            let attempt_started = clock();
+            let remaining =
+                share.saturating_sub(attempt_started.saturating_duration_since(started));
+            let remaining_candidates = u32::try_from(count - index).unwrap_or(u32::MAX);
+            let budget = remaining / remaining_candidates;
+            if budget.is_zero() {
+                timed_out = true;
                 failures.push(format!("{name}: review budget expired"));
                 break;
             }
-            let remaining_candidates = u32::try_from(count - index).unwrap_or(u32::MAX);
-            let budget = remaining / remaining_candidates;
-            let attempt_started = Instant::now();
-            review.check()?;
             let result = run(choice, account, budget);
             review.check()?;
+            let elapsed = clock().saturating_duration_since(attempt_started);
+            if elapsed >= budget {
+                timed_out = true;
+                // A late decision cannot authorize a key or be retried
+                // for a different answer, including a request for help.
+                if result.is_ok() {
+                    return Err(ReviewFailure::Deadline(
+                        "The judge missed its deadline.".into(),
+                    ));
+                }
+            }
             match result {
                 Ok(verdict) => {
                     return Ok((
@@ -753,15 +863,20 @@ fn run_judge_with(
                 Err(e) => failures.push(format!(
                     "{name}: attempt {}/{count} failed after {} ms: {e}",
                     index + 1,
-                    attempt_started.elapsed().as_millis(),
+                    elapsed.as_millis(),
                 )),
             }
         }
     }
-    Err(if failures.is_empty() {
+    let summary = if failures.is_empty() {
         "no judge is configured".to_string()
     } else {
         failures.join("; ")
+    };
+    Err(if timed_out {
+        ReviewFailure::Deadline(summary)
+    } else {
+        ReviewFailure::Unavailable(summary)
     })
 }
 
@@ -3751,7 +3866,10 @@ mod tests {
             || None,
         )
         .unwrap_err();
-        assert_eq!(error, "claude: quota exhausted on 1 ready harness");
+        assert_eq!(
+            error,
+            ReviewFailure::Unavailable("claude: quota exhausted on 1 ready harness".into())
+        );
     }
 
     // spec[verify approval-request.reread]
@@ -3902,7 +4020,10 @@ mod tests {
                 || None,
             );
             assert_eq!(attempts, 1);
-            assert_eq!(result.unwrap_err(), "The request left review.");
+            assert_eq!(
+                result.unwrap_err(),
+                ReviewFailure::Unavailable("The request left review.".into())
+            );
         }
     }
 
@@ -3963,7 +4084,10 @@ mod tests {
                     })
                 },
             );
-            assert_eq!(result.unwrap_err(), "The request left review.");
+            assert_eq!(
+                result.unwrap_err(),
+                ReviewFailure::Unavailable("The request left review.".into())
+            );
         }
     }
 
@@ -3978,6 +4102,205 @@ mod tests {
             Review(&|| live.replace(false)),
         );
         assert_eq!(result.unwrap_err(), "The request left review.");
+    }
+
+    // spec[verify approval-request.judge.unavailable]
+    #[test]
+    fn missing_and_limited_judges_do_not_shorten_an_available_review() {
+        let config = JudgeConfig::default();
+        let claude = account("claude:limited", ProviderKind::Claude);
+        let codex = account("codex:here", ProviderKind::Codex);
+        let at = Instant::now();
+        let mut attempts = vec![];
+        let result = try_judges(
+            &config,
+            Review::ALWAYS,
+            vec![],
+            |choice| {
+                match choice.provider {
+                    ProviderKind::Claude => Some((&claude, true)),
+                    ProviderKind::Codex => Some((&codex, false)),
+                    _ => None,
+                }
+                .into_iter()
+            },
+            |_, a, t| {
+                attempts.push((a.id.clone(), t));
+                Ok(Verdict::Approve {
+                    rationale: "tests".into(),
+                })
+            },
+            || at,
+        );
+        assert!(result.is_ok());
+        assert_eq!(attempts, [(codex.id, Duration::from_secs(30))]);
+    }
+
+    // spec[verify approval-request.judge.any-harness+2]
+    #[test]
+    fn a_choice_splits_its_share_between_harnesses_and_stops_on_a_decision() {
+        let config = JudgeConfig::default().effective_for(OversightLevel::Elevated);
+        assert!(!config.local_ml && !config.allow_model_fallback);
+        let first = account("claude:first", ProviderKind::Claude);
+        let second = account("claude:second", ProviderKind::Claude);
+        let other = account("codex:backup", ProviderKind::Codex);
+        let mut attempts = vec![];
+        let at = std::cell::Cell::new(Instant::now());
+        let result = try_judges(
+            &config,
+            Review::ALWAYS,
+            vec![],
+            |choice| {
+                let provider = choice.provider;
+                [&first, &second, &other]
+                    .into_iter()
+                    .filter(move |a| a.provider == provider)
+                    .map(|a| (a, false))
+            },
+            |choice, a, budget| {
+                assert_eq!(choice.provider, a.provider);
+                assert_eq!(choice.model, "opus");
+                attempts.push((a.id.clone(), budget.as_millis()));
+                if a.id == first.id {
+                    at.set(at.get() + Duration::from_millis(250));
+                    Err("offline".into())
+                } else {
+                    Ok(Verdict::Escalate {
+                        rationale: "ask".into(),
+                    })
+                }
+            },
+            || at.get(),
+        );
+        assert!(matches!(result, Ok((Verdict::Escalate { .. }, _))));
+        assert_eq!(attempts, [(first.id, 11_250), (second.id, 22_250)]);
+    }
+
+    // spec[verify approval-request.judge.unavailable]
+    #[test]
+    fn a_stuck_worker_cannot_start_a_backup_after_the_whole_window() {
+        let config = JudgeConfig::default();
+        let fixture = account("claude:review", ProviderKind::Claude);
+        let at = std::cell::Cell::new(Instant::now());
+        let mut attempts = 0;
+        let result = try_judges(
+            &config,
+            Review::ALWAYS,
+            vec![],
+            |_| std::iter::once((&fixture, false)),
+            |_, _, _| {
+                attempts += 1;
+                at.set(at.get() + Duration::from_secs(45));
+                Err("offline".into())
+            },
+            || at.get(),
+        );
+        assert_eq!(attempts, 1);
+        assert!(matches!(result, Err(ReviewFailure::Deadline(_))));
+    }
+
+    // spec[verify approval-request.judge.unavailable]
+    #[test]
+    fn deadline_detection_does_not_depend_on_the_provider_message() {
+        let fixture = account("claude:review", ProviderKind::Claude);
+        let mut config = JudgeConfig::default();
+        config.judges.truncate(1);
+        for silent in [true, false] {
+            let now = std::cell::Cell::new(Instant::now());
+            let result = try_judges(
+                &config,
+                Review::ALWAYS,
+                vec![],
+                |_| std::iter::once((&fixture, false)),
+                |_, _, budget| {
+                    if silent {
+                        now.set(now.get() + budget);
+                    }
+                    Err("timed out".into())
+                },
+                || now.get(),
+            );
+            assert_eq!(
+                matches!(result.unwrap_err(), ReviewFailure::Deadline(_)),
+                silent
+            );
+        }
+    }
+
+    // spec[verify approval-request.judge.unavailable]
+    #[test]
+    fn silent_judges_share_a_deadline_and_pass_unused_time_to_the_next() {
+        use std::cell::Cell;
+        let fixture = account("claude:review", ProviderKind::Claude);
+        let secs = Duration::from_secs;
+        for (timeout, first, expected) in [
+            (30, 15, [15, 15, 15]),
+            (30, 1, [15, 22, 22]),
+            (5, 5, [5, 5, 5]),
+            (600, 30, [30, 30, 30]),
+        ] {
+            let mut config = JudgeConfig {
+                timeout: secs(timeout),
+                ..JudgeConfig::default()
+            };
+            for choice in &mut config.judges {
+                choice.provider = fixture.provider;
+            }
+            let now = Cell::new(Instant::now());
+            let mut grants = Vec::new();
+            let result = try_judges(
+                &config,
+                Review::ALWAYS,
+                vec![],
+                |_| std::iter::once((&fixture, false)),
+                |_, _, budget| {
+                    let spent = if grants.is_empty() {
+                        secs(first)
+                    } else {
+                        budget
+                    };
+                    now.set(now.get() + spent);
+                    grants.push(budget);
+                    Err("offline".into())
+                },
+                || now.get(),
+            );
+            assert_eq!(grants, expected.map(secs), "{timeout}/{first}");
+            assert!(matches!(result, Err(ReviewFailure::Deadline(_))));
+        }
+    }
+
+    // spec[verify approval-request.judge.unavailable]
+    #[test]
+    fn a_late_verdict_cannot_answer_or_trigger_another_judge() {
+        let fixture = account("claude:review", ProviderKind::Claude);
+        let config = JudgeConfig::default();
+        for approve in [true, false] {
+            let now = std::cell::Cell::new(Instant::now());
+            let mut attempts = 0;
+            let result = try_judges(
+                &config,
+                Review::ALWAYS,
+                vec![],
+                |_| std::iter::once((&fixture, false)),
+                |_, _, budget| {
+                    attempts += 1;
+                    now.set(now.get() + budget);
+                    let rationale = "at deadline".into();
+                    Ok(if approve {
+                        Verdict::Approve { rationale }
+                    } else {
+                        Verdict::Escalate { rationale }
+                    })
+                },
+                || now.get(),
+            );
+            assert_eq!(attempts, 1);
+            assert!(
+                matches!(result, Err(ReviewFailure::Deadline(_))),
+                "{result:?}"
+            );
+        }
     }
 
     #[test]
