@@ -367,7 +367,7 @@ where
     }
 }
 
-// spec[impl app.native.local]
+// spec[impl app.native.local+3]
 fn tui_apps_path(daemon: &str, personal: bool, data: Option<PathBuf>) -> Option<PathBuf> {
     if !personal || daemon.trim_end_matches('/') != DEFAULT_DAEMON_URL {
         return None;

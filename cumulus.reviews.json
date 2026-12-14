@@ -79,9 +79,9 @@
   },
   "field.portable-app": {
     "assessment": "supported",
-    "date": "2026-12-13",
-    "evidence": "Shared file verification on 68f2496c with the native library, 2026-12-13. The store exposes the same release checks to the local app reader. The workspace tests inspect samples, reject a changed field, signature, or digest, and deny reuse without permission. Two stores render only their authorized pins and reject an unrequested page.",
-    "fingerprint": "f94c154dd01786b20202e9813c8ecdb735d17dde7c575ca41139d9907eaa53f6"
+    "date": "2026-12-14",
+    "evidence": "AI review on 2026-12-14 after updating app.definition.portable+2 and app.revision.signed+3 markers in crates/vapor-store/src/portable_app.rs. Checked crates/vapor-store/src/portable_app.rs, crates/vapor/src/field_cli/portable.rs, crates/vapor/src/guide.md:139, and docs/field-memory.md:216-233. Ran cargo test -p vapor-store --lib portable_app:: (8 passed) and cargo test -p vapor --lib field_cli::, covering sample inspection, digest and signed-field tampering, reuse permission, authorized page rendering, pagination offsets, and foreign-project rejection.",
+    "fingerprint": "c7525e2f7a12493cd053d9408c8e07e0f12c7181e6fb3c0cb729673d6827b194"
   },
   "field.replay": {
     "assessment": "supported",

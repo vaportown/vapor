@@ -322,6 +322,19 @@ pub fn set_by_keys(resolved: &Resolved, pointers: &[&str]) -> BTreeMap<String, L
     set_by
 }
 
+/// Settings of the built-in ephemeral definition: one session at a time, no
+/// manager, and no fuel budget.
+#[must_use]
+// spec[impl mission.ephemeral.no-fuel-stop+2]
+// spec[impl mission.ephemeral.no-manager]
+// spec[impl manager.mission.every+4]
+pub fn built_in_ephemeral_settings() -> Value {
+    json!({
+        "limits": {"max_parallel": 1},
+        "manager": {"mode": "none"},
+    })
+}
+
 /// The global definition's settings, resolved alone: the chain placement and the model
 /// route read while the project sections are empty and no mission scope applies.
 #[must_use]

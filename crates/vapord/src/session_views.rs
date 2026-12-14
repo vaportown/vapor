@@ -182,6 +182,7 @@ pub(crate) fn readers(rule: HostRule) -> Router<DaemonState> {
         .layer(DefaultBodyLimit::max(4096))
         .route_layer(middleware::from_fn_with_state(rule, reader_transport))
 }
+// spec[impl ui.local.origin-check+2]
 async fn reader_transport(State(rule): State<HostRule>, req: Request, next: Next) -> Response {
     let mut result = if let Err((status, _)) =
         crate::events_v2::check_page_headers(rule, req.method(), req.headers())
@@ -646,7 +647,7 @@ mod tests {
         }
     }
 
-    // spec[verify ui.local.origin-check]
+    // spec[verify ui.local.origin-check+2]
     #[tokio::test]
     async fn paired_grant_ids_are_recoverable_only_by_the_local_person() {
         let state = DaemonState::new(Default::default(), None, None)
@@ -804,6 +805,129 @@ mod tests {
         assert_eq!(
             call(app, "/v2/queries/read", token, ask, false).await.1,
             json!({"kind":"unavailable"})
+        );
+    }
+
+    // spec[verify ui.local.origin-check+2]
+    #[tokio::test]
+    async fn reader_and_subscription_routes_enforce_origin_fetch_site_and_transport_host() {
+        let state = DaemonState::new(Default::default(), None, None)
+            .with_host_id(HostId("origin-host".into()));
+        let token = format!("vapor-view-{}", "c".repeat(64));
+        let send = |rule: HostRule, method: &str, path: &str, headers: &[(&str, &str)]| {
+            let app = readers(rule).with_state(state.clone());
+            let mut builder = HttpRequest::builder()
+                .method(method)
+                .uri(path)
+                .header("authorization", format!("Bearer {token}"));
+            if method == "POST" {
+                builder = builder.header("content-type", "application/json");
+            }
+            for (k, v) in headers {
+                builder = builder.header(*k, *v);
+            }
+            let body = if method == "POST" {
+                Body::from(
+                    json!({"query":"sessions.list","host_id":"origin-host","grant_id":format!("g-{:032x}",1)})
+                        .to_string(),
+                )
+            } else {
+                Body::empty()
+            };
+            async move {
+                app.oneshot(builder.body(body).unwrap())
+                    .await
+                    .unwrap()
+                    .status()
+            }
+        };
+
+        // Any Origin header or Sec-Fetch-Site other than "none" is rejected across transports.
+        for (rule, valid_host) in [
+            (HostRule::Loopback(7845), Some(("host", "127.0.0.1:7845"))),
+            (HostRule::Socket, None),
+            (HostRule::Relay, None),
+        ] {
+            let base: Vec<(&str, &str)> = valid_host.into_iter().collect();
+            for (method, path) in [("POST", "/v2/queries/read"), ("GET", "/v2/subscriptions")] {
+                let mut with_origin = base.clone();
+                with_origin.push(("origin", "http://127.0.0.1:7845"));
+                assert_eq!(
+                    send(rule, method, path, &with_origin).await,
+                    StatusCode::FORBIDDEN
+                );
+                for bad_site in ["cross-site", "same-origin", "same-site"] {
+                    let mut with_site = base.clone();
+                    with_site.push(("sec-fetch-site", bad_site));
+                    assert_eq!(
+                        send(rule, method, path, &with_site).await,
+                        StatusCode::FORBIDDEN
+                    );
+                }
+                let mut none_site = base.clone();
+                none_site.push(("sec-fetch-site", "none"));
+                assert_ne!(
+                    send(rule, method, path, &none_site).await,
+                    StatusCode::FORBIDDEN
+                );
+            }
+        }
+
+        // Loopback TCP requires the bound loopback host and port; Socket allows absent or
+        // loopback Host; Relay forbids unauthenticated/raw Host headers.
+        assert_eq!(
+            send(HostRule::Loopback(7845), "GET", "/v2/subscriptions", &[]).await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            send(
+                HostRule::Loopback(7845),
+                "GET",
+                "/v2/subscriptions",
+                &[("host", "127.0.0.1:9999")]
+            )
+            .await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            send(
+                HostRule::Loopback(7845),
+                "GET",
+                "/v2/subscriptions",
+                &[("host", "evil.example:7845")]
+            )
+            .await,
+            StatusCode::FORBIDDEN
+        );
+        assert_ne!(
+            send(
+                HostRule::Socket,
+                "GET",
+                "/v2/subscriptions",
+                &[("host", "localhost")]
+            )
+            .await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            send(
+                HostRule::Socket,
+                "GET",
+                "/v2/subscriptions",
+                &[("host", "evil.example")]
+            )
+            .await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            send(
+                HostRule::Relay,
+                "GET",
+                "/v2/subscriptions",
+                &[("host", "127.0.0.1:7845")]
+            )
+            .await,
+            StatusCode::FORBIDDEN
         );
     }
 

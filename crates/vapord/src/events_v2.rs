@@ -725,6 +725,7 @@ pub(crate) fn check_page_headers(
 }
 
 /// HTTP origin and Host guards shared with the one binary upload endpoint.
+// spec[impl ui.local.origin-check+2]
 pub(crate) fn check_transport_headers(rule: HostRule, headers: &HeaderMap) -> Result<(), Refused> {
     let header = |name: &str| headers.get(name).map(|v| v.to_str().unwrap_or("\u{0}"));
     let forbidden = (StatusCode::FORBIDDEN, "web pages cannot reach this route");

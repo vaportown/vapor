@@ -502,6 +502,7 @@ fn strip_effort_suffix(id: &str) -> &str {
 /// command segment is structurally verified as benign workspace development work.
 /// Anything outside this narrow positive allowlist returns `None` and goes to the local
 /// decision model or harness judge.
+// spec[impl approval-request.vapor-answers+3]
 #[must_use]
 pub fn fast_allow_with(
     kind: ApprovalActionKind,
@@ -517,6 +518,7 @@ pub fn fast_allow_with(
 /// models), Layer 0 only fast-allows strictly non-executing workspace edits, workspace
 /// reads, read-only web searches, and pure read-only inspection commands; build/test/script
 /// execution and mutating git commands are sent to the Standard-tier judge.
+// spec[impl approval-request.vapor-answers+3]
 #[must_use]
 pub fn fast_allow_for_oversight(
     kind: ApprovalActionKind,
@@ -3600,6 +3602,7 @@ mod tests {
         assert_eq!(value["kind"], "command");
     }
 
+    // spec[verify approval-request.vapor-answers+3]
     #[test]
     fn fast_allow_approves_safe_workspace_dev_work_and_defers_everything_else() {
         let facts = FloorFacts {
@@ -3710,10 +3713,22 @@ mod tests {
 
         assert!(fast_allow_with(Edit, "Edit file: src/lib.rs", &facts).is_some());
         assert!(fast_allow_with(Edit, "Create file: /work/site/notes.txt", &facts).is_some());
+        assert!(fast_allow_with(Edit, "Write file: src/new.rs", &facts).is_some());
         assert!(fast_allow_with(Edit, "Create file: /work/app/notes.txt", &facts).is_none());
+        assert!(fast_allow_with(Edit, "Write file: ../other/file.rs", &facts).is_none());
         assert!(fast_allow_with(Edit, "Edit file: /etc/hosts", &facts).is_none());
         assert!(fast_allow_with(Edit, "Edit file: .env", &facts).is_none());
+        assert!(fast_allow_with(Edit, "Write file: secrets.json", &facts).is_none());
         assert!(fast_allow_with(Edit, "Edit file: ~/.zshrc", &facts).is_none());
+        assert!(fast_allow_with(Command, "echo hi > /work/app/out.txt", &facts).is_none());
+        assert!(
+            fast_allow_with(
+                Command,
+                "sandbox-exec -p '(version 1)(allow default)' sh -c id",
+                &facts
+            )
+            .is_none()
+        );
         assert!(fast_allow_with(Tool, "Read file: src/lib.rs", &facts).is_some());
         assert!(fast_allow_with(Tool, "Read file: /Users/me/.ssh/id_ed25519", &facts).is_none());
         assert!(fast_allow_with(Tool, "Web Search(rust cargo)", &facts).is_some());
@@ -3736,6 +3751,8 @@ mod tests {
         );
         assert!(fast_allow_with(Tool, "Grant permissions: network", &facts).is_none());
         assert!(fast_allow_with(Tool, "grant permissions: network", &facts).is_none());
+        assert!(fast_allow_with(Tool, "Grant permissions: sandbox", &facts).is_none());
+        assert!(fast_allow_with(Tool, "Run outside sandbox: ls", &facts).is_none());
         assert!(fast_allow_with(Fetch, "https://example.com/", &facts).is_none());
 
         // Under Elevated oversight (sub-Standard / open-source session models), build/test

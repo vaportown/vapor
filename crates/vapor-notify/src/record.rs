@@ -537,7 +537,6 @@ impl Content {
             return Err("only a needs-you notification carries a request".into());
         }
         // Follow-ups are listed and never counted or delivered.
-        // spec[impl needs-you.detected.followup-passive]
         if self.need == Some(Need::Followup) && self.urgency != Urgency::Passive {
             return Err("a followup is passive".into());
         }

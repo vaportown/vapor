@@ -302,7 +302,6 @@ async fn pages_and_rebound_names_cannot_answer() {
 // spec[verify notification.inbox.always]
 // spec[verify notification.needs-you.question]
 // spec[verify notification.system.single]
-// spec[verify needs-you.detected.followup-passive]
 #[tokio::test]
 async fn reports_are_listed_and_never_counted() {
     let state = crate::refusing_state();

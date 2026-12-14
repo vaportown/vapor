@@ -153,6 +153,7 @@ fn the_table_is_consistent() {
 }
 
 // spec[verify definition.scopes]
+// spec[verify settings.resolve.layers+2]
 // spec[verify settings.resolve.set-by]
 #[test]
 fn every_key_by_default_by_each_layer_alone_and_by_each_pair() {
@@ -499,9 +500,9 @@ fn golden_rows() -> Vec<(&'static str, Value, &'static str, bool, bool, char)> {
         hook("hooks.mission.run.authorize"),
         ("approvals.mode", json!("auto"), "GPMS", true, true, 'R'),
         ("approvals.judge", json!({}), "GPM", true, false, 'K'),
-        ("manager.mode", json!("none"), "GM", true, false, 'R'),
+        ("manager.mode", json!("none"), "PM", true, false, 'R'),
         ("manager.wakes", json!(["mission.started", "child.exited", "child.stalled", "child.deadline",
-                                 "timer.fired", "decision.answered", "mailbox.overflow"]), "GM", true, false, 'R'),
+                                 "timer.fired", "decision.answered", "mailbox.overflow"]), "PM", true, false, 'R'),
         ("limits.max_parallel", json!(4), "GPM", true, false, 'R'),
         ("files.max_file_bytes", json!(1i64 << 30), "G", true, false, 'R'),
         ("limits.unattended", json!(8), "G", true, false, 'R'),
@@ -511,7 +512,7 @@ fn golden_rows() -> Vec<(&'static str, Value, &'static str, bool, bool, char)> {
         ("limits.steps_per_minute", json!(120), "GPM", true, false, 'R'),
         ("limits.stall_secs", json!(1800), "GPMS", true, false, 'R'),
         ("limits.deadline_secs", Value::Null, "GPMS", true, false, 'R'),
-        ("fuel.budgets", json!([]), "GM", true, false, 'C'),
+        ("fuel.budgets", json!([]), "GPM", true, false, 'C'),
     ]
 }
 
@@ -853,6 +854,122 @@ fn an_empty_object_is_a_leaf() {
     });
     assert_eq!(r.set_by["/approvals/judge/timeout_secs"], Layer::Global);
     assert!(!r.set_by.contains_key("/approvals/judge"));
+}
+
+// spec[verify manager.mission.every+4]
+#[test]
+fn manager_settings_are_refused_in_global_and_allowed_on_project_and_mission() {
+    let manager_on = json!({"manager": {"mode": "judge", "wakes": ["timer.fired"]}});
+    let global = resolve(&with_layer(Layer::Global, &manager_on));
+    assert_eq!(
+        global.problems,
+        vec![
+            Problem {
+                layer: Layer::Global,
+                path: "/manager/mode".into(),
+                kind: ProblemKind::NotAllowedAtScope {
+                    allowed: vec![Scope::Project, Scope::Mission],
+                },
+            },
+            Problem {
+                layer: Layer::Global,
+                path: "/manager/wakes".into(),
+                kind: ProblemKind::NotAllowedAtScope {
+                    allowed: vec![Scope::Project, Scope::Mission],
+                },
+            },
+        ]
+    );
+    assert_eq!(global.value(&p("manager.mode")), Some(&json!("none")));
+    assert_eq!(global.nearest(&p("manager.mode")), Some(Layer::Default));
+
+    let project = resolve(&with_layer(Layer::Project, &manager_on));
+    assert!(project.problems.is_empty(), "{:?}", project.problems);
+    assert_eq!(project.value(&p("manager.mode")), Some(&json!("judge")));
+    assert_eq!(project.nearest(&p("manager.mode")), Some(Layer::Project));
+
+    let mission_off = json!({"manager": {"mode": "none"}});
+    let overridden = resolve(&Layers {
+        project: Some(&manager_on),
+        mission: Some(&mission_off),
+        ..Layers::default()
+    });
+    assert!(overridden.problems.is_empty(), "{:?}", overridden.problems);
+    assert_eq!(overridden.value(&p("manager.mode")), Some(&json!("none")));
+    assert_eq!(overridden.nearest(&p("manager.mode")), Some(Layer::Mission));
+}
+
+// spec[verify settings.resolve.layers+2]
+// spec[verify mission.ephemeral.no-fuel-stop+2]
+// spec[verify mission.ephemeral.no-manager]
+#[test]
+fn built_in_ephemeral_missions_skip_outer_fuel_budgets_and_project_managers() {
+    let global = json!({
+        "fuel": {"budgets": [{"id": "host-day", "kind": "day", "limit_fuel": 200, "on_cross": "stop"}]}
+    });
+    let project = json!({
+        "manager": {"mode": "judge"},
+        "fuel": {"budgets": [{"id": "proj-day", "kind": "day", "limit_fuel": 80, "on_cross": "stop"}]}
+    });
+    let governed_mission = json!({
+        "fuel": {"budgets": [{"id": "mission-day", "kind": "day", "limit_fuel": 30, "on_cross": "stop"}]}
+    });
+
+    // A governed mission collects global, project, and mission fuel budgets together.
+    let governed = resolve(&Layers {
+        global: Some(&global),
+        project: Some(&project),
+        mission: Some(&governed_mission),
+        ..Layers::default()
+    });
+    assert!(governed.problems.is_empty(), "{:?}", governed.problems);
+    assert_eq!(
+        governed
+            .value(&p("fuel.budgets"))
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    assert_eq!(governed.set_by["/fuel/budgets/0"], Layer::Global);
+    assert_eq!(governed.set_by["/fuel/budgets/1"], Layer::Project);
+    assert_eq!(governed.set_by["/fuel/budgets/2"], Layer::Mission);
+    assert_eq!(governed.value(&p("manager.mode")), Some(&json!("judge")));
+
+    // An ephemeral mission under the built-in ephemeral definition with no rules or
+    // program of its own has no fuel budget, is exempt from global and project fuel
+    // budgets, and has no manager.
+    let built_in = built_in_ephemeral_settings();
+    for layers in [
+        Layers {
+            global: Some(&global),
+            project: Some(&project),
+            mission: Some(&built_in),
+            ..Layers::default()
+        }
+        .for_built_in_ephemeral(),
+        Layers {
+            global: Some(&global),
+            project: Some(&project),
+            ..Layers::default()
+        }
+        .for_built_in_ephemeral(),
+    ] {
+        let ephemeral = resolve(&layers);
+        assert!(ephemeral.problems.is_empty(), "{:?}", ephemeral.problems);
+        assert_eq!(ephemeral.value(&p("fuel.budgets")), Some(&json!([])));
+        assert_eq!(ephemeral.nearest(&p("fuel.budgets")), Some(Layer::Default));
+        assert!(
+            !ephemeral
+                .set_by
+                .keys()
+                .any(|k| k.starts_with("/fuel/budgets")),
+            "{:?}",
+            ephemeral.set_by
+        );
+        assert_eq!(ephemeral.value(&p("manager.mode")), Some(&json!("none")));
+    }
 }
 
 const DOCS_ROUTING_TOML: &str = r#"
