@@ -257,7 +257,7 @@ Suppose Claude Code reaches its limit while a test fails. Your edits stay on dis
 
 1. Vapor detects the five-hour or weekly limit in the wrapped terminal. For Codex, a successful [banked reset](#quota-resets) lets the same session continue.
 2. Vapor looks for another eligible harness from the same provider. It skips held harnesses. Policy can permit a switch between Claude Code and Codex if no eligible replacement is available from the same provider.
-3. Vapor starts the replacement and waits for it to become ready. It checks the original again before stopping it. If the original resumes work or its quota renews, Vapor cancels the switch.
+3. Vapor starts the replacement and waits for it to become ready. It checks the original again before stopping it. If the original resumes work, Vapor cancels the switch once it sees progress on screen or in the transcript.
 4. If the switch succeeds, the new process takes over the pane in the same directory. If no replacement qualifies, the original stays visible.
 
 The JSON handoff can include up to 20 recent user and assistant messages in total. A question and its answer can take two of those places. The file can also contain the original transcript path and up to 80 lines of terminal output.

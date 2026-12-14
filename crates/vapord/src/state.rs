@@ -4910,22 +4910,61 @@ impl DaemonState {
                             .starts_with(vapor_providers::managed_codex::PREFIX)
                     {
                         let fresh = account.usage.is_some();
+                        let previous_limit =
+                            vapor_core::lease::account_quota_deadline(current, now);
+                        let mut account = account;
+                        if vapor_providers::onboarding::managed_folder_limited(
+                            current,
+                            &account.readiness,
+                            now,
+                        ) {
+                            account.readiness = vapor_providers::onboarding::managed_readiness(
+                                false,
+                                "quota_limited",
+                            );
+                        }
+                        // A missing sample is not a reset. Retain only a full,
+                        // unexpired window until a new reading or its deadline.
+                        let keep_limit = vapor_core::ranking::account_limit(current, now);
                         let readiness = vapor_core::lease::provider_readiness(current);
-                        if *readiness != account.readiness
+                        if vapor_providers::onboarding::duplicate_readiness(&readiness)
+                            && vapor_providers::onboarding::managed_blocks_alias(&account.readiness)
+                        {
+                            // A native alias may have taken over while this folder was blocked.
+                            ledger.observe_account_readiness(&account.id, account.readiness);
+                            needs_seat_comparison = true;
+                        } else if *readiness != account.readiness
                             && vapor_providers::onboarding::managed_readiness_owned(&readiness)
                         {
                             if account.readiness == AccountReadiness::Ready {
                                 // Check native and work aliases together before making a seat available.
                                 needs_seat_comparison = true;
                             } else {
+                                // A policy can block a native login and a folder problem can
+                                // release one. Compare once on either transition.
+                                needs_seat_comparison |=
+                                    vapor_providers::onboarding::managed_blocks_alias(
+                                        &account.readiness,
+                                    ) || vapor_providers::onboarding::managed_folder_blocked_readiness(
+                                        &account.readiness,
+                                    );
                                 ledger.observe_account_readiness(&account.id, account.readiness);
                             }
                         }
                         let mut stored_row = match account.usage {
                             Some(usage) => ledger.update_account_usage(&account.id, usage),
+                            None if keep_limit => ledger.get_account(&account.id).cloned(),
                             None => ledger.clear_account_usage(&account.id),
                         };
-                        if ledger.sync_meter_readiness(&account.id, now) {
+                        let synced = ledger.sync_meter_readiness(&account.id, now);
+                        let recheck = vapor_providers::onboarding::defer_early_recovery(
+                            &mut ledger,
+                            &account.id,
+                            previous_limit,
+                            now,
+                        );
+                        needs_seat_comparison |= recheck;
+                        if synced || recheck {
                             stored_row = ledger.get_account(&account.id).cloned();
                         }
                         if let (Some(row), Some(version)) =
@@ -4948,17 +4987,54 @@ impl DaemonState {
                         && account.usage.is_none()
                         && current.usage.is_some()
                         && current.usage == before.usage;
-                    let mut updated = (account.provider == ProviderKind::Claude
-                        && account.readiness != current.readiness)
+                    // A cached reading can shorten a meter deadline too.
+                    // Only a native observation may authorize a credit claim.
+                    let previous_limit = if account.provider == ProviderKind::Codex {
+                        vapor_core::lease::account_quota_deadline(current, now)
+                    } else {
+                        None
+                    };
+                    let clear_stale_codex_limit = native
+                        && account.readiness == AccountReadiness::Ready
+                        && current.readiness != AccountReadiness::Ready
+                        && current.readiness == before.readiness
+                        && matches!(
+                            &current.readiness,
+                            AccountReadiness::Limited { reason, .. }
+                                if reason == vapor_core::ranking::LIMIT_SEEN
+                        );
+                    let update_claude_readiness = account.provider == ProviderKind::Claude
+                        && account.readiness != current.readiness;
+                    let mut updated = update_claude_readiness
                         .then(|| ledger.observe_account_readiness(&account.id, account.readiness))
                         .flatten();
+                    if clear_stale_codex_limit {
+                        updated = ledger.confirm_account_quota_reset(&account.id).or_else(|| {
+                            ledger.set_account_readiness(&account.id, AccountReadiness::Ready)
+                        });
+                        if updated.is_some()
+                            && ledger
+                                .accounts()
+                                .any(|a| a.provider == ProviderKind::Codex && a.id != account.id)
+                        {
+                            needs_seat_comparison = true;
+                        }
+                    }
                     let fresh = account.usage.is_some();
                     if let Some(usage) = account.usage {
                         updated = ledger.update_account_usage(&account.id, usage);
                     } else if clear {
                         updated = ledger.clear_account_usage(&account.id);
                     }
-                    if ledger.sync_meter_readiness(&account.id, now) {
+                    let synced = ledger.sync_meter_readiness(&account.id, now);
+                    let recheck = vapor_providers::onboarding::defer_early_recovery(
+                        &mut ledger,
+                        &account.id,
+                        previous_limit,
+                        now,
+                    );
+                    needs_seat_comparison |= recheck;
+                    if synced || recheck {
                         updated = ledger.get_account(&account.id).cloned();
                     }
                     if let Some(row) = updated {
@@ -5152,7 +5228,7 @@ impl DaemonState {
                         &hostname,
                     )
                     && (requester == vapor_providers::codex_rpc::ClaimRequester::Person
-                        || !vapor_core::ranking::operator_hold(&row.readiness))
+                        || crate::auto_claim::unattended_allowed(row))
             })
     }
 
@@ -5255,7 +5331,7 @@ impl DaemonState {
                         claim_url: None,
                         source: "native:codex".into(),
                     };
-                    let committed = {
+                    let (committed, recheck) = {
                         let mut ledger = self.inner.ledger.write().await;
                         if ledger.account_revision(&account.id) != Some(revision) {
                             return Ok(changed());
@@ -5264,19 +5340,28 @@ impl DaemonState {
                             .get_account(&account.id)
                             .cloned()
                             .expect("enrolled harness");
+                        let now = Self::now_secs();
+                        let previous_limit =
+                            vapor_core::lease::account_quota_deadline(&updated, now);
                         if let Some(usage) = claim.updated_usage {
                             updated.usage = Some(usage);
                         }
-                        // Even a repeated hold advances the revision. Keep a timed hold
-                        // already present when the person requested the reset.
-                        if !vapor_core::ranking::timed_hold(&updated.readiness) {
-                            updated.readiness = AccountReadiness::Ready;
-                        }
+                        // A reset only clears the quota. Let the ledger recover the
+                        // login or hold that was in effect beneath it.
                         ledger.upsert_account(updated);
                         ledger.confirm_account_quota_reset(&account.id);
-                        ledger
-                            .account_revision(&account.id)
-                            .expect("enrolled harness")
+                        let recheck = vapor_providers::onboarding::defer_early_recovery(
+                            &mut ledger,
+                            &account.id,
+                            previous_limit,
+                            now,
+                        );
+                        (
+                            ledger
+                                .account_revision(&account.id)
+                                .expect("enrolled harness"),
+                            recheck,
+                        )
                     };
 
                     self.persist().await?;
@@ -5288,6 +5373,16 @@ impl DaemonState {
                         != Some(committed)
                     {
                         return Ok(changed());
+                    }
+                    if recheck {
+                        // The provider has already committed this reset. A failed
+                        // comparison must not turn success into a second claim.
+                        let _ = self
+                            .reconcile_local_accounts(
+                                &default_home_dir(),
+                                vapor_providers::onboarding::Reconcile::Enrolled,
+                            )
+                            .await;
                     }
                 }
 
@@ -6313,7 +6408,7 @@ mod tests {
             reason: "ready".into(),
             identity: None,
         });
-        let applied = inventory.apply(&mut PoolLedger::new());
+        let applied = inventory.apply(&mut PoolLedger::new(), DaemonState::now_secs());
         assert!(
             !serde_json::to_string(&applied.response)
                 .unwrap()

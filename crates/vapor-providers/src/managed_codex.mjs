@@ -116,15 +116,33 @@ async function run() {
           id: p.id,
         });
         const row = pool?.accounts?.find((a) => a.id === p.id);
-        if (qualification.custody === "needs_reconciliation")
-          reason = "needs_reconciliation";
-        else if (qualification.busy) reason = "busy";
-        else if (!qualification.qualified) reason = "qualification_expired";
-        else if (row?.quotaLimited || row?.state === "cooldown")
+        // Keep restrictions shared by aliases ahead of faults local to this folder.
+        if (row?.quotaLimited || row?.state === "cooldown")
           reason = "quota_limited";
         else if (pool?.holdBack) reason = "reserve_held";
-        else if (row?.usable === true && qualification.custody === "available")
-          reason = "ready";
+        else if (qualification.busy) reason = "busy";
+        else if (qualification.custody === "needs_reconciliation")
+          reason = "needs_reconciliation";
+        else {
+          const sessionProfile = {
+            ...qualification,
+            id: p.id,
+            profileKey,
+            accountKey: qualification.accountKey ?? null,
+            lockDir:
+              qualification.lockDir ??
+              homes.work.lockDir ??
+              join(dirname(homes.work.home), "runtime"),
+          };
+          const managed =
+            typeof sessions?.managedSessions === "function"
+              ? await sessions.managedSessions(sessionProfile)
+              : null;
+          if (managed?.open?.length) reason = "needs_reconciliation";
+          else if (!qualification.qualified) reason = "qualification_expired";
+          else if (row?.usable === true && qualification.custody === "available")
+            reason = "ready";
+        }
       } catch (error) {
         if (error?.reason === "profile_busy" || error?.code === "ELOCKED") reason = "busy";
         if (error?.reason === "profile_quarantined") reason = "needs_reconciliation";
@@ -284,12 +302,12 @@ async function run() {
   }
   if (op === "observe") {
     const none = { reason: row.reason, usage: null, payer_key: null, plan: null };
-    const unavailable = () => report({ ...none, reason: "unavailable" });
-    const waitingForCustody = ["needs_reconciliation", "busy"].includes(row.reason);
-    const canObserve = row.ready || waitingForCustody || ["quota_limited", "reserve_held"].includes(row.reason);
+    // A failed meter read cannot revoke a known restriction.
+    const unavailable = () => report(row.ready ? { ...none, reason: "unavailable" } : none);
+    const canObserve = row.ready || ["needs_reconciliation", "busy", "quota_limited", "reserve_held"].includes(row.reason);
     if (!canObserve) return report(none);
     if (typeof profiles.withQualifiedUsage !== "function" || !sha(row.identity))
-      return waitingForCustody ? report(none) : unavailable();
+      return unavailable();
     const current = await loadSeat();
     const profile = await profiles.resolveCodexProfile({ config: current, id: p.id, requireQualified: false });
     if (observer.signal.aborted || profile.profileKey !== key) return unavailable();
@@ -362,7 +380,7 @@ async function run() {
       }
     }
     if (observer.signal.aborted || result?.state !== "collected" || result.custodyCollected !== true || result.identity?.accountKey !== row.identity || !result.result)
-      return waitingForCustody ? report(none) : unavailable();
+      return unavailable();
     const { quota, ...observation } = result.result;
     await sessions.managedProfileLock(profile, async () => {
       if (observer.signal.aborted) denied("unavailable");

@@ -181,9 +181,54 @@ pub fn discover_local_inventory(
 use crate::managed_codex::valid_key as digest;
 
 const DUPLICATE_SEAT: &str = "Duplicate provider seat";
+const UNVERIFIED_SEAT: &str = "Local seat identity unavailable";
+const RECHECK_SEAT: &str = "Checking local login";
 
 pub fn duplicate_readiness(state: &AccountReadiness) -> bool {
     matches!(state, AccountReadiness::Limited { reason, .. } if reason == DUPLICATE_SEAT)
+}
+
+fn blocked_until(row: &AccountRecord, now: u64) -> Option<u64> {
+    vapor_core::lease::account_quota_deadline(row, now)
+        .max(vapor_core::ranking::lifts_at(&row.readiness).filter(|t| *t > now))
+}
+
+/// A fresh meter or a confirmed reset can move a deadline earlier than a
+/// pause on another profile. Withhold the login under the same lock until
+/// inventory has established which profiles actually share a seat.
+pub fn defer_early_recovery(
+    ledger: &mut PoolLedger,
+    id: &AccountId,
+    previous_limit: Option<u64>,
+    now_secs: u64,
+) -> bool {
+    let Some(previous) = previous_limit else {
+        return false;
+    };
+    let Some(row) = ledger.get_account(id) else {
+        return false;
+    };
+    let remaining = blocked_until(row, now_secs);
+    if row.provider != ProviderKind::Codex
+        || remaining >= Some(previous)
+        || *provider_readiness(row) != AccountReadiness::Ready
+        || !ledger.accounts().any(|other| {
+            other.provider == ProviderKind::Codex
+                && other.id != *id
+                && (matches!(other.readiness, AccountReadiness::Held { .. })
+                    || blocked_until(other, now_secs) > remaining)
+        })
+    {
+        return false;
+    }
+    ledger.observe_account_readiness(
+        id,
+        AccountReadiness::Limited {
+            reason: RECHECK_SEAT.into(),
+            resets_at_secs: None,
+        },
+    );
+    true
 }
 
 pub fn managed_readiness(ready: bool, reason: &str) -> AccountReadiness {
@@ -200,6 +245,44 @@ pub fn managed_readiness(ready: bool, reason: &str) -> AccountReadiness {
 pub fn managed_readiness_owned(state: &AccountReadiness) -> bool {
     matches!(state, AccountReadiness::Ready)
         || matches!(state,AccountReadiness::Limited{reason,..} if reason.starts_with("Managed profile: "))
+}
+
+/// A restriction on new launches applies to every verified alias of this seat.
+pub fn managed_blocks_alias(state: &AccountReadiness) -> bool {
+    matches!(
+        state,
+        AccountReadiness::Limited { reason, .. }
+            if matches!(reason.strip_prefix("Managed profile: "),
+                Some("quota_limited" | "reserve_held" | "busy" | "other_machine"))
+    )
+}
+
+/// Managed-seat failure reasons that only affect the manager's local folder or custody
+/// state (not the underlying provider account or a machine/reserve policy).
+pub fn managed_folder_blocked_reason(reason: &str) -> bool {
+    matches!(reason, "needs_reconciliation" | "qualification_expired")
+}
+
+/// A folder fault normally allows a different local profile to take over.
+/// During a cooldown keep the original profile responsible for the login.
+/// After reset the next folder observation triggers a fresh comparison.
+pub fn managed_folder_limited(
+    row: &AccountRecord,
+    observed: &AccountReadiness,
+    now_secs: u64,
+) -> bool {
+    managed_folder_blocked_readiness(observed)
+        && vapor_core::lease::account_quota_deadline(row, now_secs).is_some()
+}
+
+pub fn managed_folder_blocked_readiness(state: &AccountReadiness) -> bool {
+    matches!(
+        state,
+        AccountReadiness::Limited { reason, .. }
+            if reason
+                .strip_prefix("Managed profile: ")
+                .is_some_and(managed_folder_blocked_reason)
+    )
 }
 
 impl LocalAccountInventory {
@@ -328,8 +411,8 @@ impl LocalAccountInventory {
         });
     }
 
-    pub fn apply(self, ledger: &mut PoolLedger) -> AppliedImport {
-        self.reconcile(ledger, Reconcile::Import, |row| {
+    pub fn apply(self, ledger: &mut PoolLedger, now_secs: u64) -> AppliedImport {
+        self.reconcile(ledger, Reconcile::Import, now_secs, |row| {
             row.host_id.is_none() && row.pinned_host.is_none()
         })
     }
@@ -338,6 +421,7 @@ impl LocalAccountInventory {
         mut self,
         ledger: &mut PoolLedger,
         scope: Reconcile<'_>,
+        now_secs: u64,
         local: impl Fn(&AccountRecord) -> bool,
     ) -> AppliedImport {
         let target = if let Reconcile::Qualify(id) = scope {
@@ -355,12 +439,32 @@ impl LocalAccountInventory {
         // have been accounted for. A timed-out or undiscovered canonical login is unknown.
         let mut checked = std::collections::BTreeSet::new();
         let mut uncertain = BTreeMap::new();
-        for c in &self.candidates {
+        let mut restricted_logins = std::collections::BTreeSet::new();
+        for c in &mut self.candidates {
+            if c.source == ImportSource::Managed
+                && let Some(row) = ledger.get_account(&c.record.id)
+                && local(row)
+                && row.provider == ProviderKind::Codex
+                && row.config_dir.is_none()
+                && managed_folder_limited(row, &c.record.readiness, now_secs)
+            {
+                c.record.readiness = managed_readiness(false, "quota_limited");
+                c.reason = Some("quota_limited".into());
+            }
+            // A denied or busy profile can return a configured login without a seat key.
+            // Keep a native fallback with that login out of rotation until we can compare.
+            if c.source == ImportSource::Managed
+                && c.identity.is_none()
+                && managed_blocks_alias(&c.record.readiness)
+                && let Some(login) = &c.login
+            {
+                restricted_logins.insert(login.clone());
+            }
             if c.record.provider == ProviderKind::Codex
                 && let Some(id) = existing(ledger, &c.record)
             {
                 checked.insert(id.clone());
-                if c.identity.is_none() && c.reason.as_deref() != Some("other_machine") {
+                if c.identity.is_none() {
                     uncertain.insert(id, c.login.clone());
                 }
             }
@@ -387,15 +491,24 @@ impl LocalAccountInventory {
             .map(|c| c.login.clone())
             .collect();
         let mut available_unkeyed = std::collections::BTreeSet::new();
-        // Prefer the login already used by leases. For new aliases prefer a ready seat.
+        // Apply holds and managed restrictions to the verified login before preferring
+        // a live session or a previous choice. A folder fault can release a native alias.
         self.candidates.sort_by_key(|c| {
             let prior = existing(ledger, &c.record).and_then(|id| ledger.get_account(&id));
+            let folder_blocked = c.source == ImportSource::Managed
+                && c.reason
+                    .as_deref()
+                    .is_some_and(managed_folder_blocked_reason);
+            // The owner must stay unavailable until the last restriction on
+            // this login lifts, even if another profile has a live session.
             (
+                !(c.source == ImportSource::Managed && managed_blocks_alias(&c.record.readiness)),
+                prior.is_none_or(|p| !matches!(p.readiness, AccountReadiness::Held { .. })),
+                std::cmp::Reverse(prior.and_then(|p| blocked_until(p, now_secs))),
                 prior.is_none(),
-                prior.is_some_and(|p| duplicate_readiness(&p.readiness)),
-                prior.is_none_or(|p| {
-                    p.active_sessions == 0 && !vapor_core::ranking::operator_hold(&p.readiness)
-                }),
+                prior.is_none_or(|p| p.active_sessions == 0),
+                folder_blocked,
+                prior.is_some_and(|p| duplicate_readiness(&provider_readiness(p))),
                 prior.is_none_or(|p| p.readiness != AccountReadiness::Ready),
                 c.reason.is_some(),
                 c.source != ImportSource::Managed,
@@ -520,16 +633,17 @@ impl LocalAccountInventory {
             }
             if provider == ProviderKind::Codex
                 && source != ImportSource::Managed
-                && identity.is_none()
                 && record.readiness == AccountReadiness::Ready
                 && let Some(email) = &login
-                && (declared_logins
-                    .iter()
-                    .any(|other| other.as_ref().is_none_or(|e| e == email))
-                    || !available_unkeyed.insert(email.clone()))
+                && (restricted_logins.contains(email)
+                    || (identity.is_none()
+                        && (declared_logins
+                            .iter()
+                            .any(|other| other.as_ref().is_none_or(|e| e == email))
+                            || !available_unkeyed.insert(email.clone()))))
             {
                 record.readiness = AccountReadiness::Limited {
-                    reason: "Local seat identity unavailable".into(),
+                    reason: UNVERIFIED_SEAT.into(),
                     resets_at_secs: None,
                 };
                 reason = Some("identity_unverified".into());
@@ -543,19 +657,24 @@ impl LocalAccountInventory {
                 .filter(|other| **other != id);
             let (status, reason) = if let Some(other) = alias {
                 skipped.push(record.id.clone());
+                // Keep an alias's known restriction so another observation of the
+                // same block does not trigger another inventory scan.
+                let next =
+                    if source == ImportSource::Managed && managed_blocks_alias(&record.readiness) {
+                        record.readiness
+                    } else {
+                        AccountReadiness::Limited {
+                            reason: DUPLICATE_SEAT.to_owned(),
+                            resets_at_secs: None,
+                        }
+                    };
                 if known.is_some()
                     && let Some(prior) = ledger.get_account(&id)
                     && let readiness = provider_readiness(prior)
                     && *readiness != AccountReadiness::SignedOut
                     && !vapor_core::ranking::operator_hold(&readiness)
-                    && !duplicate_readiness(&readiness)
-                    && let Some(updated) = ledger.observe_account_readiness(
-                        &id,
-                        AccountReadiness::Limited {
-                            reason: DUPLICATE_SEAT.to_owned(),
-                            resets_at_secs: None,
-                        },
-                    )
+                    && *readiness != next
+                    && let Some(updated) = ledger.observe_account_readiness(&id, next)
                 {
                     changed.push(updated);
                 }
@@ -613,30 +732,42 @@ impl LocalAccountInventory {
                         && record.provider == ProviderKind::Codex
                     {
                         let readiness = provider_readiness(prior);
-                        // A formerly duplicated seat may return to routing only after a
-                        // new positive seat comparison. A failed native lookup is insufficient.
-                        let recovered = complete_comparison
-                            && identity.is_some()
-                            && duplicate_readiness(&readiness);
+                        // A missing or inconclusive comparison cannot clear a prior block.
+                        let rechecking = matches!(readiness.as_ref(),
+                            AccountReadiness::Limited { reason, .. } if reason == RECHECK_SEAT);
+                        let needs_identity = rechecking
+                            || duplicate_readiness(&readiness)
+                            || matches!(readiness.as_ref(), AccountReadiness::Limited { reason, .. } if reason == UNVERIFIED_SEAT);
+                        // Only a previously eligible login can reuse the initial
+                        // distinct-email check. Duplicate seats need a verified key.
+                        let distinct_native = rechecking
+                            && source != ImportSource::Managed
+                            && login.is_some()
+                            && record.readiness == AccountReadiness::Ready;
+                        let recovered = needs_identity
+                            && complete_comparison
+                            && (identity.is_some() || distinct_native);
                         let uncertain_promotion = source == ImportSource::Managed
                             && record.readiness == AccountReadiness::Ready
                             && *readiness != AccountReadiness::Ready
                             && (!complete_comparison || identity.is_none());
                         if reason.is_none()
-                            && (uncertain_promotion
-                                || (duplicate_readiness(&readiness) && !recovered))
+                            && (uncertain_promotion || (needs_identity && !recovered))
                         {
                             reason = Some("unavailable".into());
                         }
                         let refresh_managed = source == ImportSource::Managed
                             && prior.config_dir.is_none()
                             && !uncertain_promotion
-                            && (recovered || managed_readiness_owned(&readiness));
+                            && (recovered
+                                || managed_readiness_owned(&readiness)
+                                || (duplicate_readiness(&readiness)
+                                    && managed_blocks_alias(&record.readiness)));
                         let refresh_native = source != ImportSource::Managed
                             && prior.config_dir == record.config_dir
                             && (recovered
                                 || *readiness == AccountReadiness::Ready
-                                || matches!(readiness.as_ref(), AccountReadiness::Limited{reason,..} if reason=="Local login unavailable" || reason=="Local seat identity unavailable"));
+                                || matches!(readiness.as_ref(), AccountReadiness::Limited { reason, .. } if reason == "Local login unavailable"));
                         if (refresh_managed || refresh_native)
                             && *readiness != record.readiness
                             && let Some(updated) =

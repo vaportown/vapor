@@ -253,9 +253,9 @@
   },
   "reset.background": {
     "assessment": "supported",
-    "date": "2026-12-13",
-    "evidence": "At b32b461 I followed the native probe, per-harness cooldown, and VAPOR_AUTO_CLAIM_RESET setting. Five daemon tests used synthetic meters and mock providers. An exhausted harness claimed once. Short waits, missing credits, stale or ineligible readings, and opt-out prevented claims. An uncertain result blocked a retry after restart. The table distinguishes attempts from a confirmed reset.",
-    "fingerprint": "8a70b0598c49b97830a0b98bb5f28e4ea6151fa347991c5412e8f3edbec04e1a"
+    "date": "2026-12-14",
+    "evidence": "On 5b190932 with the Codex harness changes in tree a4f96b12, traced fresh local samples through the credit, window, hold, enrollment, and six-hour checks. The simulated daemon suite exercised an exhausted harness, opt-out, missing credit, short wait, managed harnesses, holds, and uncertain results. Both automatic paths refused unverified logins beneath a quota. A confirmed reset preserved the hold.",
+    "fingerprint": "5e2d72da273b7112dc22ae546498296b306f8cd6199f813e6f7ab22dc03e92fd"
   },
   "reset.claude": {
     "assessment": "supported",
@@ -283,9 +283,9 @@
   },
   "rotation.order": {
     "assessment": "supported",
-    "date": "2026-12-13",
-    "evidence": "On cc1bb8e7 with #404, traced admission through CheckOriginalBeforeStop to the input and output checks under the target lock. Original progress and pending input prevent a stop. The original-progress PTY, queued writer checks, and all seven rotation tests including the arbitrary-event property passed on the same sources.",
-    "fingerprint": "6e4123cf4479bcba97975ca96a34017554d25ae16fc53e1024dbeb791658e0d7"
+    "date": "2026-12-14",
+    "evidence": "On f18adae7 plus the paired Codex changes d8f4588d371d, traced replacement admission and the final terminal, input, and transcript checks before the original stops. A silent quota reset supplies no progress signal. The original-progress PTY retained the active session without a handoff. All seven rotation tests passed, including arbitrary event sequences.",
+    "fingerprint": "eea6db6b38c05ef55c29264fb7bafa45c99bcecfcfb21b71004a01df8f9d5bf8"
   },
   "rotation.reset": {
     "assessment": "supported",
