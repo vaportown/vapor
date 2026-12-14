@@ -2798,7 +2798,7 @@ async fn run_provider(
                         idle: seen.idle && state == vapor_proto::SessionDeliveryState::IdlePrompt,
                     };
                     if let Some(m) = client.receive_input(&claim).await {
-                        if receiver.snapshot() == seen {
+                        if receiver.accept_claim(&seen, &m.id) {
                             input.lock().unwrap_or_else(|e| e.into_inner()).pending =
                                 Some(m.id.clone());
                             return Ok(Some(m));

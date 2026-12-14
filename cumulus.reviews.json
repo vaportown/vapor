@@ -338,8 +338,8 @@
   "session.continuation": {
     "assessment": "supported",
     "date": "2026-12-14",
-    "evidence": "crates/vapor/src/swap.rs, rebased on origin/main eaddd2bc, cargo test -p vapor --lib (515 passed) and cumulus test (1071 passed); only removed unused mut from draft_shown binding while continuation retry schedule, idle-only prompt_echo, and guide/README wording remain unchanged.",
-    "fingerprint": "d71011ed075305a4e54b43d577780a43909c2dd52ba67b0b74a48d52b16d61dd"
+    "evidence": "Compared swap.rs, command.rs, interrupted.rs and autopilot.rs on d62dced5 and staged tree 311dca648f59 with README, docs/triggers and guide. The inbox drain refuses a stale person reply before offering it. The continuation requires an idle empty prompt, matching draft and no intervening keystroke. Workspace tests on d62dced5 cover 15 s through 30 min, the thirteenth failure, usage limits, flags and draft echo. The 36 focused tests on the updated tree cover the changed intake and busy prompt.",
+    "fingerprint": "ec51a08b2ec1d622f755dddc2e8bc6387ee496927745ce7c0faba626430794a6"
   },
   "spaces.terminal": {
     "assessment": "supported",
