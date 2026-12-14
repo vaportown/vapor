@@ -112,10 +112,15 @@ fn measure_hot_path_budgets() {
     } else {
         // The best of three runs, as for the parse above: one busy moment on a
         // hosted runner should not decide the figure.
-        let approval_p95 = (0..3)
-            .map(|_| approval_menu_ms())
-            .fold(f64::INFINITY, f64::min);
-        println!("PERF_METRIC approval_menu_ms_p95={approval_p95:.2}");
+        for (metric, fast) in [
+            ("approval_menu_ms_p95", false),
+            ("approval_fast_allow_ms_p95", true),
+        ] {
+            let p95 = (0..3)
+                .map(|_| approval_menu_ms(fast))
+                .fold(f64::INFINITY, f64::min);
+            println!("PERF_METRIC {metric}={p95:.2}");
+        }
         let rounds: Vec<(f64, f64)> = (0..3).map(|_| event_record_us(100, 2000)).collect();
         let record_p95 = rounds.iter().map(|r| r.0).fold(f64::INFINITY, f64::min);
         let record_p99 = rounds.iter().map(|r| r.1).fold(f64::INFINITY, f64::min);
@@ -144,10 +149,13 @@ fn measure_hot_path_budgets() {
 
 // spec[verify approval-request.detected]
 // spec[verify approval-request.floor]
+// spec[verify approval-request.vapor-answers+3]
 // Six uncertain line breaks produce 64 joined readings. Keep the line-by-line
 // reading too. This measures menu parsing and the fixed rules, before a judge.
-fn approval_menu_ms() -> f64 {
-    use vapor_core::approval::{FloorFacts, hard_floor_with};
+fn approval_menu_ms(fast: bool) -> f64 {
+    use vapor_core::approval::{
+        FloorFacts, OversightLevel, ReadingDecision, check_reading, hard_floor_with,
+    };
     use vapor_proto::ApprovalActionKind;
     use vapor_vt::{ProviderKind, read_approval_request_lines};
 
@@ -158,11 +166,14 @@ fn approval_menu_ms() -> f64 {
         String::new(),
         format!("  $ cat {}", "a".repeat(86)),
     ];
+    // For fast approval each line must also make sense as its own command.
+    let prefix = if fast { "cat " } else { "" };
     for ch in ['b', 'c', 'd', 'e', 'f'] {
-        rows.push(format!("    {}", ch.to_string().repeat(90)));
+        let name = ch.to_string().repeat(90 - prefix.len());
+        rows.push(format!("    {prefix}{name}"));
     }
     rows.extend([
-        "    tests/fixture.txt".to_owned(),
+        format!("    {prefix}tests/fixture.txt"),
         String::new(),
         "› 1. Yes, proceed (y)".to_owned(),
         "  2. No, and tell Codex what to do differently (esc)".to_owned(),
@@ -181,8 +192,18 @@ fn approval_menu_ms() -> f64 {
         assert_eq!(menu.unclear, None);
         assert_eq!(menu.readings.len(), 64);
         for text in std::iter::once(&menu.summary).chain(&menu.readings) {
-            let reason = hard_floor_with(ApprovalActionKind::Command, text, &facts);
-            assert_eq!(black_box(reason), None);
+            if fast {
+                let decision = check_reading(
+                    ApprovalActionKind::Command,
+                    text,
+                    &facts,
+                    Some(OversightLevel::Fast),
+                );
+                assert!(matches!(black_box(decision), ReadingDecision::Allow(_)));
+            } else {
+                let reason = hard_floor_with(ApprovalActionKind::Command, text, &facts);
+                assert_eq!(black_box(reason), None);
+            }
         }
         start.elapsed().as_secs_f64() * 1_000.0
     };

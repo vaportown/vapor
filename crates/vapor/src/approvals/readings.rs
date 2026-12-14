@@ -4,8 +4,8 @@
 //! Run the fixed rules for every plausible reading. A large Codex menu may
 //! take longer than an input cycle. Keep one worker for that session at most.
 use super::{
-    ApprovalActionKind, ApprovalRequest, FloorFacts, OversightLevel, Path, Pending, SessionFacts,
-    action_kind, checked_out_branch, fast_allow_for_oversight, hard_floor_with,
+    ApprovalActionKind, ApprovalRequest, FloorFacts, OversightLevel, Path, Pending,
+    ReadingDecision, SessionFacts, action_kind, check_reading, checked_out_branch, hard_floor_with,
 };
 use std::sync::{Arc, OnceLock};
 use std::thread;
@@ -35,13 +35,13 @@ pub(super) fn decide(
 ) -> Option<Decision> {
     let facts = FloorFacts { cwd, home, branch };
     let kind = action_kind(request.kind);
-    let mut fast = fast.filter(|_| request.shortcut.is_none());
+    let mut fast = fast;
     let mut first = None;
     for text in std::iter::once(&request.summary).chain(&request.readings) {
         if !current() {
             return None;
         }
-        let floor = if request.shortcut.is_some() {
+        let decision = if request.shortcut.is_some() {
             [
                 ApprovalActionKind::Command,
                 ApprovalActionKind::Edit,
@@ -49,18 +49,16 @@ pub(super) fn decide(
             ]
             .into_iter()
             .find_map(|k| hard_floor_with(k, text, &facts))
+            .map_or(ReadingDecision::Review, ReadingDecision::Block)
         } else {
-            hard_floor_with(kind, text, &facts)
+            check_reading(kind, text, &facts, fast)
         };
-        if let Some(reason) = floor {
-            return Some(Decision::Block(reason));
-        }
-        if let Some(level) = fast {
-            if let Some(reason) = fast_allow_for_oversight(kind, text, &facts, level) {
+        match decision {
+            ReadingDecision::Block(reason) => return Some(Decision::Block(reason)),
+            ReadingDecision::Allow(reason) => {
                 first.get_or_insert(reason);
-            } else {
-                fast = None;
             }
+            ReadingDecision::Review => fast = None,
         }
     }
     Some(match (fast, first) {
