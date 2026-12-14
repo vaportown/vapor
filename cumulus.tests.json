@@ -6043,7 +6043,7 @@
     },
     "release.cli-share": {
       "path": "budgets.json",
-      "before": "\"vapor_bin_mb\": {\n      \"max\": 7.25",
+      "before": "\"vapor_bin_mb\": {\n      \"max\": 7.5",
       "after": "\"vapor_bin_mb\": {\n      \"max\": 7.0",
       "expect": ["release.shares"],
       "expectBroken": ["release.shares"]

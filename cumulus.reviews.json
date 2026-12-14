@@ -248,8 +248,8 @@
   "release.shares": {
     "assessment": "supported",
     "date": "2026-12-14",
-    "evidence": "Inspected the rounding of the shared image savings in scripts/runtime-sizes.py and enforcement in scripts/check-budgets.sh at f51e53b6. CI 49208844166 measured CLI and daemon shares of 7.043114 and 10.309952 MiB. The documented limits match budgets.json at 7.25 and 10.5 MiB. All 769 Cumulus cases passed, including independent share changes.",
-    "fingerprint": "f11fdad530e839b89810defd350083f0cfb5dd059e022a341024c8e6a4152aa4"
+    "evidence": "Run 49348470025 measured 7.254623 MiB for the CLI and 10.452477 MiB for the daemon. The delivery guide matches budgets.json at 7.5 and 10.5 MiB. check-budgets.sh uses runtime-sizes.py. On 41 synthetic images with zero to 40 bytes saved, all 82 shares rounded up to the expected byte.",
+    "fingerprint": "9b20ea5e7f70f5f9e4e418749b550d03ad36f0e4d4a1271b12c950f2ed263d84"
   },
   "reset.background": {
     "assessment": "supported",

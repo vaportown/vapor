@@ -31,6 +31,13 @@ enum Update {
     },
 }
 
+fn project_directory(path: &str) -> Option<String> {
+    std::fs::canonicalize(path)
+        .ok()
+        .filter(|path| path.is_dir())
+        .and_then(|path| path.into_os_string().into_string().ok())
+}
+
 fn review_projects(
     owner: String,
     mut projects: Vec<vapor_proto::ProjectInfo>,
@@ -41,11 +48,7 @@ fn review_projects(
         if project.host_id.as_ref().is_some_and(|id| id.0 == owner)
             && std::path::Path::new(&project.path).is_absolute()
         {
-            project.path = std::fs::canonicalize(&project.path)
-                .ok()
-                .filter(|path| path.is_dir())
-                .and_then(|path| path.into_os_string().into_string().ok())
-                .unwrap_or_default();
+            project.path = project_directory(&project.path).unwrap_or_default();
         }
     }
     Ok(Update::Projects(
@@ -167,8 +170,25 @@ impl MissionPanel {
                         // Verify the host before disclosing the instructions. The daemon
                         // also checks command.host before applying or replaying a write.
                         client.mission_page(Some(&command.host), None, 1).await?;
+                        // Older daemons ignore reviewed_cwd. Recheck locally too,
+                        // before sending a prompt to a redirected directory.
+                        let command = tokio::task::spawn_blocking(move || {
+                            let vapor_proto::missions::MissionAction::Create { brief } =
+                                &command.action
+                            else {
+                                return Err("Review this Mission before creating it.");
+                            };
+                            if project_directory(&brief.cwd).as_ref() != Some(&brief.cwd) {
+                                return Err(
+                                    "The project folder changed. Review the Mission again.",
+                                );
+                            }
+                            Ok(command)
+                        })
+                        .await
+                        .map_err(|e| e.to_string())??;
                         return Ok(Update::Created(Box::new(
-                            client.mission_command(&command).await?,
+                            client.reviewed_mission_command(&command).await?,
                         )));
                     }
                     TuiAction::SetupMission => {
