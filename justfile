@@ -3,7 +3,7 @@
 
 set shell := ["bash", "-euo", "pipefail", "-c"]
 
-vlint_pkg := "https://github.com/vaportown/vlint/releases/download/v0.9.3/vaportown-vlint-0.9.3.tgz"
+vlint_pkg := "https://github.com/vaportown/vlint/releases/download/v0.9.4/vaportown-vlint-0.9.4.tgz"
 
 # List available recipes.
 default:

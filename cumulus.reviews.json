@@ -14,8 +14,8 @@
   "development.checks": {
     "assessment": "supported",
     "date": "2026-12-14",
-    "evidence": "Cumulus 0.13.0 matched the trail rule and Field limit at guide line 118. Both --verify-pin and the pinned gate passed at dd70bb04. Changing only the lock commit to 96dcc8ce left the local checksum valid but both comparisons rejected the different index. Both guides and the justfile point at the same vlint 0.9.3 archive. Its map included find-session and the walk passed at both widths.",
-    "fingerprint": "51927cd5decc74c45a408ff8e0ce15e1708de1704d5989a696e6cc7168d3ccce"
+    "evidence": "Cumulus 0.14.0 matched the trail rule and the Field limit on guide line 118. Both --verify-pin and the historical gate passed at dd70bb04. Substituting commit 96dcc8ce preserved local checksum validation but both comparisons rejected the different index. Both agent guides and the justfile pin vlint 0.9.4. The map showed 21 journeys. The pinned session walk passed at both widths.",
+    "fingerprint": "4767ca51fc058aafb58780a4fbc4c5d58ec6e0f44ecd2f3710f47d06b0aa1482"
   },
   "development.diagram": {
     "assessment": "supported",
@@ -35,17 +35,47 @@
     "evidence": "The routing fixture reads the guide’s TOML and JSON. With Claude pinned the hook saw Claude and the launch kept Claude. Without the flag it saw the Codex rule and launched Antigravity. Both launches applied the window override. Deleting either precedence guard broke the test. Parser, provider receipt, first lease, enrollment, and later switch tests passed at 1795959. Checked the six table rows against the guide TOML, hook reply, caller override, and rule fallback. Mutating the first client in either table invalidated both affected claims. Replayed the daemon hook with and without a pinned client. Matched the rules table, project, working directory prefix, and prompt keyword parser to the examples. Edits to those shared matchers reopen both routing claims. A change to the bucket header affects only placement.",
     "fingerprint": "881b52b2e023f8d834ab44b3aec451433df84ef1fcef445d937cae07a5ac342e"
   },
+  "field.coverage": {
+    "assessment": "supported",
+    "date": "2026-12-14",
+    "evidence": "Seven synthetic lookups gave four offers, two answers, and one decline. Citation, outcome, and cost stayed null. Grade acceptance stopped exactly at the window, disclosure, or 24-hour deadline. In six temporary stores only an aggregate survived finalization. It expired at 30 days. Off erased active or final state. A seventeenth window failed. After 32 lookups per pass, 512 passes, or 4,096 lookups, another search succeeded but blocked export.",
+    "fingerprint": "32c08480a9f8fbb76fa428298ca1bb4935d7bb838fe6f1059d4f5765d1475e1c"
+  },
+  "field.enrollment": {
+    "assessment": "supported",
+    "date": "2026-12-14",
+    "evidence": "The local person can enroll and export. A Mission pass can request an invitation. The temporary store offered none before enrollment. It accepted 14 days and refused one second more. A retry kept the seed. A mode change required a stop. The code targets one in 100 standard passes. Of two selected standard passes in separate projects on one UTC day, only the first got an offer. A selected pass got one the next day. A same-day intensive pass also got an offer. Without a stop, a different window opened only at summary expiry.",
+    "fingerprint": "7652bd701b01c458e999b6b16116b4c466a0b06e77b802b98eec782a5d88ecab"
+  },
   "field.evidence": {
     "assessment": "supported",
     "date": "2026-12-13",
     "evidence": "Compared valid_body with the 0.7.26 storage contract. It accepts one through eight observations in a single list covering support and challenge. A disposable store accepted the guide’s request with one and eight observations, rejected zero and nine, and found one claim on the support filter and none on the challenge filter. The merged example ties a synthesis claim to a saved observation. The one-to-eight bound in the store applies to both types of link combined.",
     "fingerprint": "2b063b7cf9dbccacd212484d7777417dfdeee2c2fcd2d7699b29e773d650d613"
   },
+  "field.export": {
+    "assessment": "supported",
+    "date": "2026-12-14",
+    "evidence": "An active intensive window exported zero receipts. A second page alone appeared in an export without an offer. Standard, expired, mixed, unkeyed, incomplete, and capacity-limited windows failed. Grades or declines stopped the sampler with exit 2. The guide replay selected all four actual offers and one interrupted pass from seven receipts. Scoring the unchanged original gave two answers, one decline, and one usable grade. A changed receipt failed. The version 1 fixture scored four receipts. Both reports showed three, from four offers less two answers plus one unsure on the host and five sampled less two answers in the scorer.",
+    "fingerprint": "e104cbfb3e4cac1b9ae992d0912062aaffb03fa7981f2ab537454f488c05116a"
+  },
+  "field.grades": {
+    "assessment": "supported",
+    "date": "2026-12-14",
+    "evidence": "Five synthetic passes made seven lookups and repeated their first pages. A retry returned the same invitation. One helpful grade, an identical retry, a skip, and an unchecked answer succeeded. Conflicts, a foreign pass, a forged rank, a revoked grant, and expired maps failed. After a withdrawal, the exact prior revision remained readable at the original sequence and the host accepted its grade.",
+    "fingerprint": "e0474f8e252f19c7f5a71d01c8117fd021b099c39004cd618ee3adb20fc9619c"
+  },
   "field.grants": {
     "assessment": "supported",
     "date": "2026-12-13",
     "evidence": "Reviewed grant_field_memory and the conditional write counter. The validator refuses max_writes above 32. A write consumes a place only while used is below the grant limit, so zero grants no writes. The isolated Field pass test exercised the read-only grant and the limit without using a personal store. Checked the example JSON with zero writes, one explicit run, two readable revisions, and a disclosure covering both records. Neither write permission is enabled.",
     "fingerprint": "aa9fa806ef006d2f5b756a07ad23fedc7930ecf1f2701c2285076552035f1a05"
+  },
+  "field.management": {
+    "assessment": "supported",
+    "date": "2026-12-14",
+    "evidence": "At a4945c8 the person routes and pass checks separated grant management from reads. A temporary Rust store accepted a grant retry before revocation and refused it after revocation and reopening. The primary restore tests denied the earlier pass, quarantined the old observation, and accepted a new one.",
+    "fingerprint": "f476d09772382cc7869d4255a50438004753e4253ac43206489bef0a339ce3d6"
   },
   "field.portable-app": {
     "assessment": "supported",
@@ -56,8 +86,8 @@
   "field.replay": {
     "assessment": "supported",
     "date": "2026-12-14",
-    "evidence": "The signed Cumulus 0.13.0 release located docs/field-memory.md line 118 and the one-to-eight limit in valid_body. The shell and Rust replays passed for moves, duplicate passages, edits to evidence limits and text, missing, expired, and restored assessments, and interrupted refreshes. A healthy refresh read the CLI once. Pending text stayed searchable without citations. Purpose, expiry, protection, and revocation checks denied access.",
-    "fingerprint": "a8d51eefbd9050b3763712f467b193f722830873bd4f5b183460e74f0003566c"
+    "evidence": "Cumulus 0.14.0 located the one-to-eight limit at guide line 118. Moving the qualification to an untracked file gave no report. Staging it gave one gap in the nested guide. Selecting the new text restored coverage. The shell and Rust replays exercised source and text edits, duplicate locations, absent and expired reviews, and an interrupted refresh. A healthy refresh read the CLI once. After the delay changed from 60 to 90 seconds, keyword and vector search found the old words for repair and withheld citations. The temporary store denied access for a different purpose, protection, expiry, and revocation.",
+    "fingerprint": "ef03a7bee603da2abceda4740421b61e1b060bc804bdeb15e418711d88b0e717"
   },
   "field.search": {
     "assessment": "supported",
@@ -218,8 +248,8 @@
   "review.passages": {
     "assessment": "supported",
     "date": "2026-12-14",
-    "evidence": "CI setup 54335460 and the tap agree on the signed 0.13.0 release. In a disposable checkout the rollback qualifier reopened only update.rollback. The heading edits added no claims. The source filter skipped both kinds of edit. Missing or expired pro.monthly evidence blocked the required check and a filtered strict export. 50 edits on disk matched their cases, including the two action pins and the fenced and inline commands.",
-    "fingerprint": "1090c3d9bac0aeda0402815e50bfaf9be92a698a5f37ea61348dac7fe69a8f5f"
+    "evidence": "The 0.14.0 asset matched the action and tap. In a disposable checkout, the rollback qualifier reopened only update.rollback. The heading changed no review. The source filter skipped both edits. An expired or absent pro.monthly review blocked the full check and withheld the filtered export. The staged Markdown move reported the former and new locations, then passed with the selector moved. Variants of the base, job, checkout, trigger, and error policy all reopened review. Nearby label changes stayed quiet.",
+    "fingerprint": "cbe8f1a0bdb0673f1cd3db61d5fd08b93da00e29327d450ab9fcbdf88ee6724d"
   },
   "rotation.handoff": {
     "assessment": "supported",
@@ -296,8 +326,8 @@
   "terminal.replay": {
     "assessment": "supported",
     "date": "2026-12-14",
-    "evidence": "The vlint 0.9.3 find-session replay passed 61 journey tests and 14 render tests. At 110 columns, the list showed Needs you, Search receipts, Working, and Review sidebar in order. At 54 columns, the selected prompt and headline, empty search, and restored pair matched the guide. The focused replay produced four byte-identical SVGs for both output variables and the pinned walk. VLINT_WALK_DIR took priority.",
-    "fingerprint": "51eeb8dd8959ac53c901868efde1d2d516b10b7d05423c91328408253ef92313"
+    "evidence": "The pinned vlint 0.9.4 walk ran 61 journey tests and 14 render tests. At 110 columns, the list placed Needs you, Search receipts, Working, and Review sidebar in order. At 54 columns, the selected detail showed the headline and prompt. The empty search and restored sessions matched the guide. The four SVGs matched byte for byte across the pinned walk, the just recipe, VLINT_WALK_DIR, and RA_WALK_DIR.",
+    "fingerprint": "1c8d1e944e778f9369362772746cdaae5fde68579d4d402116f8d90dbee030f7"
   },
   "trail.approvals": {
     "assessment": "supported",

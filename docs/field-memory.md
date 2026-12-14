@@ -113,7 +113,7 @@ Here is a read-only [grant](../crates/vapor-proto/src/field_memory.rs) for the p
 
 The pass supplies `"purpose":"Review the first command"` in its read or search. Both the launch and the Field grant must cover the operation. To revoke access, send `project` and `run_id` to `vapor field memory revoke --stdin`. Completing the pass, changing its admission, or retiring the Mission also withdraws the grant.
 
-The host keeps a separate record of revocations. Retrying a request or restarting the daemon cannot restore a revoked grant. Restoring a primary database without the matching independent record quarantines prior Field history until the person supplies fresh material.
+When you revoke a grant, the host clears its permissions and updates a matching stamp in a separate database. Retrying a request or restarting the daemon cannot restore a revoked grant. If the restored database and the separate stamp disagree, the host quarantines prior Field records and withdraws grants. The person can record new observations.
 
 Each claim accepts up to eight supporting or challenging observations. Include at least one. The host limits both the depth of the chain and the total number of sources it visits.
 
@@ -134,7 +134,7 @@ Exit 1 withholds every passage, even for a single ID. Run `cumulus check --requi
 
 Index only approved documents. Scope the cache by repository and embedding model. Reuse an embedding when the passage key matches. Keep every location for repeated text. Replace citations and review state on each complete scan, including the source revision and line ranges. Remove vanished keys. If a refresh fails, withhold citations until the next successful strict export. A reviewed guide passage grants no access to Field records.
 
-Run `bash scripts/test-cumulus-field.sh` to replay guide, source, and review changes in a temporary copy. Moving the paragraph updates its citation. Qualifying the sentence changes its embedding key and reopens the review. Raising the limit in the validator invalidates the evidence while preserving the key. Removing the neighboring grant review blocks a citation even after the evidence limit matches again.
+Run `bash scripts/test-cumulus-field.sh` with Cumulus 0.14 or later to replay changes in a temporary copy. The replay moves part of the paragraph into a second guide. Once it stages that file, Cumulus reports the words that lost their claim. Adding a selector restores coverage. Moving the paragraph updates its citation. Qualifying the sentence changes its embedding key and reopens the review. Raising the limit in the validator invalidates the evidence while preserving the key. Removing the neighboring grant review blocks a citation even after the evidence limit matches again.
 
 ## Replay a review with Field
 

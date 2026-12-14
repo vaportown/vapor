@@ -50,6 +50,160 @@
       "expect": ["development.checks", "review.passages"],
       "expectBroken": []
     },
+    "coverage.trigger": {
+      "path": ".github/workflows/ci.yml",
+      "before": "  pull_request:\n",
+      "after": "  workflow_dispatch_disabled:\n",
+      "expect": ["review.passages"],
+      "expectBroken": ["review.passages"]
+    },
+    "coverage.filter": {
+      "path": ".github/workflows/ci.yml",
+      "before": "  pull_request:\n",
+      "after": "  pull_request:\n    paths: ['crates/**']\n",
+      "expect": ["review.passages"],
+      "expectBroken": []
+    },
+    "coverage.checkout": {
+      "path": ".github/workflows/ci.yml",
+      "before": "fetch-depth: 0\n      - name: Check names",
+      "after": "fetch-depth: 0\n          ref: ${{ github.event.pull_request.base.sha }}\n      - name: Check names",
+      "expect": ["review.passages"],
+      "expectBroken": []
+    },
+    "coverage.job": {
+      "path": ".github/workflows/ci.yml",
+      "before": "name: Detect changed scopes",
+      "after": "name: Detect changed scopes\n    continue-on-error: true",
+      "expect": ["review.passages"],
+      "expectBroken": []
+    },
+    "coverage.command": {
+      "path": ".github/workflows/ci.yml",
+      "before": "run: cumulus coverage --since \"$BASE\" --fail-on-loss",
+      "after": "run: cumulus coverage --since \"$BASE\" --fail-on-loss || true",
+      "expect": ["development.checks", "review.passages"],
+      "expectBroken": ["review.passages"]
+    },
+    "coverage.base": {
+      "path": ".github/workflows/ci.yml",
+      "before": "BASE: ${{ github.event.pull_request.base.sha }}\n        run: cumulus coverage",
+      "after": "BASE: ${{ github.sha }}\n        run: cumulus coverage",
+      "expect": ["development.checks", "review.passages"],
+      "expectBroken": []
+    },
+    "coverage.ignore": {
+      "path": ".github/workflows/ci.yml",
+      "before": "run: cumulus coverage --since \"$BASE\" --fail-on-loss",
+      "after": "run: cumulus coverage --since \"$BASE\" --fail-on-loss\n        continue-on-error: true",
+      "expect": ["development.checks", "review.passages"],
+      "expectBroken": []
+    },
+    "coverage.after-replay": {
+      "path": ".github/workflows/ci.yml",
+      "before": "run: bash scripts/test-cumulus-field.sh",
+      "after": "run: bash scripts/test-cumulus-field.sh\n        continue-on-error: true",
+      "expect": ["review.passages"],
+      "expectBroken": []
+    },
+    "coverage.workflow-label": {
+      "path": ".github/workflows/ci.yml",
+      "before": "name: CI\n",
+      "after": "name: CI and checks\n",
+      "expect": [],
+      "expectBroken": []
+    },
+    "coverage.guide": {
+      "kind": "document",
+      "path": "AGENTS.md",
+      "before": "cumulus coverage --since origin/main --fail-on-loss",
+      "after": "cumulus coverage --since HEAD",
+      "expect": ["review.passages"]
+    },
+    "coverage.staging": {
+      "kind": "document",
+      "path": "AGENTS.md",
+      "before": "Stage new Markdown files",
+      "after": "Leave new Markdown files untracked",
+      "expect": ["review.passages"]
+    },
+    "coverage.nested": {
+      "kind": "document",
+      "path": "AGENTS.md",
+      "before": "includes tracked files in nested directories",
+      "after": "includes top-level files only",
+      "expect": ["review.passages"]
+    },
+    "coverage.loss": {
+      "kind": "document",
+      "path": "AGENTS.md",
+      "before": "fails when surviving words",
+      "after": "passes when surviving words",
+      "expect": ["review.passages"]
+    },
+    "coverage.move": {
+      "path": "scripts/test-cumulus-field.sh",
+      "before": "git add -- \"$extra\"",
+      "after": "echo \"$extra\"",
+      "expect": ["field.replay"],
+      "expectBroken": []
+    },
+    "coverage.require-loss": {
+      "path": "scripts/test-cumulus-field.sh",
+      "before": "test \"$result\" -eq 1\n  jq -e --arg from",
+      "after": "test \"$result\" -eq 0\n  jq -e --arg from",
+      "expect": ["field.replay"],
+      "expectBroken": []
+    },
+    "coverage.selector": {
+      "path": "scripts/test-cumulus-field.sh",
+      "before": "quote: \"Include at least one.\"",
+      "after": "quote: \"Removed.\"",
+      "expect": ["field.replay"],
+      "expectBroken": []
+    },
+    "coverage.control": {
+      "path": "scripts/test-cumulus-field.sh",
+      "before": "Verified Field citations",
+      "after": "Compared Field citations",
+      "expect": [],
+      "expectBroken": []
+    },
+    "coverage.fixture-minimum": {
+      "kind": "document",
+      "path": "docs/field-memory.md",
+      "before": "with Cumulus 0.14 or later",
+      "after": "with Cumulus 0.12 or later",
+      "expect": ["field.replay"]
+    },
+    "coverage.staged-guide": {
+      "kind": "document",
+      "path": "docs/field-memory.md",
+      "before": "Once it stages that file",
+      "after": "Before it stages that file",
+      "expect": ["field.replay"]
+    },
+    "coverage.restore": {
+      "kind": "document",
+      "path": "docs/field-memory.md",
+      "before": "Adding a selector restores coverage.",
+      "after": "Changing the title restores coverage.",
+      "expect": ["field.replay"]
+    },
+    "field.grant-independent-stamp": {
+      "kind": "document",
+      "path": "docs/field-memory.md",
+      "before": "a matching stamp in a separate database",
+      "after": "a stamp only in the primary database",
+      "expect": ["field.management"]
+    },
+    "field.grant-prior-records": {
+      "kind": "document",
+      "path": "docs/field-memory.md",
+      "before": "quarantines prior Field records and withdraws grants",
+      "after": "restores prior Field records and grants",
+      "expect": ["field.management"]
+    },
     "review.install": {
       "kind": "document",
       "path": "AGENTS.md",
@@ -60,8 +214,8 @@
     "review.minimum": {
       "kind": "document",
       "path": "AGENTS.md",
-      "before": "cumulus) 0.13 or later",
-      "after": "cumulus) 0.12 or later",
+      "before": "cumulus) 0.14 or later",
+      "after": "cumulus) 0.13 or later",
       "expect": ["review.passages"]
     },
     "review.explain": {
@@ -263,28 +417,28 @@
     "development.vlint-map": {
       "kind": "document",
       "path": "AGENTS.md",
-      "before": "v0.9.3/vaportown-vlint-0.9.3.tgz vlint map",
+      "before": "v0.9.4/vaportown-vlint-0.9.4.tgz vlint map",
       "after": "v0.9.2/vaportown-vlint-0.9.2.tgz vlint map",
       "expect": ["development.checks", "terminal.replay"]
     },
     "development.vlint-walk": {
       "kind": "document",
       "path": "AGENTS.md",
-      "before": "v0.9.3/vaportown-vlint-0.9.3.tgz vlint walk",
+      "before": "v0.9.4/vaportown-vlint-0.9.4.tgz vlint walk",
       "after": "v0.9.2/vaportown-vlint-0.9.2.tgz vlint walk",
       "expect": ["development.checks", "terminal.replay"]
     },
     "development.tui-map": {
       "kind": "document",
       "path": "crates/vapor-tui/AGENTS.md",
-      "before": "v0.9.3/vaportown-vlint-0.9.3.tgz vlint map",
+      "before": "v0.9.4/vaportown-vlint-0.9.4.tgz vlint map",
       "after": "v0.9.0/vaportown-vlint-0.9.0.tgz vlint map",
       "expect": ["development.checks", "terminal.replay"]
     },
     "development.tui-walk": {
       "kind": "document",
       "path": "crates/vapor-tui/AGENTS.md",
-      "before": "v0.9.3/vaportown-vlint-0.9.3.tgz vlint walk",
+      "before": "v0.9.4/vaportown-vlint-0.9.4.tgz vlint walk",
       "after": "v0.9.0/vaportown-vlint-0.9.0.tgz vlint walk",
       "expect": ["development.checks", "terminal.replay"]
     },
@@ -298,7 +452,7 @@
     "development.just-package": {
       "kind": "document",
       "path": "justfile",
-      "before": "v0.9.3/vaportown-vlint-0.9.3.tgz",
+      "before": "v0.9.4/vaportown-vlint-0.9.4.tgz",
       "after": "v0.9.0/vaportown-vlint-0.9.0.tgz",
       "expect": ["development.checks"]
     },
@@ -3822,12 +3976,558 @@
       "expect": ["field.search"],
       "expectBroken": []
     },
+    "field.grant-guide-person": {
+      "kind": "document",
+      "path": "crates/vapor/src/guide.md",
+      "before": "The local person manages that grant",
+      "after": "A Mission pass manages that grant",
+      "expect": ["field.management"]
+    },
+    "field.grant-manual-person": {
+      "kind": "document",
+      "path": "docs/field-memory.md",
+      "before": "Only the person can manage the grant.",
+      "after": "A Mission pass can manage its grant.",
+      "expect": ["field.grants", "field.management"]
+    },
+    "field.grant-json-limit": {
+      "kind": "document",
+      "path": "docs/field-memory.md",
+      "before": "\"max_writes\":0",
+      "after": "\"max_writes\":1",
+      "expect": ["field.grants", "field.search"]
+    },
+    "field.grant-completion": {
+      "kind": "document",
+      "path": "docs/field-memory.md",
+      "before": "also withdraws the grant.",
+      "after": "preserves the grant.",
+      "expect": ["field.management"]
+    },
+    "field.grant-restart": {
+      "kind": "document",
+      "path": "docs/field-memory.md",
+      "before": "cannot restore a revoked grant",
+      "after": "can restore a revoked grant",
+      "expect": ["field.management"]
+    },
+    "field.grant-issuer-control": {
+      "kind": "document",
+      "path": "crates/vapor/src/guide.md",
+      "before": "## The Field and the Vapor vision",
+      "after": "## The Field and its uses",
+      "expect": []
+    },
+    "field.grant-heading": {
+      "kind": "document",
+      "path": "docs/field-memory.md",
+      "before": "## Admit one Mission pass",
+      "after": "## Grant access to one Mission pass",
+      "expect": []
+    },
+    "field.grant-role": {
+      "path": "crates/vapor/src/field_cli.rs",
+      "before": "Self::Management => Err(\"Only the person manages Field memory grants\")",
+      "after": "Self::Management => Ok((\"field/grant\", original))",
+      "expect": ["field.management"],
+      "expectBroken": ["field.management"]
+    },
+    "field.grant-retry": {
+      "path": "crates/vapor-store/src/field_memory.rs",
+      "before": "VALUES(?1,?2,?3,?4,?5) ON CONFLICT DO NOTHING",
+      "after": "VALUES(?1,?2,?3,?4,?5) ON CONFLICT DO UPDATE SET policy=excluded.policy",
+      "expect": ["field.management"],
+      "expectBroken": []
+    },
+    "field.grant-stamp": {
+      "path": "crates/vapor-store/src/field_memory/schema.sql",
+      "before": "CREATE TRIGGER field_grant_changed AFTER UPDATE ON",
+      "after": "CREATE TRIGGER field_grant_changed AFTER INSERT ON",
+      "expect": ["field.management"],
+      "expectBroken": ["field.management"]
+    },
+    "field.grant-quarantine": {
+      "path": "crates/vapor-store/src/field_memory/schema.sql",
+      "before": "SET quarantined=1 WHERE quarantined=0",
+      "after": "SET quarantined=0 WHERE quarantined=0",
+      "expect": ["field.management"],
+      "expectBroken": ["field.management"]
+    },
+    "field.grant-restore": {
+      "path": "crates/vapor-store/src/session_views.rs",
+      "before": "if fresh || tx.query(VALID_EPOCH, &[])?.is_empty()",
+      "after": "if fresh",
+      "expect": ["field.management"],
+      "expectBroken": ["field.management"]
+    },
+    "field.grant-restore-test": {
+      "path": "crates/vapor-store/src/missions/tests.rs",
+      "before": "act(&restored), MemoryWriteResult::Unavailable",
+      "after": "act(&restored), MemoryWriteResult::Conflict { current: None }",
+      "expect": ["field.management"],
+      "expectBroken": ["field.management"]
+    },
+    "field.grant-control": {
+      "path": "crates/vapor-store/src/field_memory/schema.sql",
+      "before": "CREATE INDEX IF NOT EXISTS _field_memory_live_run",
+      "after": "CREATE INDEX IF NOT EXISTS _field_memory_run_index",
+      "expect": [],
+      "expectBroken": []
+    },
+    "field.person-header-control": {
+      "path": "crates/vapord/src/local_auth.rs",
+      "before": "HeaderValue::from_static(\"no-store\")",
+      "after": "HeaderValue::from_static(\"private, no-store\")",
+      "expect": [],
+      "expectBroken": []
+    },
+    "field.local-person": {
+      "path": "crates/vapord/src/forum_quotes.rs",
+      "before": "crate::local_auth::person_only,",
+      "after": "private_response,",
+      "expect": ["field.management", "field.enrollment"],
+      "expectBroken": ["field.management", "field.enrollment"]
+    },
+    "field.feedback-person": {
+      "kind": "document",
+      "path": "crates/vapor/src/guide.md",
+      "before": "Only the person can enroll a project",
+      "after": "A Mission pass can enroll a project",
+      "expect": ["field.enrollment", "field.grades"]
+    },
+    "field.feedback-default": {
+      "kind": "document",
+      "path": "crates/vapor/src/guide.md",
+      "before": "Feedback starts off.",
+      "after": "Feedback starts on.",
+      "expect": ["field.enrollment", "field.grades"]
+    },
+    "field.feedback-retry": {
+      "kind": "document",
+      "path": "docs/field-retrieval-grades.md",
+      "before": "Keep it through retries and pagination",
+      "after": "Replace it on every page",
+      "expect": ["field.enrollment"]
+    },
+    "field.feedback-window": {
+      "kind": "document",
+      "path": "docs/field-retrieval-grades.md",
+      "before": "within the next 14 days",
+      "after": "within the next 30 days",
+      "expect": ["field.enrollment"]
+    },
+    "field.feedback-heading": {
+      "kind": "document",
+      "path": "docs/field-retrieval-grades.md",
+      "before": "## Select two of three passes",
+      "after": "## Select two passes",
+      "expect": []
+    },
+    "field.feedback-role": {
+      "path": "crates/vapor/src/field_cli/feedback.rs",
+      "before": "let reply = if pass {",
+      "after": "let reply = if !pass {",
+      "expect": ["field.enrollment", "field.grades"],
+      "expectBroken": ["field.enrollment"]
+    },
+    "field.feedback-project": {
+      "path": "crates/vapor-store/src/field_memory/feedback.rs",
+      "before": "WHERE project=?1 AND until_sec>?2 AND observer_failed=0",
+      "after": "WHERE project<>?1 AND until_sec>?2 AND observer_failed=0",
+      "expect": ["field.coverage", "field.enrollment"],
+      "expectBroken": []
+    },
+    "field.feedback-deadline": {
+      "path": "crates/vapor-store/src/field_memory/feedback.rs",
+      "before": "now.saturating_add(14 * DAY)",
+      "after": "now.saturating_add(15 * DAY)",
+      "expect": ["field.enrollment"],
+      "expectBroken": []
+    },
+    "field.feedback-format": {
+      "path": "crates/vapor-proto/src/field_feedback.rs",
+      "before": "value.len() == 32",
+      "after": "value.len() == 31",
+      "expect": ["field.enrollment"],
+      "expectBroken": ["field.enrollment"]
+    },
+    "field.feedback-day": {
+      "path": "crates/vapor-store/src/field_memory/feedback.rs",
+      "before": "const DAY: u64 = 86_400;",
+      "after": "const DAY: u64 = 90_000;",
+      "expect": ["field.coverage", "field.enrollment"],
+      "expectBroken": ["field.coverage", "field.enrollment"]
+    },
+    "field.feedback-repeated-page": {
+      "path": "crates/vapor-store/src/field_memory/feedback.rs",
+      "before": "|| pages.get(&q.offset).is_some_and(|prior| *prior != rows);",
+      "after": "|| pages.contains_key(&q.offset);",
+      "expect": ["field.enrollment"],
+      "expectBroken": ["field.enrollment"]
+    },
+    "field.feedback-expunge": {
+      "path": "crates/vapor-store/src/field_memory/feedback.sql",
+      "before": "DELETE FROM _field_feedback_lookup WHERE pass_id=OLD.pass_id;",
+      "after": "SELECT 1;",
+      "expect": ["field.coverage", "field.enrollment"],
+      "expectBroken": []
+    },
+    "field.feedback-size-control": {
+      "path": "crates/vapor/src/field_cli/feedback.rs",
+      "before": "if wire.len() > 8192",
+      "after": "if wire.len() > 4096",
+      "expect": [],
+      "expectBroken": []
+    },
+    "field.sample-default-off": {
+      "kind": "document",
+      "path": "docs/field-retrieval-grades.md",
+      "before": "the design starts with feedback off.",
+      "after": "the design starts with feedback on.",
+      "expect": ["field.enrollment"]
+    },
+    "field.sample-offer-command": {
+      "kind": "document",
+      "path": "docs/field-retrieval-grades.md",
+      "before": "vapor field feedback offer --stdin",
+      "after": "vapor field feedback invite --stdin",
+      "expect": ["field.enrollment"]
+    },
+    "field.sample-export-person": {
+      "kind": "document",
+      "path": "docs/field-retrieval-grades.md",
+      "before": "the local person can use",
+      "after": "any Mission pass can use",
+      "expect": ["field.enrollment", "field.export"]
+    },
+    "field.sample-export-window": {
+      "kind": "document",
+      "path": "docs/field-retrieval-grades.md",
+      "before": "During an active intensive window",
+      "after": "During any standard window",
+      "expect": ["field.enrollment", "field.export"]
+    },
+    "field.sample-cap": {
+      "kind": "document",
+      "path": "docs/field-retrieval-grades.md",
+      "before": "targets 1% of passes",
+      "after": "targets 10% of passes",
+      "expect": ["field.enrollment"]
+    },
+    "field.sample-grade-command": {
+      "kind": "document",
+      "path": "docs/field-retrieval-grades.md",
+      "before": "vapor field feedback grade --stdin",
+      "after": "vapor field feedback record --stdin",
+      "expect": ["field.grades"]
+    },
+    "field.sample-grade-live": {
+      "kind": "document",
+      "path": "docs/field-retrieval-grades.md",
+      "before": "while the same pass and grant remain active and the pass can read the revisions it received.",
+      "after": "after the source revisions change.",
+      "expect": ["field.grades"]
+    },
+    "field.sample-grade-retry": {
+      "kind": "document",
+      "path": "docs/field-retrieval-grades.md",
+      "before": "The first answer stands.",
+      "after": "A later answer replaces it.",
+      "expect": ["field.grades"]
+    },
+    "field.sample-capacity": {
+      "kind": "document",
+      "path": "docs/field-retrieval-grades.md",
+      "before": "4,096 lookups, and 32 lookups per pass",
+      "after": "4,096 lookups, and 128 lookups per pass",
+      "expect": ["field.coverage"]
+    },
+    "field.sample-coverage-command": {
+      "kind": "document",
+      "path": "docs/field-retrieval-grades.md",
+      "before": "vapor field feedback coverage --stdin",
+      "after": "vapor field feedback summary --stdin",
+      "expect": ["field.coverage"]
+    },
+    "field.sample-scope": {
+      "kind": "document",
+      "path": "docs/field-retrieval-grades.md",
+      "before": "No invitation requires a response.",
+      "after": "Every invitation requires a response.",
+      "expect": ["field.enrollment"]
+    },
+    "field.sample-expiry": {
+      "kind": "document",
+      "path": "docs/field-retrieval-grades.md",
+      "before": "the final counts for 30 days.",
+      "after": "the final counts for 60 days.",
+      "expect": ["field.coverage"]
+    },
+    "field.sample-heading": {
+      "kind": "document",
+      "path": "docs/field-retrieval-grades.md",
+      "before": "## Collect feedback on an enrolled host",
+      "after": "## Ask for grades on this host",
+      "expect": []
+    },
+    "field.sample-neighbor": {
+      "kind": "document",
+      "path": "docs/field-retrieval-grades.md",
+      "before": "Use blinded, paired comparisons on held-out handoffs",
+      "after": "Compare two versions on held-out handoffs",
+      "expect": []
+    },
+    "field.sample-grade-sample": {
+      "kind": "document",
+      "path": "docs/field-retrieval-grades.md",
+      "before": "\"usefulness\":\"helpful\",\"rank\":1",
+      "after": "\"usefulness\":\"helpful\",\"rank\":99",
+      "expect": ["field.grades"]
+    },
+    "field.sample-export-empty": {
+      "kind": "document",
+      "path": "docs/field-retrieval-grades.md",
+      "before": "The host can export an empty cohort.",
+      "after": "The host refuses an empty cohort.",
+      "expect": ["field.enrollment", "field.export"]
+    },
+    "field.sample-grade-guide": {
+      "kind": "document",
+      "path": "crates/vapor/src/guide.md",
+      "before": "to answer or skip.",
+      "after": "to replace an answer.",
+      "expect": ["field.enrollment", "field.grades"]
+    },
+    "field.sample-intensive-only": {
+      "path": "crates/vapor-store/src/field_memory/feedback/reports.rs",
+      "before": "summary.mode != Some(Mode::Intensive)",
+      "after": "summary.mode == Some(Mode::Intensive)",
+      "expect": ["field.enrollment", "field.export"],
+      "expectBroken": []
+    },
+    "field.sample-allow-empty": {
+      "path": "crates/vapor-store/src/field_memory/feedback/reports.rs",
+      "before": "if profiles > 1 {",
+      "after": "if profiles != 1 {",
+      "expect": ["field.enrollment", "field.export"],
+      "expectBroken": []
+    },
+    "field.sample-sample-size": {
+      "path": "crates/vapor-store/src/field_memory/feedback/reports.rs",
+      "before": "sample_size: summary.eligible_passes as usize,",
+      "after": "sample_size: 0,",
+      "expect": ["field.enrollment", "field.export"],
+      "expectBroken": []
+    },
+    "field.sample-sample-consistency": {
+      "path": "crates/vapor-store/src/field_memory/feedback/reports.rs",
+      "before": "summary.incomplete_passes > 0",
+      "after": "summary.incomplete_passes > 1",
+      "expect": ["field.enrollment", "field.export"],
+      "expectBroken": []
+    },
+    "field.sample-daily": {
+      "path": "crates/vapor-store/src/field_memory/feedback.rs",
+      "before": "let day = now / DAY;",
+      "after": "let day = now / (DAY / 2);",
+      "expect": ["field.enrollment"],
+      "expectBroken": []
+    },
+    "field.sample-one-percent": {
+      "path": "crates/vapor-store/src/field_memory/feedback.rs",
+      "before": "if value >= u64::MAX / 100 {",
+      "after": "if value >= u64::MAX / 10 {",
+      "expect": ["field.enrollment"],
+      "expectBroken": []
+    },
+    "field.sample-expiry-days": {
+      "path": "crates/vapor-store/src/field_memory/feedback/reports.rs",
+      "before": "saturating_add(30 * DAY)",
+      "after": "saturating_add(60 * DAY)",
+      "expect": ["field.coverage"],
+      "expectBroken": []
+    },
+    "field.sample-map-hours": {
+      "path": "crates/vapor-store/src/field_memory/feedback.rs",
+      "before": ".min(reader.now.saturating_add(DAY));",
+      "after": ".min(reader.now.saturating_add(2 * DAY));",
+      "expect": ["field.coverage", "field.enrollment"],
+      "expectBroken": ["field.coverage"]
+    },
+    "field.sample-lookup-cap": {
+      "path": "crates/vapor-store/src/field_memory/feedback.rs",
+      "before": "const MAX_PASS_LOOKUPS: usize = 32;",
+      "after": "const MAX_PASS_LOOKUPS: usize = 64;",
+      "expect": ["field.coverage"],
+      "expectBroken": ["field.coverage"]
+    },
+    "field.sample-null-rank": {
+      "path": "crates/vapor-proto/src/field_feedback.rs",
+      "before": "Evidence::Unchecked => rank.is_none(),",
+      "after": "Evidence::Unchecked => rank.is_some(),",
+      "expect": ["field.grades"],
+      "expectBroken": []
+    },
+    "field.sample-receipt-retry": {
+      "path": "crates/vapor-store/src/field_memory/feedback.rs",
+      "before": "if stored != supplied {",
+      "after": "if stored == supplied {",
+      "expect": ["field.grades"],
+      "expectBroken": []
+    },
+    "field.sample-rank-check": {
+      "path": "crates/vapor-store/src/field_memory/feedback.rs",
+      "before": "usize::from(r)>chosen.count",
+      "after": "usize::from(r)>=chosen.count",
+      "expect": ["field.grades"],
+      "expectBroken": []
+    },
+    "field.sample-source-current": {
+      "path": "crates/vapor-store/src/field_memory/feedback.rs",
+      "before": "r.get_u64(3) <= clock()",
+      "after": "r.get_u64(3) < clock()",
+      "expect": ["field.export", "field.grades"],
+      "expectBroken": []
+    },
+    "field.sample-no-evidence": {
+      "path": "crates/vapor-proto/src/field_feedback.rs",
+      "before": "pub grade_microfuel: Option<u64>,",
+      "after": "pub grade_microfuel: u64,",
+      "expect": ["field.coverage"],
+      "expectBroken": ["field.coverage"]
+    },
+    "field.sample-grade-op": {
+      "path": "crates/vapord/src/field_memory.rs",
+      "before": "\"grade\" => CheckedOperation::Grade(decode(&body.request)?),",
+      "after": "\"grade\" => CheckedOperation::Offer(decode(&body.request)?),",
+      "expect": ["field.enrollment", "field.grades"],
+      "expectBroken": []
+    },
+    "field.sample-expiry-off": {
+      "path": "crates/vapor-store/src/field_memory/feedback.rs",
+      "before": "\"DELETE FROM _field_feedback_final WHERE project=?1\"",
+      "after": "\"KEEP THE SUMMARY\"",
+      "expect": ["field.coverage", "field.enrollment"],
+      "expectBroken": []
+    },
+    "field.sample-skip": {
+      "path": "crates/vapor-store/src/field_memory/feedback/reports.rs",
+      "before": "Judgment::Skip => result.declined += 1,",
+      "after": "Judgment::Skip => result.answered += 1,",
+      "expect": ["field.coverage", "field.export"],
+      "expectBroken": []
+    },
+    "field.sample-format-neighbor": {
+      "path": "crates/vapor-store/src/field_memory/feedback/tests.rs",
+      "before": "fn before_enrollment() -> (VaporStore, String, EvidenceSearch) {",
+      "after": "fn before_feedback() -> (VaporStore, String, EvidenceSearch) {",
+      "expect": [],
+      "expectBroken": []
+    },
+    "field.sample-export-pipe": {
+      "kind": "document",
+      "path": "docs/field-retrieval-grades.md",
+      "before": ".feedback = [] | .declined_ids = []",
+      "after": ".feedback = []",
+      "expect": ["field.export"]
+    },
+    "field.sample-export-score": {
+      "kind": "document",
+      "path": "docs/field-retrieval-grades.md",
+      "before": "score --cohort \"$digest\" < exported.json",
+      "after": "score --cohort \"$digest\" < sampled.json",
+      "expect": ["field.export"]
+    },
+    "field.sample-export-draw": {
+      "kind": "document",
+      "path": "docs/field-retrieval-grades.md",
+      "before": "A replay reconstructs the draw.",
+      "after": "A replay proves the freeze time.",
+      "expect": ["field.export"]
+    },
+    "field.sample-export-guard": {
+      "path": "scripts/eval-field-retrieval.py",
+      "before": "if data[\"feedback\"] != [] or declines != []:",
+      "after": "if data[\"feedback\"] != [] and declines != []:",
+      "expect": ["field.export"],
+      "expectBroken": []
+    },
+    "field.sample-export-digest": {
+      "path": "scripts/eval-field-retrieval.py",
+      "before": "if args.cohort != digest:",
+      "after": "if not args.cohort:",
+      "expect": ["field.export"],
+      "expectBroken": []
+    },
+    "field.sample-export-neighbor": {
+      "path": "scripts/eval-field-retrieval.py",
+      "before": "\"expected_usable_grades\": expected,",
+      "after": "\"expected_usable_grades\": round(expected),",
+      "expect": [],
+      "expectBroken": []
+    },
+    "field.sample-grade-withdrawal": {
+      "kind": "document",
+      "path": "docs/field-retrieval-grades.md",
+      "before": "A pass can read a pinned revision even after the person withdraws the observation in a later revision.",
+      "after": "A withdrawal always hides all prior revisions.",
+      "expect": ["field.grades"]
+    },
+    "field.sample-grade-offset": {
+      "path": "crates/vapor-store/src/field_memory/feedback.rs",
+      "before": "if offset != index * 2 || rows.len() > 2 {",
+      "after": "if rows.len() > 2 {",
+      "expect": ["field.export", "field.grades"],
+      "expectBroken": []
+    },
+    "field.sample-export-missing": {
+      "kind": "document",
+      "path": "docs/field-retrieval-grades.md",
+      "before": "A lookup can appear in the export even if a gap in the pages made it ineligible for an invitation.",
+      "after": "Every exported lookup gets an invitation.",
+      "expect": ["field.enrollment", "field.export"]
+    },
+    "field.sample-grade-sequence": {
+      "path": "crates/vapor-store/src/field_memory/feedback.rs",
+      "before": "v.receipt.sequence != pin.sequence",
+      "after": "v.receipt.sequence < pin.sequence",
+      "expect": ["field.export", "field.grades"],
+      "expectBroken": []
+    },
+    "field.sample-summary": {
+      "kind": "document",
+      "path": "docs/field-retrieval-grades.md",
+      "before": "While the window or its final summary remains",
+      "after": "Only while the window is active",
+      "expect": ["field.enrollment"]
+    },
+    "field.sample-unsure": {
+      "kind": "document",
+      "path": "docs/field-retrieval-grades.md",
+      "before": "and adds `unsure` grades.",
+      "after": "and excludes `unsure` grades.",
+      "expect": ["field.export"]
+    },
+    "field.sample-host-count": {
+      "path": "crates/vapor-store/src/field_memory/feedback/reports.rs",
+      "before": "result.sampled - result.answered + result.unsure;",
+      "after": "result.sampled - result.answered;",
+      "expect": ["field.coverage", "field.export"],
+      "expectBroken": []
+    },
+    "field.sample-offline-count": {
+      "path": "scripts/eval-field-retrieval.py",
+      "before": "\"unanswered\": len(invited) - len(answers)",
+      "after": "\"unanswered\": len(invited) - len(answers) - len(declines)",
+      "expect": ["field.export"],
+      "expectBroken": []
+    },
     "field.retain-revoked-grant": {
       "path": "crates/vapor-store/src/field_memory.rs",
       "before": "UPDATE _field_memory_grants SET policy=NULL",
       "after": "UPDATE _field_memory_grants SET policy=policy",
-      "expect": ["field.search"],
-      "expectBroken": ["field.search"]
+      "expect": ["field.search", "field.management"],
+      "expectBroken": ["field.search", "field.management"]
     },
     "field.cli-format": {
       "path": "crates/vapor/src/field_cli.rs",
