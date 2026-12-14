@@ -878,6 +878,20 @@ fn try_local_ml_judge_at(
     if prompt.contains(vapor_core::approval::BROWSER_RULES) || !socket.exists() {
         return None;
     }
+    // Only a 200 can carry a verdict. A failed local service can leave its
+    // response open after sending the status, delaying the next judge.
+    // spec[impl approval-request.judge.unavailable]
+    let post = |path: &str, body: &[u8], timeout| {
+        vapor_os::unix_http::post_json_with_body_if(
+            socket,
+            path,
+            body,
+            timeout,
+            64 * 1024,
+            review.0,
+            |status| status == 200,
+        )
+    };
     // 1a. Single-pass decision router (/v1/ml/decide: Cerebellum-2B / Clef-Flash-9B).
     if !local_ml_backed_off(socket, "decide") {
         let context: String = decide_context(prompt).chars().take(12_000).collect();
@@ -888,14 +902,7 @@ fn try_local_ml_judge_at(
             "schema": { "policy": LOCAL_APPROVAL_POLICY },
         });
         if let Ok(body) = serde_json::to_vec(&req) {
-            match vapor_os::unix_http::post_json_while(
-                socket,
-                "/v1/ml/decide",
-                &body,
-                LOCAL_ML_DECIDE_TIMEOUT,
-                64 * 1024,
-                review.0,
-            ) {
+            match post("/v1/ml/decide", &body, LOCAL_ML_DECIDE_TIMEOUT) {
                 _ if review.check().is_err() => return None,
                 Ok((200, resp_body)) => {
                     if let Ok(parsed) = serde_json::from_slice::<MlDecideWireResponse>(&resp_body)
@@ -952,14 +959,7 @@ fn try_local_ml_judge_at(
             "temperature": 0.0,
         });
         if let Ok(body) = serde_json::to_vec(&req) {
-            match vapor_os::unix_http::post_json_while(
-                socket,
-                "/v1/ml/complete",
-                &body,
-                LOCAL_ML_COMPLETE_TIMEOUT,
-                64 * 1024,
-                review.0,
-            ) {
+            match post("/v1/ml/complete", &body, LOCAL_ML_COMPLETE_TIMEOUT) {
                 _ if review.check().is_err() => return None,
                 Ok((200, resp_body)) => {
                     if let Ok(parsed) = serde_json::from_slice::<MlCompleteWireResponse>(&resp_body)
