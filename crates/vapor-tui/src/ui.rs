@@ -116,6 +116,10 @@ pub(crate) fn workspace_areas(state: &TuiState, area: Rect) -> [Rect; 3] {
 pub fn draw_frame(frame: &mut Frame, state: &TuiState) {
     state.canvas.borrow_mut().clear_placement();
     state.frame.borrow_mut().clear();
+    if let Some(reader) = &state.chapters {
+        reader.draw(frame, state);
+        return;
+    }
     if let Some(page) = &state.apps {
         page.draw(frame, state);
         return;
@@ -151,7 +155,7 @@ pub fn draw_frame(frame: &mut Frame, state: &TuiState) {
 /// Emits a positioned Kitty Graphics Protocol overlay (an anti-aliased `tiny-skia` pooled
 /// capacity gauge in the header) when `state.graphics_mode == GraphicsMode::KittyGraphics`.
 pub fn render_kitty_overlay(state: &TuiState, area: Rect) -> Option<String> {
-    if state.workflows.is_some() || state.apps.is_some() {
+    if state.workflows.is_some() || state.apps.is_some() || state.chapters.is_some() {
         return None;
     }
     if state.graphics_mode != GraphicsMode::KittyGraphics || area.width < 48 || area.height < 6 {

@@ -1584,6 +1584,9 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                                 state.status_message = Some(format!("Open URL failed: {err}"));
                             }
                         },
+                        Some(TuiAction::ReadChapters) => {
+                            summary_panel.borrow_mut().read_chapters(state, &handle);
+                        }
                         Some(TuiAction::LoadVisuals(visible)) => {
                             let mut panel = summary_panel.borrow_mut();
                             panel.start(state, &visible, &handle);

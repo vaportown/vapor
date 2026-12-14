@@ -81,6 +81,50 @@ fn run_import(args: &[&str]) -> Result<i32, String> {
     Ok(exit.code().unwrap_or(1))
 }
 
+pub(crate) async fn read(
+    client: &VaporClient,
+    home: &std::path::Path,
+    mode: &str,
+    request: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    if mode == "chapters" {
+        let query: vapor_proto::chapters::ChapterQuery =
+            serde_json::from_value(request.clone()).map_err(|_| "Invalid chapter query")?;
+        if !query.valid() {
+            return Err("Invalid chapter query".into());
+        }
+    } else if mode == "prompts" {
+        let parsed: history::Query =
+            serde_json::from_value(request.clone()).map_err(|_| "Invalid history query")?;
+        parsed.validate().map_err(|_| "Invalid history query")?;
+    } else {
+        return Err("Invalid history query".into());
+    }
+    let mut pairs = Vec::new();
+    for (k, v) in request.as_object().ok_or("Invalid history query")? {
+        if v.is_null() {
+            continue;
+        }
+        let value = v
+            .as_str()
+            .map(str::to_owned)
+            .or_else(|| v.as_u64().map(|n| n.to_string()))
+            .or_else(|| v.as_bool().map(|b| b.to_string()))
+            .ok_or("Invalid history query")?;
+        pairs.push(format!("{k}={}", encode_path_segment(&value)));
+    }
+    client
+        .actor_request(
+            "GET",
+            &format!("/v1/history/{mode}?{}", pairs.join("&")),
+            None,
+            None,
+            None,
+            || crate::trigger_cli::write_token(true, None, None, Some(home)),
+        )
+        .await
+}
+
 pub(crate) async fn run(args: &[String]) -> Result<i32, String> {
     let usage = "usage: vapor history (prompts|chapters|session-summaries) --query-stdin | embed --next-batch | (plan|apply) --batch-stdin | import --after SECONDS [--before SECONDS] [--refresh-changed-sources] [--apply] | forget SESSION_ID";
     let args: Vec<_> = args.iter().map(String::as_str).collect();
@@ -108,40 +152,7 @@ pub(crate) async fn run(args: &[String]) -> Result<i32, String> {
         [mode @ ("prompts" | "chapters"), "--query-stdin"] => {
             let request: serde_json::Value =
                 serde_json::from_slice(&input(8192)?).map_err(|_| "Invalid history query")?;
-            if *mode == "chapters" {
-                let query: vapor_proto::chapters::ChapterQuery =
-                    serde_json::from_value(request.clone()).map_err(|_| "Invalid chapter query")?;
-                if !query.valid() {
-                    return Err("Invalid chapter query".into());
-                }
-            } else {
-                let parsed: history::Query =
-                    serde_json::from_value(request.clone()).map_err(|_| "Invalid history query")?;
-                parsed.validate().map_err(|_| "Invalid history query")?;
-            }
-            let mut pairs = Vec::new();
-            for (k, v) in request.as_object().ok_or("Invalid history query")? {
-                if v.is_null() {
-                    continue;
-                }
-                let value = v
-                    .as_str()
-                    .map(str::to_owned)
-                    .or_else(|| v.as_u64().map(|n| n.to_string()))
-                    .or_else(|| v.as_bool().map(|b| b.to_string()))
-                    .ok_or("Invalid history query")?;
-                pairs.push(format!("{k}={}", encode_path_segment(&value)));
-            }
-            client
-                .actor_request(
-                    "GET",
-                    &format!("/v1/history/{mode}?{}", pairs.join("&")),
-                    None,
-                    None,
-                    None,
-                    person,
-                )
-                .await?
+            read(&client, &home, mode, request).await?
         }
         ["embed", "--next-batch"] => {
             client
