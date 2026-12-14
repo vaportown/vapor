@@ -128,6 +128,7 @@ python3 scripts/eval-field-retrieval.py plan --passes 100 --previous-invited 20 
 
 At 14 usable grades in 20 invitations, the planner rounds up to 72 invitations for an expected 50.4 usable grades. With 40 passes available, inviting everyone yields an expected 28. Unknown yield starts with every eligible pass. For a shortfall, extend the window or improve the question.
 
+<!-- claim[field.enrollment] -->
 For ordinary installations the design starts with feedback off. Standard enrollment targets 1% of eligible passes and caps invitations at one per person per day across projects. Intensive enrollment is temporary and explicit. The host must record exclusions across projects and enforce duration and permissions.
 
 Before a pilot, verify observation, claim proposal, retrieval, a grade during a pass, reopen, correction, and revocation on an authorized installation. Keep text search as a baseline for release guides and software reviews. Record outages, grade cost in fuel and tokens, project and workflow coverage, assignments, and distinct sources when independently observable. Keep synthetic checks and unsolicited failure reports out of the sample.
@@ -136,26 +137,55 @@ Use blinded, paired comparisons on held-out handoffs to test a change to ranking
 
 ## Collect feedback on an enrolled host
 
-The local person starts one project window with `vapor field feedback enroll --stdin`. Supply a project, `mode` of `standard` or `intensive`, and `until` as an absolute Unix second within the next 14 days. The default is off. Replaying the same enrollment preserves its selection seed. Send `{"project":"example","mode":"off"}` to stop and erase that project's receipts, grades, and rank maps. Beginning a different window requires an explicit stop. Standard and intensive enrollments have separate summaries.
+<!-- claim[field.enrollment] -->
+The local person starts one project window with `vapor field feedback enroll --stdin`. Supply a project, `mode` of `standard` or `intensive`, and `until` as an absolute Unix second within the next 14 days. The default is off. Replaying the same enrollment preserves its selection seed. Send `{"project":"example","mode":"off"}` to stop and erase that project's receipts, grades, and rank maps. While the window or its final summary remains, turn feedback off before you begin a different window. Standard and intensive enrollments have separate summaries.
 
+<!-- claim[field.enrollment] -->
 In an admitted Mission pass, use a fresh 32-character lowercase hex `lookup_id` for each logical `vapor field memory search --stdin` operation. Keep it through retries and pagination, including after reconnecting. Two intentional searches may have identical query text and distinct IDs. Legacy unkeyed reads remain available. Their pass appears under incomplete coverage because the host cannot distinguish a retry from a new lookup. A search from the person's own shell is outside this cohort.
 
+<!-- claim[field.enrollment] -->
 After using the results, you can run `vapor field feedback offer --stdin` with the project in the same pass. A returned invitation identifies the caller's lookup, the host receipt, its profile, the number returned, the expiry, and the number of eligible lookups in the pass. No invitation requires a response. If the pass performs another logical lookup or sees different results for a captured page, a previously offered sample becomes ineligible. An interrupted pass that never requested its invitation is visible in coverage. This API starts no agent or additional turn.
 
-Respond with `vapor field feedback grade --stdin` while the same pass, grant, and source revisions remain current.
+<!-- claim[field.grades] -->
+Respond with `vapor field feedback grade --stdin` while the same pass and grant remain active and the pass can read the revisions it received.
 
+<!-- watch[field.grades] -->
 ```json
 {"project":"example","receipt_id":"0123456789abcdef0123456789abcdef","response":{"kind":"grade","usefulness":"helpful","rank":1,"evidence":"supported"}}
 ```
 
-Use `{"kind":"skip"}` to decline. An unchecked passage uses a null rank and `"unchecked"`. The first answer stands. An identical retry can recover its acknowledgment while authority remains current. Results must belong to the contiguous pages actually returned to the pass. Source withdrawal, conflicting or expired results, foreign passes, and forged ranks cannot produce an accepted grade.
+<!-- claim[field.grades] -->
+Use `{"kind":"skip"}` to decline. An unchecked passage uses a null rank and `"unchecked"`. The first answer stands. An identical retry can recover its acknowledgment while authority remains current. Results must belong to the contiguous pages actually returned to the pass. The host checks access to the exact revisions it returned. A pass can read a pinned revision even after the person withdraws the observation in a later revision. The host rejects a grade from another pass, a revoked grant, an unreadable revision, an expired result, or a rank outside the returned pages.
 
+<!-- claim[field.enrollment] -->
 Standard enrollment targets 1% of passes and limits standard invitations to one per local host owner per UTC day across projects. Intensive enrollment targets all eligible passes. The uniform lookup draw uses the offline scorer's version 2 lookup priority with the host's private window seed. A standard window also applies its daily cap at the actual opportunity. Window size, expiry, grant loss, and missed opportunities can reduce observed coverage.
 
+<!-- claim[field.coverage] -->
 `vapor field feedback coverage --stdin` takes a project and returns aggregate counts, usefulness labels, local observed lookup latency, eligibility, and missing coverage. Unknown independent citations, work outcomes, and grading cost remain null. An agent's evidence label never establishes an independent citation or outcome. The read-only offline scorer continues to support historical version 1 and frozen version 2 cohorts. An unsolicited report cannot enter the sampled grade endpoint.
 
+<!-- claim[field.coverage] -->
 The rank map stays in local unsynced SQLite tables. Each receipt records the returned exact revision, sequence, and page order. A keyed equality check distinguishes query or grant changes without recording the query, body, or policy. Mapping access expires at the earliest of its data/grant deadlines, the window deadline, and 24 hours. Expired maps are cleared opportunistically in batches. At most 16 windows, 512 passes, 4,096 lookups, and 32 lookups per pass fit on one installation. Capacity exclusions, ambiguous reads, and observer failures leave ordinary search available.
 
+<!-- claim[field.coverage] -->
 At the deadline, the local person can read the final counts for 30 days. The host removes pass IDs, lookup IDs, source mappings, grades, and the window seed as it finalizes the summary. Explicit Off erases both active data and the final summary. If recording a lookup fails, the host stops collecting lookup records and issuing invitations for that window. Authorized searches continue.
 
-During an active intensive window, the local person can use `vapor field feedback export --stdin` to produce the published v2 cohort for the offline sampler and scorer. Export requires one search profile and complete, identifiable observations. Its opaque IDs and independent sample seed allow the scorer to reproduce the selected lookup without revealing the collection key, project, run, query, source IDs, or text. The cohort may include an eligible pass that never reached its after-use opportunity. Compare the scorer's invitations with the host's actual offered and unanswered counts. Use coverage to see standard invitations and the effect of the daily limit.
+<!-- claim[field.enrollment,field.export] -->
+During an active intensive window, the local person can use `vapor field feedback export --stdin` to produce the published v2 cohort for the offline sampler and scorer. The host can export an empty cohort. It refuses an export if it finds more than one search profile, a pass it marked incomplete, a capacity exclusion, or a recording failure. A lookup can appear in the export even if a gap in the pages made it ineligible for an invitation. Its opaque IDs and independent sample seed allow the scorer to reproduce the selected lookup without revealing the collection key, project, run, query, source IDs, or text. The cohort may include an eligible pass that never reached its after-use opportunity. Use the host’s coverage report to see standard invitations and the effect of the daily limit.
+
+### Replay the host’s sample
+
+<!-- claim[field.export] -->
+If your intensive export contains grades or declines, `sample` rejects it. Keep the export intact. Save it locally as `exported.json` and run these commands from the repository root. The pipe gives the sampler a copy without responses. The scorer reads the original.
+
+<!-- watch[field.export] -->
+```sh
+digest=$(
+  jq '.feedback = [] | .declined_ids = []' exported.json |
+    python3 scripts/eval-field-retrieval.py sample |
+    jq -er .cohort_digest
+) &&
+  python3 scripts/eval-field-retrieval.py score --cohort "$digest" < exported.json
+```
+
+<!-- watch[field.export] -->
+Compare `sampled` and `answered` in the two reports. A pass that ended before it requested an invitation can appear in the replay alone. The scorer’s `unanswered` counts selected passes without a grade, including skips. The host’s `unknown` counts offers without a grade and adds `unsure` grades. A replay reconstructs the draw. To show that you fixed the sample before collecting grades, keep the digest and invitation list from that time.

@@ -65,6 +65,41 @@ location="$(cumulus chunks field.evidence --jsonl | jq -ser --slurpfile all orig
 cumulus explain field.evidence > explanation.txt
 grep -Fq "$location " explanation.txt
 
+# The text after the first sentence can move to another guide while the
+# original quote stays intact. Project globs see the destination once staged.
+(
+  mkdir -p coverage/docs/limits
+  cd coverage
+  unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY
+  git init -q
+  jq --slurpfile project "$root/cumulus.json" '
+    .documents = [$project[0].documents[] | select(. == "*.md")] |
+    if .documents == ["*.md"] then . else error("Expected tracked Markdown") end
+  ' ../cumulus.json > cumulus.json
+  extra=docs/limits/evidence.md
+  cp "../$guide" "$guide"
+  git add -- "$guide"
+  cumulus coverage --against .. --fail-on-loss > /dev/null
+  sed -n 's/^Each claim accepts .*\. \(Include at least one\..*\)$/\1/p' "../$guide" > "$extra"
+  grep -q 'Include at least one\.' "$extra"
+  sed '/^Each claim accepts /s/ Include at least one\..*//' "../$guide" > "$guide"
+  cumulus coverage --against .. --fail-on-loss > /dev/null
+  git add -- "$extra"
+  result=0
+  cumulus coverage --against .. --fail-on-loss --json > loss.json || result=$?
+  test "$result" -eq 1
+  jq -e --arg from "$guide" --arg to "$extra" '
+    .unregistered == [] and .currentDocuments == 2 and (.gaps | length) == 1 and
+    (.gaps[0] | .previous.path == $from and .current.path == $to and
+      .current.startLine == 1 and .claims == ["field.evidence"] and .words >= 6)
+  ' loss.json > /dev/null
+  jq --arg path "$extra" '
+    .claims["field.evidence"].targets += [{path: $path, quote: "Include at least one."}]
+  ' cumulus.json > repaired.json
+  mv repaired.json cumulus.json
+  cumulus coverage --against .. --fail-on-loss > /dev/null
+)
+
 printf '\n\n' > "$guide"
 cat "$root/$guide" >> "$guide"
 collect_chunks --require-reviews > moved.json

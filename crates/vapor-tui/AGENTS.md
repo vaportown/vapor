@@ -70,8 +70,8 @@ cargo test -p vapor-tui --test proptest_tui
 Replay terminal journeys with the pinned `vlint` package (SVGs are written to `.vlint/walks/` only when `VLINT_WALK_DIR` or `RA_WALK_DIR` is set):
 
 ```bash
-bunx --package https://github.com/vaportown/vlint/releases/download/v0.9.3/vaportown-vlint-0.9.3.tgz vlint map --summary
-bunx --package https://github.com/vaportown/vlint/releases/download/v0.9.3/vaportown-vlint-0.9.3.tgz vlint walk find-session
+bunx --package https://github.com/vaportown/vlint/releases/download/v0.9.4/vaportown-vlint-0.9.4.tgz vlint map --summary
+bunx --package https://github.com/vaportown/vlint/releases/download/v0.9.4/vaportown-vlint-0.9.4.tgz vlint walk find-session
 ```
 
 Or run the full terminal journey group through `just`:
