@@ -30,11 +30,11 @@ const EFFORTS: [&str; 8] = [
     "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
 ];
 
-/// The last rows with text, trimmed, top to bottom, and where they start in the array: a
+/// The last `N` rows with text, trimmed, top to bottom, and where they start in the array: a
 /// screen with fewer rows leaves the front unused.
-fn tail(lines: &[String]) -> ([&str; TAIL_ROWS], usize) {
-    let mut rows = [""; TAIL_ROWS];
-    let mut at = TAIL_ROWS;
+fn tail_n<const N: usize>(lines: &[String]) -> ([&str; N], usize) {
+    let mut rows = [""; N];
+    let mut at = N;
     for line in lines.iter().rev() {
         let row = line.trim();
         if row.is_empty() {
@@ -47,6 +47,10 @@ fn tail(lines: &[String]) -> ([&str; TAIL_ROWS], usize) {
         }
     }
     (rows, at)
+}
+
+fn tail(lines: &[String]) -> ([&str; TAIL_ROWS], usize) {
+    tail_n::<TAIL_ROWS>(lines)
 }
 
 /// `auto · Gemini 4 Carbon · medium`: the mode, the model and its effort, right-aligned on
@@ -204,7 +208,7 @@ pub(crate) fn command_approval(lines: &[String]) -> bool {
 /// `ctrl+k` shortcut). Never matches typed drafts inside the composer or prose in
 /// scrollback.
 pub(crate) fn subagent_approval_cue(lines: &[String]) -> Option<&str> {
-    let (rows, from) = tail(lines);
+    let (rows, from) = tail_n::<COMPOSER_TAIL_ROWS>(lines);
     let rows = &rows[from..];
     if rows.is_empty() {
         return None;

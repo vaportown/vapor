@@ -107,23 +107,32 @@ fn valid_key(key: &str) -> bool {
     !key.is_empty() && key.len() <= MAX_KEY && !key.chars().any(char::is_control)
 }
 
-/// Ensures a user- or agent-authored courteous message fits within the wrapper's
-/// inline typing budget without silent truncation.
-fn validate_courteous_inline_length(
-    formatted: &str,
-    mode: MessageDeliveryMode,
-) -> Result<(), (StatusCode, String)> {
+/// Ensures an inbox payload with delivery etiquette fits within the wrapper's
+/// inline typing budget without silent truncation, returning the sanitized line
+/// so `one_line` never truncates it afterwards.
+fn validate_exact_inline_line(raw: &str, mode: MessageDeliveryMode) -> Result<String, io::Error> {
+    let checked = vapor_core::typed_input::typed_line(raw, false)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.reason()))?;
     let limit = max_inbox_text_chars(mode);
-    if let Err(actual) = vapor_proto::selection_effects::inbox_line_exact(formatted, limit) {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            format!(
-                "message is {actual} characters after formatting, exceeding the {limit}-character inline limit for {}; shorten or split it",
-                mode.as_str()
-            ),
+    let sanitized =
+        vapor_proto::selection_effects::inbox_line_exact(&checked, limit).map_err(|actual| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "message is {actual} characters after formatting, exceeding the {limit}-character inline limit for {}; shorten or split it",
+                    mode.as_str()
+                ),
+            )
+        })?;
+    if sanitized.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "a session message needs a key and a line of text",
         ));
     }
-    Ok(())
+    vapor_core::typed_input::check(&sanitized)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.reason()))?;
+    Ok(sanitized)
 }
 
 impl DaemonState {
@@ -263,8 +272,7 @@ impl DaemonState {
         text: &str,
         meta: InboxMessageMeta,
     ) -> io::Result<Queued> {
-        let text = one_line(text)
-            .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.reason()))?;
+        let text = validate_exact_inline_line(text, meta.delivery_mode)?;
         if !valid_key(key) || text.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -322,7 +330,6 @@ impl DaemonState {
             Some(&corr),
             req.expects_reply,
         );
-        validate_courteous_inline_length(&formatted, req.delivery_mode)?;
         let meta = InboxMessageMeta {
             message_id: key.clone(),
             from_session: req.from_session.clone(),
@@ -388,7 +395,6 @@ impl DaemonState {
             Some(correlation_id),
             false,
         );
-        validate_courteous_inline_length(&formatted, req.delivery_mode)?;
         let meta = InboxMessageMeta {
             message_id: key.clone(),
             from_session: req.from_session,

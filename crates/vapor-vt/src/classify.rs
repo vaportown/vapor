@@ -1212,5 +1212,32 @@ mod tests {
             prompt_echo_while_working(ProviderKind::Codex, &codex_draft, btw),
             Some(PromptEcho::Complete)
         );
+
+        // Codex: usage-limit notice above a typed draft blocks prompt_echo_while_working.
+        let codex_limit_draft = shown(&[
+            "■ You've hit your usage limit. Try again in 2 hours.",
+            "",
+            &format!("› {btw}"),
+            "",
+            "  GPT-6.2-Astra high · ~/work",
+            "  ← for agents · ? for shortcuts",
+        ]);
+        assert_eq!(
+            prompt_echo_while_working(ProviderKind::Codex, &codex_limit_draft, btw),
+            None
+        );
+
+        // Antigravity: live subagent tray cue above a >20-row wrapped narrow draft blocks echo.
+        let mut narrow_cue_rows = vec![
+            "Subagent needs approval · ctrl+k approve".to_string(),
+            narrow_rule.to_string(),
+        ];
+        narrow_cue_rows.extend_from_slice(&narrow_rows[2..]);
+        let narrow_cue_screen =
+            feed_screen(narrow_cue_rows.len() + 2, 40, &narrow_cue_rows.join("\r\n"));
+        assert_eq!(
+            prompt_echo_while_working(ProviderKind::Antigravity, &narrow_cue_screen, &long_btw),
+            None
+        );
     }
 }

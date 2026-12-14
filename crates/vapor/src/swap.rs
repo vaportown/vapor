@@ -11781,6 +11781,35 @@ esac
                 outcome: vapor_proto::InboxSettle::SENT,
             }
         );
+
+        // MainTurn must never slip into a working composer even if seen.working lags false.
+        let mut main_inbox = Inbox::new(pace);
+        main_inbox.offer(InboxMessage::simple("msg/main-wait", "Wait for idle."));
+        let lagging_base = Observed {
+            now: start + pace.idle_settle,
+            now_ms: 20_000,
+            at_empty_prompt: false,
+            working: false,
+            last_typed_ms: None,
+            clear_to_submit: false,
+        };
+        let (lagging_seen, lagging_state, _) = compute_inbox_readiness(
+            lagging_base,
+            false,
+            true,
+            true,
+            true,
+            true,
+            false,
+            false,
+            true,
+        );
+        assert_eq!(lagging_state, SessionDeliveryState::ActivelyWorking);
+        assert!(lagging_seen.working);
+        assert_eq!(
+            main_inbox.tick(lagging_seen, &TermModes::default(), &mut |_| false),
+            InboxAction::Nothing
+        );
     }
 
     #[test]

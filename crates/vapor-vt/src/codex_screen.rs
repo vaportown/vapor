@@ -356,19 +356,26 @@ fn shows_draft_pane(lines: &[String]) -> bool {
         })
 }
 
-/// The editor holds a draft while a turn may be in progress, with no dialog open.
+/// The editor holds a draft while a turn may be in progress, with no dialog or limit notice open.
 fn shows_draft_pane_allowing_working(lines: &[String]) -> bool {
     folder_question(lines).is_none()
-        && editor(lines).is_some_and(|editor| !editor.empty && !dialog_above(lines, editor.row))
+        && editor(lines).is_some_and(|editor| {
+            !editor.empty
+                && !dialog_above(lines, editor.row)
+                && !limit_notice_above(lines, editor.row)
+        })
 }
 
-/// The editor is empty while a turn is in progress, with no dialog open.
+/// The editor is empty while a turn is in progress, with no dialog or limit notice open.
+/// Checks `editor` and `working_above` first so idle frames short-circuit without allocating.
 fn empty_working_pane(lines: &[String]) -> bool {
-    folder_question(lines).is_none()
+    editor(lines).is_some_and(|editor| {
+        editor.empty
+            && working_above(lines, editor.row)
+            && !dialog_above(lines, editor.row)
+            && !limit_notice_above(lines, editor.row)
+    }) && folder_question(lines).is_none()
         && !pane_has_dialog(lines)
-        && editor(lines).is_some_and(|editor| {
-            editor.empty && working_above(lines, editor.row) && !dialog_above(lines, editor.row)
-        })
 }
 
 /// A draft in either pane protects the session from rotation. Only Main's

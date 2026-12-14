@@ -2568,9 +2568,9 @@ impl VaporClient {
                 .ok_or("no current wrapper enrollment")?;
             let observation = match outcome {
                 vapor_proto::InboxSettle::SENT => WrapperObservation::Submitted,
-                crate::autopilot::INBOX_REFUSED | crate::autopilot::INBOX_EMPTY => {
-                    WrapperObservation::Untyped
-                }
+                crate::autopilot::INBOX_REFUSED
+                | crate::autopilot::INBOX_EMPTY
+                | crate::autopilot::INBOX_TOO_LONG => WrapperObservation::Untyped,
                 _ => WrapperObservation::Uncertain,
             };
             let body = serde_json::to_vec(&SettleSelection {
