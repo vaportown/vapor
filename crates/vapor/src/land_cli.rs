@@ -612,6 +612,35 @@ fn types_lines(marker: Option<String>) -> bool {
     marker.is_some_and(|value| !value.trim().is_empty())
 }
 
+fn parse_git_sha40(out: &str) -> Option<String> {
+    let sha = out.trim();
+    (sha.len() == 40 && sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+        .then(|| sha.to_owned())
+}
+
+/// Best-effort read of the pushed remote-tracking commit (`@{u}`) for the
+/// active branch in `cwd` (or the process working directory when `None`).
+async fn upstream_head_sha_in(cwd: Option<&std::path::Path>) -> Option<String> {
+    let mut command = tokio::process::Command::new("git");
+    command
+        .args(["rev-parse", "--verify", "@{u}"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    if let Some(dir) = cwd {
+        command.current_dir(dir);
+    }
+    let out = tokio::time::timeout(Duration::from_secs(2), command.output())
+        .await
+        .ok()?
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_git_sha40(&String::from_utf8_lossy(&out.stdout))
+}
+
 /// Registers or joins a landing with `--wait` and blocks until `vapord` reports
 /// a terminal or actionable outcome, returning `(exit_code, summary)`.
 async fn wait_until_done(client: &VaporClient, body: &Value) -> Result<(i32, String), String> {
@@ -651,6 +680,13 @@ async fn wait_until_done_with(
             exchange_with_token(client, "POST", &poll_path, Some(&poll_body), override_token)
                 .await?;
         if reply["done"] == true {
+            let ack_body = json!({
+                "waiter_id": waiter_id,
+                "ack_seq": reply["ack_seq"].as_u64().unwrap_or(0),
+            });
+            let _ =
+                exchange_with_token(client, "POST", &poll_path, Some(&ack_body), override_token)
+                    .await;
             let summary = terminal_safe(reply["summary"].as_str().unwrap_or(""));
             let code = reply["exit_code"]
                 .as_i64()
@@ -732,6 +768,7 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
                 identity_from_env()?
             };
             let failed = |reason: String| format!("{reason} {FALLBACK}");
+            let target_was_implicit_branch = target.is_none();
             let (repo, pr, explicit_url) = resolve(target, repo).await.map_err(failed)?;
             let url =
                 explicit_url.unwrap_or_else(|| format!("https://github.com/{repo}/pull/{pr}"));
@@ -755,6 +792,12 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
             }
             if types_lines(std::env::var(crate::swap::SESSION_LINES_ENV).ok()) {
                 body["types_lines"] = true.into();
+            }
+            if wait
+                && target_was_implicit_branch
+                && let Some(sha) = upstream_head_sha_in(None).await
+            {
+                body["expected_head_sha"] = sha.into();
             }
             let client = VaporClient::from_env().map_err(failed)?;
             if wait {
@@ -1387,7 +1430,17 @@ mod tests {
                 json!({
                     "done": true,
                     "exit_code": 0,
+                    "ack_seq": 7,
                     "summary": "Pull request vaportown/vapor#84 merged (bbbbbbb).\u{1b}[2J",
+                    "landing": { "id": "l-84" }
+                }),
+            ),
+            (
+                "/v1/landings/l-84/wait",
+                json!({
+                    "done": true,
+                    "exit_code": 0,
+                    "ack_seq": 7,
                     "landing": { "id": "l-84" }
                 }),
             ),
@@ -1409,13 +1462,15 @@ mod tests {
             "Pull request vaportown/vapor#84 merged (bbbbbbb).[2J"
         );
         let calls = server.await.unwrap();
-        assert_eq!(calls.len(), 3);
+        assert_eq!(calls.len(), 4);
         let poll_json: Value = serde_json::from_str(&calls[1].1).unwrap();
         assert_eq!(poll_json["waiter_id"], "w-1234");
         assert_eq!(
             poll_json["stale_sha"],
             "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
         );
+        let ack_json: Value = serde_json::from_str(&calls[3].1).unwrap();
+        assert_eq!(ack_json, json!({ "waiter_id": "w-1234", "ack_seq": 7 }));
 
         // 2. Check failure -> exit 1 with check details preserved across newlines.
         let (url_fail, server_fail) = serve_script(vec![
@@ -1450,5 +1505,60 @@ mod tests {
                 .contains("Check URL: https://github.com/vaportown/vapor/actions/runs/1/job/2")
         );
         server_fail.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn upstream_head_sha_reads_pushed_tracking_ref_and_ignores_unpushed_local_head() {
+        assert_eq!(parse_git_sha40(""), None);
+        assert_eq!(
+            parse_git_sha40("BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"),
+            None
+        );
+        assert_eq!(
+            parse_git_sha40("  0123456789abcdef0123456789abcdef01234567\n"),
+            Some("0123456789abcdef0123456789abcdef01234567".into())
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let remote = dir.path().join("remote.git");
+        let local = dir.path().join("local");
+        let git = |cwd: &std::path::Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(cwd)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?}: {:?}", out);
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+
+        git(dir.path(), &["init", "--bare", remote.to_str().unwrap()]);
+        git(
+            dir.path(),
+            &["clone", remote.to_str().unwrap(), local.to_str().unwrap()],
+        );
+        // No commits or upstream tracking branch yet -> None.
+        assert_eq!(upstream_head_sha_in(Some(&local)).await, None);
+
+        std::fs::write(local.join("a.txt"), "pushed\n").unwrap();
+        git(&local, &["add", "a.txt"]);
+        git(&local, &["commit", "-m", "pushed"]);
+        let pushed_sha = git(&local, &["rev-parse", "HEAD"]);
+        git(&local, &["push", "-u", "origin", "HEAD"]);
+
+        // Add an unpushed local commit: `@{u}` must still report `pushed_sha`, never the unpushed HEAD.
+        std::fs::write(local.join("a.txt"), "unpushed\n").unwrap();
+        git(&local, &["add", "a.txt"]);
+        git(&local, &["commit", "-m", "unpushed"]);
+        let local_sha = git(&local, &["rev-parse", "HEAD"]);
+        assert_ne!(pushed_sha, local_sha);
+        assert_eq!(
+            upstream_head_sha_in(Some(&local)).await.as_deref(),
+            Some(pushed_sha.as_str())
+        );
     }
 }

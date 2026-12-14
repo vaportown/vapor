@@ -48,8 +48,8 @@ use vapor_proto::{
 };
 use vapor_store::VaporStore;
 use vapor_store::landings::{
-    INBOX_STALE, INBOX_SUPERSEDED, InboxClaim, InboxPlan, InboxRow, LandingRow, LandingSave,
-    NewLanding,
+    INBOX_STALE, INBOX_SUPERSEDED, InboxClaim, InboxPlan, InboxRow, LandingJoin, LandingRow,
+    LandingSave, NewLanding,
 };
 
 use crate::DaemonState;
@@ -865,14 +865,34 @@ const WAIT_POLL_MAX_MS: u64 = 15_000;
 
 #[derive(Clone)]
 struct WaiterLease {
+    owner: crate::tokens::Writer,
+    bound_record: Option<String>,
+    want_merge: bool,
     expires_at: u64,
     stale_sha: Option<String>,
 }
 
+#[derive(Clone)]
+struct HeldNotification {
+    seq: u64,
+    bound_record: String,
+    kind: NotifyKind,
+    key: String,
+    text: String,
+}
+
+struct PendingNotify {
+    kind: NotifyKind,
+    key: String,
+    text: String,
+}
+
 #[derive(Default)]
 struct LandingWaiters {
+    committed_seq: u64,
+    committing: bool,
     leases: HashMap<String, WaiterLease>,
-    held_notifications: Vec<(String, String)>,
+    held_notifications: Vec<HeldNotification>,
     last_merge_refusal: Option<(String, String)>,
 }
 
@@ -903,6 +923,8 @@ pub struct LandingWaitPollRequest {
     pub stale_sha: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ack_seq: Option<u64>,
 }
 
 /// Response payload for `POST /v1/landings/{id}/wait`.
@@ -913,6 +935,8 @@ pub struct LandingWaitResponse {
     pub exit_code: i32,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub summary: String,
+    #[serde(default)]
+    pub ack_seq: u64,
     pub landing: LandingRecord,
 }
 
@@ -934,6 +958,9 @@ pub(crate) struct LandingNotes {
     required: StdMutex<HashMap<String, (String, Vec<String>)>>,
     /// When ended landings were last pruned, in seconds.
     swept: std::sync::atomic::AtomicU64,
+    /// Monotonic floor from observed `landing_tick` timestamps, keeping lease
+    /// expiry consistent across NTP adjustments and virtual-time tests.
+    clock_floor: std::sync::atomic::AtomicU64,
     /// The wrapper sessions known to type the messages held for them, as far as
     /// this process has looked. The store keeps the whole set.
     pub(crate) readers: StdMutex<HashSet<String>>,
@@ -954,6 +981,7 @@ struct Busy<'a> {
 impl Drop for Busy<'_> {
     fn drop(&mut self) {
         self.notes.busy().remove(&self.id);
+        self.notes.bump_changed();
     }
 }
 
@@ -987,13 +1015,14 @@ impl LandingNotes {
         self.required.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Drops what is kept about a landing that is over.
+    /// Drops what is kept about a landing that is over, keeping active waiter
+    /// leases and unacknowledged held notifications until acknowledged or expired.
     fn forget(&self, id: &str) {
         self.required().remove(id);
         let mut map = self.waiters();
         if let Some(entry) = map.get_mut(id) {
             entry.last_merge_refusal = None;
-            if entry.leases.is_empty() && entry.held_notifications.is_empty() {
+            if !entry.committing && entry.leases.is_empty() && entry.held_notifications.is_empty() {
                 map.remove(id);
             }
         }
@@ -1011,62 +1040,153 @@ impl LandingNotes {
         self.changed.0.subscribe()
     }
 
+    fn advance_clock(&self, now: u64) {
+        self.clock_floor
+            .fetch_max(now, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn now_secs(&self) -> u64 {
+        DaemonState::now_secs().max(self.clock_floor.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
     fn has_active_waiter(&self, id: &str, now: u64) -> bool {
         self.waiters()
             .get(id)
             .is_some_and(|entry| entry.leases.values().any(|lease| lease.expires_at > now))
     }
 
-    fn upsert_waiter(
+    fn has_active_bound_waiter(&self, id: &str, record_id: &str, now: u64) -> bool {
+        self.waiters().get(id).is_some_and(|entry| {
+            entry.leases.values().any(|lease| {
+                lease.expires_at > now && lease.bound_record.as_deref() == Some(record_id)
+            })
+        })
+    }
+
+    fn issue_waiter(&self, landing_id: &str, waiter_id: &str, lease: WaiterLease) {
+        let mut map = self.waiters();
+        let entry = map.entry(landing_id.to_owned()).or_default();
+        entry.leases.insert(waiter_id.to_owned(), lease);
+    }
+
+    fn renew_waiter(
         &self,
         landing_id: &str,
         waiter_id: &str,
+        writer: &crate::tokens::Writer,
+        now: u64,
         expires_at: u64,
-        stale_sha: Option<String>,
-    ) -> Option<String> {
+        req_stale_sha: Option<String>,
+    ) -> Result<(Option<String>, bool), LandError> {
         let mut map = self.waiters();
-        let entry = map.entry(landing_id.to_owned()).or_default();
-        let effective_stale = entry
+        let entry = map.get_mut(landing_id).ok_or(LandError::UnknownWaiter)?;
+        let lease = entry
             .leases
-            .get(waiter_id)
-            .and_then(|existing| existing.stale_sha.clone())
-            .or(stale_sha);
-        entry.leases.insert(
-            waiter_id.to_owned(),
-            WaiterLease {
-                expires_at,
-                stale_sha: effective_stale.clone(),
-            },
-        );
-        effective_stale
+            .get_mut(waiter_id)
+            .ok_or(LandError::UnknownWaiter)?;
+        if lease.expires_at <= now {
+            return Err(LandError::UnknownWaiter);
+        }
+        if lease.owner != *writer {
+            return Err(LandError::Forbidden(
+                "this waiter belongs to another session or token".into(),
+            ));
+        }
+        lease.expires_at = expires_at;
+        let effective_stale = lease.stale_sha.clone().or(req_stale_sha);
+        lease.stale_sha = effective_stale.clone();
+        Ok((effective_stale, lease.want_merge))
     }
 
-    fn consume_waiter(&self, landing_id: &str, waiter_id: &str) {
+    fn ack_waiter(
+        &self,
+        landing_id: &str,
+        waiter_id: &str,
+        writer: &crate::tokens::Writer,
+        ack_seq: u64,
+        now: u64,
+    ) -> Result<(), LandError> {
+        let mut map = self.waiters();
+        let entry = map.get_mut(landing_id).ok_or(LandError::UnknownWaiter)?;
+        let Some(existing) = entry.leases.get(waiter_id) else {
+            return Err(LandError::UnknownWaiter);
+        };
+        if existing.expires_at <= now {
+            return Err(LandError::UnknownWaiter);
+        }
+        if existing.owner != *writer {
+            return Err(LandError::Forbidden(
+                "this waiter belongs to another session or token".into(),
+            ));
+        }
+        if let Some(lease) = entry.leases.remove(waiter_id)
+            && let Some(rec) = lease.bound_record
+        {
+            entry.held_notifications.retain(|n| {
+                !(n.bound_record == rec
+                    && n.seq <= ack_seq
+                    && (lease.want_merge || n.kind != NotifyKind::MergeFailed))
+            });
+        }
+        if !entry.committing
+            && entry.leases.is_empty()
+            && entry.held_notifications.is_empty()
+            && entry.last_merge_refusal.is_none()
+        {
+            map.remove(landing_id);
+        }
+        Ok(())
+    }
+
+    fn read_seq(&self, landing_id: &str) -> (u64, bool) {
+        self.waiters()
+            .get(landing_id)
+            .map_or((0, false), |entry| (entry.committed_seq, entry.committing))
+    }
+
+    fn begin_commit(&self, landing_id: &str) -> u64 {
+        let mut map = self.waiters();
+        let entry = map.entry(landing_id.to_owned()).or_default();
+        entry.committing = true;
+        entry.committed_seq.saturating_add(1)
+    }
+
+    fn abort_commit(&self, landing_id: &str) {
         let mut map = self.waiters();
         if let Some(entry) = map.get_mut(landing_id) {
-            entry.leases.remove(waiter_id);
-            entry.held_notifications.clear();
-            if entry.leases.is_empty() {
+            entry.committing = false;
+            if entry.leases.is_empty()
+                && entry.held_notifications.is_empty()
+                && entry.last_merge_refusal.is_none()
+                && entry.committed_seq == 0
+            {
                 map.remove(landing_id);
             }
         }
     }
 
-    fn hold_for_active_waiter(&self, landing_id: &str, now: u64, key: &str, text: &str) -> bool {
+    fn finish_commit(&self, landing_id: &str, next_seq: u64, staged: Vec<(String, PendingNotify)>) {
         let mut map = self.waiters();
-        let Some(entry) = map.get_mut(landing_id) else {
-            return false;
-        };
-        entry.leases.retain(|_, lease| lease.expires_at > now);
-        if entry.leases.is_empty() {
-            return false;
+        let entry = map.entry(landing_id.to_owned()).or_default();
+        entry.committed_seq = next_seq;
+        entry.committing = false;
+        for (bound_record, item) in staged {
+            if !entry.held_notifications.iter().any(|h| h.key == item.key) {
+                entry.held_notifications.push(HeldNotification {
+                    seq: next_seq,
+                    bound_record,
+                    kind: item.kind,
+                    key: item.key,
+                    text: item.text,
+                });
+            }
         }
-        if !entry.held_notifications.iter().any(|(k, _)| k == key) {
-            entry
-                .held_notifications
-                .push((key.to_owned(), text.to_owned()));
+        if entry.leases.is_empty()
+            && entry.held_notifications.is_empty()
+            && entry.last_merge_refusal.is_none()
+        {
+            map.remove(landing_id);
         }
-        true
     }
 
     fn note_merge_refusal(&self, landing_id: &str, sha: &str, reason: String) {
@@ -1074,6 +1194,16 @@ impl LandingNotes {
             .entry(landing_id.to_owned())
             .or_default()
             .last_merge_refusal = Some((sha.to_owned(), reason));
+    }
+
+    fn clear_merge_refusal(&self, landing_id: &str) {
+        let mut map = self.waiters();
+        if let Some(entry) = map.get_mut(landing_id) {
+            entry.last_merge_refusal = None;
+            if !entry.committing && entry.leases.is_empty() && entry.held_notifications.is_empty() {
+                map.remove(landing_id);
+            }
+        }
     }
 
     fn merge_refusal(&self, landing_id: &str, sha: &str) -> Option<String> {
@@ -1089,17 +1219,26 @@ impl LandingNotes {
         let mut expired = Vec::new();
         map.retain(|landing_id, entry| {
             entry.leases.retain(|_, lease| lease.expires_at > now);
-            if entry.leases.is_empty() {
-                if !entry.held_notifications.is_empty() {
-                    expired.push((
-                        landing_id.clone(),
-                        std::mem::take(&mut entry.held_notifications),
-                    ));
+            let mut ready = Vec::new();
+            entry.held_notifications.retain(|n| {
+                let still_held = entry
+                    .leases
+                    .values()
+                    .any(|lease| lease.bound_record.as_deref() == Some(n.bound_record.as_str()));
+                if still_held {
+                    true
+                } else {
+                    ready.push((n.key.clone(), n.text.clone()));
+                    false
                 }
-                entry.last_merge_refusal.is_some()
-            } else {
-                true
+            });
+            if !ready.is_empty() {
+                expired.push((landing_id.clone(), ready));
             }
+            entry.committing
+                || !entry.leases.is_empty()
+                || !entry.held_notifications.is_empty()
+                || entry.last_merge_refusal.is_some()
         });
         expired
     }
@@ -1107,8 +1246,19 @@ impl LandingNotes {
     fn next_held_waiter_expiry(&self) -> Option<u64> {
         self.waiters()
             .values()
-            .filter(|entry| !entry.held_notifications.is_empty())
-            .filter_map(|entry| entry.leases.values().map(|lease| lease.expires_at).max())
+            .flat_map(|entry| {
+                entry.held_notifications.iter().map(|n| {
+                    entry
+                        .leases
+                        .values()
+                        .filter(|lease| {
+                            lease.bound_record.as_deref() == Some(n.bound_record.as_str())
+                        })
+                        .map(|lease| lease.expires_at)
+                        .max()
+                        .unwrap_or(0)
+                })
+            })
             .min()
     }
 }
@@ -1118,10 +1268,14 @@ impl LandingNotes {
 pub enum LandError {
     /// The repository, the number, or the address is not one a landing takes. 400.
     Invalid(String),
+    /// The caller's token is not permitted to perform this landing operation. 403.
+    Forbidden(String),
     /// The daemon knows no session record for the session that asked. 404.
     UnknownSession,
     /// No landing has this id. 404.
     UnknownLanding,
+    /// No active waiter lease has this id. 404.
+    UnknownWaiter,
     /// The pull request's landing is being cancelled, so nothing joins it. 409.
     Cancelling,
     /// The forge could not be read. 502.
@@ -1134,7 +1288,10 @@ impl LandError {
     fn status(&self) -> StatusCode {
         match self {
             Self::Invalid(_) => StatusCode::BAD_REQUEST,
-            Self::UnknownSession | Self::UnknownLanding => StatusCode::NOT_FOUND,
+            Self::Forbidden(_) => StatusCode::FORBIDDEN,
+            Self::UnknownSession | Self::UnknownLanding | Self::UnknownWaiter => {
+                StatusCode::NOT_FOUND
+            }
             Self::Cancelling => StatusCode::CONFLICT,
             Self::Forge(_) => StatusCode::BAD_GATEWAY,
             Self::Store(_) => StatusCode::INTERNAL_SERVER_ERROR,
@@ -1145,11 +1302,14 @@ impl LandError {
 impl std::fmt::Display for LandError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Invalid(reason) | Self::Store(reason) => f.write_str(reason),
+            Self::Invalid(reason) | Self::Forbidden(reason) | Self::Store(reason) => {
+                f.write_str(reason)
+            }
             Self::UnknownSession => {
                 f.write_str("vapord has no session record for the session that asked")
             }
             Self::UnknownLanding => f.write_str("no landing has this id"),
+            Self::UnknownWaiter => f.write_str("no active waiter has this id"),
             Self::Cancelling => f.write_str(
                 "the landing of this pull request is being cancelled; run `vapor land` again once `vapor land --list` shows it ended",
             ),
@@ -1894,7 +2054,7 @@ impl DaemonState {
         let mut record = record(row);
         let active_waiter = self
             .landing_notes()
-            .has_active_waiter(&row.id, Self::now_secs());
+            .has_active_waiter(&row.id, self.landing_notes().now_secs());
         record.cannot_message =
             row.next_poll.is_some() && !active_waiter && self.landing_reader(row) == Some(false);
         for (id, outcome) in db.landing_failed_lines(&row.id).map_err(store_error)? {
@@ -2008,7 +2168,7 @@ impl DaemonState {
                 )));
             }
         }
-        let now = Self::now_secs();
+        let now = self.landing_notes().now_secs();
         let mut state = LandingState::new(&repo, req.pr, &url, req.merge, now);
         state.merge_method = req.merge_method;
         let state_json = serde_json::to_string(&state).map_err(store_error)?;
@@ -2022,6 +2182,7 @@ impl DaemonState {
             merge: req.merge,
             merge_method: req.merge_method.as_str(),
             upgrade_merge: req.upgrade_merge,
+            preserve_merge: false,
             phase: state.phase.as_str(),
             state_json: &state_json,
             session: Some((&session, wrapper.as_deref())),
@@ -2123,10 +2284,56 @@ impl DaemonState {
     /// Registers or joins a landing for a synchronous `vapor land --wait` caller,
     /// binding the session record when one exists in `vapord` and permitting
     /// callers outside a session or without a `types_lines` wrapper.
-    pub async fn register_waiting_landing(
+    pub(crate) async fn register_waiting_landing(
         &self,
+        writer: &crate::tokens::Writer,
         req: LandRequest,
     ) -> Result<LandingWaitStartResponse, LandError> {
+        let (bound, forbid_foreign_session) = match writer {
+            crate::tokens::Writer::Wrapper { .. } => {
+                return Err(LandError::Forbidden(
+                    "a wrapper token cannot wait on a landing".into(),
+                ));
+            }
+            crate::tokens::Writer::Session {
+                session: writer_session,
+            } => {
+                if let Some(ref s) = req.session_id
+                    && s.0 != *writer_session
+                {
+                    return Err(LandError::Forbidden(
+                        "the session token does not match session_id".into(),
+                    ));
+                }
+                let verified_task = match req.task_id.as_deref() {
+                    Some(tid) => {
+                        let task = self.get_task(tid).ok_or_else(|| {
+                            LandError::Forbidden(
+                                "the session token does not own the requested session record"
+                                    .into(),
+                            )
+                        })?;
+                        if task.session_id.as_ref().map(|s| s.0.as_str())
+                            != Some(writer_session.as_str())
+                        {
+                            return Err(LandError::Forbidden(
+                                "the session token does not own the requested session record"
+                                    .into(),
+                            ));
+                        }
+                        Some(task)
+                    }
+                    None => self.list_tasks().into_iter().find(|task| {
+                        task.session_id
+                            .as_ref()
+                            .is_some_and(|s| s.0 == *writer_session)
+                    }),
+                };
+                let bound = verified_task.map(|task| (task.id, Some(writer_session.clone())));
+                (bound, true)
+            }
+            crate::tokens::Writer::Person => (self.landing_session(&req), false),
+        };
         if req.pr == 0 || req.pr > MAX_PR {
             return Err(LandError::Invalid(
                 "pr must be a pull request number".into(),
@@ -2157,7 +2364,25 @@ impl DaemonState {
             }
             (parsed.repo, parsed.url)
         };
-        let bound = self.landing_session(&req);
+        let db = self.landing_store()?;
+        let host = self.host_id().0.clone();
+        let pre_row = db
+            .landing_for_pr(&host, &repo, req.pr)
+            .map_err(store_error)?
+            .filter(|r| r.next_poll.is_some());
+        if forbid_foreign_session
+            && let Some(ref active) = pre_row
+            && !active.sessions.is_empty()
+        {
+            let owns_active = bound.as_ref().is_some_and(|(record_id, _)| {
+                active.sessions.iter().any(|s| s.session == *record_id)
+            });
+            if !owns_active {
+                return Err(LandError::Forbidden(
+                    "another session owns the active landing for this pull request".into(),
+                ));
+            }
+        }
         if let Some((_, Some(ref wrapper))) = bound
             && req.types_lines
         {
@@ -2175,7 +2400,7 @@ impl DaemonState {
                     )));
                 }
             };
-        let now = Self::now_secs();
+        let now = self.landing_notes().now_secs();
         let mut state = LandingState::new(&repo, req.pr, &url, req.merge, now);
         state.merge_method = req.merge_method;
         let state_json = serde_json::to_string(&state).map_err(store_error)?;
@@ -2186,54 +2411,117 @@ impl DaemonState {
         let (merge_enabled, allow_upgrade) = (req.merge, req.upgrade_merge);
         let new = NewLanding {
             id: &id,
-            host: &self.host_id().0,
+            host: &host,
             repo: &repo,
             pr: req.pr,
             url: &url,
             merge: merge_enabled,
             merge_method: req.merge_method.as_str(),
             upgrade_merge: allow_upgrade,
+            preserve_merge: !merge_enabled,
             phase: state.phase.as_str(),
             state_json: &state_json,
             session: session_pair,
         };
-        let db = self.landing_store()?;
-        let (mut row, created) = match db.landing_join(&new, now).map_err(store_error)? {
-            Some(joined) => joined,
-            None => return Err(LandError::Cancelling),
+        let (mut row, created) = match db
+            .landing_join_checked(&new, forbid_foreign_session, now)
+            .map_err(store_error)?
+        {
+            LandingJoin::Joined(joined, created) => (*joined, created),
+            LandingJoin::Cancelling => return Err(LandError::Cancelling),
+            LandingJoin::ForeignSession => {
+                return Err(LandError::Forbidden(
+                    "another session owns the active landing for this pull request".into(),
+                ));
+            }
         };
-        let mut stale_sha = if !created {
-            row.head_sha
-                .as_ref()
-                .filter(|old| old.as_str() != initial_view.head_sha)
-                .cloned()
+        let explicit_expected = req.expected_head_sha.as_deref().filter(|s| valid_sha(s));
+        let target_sha = explicit_expected.unwrap_or(initial_view.head_sha.as_str());
+        let pre_head = pre_row.as_ref().and_then(|r| r.head_sha.as_deref());
+        let parsed_current = serde_json::from_str::<LandingState>(&row.state_json).ok();
+        let stale_sha = if created {
+            explicit_expected
+                .filter(|exp| initial_view.head_sha != *exp)
+                .map(|_| initial_view.head_sha.clone())
         } else {
-            None
+            match row.head_sha.as_deref() {
+                Some(old) if old == target_sha => None,
+                None => explicit_expected
+                    .filter(|exp| initial_view.head_sha != *exp)
+                    .map(|_| initial_view.head_sha.clone()),
+                Some(old) => {
+                    let already_seen = parsed_current
+                        .as_ref()
+                        .is_some_and(|c| c.seen_sha(target_sha));
+                    if explicit_expected.is_some() {
+                        if row.head_sha.as_deref() != pre_head && already_seen {
+                            None
+                        } else {
+                            Some(old.to_owned())
+                        }
+                    } else if row.head_sha.as_deref() == pre_head && !already_seen {
+                        Some(old.to_owned())
+                    } else {
+                        None
+                    }
+                }
+            }
         };
-        if let Ok(mut current) = serde_json::from_str::<LandingState>(&row.state_json) {
+        let notes = self.landing_notes();
+        if let Some(mut current) = parsed_current {
             current.merge = row.merge;
             current.merge_method = MergeMethod::parse(&row.merge_method).unwrap_or_default();
             if !created
+                && req.merge
                 && row.merge
                 && base_detail(&current.detail) == "the merge could not be queued"
             {
-                let mut fresh = LandingState::new(&repo, req.pr, &url, row.merge, now);
-                fresh.merge_method = current.merge_method;
-                let reset_json = serde_json::to_string(&fresh).map_err(store_error)?;
-                let save = LandingSave {
-                    id: &row.id,
-                    phase: fresh.phase.as_str(),
-                    head_sha: None,
-                    merge_sha: row.merge_sha.as_deref(),
-                    state_json: &reset_json,
-                    next_poll: Some(now),
+                let mut rx = notes.subscribe_changed();
+                let _ = *rx.borrow_and_update();
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(REGISTER_SECS);
+                let held = loop {
+                    if let Some(guard) = notes.hold(&row.id) {
+                        break Some(guard);
+                    }
+                    if tokio::time::timeout_at(deadline, rx.changed())
+                        .await
+                        .is_err()
+                    {
+                        break notes.hold(&row.id);
+                    }
                 };
-                db.landing_save(&save, now).map_err(store_error)?;
-                if let Some(reloaded) = db.landing(&row.id).map_err(store_error)? {
-                    row = reloaded;
+                if let Some(_held) = held
+                    && let Some(fresh_row) = db.landing(&row.id).map_err(store_error)?
+                    && fresh_row.next_poll.is_some()
+                    && fresh_row.cancel_requested.is_none()
+                    && let Ok(mut fresh_state) =
+                        serde_json::from_str::<LandingState>(&fresh_row.state_json)
+                {
+                    fresh_state.merge = fresh_row.merge;
+                    fresh_state.merge_method =
+                        MergeMethod::parse(&fresh_row.merge_method).unwrap_or_default();
+                    if fresh_row.merge
+                        && base_detail(&fresh_state.detail) == "the merge could not be queued"
+                    {
+                        fresh_state.retry_merge();
+                        notes.clear_merge_refusal(&fresh_row.id);
+                        let reset_json =
+                            serde_json::to_string(&fresh_state).map_err(store_error)?;
+                        let save = LandingSave {
+                            id: &fresh_row.id,
+                            phase: fresh_state.phase.as_str(),
+                            head_sha: fresh_row.head_sha.as_deref(),
+                            merge_sha: fresh_row.merge_sha.as_deref(),
+                            state_json: &reset_json,
+                            next_poll: Some(now),
+                        };
+                        db.landing_save(&save, now).map_err(store_error)?;
+                        if let Some(reloaded) = db.landing(&fresh_row.id).map_err(store_error)? {
+                            row = reloaded;
+                        }
+                        current = fresh_state;
+                    }
                 }
-                stale_sha = None;
-                current = fresh;
             }
             self.publish_landing(&row, &current).await;
         }
@@ -2241,9 +2529,19 @@ impl DaemonState {
             "w-{}",
             &crate::local_auth::generate().map_err(store_error)?[..16]
         );
-        let notes = self.landing_notes();
-        let expires_at = now.saturating_add(WAITER_LEASE_SECS);
-        let stale_sha = notes.upsert_waiter(&row.id, &waiter_id, expires_at, stale_sha);
+        let expires_at = notes.now_secs().saturating_add(WAITER_LEASE_SECS);
+        let bound_record = bound.map(|(record_id, _)| record_id);
+        notes.issue_waiter(
+            &row.id,
+            &waiter_id,
+            WaiterLease {
+                owner: writer.clone(),
+                bound_record,
+                want_merge: req.merge,
+                expires_at,
+                stale_sha: stale_sha.clone(),
+            },
+        );
         notes.wake.notify_one();
         notes.bump_changed();
         let landing = self.landing_record(&db, &row)?;
@@ -2251,7 +2549,7 @@ impl DaemonState {
             landing,
             created,
             waiter_id,
-            watched_sha: initial_view.head_sha,
+            watched_sha: target_sha.to_owned(),
             stale_sha,
         })
     }
@@ -2274,6 +2572,7 @@ impl DaemonState {
         db: &VaporStore,
         id: &str,
         stale_sha: Option<&str>,
+        want_merge: bool,
     ) -> Result<(Option<(i32, String)>, LandingRecord), LandError> {
         let row = db
             .landing(id)
@@ -2337,7 +2636,7 @@ impl DaemonState {
             return Ok((None, record));
         }
 
-        let rerun = if row.merge {
+        let rerun = if want_merge {
             "vapor land --wait"
         } else {
             "vapor land --no-merge --wait"
@@ -2388,26 +2687,52 @@ impl DaemonState {
             return Ok((Some((1, summary)), record));
         }
 
+        if state.phase == LandingPhase::Checking && core_detail == "has merge conflicts" {
+            return Ok((
+                Some((
+                    1,
+                    format!(
+                        "Pull request {repo}#{pr} at commit {sha} has merge conflicts with its base branch and CI may not run. Rebase, push to the same branch, and run `{rerun}` again."
+                    ),
+                )),
+                record,
+            ));
+        }
+
+        if !want_merge {
+            let checks_ready = state.required_ready
+                || (state.phase == LandingPhase::Checking
+                    && matches!(
+                        core_detail,
+                        "checks passed"
+                            | "draft"
+                            | "held by the hold label"
+                            | "the merge could not be queued"
+                    ));
+            if checks_ready {
+                return Ok((
+                    Some((0, format!("Required checks passed on {repo}#{pr} ({sha})."))),
+                    record,
+                ));
+            }
+            return Ok((None, record));
+        }
+
         if state.phase == LandingPhase::Checking {
             match core_detail {
                 "checks passed" if !row.merge => {
                     return Ok((
-                        Some((0, format!("Required checks passed on {repo}#{pr} ({sha})."))),
-                        record,
-                    ));
-                }
-                "has merge conflicts" => {
-                    return Ok((
                         Some((
                             1,
                             format!(
-                                "Pull request {repo}#{pr} at commit {sha} has merge conflicts with its base branch and CI may not run. Rebase, push to the same branch, and run `{rerun}` again."
+                                "Required checks passed on {repo}#{pr} ({sha}), and this landing is watch only so Vapor queued no merge. Run `vapor land --merge {} --wait` to merge it.",
+                                row.url
                             ),
                         )),
                         record,
                     ));
                 }
-                "draft" if row.merge => {
+                "draft" => {
                     return Ok((
                         Some((
                             1,
@@ -2418,7 +2743,7 @@ impl DaemonState {
                         record,
                     ));
                 }
-                "held by the hold label" if row.merge => {
+                "held by the hold label" => {
                     return Ok((
                         Some((
                             1,
@@ -2429,7 +2754,7 @@ impl DaemonState {
                         record,
                     ));
                 }
-                "the merge could not be queued" if row.merge => {
+                "the merge could not be queued" => {
                     let summary = match self.landing_notes().merge_refusal(&row.id, &state.head_sha)
                     {
                         Some(refusal) => format!(
@@ -2448,30 +2773,84 @@ impl DaemonState {
         Ok((None, record))
     }
 
-    /// Renews a `--wait` lease on landing `id` and long-polls until the landing
-    /// reaches an exit condition or `req.timeout_ms` elapses.
-    pub async fn wait_landing(
+    async fn evaluate_wait_linearizable(
         &self,
+        db: &VaporStore,
+        id: &str,
+        stale_sha: Option<&str>,
+        want_merge: bool,
+    ) -> Result<(Option<(i32, String)>, u64, LandingRecord), LandError> {
+        let notes = self.landing_notes();
+        for _ in 0..8 {
+            let (seq1, committing1) = notes.read_seq(id);
+            if committing1 {
+                tokio::task::yield_now().await;
+                continue;
+            }
+            let (outcome, record) = self.evaluate_wait(db, id, stale_sha, want_merge)?;
+            let (seq2, committing2) = notes.read_seq(id);
+            if !committing2 && seq1 == seq2 {
+                return Ok((outcome, seq1, record));
+            }
+            tokio::task::yield_now().await;
+        }
+        let (seq, _) = notes.read_seq(id);
+        let (outcome, record) = self.evaluate_wait(db, id, stale_sha, want_merge)?;
+        Ok((outcome, seq, record))
+    }
+
+    /// Renews or acknowledges a `--wait` lease on landing `id` and long-polls
+    /// until the landing reaches an exit condition or `req.timeout_ms` elapses.
+    pub(crate) async fn wait_landing(
+        &self,
+        writer: &crate::tokens::Writer,
         id: &str,
         req: LandingWaitPollRequest,
     ) -> Result<LandingWaitResponse, LandError> {
+        if matches!(writer, crate::tokens::Writer::Wrapper { .. }) {
+            return Err(LandError::Forbidden(
+                "a wrapper token cannot wait on a landing".into(),
+            ));
+        }
         if !valid_id(&req.waiter_id) {
             return Err(LandError::Invalid("waiter_id must be valid".into()));
         }
         let db = self.landing_store()?;
+        let row = db
+            .landing(id)
+            .map_err(store_error)?
+            .filter(|row| row.host == self.host_id().0)
+            .ok_or(LandError::UnknownLanding)?;
         let notes = self.landing_notes();
+        let now = notes.now_secs();
+
+        if let Some(seq) = req.ack_seq {
+            notes.ack_waiter(id, &req.waiter_id, writer, seq, now)?;
+            self.flush_expired_waiters(&db, now);
+            return Ok(LandingWaitResponse {
+                done: true,
+                exit_code: 0,
+                summary: String::new(),
+                ack_seq: seq,
+                landing: self.landing_record(&db, &row)?,
+            });
+        }
+
         let mut rx = notes.subscribe_changed();
         let _ = *rx.borrow_and_update();
-        let expires_at = Self::now_secs().saturating_add(WAITER_LEASE_SECS);
-        let stale_sha = notes.upsert_waiter(id, &req.waiter_id, expires_at, req.stale_sha);
+        let expires_at = now.saturating_add(WAITER_LEASE_SECS);
+        let (mut stale_sha, want_merge) =
+            notes.renew_waiter(id, &req.waiter_id, writer, now, expires_at, req.stale_sha)?;
 
-        let (outcome, record) = self.evaluate_wait(&db, id, stale_sha.as_deref())?;
+        let (outcome, observed_seq, record) = self
+            .evaluate_wait_linearizable(&db, id, stale_sha.as_deref(), want_merge)
+            .await?;
         if let Some((exit_code, summary)) = outcome {
-            notes.consume_waiter(id, &req.waiter_id);
             return Ok(LandingWaitResponse {
                 done: true,
                 exit_code,
                 summary,
+                ack_seq: observed_seq,
                 landing: record,
             });
         }
@@ -2485,12 +2864,14 @@ impl DaemonState {
                 done: false,
                 exit_code: 0,
                 summary: String::new(),
+                ack_seq: observed_seq,
                 landing: record,
             });
         }
 
         let deadline = tokio::time::Instant::now() + Duration::from_millis(hold_ms);
         let mut latest = record;
+        let mut latest_seq = observed_seq;
         while tokio::time::Instant::now() < deadline {
             if tokio::time::timeout_at(deadline, rx.changed())
                 .await
@@ -2498,16 +2879,28 @@ impl DaemonState {
             {
                 break;
             }
-            let expires_at = Self::now_secs().saturating_add(WAITER_LEASE_SECS);
-            let stale_sha = notes.upsert_waiter(id, &req.waiter_id, expires_at, stale_sha.clone());
-            let (outcome, record) = self.evaluate_wait(&db, id, stale_sha.as_deref())?;
+            let now = notes.now_secs();
+            let expires_at = now.saturating_add(WAITER_LEASE_SECS);
+            let (renewed_stale, want_merge) = notes.renew_waiter(
+                id,
+                &req.waiter_id,
+                writer,
+                now,
+                expires_at,
+                stale_sha.clone(),
+            )?;
+            stale_sha = renewed_stale;
+            let (outcome, observed_seq, record) = self
+                .evaluate_wait_linearizable(&db, id, stale_sha.as_deref(), want_merge)
+                .await?;
             latest = record;
+            latest_seq = observed_seq;
             if let Some((exit_code, summary)) = outcome {
-                notes.consume_waiter(id, &req.waiter_id);
                 return Ok(LandingWaitResponse {
                     done: true,
                     exit_code,
                     summary,
+                    ack_seq: observed_seq,
                     landing: latest,
                 });
             }
@@ -2516,6 +2909,7 @@ impl DaemonState {
             done: false,
             exit_code: 0,
             summary: String::new(),
+            ack_seq: latest_seq,
             landing: latest,
         })
     }
@@ -2577,9 +2971,12 @@ impl DaemonState {
         let state_json = serde_json::to_string(state).map_err(|e| e.to_string())?;
         let head = Some(state.head_sha.as_str()).filter(|sha| !sha.is_empty());
         let mut wait = next_poll_secs(state, at);
-        // Only a new commit leaves `failed`, and with no session left to push one
-        // the landing is read seldom until it times out.
-        if state.phase == LandingPhase::Failed && !self.landing_has_live_session(row) {
+        // Only a new commit leaves `failed`, and with no session or active waiter left
+        // to push one the landing is read seldom until it times out.
+        if state.phase == LandingPhase::Failed
+            && !self.landing_has_live_session(row)
+            && !self.landing_notes().has_active_waiter(&row.id, at)
+        {
             wait = wait.map(|secs| secs.max(UNATTENDED_SECS));
         }
         let save = LandingSave {
@@ -2592,6 +2989,20 @@ impl DaemonState {
         };
         db.landing_save(&save, at)?;
         Ok(wait.is_none())
+    }
+
+    /// The registered session record [`Self::message_landing`] would deliver to,
+    /// or `None` when no registered session on `row` is running.
+    fn landing_message_target<'a>(&self, row: &'a LandingRow) -> Option<&'a str> {
+        let (readers, others): (Vec<_>, Vec<_>) = row
+            .sessions
+            .iter()
+            .rev()
+            .partition(|session| self.session_reads(&session.session) == Some(true));
+        readers.into_iter().chain(others).find_map(|session| {
+            self.resolve_live_session(&session.session)
+                .map(|_| session.session.as_str())
+        })
     }
 
     /// Queues `text` for the newest registered session that runs and is known
@@ -2679,11 +3090,11 @@ impl DaemonState {
         state: &mut LandingState,
         effects: Vec<Effect>,
         now: u64,
-    ) -> Result<Option<String>, String> {
+    ) -> Result<(Option<String>, Vec<PendingNotify>), String> {
         let mut effects = VecDeque::from(effects);
         let mut merge_sha = None;
         let mut log = None;
-        let mut undelivered = false;
+        let mut pending = Vec::new();
         while let Some(effect) = effects.pop_front() {
             match effect {
                 Effect::QueueMerge { sha } => {
@@ -2732,12 +3143,7 @@ impl DaemonState {
                 Effect::Notify { key, kind } => {
                     let text = message(kind, state, log.as_deref());
                     let key = message_key(&row.id, &key);
-                    if !self
-                        .landing_notes()
-                        .hold_for_active_waiter(&row.id, now, &key, &text)
-                    {
-                        undelivered |= !self.message_landing(row, &key, &text)?;
-                    }
+                    pending.push(PendingNotify { kind, key, text });
                 }
                 Effect::RecallMerge => {
                     let outcome = recall(forge, &row.url, &row.repo, row.pr).await;
@@ -2746,13 +3152,7 @@ impl DaemonState {
                 Effect::Stop => {}
             }
         }
-        if undelivered && !state.detail.contains(UNDELIVERED) {
-            state.detail = match state.detail.as_str() {
-                "" => UNDELIVERED.to_owned(),
-                detail => format!("{detail}; {UNDELIVERED}"),
-            };
-        }
-        Ok(merge_sha)
+        Ok((merge_sha, pending))
     }
 
     /// Reads the forge for one due landing, steps it, carries out the effects,
@@ -2821,11 +3221,56 @@ impl DaemonState {
         state.merge_method = MergeMethod::parse(&row.merge_method).unwrap_or_default();
         state.merge_queued = row.merge_sha.is_some();
         let effects = step(&mut state, seen, at);
-        let queued = self.carry_out(forge, &row, &mut state, effects, at).await?;
+        let (queued, pending_notifies) =
+            self.carry_out(forge, &row, &mut state, effects, at).await?;
+        if !pending_notifies.is_empty()
+            && self.landing_message_target(&row).is_none()
+            && !notes.has_active_waiter(id, at)
+            && !state.detail.contains(UNDELIVERED)
+        {
+            state.detail = match state.detail.as_str() {
+                "" => UNDELIVERED.to_owned(),
+                detail => format!("{detail}; {UNDELIVERED}"),
+            };
+        }
         self.publish_landing(&row, &state).await;
         let merge_sha = queued.as_deref().or(row.merge_sha.as_deref());
         let at = now.saturating_add(started.elapsed().as_secs());
-        if self.save_landing(db, &row, &state, merge_sha, at)? {
+        let target = self.landing_message_target(&row).map(str::to_owned);
+        let hold_for = target
+            .as_deref()
+            .filter(|rec| notes.has_active_bound_waiter(id, rec, at));
+        let mut to_stage = Vec::new();
+        let mut undelivered = false;
+        if let Some(rec) = hold_for {
+            let rec = rec.to_owned();
+            for item in pending_notifies {
+                to_stage.push((rec.clone(), item));
+            }
+        } else {
+            for item in pending_notifies {
+                let sent = self.message_landing(&row, &item.key, &item.text)?;
+                if !sent && !notes.has_active_waiter(id, at) {
+                    undelivered = true;
+                }
+            }
+        }
+        if undelivered && !state.detail.contains(UNDELIVERED) {
+            state.detail = match state.detail.as_str() {
+                "" => UNDELIVERED.to_owned(),
+                detail => format!("{detail}; {UNDELIVERED}"),
+            };
+        }
+        let next_seq = notes.begin_commit(id);
+        let ended = match self.save_landing(db, &row, &state, merge_sha, at) {
+            Ok(ended) => ended,
+            Err(err) => {
+                notes.abort_commit(id);
+                return Err(err);
+            }
+        };
+        notes.finish_commit(id, next_seq, to_stage);
+        if ended {
             notes.forget(id);
         } else if db
             .landing(id)?
@@ -2912,6 +3357,7 @@ impl DaemonState {
         let db = self.vapor_store().map_err(|e| e.to_string())?;
         let host = &self.host_id().0;
         let notes = self.landing_notes();
+        notes.advance_clock(now);
         self.flush_expired_waiters(&db, now);
         if now.saturating_sub(notes.swept.load(Ordering::Relaxed)) >= SWEEP_SECS {
             notes.swept.store(now, Ordering::Relaxed);
@@ -2988,19 +3434,21 @@ pub(crate) fn routes() -> axum::Router<DaemonState> {
 /// `vapor land --wait` caller and acquire an active waiter lease.
 async fn register_wait(
     State(state): State<DaemonState>,
+    axum::Extension(writer): axum::Extension<crate::tokens::Writer>,
     Json(req): Json<LandRequest>,
 ) -> Result<Json<LandingWaitStartResponse>, Refused> {
     state
-        .register_waiting_landing(req)
+        .register_waiting_landing(&writer, req)
         .await
         .map(Json)
         .map_err(refused)
 }
 
-/// `POST /v1/landings/{id}/wait`: renew a `--wait` lease and wait for a
-/// landing step or completion outcome.
+/// `POST /v1/landings/{id}/wait`: renew or acknowledge a `--wait` lease and wait
+/// for a landing step or completion outcome.
 async fn wait_poll(
     State(state): State<DaemonState>,
+    axum::Extension(writer): axum::Extension<crate::tokens::Writer>,
     UrlPath(id): UrlPath<String>,
     Json(req): Json<LandingWaitPollRequest>,
 ) -> Result<Json<LandingWaitResponse>, Refused> {
@@ -3008,7 +3456,7 @@ async fn wait_poll(
         return Err(refused(LandError::UnknownLanding));
     }
     state
-        .wait_landing(&id, req)
+        .wait_landing(&writer, &id, req)
         .await
         .map(Json)
         .map_err(refused)
@@ -3558,6 +4006,7 @@ mod tests {
                 merge: true,
                 merge_method: "squash",
                 upgrade_merge: false,
+                preserve_merge: false,
                 phase: "merged",
                 state_json: &json,
                 session: None,
@@ -3752,6 +4201,7 @@ mod tests {
             merge: true,
             merge_method: "squash",
             upgrade_merge: false,
+            preserve_merge: false,
             phase: "merged",
             state_json: &json,
             session: None,
@@ -3956,6 +4406,11 @@ mod tests {
         }
 
         async fn adopt_session(&self, wrapper: &str) -> (String, String) {
+            let (task_id, _wrapper_token, session_token) = self.adopt_session_tokens(wrapper).await;
+            (task_id, session_token)
+        }
+
+        async fn adopt_session_tokens(&self, wrapper: &str) -> (String, String, String) {
             use vapor_proto::{AccountId, AdoptSessionRequest, ProviderKind, SessionId};
             let task = self
                 .state
@@ -3972,13 +4427,13 @@ mod tests {
                 })
                 .await
                 .unwrap();
-            let (_, session_token) = self
+            let (wrapper_token, session_token) = self
                 .state
                 .tokens()
                 .issue(wrapper, "initial-report")
                 .unwrap()
                 .unwrap();
-            (task.id, session_token)
+            (task.id, wrapper_token, session_token)
         }
 
         async fn http(
@@ -4067,6 +4522,21 @@ mod tests {
                 let bytes = to_bytes(resp.into_body(), 1 << 20).await.unwrap();
                 let val: Value = serde_json::from_slice(&bytes).unwrap();
                 if val["done"] == true {
+                    let ack_req = Request::builder()
+                        .method("POST")
+                        .uri(&poll_path)
+                        .header("authorization", format!("Bearer {tok}"))
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            serde_json::json!({
+                                "waiter_id": wid,
+                                "ack_seq": val["ack_seq"].as_u64().unwrap_or(0),
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap();
+                    let ack_resp = router.clone().oneshot(ack_req).await.unwrap();
+                    assert_eq!(ack_resp.status().as_u16(), 200);
                     return val;
                 }
             }
@@ -4468,7 +4938,21 @@ mod tests {
             "{blocked}"
         );
 
-        // 3. Cancellation wakes waiter and exits 1.
+        // 3. Cancellation wakes an issued waiter and exits 1, while a fabricated waiter_id is 404.
+        let (_, started3) = h
+            .http(
+                "POST",
+                "/v1/landings/wait",
+                Some(WAIT_TOKEN),
+                Some(serde_json::json!({
+                    "repo": "vaportown/vapor",
+                    "pr": 84,
+                    "url": "https://github.com/vaportown/vapor/pull/84",
+                    "merge": false,
+                })),
+            )
+            .await;
+        let waiter3 = started3["waiter_id"].as_str().unwrap().to_owned();
         let (cancel_status, _) = h
             .http(
                 "DELETE",
@@ -4478,14 +4962,15 @@ mod tests {
             )
             .await;
         assert_eq!(cancel_status, 200);
-        let (_, cancelled_wait) = h
+        let (cancel_wait_status, cancelled_wait) = h
             .http(
                 "POST",
                 &format!("/v1/landings/{landing_id}/wait"),
                 Some(WAIT_TOKEN),
-                Some(serde_json::json!({ "waiter_id": "w-aftercancel00000", "timeout_ms": 0 })),
+                Some(serde_json::json!({ "waiter_id": waiter3, "timeout_ms": 0 })),
             )
             .await;
+        assert_eq!(cancel_wait_status, 200);
         assert_eq!(cancelled_wait["done"], true);
         assert_eq!(cancelled_wait["exit_code"], 1);
         assert!(
@@ -4495,5 +4980,519 @@ mod tests {
                 .contains("cancelled"),
             "{cancelled_wait}"
         );
+        let (fab_status, _) = h
+            .http(
+                "POST",
+                &format!("/v1/landings/{landing_id}/wait"),
+                Some(WAIT_TOKEN),
+                Some(serde_json::json!({ "waiter_id": "w-aftercancel00000", "timeout_ms": 0 })),
+            )
+            .await;
+        assert_eq!(fab_status, 404);
+    }
+
+    #[tokio::test]
+    async fn wait_mode_enforces_writer_auth_lease_ownership_and_per_session_inbox_isolation() {
+        let h = WaitHarness::new().await;
+        let (task_a, wrapper_tok_a, session_tok_a) = h.adopt_session_tokens("s-alpha").await;
+        let (_task_b, _wrapper_tok_b, session_tok_b) = h.adopt_session_tokens("s-beta").await;
+        let t0 = DaemonState::now_secs();
+
+        // Wrapper tokens cannot register or poll landings/wait.
+        let (wrap_reg, _) = h
+            .http(
+                "POST",
+                "/v1/landings/wait",
+                Some(&wrapper_tok_a),
+                Some(serde_json::json!({
+                    "repo": "vaportown/vapor",
+                    "pr": 84,
+                    "url": "https://github.com/vaportown/vapor/pull/84",
+                })),
+            )
+            .await;
+        assert_eq!(wrap_reg, 403);
+
+        // Session B cannot spoof Session A's session_id or task_id.
+        for spoof in [
+            serde_json::json!({
+                "repo": "vaportown/vapor",
+                "pr": 84,
+                "url": "https://github.com/vaportown/vapor/pull/84",
+                "session_id": "s-alpha",
+                "types_lines": true,
+            }),
+            serde_json::json!({
+                "repo": "vaportown/vapor",
+                "pr": 84,
+                "url": "https://github.com/vaportown/vapor/pull/84",
+                "task_id": task_a,
+                "types_lines": true,
+            }),
+        ] {
+            let (status, _) = h
+                .http(
+                    "POST",
+                    "/v1/landings/wait",
+                    Some(&session_tok_b),
+                    Some(spoof),
+                )
+                .await;
+            assert_eq!(status, 403);
+        }
+        assert!(!h.state.reads_inbox("s-alpha"));
+
+        // Session A registers an active landing (with types_lines = true).
+        let (status_a, started_a) = h
+            .http(
+                "POST",
+                "/v1/landings/wait",
+                Some(&session_tok_a),
+                Some(serde_json::json!({
+                    "repo": "vaportown/vapor",
+                    "pr": 84,
+                    "url": "https://github.com/vaportown/vapor/pull/84",
+                    "types_lines": true,
+                })),
+            )
+            .await;
+        assert_eq!(status_a, 200, "{started_a}");
+        let landing_id = started_a["landing"]["id"].as_str().unwrap().to_owned();
+        let waiter_a = started_a["waiter_id"].as_str().unwrap().to_owned();
+        assert_eq!(
+            started_a["landing"]["sessions"],
+            serde_json::json!([task_a])
+        );
+
+        // Session B cannot hijack or join Session A's active landing, nor poll Session A's waiter_id.
+        let (hijack_status, _) = h
+            .http(
+                "POST",
+                "/v1/landings/wait",
+                Some(&session_tok_b),
+                Some(serde_json::json!({
+                    "repo": "vaportown/vapor",
+                    "pr": 84,
+                    "url": "https://github.com/vaportown/vapor/pull/84",
+                    "merge": false,
+                })),
+            )
+            .await;
+        assert_eq!(hijack_status, 403);
+
+        let (cross_poll, _) = h
+            .http(
+                "POST",
+                &format!("/v1/landings/{landing_id}/wait"),
+                Some(&session_tok_b),
+                Some(serde_json::json!({ "waiter_id": waiter_a, "timeout_ms": 0 })),
+            )
+            .await;
+        assert_eq!(cross_poll, 403);
+
+        let (wrap_poll, _) = h
+            .http(
+                "POST",
+                &format!("/v1/landings/{landing_id}/wait"),
+                Some(&wrapper_tok_a),
+                Some(serde_json::json!({ "waiter_id": waiter_a, "timeout_ms": 0 })),
+            )
+            .await;
+        assert_eq!(wrap_poll, 403);
+
+        // Unknown landing_id and fabricated waiter_id both return 404 without leaking waiter entries.
+        let (unknown_landing, _) = h
+            .http(
+                "POST",
+                "/v1/landings/l-deadbeefdeadbeef/wait",
+                Some(WAIT_TOKEN),
+                Some(serde_json::json!({ "waiter_id": "w-0000000000000000", "timeout_ms": 0 })),
+            )
+            .await;
+        assert_eq!(unknown_landing, 404);
+        assert!(
+            !h.state
+                .landing_notes()
+                .waiters()
+                .contains_key("l-deadbeefdeadbeef")
+        );
+
+        let (unknown_waiter, _) = h
+            .http(
+                "POST",
+                &format!("/v1/landings/{landing_id}/wait"),
+                Some(WAIT_TOKEN),
+                Some(serde_json::json!({ "waiter_id": "w-0000000000000000", "timeout_ms": 0 })),
+            )
+            .await;
+        assert_eq!(unknown_waiter, 404);
+        assert_eq!(
+            h.state.landing_notes().waiters()[&landing_id].leases.len(),
+            1
+        );
+
+        // Expire Session A's bound waiter, then attach an unbound Writer::Person waiter.
+        // Because s-alpha has no active bound waiter, s-alpha's session_inbox must receive
+        // the merge notification immediately while the Person waiter also receives done = true.
+        h.state
+            .landing_tick(t0 + WAITER_LEASE_SECS + 5)
+            .await
+            .unwrap();
+        let (person_status, person_started) = h
+            .http(
+                "POST",
+                "/v1/landings/wait",
+                Some(WAIT_TOKEN),
+                Some(serde_json::json!({
+                    "repo": "vaportown/vapor",
+                    "pr": 84,
+                    "url": "https://github.com/vaportown/vapor/pull/84",
+                    "merge": true,
+                })),
+            )
+            .await;
+        assert_eq!(person_status, 200);
+        let person_waiter = person_started["waiter_id"].as_str().unwrap().to_owned();
+
+        h.forge.update(|f| f.pr.state = PrState::Merged);
+        h.state
+            .landing_tick(t0 + WAITER_LEASE_SECS + 10)
+            .await
+            .unwrap();
+
+        let (_, inbox_a) = h
+            .http("GET", "/v1/sessions/s-alpha/inbox", None, None)
+            .await;
+        assert_eq!(
+            inbox_a["text"].as_str(),
+            Some("Pull request vaportown/vapor#84 merged.")
+        );
+
+        let (person_done_status, person_done) = h
+            .http(
+                "POST",
+                &format!("/v1/landings/{landing_id}/wait"),
+                Some(WAIT_TOKEN),
+                Some(serde_json::json!({ "waiter_id": person_waiter, "timeout_ms": 0 })),
+            )
+            .await;
+        assert_eq!(person_done_status, 200);
+        assert_eq!(person_done["done"], true);
+        assert_eq!(person_done["exit_code"], 0);
+    }
+
+    #[tokio::test]
+    async fn wait_mode_unacked_done_response_still_flushes_to_session_inbox_on_expiry() {
+        let h = WaitHarness::new().await;
+        let (_task_id, session_token) = h.adopt_session("s-unacked").await;
+        let t0 = DaemonState::now_secs();
+
+        let (status, started) = h
+            .http(
+                "POST",
+                "/v1/landings/wait",
+                Some(&session_token),
+                Some(serde_json::json!({
+                    "repo": "vaportown/vapor",
+                    "pr": 84,
+                    "url": "https://github.com/vaportown/vapor/pull/84",
+                    "session_id": "s-unacked",
+                    "merge": true,
+                    "types_lines": true,
+                })),
+            )
+            .await;
+        assert_eq!(status, 200);
+        let landing_id = started["landing"]["id"].as_str().unwrap().to_owned();
+        let waiter_id = started["waiter_id"].as_str().unwrap().to_owned();
+
+        h.forge.update(|f| f.pr.state = PrState::Merged);
+        h.state.landing_tick(t0 + 5).await.unwrap();
+
+        // Client receives done = true over HTTP, then crashes before sending ack_seq.
+        let (poll_status, done_reply) = h
+            .http(
+                "POST",
+                &format!("/v1/landings/{landing_id}/wait"),
+                Some(&session_token),
+                Some(serde_json::json!({ "waiter_id": waiter_id, "timeout_ms": 0 })),
+            )
+            .await;
+        assert_eq!(poll_status, 200);
+        assert_eq!(done_reply["done"], true);
+        assert!(
+            done_reply["ack_seq"].as_u64().unwrap_or(0) >= 1,
+            "{done_reply}"
+        );
+
+        // Still held while lease is active.
+        let (_, before_expiry) = h
+            .http("GET", "/v1/sessions/s-unacked/inbox", None, None)
+            .await;
+        assert_eq!(before_expiry, Value::Null);
+
+        // Once the unacknowledged lease expires, flush_expired_waiters delivers to session_inbox.
+        h.state
+            .landing_tick(t0 + WAITER_LEASE_SECS + 35)
+            .await
+            .unwrap();
+        let (_, after_expiry) = h
+            .http("GET", "/v1/sessions/s-unacked/inbox", None, None)
+            .await;
+        assert_eq!(
+            after_expiry["text"].as_str(),
+            Some("Pull request vaportown/vapor#84 merged.")
+        );
+    }
+
+    #[tokio::test]
+    async fn wait_mode_handles_stale_sha_inversion_push_lag_and_preserves_created_on_retry() {
+        let h = WaitHarness::new().await;
+        let t0 = DaemonState::now_secs();
+
+        // 1. Expected head SHA overrides lagging GitHub `pr view` replica after `git push`.
+        h.forge.update(|f| f.checks[0].bucket = Bucket::Fail);
+        let (_, first) = h
+            .http(
+                "POST",
+                "/v1/landings/wait",
+                Some(WAIT_TOKEN),
+                Some(serde_json::json!({
+                    "repo": "vaportown/vapor",
+                    "pr": 84,
+                    "url": "https://github.com/vaportown/vapor/pull/84",
+                    "merge": false,
+                })),
+            )
+            .await;
+        let landing_id = first["landing"]["id"].as_str().unwrap().to_owned();
+        h.state.landing_tick(t0 + 2).await.unwrap();
+
+        // Forge `pr` still lags on HEAD, while CLI already pushed SHA_NEXT (`expected_head_sha`).
+        let (lag_status, lagged) = h
+            .http(
+                "POST",
+                "/v1/landings/wait",
+                Some(WAIT_TOKEN),
+                Some(serde_json::json!({
+                    "repo": "vaportown/vapor",
+                    "pr": 84,
+                    "url": "https://github.com/vaportown/vapor/pull/84",
+                    "merge": false,
+                    "expected_head_sha": SHA_NEXT,
+                })),
+            )
+            .await;
+        assert_eq!(lag_status, 200);
+        assert_eq!(lagged["watched_sha"].as_str(), Some(SHA_NEXT));
+        assert_eq!(lagged["stale_sha"].as_str(), Some(HEAD));
+        let lag_waiter = lagged["waiter_id"].as_str().unwrap().to_owned();
+
+        let (_, still_waiting) = h
+            .http(
+                "POST",
+                &format!("/v1/landings/{landing_id}/wait"),
+                Some(WAIT_TOKEN),
+                Some(serde_json::json!({ "waiter_id": lag_waiter, "timeout_ms": 0 })),
+            )
+            .await;
+        assert_eq!(still_waiting["done"], false, "{still_waiting}");
+
+        // 2. Inversion race: daemon advances to SHA_NEXT, then a new `--wait` call without
+        // expected_head_sha hits a lagging forge replica that returns HEAD. SHA_NEXT must NOT be marked stale.
+        h.forge.update(|f| {
+            f.pr.head_sha = SHA_NEXT.into();
+            f.run_head = SHA_NEXT.into();
+            f.checks[0].bucket = Bucket::Pass;
+        });
+        h.state.landing_tick(t0 + 25).await.unwrap();
+
+        h.forge.update(|f| f.pr.head_sha = HEAD.into());
+        let (_, inverted) = h
+            .http(
+                "POST",
+                "/v1/landings/wait",
+                Some(WAIT_TOKEN),
+                Some(serde_json::json!({
+                    "repo": "vaportown/vapor",
+                    "pr": 84,
+                    "url": "https://github.com/vaportown/vapor/pull/84",
+                    "merge": false,
+                })),
+            )
+            .await;
+        assert_eq!(inverted["stale_sha"], Value::Null, "{inverted}");
+        let inv_waiter = inverted["waiter_id"].as_str().unwrap().to_owned();
+        let (_, inv_done) = h
+            .http(
+                "POST",
+                &format!("/v1/landings/{landing_id}/wait"),
+                Some(WAIT_TOKEN),
+                Some(serde_json::json!({ "waiter_id": inv_waiter, "timeout_ms": 0 })),
+            )
+            .await;
+        assert_eq!(inv_done["done"], true, "{inv_done}");
+        assert_eq!(inv_done["exit_code"], 0);
+
+        // 3. `retry_merge` on a blocked merge preserves `LandingState.created` and `row.head_sha`.
+        h.forge.update(|f| {
+            f.pr.head_sha = SHA_NEXT.into();
+            f.merge_result = Err("Review required".into());
+        });
+        let (_, upgraded) = h
+            .http(
+                "POST",
+                "/v1/landings/wait",
+                Some(WAIT_TOKEN),
+                Some(serde_json::json!({
+                    "repo": "vaportown/vapor",
+                    "pr": 84,
+                    "url": "https://github.com/vaportown/vapor/pull/84",
+                    "merge": true,
+                    "upgrade_merge": true,
+                })),
+            )
+            .await;
+        assert_eq!(upgraded["landing"]["merge"], true);
+        for step_at in [t0 + 30, t0 + 55, t0 + 80] {
+            h.state.landing_tick(step_at).await.unwrap();
+        }
+        let db = h.state.vapor_store().unwrap();
+        let before_retry = db.landing(&landing_id).unwrap().unwrap();
+        let before_state: LandingState = serde_json::from_str(&before_retry.state_json).unwrap();
+        assert_eq!(
+            base_detail(&before_state.detail),
+            "the merge could not be queued"
+        );
+        let original_created = before_state.created;
+
+        h.forge.update(|f| f.merge_result = Ok(()));
+        let (_, retried) = h
+            .http(
+                "POST",
+                "/v1/landings/wait",
+                Some(WAIT_TOKEN),
+                Some(serde_json::json!({
+                    "repo": "vaportown/vapor",
+                    "pr": 84,
+                    "url": "https://github.com/vaportown/vapor/pull/84",
+                    "merge": true,
+                })),
+            )
+            .await;
+        assert_eq!(retried["landing"]["head_sha"].as_str(), Some(SHA_NEXT));
+        let after_retry = db.landing(&landing_id).unwrap().unwrap();
+        let after_state: LandingState = serde_json::from_str(&after_retry.state_json).unwrap();
+        assert_eq!(after_state.created, original_created);
+        assert_eq!(after_state.head_sha, SHA_NEXT);
+        assert_eq!(after_state.detail, "");
+    }
+
+    #[tokio::test]
+    async fn wait_mode_no_merge_preserves_concurrent_merge_and_waits_for_required_ready() {
+        let h = WaitHarness::new().await;
+        let t0 = DaemonState::now_secs();
+
+        // Start a `--merge` landing on a PR where GitHub already has `auto_merge = true` while checks are pending.
+        h.forge.update(|f| {
+            f.pr.auto_merge = true;
+            f.checks[0].bucket = Bucket::Pending;
+        });
+        let (_, merge_started) = h
+            .http(
+                "POST",
+                "/v1/landings/wait",
+                Some(WAIT_TOKEN),
+                Some(serde_json::json!({
+                    "repo": "vaportown/vapor",
+                    "pr": 84,
+                    "url": "https://github.com/vaportown/vapor/pull/84",
+                    "merge": true,
+                })),
+            )
+            .await;
+        let landing_id = merge_started["landing"]["id"].as_str().unwrap().to_owned();
+        assert_eq!(merge_started["landing"]["merge"], true);
+
+        // Concurrent `--no-merge --wait` joins: must NOT clobber `landing.merge` to false.
+        let (_, watch_started) = h
+            .http(
+                "POST",
+                "/v1/landings/wait",
+                Some(WAIT_TOKEN),
+                Some(serde_json::json!({
+                    "repo": "vaportown/vapor",
+                    "pr": 84,
+                    "url": "https://github.com/vaportown/vapor/pull/84",
+                    "merge": false,
+                })),
+            )
+            .await;
+        assert_eq!(watch_started["created"], false);
+        assert_eq!(watch_started["landing"]["merge"], true);
+        let watch_waiter = watch_started["waiter_id"].as_str().unwrap().to_owned();
+
+        // Tick 1: `pr.auto_merge` puts phase into `Merging`, while required check is still Pending.
+        // The `--no-merge --wait` caller must keep waiting (`done: false`).
+        h.state.landing_tick(t0 + 2).await.unwrap();
+        let (_, pending_poll) = h
+            .http(
+                "POST",
+                &format!("/v1/landings/{landing_id}/wait"),
+                Some(WAIT_TOKEN),
+                Some(serde_json::json!({ "waiter_id": watch_waiter, "timeout_ms": 0 })),
+            )
+            .await;
+        assert_eq!(pending_poll["landing"]["phase"], "merging");
+        assert_eq!(pending_poll["done"], false, "{pending_poll}");
+
+        // Tick 2: Required check passes while phase is still `Merging` (before PR merges).
+        // The `--no-merge --wait` caller must exit 0 immediately because `required_ready` is true.
+        h.forge.update(|f| f.checks[0].bucket = Bucket::Pass);
+        h.state.landing_tick(t0 + 25).await.unwrap();
+        let (_, ready_poll) = h
+            .http(
+                "POST",
+                &format!("/v1/landings/{landing_id}/wait"),
+                Some(WAIT_TOKEN),
+                Some(serde_json::json!({ "waiter_id": watch_waiter, "timeout_ms": 0 })),
+            )
+            .await;
+        assert_eq!(ready_poll["done"], true, "{ready_poll}");
+        assert_eq!(ready_poll["exit_code"], 0);
+        assert_eq!(
+            ready_poll["summary"].as_str(),
+            Some("Required checks passed on vaportown/vapor#84 (358e171).")
+        );
+    }
+
+    #[tokio::test]
+    async fn wait_mode_outside_session_failure_skips_unattended_backoff_and_undelivered_suffix() {
+        let h = WaitHarness::new().await;
+        let t0 = DaemonState::now_secs();
+        h.forge.update(|f| f.checks[0].bucket = Bucket::Fail);
+
+        let (_, started) = h
+            .http(
+                "POST",
+                "/v1/landings/wait",
+                Some(WAIT_TOKEN),
+                Some(serde_json::json!({
+                    "repo": "vaportown/vapor",
+                    "pr": 84,
+                    "url": "https://github.com/vaportown/vapor/pull/84",
+                    "merge": false,
+                })),
+            )
+            .await;
+        let landing_id = started["landing"]["id"].as_str().unwrap().to_owned();
+
+        let step_at = t0 + 5;
+        h.state.landing_tick(step_at).await.unwrap();
+        let db = h.state.vapor_store().unwrap();
+        let row = db.landing(&landing_id).unwrap().unwrap();
+        assert_eq!(row.next_poll, Some(step_at + 20));
+        let state: LandingState = serde_json::from_str(&row.state_json).unwrap();
+        assert!(!state.detail.contains(UNDELIVERED), "{}", state.detail);
     }
 }
