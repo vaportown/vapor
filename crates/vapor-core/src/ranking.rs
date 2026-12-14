@@ -202,12 +202,12 @@ fn window_limit_until(window: &QuotaWindow, observed: u64, now: u64) -> Option<u
     window_limited(window, observed, now).then(|| {
         window
             .resets_at_secs
-            .unwrap_or_else(|| observed.saturating_add(FALLBACK_SECS))
+            .unwrap_or_else(|| observed.saturating_add(FALLBACK_SECS).saturating_add(1))
     })
 }
 
 /// When a full meter stops blocking this harness (`Some(until)`), or `None` when its meters
-/// still leave room.
+/// leave room.
 pub fn account_limit_until(account: &AccountRecord, now_secs: u64) -> Option<u64> {
     let usage = account.usage.as_ref()?;
     let until = |window| window_limit_until(window, usage.observed_at_secs, now_secs);
@@ -552,7 +552,8 @@ mod tests {
         assert_eq!(account_limit_until(&claude, 100), None);
 
         // Full 5h and weekly windows block until the latest full reset; without a named
-        // reset, a fresh 100% reading blocks until `observed_at_secs + 900`.
+        // reset, a fresh 100% reading blocks through `observed_at_secs + 900` and lifts at
+        // `observed_at_secs + 901`.
         claude.usage = Some(UsageSnapshot {
             observed_at_secs: 100,
             five_hour: Some(window(10_000, Some(2_000))),
@@ -570,11 +571,12 @@ mod tests {
             groups: vec![],
             earned_reset_available: false,
         });
-        assert_eq!(account_limit_until(&claude, 200), Some(1_000));
+        assert_eq!(account_limit_until(&claude, 200), Some(1_001));
+        assert_eq!(account_limit_until(&claude, 1_000), Some(1_001));
         assert_eq!(account_limit_until(&claude, 1_001), None);
 
-        // Antigravity unblocks as soon as ANY group unblocks, and is not blocked when one
-        // group still has capacity.
+        // Antigravity unblocks as soon as any group unblocks, and is not blocked when one
+        // group has capacity.
         let mut agy = make_account("antigravity:a", ProviderKind::Antigravity);
         agy.usage = Some(UsageSnapshot {
             observed_at_secs: 100,

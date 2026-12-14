@@ -4667,6 +4667,7 @@ mod tests {
             review,
             deadline: Instant::now() + Duration::from_secs(5),
             provider: worker.choice.provider,
+            agy_session: None,
             pending: None,
             delivery: Some(delivery),
             startup_bytes: 0,
@@ -5347,7 +5348,7 @@ mod tests {
         )
         .unwrap();
 
-        // A real user conversation in the same brain root must never be deleted, even if a
+        // An actual user conversation in the same brain root is never deleted, even if a
         // malicious or buggy stream emitted its UUID.
         let user_brain = config_dir.join("brain").join(user_uuid);
         let user_logs = user_brain.join(".system_generated/logs");

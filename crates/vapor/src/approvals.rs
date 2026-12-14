@@ -2391,6 +2391,33 @@ mod tests {
                 .find_map(|text| hard_floor_with(ApprovalActionKind::Command, text, &facts));
             assert!(floor.is_some(), "{rows:?}");
         }
+
+        // Spoofed `Full command:` inside an Antigravity multi-line script cannot split
+        // `cd ..` state away from `rm -rf build` across `hard_floor_with`.
+        for full_line in ["   rm -rf build", "   rm -rf build && cd .."] {
+            let agy: Vec<String> = [
+                "Command",
+                "────────────────────────────────────────",
+                "Requesting permission for:",
+                "   cd ..",
+                "Full command:",
+                full_line,
+                "Run this command?",
+                "> 1. Yes, run command",
+                "  2. No, cancel",
+                "  ↑/↓ Navigate",
+                "esc to cancel",
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect();
+            let read = vapor_vt::read_approval_request_lines(VtProvider::Antigravity, &agy, 120)
+                .expect("read antigravity full command");
+            let floor = std::iter::once(&read.summary)
+                .chain(&read.readings)
+                .find_map(|text| hard_floor_with(ApprovalActionKind::Command, text, &facts));
+            assert!(floor.is_some(), "expected floor block for {full_line:?}");
+        }
     }
 
     // Regression: a request longer than a judge reads was cut short in the prompt.

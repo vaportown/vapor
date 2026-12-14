@@ -536,8 +536,8 @@ pub(crate) fn composer_bounds(lines: &[String]) -> Option<(usize, usize, usize)>
 ///     Continuing automatically at 10pm · Esc to cancel · /usage-credits to continue now
 /// ```
 ///
-/// The notice is read only on the first row under the composer, which is the client's own
-/// and never conversation.
+/// The notice is read on the first row under the composer, or as the client's `<synthetic>`
+/// `⎿` limit response directly above an idle composer's top rule.
 pub(crate) fn composer(lines: &[String]) -> Option<Composer> {
     let (top, bottom, last) = composer_bounds(lines)?;
     let status = &lines[bottom + 1..=last];
