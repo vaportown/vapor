@@ -133,6 +133,7 @@ async fn dispatch(
             "This host has no qualified Ultra launch mode. Turn off Ultra or select another host.",
         ));
     }
+    let mut attached_file = None;
     if let Some(capture) = capture {
         if rule != HostRule::Relay {
             return Err(refused(
@@ -165,8 +166,10 @@ async fn dispatch(
         }
         let id = capture.import(state.clone()).await?;
         req.prompt.push_str(&reference(id.as_str()));
+        attached_file = Some(id);
     }
     let receipt = req.receipt.clone();
+    let grant_state = state.clone();
     let result = crate::spawn_background(async move { state.dispatch_routed(req).await })
         .await
         .map_err(|_| {
@@ -175,6 +178,10 @@ async fn dispatch(
                 "The host did not confirm the session start.",
             )
         })?;
+    if let (Some(id), Ok(response)) = (attached_file, &result) {
+        let _ = crate::files::capture::grant_to_session(grant_state, id, response.task.id.clone())
+            .await;
+    }
     result.map(|response| Json(RoutedDispatchResponse { task:response.task, receipt })).map_err(|error| match error {
         DispatchError::BadRequest(detail) => {
             let message = match detail.as_str() {

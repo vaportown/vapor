@@ -64,6 +64,12 @@ CREATE TABLE IF NOT EXISTS local_file_quota_notice (
 );
 CREATE INDEX IF NOT EXISTS local_file_due_by_subject ON local_file_intent(file_id,retry_at,seq) WHERE delivered=0;
 
+CREATE TABLE IF NOT EXISTS local_file_grant (
+ file_id TEXT NOT NULL,
+ session TEXT NOT NULL,
+ PRIMARY KEY(file_id,session)
+) WITHOUT ROWID;
+
 CREATE TABLE IF NOT EXISTS local_file_version (
  singleton INTEGER PRIMARY KEY CHECK(singleton=1), revision INTEGER NOT NULL CHECK(revision>=0)
 );

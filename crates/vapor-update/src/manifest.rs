@@ -23,6 +23,8 @@ pub const PRODUCT: &str = "vapor";
 pub const MLDSA65_CONTEXT: &[u8] = b"vapor-release-manifest-v1";
 /// The largest manifest or signature this client reads.
 pub const MANIFEST_LIMIT: u64 = 256 * 1024;
+/// Maximum number of non-empty signature lines accepted in a detached signature bundle.
+const MAX_SIGNATURE_LINES: usize = 16;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -87,6 +89,25 @@ fn parse_tagged(raw: &str) -> Option<(SigAlg, Vec<u8>)> {
     Some((alg, bytes))
 }
 
+fn is_valid_unknown_tagged_signature(trimmed: &str) -> bool {
+    let Some((alg, rest)) = trimmed.split_once(':') else {
+        return false;
+    };
+    if matches!(alg, "ed25519" | "mldsa65")
+        || alg.is_empty()
+        || alg.len() > 32
+        || !alg
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+    {
+        return false;
+    }
+    let b64 = rest.trim();
+    !b64.is_empty()
+        && base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .is_ok_and(|bytes| !bytes.is_empty())
+}
 /// Validates a single release key ring entry (`<b64>`, `ed25519:<b64>`, or `mldsa65:<b64>`).
 pub fn is_valid_release_key(entry: &str) -> bool {
     match parse_tagged(entry) {
@@ -137,10 +158,15 @@ pub fn verify_signed(
 
     let mut ed_sigs = Vec::new();
     let mut pq_sigs = Vec::new();
+    let mut seen_lines = 0usize;
     for line in text.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
+        }
+        seen_lines += 1;
+        if seen_lines > MAX_SIGNATURE_LINES {
+            return Err(UpdateError::BadSignature);
         }
         match parse_tagged(trimmed) {
             Some((SigAlg::Ed25519, b)) if b.len() == 64 => ed_sigs.push(b),
@@ -149,6 +175,7 @@ pub fn verify_signed(
                     pq_sigs.push(arr);
                 }
             }
+            None if is_valid_unknown_tagged_signature(trimmed) => {}
             _ => return Err(UpdateError::BadSignature),
         }
     }
@@ -365,6 +392,47 @@ pub(crate) mod tests {
         tampered[10] ^= 1;
         assert_eq!(
             verify_signed(&tampered, hybrid_sig.as_bytes(), &[&ed_key, &pq_key]),
+            Err(UpdateError::BadSignature)
+        );
+    }
+
+    #[test]
+    fn unrecognized_signature_tags_are_ignored_up_to_the_line_cap() {
+        let (ed_pair, ed_pub_raw) = key(5);
+        let ed_key = format!("ed25519:{ed_pub_raw}");
+        let bytes = manifest_json("0.9.1", &[("aarch64-apple-darwin", b"archive")]);
+        let ed_sig_b64 = String::from_utf8(sign(&ed_pair, &bytes)).unwrap();
+        let future_b64 = base64::engine::general_purpose::STANDARD.encode([0xABu8; 96]);
+
+        let with_future_pq = format!(
+            "mldsa87:{future_b64}\ned25519:{}\nslh-dsa-128s:{future_b64}\n",
+            ed_sig_b64.trim()
+        );
+        let parsed = verify_signed(&bytes, with_future_pq.as_bytes(), &[&ed_key])
+            .expect("unrecognized PQ co-signature tags should be ignored");
+        assert_eq!(parsed.version, "0.9.1");
+
+        // Unknown tags alone cannot satisfy a provisioned key family.
+        let only_unknown = format!("mldsa87:{future_b64}\n");
+        assert_eq!(
+            verify_signed(&bytes, only_unknown.as_bytes(), &[&ed_key]),
+            Err(UpdateError::BadSignature)
+        );
+
+        // Malformed base64 under an unknown tag is still rejected.
+        let bad_unknown = format!("mldsa87:not base64!\ned25519:{ed_sig_b64}");
+        assert_eq!(
+            verify_signed(&bytes, bad_unknown.as_bytes(), &[&ed_key]),
+            Err(UpdateError::BadSignature)
+        );
+
+        // Exceeding the 16-line signature cap is rejected even with a valid signature.
+        let mut too_many = format!("ed25519:{}\n", ed_sig_b64.trim());
+        for i in 0..16 {
+            too_many.push_str(&format!("futurepq{i}:{future_b64}\n"));
+        }
+        assert_eq!(
+            verify_signed(&bytes, too_many.as_bytes(), &[&ed_key]),
             Err(UpdateError::BadSignature)
         );
     }

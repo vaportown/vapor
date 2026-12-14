@@ -226,11 +226,37 @@ async fn streamed_local_uploads_are_attributed_and_retry_with_one_complete_event
             expected
         );
     }
+    assert_eq!(
+        fetch(
+            &f.app,
+            Method::GET,
+            &format!("/v2/files/{id}/meta?path=true"),
+            Some(&agent),
+            &[],
+            Body::empty(),
+        )
+        .await
+        .0,
+        403
+    );
+    assert_eq!(
+        fetch(
+            &f.app,
+            Method::GET,
+            &format!("/v2/files/{id}"),
+            Some(&agent),
+            &[],
+            Body::empty(),
+        )
+        .await
+        .0,
+        403
+    );
     let (code, _, bytes) = fetch(
         &f.app,
         Method::GET,
         &format!("/v2/files/{id}/meta?path=true"),
-        Some(&agent),
+        Some("test-person"),
         &[],
         Body::empty(),
     )
@@ -245,7 +271,7 @@ async fn streamed_local_uploads_are_attributed_and_retry_with_one_complete_event
         &f.app,
         Method::GET,
         &format!("/v2/files/{id}"),
-        Some(&agent),
+        Some("test-person"),
         &[("range", "bytes=4-6")],
         Body::empty(),
     )
@@ -257,7 +283,7 @@ async fn streamed_local_uploads_are_attributed_and_retry_with_one_complete_event
         &f.app,
         Method::GET,
         &format!("/v2/files/{id}"),
-        Some(&agent),
+        Some("test-person"),
         &[("range", "bytes=10-2")],
         Body::empty(),
     )
@@ -628,6 +654,16 @@ fn manifest_fixture(
     size: u64,
     at: i64,
 ) -> FileId {
+    manifest_fixture_by(db, byte, size, at, "person")
+}
+
+fn manifest_fixture_by(
+    db: &mut vapor_os::rusqlite::Connection,
+    byte: u8,
+    size: u64,
+    at: i64,
+    made_by: &str,
+) -> FileId {
     let id = FileId::from_digest(&[9; 32], &[byte; 32]);
     let blocks = vec!["b_00000000000000000000000000000000".into(); size.div_ceil(1 << 20) as usize];
     manifest::insert(
@@ -642,7 +678,7 @@ fn manifest_fixture(
             name: "synthetic",
             sha256: &format!("{byte:02x}").repeat(32),
             blocks: &blocks,
-            made_by: "person",
+            made_by,
             origin: "test",
             made_at: at,
             holder: None,
@@ -1144,8 +1180,41 @@ async fn issued_trash_preserves_live_references_requires_current_ownership_and_c
         .unwrap();
     let mut s = Service::open(&f.state).unwrap();
     let at = DaemonState::now_secs() as i64;
-    // Only a manifest is needed to exercise the 1 GiB pause; no large payload is allocated.
-    let id = manifest_fixture(&mut s.db, 17, 1 << 30, at);
+    let session_actor = format!("session/{}", task.id);
+    // A session cannot delete a file it did not create.
+    let person_id = manifest_fixture(&mut s.db, 16, 1024, at);
+    assert_eq!(
+        fetch(
+            &f.app,
+            Method::DELETE,
+            &format!("/v2/files/{person_id}"),
+            Some(&token),
+            &[],
+            Body::empty()
+        )
+        .await
+        .0,
+        403
+    );
+    // Only manifests are needed to exercise the 1 GiB pause across daily 500 MiB session caps.
+    let earlier_a = manifest_fixture_by(&mut s.db, 18, 400 << 20, at - 2 * 86_400, &session_actor);
+    let earlier_b = manifest_fixture_by(&mut s.db, 19, 400 << 20, at - 86_400, &session_actor);
+    for prior in [&earlier_a, &earlier_b] {
+        assert_eq!(
+            fetch(
+                &f.app,
+                Method::DELETE,
+                &format!("/v2/files/{prior}"),
+                Some(&token),
+                &[],
+                Body::empty()
+            )
+            .await
+            .0,
+            200
+        );
+    }
+    let id = manifest_fixture_by(&mut s.db, 17, 224 << 20, at, &session_actor);
     let path = format!("/v2/files/{id}");
     manifest::set_holder(&mut s.db, &id, "writing/test", true).unwrap();
     assert_eq!(
@@ -1222,7 +1291,7 @@ async fn issued_trash_preserves_live_references_requires_current_ownership_and_c
         200
     );
     let pause = manifest::status(&s.db).unwrap().purge_pause.unwrap();
-    assert_eq!((pause.files, pause.bytes), (1, 1 << 30));
+    assert_eq!((pause.files, pause.bytes), (3, 1 << 30));
     assert_eq!(pause.actor, format!("session/{}", task.id));
     assert!(
         s.store
@@ -1340,4 +1409,271 @@ async fn dispatch_capture_requires_a_paired_host_and_a_closed_request() {
         );
     }
     assert!(f.state.list_tasks().is_empty());
+}
+
+#[tokio::test]
+async fn session_file_access_is_scoped_blocks_uncleared_holds_hides_object_paths_and_restricts_trash()
+ {
+    let f = Fixture::new();
+    let task_a = f.adopt("wrapper-a").await;
+    let (_, token_a) = f
+        .state
+        .tokens()
+        .issue("wrapper-a", "first")
+        .unwrap()
+        .unwrap();
+    let _task_b = f.adopt("wrapper-b").await;
+    let (_, token_b) = f
+        .state
+        .tokens()
+        .issue("wrapper-b", "first")
+        .unwrap()
+        .unwrap();
+
+    let upload_as = |token: String, name: &'static str, body: &'static str| {
+        let app = f.app.clone();
+        async move {
+            let uri =
+                format!("/v2/files?kind=markdown&way=imported&name={name}&mime=text%2Fmarkdown");
+            let (code, _, bytes) = fetch(
+                &app,
+                Method::POST,
+                &uri,
+                Some(&token),
+                &[OCTET],
+                Body::from(body),
+            )
+            .await;
+            assert_eq!(
+                code,
+                StatusCode::CREATED,
+                "{}",
+                String::from_utf8_lossy(&bytes)
+            );
+            FileId::try_from(
+                serde_json::from_slice::<Value>(&bytes).unwrap()["id"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned(),
+            )
+            .unwrap()
+        }
+    };
+
+    let person_clean = upload_as("test-person".into(), "person.md", "person private note").await;
+    let person_granted = upload_as("test-person".into(), "granted.md", "granted reference").await;
+    let person_delivered =
+        upload_as("test-person".into(), "delivered.md", "delivered attachment").await;
+    let person_held = upload_as(
+        "test-person".into(),
+        "secret.md",
+        "API_KEY=person_held_secret",
+    )
+    .await;
+    let b_clean = upload_as(token_b.clone(), "other.md", "other session note").await;
+    let a_clean = upload_as(token_a.clone(), "own.md", "own session note").await;
+    let a_held = upload_as(token_a.clone(), "own-secret.md", "API_KEY=own_held_secret").await;
+
+    {
+        let mut s = Service::open(&f.state).unwrap();
+        let holder_a = format!("session/{}", task_a.id);
+        manifest::set_holder(&mut s.db, &person_granted, &holder_a, true).unwrap();
+        manifest::set_holder(&mut s.db, &person_held, &holder_a, true).unwrap();
+    }
+    capture::grant_to_session(f.state.clone(), person_delivered.clone(), task_a.id.clone())
+        .await
+        .unwrap();
+
+    // 1. Listing as session_a never leaks ungranted person or other-session files.
+    for list_uri in ["/v2/files", "/v2/files?all=true", "/v2/files?limit=1"] {
+        let (code, _, bytes) = fetch(
+            &f.app,
+            Method::GET,
+            list_uri,
+            Some(&token_a),
+            &[],
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK);
+        let payload: Value = serde_json::from_slice(&bytes).unwrap();
+        let ids: Vec<&str> = payload["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["id"].as_str().unwrap())
+            .collect();
+        assert!(!ids.contains(&person_clean.as_str()), "{list_uri}: {ids:?}");
+        assert!(!ids.contains(&b_clean.as_str()), "{list_uri}: {ids:?}");
+        if list_uri == "/v2/files" {
+            let mut expected = vec![
+                a_clean.as_str(),
+                a_held.as_str(),
+                person_delivered.as_str(),
+                person_granted.as_str(),
+                person_held.as_str(),
+            ];
+            expected.sort_unstable();
+            assert_eq!(ids, expected);
+        }
+    }
+
+    // 2. Ungranted files cannot be read or inspected by session_a.
+    for ungranted in [&person_clean, &b_clean] {
+        for suffix in ["", "/meta", "/meta?path=true"] {
+            let (code, _, _) = fetch(
+                &f.app,
+                Method::GET,
+                &format!("/v2/files/{ungranted}{suffix}"),
+                Some(&token_a),
+                &[],
+                Body::empty(),
+            )
+            .await;
+            assert_eq!(code, StatusCode::FORBIDDEN, "{ungranted}{suffix}");
+        }
+    }
+
+    // 3. Clean owned or granted files allow byte reads and metadata, never ?path=true.
+    for (allowed, expected_bytes) in [
+        (&a_clean, &b"own session note"[..]),
+        (&person_granted, &b"granted reference"[..]),
+        (&person_delivered, &b"delivered attachment"[..]),
+    ] {
+        let (code, _, bytes) = fetch(
+            &f.app,
+            Method::GET,
+            &format!("/v2/files/{allowed}"),
+            Some(&token_a),
+            &[],
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(bytes, expected_bytes);
+
+        let (code, _, meta_bytes) = fetch(
+            &f.app,
+            Method::GET,
+            &format!("/v2/files/{allowed}/meta"),
+            Some(&token_a),
+            &[],
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK);
+        let meta: Value = serde_json::from_slice(&meta_bytes).unwrap();
+        assert!(meta.get("path").is_none());
+
+        let (code, _, path_bytes) = fetch(
+            &f.app,
+            Method::GET,
+            &format!("/v2/files/{allowed}/meta?path=true"),
+            Some(&token_a),
+            &[],
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(code, StatusCode::FORBIDDEN);
+        assert!(
+            !String::from_utf8_lossy(&path_bytes).contains("files/objects"),
+            "must never leak global object path"
+        );
+    }
+
+    // 4. Files carrying an uncleared secret Hold never serve bytes to Caller::Session.
+    for held in [&a_held, &person_held] {
+        let (code, _, _) = fetch(
+            &f.app,
+            Method::GET,
+            &format!("/v2/files/{held}"),
+            Some(&token_a),
+            &[],
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(code, StatusCode::FORBIDDEN, "uncleared hold on {held}");
+    }
+
+    // Once the person resolves the screen hold notification, granted byte reads succeed,
+    // while ?path=true remains forbidden for Caller::Session.
+    {
+        let s = Service::open(&f.state).unwrap();
+        let row = s
+            .store
+            .unresolved_notification(&format!("files.screen/{person_held}"))
+            .unwrap()
+            .unwrap();
+        let write = vapor_store::notifications::Write {
+            host: &f.state.host_id().0,
+            request_id: Some("clear-hold-test"),
+            writer: "person",
+            trust: vapor_events::Trust::Internal,
+            now: crate::notifications_v2::now(),
+        };
+        s.store
+            .notification_step(
+                write,
+                &row.id,
+                &vapor_store::notifications::Step::Resolve(vapor_notify::Reason::Cleared),
+            )
+            .unwrap()
+            .unwrap();
+    }
+    let (code, _, bytes) = fetch(
+        &f.app,
+        Method::GET,
+        &format!("/v2/files/{person_held}"),
+        Some(&token_a),
+        &[],
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(bytes, b"API_KEY=person_held_secret");
+    assert_eq!(
+        fetch(
+            &f.app,
+            Method::GET,
+            &format!("/v2/files/{person_held}/meta?path=true"),
+            Some(&token_a),
+            &[],
+            Body::empty(),
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+
+    // 5. Caller::Session cannot DELETE files it did not create, even if granted and unheld.
+    {
+        let mut s = Service::open(&f.state).unwrap();
+        let holder_a = format!("session/{}", task_a.id);
+        manifest::set_holder(&mut s.db, &person_granted, &holder_a, false).unwrap();
+    }
+    for not_mine in [&person_clean, &b_clean, &person_granted, &person_delivered] {
+        let (code, _, _) = fetch(
+            &f.app,
+            Method::DELETE,
+            &format!("/v2/files/{not_mine}"),
+            Some(&token_a),
+            &[],
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(code, StatusCode::FORBIDDEN, "must not trash {not_mine}");
+    }
+    assert_eq!(
+        fetch(
+            &f.app,
+            Method::DELETE,
+            &format!("/v2/files/{a_clean}"),
+            Some(&token_a),
+            &[],
+            Body::empty(),
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
 }
