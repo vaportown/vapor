@@ -32,6 +32,7 @@ fn sample_tag_precedes_the_numbers_and_unknown_content_is_rejected() {
     let sample = Sample::Generation {
         output_tokens: 17,
         generation_ms: 920,
+        clock: None,
     };
     let encoded = serde_json::to_string(&sample).unwrap();
     assert_eq!(
@@ -45,6 +46,94 @@ fn sample_tag_precedes_the_numbers_and_unknown_content_is_rejected() {
         r#"{"unknown":{}}"#,
     ] {
         assert!(serde_json::from_str::<Sample>(invalid).is_err());
+    }
+}
+
+// spec[verify health.development.revisions]
+// spec[verify health.measurement.content]
+#[test]
+fn codex_turn_clocks_keep_the_exact_v1_sample_and_their_own_denominator() {
+    let fixture = Fixture::new();
+    let host = fixture.health();
+    host.configure(true).unwrap();
+    let legacy = r#"{"generation":{"output_tokens":40,"generation_ms":800}}"#;
+    let old = serde_json::from_str::<Sample>(legacy).unwrap();
+    let extra = legacy.replace("800", "800,\"clock\":{}");
+    assert!(serde_json::from_str::<Sample>(&extra).is_err());
+    let writer = host.writer().unwrap().unwrap();
+    writer
+        .append(context(), &old, Some("first"), "v1", 1)
+        .unwrap();
+    writer
+        .db
+        .exec_batch("ALTER TABLE samples DROP COLUMN turn_clock;")
+        .unwrap();
+    drop(writer);
+
+    let writer = host.writer().unwrap().unwrap();
+    let fresh = Sample::Generation {
+        output_tokens: 40,
+        generation_ms: 800,
+        clock: Some(TurnClock {
+            tool_ms: 1200,
+            overlap_ms: 550,
+            turn_ms: 2350,
+        }),
+    };
+    let put = |sample, key| {
+        writer
+            .append(context(), sample, Some(key), "v2", 2)
+            .unwrap()
+    };
+    assert!(put(&fresh, "new"));
+    assert!(!put(&fresh, "new"));
+    assert!(put(&old, "without"));
+    let rows = writer
+        .db
+        .query("SELECT data, turn_clock FROM samples ORDER BY seq", &[])
+        .unwrap();
+    assert_eq!(rows.len(), 3);
+    for row in &rows {
+        assert_eq!(row.get_string(0), legacy);
+        assert_eq!(row.json::<Sample>(0).unwrap(), old);
+    }
+    assert_eq!(
+        rows[1].get_string(1),
+        r#"{"tool_ms":1200,"overlap_ms":550,"turn_ms":2350}"#
+    );
+    assert!(rows[0].get_opt_string(1).is_none() && rows[2].get_opt_string(1).is_none());
+    let report = host.read(context(), "v2", 3).unwrap();
+    assert!(report.previous.unwrap().output.codex_turns.is_none());
+    assert_eq!(report.current.observations, 2);
+    assert_eq!(report.current.output.tokens_per_second.count, 2);
+    let clock = report.current.output.codex_turns.unwrap();
+    assert_eq!(clock.count, 1);
+    assert_eq!(
+        (
+            clock.tool_only_ms,
+            clock.message_only_ms,
+            clock.overlap_ms,
+            clock.other_ms
+        ),
+        (650, 250, 550, 900)
+    );
+
+    // A malformed optional reading must not invalidate the original rate.
+    for bad in [
+        "{}",
+        r#"{"tool_ms":4,"overlap_ms":5,"turn_ms":901}"#,
+        r#"{"tool_ms":300,"overlap_ms":0,"turn_ms":1099}"#,
+    ] {
+        writer
+            .db
+            .execute(
+                "UPDATE samples SET turn_clock=? WHERE turn_clock IS NOT NULL",
+                &[bad.into()],
+            )
+            .unwrap();
+        let output = host.read(context(), "v2", 3).unwrap().current.output;
+        assert_eq!(output.tokens_per_second.count, 2);
+        assert!(output.codex_turns.is_none());
     }
 }
 
@@ -275,14 +364,17 @@ fn percentiles_and_rates_use_only_matching_evidence_and_merge_counts() {
         Sample::Generation {
             output_tokens: 100,
             generation_ms: 2_000,
+            clock: None,
         },
         Sample::Generation {
             output_tokens: 250,
             generation_ms: 1_000,
+            clock: None,
         },
         Sample::Generation {
             output_tokens: 123,
             generation_ms: 0,
+            clock: None,
         },
         Sample::Fuel {
             purpose: Purpose::User,

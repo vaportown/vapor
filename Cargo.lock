@@ -4484,6 +4484,7 @@ name = "vapor-providers"
 version = "0.7.34"
 dependencies = [
  "libc",
+ "miniz_oxide 0.9.1",
  "proptest",
  "rand 0.9.5",
  "serde",

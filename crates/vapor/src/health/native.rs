@@ -112,6 +112,11 @@ impl NativeTiming {
                     Sample::Generation {
                         output_tokens: output.tokens,
                         generation_ms: output.elapsed_ms,
+                        clock: timing.clock.map(|c| vapor_store::local_health::TurnClock {
+                            tool_ms: c.tool_ms,
+                            overlap_ms: c.overlap_ms,
+                            turn_ms: c.turn_ms,
+                        }),
                     },
                     Some(&operation),
                 );
@@ -163,7 +168,11 @@ mod tests {
         let records = r#"{"type":"session_meta","payload":{"id":"one","model_provider":"openai","source":"cli","cli_version":"1.3.5","cwd":"/work"}}
 {"type":"event_msg","payload":{"type":"task_started","turn_id":"t1","started_at":100}}
 {"type":"turn_context","payload":{"turn_id":"t1","model":"local-model"}}
+{"timestamp":"1970-01-01T00:01:40.900Z","type":"response_item","payload":{"type":"function_call","name":"private program","call_id":"private-handle","arguments":"private arguments"}}
 {"type":"event_msg","payload":{"type":"item_completed","turn_id":"t1","thread_id":"one","item":{"type":"AgentMessage","id":"a","content":[{"text":"private message"}]},"started_at_ms":100650,"completed_at_ms":101450,"content_token_count":40}}
+{"timestamp":"1970-01-01T00:01:41.600Z","type":"response_item","payload":{"type":"custom_tool_call","call_id":"other"}}
+{"timestamp":"1970-01-01T00:01:41.900Z","type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"other"}}
+{"timestamp":"1970-01-01T00:01:42.100Z","type":"response_item","payload":{"type":"function_call_output","call_id":"private-handle","output":"private result"}}
 {"type":"event_msg","payload":{"type":"task_complete","turn_id":"t1","started_at":100,"completed_at":102,"duration_ms":2350,"time_to_first_token_ms":480,"last_agent_message":"private response"}}
 "#;
         std::fs::write(&path, records).unwrap();
@@ -194,6 +203,16 @@ mod tests {
         assert_eq!(report.current.observations, 2);
         assert_eq!(report.current.output.first_token_ms.p50, Some(480));
         assert_eq!(report.current.output.tokens_per_second.p50, Some(50));
+        let measured = serde_json::to_value(&report.current).unwrap();
+        assert_eq!(
+            measured["output"]["codex_turns"],
+            serde_json::json!({
+                "count":1, "tool_only_ms":650, "message_only_ms":250,
+                "overlap_ms":550, "other_ms":900
+            })
+        );
+        // These are completed turns. They never become wrapper work observations.
+        assert_eq!(measured["work"]["tool_ms"], 0);
         assert_eq!(
             report.current.output.effective_api_tokens_per_second.p50,
             None
@@ -243,6 +262,10 @@ mod tests {
         assert_eq!(d.first_model_output_upper_ms.p50, Some(1429));
         let output = serde_json::to_string(&report).unwrap();
         for forbidden in [
+            "private program",
+            "private arguments",
+            "private-handle",
+            "private result",
             "private response",
             "private message",
             session,
@@ -252,6 +275,11 @@ mod tests {
             "/work",
         ] {
             assert!(!output.contains(forbidden));
+        }
+        // Inspect only the synthetic Health directory, including any SQLite journal.
+        for file in std::fs::read_dir(profile.join("health")).unwrap() {
+            let bytes = std::fs::read(file.unwrap().path()).unwrap();
+            assert!(!bytes.windows(b"private".len()).any(|w| w == b"private"));
         }
         health.configure(false).unwrap();
         health.configure(true).unwrap();
