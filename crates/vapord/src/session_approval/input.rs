@@ -1,0 +1,682 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+//! Exchange a person's next turn only with the enrolled process. Keep this path
+//! outside the relay and outside the general message and terminal interfaces.
+
+use super::*;
+use axum::http::Uri;
+use vapor_proto::{
+    LeaseToken,
+    selection_effects::{SelectionPresence, request_id},
+    session_input::*,
+};
+use vapor_store::{VaporStore, selection_effects::Refusal};
+
+pub(super) struct Offer {
+    target: Target,
+    lease: LeaseToken,
+    wrapper_generation: String,
+    receiver: SelectionPresence,
+    child_birth: String,
+    idle: bool,
+    last: Instant,
+    waiting: bool,
+    // At most one reply may be queued, at the head. Its idle window belongs
+    // to this live offer. A replacement generation cannot claim its turns.
+    reply: Option<String>,
+    poll: u64,
+    prompt_revision: u64,
+}
+
+pub(super) fn routes() -> Router<DaemonState> {
+    Router::new()
+        .route("/session-input/read", post(handle))
+        .route("/session-input/send", post(handle))
+        .route("/session-input/status", post(handle))
+        .route("/session-input/cancel", post(handle))
+        .route("/session-input/receive", post(handle))
+        .route("/session-input/settle", post(handle))
+}
+fn storage(e: Refusal) -> Error {
+    match e {
+        Refusal::Conflict => Error::CONFLICT,
+        Refusal::Unavailable => Error::NOT_FOUND,
+        Refusal::Storage => Error::SERVICE_UNAVAILABLE,
+    }
+}
+fn answer<T: serde::Serialize>(value: T) -> Response {
+    ([(header::CACHE_CONTROL, "no-store")], Json(value)).into_response()
+}
+fn decode<T: serde::de::DeserializeOwned>(b: &Bytes) -> Result<T, Error> {
+    serde_json::from_slice(b).map_err(|_| Error::BAD_REQUEST)
+}
+
+enum Action {
+    Read(Subject),
+    Send(SendInput),
+    Receive(ReceiveInput),
+    Settle(SettleInput),
+}
+async fn handle(
+    State(state): State<DaemonState>,
+    Extension(guard): Extension<Arc<Guard>>,
+    peer: Option<Extension<ConnectInfo<Peer>>>,
+    (headers, uri): (HeaderMap, Uri),
+    body: Bytes,
+) -> Result<Response, Error> {
+    let op = uri.path().rsplit('/').next().ok_or(Error::NOT_FOUND)?;
+    let peer = peer.map(|v| v.0.0);
+    let writer = guard.authenticated_writer(&headers).map_err(|e| e.0)?;
+    if matches!(op, "receive" | "settle") {
+        if !matches!(writer, Writer::Wrapper { .. }) {
+            return Err(Error::FORBIDDEN);
+        }
+    } else {
+        if let Some(r) = crate::http::local_person_refusal(&state, &guard, &headers, peer) {
+            return Ok(r);
+        }
+        if peer.is_none() {
+            return Err(Error::FORBIDDEN);
+        }
+    }
+    let op = op.to_owned();
+    crate::blocking::run(move || {
+        let db = state
+            .vapor_store()
+            .map_err(|_| Error::SERVICE_UNAVAILABLE)?;
+        let (wrapper, action) = match op.as_str() {
+            "status" | "cancel" => {
+                let key: InputKey = decode(&body)?;
+                if key.subject.host_id != state.host_id().0
+                    || !request_id(&key.request_id)
+                    || !key.subject.valid()
+                {
+                    return Err(Error::BAD_REQUEST);
+                }
+                return db
+                    .input_status(&key, DaemonState::now_secs(), op == "cancel")
+                    .map(answer)
+                    .map_err(storage);
+            }
+            "read" => {
+                let s: Subject = decode(&body)?;
+                (s.session_id.clone(), Action::Read(s))
+            }
+            "send" => {
+                let send: SendInput = decode(&body)?;
+                if !valid_text(&send.text) || !request_id(&send.request_id) {
+                    return Err(Error::BAD_REQUEST);
+                }
+                (send.target.subject.session_id.clone(), Action::Send(send))
+            }
+            "receive" | "settle" => {
+                let Writer::Wrapper { session } = &writer else {
+                    return Err(Error::FORBIDDEN);
+                };
+                let action = if op == "receive" {
+                    let p: ReceiveInput = decode(&body)?;
+                    if p.session_id != *session {
+                        return Err(Error::FORBIDDEN);
+                    }
+                    Action::Receive(p)
+                } else {
+                    Action::Settle(decode(&body)?)
+                };
+                (session.clone(), action)
+            }
+            _ => return Err(Error::NOT_FOUND),
+        };
+        let id = state
+            .task_id_for_session(&wrapper)
+            .ok_or(Error::NOT_FOUND)?;
+        let caller = if matches!(writer, Writer::Wrapper { .. }) {
+            Some(peer_pid(&state, &id, peer)?)
+        } else {
+            None
+        };
+        let bearer = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.strip_prefix("Bearer "))
+            .ok_or(Error::FORBIDDEN)?;
+        // Lock order matches approval synchronization. Never wait for the ledger
+        // while holding the task or wrapper lock.
+        let ledger = state.ledger().blocking_read();
+        let now = DaemonState::now_secs();
+        let mut leases = ledger
+            .leases()
+            .filter(|l| l.session_id.0 == wrapper && l.expires_at_secs > now);
+        let lease = leases.next().ok_or(Error::CONFLICT)?;
+        if leases.next().is_some()
+            || (&lease.host_id != state.host_id()
+                && lease.host_id.0 != "local"
+                && lease.host_id.0 != crate::state::local_hostname())
+        {
+            return Err(Error::CONFLICT);
+        }
+        let result = state
+            .with_approval_task(&id, |task| {
+                let (subject, pid) = binding(&state, task)?;
+                if subject.session_id != wrapper
+                    || caller.is_some_and(|p| p != pid)
+                    || task.account_id.as_ref() != Some(&lease.account_id)
+                    || task.provider != lease.provider
+                {
+                    return Err(Error::CONFLICT);
+                }
+                let birth = vapor_os::peer::process_birth(pid).ok_or(Error::NOT_FOUND)?;
+                let mut sessions = state
+                    .approval_controls()
+                    .0
+                    .lock()
+                    .map_err(|_| Error::SERVICE_UNAVAILABLE)?;
+                let live = sessions
+                    .get_mut(&wrapper)
+                    .filter(|l| {
+                        l.subject == subject
+                            && l.pid == pid
+                            && l.process_birth.as_ref() == Some(&birth)
+                            && l.seen.elapsed() < FRESH
+                    })
+                    .ok_or(Error::NOT_FOUND)?;
+                if let Action::Receive(p) = &action {
+                    // Reject late polls before a stale child can change the registered
+                    // recipient or spend a new turn.
+                    if p.poll == 0
+                        || live.input.as_ref().is_some_and(|old| p.poll <= old.poll)
+                        || p.instance != live.instance
+                        || p.binding.pid != pid
+                        || p.binding.child_pid == 0
+                        || p.binding.payer != lease.account_id.0
+                        || p.binding.provider != lease.provider
+                    {
+                        return Err(Error::CONFLICT);
+                    }
+                    let receiver = SelectionPresence {
+                        session_id: subject.task_id.clone(),
+                        binding: p.binding.clone(),
+                    };
+                    let child_birth = vapor_os::peer::process_birth(p.binding.child_pid)
+                        .ok_or(Error::NOT_FOUND)?;
+                    let generation = state
+                        .tokens()
+                        .register_selection_recipient(&wrapper, bearer, &receiver)
+                        .ok_or(Error::FORBIDDEN)?;
+                    if live.input.as_ref().is_none_or(|old| {
+                        old.lease != lease.token
+                            || old.wrapper_generation != generation
+                            || old.child_birth != child_birth
+                            || old.receiver != receiver
+                    }) {
+                        let mut nonce = crate::local_auth::generate()
+                            .map_err(|_| Error::SERVICE_UNAVAILABLE)?;
+                        nonce.truncate(32);
+                        live.input = Some(Offer {
+                            target: Target {
+                                subject: subject.clone(),
+                                instance: live.instance.clone(),
+                                generation: nonce,
+                            },
+                            lease: lease.token,
+                            wrapper_generation: generation,
+                            receiver,
+                            child_birth,
+                            idle: false,
+                            last: Instant::now(),
+                            waiting: false,
+                            reply: None,
+                            poll: 0,
+                            prompt_revision: p.prompt_revision,
+                        });
+                    }
+                }
+                let input = live.input.as_mut().ok_or(Error::NOT_FOUND)?;
+                if input.lease != lease.token
+                    || !state.tokens().selection_recipient_current(
+                        &wrapper,
+                        &input.wrapper_generation,
+                        &input.receiver,
+                    )
+                    || vapor_os::peer::process_birth(input.receiver.binding.child_pid).as_ref()
+                        != Some(&input.child_birth)
+                {
+                    return Err(Error::CONFLICT);
+                }
+                let enqueue = matches!(action, Action::Send(_));
+                let response = input.exchange(&state, &db, task, action, now)?;
+                if enqueue && input.waiting {
+                    live.wake.send_replace(());
+                }
+                Ok(response)
+            })
+            .ok_or(Error::NOT_FOUND)??;
+        if guard.authenticated_writer(&headers).ok() != Some(writer)
+            || state.event_log().is_closing()
+        {
+            return Err(Error::FORBIDDEN);
+        }
+        Ok(result)
+    })
+    .await
+    .unwrap_or(Err(Error::SERVICE_UNAVAILABLE))
+}
+
+impl Offer {
+    fn exchange(
+        &mut self,
+        state: &DaemonState,
+        db: &VaporStore,
+        task: &TaskRecord,
+        action: Action,
+        now: u64,
+    ) -> Result<Response, Error> {
+        let available =
+            task.attention.is_none() && matches!(task.state, TaskState::Working | TaskState::Idle);
+        let fresh = self.last.elapsed() < Duration::from_secs(10);
+        let prompt = available && task.state == TaskState::Idle;
+        if !prompt
+            || !fresh
+            || matches!(&action, Action::Receive(p) if !p.idle || self.prompt_revision != p.prompt_revision)
+        {
+            self.idle = false;
+        }
+        if !self.idle
+            && let Some(id) = &self.reply
+        {
+            db.refuse_interrupted_reply(&self.target, id, now)
+                .map_err(storage)?;
+            self.reply = None;
+        }
+        match action {
+            Action::Read(subject) => {
+                if !available || !fresh || subject != self.target.subject {
+                    return Err(Error::NOT_FOUND);
+                }
+                Ok(answer(Availability {
+                    target: self.target.clone(),
+                    prompt_revision: self.prompt_revision,
+                    idle: self.idle,
+                }))
+            }
+            Action::Send(send) => {
+                if !available
+                    || !fresh
+                    || send.target != self.target
+                    || (send.timing == Timing::Reply
+                        && (!self.idle || send.prompt_revision != self.prompt_revision))
+                {
+                    return Err(Error::CONFLICT);
+                }
+                let receipt = state
+                    .with_forum_quote_check(|check| {
+                        if !check(&send.text)? {
+                            return Ok(Err(Refusal::Unavailable));
+                        }
+                        Ok(db.queue_input(&send, now))
+                    })
+                    .map_err(|_| Error::SERVICE_UNAVAILABLE)?
+                    .map_err(storage)?;
+                if receipt.phase == Phase::Queued {
+                    self.waiting = true;
+                    if send.timing == Timing::Reply {
+                        self.reply = Some(send.request_id);
+                    }
+                }
+                Ok(answer(receipt))
+            }
+            Action::Receive(p) => {
+                // The serial wrapper finishes any previous turn in hand before it
+                // polls again. A lost settlement leaves that receipt uncertain.
+                self.last = Instant::now();
+                self.poll = p.poll;
+                self.prompt_revision = p.prompt_revision;
+                self.idle = p.idle && prompt;
+                if !self.idle || !self.waiting {
+                    return Ok(answer(None::<ClaimedInput>));
+                }
+                let claim = state
+                    .with_forum_quote_check(|check| {
+                        Ok(db.claim_input(&self.target, &p.binding, now, check))
+                    })
+                    .map_err(|_| Error::SERVICE_UNAVAILABLE)?
+                    .map_err(storage)?;
+                self.reply = None;
+                self.waiting = claim.is_some();
+                self.idle = claim.is_none();
+                Ok(answer(claim))
+            }
+            Action::Settle(done) => db
+                .settle_input(&self.target, &done)
+                .map(answer)
+                .map_err(storage),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{http, state::DaemonState};
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+    };
+    use tower::ServiceExt;
+
+    // spec[verify session.commands.durable+2]
+    #[tokio::test]
+    async fn session_input_bound_to_the_selected_wrapper_until_one_submission() {
+        use super::*;
+        use axum::body::to_bytes;
+        use serde_json::{Value, json};
+        use vapor_proto::{
+            AccountRecord, AdoptSessionRequest, Lease, ModelTier, ProviderKind, SessionId,
+            session_approval::PermissionMode,
+        };
+        let pid = std::process::id();
+        let Some(_) = vapor_os::peer::process_birth(pid) else {
+            return;
+        };
+        let state = DaemonState::new(Default::default(), None, None);
+        let person = "fixture-person";
+        state.set_local_token(person.into());
+        let now = DaemonState::now_secs();
+        let account: AccountRecord = serde_json::from_value(json!({
+            "id":"codex:test", "provider":"codex", "label":"Fixture", "readiness":"ready",
+            "active_sessions":0,"active_frontier_sessions":0,"supports_images":true,
+            "usage":{"observed_at_secs":now,"groups":[],"earned_reset_available":false}
+        }))
+        .unwrap();
+        state.ledger().write().await.upsert_account(account.clone());
+        let mut destinations = Vec::new();
+        for (n, name) in [(1, "first"), (2, "second")] {
+            let session_id = SessionId(name.into());
+            state.ledger().write().await.restore_leases(
+                vec![Lease {
+                    token: LeaseToken(n),
+                    session_id: session_id.clone(),
+                    host_id: state.host_id().clone(),
+                    account_id: account.id.clone(),
+                    provider: ProviderKind::Codex,
+                    tier: ModelTier::Standard,
+                    acquired_at_secs: now,
+                    expires_at_secs: now + 120,
+                }],
+                now,
+            );
+            let task = state
+                .adopt_session(AdoptSessionRequest {
+                    pid,
+                    host_id: Some(state.host_id().clone()),
+                    session_id,
+                    account_id: account.id.clone(),
+                    provider: ProviderKind::Codex,
+                    cwd: "/same/project".into(),
+                    rex_session: None,
+                    rex_block: None,
+                    native_session_id: None,
+                })
+                .await
+                .unwrap();
+            let instance = format!("{n:032x}");
+            let (token, _) = state.tokens().issue(name, "fixture").unwrap().unwrap();
+            let sync = Synchronize {
+                session_id: name.into(),
+                instance: instance.clone(),
+                sequence: 1,
+                applied_revision: None,
+                limits: Limits {
+                    permissions: PermissionMode::Review,
+                    launch_questions: false,
+                    transient_retries: false,
+                },
+            };
+            synchronize(&state, Some(Peer::Process(pid)), &sync, true).unwrap();
+            let p = json!({"session_id":name,"instance":instance,"idle":false,"poll":1,"prompt_revision":1,
+                "binding":{"pid":pid,"child_pid":pid,"provider":"codex","payer":"codex:test"}});
+            destinations.push((token, p, task));
+        }
+        let router = http::router(state.clone());
+        let call = |op: &str, actor: &str, data: &Value| {
+            let app = router.clone();
+            let pointer = if actor == person { 1 } else { pid };
+            let request = Request::post(format!("/v2/session-input/{op}"))
+                .extension(ConnectInfo(Peer::Process(pointer)))
+                .header("host", "127.0.0.1:7845")
+                .header("authorization", format!("Bearer {actor}"))
+                .header("content-type", "application/json")
+                .body(Body::from(data.to_string()))
+                .unwrap();
+            async move {
+                let response = app.oneshot(request).await.unwrap();
+                let code = response.status();
+                let bytes = to_bytes(response.into_body(), 8192).await.unwrap();
+                (
+                    code,
+                    serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null),
+                )
+            }
+        };
+        for (who, p, _) in &destinations {
+            assert_eq!(call("receive", who, p).await, (StatusCode::OK, Value::Null));
+        }
+        let (first, a, mut task_a) = destinations.remove(0);
+        let (second, mut b, mut task_b) = destinations.remove(0);
+        let mut sequence = 1;
+        let mut frame = |idle: bool, revision: u64| {
+            sequence += 1;
+            b["poll"] = json!(sequence);
+            b["idle"] = json!(idle);
+            b["prompt_revision"] = json!(revision);
+            b.clone()
+        };
+        assert_eq!(task_a.title, task_b.title);
+        let subject = json!(binding(&state, &task_b).unwrap().0);
+        let (code, offered) = call("read", person, &subject).await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(offered["idle"], false);
+        let id = "a".repeat(32);
+        assert_eq!(offered["prompt_revision"], 1);
+        let mut send = json!({"request_id":id,"target":offered["target"],
+            "prompt_revision":offered["prompt_revision"],"text":"Keep  both examples","timing":"reply"});
+        assert_eq!(call("send", person, &send).await.0, StatusCode::CONFLICT);
+        send["timing"] = json!("queue");
+        for _ in 0..2 {
+            assert_eq!(call("send", person, &send).await.1["phase"], "queued");
+        }
+        let busy = frame(false, 1);
+        assert_eq!(
+            call("receive", &second, &busy).await,
+            (StatusCode::OK, Value::Null)
+        );
+        assert_eq!(
+            call("receive", &first, &busy).await.0,
+            StatusCode::FORBIDDEN
+        );
+        task_a.state = TaskState::Idle;
+        task_b.state = TaskState::Idle;
+        state.hold_tasks().upsert(task_a);
+        state.hold_tasks().upsert(task_b.clone());
+        let mut other = a;
+        other["idle"] = json!(true);
+        other["poll"] = json!(2);
+        other["prompt_revision"] = json!(2);
+        assert_eq!(
+            call("receive", &first, &other).await,
+            (StatusCode::OK, Value::Null)
+        );
+        let ready = frame(true, 2);
+        let (code, claimed) = call("receive", &second, &ready).await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(claimed["text"], "Keep  both examples");
+        assert_eq!(claimed["request_id"], id);
+        for replay in [&ready, &busy] {
+            assert_eq!(
+                call("receive", &second, replay).await.0,
+                StatusCode::CONFLICT
+            );
+        }
+        let key = json!({"subject":subject,"request_id":id});
+        assert_eq!(
+            call("status", person, &key).await.1["phase"],
+            "outcome_unknown"
+        );
+        let done = json!({"request_id":id,"observation":"submitted"});
+        assert_eq!(call("settle", &first, &done).await.0, StatusCode::NOT_FOUND);
+        assert_eq!(call("settle", &second, &done).await.1["phase"], "submitted");
+        assert_eq!(call("cancel", person, &key).await.1["phase"], "submitted");
+        let mut revision = 4;
+        assert_eq!(
+            call("receive", &second, &frame(true, revision)).await,
+            (StatusCode::OK, Value::Null)
+        );
+        assert_eq!(call("read", person, &subject).await.1["idle"], true);
+        // A new idle frame cannot authorize an old immediate reply. A queued turn
+        // may follow the same conversation across a change of prompt.
+        for (immediate, queued, interruption) in [
+            ("b", "c", "busy"),
+            ("d", "e", "stale"),
+            ("f", "1", "between polls"),
+            ("4", "5", "attention"),
+        ] {
+            send["timing"] = json!("reply");
+            send["request_id"] = json!(immediate.repeat(32));
+            send["prompt_revision"] = json!(revision - 1);
+            assert_eq!(call("send", person, &send).await.0, StatusCode::CONFLICT);
+            send["prompt_revision"] = json!(revision);
+            assert_eq!(call("send", person, &send).await.1["phase"], "queued");
+            let reply = json!({"subject":subject,"request_id":send["request_id"]});
+            send["timing"] = json!("queue");
+            send["prompt_revision"] = json!(1);
+            send["request_id"] = json!(queued.repeat(32));
+            assert_eq!(call("send", person, &send).await.1["phase"], "queued");
+            match interruption {
+                "busy" => assert_eq!(
+                    call("receive", &second, &frame(false, revision)).await,
+                    (StatusCode::OK, Value::Null)
+                ),
+                "stale" => {
+                    state
+                        .approval_controls()
+                        .0
+                        .lock()
+                        .unwrap()
+                        .get_mut("second")
+                        .unwrap()
+                        .input
+                        .as_mut()
+                        .unwrap()
+                        .last -= std::time::Duration::from_secs(11)
+                }
+                "attention" => {
+                    task_b.state = TaskState::Waiting;
+                    state.hold_tasks().upsert(task_b.clone());
+                    assert_eq!(
+                        call("read", person, &subject).await.0,
+                        StatusCode::NOT_FOUND
+                    );
+                    task_b.state = TaskState::Idle;
+                    state.hold_tasks().upsert(task_b.clone());
+                }
+                _ => revision += 2,
+            }
+            let (code, claim) = call("receive", &second, &frame(true, revision)).await;
+            assert_eq!(code, StatusCode::OK);
+            assert_eq!(claim["request_id"], send["request_id"], "{interruption}");
+            assert_eq!(call("status", person, &reply).await.1["phase"], "refused");
+            let settled = json!({"request_id":send["request_id"],"observation":"submitted"});
+            assert_eq!(
+                call("settle", &second, &settled).await.1["phase"],
+                "submitted"
+            );
+            revision += 2;
+            assert_eq!(
+                call("receive", &second, &frame(true, revision)).await,
+                (StatusCode::OK, Value::Null)
+            );
+        }
+        // Lose a settlement. The wrapper finishes before its next poll. No
+        // duplicate poll or late settlement may grant or erase another claim.
+        let lost_id = "2".repeat(32);
+        send["request_id"] = json!(lost_id);
+        send["timing"] = json!("reply");
+        send["prompt_revision"] = json!(revision);
+        assert_eq!(call("send", person, &send).await.1["phase"], "queued");
+        let poll = frame(true, revision);
+        assert_eq!(
+            call("receive", &second, &poll).await.1["request_id"],
+            lost_id
+        );
+        send["request_id"] = json!("3".repeat(32));
+        send["timing"] = json!("queue");
+        assert_eq!(call("send", person, &send).await.1["phase"], "queued");
+        assert_eq!(
+            call("receive", &second, &poll).await.0,
+            StatusCode::CONFLICT
+        );
+        let next = frame(true, revision + 2);
+        assert_eq!(
+            call("receive", &second, &next).await.1["request_id"],
+            send["request_id"]
+        );
+        let lost = json!({"subject": subject, "request_id":lost_id});
+        assert_eq!(
+            call("status", person, &lost).await.1["phase"],
+            "outcome_unknown"
+        );
+        let late = json!({"request_id":lost_id,"observation":"submitted"});
+        assert_eq!(call("settle", &second, &late).await.1["phase"], "submitted");
+        assert_eq!(call("read", person, &subject).await.1["idle"], false);
+        state.ledger().write().await.release(LeaseToken(2));
+        assert_eq!(
+            call("receive", &second, &frame(true, revision + 2)).await.0,
+            StatusCode::CONFLICT
+        );
+        assert_eq!(call("read", person, &subject).await.0, StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn session_input_routes_separate_the_person_from_both_agent_and_wrapper() {
+        let state = DaemonState::new(Default::default(), None, None);
+        state.set_local_token("fixture-person".into());
+        let (wrapper, agent) = state.tokens().issue("one", "first").unwrap().unwrap();
+        let local = http::router(state.clone());
+        let relay = http::relay_router(state);
+        let req = |path: &str, who: &str| {
+            Request::post(format!("/v2/session-input/{path}"))
+                .header("host", "127.0.0.1:7845")
+                .header("authorization", format!("Bearer {who}"))
+                .header("content-type", "application/json")
+                .body(Body::from("{}"))
+                .unwrap()
+        };
+        for path in ["read", "send", "status", "cancel", "receive", "settle"] {
+            let wrong = if matches!(path, "receive" | "settle") {
+                "fixture-person"
+            } else {
+                &wrapper
+            };
+            for who in [agent.as_str(), wrong] {
+                assert_eq!(
+                    local
+                        .clone()
+                        .oneshot(req(path, who))
+                        .await
+                        .unwrap()
+                        .status(),
+                    StatusCode::FORBIDDEN,
+                    "{path}"
+                );
+            }
+            assert!(
+                !relay
+                    .clone()
+                    .oneshot(req(path, "fixture-person"))
+                    .await
+                    .unwrap()
+                    .status()
+                    .is_success()
+            );
+        }
+    }
+}

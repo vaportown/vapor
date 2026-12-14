@@ -29,8 +29,9 @@ pub use classify::{
     classify_claude_code, classify_claude_code_lines, classify_codex, classify_codex_lines,
     classify_lines, claude_limited_model, claude_limited_model_lines, offers_paid_usage,
     offers_paid_usage_lines, prompt_echo, read_claude_limit_menu, shows_draft, shows_draft_lines,
+    working_composer_cleared,
 };
-pub use codex_screen::codex_dialog_visible;
+pub use codex_screen::{codex_dialog_visible, codex_reply_ambiguous};
 pub use folder_question::{
     FolderQuestion, FolderStep, read_folder_question, read_folder_question_lines,
 };

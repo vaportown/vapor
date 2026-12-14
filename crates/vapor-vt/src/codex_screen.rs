@@ -303,6 +303,26 @@ fn empty_prompt(prompt: &str) -> bool {
         || eq_norm_words(text, "ask a follow-up question")
 }
 
+/// Whether the first row of a proposed reply would read as a choice or an
+/// empty editor. Refuse it before typing rather than pressing Enter on a menu.
+#[must_use]
+pub fn codex_reply_ambiguous(text: &str) -> bool {
+    let row = format!("› {text}");
+    menu_option(&row).is_some() || empty_prompt(&row)
+}
+
+/// A working status can coexist with an unsent draft. Check the main editor.
+pub(crate) fn working_cleared(lines: &[String]) -> bool {
+    let cleared = |pane: &[String]| {
+        editor(pane)
+            .is_some_and(|e| e.empty && working_above(pane, e.row) && !dialog_above(pane, e.row))
+    };
+    if let Some((left, right, _)) = split_side_panes(lines) {
+        return main_holds_focus(&left, &right) && cleared(&left);
+    }
+    cleared(lines)
+}
+
 /// The editor: the lowest row that opens with the prompt mark in the first column, a draft's
 /// further rows indented under it, then status rows and nothing else. A numbered or
 /// yes-or-no row under the mark is a menu's choice, and no editor.
@@ -906,6 +926,28 @@ pub(crate) fn read(lines: &[String]) -> Reading {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_reply_avoids_choice_rows_and_the_clients_own_placeholders() {
+        for text in [
+            "Yes, keep  both résumé files.",
+            "No",
+            "deny",
+            "1. One",
+            "[2] Two",
+            "Ask Codex to do anything",
+        ] {
+            assert!(codex_reply_ambiguous(text), "{text}");
+        }
+        for text in [
+            "Keep  both résumé files.",
+            "Yesterday",
+            "Now",
+            "Please allow time.",
+        ] {
+            assert!(!codex_reply_ambiguous(text), "{text}");
+        }
+    }
 
     const BACK: &str = "  2. Back to Agent Command Center";
     const NOTE: [&str; 2] = [

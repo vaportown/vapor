@@ -2035,10 +2035,56 @@ struct CopyTakenBack {
     to_id: Option<String>,
 }
 
+#[derive(Default)]
+pub(crate) struct InboxWatch {
+    recipient: Mutex<InboxRecipient>,
+    pub(crate) wake: Arc<tokio::sync::Notify>,
+}
+
+impl InboxWatch {
+    pub(crate) fn snapshot(&self) -> InboxRecipient {
+        self.recipient
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+}
+
+/// A claim can spend only the uninterrupted idle opportunity that requested it.
+/// A busy frame followed by the same empty prompt invalidates a late response.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub(crate) struct InboxRecipient {
+    pub(crate) binding: Option<vapor_proto::selection_effects::SelectionBinding>,
+    pub(crate) idle: bool,
+    pub(crate) revision: u64,
+}
+
+impl InboxRecipient {
+    fn observe(&mut self, child: u32, provider: ProviderKind, payer: &str, idle: bool) -> bool {
+        let idle = idle && child != 0;
+        let changed = self.binding.as_ref().map_or(child != 0, |b| {
+            b.child_pid != child || b.provider != provider || b.payer != payer
+        });
+        if changed {
+            self.binding = (child != 0).then(|| vapor_proto::selection_effects::SelectionBinding {
+                pid: std::process::id(),
+                child_pid: child,
+                provider,
+                payer: payer.to_owned(),
+            });
+        }
+        if changed || idle != self.idle {
+            self.revision = self.revision.wrapping_add(1);
+            self.idle = idle;
+            return true;
+        }
+        false
+    }
+}
+
 /// Where the session gets the daemon's messages for it, and reports what became of them.
 struct InboxLink {
-    selection_recipient:
-        Option<Arc<Mutex<Option<vapor_proto::selection_effects::SelectionBinding>>>>,
+    inbox_recipient: Option<Arc<InboxWatch>>,
     messages: mpsc::Receiver<InboxMessage>,
     settle: Box<dyn Fn(String, &'static str) + Send + Sync>,
     /// Set while the session would take a message.
@@ -2622,7 +2668,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         F: Fn(String, &'static str) + Send + Sync + 'static,
     {
         self.inbox = Some(InboxLink {
-            selection_recipient: None,
+            inbox_recipient: None,
             messages,
             settle: Box::new(settle),
             idle,
@@ -2647,7 +2693,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         F: Fn(String, &'static str) + Send + Sync + 'static,
     {
         self.inbox = Some(InboxLink {
-            selection_recipient: None,
+            inbox_recipient: None,
             messages,
             settle: Box::new(settle),
             idle,
@@ -2657,12 +2703,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         self
     }
 
-    pub(crate) fn with_selection_recipient(
-        mut self,
-        recipient: Arc<Mutex<Option<vapor_proto::selection_effects::SelectionBinding>>>,
-    ) -> Self {
+    pub(crate) fn with_inbox_recipient(mut self, recipient: Arc<InboxWatch>) -> Self {
         if let Some(link) = &mut self.inbox {
-            link.selection_recipient = Some(recipient)
+            link.inbox_recipient = Some(recipient)
         }
         self
     }
@@ -3992,7 +4035,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     && !continuation.typing()
                     && !reminder_owns_frame
                     && !exit_requested;
-                let (inbox_seen, _, _) = compute_inbox_readiness(
+                let (mut inbox_seen, _, _) = compute_inbox_readiness(
                     seen,
                     view.at_empty_prompt,
                     active.screen.frame_complete() && rotation.phase() == RotationPhase::Running,
@@ -4003,22 +4046,25 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     link.readiness.is_some(),
                 );
                 let child = active.child.process_id().unwrap_or(0);
-                if let Some(slot) = &link.selection_recipient {
-                    let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
-                    if slot.as_ref().is_none_or(|b| {
-                        b.child_pid != child
-                            || b.provider != active.provider
-                            || b.payer != active.account.id.0
-                    }) {
-                        *slot = Some(vapor_proto::selection_effects::SelectionBinding {
-                            pid: std::process::id(),
-                            child_pid: child,
-                            provider: active.provider,
-                            payer: active.account.id.0.clone(),
-                        });
-                    }
-                }
+                let child = if rotation.active_lease().is_some_and(|lease| {
+                    lease.session_id == self.config.session_id
+                        && lease.provider == active.provider
+                        && lease.account_id == active.account.id
+                }) {
+                    child
+                } else {
+                    0
+                };
                 inbox.verify_selection_recipient(child, active.provider, &active.account.id.0);
+                if inbox.confirming_reply() {
+                    inbox_seen.at_empty_prompt = active.output_current()
+                        && (inbox_seen.at_empty_prompt
+                            || (inbox_seen.working
+                                && vapor_vt::working_composer_cleared(
+                                    to_vt_provider(active.provider),
+                                    &active.screen,
+                                )));
+                }
                 match inbox.tick(inbox_seen, &active.modes, &mut draft_shown) {
                     InboxAction::Type(bytes) => {
                         match active.send_turn(&bytes, &router, input_at_detection) {
@@ -4046,8 +4092,25 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         readiness.store(encoded, Ordering::Relaxed);
                     }
                 }
+                // A busy wrapper can advertise queueing. Only an idle one can claim a reply.
+                let poll_ready = poll_ready || (link.inbox_recipient.is_some() && !inbox.holding());
                 if link.idle.load(Ordering::Relaxed) != poll_ready {
                     link.idle.store(poll_ready, Ordering::Relaxed);
+                }
+                if let Some(slot) = &link.inbox_recipient {
+                    let idle = delivery_state == SessionDeliveryState::IdlePrompt
+                        && tracker.is_idle()
+                        && !router.has_draft()
+                        && router.input_current(input_at_detection)
+                        && active.output_current();
+                    let changed = slot
+                        .recipient
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .observe(child, active.provider, &active.account.id.0, idle);
+                    if changed && poll_ready && child != 0 {
+                        slot.wake.notify_one();
+                    }
                 }
             }
 
@@ -11583,6 +11646,30 @@ esac
         let lease = runner.acquire_provider_default(req).unwrap().unwrap();
         assert_eq!(lease.account_id, AccountId("claude:room".into()));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn person_reply_requires_an_uninterrupted_idle_child_and_payer() {
+        let mut recipient = InboxRecipient::default();
+        let provider = ProviderKind::Claude;
+        recipient.observe(42, provider, "first", true);
+        let offered = recipient.clone();
+        recipient.observe(42, provider, "first", true);
+        assert!(offered == recipient);
+        recipient.observe(42, provider, "first", false);
+        assert!(!recipient.idle);
+        recipient.observe(42, provider, "first", true);
+        assert!(
+            offered != recipient,
+            "a late claim cannot outlive a busy frame"
+        );
+        recipient.observe(42, provider, "second", false);
+        assert_eq!(recipient.binding.as_ref().unwrap().payer, "second");
+        assert!(!recipient.idle);
+        recipient.observe(43, provider, "second", true);
+        assert_eq!(recipient.binding.as_ref().unwrap().child_pid, 43);
+        recipient.observe(0, provider, "second", true);
+        assert!(recipient.binding.is_none() && !recipient.idle);
     }
 
     #[test]

@@ -27,6 +27,7 @@ use vapor_proto::{
 };
 
 mod checkpoint;
+mod input;
 
 const WATCH: Duration = Duration::from_secs(10);
 const FRESH: Duration = Duration::from_secs(30);
@@ -46,10 +47,12 @@ struct Presence {
     applied: Option<u32>,
     seen: Instant,
     wake: watch::Sender<()>,
+    input: Option<input::Offer>,
 }
 
 pub(crate) fn routes() -> Router<DaemonState> {
     Router::new()
+        .merge(input::routes())
         .route("/session-approval/read", post(read))
         .route("/session-approval/set", post(set))
         .route("/session-approval/sync", post(sync))
@@ -285,6 +288,7 @@ fn synchronize(
                 applied: None,
                 seen: now,
                 wake: watch::channel(()).0,
+                input: None,
             });
             if live.subject != subject
                 || live.pid != pid

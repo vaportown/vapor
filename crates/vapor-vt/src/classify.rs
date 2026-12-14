@@ -322,6 +322,25 @@ pub fn prompt_echo(provider: ProviderKind, screen: &VtScreen, prompt: &str) -> O
     (visible >= 24 && used >= width.min(screen.cols())).then_some(PromptEcho::AtEdge)
 }
 
+/// A running turn with no text left in the composer. A progress marker alone
+/// cannot confirm that Enter submitted a draft.
+#[must_use]
+pub fn working_composer_cleared(provider: ProviderKind, screen: &VtScreen) -> bool {
+    if !settled(screen) {
+        return false;
+    }
+    let lines = screen.visible_lines();
+    match provider {
+        ProviderKind::ClaudeCode => claude_screen::composer(&lines)
+            .is_some_and(|c| c.working && (c.empty || c.placeholder == Some(screen.cursor()))),
+        ProviderKind::Codex => codex_screen::working_cleared(&lines),
+        ProviderKind::Antigravity => matches!(
+            antigravity_screen::composer_rows(&lines),
+            Some((antigravity_screen::Composer::Working, [line], _)) if line.trim() == ">"
+        ),
+    }
+}
+
 /// Whether `screen` shows rows its client finished drawing for the current width. Inside a
 /// synchronized update or an escape sequence the screen is a mix of two frames, and after a
 /// change of width its rows are cut or padded, not redrawn. A reading of either could take
@@ -499,6 +518,41 @@ fn antigravity_state(lines: &[String], columns: Option<usize>) -> AntigravitySta
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn working_composer_must_drop_the_draft_to_confirm_enter() {
+        use crate::samples::*;
+        for (provider, working, marker, drafted, question) in [
+            (
+                ProviderKind::ClaudeCode,
+                CLAUDE_WORKING,
+                "❯ ",
+                "❯ Later",
+                CLAUDE_COMMAND_APPROVAL,
+            ),
+            (
+                ProviderKind::Codex,
+                CODEX_WORKING,
+                "› Ask Codex to do anything",
+                "› Later",
+                CODEX_FOLDER_QUESTION,
+            ),
+            (
+                ProviderKind::Antigravity,
+                ANTIGRAVITY_WORKING,
+                "\r\n>\r\n",
+                "\r\n> Later\r\n",
+                ANTIGRAVITY_COMMAND_APPROVAL,
+            ),
+        ] {
+            let cleared =
+                |frame: &str| working_composer_cleared(provider, &feed_screen(24, 80, frame));
+            assert!(cleared(working), "{provider:?}");
+            assert!(!cleared(&working.replace(marker, drafted)), "{provider:?}");
+            assert!(!cleared(question), "{provider:?}");
+            assert!(!cleared(&format!("{working}\x1b[")));
+        }
+    }
 
     const RULE: &str = "────────────────────────────────────────────────────────────";
 
