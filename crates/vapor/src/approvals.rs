@@ -301,6 +301,7 @@ pub const LEFT_STANDING: Duration = Duration::from_secs(90);
 
 /// Most arrow keys sent toward the approving choice before the request is left alone.
 const MAX_MOVES: u32 = 4;
+const MOVE_FAILED: &str = "Vapor could not reach the approving choice.";
 
 /// Let a split redraw finish without applying the folder-trust menu's pacing to
 /// a permission request that has already been read and judged.
@@ -358,14 +359,13 @@ enum End {
     Interrupted,
 }
 
-/// The caller may retry a confirmation only when the writer saw new
-/// output before attempting a write. A partial frame can start the grace
-/// period before the writer receives a key. Retries keep the first deadline.
+/// Only a key withheld for unread output can be retried. An arrow must
+/// move the pointer before the next key. All steps share one deadline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Confirmation {
     NotOffered,
     WaitingForFrame(Instant),
-    Offered(Instant),
+    Offered(Instant, FolderStep),
     Deferred(Instant),
 }
 
@@ -373,7 +373,7 @@ impl Confirmation {
     fn grace_start(self) -> Option<Instant> {
         match self {
             Self::NotOffered => None,
-            Self::WaitingForFrame(at) | Self::Offered(at) | Self::Deferred(at) => Some(at),
+            Self::WaitingForFrame(at) | Self::Offered(at, _) | Self::Deferred(at) => Some(at),
         }
     }
 }
@@ -401,8 +401,9 @@ struct Pending {
     /// frames carry neither a key nor proof that the client took one.
     hidden_until: Option<Instant>,
     reread_at: Option<Instant>,
-    acted_on: Option<ApprovalRequest>,
-    last_sent: Option<Instant>,
+    /// Distance to the approving choice before the last completed arrow write.
+    /// A deferred key or an old frame cannot undo that write.
+    last_move_distance: Option<usize>,
     moves: u32,
     judging: Option<std::sync::Arc<()>>,
     checking: Option<readings::Flight>,
@@ -815,10 +816,17 @@ impl Approver {
     /// leave the request waiting on Vapor, which reports it withdrawn if the client exits.
     pub fn key_written(&mut self, now: Instant) {
         if let Some(pending) = self.current.as_mut()
-            && matches!(pending.confirmation, Confirmation::Offered(_))
             && pending.phase == Phase::Approving
+            && let Confirmation::Offered(first, key) = pending.confirmation
         {
-            pending.phase = Phase::Pressed(now);
+            match key {
+                FolderStep::Confirm => pending.phase = Phase::Pressed(now),
+                FolderStep::MoveUp | FolderStep::MoveDown => {
+                    pending.moves += 1;
+                    pending.last_move_distance = Some(pending.distance_to_choice());
+                    pending.confirmation = Confirmation::WaitingForFrame(first);
+                }
+            }
         }
     }
 
@@ -828,10 +836,9 @@ impl Approver {
     pub(crate) fn key_deferred_for_output(&mut self) {
         if let Some(pending) = self.current.as_mut()
             && pending.phase == Phase::Approving
-            && let Confirmation::Offered(first) = pending.confirmation
+            && let Confirmation::Offered(first, _) = pending.confirmation
         {
             pending.confirmation = Confirmation::Deferred(first);
-            pending.acted_on = None;
         }
     }
 
@@ -940,7 +947,11 @@ impl Approver {
                 Phase::Pressed(_) => {
                     "Vapor wrote the answer but could not confirm that the client accepted it."
                 }
-                _ if matches!(done.confirmation, Confirmation::Offered(_)) => {
+                _ if matches!(
+                    done.confirmation,
+                    Confirmation::Offered(_, FolderStep::Confirm)
+                ) =>
+                {
                     "Vapor could not confirm that the answer reached the client."
                 }
                 _ => match end {
@@ -1228,9 +1239,12 @@ impl Approver {
         match pending.phase {
             // A write may have reached the client even if its flush failed.
             // Pointer motion cannot authorize another key on this request.
-            Phase::Approving if matches!(pending.confirmation, Confirmation::Offered(_)) => {}
+            Phase::Approving if matches!(pending.confirmation, Confirmation::Offered(..)) => {}
             Phase::Approving => {
                 // spec[impl approval-request.reread]
+                if pending.waiting_for_move() {
+                    return step;
+                }
                 let settle = pace.settle.min(APPROVAL_REDRAW_SETTLE);
                 let quiet = pace.output_quiet.min(settle).saturating_sub(visible_for);
                 let stable = settle.saturating_sub(now.duration_since(pending.reading_since));
@@ -1242,35 +1256,16 @@ impl Approver {
                 }
                 pending.reread_at = None;
                 let key = request.next_step();
-                if pending.acted_on.as_ref() == Some(request) {
-                    let waited = pending
-                        .last_sent
-                        .is_some_and(|sent| now.duration_since(sent) >= pace.resend_after);
-                    if key == FolderStep::Confirm || !waited {
-                        return step;
-                    }
+                if key != FolderStep::Confirm && pending.moves >= MAX_MOVES {
+                    step.records.extend(self.leave_to_person(
+                        ReviewCause::DeliveryFailed,
+                        MOVE_FAILED,
+                        now_secs,
+                    ));
+                    return step;
                 }
-                // Enter counts as pressed only once the caller has written it.
-                if key == FolderStep::Confirm {
-                    pending.confirmation =
-                        Confirmation::Offered(pending.confirmation.grace_start().unwrap_or(now));
-                } else {
-                    if pending.moves >= MAX_MOVES {
-                        pending.cause = Some(ReviewCause::DeliveryFailed);
-                        pending.phase = Phase::Escalated;
-                        pending.record = settled(
-                            pending.record.clone(),
-                            ApprovalState::Escalated,
-                            Some("Vapor could not reach the approving choice."),
-                            now_secs,
-                        );
-                        step.records.push(pending.record.clone());
-                        return step;
-                    }
-                    pending.moves += 1;
-                }
-                pending.acted_on = Some(request.clone());
-                pending.last_sent = Some(now);
+                let first = pending.confirmation.grace_start().unwrap_or(now);
+                pending.confirmation = Confirmation::Offered(first, key);
                 step.keys = Some(request.shortcut.unwrap_or_else(|| modes.key_for(key)));
             }
             _ => {}
@@ -1441,8 +1436,7 @@ impl Approver {
             reading_since: now,
             hidden_until: None,
             reread_at: None,
-            acted_on: None,
-            last_sent: None,
+            last_move_distance: None,
             moves: 0,
             judging: None,
             checking: None,
@@ -1520,6 +1514,15 @@ impl Approver {
 }
 
 impl Pending {
+    fn distance_to_choice(&self) -> usize {
+        self.request.selected.abs_diff(self.request.approve_once)
+    }
+
+    fn waiting_for_move(&self) -> bool {
+        self.last_move_distance
+            .is_some_and(|previous| self.distance_to_choice() >= previous)
+    }
+
     fn stop_review(&mut self) {
         self.judging = None;
         self.checking = None;
@@ -1567,10 +1570,15 @@ impl Pending {
                     .grace_start()
                     .is_some_and(|at| now.saturating_duration_since(at) >= answer_grace) =>
             {
-                let reason = if matches!(self.confirmation, Confirmation::WaitingForFrame(_)) {
-                    "The menu did not settle. Choose an answer in the terminal."
-                } else {
-                    "Vapor could not write its answer to the client."
+                let reason = match self.confirmation {
+                    _ if self.waiting_for_move() => MOVE_FAILED,
+                    Confirmation::WaitingForFrame(_) => {
+                        "The menu did not settle. Choose an answer in the terminal."
+                    }
+                    Confirmation::Offered(_, FolderStep::MoveUp | FolderStep::MoveDown) => {
+                        MOVE_FAILED
+                    }
+                    _ => "Vapor could not write its answer to the client.",
                 };
                 (ReviewCause::DeliveryFailed, reason)
             }
@@ -3771,6 +3779,78 @@ mod tests {
         assert!(rig.at(600, Some(&r), None).records.is_empty());
         let left = rig.at(3_400, Some(&r), None).records;
         assert_eq!(left[0].state, ApprovalState::Escalated);
+    }
+
+    #[test]
+    fn approval_arrow_waits_for_the_pointer_within_one_deadline() {
+        // spec[verify approval-request.reread]
+        let (mut rig, r) = approved_rig();
+        let mut moved = r.clone();
+        moved.selected = 1;
+        assert!(rig.at(100, Some(&moved), None).keys.is_none());
+        assert_eq!(rig.at(400, Some(&moved), None).keys, Some(&b"\x1b[A"[..]));
+        assert!(rig.approver.written_answer().is_none());
+        // A late arrow could move the pointer past the intended choice.
+        // The first redraw at 100 ms started the three-second grace period.
+        for ms in [1_900, 3_099] {
+            assert_eq!(rig.at(ms, Some(&moved), None), ApproverStep::default());
+        }
+        let expired = rig.at(3_100, Some(&moved), None);
+        assert!(expired.keys.is_none());
+        let [record] = expired.records.as_slice() else {
+            panic!("expected one handoff");
+        };
+        assert_eq!(record.state, ApprovalState::Escalated);
+        assert_eq!(
+            rig.approver.review_cause(&record.approval_id),
+            Some(ReviewCause::DeliveryFailed)
+        );
+        assert!(rig.at(3_500, Some(&r), None).keys.is_none());
+    }
+
+    #[test]
+    fn approval_arrow_cannot_repeat_on_a_stale_selection_after_a_deferral() {
+        // spec[verify approval-request.reread]
+        let (mut rig, mut request) = approved_rig();
+        request.selected = 2;
+        rig.at(100, Some(&request), None);
+        assert_eq!(rig.at(120, Some(&request), None).keys, Some(&b"\x1b[A"[..]));
+        request.selected = 1;
+        rig.at(140, Some(&request), None);
+        let next = rig.unwritten_at(160, Some(&request), None);
+        assert_eq!(next.keys, Some(&b"\x1b[A"[..]));
+        rig.approver.key_deferred_for_output();
+        // The previous selection reappears before the write lock is available.
+        request.selected = 2;
+        for ms in [180, 200] {
+            assert!(rig.at(ms, Some(&request), None).keys.is_none());
+        }
+        request.selected = 1;
+        rig.at(220, Some(&request), None);
+        assert_eq!(rig.at(240, Some(&request), None).keys, Some(&b"\x1b[A"[..]));
+        request.selected = 0;
+        rig.at(260, Some(&request), None);
+        assert_eq!(rig.at(280, Some(&request), None).keys, Some(&b"\r"[..]));
+    }
+
+    #[test]
+    fn approval_arrow_needs_a_new_selection_before_each_move() {
+        // spec[verify approval-request.reread]
+        let (mut rig, mut request) = approved_rig();
+        assert!(request.choice_count >= 3);
+        for (ms, selected) in [(100, 2), (200, 1), (300, 0)] {
+            request.selected = selected;
+            assert!(rig.at(ms, Some(&request), None).keys.is_none());
+            let key = rig.at(ms + 20, Some(&request), None).keys;
+            let expected = if selected == 0 {
+                &b"\r"[..]
+            } else {
+                &b"\x1b[A"[..]
+            };
+            assert_eq!(key, Some(expected));
+            assert_eq!(rig.approver.written_answer().is_some(), selected == 0);
+            assert!(rig.at(ms + 40, Some(&request), None).keys.is_none());
+        }
     }
 
     #[test]
