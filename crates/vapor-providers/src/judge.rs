@@ -33,6 +33,8 @@ use vapor_proto::{AccountId, AccountReadiness, AccountRecord, ApprovalJudge, Pro
 use crate::adapter_for;
 use crate::claude_usage::{CLAUDE_USAGE_FLAGS, PrivateTempDir, read_bounded};
 
+mod reply;
+
 /// One client and model that may judge.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1149,8 +1151,10 @@ fn startup_chunk(
 }
 
 fn check_startup_line(provider: ProviderKind, line: &[u8]) -> Result<(), &'static str> {
-    let Ok(frame) = serde_json::from_slice::<Value>(line) else {
-        return Ok(());
+    let frame = match reply::decode(line) {
+        Ok(frame) => frame,
+        Err(e) if e.is_data() => return Err(EARLY_REPLY),
+        Err(_) => return Ok(()),
     };
     let response = match provider {
         ProviderKind::Claude => frame["type"] == "result",
@@ -1388,7 +1392,7 @@ fn run_claude_warm_or_cold(
         prompt,
         timeout,
         review,
-        Purpose::Review,
+        Purpose::Single,
         review_verdict,
     )
 }
@@ -1400,13 +1404,17 @@ fn read_claude_stream_verdict(
 ) -> Result<Verdict, String> {
     loop {
         let line = review.line(lines, deadline, "warm")?;
-        let Ok(envelope) = serde_json::from_str::<Value>(line.trim()) else {
+        let Ok(envelope) = reply::decode(line.as_bytes()) else {
+            if line.trim_start().starts_with('{') {
+                return Err(INCOMPLETE_MESSAGE.into());
+            }
             continue;
         };
-        if envelope.get("type").and_then(Value::as_str) != Some("result") {
-            continue;
+        match envelope["type"].as_str() {
+            Some("error") => return Err(reported_failure(&envelope).into()),
+            Some("result") => return result_verdict(&envelope),
+            _ => {}
         }
-        return review_verdict(line.as_bytes());
     }
 }
 
@@ -1439,59 +1447,106 @@ fn read_agy_stream_verdict(
     deadline: Instant,
     review: Review<'_>,
 ) -> Result<Verdict, String> {
-    let mut response_buf = String::new();
+    let mut response_buf = AgyReply::default();
     loop {
         let line = review.line(lines, deadline, "antigravity")?;
-        if let Some(outcome) = parse_agy_stream_line(&line, &mut response_buf) {
-            return outcome;
+        if let Some(verdict) = parse_agy_stream_line(&line, &mut response_buf)? {
+            return Ok(verdict);
         }
     }
 }
 
-/// Parses one NDJSON line from `agy --output-format stream-json`, returning early as soon
-/// as the first `agent_response` finishes with a valid JSON verdict (cutting latency in
-/// half by skipping redundant schema-enforcement turns). Aborts immediately if the
-/// reviewer attempts any tool, command, search, or subagent step.
-fn parse_agy_stream_line(line: &str, response_buf: &mut String) -> Option<Result<Verdict, String>> {
-    let envelope: Value = serde_json::from_str(line.trim()).ok()?;
-    match envelope.get("event").and_then(Value::as_str)? {
-        "step_update" => {
-            let update = envelope.get("step_update")?;
-            let step_type = update.get("step_type").and_then(Value::as_str)?;
-            match step_type {
-                "user_input" | "thinking" | "thought" | "reasoning" | "planner_response" => None,
-                "agent_response" => {
-                    if let Some(delta) = update.get("text_delta").and_then(Value::as_str) {
-                        response_buf.push_str(delta);
-                    }
-                    if update.get("state").and_then(Value::as_str) == Some("DONE") {
-                        if let Ok(verdict) = parse_verdict(response_buf) {
-                            return Some(Ok(verdict));
-                        }
-                        response_buf.clear();
-                    }
-                    None
+#[derive(Default)]
+struct AgyReply {
+    step: Option<[Option<Value>; 2]>,
+    text: String,
+}
+
+// A client can put the step identity on the event or on the update.
+// Remember absence as well, so an anonymous continuation cannot inherit
+// a numbered step's text.
+fn step_identity(frame: &Value) -> Result<[Option<Value>; 2], &'static str> {
+    let field = |key| {
+        let outer = frame.get(key);
+        let inner = frame["step_update"].get(key);
+        if outer.is_some() && inner.is_some() && outer != inner {
+            return Err(INCOMPLETE_MESSAGE);
+        }
+        let value = inner.or(outer);
+        if let Some(id) = value
+            && !id.is_u64()
+            && !id.as_str().is_some_and(|s| !s.trim().is_empty())
+        {
+            return Err(INCOMPLETE_MESSAGE);
+        }
+        Ok(value.cloned())
+    };
+    Ok([field("step_index")?, field("step_id")?])
+}
+
+// spec[impl approval-request.judge.unavailable]
+// The first finished response can supply the verdict without waiting for
+// a redundant schema turn. Only deltas from that step belong to it.
+fn parse_agy_stream_line(line: &str, reply: &mut AgyReply) -> Result<Option<Verdict>, String> {
+    let Ok(envelope) = reply::decode(line.as_bytes()) else {
+        if reply.step.is_some() || line.trim_start().starts_with('{') {
+            return Err(INCOMPLETE_MESSAGE.into());
+        }
+        return Ok(None);
+    };
+    match envelope["event"].as_str() {
+        Some("result") => {
+            // A final result owns its answer, even after a parseable draft.
+            if let Some(result) = envelope.get("result") {
+                review_status(&envelope)?;
+                if ["decision", "structured_output", "response"]
+                    .iter()
+                    .any(|key| envelope.get(*key).is_some())
+                {
+                    return Err(INVALID_VERDICT.into());
                 }
-                _ => Some(Err("reviewer attempted to call a tool".into())),
+                return result_verdict(result).map(Some);
             }
+            return result_verdict(&envelope).map(Some);
         }
-        "result" => {
-            let res = envelope.get("result").unwrap_or(&envelope);
-            if res.get("status").and_then(Value::as_str) == Some("ERROR") {
-                let raw = res.to_string();
-                return Some(Err(exit_diagnostic(raw.as_bytes())
-                    .unwrap_or("the reviewer reported an error")
-                    .into()));
-            }
-            let raw = res.to_string();
-            Some(
-                parse_verdict(&answer_text(&raw))
-                    .or_else(|_| parse_verdict(response_buf))
-                    .map_err(|_| "the reviewer did not return a valid verdict".into()),
-            )
-        }
-        _ => None,
+        Some("step_update") => {}
+        Some("error") => return Err(reported_failure(&envelope).into()),
+        _ if reply.step.is_some() => return Err(INCOMPLETE_MESSAGE.into()),
+        _ => return Ok(None),
     }
+    let update = &envelope["step_update"];
+    review_status(&envelope)?;
+    review_status(update)?;
+    let done = match update.get("state") {
+        None => false,
+        Some(state) if state == "ACTIVE" => false,
+        Some(state) if state == "DONE" => true,
+        _ => return Err(reported_failure(update).into()),
+    };
+    match update["step_type"].as_str() {
+        Some("user_input" | "thinking" | "thought" | "reasoning" | "planner_response") => {
+            *reply = AgyReply::default();
+            return Ok(None);
+        }
+        Some("agent_response") => {}
+        None => return Err(INCOMPLETE_MESSAGE.into()),
+        _ => return Err("reviewer attempted to call a tool".into()),
+    }
+    let step = step_identity(&envelope)?;
+    if reply.step.as_ref().is_some_and(|old| old != &step) {
+        return Err(INCOMPLETE_MESSAGE.into());
+    }
+    reply.step = Some(step);
+    if let Some(delta) = update.get("text_delta") {
+        reply
+            .text
+            .push_str(delta.as_str().ok_or(INCOMPLETE_MESSAGE)?);
+    }
+    if !done {
+        return Ok(None);
+    }
+    let finished = std::mem::take(reply);
+    Ok(parse_verdict(&finished.text).ok())
 }
 
 fn run_codex_isolated(
@@ -1536,109 +1591,211 @@ fn run_codex_isolated(
     }
 }
 
-// Only a client without an answer can use an earlier warning to
-// explain why it failed. A new message supersedes the prior decision.
+// A new message supersedes the prior decision. A completed turn or a
+// standalone result closes the stream. An initial warning can only
+// explain the absence of an answer.
 enum CodexReply {
     Waiting(Option<&'static str>),
     Open(Option<String>),
     Complete(String),
+    Finished(Verdict),
 }
 
+const INCOMPLETE_EVENT: &str = "the reviewer returned an incomplete event";
 const INCOMPLETE_MESSAGE: &str = "the reviewer returned an incomplete message";
+const INVALID_VERDICT: &str = "the reviewer did not return a valid verdict";
 
-fn codex_events(text: &str) -> Result<CodexReply, String> {
-    let mut reply = CodexReply::Waiting(None);
-    for line in text.lines() {
+impl CodexReply {
+    fn line(self, line: &str) -> Result<Self, String> {
         let line = line.trim();
         if line.is_empty() {
-            continue;
+            return Ok(self);
         }
-        let Ok(event) = serde_json::from_str::<Value>(line) else {
-            // A client can print a banner before its first event. After
-            // a verdict, a cut-off failure must invalidate that verdict.
-            if !matches!(reply, CodexReply::Waiting(_)) || line.starts_with('{') {
-                return Err("the reviewer returned an incomplete event".into());
+        let Ok(event) = reply::decode(line.as_bytes()) else {
+            // A banner can precede the first event. A partial event can
+            // never follow a decision.
+            if let Self::Waiting(reason) = self
+                && !line.starts_with('{')
+            {
+                return Ok(Self::Waiting(failure_reason(line).or(reason)));
             }
-            if let Some(reason) = failure_reason(line) {
-                reply = CodexReply::Waiting(Some(reason));
-            }
-            continue;
+            return Err(INCOMPLETE_EVENT.into());
         };
-        let event_type = event.get("type").and_then(Value::as_str);
-        match event_type {
+        self.event(event)
+    }
+
+    fn event(self, event: Value) -> Result<Self, String> {
+        if matches!(self, Self::Finished(_)) {
+            return Err(INCOMPLETE_MESSAGE.into());
+        }
+        let kind = event["type"].as_str();
+        match kind {
             Some("item.started" | "item.updated" | "item.completed") => {
-                let item = event.get("item");
-                let item_type = item.and_then(|i| i.get("type")).and_then(Value::as_str);
-                match item_type {
-                    Some("agent_message" | "message") => {
-                        let id = item.and_then(|i| i.get("id")).and_then(Value::as_str);
-                        if let CodexReply::Open(Some(active)) = &reply
-                            && id != Some(active.as_str())
-                        {
-                            return Err(INCOMPLETE_MESSAGE.into());
-                        }
-                        reply = if event_type == Some("item.completed") {
-                            let text = item
-                                .and_then(|i| i.get("text"))
-                                .and_then(Value::as_str)
-                                .ok_or(INCOMPLETE_MESSAGE)?;
-                            CodexReply::Complete(text.to_owned())
-                        } else {
-                            CodexReply::Open(id.map(str::to_owned))
-                        };
-                    }
-                    Some("user_message" | "reasoning" | "thought" | "error") => {}
-                    _ => return Err("reviewer attempted to call a tool".into()),
+                self.item(&event, kind == Some("item.completed"))
+            }
+            Some("turn.failed") => Err(failed_turn_reason(&event).into()),
+            Some("turn.completed") => {
+                review_status(&event)?;
+                let Self::Complete(text) = self else {
+                    return Err(INCOMPLETE_MESSAGE.into());
+                };
+                Ok(Self::Finished(message_verdict(&text)?))
+            }
+            Some("turn.started" | "thread.started") if matches!(self, Self::Waiting(_)) => {
+                Ok(Self::Waiting(None))
+            }
+            Some("error") if matches!(self, Self::Waiting(_)) => {
+                Ok(Self::Waiting(codex_error(&event)))
+            }
+            // A standalone result can follow a diagnostic, but cannot
+            // override a message or reuse its text.
+            Some("result") | None if matches!(self, Self::Waiting(_)) => {
+                if kind.is_none() && event.get("type").is_some() {
+                    return Err(INVALID_VERDICT.into());
                 }
-            }
-            // One invocation reviews one turn. Its failure supersedes
-            // any earlier answer or transient error from this invocation.
-            Some("turn.started" | "thread.started") if !matches!(reply, CodexReply::Waiting(_)) => {
-                return Err(INCOMPLETE_MESSAGE.into());
-            }
-            Some("turn.failed") => return Err(failed_turn_reason(&event).into()),
-            Some("error") if matches!(reply, CodexReply::Waiting(_)) => {
-                reply = CodexReply::Waiting(codex_error(&event));
+                Ok(Self::Finished(result_verdict(&event)?))
             }
             Some(other)
-                if other.contains("tool")
-                    || other.contains("mcp")
-                    || other.contains("command")
-                    || other.contains("web_search")
-                    || other.contains("patch") =>
+                if ["tool", "mcp", "command", "web_search", "patch"]
+                    .iter()
+                    .any(|name| other.contains(name)) =>
             {
-                return Err("reviewer attempted to call a tool".into());
+                Err("reviewer attempted to call a tool".into())
             }
-            _ => {}
+            _ => Err(INCOMPLETE_MESSAGE.into()),
         }
     }
-    Ok(reply)
+
+    fn item(self, event: &Value, completed: bool) -> Result<Self, String> {
+        let item = &event["item"];
+        let is_message = match item["type"].as_str() {
+            Some("agent_message" | "message") => true,
+            Some("user_message" | "reasoning" | "thought") => false,
+            Some("error") => return Err(reported_failure(item).into()),
+            _ => return Err("reviewer attempted to call a tool".into()),
+        };
+        if completed {
+            review_status(event)?;
+            review_status(item)?;
+        }
+        if !is_message {
+            return Ok(self);
+        }
+        let id = match item.get("id") {
+            None => None,
+            Some(value) => Some(
+                value
+                    .as_str()
+                    .filter(|id| !id.is_empty())
+                    .ok_or(INCOMPLETE_MESSAGE)?,
+            ),
+        };
+        if let Self::Open(Some(active)) = &self
+            && id != Some(active.as_str())
+        {
+            return Err(INCOMPLETE_MESSAGE.into());
+        }
+        if completed {
+            let text = item["text"].as_str().ok_or(INCOMPLETE_MESSAGE)?;
+            Ok(Self::Complete(text.to_owned()))
+        } else {
+            Ok(Self::Open(id.map(str::to_owned)))
+        }
+    }
+}
+
+fn message_verdict(text: &str) -> Result<Verdict, String> {
+    parse_verdict(text).map_err(|_| INVALID_VERDICT.into())
 }
 
 fn parse_codex_jsonl(stdout: &[u8]) -> Result<Verdict, String> {
     let text = std::str::from_utf8(stdout).map_err(|_| "the reviewer returned invalid UTF-8")?;
-    let answer = match codex_events(text)? {
-        CodexReply::Waiting(Some(reason)) => return Err(reason.into()),
-        CodexReply::Waiting(None) => answer_text(text),
-        CodexReply::Open(_) => return Err(INCOMPLETE_MESSAGE.into()),
-        CodexReply::Complete(message) => message,
+    match text
+        .lines()
+        .try_fold(CodexReply::Waiting(None), CodexReply::line)?
+    {
+        CodexReply::Waiting(Some(reason)) => Err(reason.into()),
+        CodexReply::Waiting(None) => review_verdict(stdout),
+        CodexReply::Open(_) => Err(INCOMPLETE_MESSAGE.into()),
+        CodexReply::Complete(message) => message_verdict(&message),
+        CodexReply::Finished(verdict) => Ok(verdict),
+    }
+}
+
+// spec[impl approval-request.judge.unavailable]
+// Older clients can omit a status. When a result supplies one, a decision
+// inside it cannot override a failed, cancelled, or unfinished attempt.
+fn review_status(frame: &Value) -> Result<(), String> {
+    let success = |value: &Value| {
+        value.as_str().is_some_and(|s| {
+            ["success", "ok", "done", "completed"]
+                .iter()
+                .any(|expected| s.eq_ignore_ascii_case(expected))
+        })
     };
-    parse_verdict(&answer).map_err(|_| "the reviewer did not return a valid verdict".into())
+    if frame.get("is_error").is_some_and(|flag| flag != false)
+        || frame.get("error").is_some_and(|value| !value.is_null())
+        || frame.get("status").is_some_and(|value| !success(value))
+        || frame.get("subtype").is_some_and(|value| value != "success")
+    {
+        return Err(reported_failure(frame).into());
+    }
+    Ok(())
+}
+
+fn reported_failure(frame: &Value) -> &'static str {
+    codex_error(frame)
+        .or_else(|| {
+            // Some clients report a usage limit as plain result text.
+            // A JSON answer can quote diagnostics in its rationale.
+            let text = frame.get("result")?.as_str()?;
+            (!text.contains('{'))
+                .then(|| failure_reason(text))
+                .flatten()
+        })
+        .unwrap_or("the reviewer reported an error")
+}
+
+fn result_verdict(result: &Value) -> Result<Verdict, String> {
+    review_status(result)?;
+    let parse = |text: &str| parse_verdict(text).map_err(|_| INVALID_VERDICT);
+    if result.get("decision").is_some() {
+        return Ok(parse(&result.to_string())?);
+    }
+    let mut verdict = match result.get("structured_output") {
+        Some(value @ Value::Object(_)) => Some(parse(&value.to_string())?),
+        Some(_) => return Err(INVALID_VERDICT.into()),
+        None => None,
+    };
+    for key in ["result", "response"] {
+        let Some(value) = result.get(key) else {
+            continue;
+        };
+        let text = value.as_str().ok_or(INVALID_VERDICT)?;
+        // A structured result can also carry display text. If it gives
+        // a decision, that decision must agree with the structured one.
+        if verdict.is_some() && !text.contains('{') {
+            continue;
+        }
+        let answer = parse(text)?;
+        if verdict.as_ref().is_some_and(|old| old != &answer) {
+            return Err(INVALID_VERDICT.into());
+        }
+        verdict = Some(answer);
+    }
+    verdict.ok_or_else(|| INVALID_VERDICT.into())
 }
 
 fn review_verdict(stdout: &[u8]) -> Result<Verdict, String> {
     let text = std::str::from_utf8(stdout).map_err(|_| "the reviewer returned invalid UTF-8")?;
-    if serde_json::from_str::<Value>(text).is_ok_and(|envelope| {
-        envelope
-            .get("is_error")
-            .is_some_and(|value| value != &Value::Bool(false))
-    }) {
-        return Err(exit_diagnostic(stdout)
-            .unwrap_or("the reviewer reported an error")
-            .into());
+    if text.trim_start().starts_with('{') {
+        let frame = reply::decode(stdout).map_err(|_| INVALID_VERDICT)?;
+        if frame.get("type").is_some_and(|kind| kind != "result") {
+            return Err(INVALID_VERDICT.into());
+        }
+        return result_verdict(&frame);
     }
-    parse_verdict(&answer_text(text))
-        .map_err(|_| "the reviewer did not return a valid verdict".into())
+    parse_verdict(text).map_err(|_| INVALID_VERDICT.into())
 }
 
 /// Run one host-selected client without exposing the prompt in argv or stderr.
@@ -1717,8 +1874,25 @@ fn inherited_config_dir(
 #[derive(Clone, Copy)]
 enum Purpose {
     Review,
+    // A one-shot Claude result can span multiple lines.
+    Single,
     // A failed summary can still carry a valid usage receipt.
     Raw,
+}
+
+fn starts_object(reader: &mut impl io::BufRead, bytes: &mut Vec<u8>) -> Result<bool, &'static str> {
+    loop {
+        let chunk = reader
+            .fill_buf()
+            .map_err(|_| "cannot read the reviewer's output")?;
+        let trimmed = chunk.trim_ascii_start();
+        let skip = chunk.len() - trimmed.len();
+        if skip == 0 {
+            return Ok(chunk.starts_with(b"{"));
+        }
+        bytes.extend_from_slice(&chunk[..skip]);
+        reader.consume(skip);
+    }
 }
 
 // spec[impl approval-request.judge.unavailable]
@@ -1728,7 +1902,38 @@ enum Purpose {
 fn read_final_output(stdout: impl Read, purpose: Purpose) -> Result<Vec<u8>, String> {
     let mut reader = BufReader::new(stdout).take(MAX_OUTPUT_BYTES as u64 + 1);
     let mut bytes = Vec::new();
+    let mut reply = CodexReply::Waiting(None);
     loop {
+        let previous_end = bytes.len();
+        if !matches!(purpose, Purpose::Raw) && starts_object(&mut reader, &mut bytes)? {
+            // Codex uses one JSON value per line. Adjacent objects
+            // cannot turn an invalid line into a model retry.
+            let start = bytes.len();
+            if matches!(purpose, Purpose::Review)
+                && previous_end > 0
+                && !bytes[previous_end - 1..start].contains(&b'\n')
+            {
+                return Err(INCOMPLETE_EVENT.into());
+            }
+            let object = reply::read_object(&mut reader, &mut bytes);
+            if reader.limit() == 0 {
+                return Err(OUTPUT_LIMIT.into());
+            }
+            let event = object.map_err(|error| {
+                if error.is_io() {
+                    "cannot read the reviewer's output"
+                } else if matches!(purpose, Purpose::Single) {
+                    INVALID_VERDICT
+                } else {
+                    INCOMPLETE_EVENT
+                }
+            })?;
+            if matches!(purpose, Purpose::Review) && bytes[start..].contains(&b'\n') {
+                return Err(INCOMPLETE_EVENT.into());
+            }
+            reply = reply.event(event)?;
+            continue;
+        }
         let start = bytes.len();
         if !read_frame(&mut reader, &mut bytes)? {
             if bytes.iter().all(u8::is_ascii_whitespace) {
@@ -1736,25 +1941,10 @@ fn read_final_output(stdout: impl Read, purpose: Purpose) -> Result<Vec<u8>, Str
             }
             return Ok(bytes);
         }
-        if matches!(purpose, Purpose::Raw) {
-            continue;
-        }
-        let line = &bytes[start..];
-        let Ok(event) = serde_json::from_slice::<Value>(line) else {
-            continue;
-        };
-        if event["type"] == "turn.failed" {
-            // An early failure must respect a rejected event before it,
-            // as it would at the end of the stream.
-            let before = std::str::from_utf8(&bytes[..start])
+        if matches!(purpose, Purpose::Review) {
+            let line = std::str::from_utf8(&bytes[start..])
                 .map_err(|_| "the reviewer returned invalid UTF-8")?;
-            codex_events(before)?;
-            return Err(failed_turn_reason(&event).into());
-        }
-        if event["type"] == "result" && event["is_error"] == true {
-            return Err(exit_diagnostic(line)
-                .unwrap_or("the reviewer reported an error")
-                .into());
+            reply = reply.line(line)?;
         }
     }
 }
@@ -1924,14 +2114,14 @@ fn exit_diagnostic(output: &[u8]) -> Option<&'static str> {
     for line in String::from_utf8_lossy(output).lines().map(str::trim) {
         let diagnostic = if line.starts_with('{') {
             // Answers can quote errors. Only a failure event can report one.
-            let Ok(event) = serde_json::from_str::<Value>(line) else {
+            let Ok(event) = reply::decode(line.as_bytes()) else {
                 continue;
             };
             match event.get("type").and_then(Value::as_str) {
                 Some("turn.failed") => return Some(failed_turn_reason(&event)),
                 Some("error") => codex_error(&event),
                 _ if event["is_error"] == true || event["status"] == "ERROR" => {
-                    failure_reason(line)
+                    Some(reported_failure(&event))
                 }
                 _ => None,
             }
@@ -2116,11 +2306,15 @@ pub fn codex_judge_argv(model: Option<&str>, schema_path: &Path) -> Vec<String> 
 /// else its result or response text. Output that is not an envelope is returned as is.
 #[must_use]
 pub fn answer_text(output: &str) -> String {
-    let Ok(Value::Object(envelope)) = serde_json::from_str::<Value>(output.trim()) else {
-        return output.to_string();
-    };
-    if envelope.contains_key("decision") {
-        return output.to_string();
+    match serde_json::from_str::<Value>(output) {
+        Ok(value) if value.is_object() && value.get("decision").is_none() => envelope_text(&value),
+        _ => output.to_string(),
+    }
+}
+
+fn envelope_text(envelope: &Value) -> String {
+    if envelope.get("decision").is_some() {
+        return envelope.to_string();
     }
     if let Some(structured @ Value::Object(_)) = envelope.get("structured_output") {
         return structured.to_string();
@@ -2405,15 +2599,512 @@ mod tests {
         assert!(matches!(verdict, Verdict::Approve { .. }));
     }
 
+    // spec[verify approval-request.judge.unavailable]
+    #[test]
+    fn failed_stream_results_do_not_authorize_a_decision() {
+        use serde_json::json;
+        let decision = json!({"decision":"approve", "rationale":"Run the tests."});
+        let answer = decision.to_string();
+        let mut accepted = Vec::new();
+        for (label, provider, event) in [
+            (
+                "outer error",
+                ProviderKind::Antigravity,
+                json!({"event":"result", "status":"ERROR", "result":{"response":answer}}),
+            ),
+            (
+                "inner error",
+                ProviderKind::Antigravity,
+                json!({"event":"result", "result":{"is_error":true,"response":answer}}),
+            ),
+            (
+                "failed result",
+                ProviderKind::Antigravity,
+                json!({"event":"result", "result":{"status":"FAILED","response":answer}}),
+            ),
+            (
+                "cancelled result",
+                ProviderKind::Antigravity,
+                json!({"event":"result", "result":{"status":"CANCELLED","response":answer}}),
+            ),
+            (
+                "failed step",
+                ProviderKind::Antigravity,
+                json!({"event":"step_update", "status":"ERROR", "step_update":{"step_type":"agent_response","state":"DONE","text_delta":answer}}),
+            ),
+            (
+                "failed turn",
+                ProviderKind::Claude,
+                json!({"type":"result","subtype":"error_max_turns","structured_output":decision}),
+            ),
+        ] {
+            if streamed_reply(provider, "", &event.to_string()).is_ok() {
+                accepted.push(label);
+            }
+        }
+        assert!(accepted.is_empty(), "{accepted:?}");
+    }
+
+    // spec[verify approval-request.judge.unavailable]
+    #[test]
+    fn an_invalid_final_result_cannot_restore_an_unfinished_response() {
+        let active = r#"{"event":"step_update","step_update":{"step_type":"agent_response","state":"ACTIVE","text_delta":"{\"decision\":\"approve\",\"rationale\":\"draft\"}"}}"#;
+        for end in [
+            r#"{"event":"result","result":{"response":"unreadable"}}"#,
+            r#"{"event":"result","result":{"response":null}}"#,
+            r#"{"event":"result","result":{"status":"ERROR"}}"#,
+        ] {
+            let stream = format!("{active}\n{end}");
+            assert!(
+                streamed_reply(ProviderKind::Antigravity, "", &stream).is_err(),
+                "{end}"
+            );
+        }
+    }
+
+    // spec[verify approval-request.judge.unavailable]
+    #[test]
+    fn a_failed_response_step_stops_before_the_next_line() {
+        for state in ["ERROR", "FAILED", "CANCELLED"] {
+            let event = serde_json::json!({
+                "event":"step_update", "step_update":{"step_type":"agent_response", "state":state}
+            });
+            let mut partial = AgyReply::default();
+            let outcome = parse_agy_stream_line(&event.to_string(), &mut partial);
+            assert!(outcome.is_err(), "{state}: {outcome:?}");
+        }
+    }
+
+    // spec[verify approval-request.judge.unavailable]
+    #[test]
+    fn an_error_subtype_ends_a_one_shot_review_but_preserves_raw_usage() {
+        let result = br#"{"type":"result","subtype":"error_max_turns","structured_output":{"decision":"approve","rationale":"Tests."},"usage":{"output_tokens":12}}"#;
+        assert_eq!(
+            read_final_output(&result[..], Purpose::Raw).unwrap(),
+            result
+        );
+        assert!(read_final_output(&result[..], Purpose::Review).is_err());
+        assert!(read_final_output(&result[..], Purpose::Single).is_err());
+        assert!(review_verdict(result).is_err());
+    }
+
+    // spec[verify approval-request.judge.unavailable]
+    #[test]
+    fn codex_only_uses_the_decision_in_a_successful_message_or_result() {
+        let message = r#"{"type":"item.completed","item":{"type":"agent_message","text":"{\"decision\":\"approve\",\"rationale\":\"Tests.\"}"}}"#;
+        let result = r#"{"type":"result","status":"ERROR","structured_output":{"decision":"approve","rationale":"Tests."}}"#;
+        let failed = r#"{"type":"turn.completed","status":"failed"}"#;
+        let warning = r#"{"type":"error","message":"retrying","structured_output":{"decision":"approve","rationale":"Tests."}}"#;
+        for transcript in [
+            result.to_owned(),
+            warning.to_owned(),
+            format!("{message}\n{failed}"),
+        ] {
+            assert!(
+                parse_codex_jsonl(transcript.as_bytes()).is_err(),
+                "{transcript}"
+            );
+        }
+        let recovered = format!("{warning}\n{message}");
+        assert!(parse_codex_jsonl(recovered.as_bytes()).is_ok());
+    }
+
+    // spec[verify approval-request.judge.unavailable]
+    #[test]
+    fn a_new_response_cannot_finish_a_different_step() {
+        let first = r#"{"event":"step_update","step_update":{"step_type":"agent_response","state":"ACTIVE","text_delta":"{\"decision\":\"approve\","}}"#;
+        let end = r#"{"event":"step_update","step_update":{"step_type":"agent_response","state":"DONE","text_delta":"\"rationale\":\"draft\"}"}}"#;
+        let other =
+            r#"{"event":"step_update","step_update":{"step_type":"user_input","state":"DONE"}}"#;
+        let stream = format!("{first}\n{other}\n{end}");
+        assert!(streamed_reply(ProviderKind::Antigravity, "", &stream).is_err());
+        let current = format!("{other}\n{first}\n{end}");
+        assert!(streamed_reply(ProviderKind::Antigravity, "", &current).is_ok());
+    }
+
+    #[test]
+    fn a_bare_decision_keeps_the_original_fields_for_validation() {
+        let repeated = br#"{"decision":"escalate","decision":"approve","rationale":"Tests."}"#;
+        assert!(review_verdict(repeated).is_err());
+        assert!(parse_codex_jsonl(repeated).is_err());
+    }
+
+    // spec[verify approval-request.judge.unavailable]
+    #[test]
+    fn a_result_after_a_codex_message_cannot_reuse_the_message() {
+        let message = r#"{"type":"item.completed","item":{"type":"agent_message","text":"{\"decision\":\"approve\",\"rationale\":\"Earlier.\"}"}}"#;
+        for tail in [
+            r#"{"type":"result","response":null}"#,
+            r#"{"type":"result","structured_output":{"decision":"escalate","rationale":"Wait."}}"#,
+            r#"{"type":"result","structured_output":{"decision":"approve","rationale":"Different."}}"#,
+        ] {
+            let bytes = format!("{message}\n{tail}");
+            assert!(parse_codex_jsonl(bytes.as_bytes()).is_err(), "{tail}");
+        }
+    }
+
+    // spec[verify approval-request.judge.unavailable]
+    #[test]
+    fn duplicate_review_fields_are_ambiguous_even_inside_a_result() {
+        let cases = [
+            (
+                ProviderKind::Antigravity,
+                r#"{"event":"result","result":{"decision":"escalate","decision":"approve","rationale":"Tests."}}"#,
+            ),
+            (
+                ProviderKind::Antigravity,
+                r#"{"event":"result","status":"ERROR","st\u0061tus":"SUCCESS","result":{"decision":"approve","rationale":"Tests."}}"#,
+            ),
+            (
+                ProviderKind::Claude,
+                r#"{"type":"result","structured_output":{"decision":"escalate","decision":"approve","rationale":"Tests."}}"#,
+            ),
+            (
+                ProviderKind::Claude,
+                r#"{"type":"result","is_error":true,"is_error":false,"result":"{\"decision\":\"approve\",\"rationale\":\"Tests.\"}"}"#,
+            ),
+            (
+                ProviderKind::Claude,
+                r#"{"type":"result","structured_output":[],"result":"{\"decision\":\"approve\",\"rationale\":\"Tests.\"}"}"#,
+            ),
+        ];
+        for (provider, event) in cases {
+            assert!(streamed_reply(provider, "", event).is_err(), "{event}");
+            if provider == ProviderKind::Claude {
+                assert!(review_verdict(event.as_bytes()).is_err());
+            }
+        }
+        let codex = br#"{"type":"item.completed","item":{"type":"agent_message","text":"invalid","text":"{\"decision\":\"approve\",\"rationale\":\"Tests.\"}"}}"#;
+        assert!(parse_codex_jsonl(codex).is_err());
+    }
+
+    // spec[verify approval-request.judge.unavailable]
+    #[test]
+    fn a_completed_step_can_only_use_its_own_deltas() {
+        let partial = r#"{"event":"step_update","step_update":{"step_type":"agent_response","step_index":1,"state":"ACTIVE","text_delta":"{\"decision\":\"approve\",\"rationale\":\"Tests.\"}"}}"#;
+        let end = r#"{"event":"step_update","step_update":{"step_type":"agent_response","step_index":1,"state":"DONE"}}"#;
+        let read =
+            |a: &str, b: &str| streamed_reply(ProviderKind::Antigravity, "", &format!("{a}\n{b}"));
+        assert!(read(partial, end).is_ok());
+        assert!(read(partial, &end.replace("index\":1", "index\":2")).is_err());
+        assert!(read(partial, &end.replace("\"step_index\":1,", "")).is_err());
+        for invalid in ["null", "false", "{}"] {
+            assert!(read(&partial.replace("\"ACTIVE\"", invalid), end).is_err());
+        }
+        for interruption in [
+            r#"{"event":"error","status":"ERROR"}"#,
+            r#"{"event":"step_update","step_update":{"step_type":"reasoning","state":"FAILED"}}"#,
+        ] {
+            assert!(read(&format!("{partial}\n{interruption}"), end).is_err());
+            assert!(parse_agy_stream_line(interruption, &mut Default::default()).is_err());
+        }
+    }
+
+    // spec[verify approval-request.judge.unavailable]
+    #[test]
+    fn a_final_error_cannot_hide_an_earlier_reviewer_rejection() {
+        let tool = r#"{"type":"item.started","item":{"type":"command_execution"}}"#;
+        for tail in [
+            r#"{"type":"result","status":"ERROR","message":"model_not_found"}"#,
+            r#"{"type":"turn.completed","is_error":true,"message":"model_not_found"}"#,
+        ] {
+            let stream = format!("{tool}\n{tail}\n");
+            let expected = parse_codex_jsonl(stream.as_bytes()).unwrap_err();
+            assert_eq!(expected, "reviewer attempted to call a tool");
+            assert_eq!(
+                read_final_output(stream.as_bytes(), Purpose::Review).unwrap_err(),
+                expected
+            );
+        }
+        let quote = br#"{"type":"result","is_error":true,"structured_output":{"decision":"approve","rationale":"model_not_found"}}"#;
+        assert_eq!(
+            review_verdict(quote).unwrap_err(),
+            "the reviewer reported an error"
+        );
+    }
+
+    // spec[verify approval-request.judge.unavailable]
+    #[test]
+    fn a_review_has_one_answer_and_one_completion() {
+        let message = r#"{"type":"item.completed","item":{"type":"agent_message","text":"{\"decision\":\"approve\",\"rationale\":\"Earlier.\"}"}}"#;
+        let alternate =
+            r#"{"type":"result","structured_output":{"decision":"escalate","rationale":"Ask."}}"#;
+        let completed = r#"{"type":"turn.completed"}"#;
+        for bytes in [
+            format!("{alternate}\n{message}"),
+            format!("{message}\n{completed}\n{message}"),
+            format!("{message}\n{completed}\n{alternate}"),
+            format!("{message}\n{{\"type\":\"error\",\"message\":\"failed\"}}"),
+            format!("{message}\n{{\"type\":\"item.completed\",\"item\":{{\"type\":\"error\"}}}}"),
+        ] {
+            assert!(parse_codex_jsonl(bytes.as_bytes()).is_err(), "{bytes}");
+        }
+        let conflicting = r#"{"type":"result","structured_output":{"decision":"approve","rationale":"Tests."},"result":"{\"decision\":\"escalate\",\"rationale\":\"Ask.\"}"}"#;
+        assert!(review_verdict(conflicting.as_bytes()).is_err());
+        assert!(streamed_reply(ProviderKind::Claude, "", conflicting).is_err());
+        assert!(
+            streamed_reply(
+                ProviderKind::Claude,
+                "",
+                &format!("{{\"type\":\"error\"}}\n{alternate}")
+            )
+            .is_err()
+        );
+    }
+
+    // spec[verify approval-request.judge.unavailable]
+    #[test]
+    fn ambiguous_frames_cannot_hide_an_early_reply_or_stall_at_exit() {
+        let duplicate = br#"{"type":"result","type":"init","status":"ERROR","status":"SUCCESS"}"#;
+        assert!(check_startup_line(ProviderKind::Claude, duplicate).is_err());
+        assert!(read_final_output(&duplicate[..], Purpose::Review).is_err());
+        assert_eq!(
+            read_final_output(&duplicate[..], Purpose::Raw).unwrap(),
+            duplicate
+        );
+    }
+
+    // spec[verify approval-request.judge.unavailable]
+    #[test]
+    fn a_step_id_must_be_consistent_even_outside_the_update() {
+        let first = r#"{"event":"step_update","step_id":"one","step_update":{"step_type":"agent_response","state":"ACTIVE","text_delta":"{\"decision\":\"approve\",\"rationale\":\"Tests.\"}"}}"#;
+        let end = r#"{"event":"step_update","step_id":"one","step_update":{"step_type":"agent_response","state":"DONE"}}"#;
+        let read =
+            |a: &str, b: &str| streamed_reply(ProviderKind::Antigravity, "", &format!("{a}\n{b}"));
+        assert!(read(first, end).is_ok());
+        assert!(read(first, &end.replace("one", "two")).is_err());
+        for bad in ["null", "false", "\"\""] {
+            assert!(read(&first.replace("\"one\"", bad), &end.replace("\"one\"", bad)).is_err());
+        }
+        for interruption in [
+            r#"{"event":"init"}"#,
+            r#"{}"#,
+            r#"{"event":"step_update","step_update":{"step_type":"thinking","state":null}}"#,
+        ] {
+            assert!(read(&format!("{first}\n{interruption}"), end).is_err());
+        }
+    }
+
+    // spec[verify approval-request.judge.unavailable]
+    #[test]
+    fn a_terminal_answer_supersedes_a_model_warning() {
+        let warning = r#"{"type":"error","message":"unknown model"}"#;
+        for (answer, valid) in [
+            (
+                r#"{"type":"result","structured_output":{"decision":"escalate","rationale":"Ask."}}"#,
+                true,
+            ),
+            (r#"{"type":"result","response":null}"#, false),
+            (r#"{"decision":"escalate","rationale":"Ask."}"#, true),
+        ] {
+            let bytes = format!("{warning}\n{answer}");
+            let result = parse_codex_jsonl(bytes.as_bytes());
+            if valid {
+                assert!(matches!(result, Ok(Verdict::Escalate { .. })), "{result:?}");
+            } else {
+                assert_eq!(result.unwrap_err(), INVALID_VERDICT);
+            }
+        }
+    }
+
+    // spec[verify approval-request.judge.unavailable]
+    #[test]
+    fn a_terminal_failure_uses_the_same_event_order_before_and_after_exit() {
+        let closed = r#"{"type":"turn.completed"}"#;
+        let later = r#"{"type":"turn.failed","error":{"message":"model_not_found"}}"#;
+        let stream = format!("{closed}\n{later}");
+        let parsed = parse_codex_jsonl(stream.as_bytes()).unwrap_err();
+        assert_ne!(parsed, "model_unavailable");
+        assert_eq!(
+            read_final_output(stream.as_bytes(), Purpose::Review).unwrap_err(),
+            parsed
+        );
+    }
+
+    // spec[verify approval-request.judge.unavailable]
+    #[test]
+    fn an_interrupted_turn_returns_without_using_its_draft() {
+        let message = r#"{"type":"item.completed","item":{"type":"agent_message","text":"{\"decision\":\"approve\",\"rationale\":\"Tests.\"}"}}"#;
+        for end in [
+            r#"{"type":"turn.cancelled","status":"CANCELLED"}"#,
+            r#"{"type":"turn.interrupted"}"#,
+            r#"{"type":"turn.canceled"}"#,
+            r#"{"type":"item.failed"}"#,
+            r#"{"type":"turn.completed","error":{"message":"cancelled"}}"#,
+            r#"{"type":"item.completed","item":{"type":"reasoning","status":"failed"}}"#,
+        ] {
+            let stream = format!("{message}\n{end}");
+            let parsed = parse_codex_jsonl(stream.as_bytes()).unwrap_err();
+            assert_eq!(
+                read_final_output(stream.as_bytes(), Purpose::Review).unwrap_err(),
+                parsed
+            );
+            assert_eq!(
+                read_final_output(stream.as_bytes(), Purpose::Raw).unwrap(),
+                stream.as_bytes()
+            );
+        }
+    }
+
+    // spec[verify approval-request.judge.unavailable]
+    #[test]
+    fn nested_results_cannot_override_their_own_envelope() {
+        let approve = serde_json::json!({"decision":"approve","rationale":"Tests."});
+        let wait = serde_json::json!({"decision":"escalate","rationale":"Ask."});
+        for event in [
+            serde_json::json!({"event":"result","structured_output":wait,"result":approve}),
+            serde_json::json!({"event":"result","response":wait.to_string(),"result":approve}),
+            serde_json::json!({"event":"result","decision":"escalate","result":approve}),
+            serde_json::json!({"event":"result","error":"cancelled","result":approve}),
+        ] {
+            assert!(
+                streamed_reply(ProviderKind::Antigravity, "", &event.to_string()).is_err(),
+                "{event}"
+            );
+        }
+    }
+
+    struct NoMoreReads;
+    impl Read for NoMoreReads {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            panic!("waited for output after a terminal failure")
+        }
+    }
+
+    // spec[verify approval-request.judge.unavailable]
+    #[test]
+    fn a_failed_item_needs_no_further_output() {
+        for event in [
+            r#"{"type":"item.completed","item":{"type":"agent_message","status":"failed"}}"#,
+            r#"{"type":"item.completed","item":{"type":"error"}}"#,
+            r#"{"type":"turn.interrupted"}"#,
+            r#"{"type":"result","response":null}"#,
+        ] {
+            let stream = format!("{event}\n");
+            let reason = parse_codex_jsonl(stream.as_bytes()).unwrap_err();
+            let reader = stream.as_bytes().chain(NoMoreReads);
+            assert_eq!(
+                read_final_output(reader, Purpose::Review).unwrap_err(),
+                reason
+            );
+        }
+    }
+
+    // spec[verify approval-request.judge.unavailable]
+    #[test]
+    fn a_cold_result_rejects_failure_before_eof_or_a_newline() {
+        for body in [
+            r#"{"type":"result","is_error":true,"result":"rate_limit_error details"}"#,
+            "{\n  \"type\": \"result\",\n  \"subtype\": \"error_max_turns\"\n}",
+            r#"{"type":"result","is_error":true,"is_error":false,"result":"{}"}"#,
+        ] {
+            let expected = review_verdict(body.as_bytes()).unwrap_err();
+            for ending in ["\n", ""] {
+                let data = format!("{body}{ending}");
+                let input = data.as_bytes().chain(NoMoreReads);
+                assert_eq!(
+                    read_final_output(input, Purpose::Single).unwrap_err(),
+                    expected
+                );
+            }
+        }
+    }
+
+    // spec[verify approval-request.judge.unavailable]
+    #[test]
+    fn a_cold_result_preserves_multiline_answers_and_checks_the_tail() {
+        let answer = serde_json::json!({
+            "type":"result", "subtype":"success", "is_error":false,
+            "structured_output":{"decision":"approve","rationale":"Tests with } and {."}
+        });
+        let bytes = format!(" \n{}\n", serde_json::to_string_pretty(&answer).unwrap());
+        let output = read_final_output(bytes.as_bytes(), Purpose::Single).unwrap();
+        assert_eq!(output, bytes.as_bytes());
+        assert!(matches!(
+            review_verdict(&output),
+            Ok(Verdict::Approve { .. })
+        ));
+        let extra = format!("{bytes}{bytes}");
+        let rejected = read_final_output(extra.as_bytes(), Purpose::Single)
+            .and_then(|out| review_verdict(&out));
+        assert!(rejected.is_err());
+        let mut exact = bytes.into_bytes();
+        exact.resize(MAX_OUTPUT_BYTES, b' ');
+        assert_eq!(
+            read_final_output(&exact[..], Purpose::Single)
+                .unwrap()
+                .len(),
+            MAX_OUTPUT_BYTES
+        );
+        exact.push(b' ');
+        assert_eq!(
+            read_final_output(&exact[..], Purpose::Single).unwrap_err(),
+            OUTPUT_LIMIT
+        );
+        assert!(
+            read_final_output(&b"   \n"[..], Purpose::Single)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    // spec[verify approval-request.judge.unavailable]
+    #[test]
+    fn a_complete_failure_needs_no_final_line_break() {
+        let message = r#"{"type":"item.completed","item":{"type":"agent_message","text":"{\"decision\":\"approve\",\"rationale\":\"Tests.\"}"}}"#;
+        for end in [
+            r#"{"type":"turn.failed","error":{"message":"rate_limit_error"}}"#,
+            r#"{"type":"turn.interrupted"}"#,
+            r#"{"type":"item.completed","item":{"type":"error"}}"#,
+        ] {
+            let data = format!("{message}\n  {end}");
+            let reason = parse_codex_jsonl(data.as_bytes()).unwrap_err();
+            let input = data.as_bytes().chain(NoMoreReads);
+            assert_eq!(
+                read_final_output(input, Purpose::Review).unwrap_err(),
+                reason
+            );
+        }
+    }
+
+    // spec[verify approval-request.judge.unavailable]
+    #[test]
+    fn an_unframed_error_cannot_request_a_retry() {
+        let message = r#"{"type":"item.completed","item":{"type":"agent_message","text":"{\"decision\":\"approve\",\"rationale\":\"Tests.\"}"}}"#;
+        let failure = r#"{"type":"turn.failed","error":{"message":"model_not_found"}}"#;
+        for gap in ["", " ", "\t", "\r", "\n", "\r\n", "\n \n  "] {
+            let stream = format!("{message}{gap}{failure}");
+            let expected = parse_codex_jsonl(stream.as_bytes()).unwrap_err();
+            assert_eq!(expected == "model_unavailable", gap.contains('\n'));
+            let input = stream.as_bytes().chain(NoMoreReads);
+            assert_eq!(
+                read_final_output(input, Purpose::Review).unwrap_err(),
+                expected,
+                "{gap:?}"
+            );
+        }
+        let split = failure.replace(",\"", ",\n\"");
+        let expected = parse_codex_jsonl(split.as_bytes()).unwrap_err();
+        assert_ne!(expected, "model_unavailable");
+        assert_eq!(
+            read_final_output(split.as_bytes(), Purpose::Review).unwrap_err(),
+            expected
+        );
+    }
+
     #[test]
     fn agy_stream_exits_early_on_first_valid_agent_response() {
-        let mut buf = String::new();
+        let mut buf = AgyReply::default();
         let user_step =
             r#"{"event":"step_update","step_update":{"step_type":"user_input","state":"DONE"}}"#;
         let delta1 = r#"{"event":"step_update","step_update":{"step_type":"agent_response","state":"ACTIVE","text_delta":"{\"decision\":\"approve\","}}"#;
         let delta2 = r#"{"event":"step_update","step_update":{"step_type":"agent_response","state":"DONE","text_delta":"\"rationale\":\"Safe workspace test.\"}"}}"#;
-        assert!(parse_agy_stream_line(user_step, &mut buf).is_none());
-        assert!(parse_agy_stream_line(delta1, &mut buf).is_none());
+        assert!(
+            parse_agy_stream_line(user_step, &mut buf)
+                .unwrap()
+                .is_none()
+        );
+        assert!(parse_agy_stream_line(delta1, &mut buf).unwrap().is_none());
         let verdict = parse_agy_stream_line(delta2, &mut buf).unwrap().unwrap();
         assert_eq!(
             verdict,
@@ -2423,20 +3114,20 @@ mod tests {
         );
 
         // Tool attempt aborts immediately.
-        let mut tool_buf = String::new();
+        let mut tool_buf = AgyReply::default();
         let tool_step =
             r#"{"event":"step_update","step_update":{"step_type":"run_command","state":"ACTIVE"}}"#;
-        assert!(
-            parse_agy_stream_line(tool_step, &mut tool_buf)
-                .unwrap()
-                .is_err()
-        );
+        assert!(parse_agy_stream_line(tool_step, &mut tool_buf).is_err());
 
         // Non-verdict DONE agent_response clears stale text before next step.
-        let mut stale_buf = String::new();
+        let mut stale_buf = AgyReply::default();
         let chatter = r#"{"event":"step_update","step_update":{"step_type":"agent_response","state":"DONE","text_delta":"Let me think... "}}"#;
-        assert!(parse_agy_stream_line(chatter, &mut stale_buf).is_none());
-        assert!(stale_buf.is_empty());
+        assert!(
+            parse_agy_stream_line(chatter, &mut stale_buf)
+                .unwrap()
+                .is_none()
+        );
+        assert!(stale_buf.text.is_empty());
     }
 
     #[test]
