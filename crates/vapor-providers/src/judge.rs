@@ -18,9 +18,10 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::io::{self, BufRead as _, BufReader, Read as _, Write as _};
+use std::io::{self, BufRead as _, BufReader, Read, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, Weak, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -371,13 +372,16 @@ fn end_reviewer(
     child.wait()
 }
 
+type StreamLine = Result<String, &'static str>;
+
 struct StandbyWorker {
     choice: JudgeChoice,
     account_id: AccountId,
     spawned_at: Instant,
     stdin: Option<ChildStdin>,
     process: ReviewProcess,
-    lines: mpsc::Receiver<String>,
+    lines: mpsc::Receiver<StreamLine>,
+    submitted: Arc<AtomicBool>,
     _dir: PrivateTempDir,
 }
 
@@ -558,6 +562,7 @@ struct Review<'a>(&'a dyn Fn() -> bool);
 
 const INPUT_CLOSED: &str = "the reviewer closed its input";
 const INPUT_TIMEOUT: &str = "timed out sending the review request";
+const EARLY_REPLY: &str = "the reviewer answered before the question";
 
 // spec[impl approval-request.reread]
 // Keep the request's lifetime separate from the session's standby. When a
@@ -580,6 +585,7 @@ impl Review<'_> {
         mut stdin: impl io::Write + Send + 'static,
         input: Vec<u8>,
         deadline: Instant,
+        stream: Option<Arc<AtomicBool>>,
     ) -> Result<mpsc::Receiver<()>, String> {
         self.check()?;
         if Instant::now() >= deadline {
@@ -591,7 +597,18 @@ impl Review<'_> {
                 if Instant::now() >= deadline {
                     return;
                 }
-                if stdin.write_all(&input).and_then(|()| stdin.flush()).is_ok() {
+                if stdin.write_all(&input).is_err() {
+                    return;
+                }
+                if let Some(submitted) = stream {
+                    // The newline releases the complete JSON frame. Arm the
+                    // reader first so a fast reply can race this last write.
+                    submitted.store(true, Ordering::Release);
+                    if stdin.write_all(b"\n").is_err() {
+                        return;
+                    }
+                }
+                if stdin.flush().is_ok() {
                     drop(stdin);
                     let _ = sent.send(());
                 }
@@ -653,7 +670,7 @@ impl Review<'_> {
 
     fn line(
         self,
-        lines: &mpsc::Receiver<String>,
+        lines: &mpsc::Receiver<StreamLine>,
         deadline: Instant,
         name: &str,
     ) -> Result<String, String> {
@@ -662,7 +679,8 @@ impl Review<'_> {
             mpsc::RecvTimeoutError::Disconnected => {
                 format!("{name} reviewer closed without a verdict")
             }
-        })
+        })?
+        .map_err(String::from)
     }
 }
 
@@ -1041,19 +1059,10 @@ fn spawn_standby(choice: &JudgeChoice, account: &AccountRecord) -> Result<Standb
     let mut stdin = child.stdin.take().ok_or("no input pipe")?;
     let stdout = child.stdout.take().ok_or("no output pipe")?;
     let (tx, lines) = mpsc::channel();
-    thread::spawn(move || {
-        let reader = BufReader::new(stdout.take(MAX_OUTPUT_BYTES as u64));
-        for line in reader.lines() {
-            match line {
-                Ok(line) => {
-                    if tx.send(line).is_err() {
-                        break;
-                    }
-                }
-                Err(_) => break,
-            }
-        }
-    });
+    let submitted = Arc::new(AtomicBool::new(false));
+    let signal = submitted.clone();
+    let provider = choice.provider;
+    thread::spawn(move || read_standby(stdout, &signal, provider, tx));
     if choice.provider == ProviderKind::Claude {
         // Trigger Claude's startup initialization immediately while sitting in standby.
         let init =
@@ -1071,8 +1080,72 @@ fn spawn_standby(choice: &JudgeChoice, account: &AccountRecord) -> Result<Standb
         stdin: Some(stdin),
         process,
         lines,
+        submitted,
         _dir: dir,
     })
+}
+
+// Count bytes at the pipe, before buffering. A single read can contain
+// startup messages, several replies, or only the start of a reply.
+struct StandbyReader<'a, R> {
+    stdout: R,
+    submitted: &'a AtomicBool,
+    early_bytes: usize,
+}
+
+impl<R: Read> Read for StandbyReader<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.stdout.read(buf)?;
+        if !self.submitted.load(Ordering::Acquire) {
+            self.early_bytes += n;
+        }
+        Ok(n)
+    }
+}
+
+fn read_standby(
+    stdout: impl Read,
+    submitted: &AtomicBool,
+    provider: ProviderKind,
+    tx: mpsc::Sender<StreamLine>,
+) {
+    let mut reader = BufReader::new(StandbyReader {
+        stdout: stdout.take(MAX_OUTPUT_BYTES as u64),
+        submitted,
+        early_bytes: 0,
+    });
+    let mut offset = 0;
+    loop {
+        let mut line = String::new();
+        let Ok(n) = reader.read_line(&mut line) else {
+            break;
+        };
+        if n == 0 {
+            break;
+        }
+        let early = offset < reader.get_ref().early_bytes;
+        offset += n;
+        if early {
+            // Keep control traffic separate from answers. In particular,
+            // an early delta must never enter the next response buffer.
+            let Ok(frame) = serde_json::from_str::<Value>(line.trim()) else {
+                continue;
+            };
+            let response = match provider {
+                ProviderKind::Claude => frame["type"] == "result",
+                ProviderKind::Antigravity => {
+                    frame["event"] == "result" || frame["event"] == "step_update"
+                }
+                ProviderKind::Codex => false,
+            };
+            if response {
+                let _ = tx.send(Err(EARLY_REPLY));
+                break;
+            }
+        } else if tx.send(Ok(line)).is_err() {
+            break;
+        }
+    }
 }
 
 impl StandbyWorker {
@@ -1086,9 +1159,14 @@ impl StandbyWorker {
             .stdin
             .take()
             .ok_or("standby reviewer has no input pipe")?;
-        let mut line = serde_json::to_vec(payload).map_err(|e| format!("encode prompt: {e}"))?;
-        line.push(b'\n');
-        let delivery = review.start_delivery(stdin, line, deadline)?;
+        let line = serde_json::to_vec(payload).map_err(|e| format!("encode prompt: {e}"))?;
+        // The reader discards startup messages. Nothing in the queue
+        // before delivery can be an answer to this question.
+        if self.lines.try_recv().is_ok() {
+            return Err(EARLY_REPLY.into());
+        }
+        let delivery =
+            review.start_delivery(stdin, line, deadline, Some(self.submitted.clone()))?;
         review.confirm_delivery(delivery, deadline)
     }
 
@@ -1239,7 +1317,7 @@ fn run_claude_warm_or_cold(
 }
 
 fn read_claude_stream_verdict(
-    lines: &mpsc::Receiver<String>,
+    lines: &mpsc::Receiver<StreamLine>,
     deadline: Instant,
     review: Review<'_>,
 ) -> Result<Verdict, String> {
@@ -1280,7 +1358,7 @@ fn run_agy_warm_or_cold(
 }
 
 fn read_agy_stream_verdict(
-    lines: &mpsc::Receiver<String>,
+    lines: &mpsc::Receiver<StreamLine>,
     deadline: Instant,
     review: Review<'_>,
 ) -> Result<Verdict, String> {
@@ -1563,7 +1641,8 @@ fn run_process(
 
     // An exited client can leave its input pipe open in another process.
     // Watch the client and its writer together until the group is reaped.
-    let mut delivery = Some(review.start_delivery(stdin, prompt.as_bytes().to_vec(), deadline)?);
+    let mut delivery =
+        Some(review.start_delivery(stdin, prompt.as_bytes().to_vec(), deadline, None)?);
     let status = loop {
         review.check()?;
         match child.try_wait() {
@@ -1576,7 +1655,23 @@ fn run_process(
                     match receipt.try_recv() {
                         Ok(()) => delivery = None,
                         Err(mpsc::TryRecvError::Empty) => {}
-                        Err(mpsc::TryRecvError::Disconnected) => return Err(INPUT_CLOSED.into()),
+                        Err(mpsc::TryRecvError::Disconnected) => {
+                            // The client may have rejected the requested model
+                            // before reading stdin. Keep its fixed diagnostic
+                            // for fallback without waiting for the client.
+                            drop(process);
+                            let until = deadline.min(Instant::now() + Duration::from_millis(50));
+                            let reason = review
+                                .receive(&diagnostic, until, |_| String::new())
+                                .ok()
+                                .flatten()
+                                .or_else(|| {
+                                    let bytes = review.output(&output, until).ok()?;
+                                    exit_diagnostic(&bytes)
+                                });
+                            review.check()?;
+                            return Err(reason.unwrap_or(INPUT_CLOSED).into());
+                        }
                     }
                 }
                 thread::sleep(Duration::from_millis(5));
@@ -2353,7 +2448,7 @@ mod tests {
     fn retired_review_leaves_queued_stream_output_unread() {
         for read in [read_claude_stream_verdict, read_agy_stream_verdict] {
             let (send, lines) = mpsc::channel();
-            send.send("partial".into()).unwrap();
+            send.send(Ok("partial".into())).unwrap();
             drop(send);
             let result = read(
                 &lines,
@@ -2361,7 +2456,7 @@ mod tests {
                 Review(&|| false),
             );
             assert_eq!(result.unwrap_err(), "The request left review.");
-            assert_eq!(lines.try_recv().unwrap(), "partial");
+            assert_eq!(lines.try_recv().unwrap().unwrap(), "partial");
         }
     }
 
@@ -2600,6 +2695,25 @@ mod tests {
         assert!(!error.contains("private text"), "{error}");
     }
 
+    #[test]
+    fn reviewer_input_failure_keeps_the_model_diagnostic() {
+        // Stop after reporting the failure, so the writer observes the
+        // closed pipe before the client exits. Group cleanup reaps it.
+        let mut command = Command::new("sh");
+        command.env_clear().args([
+            "-c",
+            r#"printf 'unknown model private text' >&2; exec 0<&-; kill -STOP "$$""#,
+        ]);
+        let error = run_process(
+            command,
+            &"x".repeat(2 * 1024 * 1024),
+            Duration::from_secs(5),
+            Review::ALWAYS,
+        )
+        .unwrap_err();
+        assert_eq!(error, "model_unavailable");
+    }
+
     // spec[verify approval-request.judge.unavailable]
     #[test]
     fn exiting_does_not_give_a_reviewer_more_time_to_answer() {
@@ -2621,7 +2735,8 @@ mod tests {
             .spawn()
             .unwrap();
         let input = child.stdin.take().unwrap();
-        let result = Review::ALWAYS.start_delivery(input, b"question".to_vec(), Instant::now());
+        let result =
+            Review::ALWAYS.start_delivery(input, b"question".to_vec(), Instant::now(), None);
         let output = child.wait_with_output().unwrap();
         assert!(output.status.success());
         assert!(output.stdout.is_empty());
@@ -2632,10 +2747,96 @@ mod tests {
     fn reviewer_input_rejects_a_partial_write() {
         let deadline = Instant::now() + Duration::from_secs(5);
         let delivery = Review::ALWAYS
-            .start_delivery(io::Cursor::new([0u8; 2]), b"question".to_vec(), deadline)
+            .start_delivery(
+                io::Cursor::new([0u8; 2]),
+                b"question".to_vec(),
+                deadline,
+                None,
+            )
             .unwrap();
         let result = Review::ALWAYS.confirm_delivery(delivery, deadline);
         assert_eq!(result.unwrap_err(), "the reviewer closed its input");
+    }
+
+    // Input switches phase between two reads, including mid-line. Neither
+    // pipe scheduling nor the host's buffer size determines the order.
+    fn streamed_reply(
+        provider: ProviderKind,
+        before: &str,
+        after: &str,
+    ) -> Result<Verdict, String> {
+        struct Answer<'a>(&'a AtomicBool, &'a [u8]);
+        impl Read for Answer<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.0.store(true, Ordering::Release);
+                self.1.read(buf)
+            }
+        }
+        let submitted = AtomicBool::new(false);
+        let stdout = before
+            .as_bytes()
+            .chain(Answer(&submitted, after.as_bytes()));
+        let (tx, lines) = mpsc::channel();
+        read_standby(stdout, &submitted, provider, tx);
+        let read = if provider == ProviderKind::Claude {
+            read_claude_stream_verdict
+        } else {
+            read_agy_stream_verdict
+        };
+        read(
+            &lines,
+            Instant::now() + Duration::from_secs(5),
+            Review::ALWAYS,
+        )
+    }
+
+    // spec[verify approval-request.judge.unavailable]
+    #[test]
+    fn standby_rejects_answers_that_start_before_the_question() {
+        for (provider, reply) in [
+            (
+                ProviderKind::Claude,
+                r#"{"type":"result","structured_output":{"decision":"approve","rationale":"ok"}}"#,
+            ),
+            (
+                ProviderKind::Antigravity,
+                r#"{"event":"step_update","step_update":{"step_type":"agent_response","state":"DONE","text_delta":"{\"decision\":\"approve\",\"rationale\":\"ok\"}"}}"#,
+            ),
+        ] {
+            let init = "{\"type\":\"control_response\"}\n{\"event\":\"init\"}\n";
+            assert!(matches!(
+                streamed_reply(provider, init, reply),
+                Ok(Verdict::Approve { .. })
+            ));
+            let actual = reply.replace("approve", "escalate");
+            let queued = streamed_reply(provider, &format!("{init}{reply}\n"), &actual);
+            assert_eq!(
+                queued.unwrap_err(),
+                "the reviewer answered before the question"
+            );
+            for split in [reply.len(), reply.len() / 2, 1] {
+                let before = format!("{init}{}", &reply[..split]);
+                let after = format!("{}\n{actual}", &reply[split..]);
+                let result = streamed_reply(provider, &before, &after);
+                assert_eq!(
+                    result.unwrap_err(),
+                    "the reviewer answered before the question"
+                );
+            }
+        }
+    }
+
+    // spec[verify approval-request.judge.unavailable]
+    #[test]
+    fn standby_rejects_a_delta_before_the_question() {
+        let before = r#"{"event":"step_update","step_update":{"step_type":"agent_response","state":"ACTIVE","text_delta":"{\"decision\":\"approve\","}}
+"#;
+        let after = r#"{"event":"step_update","step_update":{"step_type":"agent_response","state":"DONE","text_delta":"\"rationale\":\"ok\"}"}}"#;
+        let result = streamed_reply(ProviderKind::Antigravity, before, after);
+        assert_eq!(
+            result.unwrap_err(),
+            "the reviewer answered before the question"
+        );
     }
 
     #[test]
@@ -2664,6 +2865,7 @@ mod tests {
             stdin: process.child.stdin.take(),
             process,
             lines: mpsc::channel().1,
+            submitted: Arc::new(AtomicBool::new(false)),
             _dir: PrivateTempDir::create().unwrap(),
         };
         let result = worker.send(
