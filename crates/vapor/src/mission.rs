@@ -641,7 +641,7 @@ const ROUTING_HELP: &str = "Choose model families and preview their order.
 
 Settings apply on this host. Preview checks the models offered by its harnesses.";
 
-const ROUTING_INTERVIEW: &str = "Help me set up my Vapor routing preferences. First run vapor routing show. Ask what matters to me in writing or design, complex work, and routine work. Keep defaults where I have no preference. Show the proposed ordered model families and the highest supported effort. Use vapor routing preview for examples. Once I approve the preferences, save the complete versioned JSON using vapor routing set --json-stdin. Do not change provider permissions, credentials, or other files.";
+const ROUTING_INTERVIEW: &str = "Help me set up my Vapor routing preferences. First run vapor routing show. Ask what matters to me in writing or design, complex work, and routine work. Keep defaults where I have no preference. Show the proposed order of model families. To illustrate the current settings, run vapor routing preview taste or replace taste with complex or routine. Show the model and requested effort for each route in the preview. If the preview lists no routes, say so. Once I approve the preferences, save the complete versioned JSON using vapor routing set --json-stdin. Do not change provider permissions, credentials, or other files.";
 
 const MISSION_INTERVIEW: &str = "Help me create a Vapor Mission for this project. Ask only what you need to understand its standing responsibility, what you may do without asking, and its fuel allowance. Suggest when to return. Show me the brief, project, daily fuel, savings cap, estimated fuel per pass, and first wake. Once I accept, use vapor mission create to save it on this host. Use vapor mission --help for current flags.";
 
@@ -805,6 +805,15 @@ pub(crate) fn implicit_plan(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn routing_setup_reports_requested_effort_from_the_preview() {
+        // Astra can request persistent even when the model also offers max.
+        assert!(!ROUTING_INTERVIEW.contains("highest supported effort"));
+        assert!(ROUTING_INTERVIEW.contains("vapor routing preview taste"));
+        assert!(ROUTING_INTERVIEW.contains("requested effort"));
+    }
+
     #[test]
     fn forum_claim_reads_and_writes_target_the_selected_host() {
         let item = format!(

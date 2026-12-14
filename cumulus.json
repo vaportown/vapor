@@ -5,17 +5,22 @@
     "docs/prompt-history.md",
     "crates/vapor-providers/src/primer.md",
     "AGENTS.md",
+    "crates/vapor-tui/AGENTS.md",
+    "justfile",
     "README.md",
     "STYLE.md",
     "crates/vapor/src/guide.md",
+    "crates/vapor/src/mission.rs",
     "crates/vapor-update/src/lib.rs",
     "crates/vapor/src/telemetry.rs",
     "crates/vapor-providers/src/codex.rs",
+    "crates/vapor-providers/src/mission_routing.rs",
     "crates/vapor-telemetry/src/lib.rs",
     "docs/field-memory.md",
     "docs/forge-coverage.md",
     "docs/landing.md",
     "docs/mission-delivery.md",
+    "docs/missions.md",
     "docs/programmable-routing.md",
     "docs/unified-architecture.md",
     "docs/session-messaging-and-pr-shepherd.md",
@@ -55,20 +60,26 @@
     "development.checks": {
       "dependsOn": ["field.evidence", "terminal.replay"],
       "maxAgeDays": 120,
-      "statement": "Cumulus traces a Field limit to the guide. The spec checker connects names to behaviour rules. vlint captures the terminal session journey.",
+      "statement": "Cumulus traces a Field limit to the guide, reads the pinned trail rule, and compares the index with the locked commit in a trusted spec clone. Both agent guides and the justfile pin the same vlint release for the terminal session journey.",
       "sources": [
         {"path": ".github/workflows/ci.yml", "range": {"start": "uses: vaportown/vapor-spec@4545ec6b1b192fe811a389765d75593b23bbc619 # main 2026-12-08", "end": "run: bash scripts/test-cumulus-field.sh"}},
         {"path": ".spec/index.json", "pointer": "/statements/trail.identity.one-per-session/text"},
         {"path": ".spec/index.json", "pointer": "/statements/trail.identity.one-per-session/status"},
+        {"path": "justfile", "line": "bunx --package \"{{vlint_pkg}}\" vlint map --summary"},
+        {"path": "justfile", "line": "bunx --package \"{{vlint_pkg}}\" vlint walk {{goals}}"},
+        {"path": "justfile", "contains": "bunx --package \"{{vlint_pkg}}\" vlint walk \\\n            find-session \\"},
         {"path": "vlint.journeys.json", "pointer": "/journeys/find-session/run"}
       ],
       "targets": [
         {"path": "README.md", "quote": "- [Cumulus](", "context": "line"},
         {"path": "README.md", "quote": "- [vapor-spec](", "context": "line"},
         {"path": "AGENTS.md", "quote": "Cite the statement a change implements", "context": "line"},
+        {"path": "AGENTS.md", "quote": "A local checksum alone", "context": "line"},
+        {"path": "AGENTS.md", "quote": "CI runs the spec check on every pull request", "context": "line"},
+        {"path": "justfile", "quote": "vlint_pkg :="},
         {"path": "README.md", "quote": "- [vlint](", "context": "line"}
       ],
-      "review": "Run the three README commands with the pinned tools. Compare the native lookup with the statement and status in .spec/index.json. Compare both Field locations and the captured session screens with the guide."
+      "review": "Run the three README commands with the pinned tools. Compare the native lookup with the statement and status in .spec/index.json. In a disposable copy, substitute a trusted spec commit with a different index. Compare the local check, --verify-pin, and the historical gate. Check both Field locations. Match both commands in each agent guide to the justfile package, then compare the session screens with the guide."
     },
     "review.passages": {
       "maxAgeDays": 120,
@@ -236,6 +247,53 @@
         {"path": "docs/field-memory.md", "quote": "\"max_writes\":", "context": "line"}
       ],
       "review": "Check the grant validator and the per-pass write counter. Verify the zero-write case without editing anyone’s memory."
+    },
+    "mission.families": {
+      "maxAgeDays": 120,
+      "statement": "The default family order starts with Fable for taste, Astra for complex work, and Opus for routine work. Vapor uses the newest eligible release in the first available family.",
+      "sources": [
+        {"path": "crates/vapor-core/src/mission_routing.rs", "range": {"start": "impl Default for MissionRoutingPreferences {", "end": "WorkClass::Routine => &self.routine,"}},
+        {"path": "crates/vapor-core/src/mission_routing.rs", "range": {"start": "fn orders_preserve_the_owner_floor_and_taste_exception() {", "end": "assert_eq!(prefs.order(WorkClass::Routine), [Opus, Neon, Sol]);"}},
+        {"path": "crates/vapor-providers/src/mission_routing.rs", "line": "let order = prefs.order(class);"},
+        {"path": "crates/vapor-providers/src/mission_routing.rs", "range": {"start": "offers.sort_by(|a, b| {", "end": ".cmp(&a.version)"}},
+        {"path": "crates/vapor-providers/src/mission_routing.rs", "range": {"start": "routes.sort_by(|(av, a), (bv, b)| {", "end": ".then_with(|| bv.cmp(av))"}},
+        {"path": "crates/vapor-providers/src/mission_routing/tests.rs", "range": {"start": "let chosen = routes(WorkClass::Taste);", "end": "assert_eq!(chosen[2].model, \"gpt-12.11-astra\");"}}
+      ],
+      "targets": [
+        {"path": "docs/missions.md", "quote": "| Work class | Default family order |"},
+        {"path": "docs/missions.md", "quote": "Run `vapor routing preview taste` in the project"},
+        {"path": "README.md", "quote": "Use `vapor routing setup` to discuss", "context": "line"}
+      ],
+      "review": "Run the mission_routing tests in vapor-core and vapor-providers. Compare all three rows in the guide with the complete default orders. Check the family order and numeric release comparison in the simulated CLI catalogs."
+    },
+    "mission.effort": {
+      "maxAgeDays": 120,
+      "statement": "When Codex offers persistent for Astra, Vapor requests it even alongside max or ultra. Otherwise Vapor requests the highest advertised effort level it recognizes. Setup asks the agent to report the requested effort from each route in the preview.",
+      "sources": [
+        {"path": "crates/vapor-providers/src/mission_routing.rs", "range": {"start": "const EFFORTS: [&str; 8] = [", "end": "\"ultra\","}},
+        {"path": "crates/vapor-providers/src/mission_routing.rs", "range": {"start": "fn highest(levels: impl Iterator<Item = impl AsRef<str>>) -> Option<&'static str> {", "end": ".map(|i| EFFORTS[i])"}},
+        {"path": "crates/vapor-providers/src/mission_routing.rs", "range": {"start": "fn codex_default_effort(", "end": "offer(ProviderKind::Codex, id, effort, id)"}},
+        {"path": "crates/vapor-providers/src/mission_routing.rs", "range": {"start": "let effort = highest(", "end": "let o = offer(ProviderKind::Claude, id, effort, id)?;"}},
+        {"path": "crates/vapor-providers/src/mission_routing.rs", "line": "highest(std::iter::once(level))?,"},
+        {"path": "crates/vapor-providers/src/mission_routing.rs", "range": {"start": ".cmp(&a.version)", "end": ".then_with(|| a.model.cmp(&b.model))"}},
+        {"path": "crates/vapor-providers/src/mission_routing.rs", "range": {"start": ".then_with(|| bv.cmp(av))", "end": "if routes.is_empty() && !problems.is_empty() {"}},
+        {"path": "crates/vapor-providers/src/mission_routing.rs", "line": "effort: o.effort.into(),"},
+        {"path": "crates/vapord/src/routing_preview.rs", "range": {"start": "let (routes, _) = state", "end": "Ok(Json(json!({\"host\":host, \"routes\":public})))"}},
+        {"path": "crates/vapord/src/routing_preview.rs", "contains": "\"routes\":[]"},
+        {"path": "crates/vapor/src/mission.rs", "line": "[action] if action == \"setup\" => return interview(&client, ROUTING_INTERVIEW).await,"},
+        {"path": "crates/vapor/src/mission.rs", "line": "serde_json::to_string_pretty(&preview).map_err(|e| e.to_string())?"},
+        {"path": "crates/vapor-providers/src/mission_routing.rs", "range": {"start": "pub fn extra_args(&self) -> Vec<String> {", "end": "ProviderKind::Antigravity => vec![\"--effort\".into(), self.effort.clone()],"}},
+        {"path": "crates/vapor-providers/src/mission_routing/tests.rs", "range": {"start": "fn codex_astra_defaults_to_persistent_while_effort_order_keeps_max_and_ultra_above() {", "end": "assert_eq!(offers[1].effort, \"max\");"}},
+        {"path": "crates/vapor-providers/src/mission_routing/tests.rs", "range": {"start": "assert_eq!(chosen[5].model, \"gemini-9-neon-xhigh\");", "end": "assert_eq!(chosen[2].effort, \"ultra\");"}}
+      ],
+      "targets": [
+        {"path": "README.md", "quote": "If Codex offers Astra with both", "context": "line"},
+        {"path": "docs/mission-delivery.md", "quote": "- **Routing.** The host", "context": "line"},
+        {"path": "crates/vapor/src/mission.rs", "quote": "const ROUTING_INTERVIEW:"},
+        {"path": "crates/vapor/src/guide.md", "quote": "During `vapor routing setup`"},
+        {"path": "crates/vapor-providers/src/mission_routing.rs", "quote": "//! Select a harness and a released model."}
+      ],
+      "review": "Run the vapor-providers mission_routing tests and the vapor routing setup prompt test. Compare Astra and Sol with persistent and max available, then Astra with only medium and ultra. Follow the requested effort into the launch arguments and the preview. Check what setup asks the agent to say when no route is available."
     },
     "mission.checkpoint": {
       "statement": "Checkpoint reminders start disabled. For an opted-in Mission pass, the wrapper needs Vapor Approve, automatic continuation, a fresh host response, and an idle prompt to send the reminder. A pass gets at most one claim.",

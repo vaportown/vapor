@@ -60,8 +60,8 @@
     "review.minimum": {
       "kind": "document",
       "path": "AGENTS.md",
-      "before": "cumulus) 0.12 or later",
-      "after": "cumulus) 0.5 or later",
+      "before": "cumulus) 0.13 or later",
+      "after": "cumulus) 0.12 or later",
       "expect": ["review.passages"]
     },
     "review.explain": {
@@ -221,9 +221,114 @@
     "development.spec-agent": {
       "kind": "document",
       "path": "AGENTS.md",
-      "before": "cumulus spec show <id>",
-      "after": "cumulus spec read <id>",
+      "before": "cumulus spec show trail.identity.one-per-session",
+      "after": "cumulus spec show <id>",
       "expect": ["development.checks"]
+    },
+    "development.spec-trust": {
+      "kind": "document",
+      "path": "AGENTS.md",
+      "before": "With a trusted vapor-spec clone",
+      "after": "With any vapor-spec clone",
+      "expect": ["development.checks"]
+    },
+    "development.spec-compare": {
+      "kind": "document",
+      "path": "AGENTS.md",
+      "before": "cumulus spec check --verify-pin ../vapor-spec",
+      "after": "cumulus spec check",
+      "expect": ["development.checks"]
+    },
+    "development.spec-gate": {
+      "kind": "document",
+      "path": "AGENTS.md",
+      "before": "sh ../vapor-spec/tool/ci-check.sh origin/main",
+      "after": "sh ../vapor-spec/tool/ci-check.sh",
+      "expect": ["development.checks"]
+    },
+    "development.spec-neighbor": {
+      "kind": "document",
+      "path": "AGENTS.md",
+      "before": "An exception in `.spec/repo.json`",
+      "after": "An exemption in `.spec/repo.json`",
+      "expect": []
+    },
+    "development.ci-version": {
+      "path": ".github/workflows/ci.yml",
+      "before": "Install the verified Cumulus release\n        uses: vaportown/cumulus@",
+      "after": "Install the verified Cumulus release\n        uses: vaportown/cumulus@old-",
+      "expect": ["development.checks", "review.passages"],
+      "expectBroken": []
+    },
+    "development.vlint-map": {
+      "kind": "document",
+      "path": "AGENTS.md",
+      "before": "v0.9.3/vaportown-vlint-0.9.3.tgz vlint map",
+      "after": "v0.9.2/vaportown-vlint-0.9.2.tgz vlint map",
+      "expect": ["development.checks", "terminal.replay"]
+    },
+    "development.vlint-walk": {
+      "kind": "document",
+      "path": "AGENTS.md",
+      "before": "v0.9.3/vaportown-vlint-0.9.3.tgz vlint walk",
+      "after": "v0.9.2/vaportown-vlint-0.9.2.tgz vlint walk",
+      "expect": ["development.checks", "terminal.replay"]
+    },
+    "development.tui-map": {
+      "kind": "document",
+      "path": "crates/vapor-tui/AGENTS.md",
+      "before": "v0.9.3/vaportown-vlint-0.9.3.tgz vlint map",
+      "after": "v0.9.0/vaportown-vlint-0.9.0.tgz vlint map",
+      "expect": ["development.checks", "terminal.replay"]
+    },
+    "development.tui-walk": {
+      "kind": "document",
+      "path": "crates/vapor-tui/AGENTS.md",
+      "before": "v0.9.3/vaportown-vlint-0.9.3.tgz vlint walk",
+      "after": "v0.9.0/vaportown-vlint-0.9.0.tgz vlint walk",
+      "expect": ["development.checks", "terminal.replay"]
+    },
+    "development.tui-neighbor": {
+      "kind": "document",
+      "path": "crates/vapor-tui/AGENTS.md",
+      "before": "Or run the full terminal journey group",
+      "after": "Or replay the terminal journey group",
+      "expect": []
+    },
+    "development.just-package": {
+      "kind": "document",
+      "path": "justfile",
+      "before": "v0.9.3/vaportown-vlint-0.9.3.tgz",
+      "after": "v0.9.0/vaportown-vlint-0.9.0.tgz",
+      "expect": ["development.checks"]
+    },
+    "development.just-map": {
+      "path": "justfile",
+      "before": "bunx --package \"{{vlint_pkg}}\" vlint map --summary",
+      "after": "vlint map --summary",
+      "expect": ["development.checks"],
+      "expectBroken": ["development.checks"]
+    },
+    "development.just-goals": {
+      "path": "justfile",
+      "before": "bunx --package \"{{vlint_pkg}}\" vlint walk {{goals}}",
+      "after": "vlint walk {{goals}}",
+      "expect": ["development.checks"],
+      "expectBroken": ["development.checks"]
+    },
+    "development.just-default": {
+      "path": "justfile",
+      "before": "bunx --package \"{{vlint_pkg}}\" vlint walk \\",
+      "after": "vlint walk \\",
+      "expect": ["development.checks"],
+      "expectBroken": ["development.checks"]
+    },
+    "development.just-neighbor": {
+      "path": "justfile",
+      "before": "# List available recipes.",
+      "after": "# Show available recipes.",
+      "expect": [],
+      "expectBroken": []
     },
     "development.guide": {
       "kind": "document",
@@ -1167,6 +1272,251 @@
       "path": "crates/vapor-store/src/field_memory.rs",
       "before": "d.purpose.len() > 256",
       "after": "d.purpose.len() > 128",
+      "expect": []
+    },
+    "mission.taste": {
+      "path": "crates/vapor-core/src/mission_routing.rs",
+      "before": "taste: vec![Fable, Opus, Astra, Carbon, Sol, Neon]",
+      "after": "taste: vec![Opus, Fable, Astra, Carbon, Sol, Neon]",
+      "expect": ["mission.families"],
+      "expectBroken": []
+    },
+    "mission.complex": {
+      "path": "crates/vapor-core/src/mission_routing.rs",
+      "before": "complex: vec![Astra, Fable, Carbon, Opus, Neon, Sol]",
+      "after": "complex: vec![Astra, Fable, Opus, Neon, Sol]",
+      "expect": ["mission.families"],
+      "expectBroken": []
+    },
+    "mission.routine": {
+      "path": "crates/vapor-core/src/mission_routing.rs",
+      "before": "routine: vec![Opus, Neon, Sol]",
+      "after": "routine: vec![Neon, Opus, Sol]",
+      "expect": ["mission.families"],
+      "expectBroken": []
+    },
+    "mission.class": {
+      "path": "crates/vapor-core/src/mission_routing.rs",
+      "before": "WorkClass::Complex => &self.complex,",
+      "after": "WorkClass::Complex => &self.routine,",
+      "expect": ["mission.families"],
+      "expectBroken": []
+    },
+    "mission.newest": {
+      "path": "crates/vapor-providers/src/mission_routing.rs",
+      "before": "b.version\n                .cmp(&a.version)",
+      "after": "a.version\n                .cmp(&b.version)",
+      "expect": ["mission.families", "mission.effort"],
+      "expectBroken": ["mission.families", "mission.effort"]
+    },
+    "mission.preference": {
+      "path": "crates/vapor-providers/src/mission_routing.rs",
+      "before": "order\n            .iter()\n            .position(|f| f == &a.family)",
+      "after": "order\n            .iter().rev()\n            .position(|f| f == &a.family)",
+      "expect": ["mission.families"],
+      "expectBroken": []
+    },
+    "mission.other-tier": {
+      "path": "crates/vapor-core/src/mission_routing.rs",
+      "before": "ModelChoice::Light => &[Sonnet, Terra, Hydrogen],",
+      "after": "ModelChoice::Light => &[Terra, Sonnet, Hydrogen],",
+      "expect": [],
+      "expectBroken": []
+    },
+    "mission.guide-order": {
+      "kind": "document",
+      "path": "docs/missions.md",
+      "before": "Astra, Fable, Carbon, Opus, Neon, Sol",
+      "after": "Astra, Fable, Opus, Neon, Sol",
+      "expect": ["mission.families"]
+    },
+    "mission.guide-family": {
+      "kind": "document",
+      "path": "docs/missions.md",
+      "before": "the newest supported release in the first available family",
+      "after": "the newest release across all families",
+      "expect": ["mission.families"]
+    },
+    "mission.readme-family": {
+      "kind": "document",
+      "path": "README.md",
+      "before": "the newest eligible model in the first available family",
+      "after": "the oldest eligible model in the first available family",
+      "expect": ["mission.families"]
+    },
+    "mission.effort-astra": {
+      "path": "crates/vapor-providers/src/mission_routing.rs",
+      "before": "if family == ModelFamily::Astra && has_persistent {",
+      "after": "if has_persistent {",
+      "expect": ["mission.effort"],
+      "expectBroken": []
+    },
+    "mission.effort-unavailable": {
+      "path": "crates/vapor-providers/src/mission_routing.rs",
+      "before": "if family == ModelFamily::Astra && has_persistent {",
+      "after": "if family == ModelFamily::Astra {",
+      "expect": ["mission.effort"],
+      "expectBroken": []
+    },
+    "mission.effort-level": {
+      "path": "crates/vapor-providers/src/mission_routing.rs",
+      "before": "return Some(\"persistent\");",
+      "after": "return Some(\"ultra\");",
+      "expect": ["mission.effort"],
+      "expectBroken": []
+    },
+    "mission.effort-fallback": {
+      "path": "crates/vapor-providers/src/mission_routing.rs",
+      "before": "best.map_or(pos, |b| b.max(pos))",
+      "after": "best.map_or(pos, |b| b.min(pos))",
+      "expect": ["mission.effort"],
+      "expectBroken": []
+    },
+    "mission.effort-rank": {
+      "path": "crates/vapor-providers/src/mission_routing.rs",
+      "before": "\"persistent\",\n    \"max\",",
+      "after": "\"max\",\n    \"persistent\",",
+      "expect": ["mission.effort"],
+      "expectBroken": []
+    },
+    "mission.effort-offer": {
+      "path": "crates/vapor-providers/src/mission_routing.rs",
+      "before": "offer(ProviderKind::Codex, id, effort, id)",
+      "after": "offer(ProviderKind::Codex, id, \"max\", id)",
+      "expect": ["mission.effort"],
+      "expectBroken": ["mission.effort"]
+    },
+    "mission.effort-launch": {
+      "path": "crates/vapor-providers/src/mission_routing.rs",
+      "before": "effort: o.effort.into(),",
+      "after": "effort: \"max\".into(),",
+      "expect": ["mission.effort"],
+      "expectBroken": ["mission.effort"]
+    },
+    "mission.effort-proof": {
+      "path": "crates/vapor-providers/src/mission_routing/tests.rs",
+      "before": "assert_eq!(offers[0].effort, \"persistent\");",
+      "after": "assert_eq!(offers[0].effort, \"ultra\");",
+      "expect": ["mission.effort"],
+      "expectBroken": []
+    },
+    "mission.effort-sorting": {
+      "path": "crates/vapor-providers/src/mission_routing.rs",
+      "before": ".position(|e| e == &b.effort)\n                        .cmp(&EFFORTS.iter().position(|e| e == &a.effort))",
+      "after": ".position(|e| e == &a.effort)\n                        .cmp(&EFFORTS.iter().position(|e| e == &b.effort))",
+      "expect": ["mission.effort"],
+      "expectBroken": []
+    },
+    "mission.effort-neighbor": {
+      "path": "crates/vapor-providers/src/mission_routing.rs",
+      "before": "const PROBE_TIMEOUT: Duration = Duration::from_secs(8);",
+      "after": "const PROBE_TIMEOUT: Duration = Duration::from_secs(10);",
+      "expect": [],
+      "expectBroken": []
+    },
+    "mission.effort-preview": {
+      "path": "crates/vapord/src/routing_preview.rs",
+      "before": "\"effort\":r.effort",
+      "after": "\"effort\":\"max\"",
+      "expect": ["mission.effort"],
+      "expectBroken": []
+    },
+    "mission.effort-empty": {
+      "path": "crates/vapord/src/routing_preview.rs",
+      "before": "\"routes\":[]",
+      "after": "\"routes\":null",
+      "expect": ["mission.effort"],
+      "expectBroken": ["mission.effort"]
+    },
+    "mission.effort-preview-label": {
+      "path": "crates/vapord/src/routing_preview.rs",
+      "before": "Waiting for an eligible account and model.",
+      "after": "No eligible model.",
+      "expect": [],
+      "expectBroken": []
+    },
+    "mission.effort-setup": {
+      "path": "crates/vapor/src/mission.rs",
+      "before": "return interview(&client, ROUTING_INTERVIEW).await",
+      "after": "return interview(&client, MISSION_INTERVIEW).await",
+      "expect": ["mission.effort"],
+      "expectBroken": ["mission.effort"]
+    },
+    "mission.effort-print": {
+      "path": "crates/vapor/src/mission.rs",
+      "before": "serde_json::to_string_pretty(&preview)",
+      "after": "serde_json::to_string_pretty(&preview[\"host\"])",
+      "expect": ["mission.effort"],
+      "expectBroken": ["mission.effort"]
+    },
+    "mission.effort-interview": {
+      "kind": "document",
+      "path": "crates/vapor/src/mission.rs",
+      "before": "Show the model and requested effort",
+      "after": "Show the model and highest supported effort",
+      "expect": ["mission.effort"]
+    },
+    "mission.effort-no-routes": {
+      "kind": "document",
+      "path": "crates/vapor/src/mission.rs",
+      "before": "If the preview lists no routes, say so.",
+      "after": "If the preview lists no routes, guess.",
+      "expect": ["mission.effort"]
+    },
+    "mission.effort-other-interview": {
+      "kind": "document",
+      "path": "crates/vapor/src/mission.rs",
+      "before": "Help me create a Vapor Mission",
+      "after": "Help me start a Vapor Mission",
+      "expect": []
+    },
+    "mission.effort-agent": {
+      "kind": "document",
+      "path": "crates/vapor/src/guide.md",
+      "before": "model and requested effort for creative work",
+      "after": "model and highest effort for creative work",
+      "expect": ["mission.effort"]
+    },
+    "mission.effort-guide": {
+      "kind": "document",
+      "path": "docs/missions.md",
+      "before": "even alongside `max` or `ultra`",
+      "after": "unless `max` or `ultra` is available",
+      "expect": ["mission.effort"]
+    },
+    "mission.effort-guide-fallback": {
+      "kind": "document",
+      "path": "docs/missions.md",
+      "before": "the highest effort level it recognizes",
+      "after": "the lowest effort level it recognizes",
+      "expect": ["mission.effort"]
+    },
+    "mission.effort-readme": {
+      "kind": "document",
+      "path": "README.md",
+      "before": "and `max`, Vapor requests `persistent`",
+      "after": "and `max`, Vapor requests `max`",
+      "expect": ["mission.effort"]
+    },
+    "mission.effort-delivery": {
+      "kind": "document",
+      "path": "docs/mission-delivery.md",
+      "before": "requests `persistent` when Codex offers it",
+      "after": "requests `persistent` on every launch",
+      "expect": ["mission.effort"]
+    },
+    "mission.effort-comment": {
+      "kind": "document",
+      "path": "crates/vapor-providers/src/mission_routing.rs",
+      "before": "Prefer persistent effort for Astra when offered.",
+      "after": "Prefer max effort for Astra when offered.",
+      "expect": ["mission.effort"]
+    },
+    "mission.guide-neighbor": {
+      "kind": "document",
+      "path": "docs/missions.md",
+      "before": "up to once every six hours after a successful check",
+      "after": "up to once every eight hours after a successful check",
       "expect": []
     },
     "mission.release-build": {
