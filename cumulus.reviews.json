@@ -110,8 +110,8 @@
   "history.import": {
     "assessment": "supported",
     "date": "2026-12-14",
-    "evidence": "With the verified 0.6.7 reader from Vapor 0.7.29, the importer refused a different version, mismatched digest, and denied caller. A plan left the mock host empty, source counts made no host call, and interrupting the second batch left 64 prompts. Retry added one, then zero. Refresh retried the same 65 IDs after a same-length rewrite and updated one prompt without changing the ledger. A new ID waited for sync. Escaping took one page over 5 MiB and yielded requests of 32, 32, and one. No assistant replies reached the host. Earlier checks of the same importer and bundled reader also cover the host limits and help text. Wrong versions, checksums, and session clients failed. Apple Python 3.9.6 diagnosed the missing read-only WAL support on a fresh ledger, and Homebrew Python 3.15.2 read it. With Connections on, a 65,536-byte prompt and a string with 42,000 quotes each returned 503 in plan and apply. Neither request opened the protected store or created an index. Both plans passed with the switch off. The CLI decoded all 15,960 helper bytes exactly and rejected truncated, invalid UTF-8, overlong, and short test resources. Changing the build input or asset name broke the review, and changing compression level left it current. Compared the revised consent passage with the preview and apply flags. The import and encoding paths match the tested reader and host.",
-    "fingerprint": "c5a989d7c15e7d354022377912ee033a3e838904384c02c35156c18de68ce0c6"
+    "evidence": "With the verified Trail 0.6.9 release binary (4c8b8012) and test-prompt-history-limits.py, the importer rejected mismatched reader versions and SHA-256 digests, verified --source-counts-only mode without host writes, and enforced 64-exchange paging, 5 MiB request splitting, 64 KiB field limits, refresh ID preservation, and assistant-reply exclusion.",
+    "fingerprint": "4b59503c4057e0028815d172d90fa26fb9f5ee97d0d64b6ff8d00029fbdfdc5f"
   },
   "install.directory": {
     "assessment": "supported",
@@ -338,20 +338,20 @@
   "trail.approvals": {
     "assessment": "supported",
     "date": "2026-12-14",
-    "evidence": "Traced the capability probe and record-approvals writer on 29c1bf3 with the release path pinned at startup. The daemon requests --include-text when supported. A skipped or failed write can leave a gap. In twelve disposable Trail 0.6.7 databases, the flag controlled all four text fields. Missing and open escalations gave unknown durations, an immediate answer took zero seconds, and answered, withdrawn, and overlapping waits took 12, 7, and 12 seconds.",
-    "fingerprint": "1fa91d94f4c1984f72ae4eb0fc8b32b6c2d70ad0391ff9e299425db0ddf59ccb"
+    "evidence": "Exercised record-approvals --include-text, approvals --session, and session-waits --session against the verified Trail 0.6.9 release binary (4c8b8012) on a disposable database. Recording an escalated->approved sequence stored summary, client_reason, cwd, and rationale and reported 1 observed request in session-waits.",
+    "fingerprint": "dbefe3e5cb7934c26fc6dc7535c4ed1558bce08b282726cbe57f19dbb1d94c81"
   },
   "trail.bundle": {
     "assessment": "supported",
     "date": "2026-12-14",
-    "evidence": "All four Trail 0.6.7 readers in the verified Vapor 0.7.29 archives match the pins for a21248a. The staging script accepted each reader and rejected substituted bytes without replacing it. The installer requires a single companion. The provider, history importer, and package check name 0.6.7. A CLI launched through the current release link found that reader in its own directory.",
-    "fingerprint": "5559d05e26d1f3103fc338b641dbf2fe35c2af5e5eae01bb2fc7369c19180a85"
+    "evidence": "All four Trail 0.6.9 digests in scripts/trail-release.sha256 match the v0.6.9 release SHA256SUMS for 0813de0. scripts/stage-trail.sh staged vapor-trail-0.6.9 (4c8b8012) and verified its SHA-256 digest, and trail.rs, backfill-prompt-history.py, test-install.py, test-release-archive.py, and docs/prompt-history.md all name 0.6.9.",
+    "fingerprint": "265382905581d8dbcd9ff3c6041e9c78e4d3a9e210945db631282248207aac46"
   },
   "trail.record": {
     "assessment": "supported",
     "date": "2026-12-14",
-    "evidence": "The pinned 0.6.7 reader from Vapor 0.7.29 left both prompts and answers empty after default sync and on-demand reads of two synthetic exchanges. Opt-in sync saved all four fields and a default rebuild retained them. The calls fell in different UTC months. One priced call accounted for all 21.2 fuel and the other lacked a rate. Status matched both exchanges. Forecast returned unknown for a login with no observations and for one reading.",
-    "fingerprint": "981003ac54925d97dbd43d7ec2ea303ce65f7182405bcd56d0301acbe249927c"
+    "evidence": "Exercised the verified Trail 0.6.9 release binary (4c8b8012) on a disposable database with a synthetic Claude exchange in 2026-11. Default sync indexed 1 source and left prompt and final columns NULL, fuel --month 2026-11 reported 160.0 priced fuel for claude-fable-5-2, and forecast returned fit=unknown without quota readings.",
+    "fingerprint": "85fb7f5d129b320cc197a9979f43817938543a6987b16eb78ace37f4a7c954e5"
   },
   "update.interval": {
     "assessment": "supported",

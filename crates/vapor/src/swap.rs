@@ -2951,7 +2951,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         )?;
 
         let mut checkpoint_check = Instant::now();
-        let mut exit_requested = false;
+        let mut exit_sends: u8 = 0;
         // Whether the client's output reached its end after the client exited.
         let mut output_ended = true;
         let exit_code = loop {
@@ -3365,6 +3365,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     let updated_judges = self.config.approvals.judges.effective_for(oversight);
                     approver.set_judge_deadline(judge_deadline_for(&updated_judges));
                     park = None;
+                    exit_sends = 0;
                     limit_input = None;
                     menu_input = None;
                     last_work_input = input_before_walk;
@@ -3838,7 +3839,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     && tracker.hold_kind().is_none()
                     && rotation.phase() == RotationPhase::Running,
             };
-            if !exit_requested
+            let max_exit_sends = match active.provider {
+                ProviderKind::Antigravity => 2,
+                ProviderKind::Claude | ProviderKind::Codex => 1,
+            };
+            if exit_sends < max_exit_sends
                 && at_empty_prompt
                 && tracker.hold_kind().is_none()
                 && checkpoint_check.elapsed() >= Duration::from_millis(400)
@@ -3850,9 +3855,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         .send_turn(b"\x04", &router, input_at_detection)
                         .unwrap_or(false)
                 {
-                    exit_requested = true;
+                    exit_sends += 1;
                 }
             }
+            let exit_requested = exit_sends > 0;
             // Both automatic paths need the complete sentence in the focused
             // editor. A different draft, a dialog or a clipped echo cannot submit.
             let mut draft_shown = |text: &str| {

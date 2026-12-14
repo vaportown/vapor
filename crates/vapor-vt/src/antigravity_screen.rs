@@ -292,8 +292,9 @@ pub(crate) fn composer_rows(lines: &[String]) -> Option<(Composer, &[String], us
     let rows = &lines[end.saturating_sub(TAIL_ROWS)..end];
     let footer = rows.last()?.trim();
     let shortcuts = strip_prefix_norm_words(footer, "? for shortcuts").is_some();
+    let exit_confirm = strip_prefix_norm_words(footer, "press ctrl+d again to exit").is_some();
     let working = strip_prefix_norm_words(footer, "esc to cancel").is_some();
-    let shown_footer = shortcuts || working || model_footer(footer);
+    let shown_footer = shortcuts || exit_confirm || working || model_footer(footer);
     let [body @ .., end] = &rows[..rows.len() - usize::from(shown_footer)] else {
         return None;
     };
@@ -308,7 +309,7 @@ pub(crate) fn composer_rows(lines: &[String]) -> Option<(Composer, &[String], us
         return Some(with_rows(Composer::Working));
     }
     // The client's own hint for an empty editor, which can wrap onto further rows.
-    let placeholder = shortcuts && {
+    let placeholder = (shortcuts || exit_confirm) && {
         let words = std::iter::once(line)
             .chain(input.iter().skip(1).map(|row| row.trim()))
             .flat_map(str::split_whitespace);
@@ -602,14 +603,24 @@ mod tests {
             Some(Composer::Empty)
         );
         assert_eq!(
+            read(&[
+                RULE,
+                "> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)",
+                RULE,
+                "press ctrl+d again to exit                          auto · Gemini 4 Neon · xhigh",
+            ]),
+            Some(Composer::Empty)
+        );
+        assert_eq!(
             read(&["⣷  Generating...", RULE, ">", RULE, WORKING]),
             Some(Composer::Working)
         );
         for draft in [
             &[RULE, "> fix the build", RULE, FOOTER][..],
+            &[RULE, "> fix the build", RULE, "press ctrl+d again to exit"],
             &[RULE, ">", "", RULE, FOOTER],
             &[RULE, "> one", "  two", RULE, FOOTER],
-            // The hint counts only under the shortcuts footer.
+            // The hint counts only under the shortcuts or exit-confirmation footer.
             &[
                 RULE,
                 "> Plan mode: research & plan only (shift+tab to cycle)",
