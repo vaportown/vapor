@@ -35,6 +35,7 @@ mod icons;
 mod push;
 mod queue;
 mod receipts;
+pub(crate) use icons::prepare_icon_recovery;
 #[cfg(test)]
 use push::{MAX_PUSH, make_push, pack_push};
 use push::{icon_digest, push, verify_bytes};

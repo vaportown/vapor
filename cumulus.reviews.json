@@ -415,9 +415,9 @@
   },
   "sync.session-row": {
     "assessment": "supported",
-    "date": "2026-12-14",
-    "evidence": "The sent_text_tests passed for a pinned title, queued legacy rows, origin records, and wire capture. Compared scrub.rs, sync_blobs.rs, and the relay session-fields filter. The row carries the neutral unpinned title. A large prompt was absent from uploads. Separate uploads and live traffic have distinct lifetimes.",
-    "fingerprint": "e7a1cd93e1128ef6ecad067470d0541ea29997b74bc7ae11ef7e54e932f31647"
+    "date": "2026-12-15",
+    "evidence": "Vapor 059435b5 with the icon repair change passed 38 store tests, including sent_text_tests, the shared facet fixture, and blob tests. The relay session filters at vaportown 84a9af4a passed 40 tests. Compared scrub.rs, sync_blobs.rs, session-fields.ts, and the Cloud Relay guide on December 15, 2026. The local pinned title stays local. The stored row uses the neutral title with the pin off and omits free text. Session art admits a typed digest, glyph, and accent. Live traffic and separate uploads can carry data absent from the row.",
+    "fingerprint": "db361cfd65d29041248d2c510a4489e4232960fe500ad468b93e128a67bf6332"
   },
   "telemetry.consent": {
     "assessment": "supported",

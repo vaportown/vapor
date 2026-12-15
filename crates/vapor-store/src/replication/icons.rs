@@ -12,6 +12,113 @@ use std::collections::BTreeSet;
 const FIRST_DELAY_MS: u64 = 60_000;
 const MISSING: &str = "relay returned HTTP 404";
 
+const FACETS_PER_PULL: usize = 64;
+
+fn source_id(key: &str) -> String {
+    hex_encode(&Sha256::digest(key.as_bytes()))
+}
+
+// Only look for earlier downloads on a bound store with an applied page.
+// Freeze that binding at migration. An empty value marks a completed scan.
+pub(crate) fn prepare_icon_recovery(conn: &SqliteConn) -> Result<(), String> {
+    let row = conn.query(
+        "SELECT (SELECT value FROM _vapor_meta WHERE key='sync_account'
+            AND (SELECT CAST(value AS INTEGER) FROM _vapor_meta WHERE key='sync_watermark_seq')>0)
+         WHERE NOT EXISTS (SELECT 1 FROM _vapor_meta WHERE key='legacy_icon_scan')",
+        &[],
+    )?;
+    if let Some(row) = row.first() {
+        let start = row
+            .get_opt_string(0)
+            .map(|key| serde_json::json!([source_id(&key), "", ""]).to_string())
+            .unwrap_or_default();
+        conn.execute(
+            "INSERT INTO _vapor_meta(key,value) VALUES('legacy_icon_scan',?1)",
+            &[start.into()],
+        )?;
+    }
+    Ok(())
+}
+
+// spec[impl sync.facets.typed-fields]
+// Page the primary key, including unrelated namespaces, to bound the work
+// even when very few sessions have art. The caller holds the write transaction.
+fn queue_older_icons(
+    conn: &SqliteConn,
+    source: &str,
+    device: &str,
+    now: u64,
+) -> Result<(), String> {
+    let marker = conn.query_cached(
+        "SELECT value FROM _vapor_meta WHERE key='legacy_icon_scan' AND value<>''",
+        &[],
+    )?;
+    let Some((owner, id, ns)) = marker
+        .first()
+        .and_then(|r| r.json::<(String, String, String)>(0).ok())
+    else {
+        return Ok(());
+    };
+    if owner != source {
+        return Ok(());
+    }
+    #[derive(serde::Deserialize)]
+    struct Art {
+        icon_sha256: String,
+    }
+    let rows = conn.query_cached(
+        "SELECT entity_id,namespace,hlc,
+             CASE WHEN namespace='session-art' AND length(CAST(value_json AS BLOB))<=?4
+                  THEN value_json END
+         FROM core_record_facets WHERE kind='session' AND (entity_id,namespace)>(?1,?2)
+         ORDER BY entity_id,namespace LIMIT ?3",
+        &[
+            id.into(),
+            ns.into(),
+            (FACETS_PER_PULL as i64).into(),
+            (crate::facets::MAX_VALUE_BYTES as i64).into(),
+        ],
+    )?;
+    for row in &rows {
+        let Ok(art) = row.json::<Art>(3) else {
+            continue;
+        };
+        let stamp = vapor_proto::HlcStamp(row.get_string(2));
+        if stamp
+            .parse_parts()
+            .is_none_or(|(_, _, writer)| writer == device)
+        {
+            continue;
+        }
+        let id = row.get_string(0);
+        if !crate::scrub::is_icon_digest(&art.icon_sha256)
+            || crate::facets::validate_key("session", &id, "session-art").is_err()
+        {
+            continue;
+        }
+        let pk = serde_json::json!(["session", id, "session-art"]).to_string();
+        conn.execute_cached(
+            "INSERT OR IGNORE INTO _vapor_icon_repairs(source,sha256,retry_at_ms)
+                 SELECT ?1,?2,?3
+                 WHERE NOT EXISTS (SELECT 1 FROM _vapor_blobs WHERE sha256=?2)
+                   AND NOT EXISTS (SELECT 1 FROM _vapor_outbox
+                       WHERE namespace='core' AND table_name='core_record_facets' AND pk=?4)",
+            &[source.into(), art.icon_sha256.into(), now.into(), pk.into()],
+        )?;
+    }
+    let next = if rows.len() == FACETS_PER_PULL {
+        let last = &rows[FACETS_PER_PULL - 1];
+        serde_json::json!([source, last.get_string(0), last.get_string(1)]).to_string()
+    } else {
+        String::new()
+    };
+    conn.execute_cached(
+        "UPDATE _vapor_meta SET value=?1 WHERE key='legacy_icon_scan'",
+        &[next.into()],
+    )?;
+    Ok(())
+}
+
 #[derive(PartialEq, Eq)]
 pub(super) struct Scope {
     source: Option<String>,
@@ -34,9 +141,7 @@ impl Scope {
             .pop()
             .ok_or("missing replica binding")?;
         Ok(Self {
-            source: row
-                .get_opt_string(0)
-                .map(|key| hex_encode(&Sha256::digest(key.as_bytes()))),
+            source: row.get_opt_string(0).map(|key| source_id(&key)),
             generation: row
                 .get_opt_string(1)
                 .as_deref()
@@ -101,7 +206,7 @@ impl Scope {
 
     /// Claim one due repair before I/O so a crash or overlapping poll cannot
     /// cause a retry loop. Double the delay on each miss, up to one day.
-    fn claim(&self, db: &VaporStore, now: u64) -> Result<Option<String>, String> {
+    fn claim(&self, db: &VaporStore, now: u64, scan: bool) -> Result<Option<String>, String> {
         let Some(source) = self.source.as_deref() else {
             return Ok(None);
         };
@@ -110,8 +215,11 @@ impl Scope {
         if guard
             .conn
             .query_cached(
-                "SELECT 1 FROM _vapor_icon_repairs WHERE source=?1 AND retry_at_ms<=?2 LIMIT 1",
-                &[source.into(), now.into()],
+                "SELECT 1 WHERE EXISTS (SELECT 1 FROM _vapor_icon_repairs
+                                        WHERE source=?1 AND retry_at_ms<=?2)
+                 OR (?3 AND EXISTS (SELECT 1 FROM _vapor_meta WHERE key='legacy_icon_scan'
+                      AND CASE WHEN json_valid(value) THEN json_extract(value,'$[0]')=?1 END))",
+                &[source.into(), now.into(), scan.into()],
             )?
             .is_empty()
         {
@@ -119,6 +227,9 @@ impl Scope {
         }
         guard.conn.with_tx(|conn| {
             self.check(conn)?;
+            if scan {
+                queue_older_icons(conn, source, guard.clock.device_hex16(), now)?;
+            }
             let next = conn.query_cached(
                 "UPDATE _vapor_icon_repairs SET attempts=MIN(attempts+1,11),
                     retry_at_ms=?2+MIN(86400000,?3 << (attempts+1))
@@ -184,8 +295,9 @@ pub(super) async fn receive(
     }
     // Retry only after a successful, authenticated pull, including an empty
     // page. Never let a failed background repair stall unrelated changes.
-    for _ in 0..2 {
-        let Some(hash) = scope.claim(db, now)? else {
+    for attempt in 0..2 {
+        // An incoming page can replace a historical icon. Let it apply first.
+        let Some(hash) = scope.claim(db, now, attempt == 0 && changes.is_empty())? else {
             break;
         };
         let result = if let Some(blob) = db.get_blob(&hash)? {
