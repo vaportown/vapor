@@ -9,6 +9,9 @@ use super::{
     direction_for, next_available_window_label,
 };
 
+/// Only the local host snapshot advertises exact focus and placement beside a list.
+pub const SNAPSHOT_KEY: &str = "rex-panel";
+
 const COLUMNS: usize = 6;
 const ROWS: usize = 3;
 

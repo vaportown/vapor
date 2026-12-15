@@ -936,9 +936,16 @@ impl TuiState {
             .map(|row| &row.task)
     }
 
+    fn host_supports_panel(&self) -> bool {
+        self.snapshot
+            .metadata
+            .get(vapor_core::dispatch::panel::SNAPSHOT_KEY)
+            .is_some_and(|v| v == "1")
+    }
+
     pub(crate) fn rex_target(&self) -> Option<&TaskRecord> {
         self.selected_task()
-            .filter(|row| self.rex_focus_available && can_focus(row))
+            .filter(|row| self.rex_focus_available && self.host_supports_panel() && can_focus(row))
     }
 
     fn open_in_rex(&mut self) -> Option<TuiAction> {
@@ -992,7 +999,11 @@ impl TuiState {
                 {
                     self.activate_task(task, false);
                 }
-                "Session dispatched".into()
+                if self.rex_focus_available && !self.host_supports_panel() {
+                    "Started. Host chose the tab.".into()
+                } else {
+                    "Session dispatched".into()
+                }
             }
         });
     }

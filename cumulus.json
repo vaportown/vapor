@@ -1224,6 +1224,8 @@
         {"path": "crates/vapor-core/src/dispatch.rs", "range": {"start": "pub fn pins_placement(&self) -> bool {", "end": "|| self.max_panes_per_window.is_some()"}},
         {"path": "crates/vapor-tui/src/app.rs", "range": {"start": "fn can_focus(task: &TaskRecord) -> bool {", "end": "fn same_menu_target(shown: &TaskRecord, current: &TaskRecord) -> bool {"}},
         {"path": "crates/vapor-tui/src/app.rs", "line": "return self.open_in_rex();"},
+        {"path": "crates/vapor-tui/src/app.rs", "range": {"start": "fn host_supports_panel(&self) -> bool {", "end": "fn open_in_rex(&mut self) -> Option<TuiAction> {"}},
+        {"path": "crates/vapord/src/state.rs", "line": ".insert(panel::SNAPSHOT_KEY.into(), \"1\".into());"},
         {"path": "crates/vapor/src/rex_panel.rs", "range": {"start": "let panel = crate::rex::RexEnv::detect().block;", "end": ".dispatch_from_panel(&req, panel.as_deref())"}},
         {"path": "crates/vapor/src/client.rs", "range": {"start": "pub(crate) async fn focus_in_rex(&self, target: &TaskRecord) -> Result<bool, ()> {", "end": "Ok(focus.needs_app_activate)"}},
         {"path": "crates/vapord/src/state.rs", "range": {"start": "if resp.pins_placement() {", "end": "let base_intent = resolved.intent.clone();"}},

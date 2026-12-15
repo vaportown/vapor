@@ -1279,12 +1279,9 @@ fn compact_detail_survives_search_and_host_loss() {
 }
 
 fn compact_sessions(rows: Vec<TaskRecord>) -> TuiState {
-    let mut state = TuiState::new(
-        Default::default(),
-        GraphicsMode::UnicodeTruecolor,
-        "Rex",
-        "Local",
-    );
+    let mut snapshot = vapor_proto::PoolSnapshot::default();
+    snapshot.metadata.insert("rex-panel".into(), "1".into());
+    let mut state = TuiState::new(snapshot, GraphicsMode::UnicodeTruecolor, "Rex", "Local");
     state.set_terminal_width(54);
     state.handle_key(KeyCode::Char('1'));
     state.update_tasks(rows);
@@ -3254,6 +3251,34 @@ fn side_panel_reads_only_bound_local_replies_and_withdraws_them() {
     state.update_tasks(vec![work]);
     let unbound = state.summary_query("studio", &ids).unwrap();
     assert!(!unbound.query.tasks[0].reply_excerpt);
+}
+
+// spec[verify ui.action.gesture]
+#[test]
+fn side_panel_tracks_host_support_without_losing_the_selected_session() {
+    let mut row = host_session("studio");
+    row.rex_block = Some("block-1".into());
+    let mut state = compact_sessions(vec![row.clone()]);
+    for version in [None, Some("1"), Some("invalid"), Some("1"), None] {
+        let mut snapshot = vapor_proto::PoolSnapshot::default();
+        if let Some(value) = version {
+            snapshot.metadata.insert("rex-panel".into(), value.into());
+        }
+        state.update_snapshot(snapshot);
+        assert_eq!(state.selected_task(), Some(&row));
+        let available = version == Some("1");
+        assert_eq!(session_frame(&state).contains("Open in Rex"), available);
+        assert_eq!(state.handle_key(KeyCode::Char('o')).is_some(), available);
+    }
+    assert!(session_frame(&state).contains("n New prompt"));
+    let mut state = send_from_side_panel();
+    state.update_snapshot(Default::default());
+    state.finish_dispatch(
+        "Check the release",
+        Ok(task("new", "Starting", "launching")),
+    );
+    assert!(state.draft.is_empty());
+    assert!(session_frame(&state).contains("Host chose the tab"));
 }
 
 // spec[verify ui.action.gesture] spec[verify ui.navigation.compact-detail]

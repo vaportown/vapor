@@ -3781,6 +3781,19 @@
       "after": "for tab in std::iter::once(window.as_str()) {",
       "expect": ["dispatch.panel"]
     },
+    "panel.host-snapshot": {
+      "path": "crates/vapord/src/state.rs",
+      "before": ".insert(panel::SNAPSHOT_KEY.into(), \"1\".into());",
+      "after": ".remove(panel::SNAPSHOT_KEY);",
+      "expect": ["dispatch.panel"],
+      "expectBroken": ["dispatch.panel"]
+    },
+    "panel.host-focus": {
+      "path": "crates/vapor-tui/src/app.rs",
+      "before": "self.rex_focus_available && self.host_supports_panel() && can_focus(row)",
+      "after": "self.rex_focus_available && can_focus(row)",
+      "expect": ["dispatch.panel"]
+    },
     "panel.forget-overflow": {
       "path": "crates/vapord/src/state.rs",
       "before": "let overflow = beside.and_then(|block| overflow_tabs.get(block).map(String::as_str));",

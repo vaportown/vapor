@@ -4219,6 +4219,14 @@ async fn terminal_dispatch_keeps_the_panel_and_verifies_both_owners_before_reuse
             .unwrap()
             .task
     };
+    let (status, raw) = http_request(addr, "GET", "/v1/snapshot", None).await;
+    assert_eq!(status, 200);
+    let local: vapor_proto::PoolSnapshot = serde_json::from_str(&raw).unwrap();
+    assert_eq!(
+        local.metadata.get("rex-panel").map(String::as_str),
+        Some("1")
+    );
+    assert!(!state.snapshot().await.metadata.contains_key("rex-panel"));
     let first = launch("fix ci").await;
     assert_eq!(first.project, "vapor");
     assert_eq!(first.rex_session, "station");

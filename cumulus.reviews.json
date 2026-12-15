@@ -32,8 +32,8 @@
   "dispatch.panel": {
     "assessment": "supported",
     "date": "2026-12-15",
-    "evidence": "On e09c8080 with main f30d3099 and the overflow change, a private Rex run focused the dispatched pane and filled two tabs of 18. A running process kept its place. A finished overflow pane remained while 16 launches filled free slots. At capacity only that pane closed, and the other 35 stayed in place. The earlier four by two layout reached 18, and dropping the HTTP confirmation plus three Enter presses produced one launch. The owner, restart, receipt, and explicit route tests passed.",
-    "fingerprint": "49f8cda9bb9d53ea520f6b1c4b6526b161f29d76bfff8c71988e9c1e87d20927"
+    "evidence": "On ab3a36c7 with the capability change, a private 0.7.35 host kept ordinary launches available without offering focus. The updated host focused the dispatched pane and filled two Rex tabs of 18. A running process kept its place. A finished overflow pane remained while 16 launches filled free slots. At capacity only that pane closed, and the other 35 stayed in place. The earlier four by two layout reached 18, and dropping the HTTP confirmation plus three Enter presses produced one launch. The owner, restart, receipt, and explicit route tests passed.",
+    "fingerprint": "d5cc3bc69ace9734ec89e2c8344e3bd466e5e913b55f288c9ff13d7b5e16cbd1"
   },
   "dispatch.placement": {
     "assessment": "supported",

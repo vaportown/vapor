@@ -4387,6 +4387,9 @@ impl DaemonState {
             )
         };
         let mut snapshot = self.snapshot_with_facets(snapshot).await;
+        snapshot
+            .metadata
+            .insert(panel::SNAPSHOT_KEY.into(), "1".into());
         for account in &mut snapshot.accounts {
             account.facets.remove("vapor-native-login");
             self.claude_logins().present(account);
