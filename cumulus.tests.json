@@ -1,6 +1,26 @@
 {
   "version": 1,
   "cases": {
+    "health.screen-labels-thinking": {
+      "path": "crates/vapor/src/health.rs",
+      "before": "thinking_label_range_ms: range(work.model_ms),",
+      "after": "thinking_label_range_ms: range(work.tool_ms),",
+      "expect": ["health.screen-labels"],
+      "expectBroken": ["health.screen-labels"]
+    },
+    "health.screen-labels-control": {
+      "path": "crates/vapor/src/health.rs",
+      "before": "Screen label coverage  {share:.1}%",
+      "after": "Classified time  {share:.1}%",
+      "expect": []
+    },
+    "health.screen-labels-qualifier": {
+      "kind": "document",
+      "path": "docs/health.md",
+      "before": "every observed interval was unclassified",
+      "after": "no interval was observed",
+      "expect": ["health.screen-labels"]
+    },
     "health.launch-timing-attachment": {
       "path": "crates/vapor/src/health.rs",
       "before": "if dispatches.output > 0 || dispatches.attached > 0 {",

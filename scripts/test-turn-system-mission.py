@@ -68,6 +68,7 @@ def replay(binaries, home, env, socket, host, profile, seed, eventually, connect
     features={entry["name"] for entry in api("GET","/v2/meta")["features"]}
     with_grid="history-session-summaries-v1" in features
     bound_grid="history-session-summaries-v2" in features
+    excerpts="history-reply-excerpt-v1" in features
     if with_grid:
         from urllib.parse import urlencode
         task=api("POST","/v1/sessions/adopt",{"pid":0,"host_id":host,"session_id":"digest-pane",
@@ -87,6 +88,21 @@ def replay(binaries, home, env, socket, host, profile, seed, eventually, connect
             wrong="claude:"+("0" * 24)
             assert visible(selection|{"trail_session_id":wrong})==[]
             assert visible(selection|{"trail_session_id":sid})==[row|{"trail_session_id":sid} for row in rows]
+            if excerpts:
+                assert visible(selection|{"trail_session_id":sid,"reply_excerpt":True})==[row|{"trail_session_id":sid} for row in rows]
+        if excerpts:
+            # spec[verify summary.final.fallback]
+            assert bound_grid
+            local=selection|{"trail_session_id":sid,"reply_excerpt":True}
+            assert visible(selection|{"trail_session_id":sid})==[]
+            assert visible(local|{"trail_session_id":"claude:"+"0"*24})==[]
+            assert visible(local|{"session_id":"rebound"})==[]
+            replies=visible(local)
+            assert len(replies)==1 and replies[0]["source"]=="indexed_activity"
+            assert replies[0]["reply_excerpt"]=="Checked the sample."
+            assert replies[0]["latest_turn"]["exchange_id"]==eid
+            assert "Review the sample." not in json.dumps(replies)
+            assert not (home/"digest-operating-calls").exists()
         pause=home/"observe-first-preview"
         pause.touch()
         assert visible()==[]

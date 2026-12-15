@@ -858,11 +858,21 @@ fn working_label(provider: vapor_proto::ProviderKind, grid: &[Vec<char>]) -> Liv
     };
     for row in grid.iter().rev().take(12) {
         let label: String = row.iter().take(96).collect();
+        let open_circle = provider == ProviderKind::Codex && label.starts_with('◦');
         let mut label = label.trim();
         let Some(marker) = label.chars().next() else {
             continue;
         };
-        if !matches!(
+        if open_circle {
+            // Codex alternates markers at the margin. A clipped or ambiguous
+            // row supersedes older activity without identifying a tool.
+            if !label.starts_with("◦ ")
+                || !label.contains(" (")
+                || !label.ends_with("esc to interrupt)")
+            {
+                return LiveActivity::Working;
+            }
+        } else if !matches!(
             marker,
             '⏺' | '•' | '●' | '✽' | '✻' | '✶' | '✳' | '✢' | '✷' | '✦' | '⠁'..='⣿'
         ) {
@@ -2447,6 +2457,43 @@ mod tests {
                 Status::idle()
             );
         }
+    }
+
+    // spec[verify session.activity.no-model] spec[verify session.activity.no-arguments]
+    #[test]
+    fn codex_open_circle_activity_uses_the_latest_status_row() {
+        use vapor_proto::ProviderKind::{Claude, Codex};
+        let activity = |client, rows: &str| {
+            let grid: Vec<Vec<_>> = rows.lines().map(|line| line.chars().collect()).collect();
+            Status::working().with_working_frame(client, &grid).detail
+        };
+        assert_eq!(
+            activity(Codex, "• Running old\n◦ Working (2s • esc to interrupt)"),
+            Some(LiveActivity::Working)
+        );
+        assert_eq!(
+            activity(
+                Codex,
+                "• Thinking…\n◦ Running cargo test (2s • esc to interrupt)"
+            ),
+            Some(LiveActivity::RunningCommands)
+        );
+        for row in [
+            "◦ Running a test is useful.",
+            "◦ Running a test? Press esc to interrupt)",
+            "• Running old\n◦ Unknown status (2s • esc to interrupt)",
+            "  ◦ Running quoted (2s • esc to interrupt)",
+            "› ◦ Reading quoted (2s • esc to interrupt)",
+            "◦ Running a test (2s • esc to interrupt) was the old status.",
+            "◦ Running truncated (2s • esc to inter",
+            "◦ Working (3s • esc to interrupt) · 1 background terminal running",
+        ] {
+            assert_eq!(activity(Codex, row), Some(LiveActivity::Working), "{row}");
+        }
+        assert_eq!(
+            activity(Claude, "◦ Running cargo test (2s • esc to interrupt)"),
+            Some(LiveActivity::Working)
+        );
     }
 
     #[test]

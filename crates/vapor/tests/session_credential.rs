@@ -113,8 +113,9 @@ async fn empty_session_credential_env_blocks_local_token_fallback_and_person_com
     assert!(!files.status.success());
     let stderr = String::from_utf8_lossy(&files.stderr);
     assert!(
-        stderr.contains("session credential"),
-        "expected session credential error, got: {stderr}"
+        stderr.contains("This session started without access to the host.")
+            && stderr.contains("Keep it open and use a new Vapor session"),
+        "expected instructions for a session without host access, got: {stderr}"
     );
 
     // Person-only connections commands also refuse when only VAPOR_SESSION_CREDENTIAL is set.
