@@ -143,6 +143,18 @@
     "evidence": "Vapor d453545. Set a 300-second claim at 10:00:00 in memory. At 10:00:05 the host refused 60 and 295 seconds and accepted 300, moving expiry to 10:05:05. A takeover at that second succeeded. Durations 1 and 86,400 worked. Zero and 86,401 failed. Store tests covered the brief and the unconfirmed replica. The host kept the holder and fence at expiry. Changing the applied duration, stored deadline, or returned holder reopened review.",
     "fingerprint": "28ffcf43acf44f797d663462071333e2e6b458474611244c3fa95e64e5d76b79"
   },
+  "health.approval-evidence": {
+    "assessment": "supported",
+    "date": "2026-12-15",
+    "evidence": "report.rs 7359e279 and approvals.rs f02dbb1c on 062de4a2. The PTY journey counted 21 accepted writes, one standing menu, one unconfirmed write, and one replacement. One technical handoff in 22 eligible requests. Ctrl+K registered one answer. Tests cover the deadline reread, flashes, no eligible requests, the first process, and two attributed responses in one Codex turn. Unrelated responses contributed none.",
+    "fingerprint": "7dc8259d413106e9c9ff085dc15eaf0c0c94eaead799a87c6733460b2d0999b7"
+  },
+  "health.approval-retention": {
+    "assessment": "supported",
+    "date": "2026-12-15",
+    "evidence": "capture.rs 5483d350 on 062de4a2 protects the latest 1,024 rows by class. The SQLite tests filled 8,192 slots, crossed 1,025 approvals, completed an older request, expired it, and invalidated writes on opt-out. The preceding writer trims by sequence alone.",
+    "fingerprint": "acf7cdd5fab3d55ff06c4f0f0aecbc061086cbacc271eb77d5611ad9d7bafff3"
+  },
   "health.approval-route": {
     "assessment": "supported",
     "date": "2026-12-15",
@@ -164,8 +176,8 @@
   "health.native-approval": {
     "assessment": "supported",
     "date": "2026-12-15",
-    "evidence": "Vapor 29062c1a with source patch da0c16b8. The host deadline and timing code match the reviewed implementation in 3cbedfde for this change. Tests covered a silent reviewer, a late reply, cancellation, and a disabled session. Each client used the native route for an approval, a handoff, and another approval. After a cancellation each received the next approval. The terminal test tracked the native handoff through an answer from the person without sending a key or assigning a cause.",
-    "fingerprint": "5314b986ba4cbab3014ec0b51bfac0f2a20d6e1d9c9ce4ac2dc4abae7277e72e"
+    "evidence": "vapord approvals.rs 9f57c26e on 062de4a2. Both synthetic clients approved by local rule and judge without a PTY write. With 80 seconds configured, each 62-second reply handed off at 55 seconds. Cancellation stopped the judge and each follow-up succeeded. The shared-deadline test bounded the third judge after two silent attempts.",
+    "fingerprint": "0072413aaf74c1ed7d9569bba7b33debc4fe51f43da33f674d9df0e8c886dcba"
   },
   "health.screen-labels": {
     "assessment": "supported",

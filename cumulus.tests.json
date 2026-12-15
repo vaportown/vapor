@@ -22,6 +22,32 @@
       "after": "## Reopen a conversation",
       "expect": []
     },
+    "health.approval-evidence-denominator": {
+      "path": "crates/vapor-store/src/local_health/report.rs",
+      "before": "self.per_thousand = Some(1_000.0 * self.numerator as f64 / self.denominator as f64);",
+      "after": "self.per_thousand = Some(100.0 * self.numerator as f64 / self.denominator as f64);",
+      "expect": ["health.approval-evidence"],
+      "expectBroken": ["health.approval-evidence"]
+    },
+    "health.approval-evidence-control": {
+      "path": "crates/vapor-store/src/local_health/report.rs",
+      "before": "pub struct TerminalAnswers {",
+      "after": "pub struct WrittenAnswers {",
+      "expect": []
+    },
+    "health.approval-retention-size": {
+      "path": "crates/vapor-store/src/local_health/capture.rs",
+      "before": "const RESERVED_APPROVALS: u64 = MAX_ROWS / 8;",
+      "after": "const RESERVED_APPROVALS: u64 = MAX_ROWS / 16;",
+      "expect": ["health.approval-retention"],
+      "expectBroken": ["health.approval-retention"]
+    },
+    "health.approval-retention-control": {
+      "path": "crates/vapor-store/src/local_health/capture.rs",
+      "before": "const SCHEMA: &str =",
+      "after": "const TABLES: &str =",
+      "expect": []
+    },
     "health.screen-labels-thinking": {
       "path": "crates/vapor/src/health.rs",
       "before": "thinking_label_range_ms: range(work.model_ms),",
@@ -132,8 +158,8 @@
     },
     "health.native-approval-ticket": {
       "path": "crates/vapord/src/approvals.rs",
-      "before": "standby.ticket().with_deadline(review.deadline.into_std())",
-      "after": "standby.ticket()",
+      "before": ".with_deadline(review.deadline.into_std())",
+      "after": ".with_deadline(Instant::now())",
       "expect": ["health.native-approval"],
       "expectBroken": ["health.native-approval"]
     },

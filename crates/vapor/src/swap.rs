@@ -1249,7 +1249,7 @@ impl LivePty {
         } else if visible_for >= APPROVAL_REDRAW_SETTLE {
             ApprovalFrame::Progress
         } else {
-            ApprovalFrame::Incomplete
+            ApprovalFrame::SettlingProgress(visible_for)
         }
     }
 
@@ -3958,7 +3958,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 let frame = active.approval_frame(&view, now);
                 // Input before this frame belongs to the request being replaced.
                 // During an unfinished redraw input immediately stops the review.
-                let before = if matches!(frame, ApprovalFrame::Incomplete) {
+                let before = if matches!(
+                    frame,
+                    ApprovalFrame::Incomplete | ApprovalFrame::SettlingProgress(_)
+                ) {
                     router.selection().generation
                 } else {
                     before_selection.generation
@@ -4026,7 +4029,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     let judges = self.config.approvals.judges.effective_for(oversight);
                     let judge = self.judge.clone();
                     let session_account = active.account.id.clone();
-                    let standby = approver.standby.ticket().with_deadline(deadline);
+                    let standby = approver
+                        .standby
+                        .ticket()
+                        .with_deadline(deadline)
+                        .with_clock(self.health.reviewer_clock(&approval_id));
                     let done = judged_tx.clone();
                     let wake = active.wake_tx.clone();
                     let gate = self.approval_control.clone();
@@ -10159,6 +10166,110 @@ mod tests {
 
     // spec[verify approval-request.reread] spec[verify health.review.outcomes]
     #[test]
+    fn a_complete_reply_seen_before_the_deadline_can_finish_its_reread() {
+        use crate::approvals::ApproverStep;
+        use vapor_vt::samples::{CLAUDE_IDLE, CLAUDE_WORKING};
+        for reply in [CLAUDE_IDLE, CLAUDE_WORKING] {
+            let (mut pty, _reader, _written, pace) = idle_handoff_client();
+            let start = Instant::now();
+            let mut approver = approved_sample(&mut pty, start, pace);
+            let pressed = start + Duration::from_millis(20);
+            let end = pressed + pace.answer_grace;
+            let shown = end - Duration::from_millis(5);
+            assert_eq!(
+                terminal_step(&mut approver, &mut pty, pressed)
+                    .keys
+                    .unwrap(),
+                b"\r"
+            );
+            approver.key_written(pressed);
+            pty.draw(reply.as_bytes());
+            for now in [shown, end] {
+                assert_eq!(
+                    terminal_step(&mut approver, &mut pty, now),
+                    ApproverStep::default()
+                );
+            }
+            let wait = pty.approval_wait(&mut approver, end);
+            assert_eq!(end + wait, shown + APPROVAL_REDRAW_SETTLE);
+            let done = terminal_step(&mut approver, &mut pty, end + wait);
+            assert!(done.keys.is_none() && done.judge.is_none());
+            assert_eq!(done.records.len(), 1);
+            assert_eq!(done.records[0].state, ApprovalState::Approved);
+            assert_eq!(
+                terminal_step(&mut approver, &mut pty, end + wait),
+                ApproverStep::default()
+            );
+        }
+    }
+
+    // spec[verify approval-request.reread] spec[verify health.review.outcomes]
+    #[test]
+    fn a_late_or_changing_reply_cannot_extend_the_answer_deadline() {
+        use crate::approvals::ApproverStep;
+        use vapor_vt::samples::{CLAUDE_COMMAND_APPROVAL, CLAUDE_IDLE, CLAUDE_WORKING};
+        for flash in [false, true] {
+            let (mut pty, _reader, _written, pace) = idle_handoff_client();
+            let start = Instant::now();
+            let mut approver = approved_sample(&mut pty, start, pace);
+            let pressed = start + Duration::from_millis(20);
+            let end = pressed + pace.answer_grace;
+            assert_eq!(
+                terminal_step(&mut approver, &mut pty, pressed)
+                    .keys
+                    .unwrap(),
+                b"\r"
+            );
+            approver.key_written(pressed);
+            if flash {
+                pty.draw(CLAUDE_IDLE.as_bytes());
+                assert_eq!(
+                    terminal_step(&mut approver, &mut pty, end),
+                    ApproverStep::default()
+                );
+            }
+            pty.draw(CLAUDE_WORKING.as_bytes());
+            let late = terminal_step(&mut approver, &mut pty, end + Duration::from_millis(1));
+            assert!(late.keys.is_none() && late.judge.is_none());
+            assert_eq!(late.records[0].state, ApprovalState::Escalated);
+            pty.draw(CLAUDE_COMMAND_APPROVAL.as_bytes());
+            assert_eq!(
+                terminal_step(&mut approver, &mut pty, end + APPROVAL_REDRAW_SETTLE),
+                ApproverStep::default()
+            );
+        }
+    }
+
+    // spec[verify approval-request.reread] spec[verify health.review.outcomes]
+    #[test]
+    fn the_next_command_can_confirm_an_on_time_reply_without_reusing_its_verdict() {
+        use crate::approvals::ApproverStep;
+        let (mut pty, _reader, _written, pace) = idle_handoff_client();
+        let start = Instant::now();
+        let mut approver = approved_sample(&mut pty, start, pace);
+        let pressed = start + Duration::from_millis(20);
+        assert_eq!(
+            terminal_step(&mut approver, &mut pty, pressed)
+                .keys
+                .unwrap(),
+            b"\r"
+        );
+        approver.key_written(pressed);
+        let end = pressed + pace.answer_grace;
+        let next = vapor_vt::samples::CLAUDE_COMMAND_APPROVAL.replace("vapor-ok", "other");
+        pty.draw(next.as_bytes());
+        assert_eq!(
+            terminal_step(&mut approver, &mut pty, end),
+            ApproverStep::default()
+        );
+        let done = terminal_step(&mut approver, &mut pty, end + APPROVAL_REDRAW_SETTLE);
+        assert!(done.keys.is_none());
+        assert_eq!(done.records[0].state, ApprovalState::Approved);
+        assert_ne!(done.judge.unwrap().0, done.records[0].approval_id);
+    }
+
+    // spec[verify approval-request.reread] spec[verify health.review.outcomes]
+    #[test]
     fn a_progress_wake_cannot_confirm_a_flash_or_spin_on_queued_output() {
         use crate::approvals::ApproverStep;
         use vapor_vt::samples::{CLAUDE_COMMAND_APPROVAL, CLAUDE_WORKING};
@@ -10382,10 +10493,13 @@ mod tests {
                     let menu_start = approver.menu_input_start().unwrap_or(1);
                     assert!(matches!(
                         pty.approval_frame(&view, at(32)),
-                        ApprovalFrame::Incomplete
+                        ApprovalFrame::SettlingProgress(Duration::ZERO)
                     ));
                     approver.input_before_display(at(32), 1);
-                    assert!(approver.incomplete(at(32), 1_000).is_none());
+                    assert_eq!(
+                        terminal_step(&mut approver, &mut pty, at(32)),
+                        crate::approvals::ApproverStep::default()
+                    );
                     pty.draw(last.as_bytes());
                     for ms in [33, 48, 64] {
                         approver.input_before_display(at(ms), 1);

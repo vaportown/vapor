@@ -28,6 +28,20 @@
       "goal": 2,
       "note": "p95 time to parse a Codex command menu and apply the fixed rules for automatic approval to the original lines and 64 joined readings. Each reading must qualify. The release test takes the best of three rounds of 40 menus. It excludes reviewer time and terminal I/O."
     },
+    "approval_menu_to_enter_ms_p95": {
+      "max": 250,
+      "unit": "ms",
+      "goal": 100,
+      "runner": "linux-approval",
+      "note": "Packaged GNU Linux CLI. The synthetic client times a complete menu through receipt of Enter, including the launch of a separate reviewer for each of 20 requests."
+    },
+    "approval_verdict_to_enter_ms_p95": {
+      "max": 50,
+      "unit": "ms",
+      "goal": 15,
+      "runner": "linux-approval",
+      "note": "Same 20 requests. The clock starts when the synthetic reviewer is ready to send its verdict and ends when the client receives Enter."
+    },
     "mission_backfill_10000_ms": {
       "max": 1000,
       "unit": "ms",
