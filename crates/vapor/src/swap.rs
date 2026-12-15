@@ -3188,12 +3188,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     let cls = view.classification;
                     // A question can take several writes. Keep the input from
                     // before its first visible bytes across redraws and idle ticks.
-                    if approver.current_record().is_none()
-                        && view.folder_question.is_none()
-                        && view.account_copy.is_none()
-                        && view.approval.is_none()
-                        && (view.at_empty_prompt || at_work(cls))
-                    {
+                    if view.can_forget_menu_input(&approver) {
                         menu_input = None;
                     } else {
                         menu_input.get_or_insert(before_selection);
@@ -5584,6 +5579,14 @@ impl Default for ScreenView {
 }
 
 impl ScreenView {
+    fn can_forget_menu_input(&self, approver: &Approver) -> bool {
+        !approver.tracks_menu_input()
+            && self.folder_question.is_none()
+            && self.account_copy.is_none()
+            && self.approval.is_none()
+            && (self.at_empty_prompt || at_work(self.classification))
+    }
+
     fn command_prompt(&self) -> bool {
         matches!(
             self.classification,
@@ -9213,6 +9216,91 @@ mod tests {
         menu.replace(vapor_vt::samples::APPROVAL_COMMAND, "cargo check")
             .replace("  $ cargo test", "  $ cargo check")
             .replace("   ls\r", "   cargo check\r")
+    }
+
+    // spec[verify approval-request.reread] spec[verify health.review.outcomes]
+    #[test]
+    fn unconfirmed_progress_keeps_input_on_a_settling_menu() {
+        use crate::approvals::ApprovalMode;
+        use vapor_vt::samples::{
+            APPROVAL_COMMAND, CLAUDE_COMMAND_APPROVAL, CLAUDE_IDLE, CLAUDE_WORKING,
+        };
+
+        let (mut pty, _reader, _, pace) = idle_handoff_client();
+        let prefix = format!("echo {}", "a".repeat(87));
+        let first = CLAUDE_COMMAND_APPROVAL.replace(APPROVAL_COMMAND, &format!("{prefix}xx"));
+        let wrapped =
+            CLAUDE_COMMAND_APPROVAL.replace(APPROVAL_COMMAND, &format!("{prefix}\r\n xx"));
+        let different = different_menu(CLAUDE_COMMAND_APPROVAL);
+        for status in [CLAUDE_IDLE, CLAUDE_WORKING] {
+            for gap in [0, 200] {
+                for (last, same) in [(&first, true), (&wrapped, false), (&different, false)] {
+                    let mut approver =
+                        Approver::new(ApprovalMode::Auto, SessionId("redraw".into()), pace);
+                    let start = Instant::now();
+                    let at = |ms| start + Duration::from_millis(ms);
+                    pty.draw(CLAUDE_COMMAND_APPROVAL.as_bytes());
+                    assert!(
+                        terminal_step(&mut approver, &mut pty, start)
+                            .judge
+                            .is_some()
+                    );
+                    approver.displaced(1_000).unwrap();
+
+                    pty.draw(first.as_bytes());
+                    let mut step = terminal_step(&mut approver, &mut pty, at(30));
+                    let input = |menu_start, generation| MenuInput {
+                        menu_start,
+                        before_display: generation,
+                        current: generation,
+                    };
+                    approver.keep_selection(at(30), 1_000, input(0, 0), &mut step);
+                    assert!(step.records.is_empty());
+
+                    // A key reaches the child, then the status flashes for one millisecond.
+                    if gap > 0 {
+                        pty.draw(b"\x1b[2J\x1b[H");
+                        for ms in [31, 31 + gap] {
+                            assert!(
+                                terminal_step(&mut approver, &mut pty, at(ms))
+                                    .records
+                                    .is_empty()
+                            );
+                        }
+                    }
+                    let at = |ms| at(ms + gap);
+                    pty.draw(status.as_bytes());
+                    let view = ScreenView::read(&pty);
+                    let menu_start = u64::from(view.can_forget_menu_input(&approver));
+                    assert!(matches!(
+                        pty.approval_frame(&view, at(32)),
+                        ApprovalFrame::Incomplete
+                    ));
+                    approver.input_before_display(at(32), 1);
+                    assert!(approver.incomplete(at(32), 1_000).is_none());
+                    pty.draw(last.as_bytes());
+                    for ms in [33, 48, 64] {
+                        approver.input_before_display(at(ms), 1);
+                        let mut step = terminal_step(&mut approver, &mut pty, at(ms));
+                        approver.keep_selection(at(ms), 1_000, input(menu_start, 1), &mut step);
+                        assert!(step.judge.is_none() && step.keys.is_none());
+                    }
+                    pty.draw(status.as_bytes());
+                    terminal_step(&mut approver, &mut pty, at(72));
+                    let done = terminal_step(&mut approver, &mut pty, at(87));
+                    assert_eq!(done.records.len(), 1);
+                    assert_eq!(
+                        done.records[0].state,
+                        if same && gap == 0 {
+                            ApprovalState::Answered
+                        } else {
+                            ApprovalState::Withdrawn
+                        }
+                    );
+                    assert!(ScreenView::read(&pty).can_forget_menu_input(&approver));
+                }
+            }
+        }
     }
 
     // spec[verify approval-request.reread]
