@@ -239,6 +239,33 @@
       "expect": ["development.diagram"],
       "expectBroken": ["development.diagram"]
     },
+    "loop.path": {
+      "path": ".github/workflows/ci.yml",
+      "before": "grep -Eq '^(crates/vapor-vt/|\\.github/workflows/ci\\.yml)' <<< \"$DIFF\" && echo \"kani=true\" >> \"$GITHUB_OUTPUT\" || echo \"kani=false\" >> \"$GITHUB_OUTPUT\"",
+      "after": "grep -Eq '^(crates/vapor-tui/|\\.github/workflows/ci\\.yml)' <<< \"$DIFF\" && echo \"kani=true\" >> \"$GITHUB_OUTPUT\" || echo \"kani=false\" >> \"$GITHUB_OUTPUT\"",
+      "expect": ["development.loop"],
+      "expectBroken": ["development.loop"]
+    },
+    "loop.goal": {
+      "path": "docs/diagrams/agent-loop.svg",
+      "before": "aria-label=\"Local goal &lt; 5 seconds\"",
+      "after": "aria-label=\"Local goal &lt; 15 seconds\"",
+      "expect": ["development.loop"],
+      "expectBroken": ["development.loop"]
+    },
+    "loop.canvas": {
+      "path": "docs/diagrams/agent-loop.svg",
+      "before": "viewBox=\"0 0 1464 796\"",
+      "after": "viewBox=\"0 0 1465 796\"",
+      "expect": []
+    },
+    "loop.alt": {
+      "kind": "document",
+      "path": "README.md",
+      "before": "which formal checks run in CI.",
+      "after": "which tests run locally.",
+      "expect": ["development.loop"]
+    },
     "development.ci": {
       "path": ".github/workflows/ci.yml",
       "before": "run: cumulus check --require-reviews --selectors --since \"${BASE:-HEAD}\"",
