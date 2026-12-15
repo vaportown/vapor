@@ -57,7 +57,7 @@ use crate::autopilot::{
     AccountCopier, Continuation, ContinueAction, FolderAnswerer, INBOX_PERSON_QUIET_MS, Inbox,
     InboxAction, Observed, Pace, Status, StatusTracker, TermModes,
 };
-use crate::followup::{AutoFollowup, FollowupAction, FollowupFrame, TurnSnapshot};
+use crate::followup::{AutoFollowup, FollowupAction, FollowupFrame, TurnRead, TurnSnapshot};
 use crate::host_tty::{self, RawModeGuard, TermSize};
 use crate::session_approval::{Policy as SessionPolicy, ReviewRoute, SessionApproval};
 use crate::title::TitleWatch;
@@ -3692,10 +3692,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 // by the earlier policy is an answer under the new one.
                 let interrupted =
                     last_policy.enabled || policy.revision > last_policy.revision.saturating_add(1);
+                let now_ms = unix_ms(SystemTime::now());
+                followup.policy_changed(now_ms);
+                followup_cancel.cancel();
                 if interrupted {
-                    continuation.client_replaced(unix_ms(SystemTime::now()));
-                    followup.policy_changed();
-                    followup_cancel.cancel();
+                    continuation.client_replaced(now_ms);
                     answerer.yield_current();
                     active.copier.yield_current();
                 }
@@ -4174,6 +4175,27 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             }
 
             // Messages the daemon holds for this session, typed under the same rules.
+            let inbox_child = {
+                let child = active.child.process_id().unwrap_or(0);
+                if rotation.active_lease().is_some_and(|lease| {
+                    lease.session_id == self.config.session_id
+                        && lease.provider == active.provider
+                        && lease.account_id == active.account.id
+                }) {
+                    child
+                } else {
+                    0
+                }
+            };
+            let inbox_no_dialogs_base = view.folder_question.is_none()
+                && view.account_copy.is_none()
+                && view.approval.is_none()
+                && osc_status_for_screen(view.classification) != Some(ProgramStatus::Blocked)
+                && tracker.hold_kind().is_none()
+                && rotation.phase() == RotationPhase::Running
+                && !continuation.typing()
+                && !reminder_owns_frame
+                && !exit_requested;
             if let Some(link) = inbox_link {
                 if let Some(supports_btw) = &link.supports_btw {
                     let cap = active.provider.supports_btw();
@@ -4181,16 +4203,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         supports_btw.store(cap, Ordering::Relaxed);
                     }
                 }
-                let no_dialogs_or_block = view.folder_question.is_none()
-                    && view.account_copy.is_none()
-                    && view.approval.is_none()
-                    && osc_status_for_screen(view.classification) != Some(ProgramStatus::Blocked)
-                    && tracker.hold_kind().is_none()
-                    && rotation.phase() == RotationPhase::Running
-                    && !continuation.typing()
-                    && !followup.typing()
-                    && !reminder_owns_frame
-                    && !exit_requested;
+                let no_dialogs_or_block = inbox_no_dialogs_base && !followup.typing();
                 let (mut inbox_seen, _, _) = compute_inbox_readiness(
                     seen,
                     view.at_empty_prompt,
@@ -4202,17 +4215,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     inbox.holding(),
                     link.readiness.is_some(),
                 );
-                let child = active.child.process_id().unwrap_or(0);
-                let child = if rotation.active_lease().is_some_and(|lease| {
-                    lease.session_id == self.config.session_id
-                        && lease.provider == active.provider
-                        && lease.account_id == active.account.id
-                }) {
-                    child
-                } else {
-                    0
-                };
-                inbox.verify_selection_recipient(child, active.provider, &active.account.id.0);
+                inbox.verify_selection_recipient(
+                    inbox_child,
+                    active.provider,
+                    &active.account.id.0,
+                );
                 if inbox.confirming_reply() {
                     inbox_seen.at_empty_prompt &= active.output_current();
                 }
@@ -4239,43 +4246,6 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     }
                     InboxAction::Settled { id, outcome } => (link.settle)(id, outcome),
                     InboxAction::Nothing => {}
-                }
-                let (_, delivery_state, poll_ready) = compute_inbox_readiness(
-                    seen,
-                    view.at_empty_prompt,
-                    view.at_empty_working_composer,
-                    active.screen.frame_complete() && rotation.phase() == RotationPhase::Running,
-                    no_dialogs_or_block,
-                    tracker.is_idle(),
-                    tracker.is_working(),
-                    inbox.holding(),
-                    link.readiness.is_some(),
-                );
-                if let Some(readiness) = &link.readiness {
-                    let encoded = delivery_state.to_u8();
-                    if readiness.load(Ordering::Relaxed) != encoded {
-                        readiness.store(encoded, Ordering::Relaxed);
-                    }
-                }
-                // A busy wrapper can advertise queueing. Only an idle one can claim a reply.
-                let poll_ready = poll_ready || (link.inbox_recipient.is_some() && !inbox.holding());
-                if link.idle.load(Ordering::Relaxed) != poll_ready {
-                    link.idle.store(poll_ready, Ordering::Relaxed);
-                }
-                if let Some(slot) = &link.inbox_recipient {
-                    let idle = delivery_state == SessionDeliveryState::IdlePrompt
-                        && tracker.is_idle()
-                        && !router.has_draft()
-                        && router.input_current(input_at_detection)
-                        && active.output_current();
-                    let changed = slot
-                        .recipient
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .observe(child, active.provider, &active.account.id.0, idle);
-                    if changed && poll_ready && child != 0 {
-                        slot.wake.notify_one();
-                    }
                 }
             }
 
@@ -4309,14 +4279,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     && active.screen.frame_complete()
                     && active.output_current();
                 let followup_selection = router.selection();
-                let branch = checked_out_branch(Path::new(&facts.cwd));
-                let floor_facts = vapor_core::approval::FloorFacts {
-                    cwd: &facts.cwd,
-                    home: facts.home.as_deref(),
-                    branch: branch.as_deref(),
-                };
                 let mut read_turn = || match failures.read_completed_turn(active.last_output) {
-                    CompletedTurnRead::Found(turn) => Some(TurnSnapshot {
+                    CompletedTurnRead::Found(turn) => TurnRead::Ready(TurnSnapshot {
                         id: turn.id,
                         at_ms: turn.at_ms,
                         user_prompt: turn.user_prompt,
@@ -4325,7 +4289,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         from_screen_tail: false,
                         has_active_background: turn.has_active_background,
                     }),
-                    CompletedTurnRead::NotCompleted => None,
+                    CompletedTurnRead::Pending => TurnRead::Pending,
+                    CompletedTurnRead::NotCompleted => TurnRead::None,
                     CompletedTurnRead::NoTranscript => {
                         let raw_tail = active.screen.tail_text(100);
                         let clean = vapor_core::approval::redact_secrets(
@@ -4333,9 +4298,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         );
                         let trimmed = clean.trim();
                         if trimmed.is_empty() {
-                            return None;
+                            return TurnRead::None;
                         }
-                        Some(TurnSnapshot {
+                        TurnRead::Ready(TurnSnapshot {
                             id: screen_turn_id(trimmed),
                             at_ms: 0,
                             user_prompt: None,
@@ -4345,6 +4310,15 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             has_active_background: false,
                         })
                     }
+                };
+                let mut check_floor = |prompt: &str| {
+                    let branch = checked_out_branch(Path::new(&facts.cwd));
+                    let floor_facts = vapor_core::approval::FloorFacts {
+                        cwd: &facts.cwd,
+                        home: facts.home.as_deref(),
+                        branch: branch.as_deref(),
+                    };
+                    vapor_core::followup::followup_floor(prompt, &floor_facts)
                 };
                 let mut followup_draft_shown = |text: &str| draft_shown(text);
                 let action = followup.tick(
@@ -4360,9 +4334,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     active.provider,
                     &facts.cwd,
                     facts.task.as_deref(),
-                    &floor_facts,
                     &active.modes,
                     &mut read_turn,
+                    &mut check_floor,
                     &mut followup_draft_shown,
                 );
                 if !followup.judging() {
@@ -4425,30 +4399,99 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         });
                     }
                     FollowupAction::Paste { bytes, .. } => {
-                        if !matches!(
-                            self.approval_control
-                                .if_current(policy, || active.send_turn(
-                                    &bytes,
-                                    &router,
-                                    input_at_detection
-                                )),
-                            Some(Ok(true))
-                        ) {
+                        // Atomically revoke daemon reply claims and drain any message claimed
+                        // before this paste so an incoming reply always takes precedence over
+                        // an automated follow-up without leaving an orphaned draft.
+                        if let Some(link) = inbox_link {
+                            if let Some(slot) = &link.inbox_recipient {
+                                slot.recipient
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .observe(
+                                        inbox_child,
+                                        active.provider,
+                                        &active.account.id.0,
+                                        false,
+                                    );
+                            }
+                            if let Some(readiness) = &link.readiness {
+                                readiness.store(
+                                    SessionDeliveryState::HumanActive.to_u8(),
+                                    Ordering::Relaxed,
+                                );
+                            }
+                            link.idle.store(false, Ordering::Relaxed);
+                            link.receive(&mut inbox);
+                        }
+                        if inbox.holding()
+                            || !matches!(
+                                self.approval_control.if_current(policy, || {
+                                    active.send_turn_if(&bytes, || {
+                                        !router.has_draft() && followup_selection.current()
+                                    })
+                                }),
+                                Some(Ok(true))
+                            )
+                        {
                             followup.withheld();
                         }
                     }
                     FollowupAction::Enter => {
                         if !matches!(
-                            self.approval_control
-                                .if_current(policy, || active.send_turn(
-                                    b"\r",
-                                    &router,
-                                    input_at_detection
-                                )),
+                            self.approval_control.if_current(policy, || {
+                                active.send_turn_if(b"\r", || {
+                                    !router.has_draft() && followup_selection.current()
+                                })
+                            }),
                             Some(Ok(true))
                         ) {
                             followup.withheld();
                         }
+                    }
+                }
+            }
+
+            // Publish inbox readiness and claim eligibility AFTER `followup.tick()` so a
+            // newly started follow-up paste cannot advertise `IdlePrompt` to the daemon poller.
+            if let Some(link) = inbox_link {
+                let no_dialogs_or_block = inbox_no_dialogs_base && !followup.typing();
+                let (_, delivery_state, poll_ready) = compute_inbox_readiness(
+                    seen,
+                    view.at_empty_prompt,
+                    view.at_empty_working_composer,
+                    active.screen.frame_complete() && rotation.phase() == RotationPhase::Running,
+                    no_dialogs_or_block,
+                    tracker.is_idle(),
+                    tracker.is_working(),
+                    inbox.holding(),
+                    link.readiness.is_some(),
+                );
+                if let Some(readiness) = &link.readiness {
+                    let encoded = delivery_state.to_u8();
+                    if readiness.load(Ordering::Relaxed) != encoded {
+                        readiness.store(encoded, Ordering::Relaxed);
+                    }
+                }
+                // A busy wrapper can advertise queueing. Only an idle one can claim a reply.
+                let poll_ready = poll_ready
+                    || (link.inbox_recipient.is_some() && !inbox.holding() && !followup.typing());
+                if link.idle.load(Ordering::Relaxed) != poll_ready {
+                    link.idle.store(poll_ready, Ordering::Relaxed);
+                }
+                if let Some(slot) = &link.inbox_recipient {
+                    let idle = delivery_state == SessionDeliveryState::IdlePrompt
+                        && tracker.is_idle()
+                        && !followup.typing()
+                        && !router.has_draft()
+                        && router.input_current(input_at_detection)
+                        && active.output_current();
+                    let changed = slot
+                        .recipient
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .observe(inbox_child, active.provider, &active.account.id.0, idle);
+                    if changed && poll_ready && inbox_child != 0 {
+                        slot.wake.notify_one();
                     }
                 }
             }
@@ -6195,6 +6238,7 @@ struct ConversationProbe {
 
 enum CompletedTurnRead {
     Found(CompletedTurn),
+    Pending,
     NotCompleted,
     NoTranscript,
 }
@@ -6220,9 +6264,9 @@ fn agy_brain_dir(account: &AccountRecord) -> Option<PathBuf> {
         .filter(|s| !s.is_empty())
     {
         let path = Path::new(raw);
-        if path.ends_with(".gemini/antigravity-cli") {
-            return Some(path.join("brain"));
-        }
+        return path
+            .ends_with(".gemini/antigravity-cli")
+            .then(|| path.join("brain"));
     }
     std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".gemini/antigravity-cli/brain"))
 }
@@ -6240,42 +6284,6 @@ fn safe_no_symlink_file(root: &Path, components: &[&str]) -> Option<PathBuf> {
         .ok()
         .filter(|m| m.file_type().is_file())
         .map(|_| path)
-}
-
-fn unique_recent_agy_transcript(brain_dir: &Path, started_at: SystemTime) -> Option<PathBuf> {
-    let since = started_at
-        .checked_sub(Duration::from_secs(2))
-        .unwrap_or(started_at);
-    let entries = std::fs::read_dir(brain_dir).ok()?;
-    let mut selected = None;
-    for entry in entries.flatten() {
-        let dir = entry.path();
-        let Ok(meta) = std::fs::symlink_metadata(&dir) else {
-            continue;
-        };
-        if !meta.file_type().is_dir() {
-            continue;
-        }
-        let Some(name) = dir.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        if !vapor_providers::trail::uuid(name) {
-            continue;
-        }
-        let Some(transcript) =
-            safe_no_symlink_file(&dir, &[".system_generated", "logs", "transcript.jsonl"])
-        else {
-            continue;
-        };
-        if let Ok(t_meta) = std::fs::symlink_metadata(&transcript)
-            && let Ok(modified) = t_meta.modified()
-            && modified >= since
-            && selected.replace(transcript).is_some()
-        {
-            return None;
-        }
-    }
-    selected
 }
 
 /// Reads the latest failed or completed turn from the conversation the active client is writing.
@@ -6480,6 +6488,9 @@ impl FailureReader {
                     self.last_verified_codex = Some(path.clone());
                     return Some(path);
                 }
+                if self.probe.is_some() {
+                    return None;
+                }
                 self.last_verified_codex.as_ref().and_then(|path| {
                     std::fs::symlink_metadata(path)
                         .ok()
@@ -6498,12 +6509,7 @@ impl FailureReader {
                 {
                     return Some(path);
                 }
-                if let Some(path) = self.resolve_path(last_output) {
-                    return Some(path);
-                }
-                self.agy_brain
-                    .as_deref()
-                    .and_then(|brain| unique_recent_agy_transcript(brain, self.started_at))
+                self.resolve_path(last_output)
             }
         }
     }
@@ -6512,8 +6518,15 @@ impl FailureReader {
         if self.read(last_output).is_some() {
             return CompletedTurnRead::NotCompleted;
         }
+        if self.probe.is_some() {
+            return CompletedTurnRead::Pending;
+        }
         let Some(path) = self.conversation_for_completed_turn(last_output) else {
-            return CompletedTurnRead::NoTranscript;
+            return if self.probe.is_some() {
+                CompletedTurnRead::Pending
+            } else {
+                CompletedTurnRead::NoTranscript
+            };
         };
         match read_completed_turn(self.provider, &path) {
             Some(turn) => CompletedTurnRead::Found(turn),
@@ -13784,5 +13797,54 @@ esac
             "a profile directory does not prove that this client owns the recording"
         );
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn agy_brain_dir_never_falls_through_from_custom_config_dir() {
+        let mut custom = claude_account(
+            "agy:isolated",
+            Path::new("/tmp/vapor-isolated-agy"),
+            AccountReadiness::Ready,
+        );
+        custom.provider = ProviderKind::Antigravity;
+        assert_eq!(agy_brain_dir(&custom), None);
+
+        let mut standard = claude_account(
+            "agy:standard",
+            Path::new("/Users/dev/.gemini/antigravity-cli"),
+            AccountReadiness::Ready,
+        );
+        standard.provider = ProviderKind::Antigravity;
+        assert_eq!(
+            agy_brain_dir(&standard),
+            Some(PathBuf::from("/Users/dev/.gemini/antigravity-cli/brain"))
+        );
+    }
+
+    #[test]
+    fn codex_in_flight_probe_returns_pending_not_no_transcript() {
+        let output = Instant::now();
+        let (_tx, result) = mpsc::sync_channel::<Option<PathBuf>>(1);
+        let (wake_tx, _wake_rx) = mpsc::channel();
+        let mut reader = FailureReader {
+            provider: ProviderKind::Codex,
+            child_pid: Some(42),
+            config_dir: None,
+            agy_brain: None,
+            native_id: None,
+            wake_tx,
+            cwd: "/Users/dev/src/vapor".into(),
+            started_at: UNIX_EPOCH,
+            probed_output: Some(output),
+            probe: Some(ConversationProbe { output, result }),
+            probe_finished: Some(output),
+            tree_path: None,
+            last_verified_codex: Some(PathBuf::from("/Users/dev/stale-rollout.jsonl")),
+            last: None,
+        };
+        assert!(matches!(
+            reader.read_completed_turn(output),
+            CompletedTurnRead::Pending
+        ));
     }
 }

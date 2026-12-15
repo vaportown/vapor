@@ -170,6 +170,6 @@ For a separate disclosure, the person can run `vapor field selection prepare --s
 
 - `vapor claude --no-primer` (or `codex`, `agy`), or `VAPOR_PRIMER=0`, starts a session without the short Vapor note. A resumed Claude Code conversation keeps the system prompt it started with, so the note stays in a conversation that began with it.
 - `--no-auto-approve` or `VAPOR_AUTO_APPROVE=0` stops Vapor answering the launch question.
-- `--no-auto-continue` or `VAPOR_AUTO_CONTINUE=0` stops Vapor continuing after a transient API error.
+- `--no-auto-continue` or `VAPOR_AUTO_CONTINUE=0` stops Vapor continuing after a transient API error and also turns off automatic follow-ups.
 - `--no-auto-followup` or `VAPOR_AUTO_FOLLOWUP=0` stops Vapor sending automatic follow-ups after finished turns. Set `"auto_followup": false` or `"max_auto_followups"` in `~/.config/vapor/approvals.json` to configure the default.
 - `--approvals review` asks the person about each permission request, and `--approvals off` asks without a judge.

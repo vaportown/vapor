@@ -22,10 +22,9 @@ use std::collections::VecDeque;
 use std::sync::mpsc;
 use std::time::Instant;
 
-use vapor_core::approval::FloorFacts;
 use vapor_core::followup::{
-    FollowupContext, FollowupTurn, FollowupVerdict, followup_floor, followup_prompt,
-    format_followup_line, is_vapor_automated_prompt,
+    FollowupContext, FollowupTurn, FollowupVerdict, followup_prompt, format_followup_line,
+    is_vapor_automated_prompt,
 };
 use vapor_proto::{ProviderKind, PublicTurn};
 use vapor_providers::judge::FollowupReviewResult;
@@ -39,8 +38,17 @@ const MAX_REMEMBERED_TURNS: usize = 256;
 /// Maximum Enter presses for one pasted follow-up draft before leaving it in the editor.
 const FOLLOWUP_ENTER_ATTEMPTS: u32 = 3;
 
-/// Clock-skew slack between monotonic paste time and Unix `last_typed_ms` checks.
-const TYPED_SLACK_MS: u64 = 150;
+/// Result of querying the wrapper's conversation reader for the latest completed turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TurnRead {
+    /// A verified completed turn (or own-PTY redacted screen tail when no transcript exists).
+    Ready(TurnSnapshot),
+    /// An asynchronous conversation discovery probe (e.g., Codex rollout FD scan) is in flight;
+    /// re-check as soon as it wakes the loop without applying the idle recheck backoff.
+    Pending,
+    /// No completed turn is currently available.
+    None,
+}
 
 /// Snapshot of the latest completed turn supplied by the wrapper's conversation reader
 /// (or own-PTY redacted screen tail fallback).
@@ -117,7 +125,6 @@ struct PendingPaste {
     selection_generation: u64,
     policy: Policy,
     paste_epoch: u64,
-    typed_ms: u64,
     enter_due: Instant,
     enter_by: Instant,
     enters: u32,
@@ -211,8 +218,13 @@ impl AutoFollowup {
         self.pending_paste = None;
     }
 
-    /// Vapor Approve policy changed mid-session; cancel any in-flight evaluation or paste.
-    pub(crate) fn policy_changed(&mut self) {
+    /// Vapor Approve policy changed mid-session; cancel any in-flight evaluation or paste
+    /// and advance the client launch floor so turns finished while Approve was disabled are
+    /// never evaluated retroactively when Approve is re-enabled.
+    pub(crate) fn policy_changed(&mut self, now_ms: u64) {
+        self.client_started_ms = self.client_started_ms.max(now_ms);
+        self.turn_seen = false;
+        self.human_typed_idle = false;
         self.idle_since = None;
         self.next_check = None;
         self.pending_judge = None;
@@ -265,9 +277,9 @@ impl AutoFollowup {
         provider: ProviderKind,
         cwd: &str,
         task: Option<&str>,
-        facts: &FloorFacts<'_>,
         modes: &TermModes,
-        read_turn: &mut dyn FnMut() -> Option<TurnSnapshot>,
+        read_turn: &mut dyn FnMut() -> TurnRead,
+        check_floor: &mut dyn FnMut(&str) -> Option<&'static str>,
         draft_shown: &mut dyn FnMut(&str) -> bool,
     ) -> FollowupAction {
         let FollowupFrame {
@@ -300,6 +312,11 @@ impl AutoFollowup {
             Some(_) => false,
         };
 
+        if !policy.enabled {
+            self.policy_changed(seen.now_ms);
+            return FollowupAction::Nothing;
+        }
+
         if person_intervened {
             if let Some(pending) = self.pending_judge.take() {
                 self.remember_evaluated(pending.turn_id);
@@ -330,21 +347,12 @@ impl AutoFollowup {
             return FollowupAction::Nothing;
         }
 
-        if !policy.enabled {
-            self.policy_changed();
-            return FollowupAction::Nothing;
-        }
-
         // Phase 2: Complete a pasted follow-up draft with verified Enter (+ bounded retries).
         if let Some(paste) = &mut self.pending_paste {
-            let person_typed_since = seen
-                .last_typed_ms
-                .is_some_and(|at| at.saturating_add(TYPED_SLACK_MS) >= paste.typed_ms);
             let still_valid = !blocked
                 && seen.clear_to_submit
                 && policy == paste.policy
-                && selection_generation == paste.selection_generation
-                && !person_typed_since;
+                && selection_generation == paste.selection_generation;
 
             match paste.step {
                 PasteStep::Enter => {
@@ -404,6 +412,11 @@ impl AutoFollowup {
                 self.idle_since = None;
                 return FollowupAction::Nothing;
             }
+            // Wait for a transient redraw frame to settle instead of consuming and dropping
+            // a valid verdict.
+            if !screen_settled {
+                return FollowupAction::Nothing;
+            }
             let reply = match pending.rx.try_recv() {
                 Err(mpsc::TryRecvError::Empty) => return FollowupAction::Nothing,
                 Err(mpsc::TryRecvError::Disconnected) => None,
@@ -417,17 +430,14 @@ impl AutoFollowup {
             let Some(Ok((FollowupVerdict::Followup { prompt, .. }, _judge))) = reply else {
                 return FollowupAction::Nothing;
             };
-            if !screen_settled || !seen.at_empty_prompt || !seen.clear_to_submit || blocked {
-                return FollowupAction::Nothing;
-            }
             // Re-read the conversation right before pasting to verify nothing moved on.
-            let Some(latest) = read_turn() else {
+            let TurnRead::Ready(latest) = read_turn() else {
                 return FollowupAction::Nothing;
             };
             if latest.id != pending.turn_id || latest.has_active_background {
                 return FollowupAction::Nothing;
             }
-            if followup_floor(&prompt, facts).is_some() {
+            if check_floor(&prompt).is_some() {
                 return FollowupAction::Nothing;
             }
             let Ok(line) = format_followup_line(&prompt) else {
@@ -444,7 +454,6 @@ impl AutoFollowup {
                 selection_generation,
                 policy,
                 paste_epoch: screen_epoch,
-                typed_ms: seen.now_ms,
                 enter_due: seen.now + self.pace.enter_delay,
                 enter_by: seen.now + self.pace.enter_delay + self.pace.answer_grace * 2,
                 enters: 0,
@@ -476,10 +485,17 @@ impl AutoFollowup {
         if self.next_check.is_some_and(|at| seen.now < at) {
             return FollowupAction::Nothing;
         }
-        self.next_check = Some(seen.now + self.pace.idle_recheck);
 
-        let Some(turn) = read_turn() else {
-            return FollowupAction::Nothing;
+        let turn = match read_turn() {
+            TurnRead::Pending => return FollowupAction::Nothing,
+            TurnRead::None => {
+                self.next_check = Some(seen.now + self.pace.idle_recheck);
+                return FollowupAction::Nothing;
+            }
+            TurnRead::Ready(turn) => {
+                self.next_check = Some(seen.now + self.pace.idle_recheck);
+                turn
+            }
         };
         if turn.has_active_background {
             // Do not permanently mark evaluated; background agents may still be running.
@@ -500,6 +516,12 @@ impl AutoFollowup {
             && !is_vapor_automated_prompt(user_prompt)
         {
             self.consecutive = 0;
+        }
+
+        // For own-PTY screen-tail snapshots, allow at most one evaluation per working -> idle
+        // cycle so dynamic status bar clocks, hints, or resizes cannot cause repeated judging.
+        if turn.from_screen_tail {
+            self.turn_seen = false;
         }
 
         if self.consecutive >= self.max_consecutive {
@@ -559,6 +581,8 @@ fn sample_judge() -> vapor_proto::ApprovalJudge {
 mod tests {
     use super::*;
     use std::time::Duration;
+    use vapor_core::approval::FloorFacts;
+    use vapor_core::followup::followup_floor;
 
     fn fast_pace() -> Pace {
         Pace {
@@ -576,6 +600,28 @@ mod tests {
             home: Some("/Users/dev"),
             branch: Some("feat/auto-followup"),
         }
+    }
+
+    fn tick_turn(
+        af: &mut AutoFollowup,
+        frame: FollowupFrame,
+        facts: &FloorFacts<'_>,
+        modes: &TermModes,
+        turn: TurnRead,
+        draft_shown: &mut dyn FnMut(&str) -> bool,
+    ) -> FollowupAction {
+        let mut read = || turn.clone();
+        let mut floor = |prompt: &str| followup_floor(prompt, facts);
+        af.tick(
+            frame,
+            ProviderKind::Claude,
+            facts.cwd,
+            None,
+            modes,
+            &mut read,
+            &mut floor,
+            draft_shown,
+        )
     }
 
     fn base_frame(now: Instant, now_ms: u64) -> FollowupFrame {
@@ -629,15 +675,13 @@ mod tests {
         let mut f = base_frame(t0, 12_000);
         f.seen.working = true;
         assert_eq!(
-            af.tick(
+            tick_turn(
+                &mut af,
                 f,
-                ProviderKind::Claude,
-                facts.cwd,
-                None,
                 &facts,
                 &modes,
-                &mut || Some(turn.clone()),
-                &mut |_| false,
+                TurnRead::Ready(turn.clone()),
+                &mut |_| false
             ),
             FollowupAction::Nothing
         );
@@ -645,28 +689,24 @@ mod tests {
         // Idle settles after 20ms -> starts judge.
         f.seen.working = false;
         assert_eq!(
-            af.tick(
+            tick_turn(
+                &mut af,
                 f,
-                ProviderKind::Claude,
-                facts.cwd,
-                None,
                 &facts,
                 &modes,
-                &mut || Some(turn.clone()),
-                &mut |_| false,
+                TurnRead::Ready(turn.clone()),
+                &mut |_| false
             ),
             FollowupAction::Nothing
         );
         f.seen.now = t0 + Duration::from_millis(25);
         f.seen.now_ms = 12_025;
-        let action = af.tick(
+        let action = tick_turn(
+            &mut af,
             f,
-            ProviderKind::Claude,
-            facts.cwd,
-            None,
             &facts,
             &modes,
-            &mut || Some(turn.clone()),
+            TurnRead::Ready(turn.clone()),
             &mut |_| false,
         );
         let FollowupAction::StartJudge {
@@ -691,14 +731,12 @@ mod tests {
         )))
         .unwrap();
 
-        let paste = af.tick(
+        let paste = tick_turn(
+            &mut af,
             f,
-            ProviderKind::Claude,
-            facts.cwd,
-            None,
             &facts,
             &modes,
-            &mut || Some(turn.clone()),
+            TurnRead::Ready(turn.clone()),
             &mut |_| false,
         );
         let FollowupAction::Paste { line, .. } = paste else {
@@ -715,15 +753,13 @@ mod tests {
         f.seen.now_ms = 12_040;
         f.seen.at_empty_prompt = false;
         assert_eq!(
-            af.tick(
+            tick_turn(
+                &mut af,
                 f,
-                ProviderKind::Claude,
-                facts.cwd,
-                None,
                 &facts,
                 &modes,
-                &mut || Some(turn.clone()),
-                &mut |text| text == line,
+                TurnRead::Ready(turn.clone()),
+                &mut |text| { text == line }
             ),
             FollowupAction::Nothing
         );
@@ -731,15 +767,13 @@ mod tests {
         // Later screen epoch with exact draft shown -> sends Enter.
         f.screen_epoch = 2;
         assert_eq!(
-            af.tick(
+            tick_turn(
+                &mut af,
                 f,
-                ProviderKind::Claude,
-                facts.cwd,
-                None,
                 &facts,
                 &modes,
-                &mut || Some(turn.clone()),
-                &mut |text| text == line,
+                TurnRead::Ready(turn.clone()),
+                &mut |text| { text == line }
             ),
             FollowupAction::Enter
         );
@@ -747,15 +781,13 @@ mod tests {
         // Client starts working -> clears typing state and keeps streak = 1.
         f.seen.working = true;
         assert_eq!(
-            af.tick(
+            tick_turn(
+                &mut af,
                 f,
-                ProviderKind::Claude,
-                facts.cwd,
-                None,
                 &facts,
                 &modes,
-                &mut || Some(turn.clone()),
-                &mut |_| false,
+                TurnRead::Ready(turn.clone()),
+                &mut |_| false
             ),
             FollowupAction::Nothing
         );
@@ -768,15 +800,13 @@ mod tests {
         f.seen.now = t0 + Duration::from_millis(200);
         f.seen.now_ms = 12_200;
         assert_eq!(
-            af.tick(
+            tick_turn(
+                &mut af,
                 f,
-                ProviderKind::Claude,
-                facts.cwd,
-                None,
                 &facts,
                 &modes,
-                &mut || Some(turn.clone()),
-                &mut |_| false,
+                TurnRead::Ready(turn.clone()),
+                &mut |_| false
             ),
             FollowupAction::Nothing
         );
@@ -792,25 +822,21 @@ mod tests {
 
         let mut f = base_frame(t0, 12_000);
         f.seen.working = true;
-        af.tick(
+        tick_turn(
+            &mut af,
             f,
-            ProviderKind::Claude,
-            facts.cwd,
-            None,
             &facts,
             &modes,
-            &mut || Some(turn.clone()),
+            TurnRead::Ready(turn.clone()),
             &mut |_| false,
         );
         f.seen.working = false;
-        af.tick(
+        tick_turn(
+            &mut af,
             f,
-            ProviderKind::Claude,
-            facts.cwd,
-            None,
             &facts,
             &modes,
-            &mut || Some(turn.clone()),
+            TurnRead::Ready(turn.clone()),
             &mut |_| false,
         );
         f.seen.now = t0 + Duration::from_millis(30);
@@ -820,14 +846,12 @@ mod tests {
             selection_generation,
             policy,
             ..
-        } = af.tick(
+        } = tick_turn(
+            &mut af,
             f,
-            ProviderKind::Claude,
-            facts.cwd,
-            None,
             &facts,
             &modes,
-            &mut || Some(turn.clone()),
+            TurnRead::Ready(turn.clone()),
             &mut |_| false,
         )
         else {
@@ -847,15 +871,13 @@ mod tests {
         .unwrap();
         f.selection_generation = 1;
         assert_eq!(
-            af.tick(
+            tick_turn(
+                &mut af,
                 f,
-                ProviderKind::Claude,
-                facts.cwd,
-                None,
                 &facts,
                 &modes,
-                &mut || Some(turn.clone()),
-                &mut |_| false,
+                TurnRead::Ready(turn.clone()),
+                &mut |_| false
             ),
             FollowupAction::Nothing
         );
@@ -874,25 +896,21 @@ mod tests {
         let t1 = sample_turn("t1", 12_000, Some("Do A and B"), "Did A. Want B?");
         let mut f = base_frame(t0, 12_000);
         f.seen.working = true;
-        af.tick(
+        tick_turn(
+            &mut af,
             f,
-            ProviderKind::Claude,
-            facts.cwd,
-            None,
             &facts,
             &modes,
-            &mut || Some(t1.clone()),
+            TurnRead::Ready(t1.clone()),
             &mut |_| false,
         );
         f.seen.working = false;
-        af.tick(
+        tick_turn(
+            &mut af,
             f,
-            ProviderKind::Claude,
-            facts.cwd,
-            None,
             &facts,
             &modes,
-            &mut || Some(t1.clone()),
+            TurnRead::Ready(t1.clone()),
             &mut |_| false,
         );
         f.seen.now = t0 + Duration::from_millis(30);
@@ -902,14 +920,12 @@ mod tests {
             selection_generation,
             policy,
             ..
-        } = af.tick(
+        } = tick_turn(
+            &mut af,
             f,
-            ProviderKind::Claude,
-            facts.cwd,
-            None,
             &facts,
             &modes,
-            &mut || Some(t1.clone()),
+            TurnRead::Ready(t1.clone()),
             &mut |_| false,
         )
         else {
@@ -926,27 +942,23 @@ mod tests {
         )))
         .unwrap();
         assert!(matches!(
-            af.tick(
+            tick_turn(
+                &mut af,
                 f,
-                ProviderKind::Claude,
-                facts.cwd,
-                None,
                 &facts,
                 &modes,
-                &mut || Some(t1.clone()),
+                TurnRead::Ready(t1.clone()),
                 &mut |_| false
             ),
             FollowupAction::Paste { .. }
         ));
         f.seen.working = true;
-        af.tick(
+        tick_turn(
+            &mut af,
             f,
-            ProviderKind::Claude,
-            facts.cwd,
-            None,
             &facts,
             &modes,
-            &mut || Some(t1.clone()),
+            TurnRead::Ready(t1.clone()),
             &mut |_| false,
         );
         assert_eq!(af.consecutive_sent(), 1);
@@ -955,16 +967,7 @@ mod tests {
         f.seen.working = false;
         f.idle_non_modal = false;
         f.selection_generation = 1;
-        af.tick(
-            f,
-            ProviderKind::Claude,
-            facts.cwd,
-            None,
-            &facts,
-            &modes,
-            &mut || None,
-            &mut |_| false,
-        );
+        tick_turn(&mut af, f, &facts, &modes, TurnRead::None, &mut |_| false);
         af.client_replaced(13_000);
         assert_eq!(af.consecutive_sent(), 1);
 
@@ -979,42 +982,60 @@ mod tests {
         f.seen.working = true;
         f.seen.now = t0 + Duration::from_millis(500);
         f.seen.now_ms = 14_000;
-        af.tick(
+        tick_turn(
+            &mut af,
             f,
-            ProviderKind::Claude,
-            facts.cwd,
-            None,
             &facts,
             &modes,
-            &mut || Some(t2.clone()),
+            TurnRead::Ready(t2.clone()),
             &mut |_| false,
         );
         f.seen.working = false;
-        af.tick(
+        tick_turn(
+            &mut af,
             f,
-            ProviderKind::Claude,
-            facts.cwd,
-            None,
             &facts,
             &modes,
-            &mut || Some(t2.clone()),
+            TurnRead::Ready(t2.clone()),
             &mut |_| false,
         );
         f.seen.now = t0 + Duration::from_millis(530);
         f.seen.now_ms = 14_030;
         assert_eq!(
-            af.tick(
+            tick_turn(
+                &mut af,
                 f,
-                ProviderKind::Claude,
-                facts.cwd,
-                None,
                 &facts,
                 &modes,
-                &mut || Some(t2.clone()),
+                TurnRead::Ready(t2.clone()),
                 &mut |_| false
             ),
             FollowupAction::Nothing
         );
+
+        // Turn 2b started by a Vapor harness-switch handoff prompt also preserves the cap.
+        let t2b = sample_turn(
+            "t2b",
+            16_000,
+            Some(
+                "You are continuing an active coding session in `/Users/dev/src/vapor` after Vapor switched this session to another harness.",
+            ),
+            "Continuing after switch. Want me to proceed?",
+        );
+        f.seen.now = t0 + Duration::from_millis(700);
+        f.seen.now_ms = 16_000;
+        assert_eq!(
+            tick_turn(
+                &mut af,
+                f,
+                &facts,
+                &modes,
+                TurnRead::Ready(t2b),
+                &mut |_| false
+            ),
+            FollowupAction::Nothing
+        );
+        assert_eq!(af.consecutive_sent(), 1);
 
         // Turn 3 started by a new person-authored prompt resets streak to 0 and allows judging.
         let t3 = sample_turn(
@@ -1025,20 +1046,18 @@ mod tests {
         );
         f.seen.now = t0 + Duration::from_millis(1_000);
         f.seen.now_ms = 20_000;
-        af.tick(
+        tick_turn(
+            &mut af,
             f,
-            ProviderKind::Claude,
-            facts.cwd,
-            None,
             &facts,
             &modes,
-            &mut || Some(t3.clone()),
+            TurnRead::Ready(t3.clone()),
             &mut |_| false,
         );
         f.seen.now = t0 + Duration::from_millis(1_030);
         f.seen.now_ms = 20_030;
         assert!(matches!(
-            af.tick(f, ProviderKind::Claude, facts.cwd, None, &facts, &modes, &mut || Some(t3.clone()), &mut |_| false),
+            tick_turn(&mut af, f, &facts, &modes, TurnRead::Ready(t3.clone()), &mut |_| false),
             FollowupAction::StartJudge { ref turn_id, .. } if turn_id == "t3"
         ));
         assert_eq!(af.consecutive_sent(), 0);
@@ -1056,38 +1075,32 @@ mod tests {
         bg.has_active_background = true;
         let mut f = base_frame(t0, 12_000);
         f.seen.working = true;
-        af.tick(
+        tick_turn(
+            &mut af,
             f,
-            ProviderKind::Claude,
-            facts.cwd,
-            None,
             &facts,
             &modes,
-            &mut || Some(bg.clone()),
+            TurnRead::Ready(bg.clone()),
             &mut |_| false,
         );
         f.seen.working = false;
-        af.tick(
+        tick_turn(
+            &mut af,
             f,
-            ProviderKind::Claude,
-            facts.cwd,
-            None,
             &facts,
             &modes,
-            &mut || Some(bg.clone()),
+            TurnRead::Ready(bg.clone()),
             &mut |_| false,
         );
         f.seen.now = t0 + Duration::from_millis(30);
         f.seen.now_ms = 12_030;
         assert_eq!(
-            af.tick(
+            tick_turn(
+                &mut af,
                 f,
-                ProviderKind::Claude,
-                facts.cwd,
-                None,
                 &facts,
                 &modes,
-                &mut || Some(bg.clone()),
+                TurnRead::Ready(bg.clone()),
                 &mut |_| false
             ),
             FollowupAction::Nothing
@@ -1102,14 +1115,12 @@ mod tests {
             selection_generation,
             policy,
             ..
-        } = af.tick(
+        } = tick_turn(
+            &mut af,
             f,
-            ProviderKind::Claude,
-            facts.cwd,
-            None,
             &facts,
             &modes,
-            &mut || Some(turn.clone()),
+            TurnRead::Ready(turn.clone()),
             &mut |_| false,
         )
         else {
@@ -1126,18 +1137,302 @@ mod tests {
         )))
         .unwrap();
         assert_eq!(
-            af.tick(
+            tick_turn(
+                &mut af,
                 f,
-                ProviderKind::Claude,
-                facts.cwd,
-                None,
                 &facts,
                 &modes,
-                &mut || Some(turn.clone()),
+                TurnRead::Ready(turn.clone()),
                 &mut |_| false
             ),
             FollowupAction::Nothing
         );
         assert!(!af.typing());
+    }
+
+    #[test]
+    fn pending_probe_does_not_apply_idle_recheck_backoff() {
+        let t0 = Instant::now();
+        let pace = Pace {
+            idle_settle: Duration::from_millis(20),
+            idle_recheck: Duration::from_secs(20),
+            ..fast_pace()
+        };
+        let mut af = AutoFollowup::new(true, 3, 10_000, pace);
+        let modes = TermModes::default();
+        let facts = sample_facts();
+        let turn = sample_turn(
+            "codex-1",
+            12_000,
+            Some("Fix tests"),
+            "Part 1 done. Proceed?",
+        );
+
+        let mut f = base_frame(t0, 12_000);
+        f.seen.working = true;
+        tick_turn(&mut af, f, &facts, &modes, TurnRead::Pending, &mut |_| {
+            false
+        });
+        f.seen.working = false;
+        tick_turn(&mut af, f, &facts, &modes, TurnRead::Pending, &mut |_| {
+            false
+        });
+        f.seen.now = t0 + Duration::from_millis(25);
+        f.seen.now_ms = 12_025;
+        assert_eq!(
+            tick_turn(&mut af, f, &facts, &modes, TurnRead::Pending, &mut |_| {
+                false
+            }),
+            FollowupAction::Nothing
+        );
+
+        // 5ms later (well inside the 20s idle_recheck window) the probe resolves -> immediate judge.
+        f.seen.now = t0 + Duration::from_millis(30);
+        f.seen.now_ms = 12_030;
+        assert!(matches!(
+            tick_turn(&mut af, f, &facts, &modes, TurnRead::Ready(turn), &mut |_| false),
+            FollowupAction::StartJudge { ref turn_id, .. } if turn_id == "codex-1"
+        ));
+    }
+
+    #[test]
+    fn screen_tail_evaluates_at_most_once_per_working_cycle_even_if_status_bar_changes() {
+        let t0 = Instant::now();
+        let mut af = AutoFollowup::new(true, 3, 10_000, fast_pace());
+        let modes = TermModes::default();
+        let facts = sample_facts();
+
+        let mut s1 = sample_turn("screen:aaa", 0, None, "Done.\n12:00");
+        s1.from_screen_tail = true;
+        let mut s2 = sample_turn("screen:bbb", 0, None, "Done.\n12:01");
+        s2.from_screen_tail = true;
+
+        let mut f = base_frame(t0, 12_000);
+        f.seen.working = true;
+        tick_turn(
+            &mut af,
+            f,
+            &facts,
+            &modes,
+            TurnRead::Ready(s1.clone()),
+            &mut |_| false,
+        );
+        f.seen.working = false;
+        tick_turn(
+            &mut af,
+            f,
+            &facts,
+            &modes,
+            TurnRead::Ready(s1.clone()),
+            &mut |_| false,
+        );
+        f.seen.now = t0 + Duration::from_millis(25);
+        f.seen.now_ms = 12_025;
+        let FollowupAction::StartJudge {
+            turn_id,
+            selection_generation,
+            policy,
+            ..
+        } = tick_turn(&mut af, f, &facts, &modes, TurnRead::Ready(s1), &mut |_| {
+            false
+        })
+        else {
+            panic!("expected StartJudge");
+        };
+        let (tx, rx) = mpsc::channel();
+        af.set_pending_judge(turn_id, selection_generation, policy, rx);
+        tx.send(Ok((
+            FollowupVerdict::Done {
+                rationale: "Work is complete.".into(),
+            },
+            sample_judge(),
+        )))
+        .unwrap();
+        assert_eq!(
+            tick_turn(
+                &mut af,
+                f,
+                &facts,
+                &modes,
+                TurnRead::Ready(s2.clone()),
+                &mut |_| false
+            ),
+            FollowupAction::Nothing
+        );
+
+        // Status bar changes hash from screen:aaa -> screen:bbb while still idle: MUST NOT re-judge.
+        f.seen.now = t0 + Duration::from_millis(200);
+        f.seen.now_ms = 12_200;
+        assert_eq!(
+            tick_turn(&mut af, f, &facts, &modes, TurnRead::Ready(s2), &mut |_| {
+                false
+            }),
+            FollowupAction::Nothing
+        );
+    }
+
+    #[test]
+    fn toggling_approve_off_and_on_never_evaluates_turns_from_disabled_window() {
+        let t0 = Instant::now();
+        let mut af = AutoFollowup::new(true, 3, 10_000, fast_pace());
+        let modes = TermModes::default();
+        let facts = sample_facts();
+        let turn = sample_turn(
+            "disabled-turn",
+            12_000,
+            Some("Do work"),
+            "Step 1 done. Continue?",
+        );
+
+        // Approve is OFF while a turn runs and finishes.
+        let mut f = base_frame(t0, 11_000);
+        f.policy = Policy {
+            enabled: false,
+            revision: 2,
+        };
+        f.seen.working = true;
+        tick_turn(
+            &mut af,
+            f,
+            &facts,
+            &modes,
+            TurnRead::Ready(turn.clone()),
+            &mut |_| false,
+        );
+        f.seen.working = false;
+        f.seen.now = t0 + Duration::from_millis(1_000);
+        f.seen.now_ms = 12_000;
+        tick_turn(
+            &mut af,
+            f,
+            &facts,
+            &modes,
+            TurnRead::Ready(turn.clone()),
+            &mut |_| false,
+        );
+
+        // Approve is turned back ON; the turn from the disabled period must NOT be evaluated.
+        f.policy = Policy {
+            enabled: true,
+            revision: 3,
+        };
+        af.policy_changed(12_500);
+        f.seen.now = t0 + Duration::from_millis(1_500);
+        f.seen.now_ms = 12_500;
+        assert_eq!(
+            tick_turn(
+                &mut af,
+                f,
+                &facts,
+                &modes,
+                TurnRead::Ready(turn.clone()),
+                &mut |_| false
+            ),
+            FollowupAction::Nothing
+        );
+        f.seen.now = t0 + Duration::from_millis(1_600);
+        f.seen.now_ms = 12_600;
+        assert_eq!(
+            tick_turn(
+                &mut af,
+                f,
+                &facts,
+                &modes,
+                TurnRead::Ready(turn),
+                &mut |_| false
+            ),
+            FollowupAction::Nothing
+        );
+    }
+
+    #[test]
+    fn transient_unsettled_screen_waits_without_dropping_ready_verdict() {
+        let t0 = Instant::now();
+        let mut af = AutoFollowup::new(true, 3, 10_000, fast_pace());
+        let modes = TermModes::default();
+        let facts = sample_facts();
+        let turn = sample_turn(
+            "turn-redraw",
+            12_000,
+            Some("Do work"),
+            "Step 1 done. Continue?",
+        );
+
+        let mut f = base_frame(t0, 12_000);
+        f.seen.working = true;
+        tick_turn(
+            &mut af,
+            f,
+            &facts,
+            &modes,
+            TurnRead::Ready(turn.clone()),
+            &mut |_| false,
+        );
+        f.seen.working = false;
+        tick_turn(
+            &mut af,
+            f,
+            &facts,
+            &modes,
+            TurnRead::Ready(turn.clone()),
+            &mut |_| false,
+        );
+        f.seen.now = t0 + Duration::from_millis(25);
+        f.seen.now_ms = 12_025;
+        let FollowupAction::StartJudge {
+            turn_id,
+            selection_generation,
+            policy,
+            ..
+        } = tick_turn(
+            &mut af,
+            f,
+            &facts,
+            &modes,
+            TurnRead::Ready(turn.clone()),
+            &mut |_| false,
+        )
+        else {
+            panic!("expected StartJudge");
+        };
+        let (tx, rx) = mpsc::channel();
+        af.set_pending_judge(turn_id, selection_generation, policy, rx);
+        tx.send(Ok((
+            FollowupVerdict::Followup {
+                prompt: "Finish step 2 now.".into(),
+                rationale: "Step 2 remains.".into(),
+            },
+            sample_judge(),
+        )))
+        .unwrap();
+
+        // Transient redraw frame (`screen_settled = false`) must wait without consuming the verdict.
+        f.screen_settled = false;
+        assert_eq!(
+            tick_turn(
+                &mut af,
+                f,
+                &facts,
+                &modes,
+                TurnRead::Ready(turn.clone()),
+                &mut |_| false
+            ),
+            FollowupAction::Nothing
+        );
+        assert!(af.judging());
+
+        // Next settled frame receives the preserved verdict and pastes.
+        f.screen_settled = true;
+        assert!(matches!(
+            tick_turn(
+                &mut af,
+                f,
+                &facts,
+                &modes,
+                TurnRead::Ready(turn),
+                &mut |_| false
+            ),
+            FollowupAction::Paste { .. }
+        ));
     }
 }

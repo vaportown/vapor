@@ -305,6 +305,7 @@ pub fn codex_completed_turn(rollout_tail: &str) -> Option<CompletedTurn> {
     // `task_complete`, then find `user_prompt` and prior turns.
     let mut user_prompt: Option<String> = None;
     let mut prior_rev: Vec<PublicTurn> = Vec::new();
+    let mut in_current_turn = true;
     for (_, row) in &events[idx + 1..] {
         let ev = &row["payload"];
         match ev["type"].as_str() {
@@ -346,7 +347,11 @@ pub fn codex_completed_turn(rollout_tail: &str) -> Option<CompletedTurn> {
                     });
                 }
             }
-            Some("task_started" | "turn_started") if assistant_response.is_none() => {
+            Some("task_started" | "turn_started" | "task_complete" | "turn_complete") => {
+                assistant_response.as_ref()?;
+                in_current_turn = false;
+            }
+            Some("error" | "turn_aborted" | "task_aborted") if in_current_turn => {
                 return None;
             }
             _ => {}
@@ -681,6 +686,46 @@ mod tests {
             json!({"timestamp":"2026-12-15T10:00:05.000Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-9","last_agent_message":null,"error":{"codex_error_info":"server_overloaded"}}}),
         ]);
         assert_eq!(codex_completed_turn(&errored), None);
+
+        // User-aborted turn followed by empty task_complete must fail closed.
+        let aborted_then_complete = lines(&[
+            json!({"timestamp":"2026-12-15T10:00:00.000Z","type":"event_msg","payload":{"type":"task_started"}}),
+            json!({"timestamp":"2026-12-15T10:00:01.000Z","type":"event_msg","payload":{"type":"user_message","message":"Refactor auth"}}),
+            json!({"timestamp":"2026-12-15T10:00:02.000Z","type":"event_msg","payload":{"type":"agent_message","message":"Inspecting auth.rs..."}}),
+            json!({"timestamp":"2026-12-15T10:00:03.000Z","type":"event_msg","payload":{"type":"turn_aborted","reason":"interrupted"}}),
+            json!({"timestamp":"2026-12-15T10:00:03.100Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-10","last_agent_message":null,"error":null}}),
+        ]);
+        assert_eq!(codex_completed_turn(&aborted_then_complete), None);
+
+        // Non-transient error followed by empty task_complete must fail closed.
+        let error_then_complete = lines(&[
+            json!({"timestamp":"2026-12-15T10:00:00.000Z","type":"event_msg","payload":{"type":"task_started"}}),
+            json!({"timestamp":"2026-12-15T10:00:01.000Z","type":"event_msg","payload":{"type":"user_message","message":"Refactor auth"}}),
+            json!({"timestamp":"2026-12-15T10:00:02.000Z","type":"event_msg","payload":{"type":"agent_message","message":"Inspecting auth.rs..."}}),
+            json!({"timestamp":"2026-12-15T10:00:03.000Z","type":"event_msg","payload":{"type":"error","codex_error_info":"invalid_request_error","message":"context_length_exceeded"}}),
+            json!({"timestamp":"2026-12-15T10:00:03.100Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-11","last_agent_message":null,"error":null}}),
+        ]);
+        assert_eq!(codex_completed_turn(&error_then_complete), None);
+
+        // Empty task_complete without task_started must not steal an earlier turn's agent_message.
+        let empty_after_prior = lines(&[
+            json!({"timestamp":"2026-12-15T10:00:01.000Z","type":"event_msg","payload":{"type":"agent_message","message":"Older turn reply."}}),
+            json!({"timestamp":"2026-12-15T10:00:02.000Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-1","last_agent_message":"Older turn reply.","error":null}}),
+            json!({"timestamp":"2026-12-15T10:00:03.000Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-2","last_agent_message":null,"error":null}}),
+        ]);
+        assert_eq!(codex_completed_turn(&empty_after_prior), None);
+
+        // An earlier errored turn does not poison a later clean completed turn.
+        let prior_error_then_ok = lines(&[
+            json!({"timestamp":"2026-12-15T10:00:00.000Z","type":"event_msg","payload":{"type":"error","codex_error_info":"invalid_request_error"}}),
+            json!({"timestamp":"2026-12-15T10:00:01.000Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-1","last_agent_message":null,"error":null}}),
+            json!({"timestamp":"2026-12-15T10:00:02.000Z","type":"event_msg","payload":{"type":"task_started"}}),
+            json!({"timestamp":"2026-12-15T10:00:03.000Z","type":"event_msg","payload":{"type":"user_message","message":"Run tests"}}),
+            json!({"timestamp":"2026-12-15T10:00:04.000Z","type":"event_msg","payload":{"type":"agent_message","message":"Part 1 done. Continue?"}}),
+            json!({"timestamp":"2026-12-15T10:00:05.000Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-2","last_agent_message":null,"error":null}}),
+        ]);
+        let recovered = codex_completed_turn(&prior_error_then_ok).unwrap();
+        assert_eq!(recovered.assistant_response, "Part 1 done. Continue?");
     }
 
     #[test]

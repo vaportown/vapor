@@ -422,8 +422,8 @@
   "release.archive": {
     "assessment": "supported",
     "date": "2026-12-15",
-    "evidence": "CI 49571733907 measured 25,453,800 native bytes for Linux GNU, 16,285,656 runtime bytes for ARM64 musl, and 20,199,248 native bytes for Mac. scripts/sync-budgets-from-run.py applied the next size step only to exceeded limits. Both modes in test-release-archive.py call runtime-sizes.py. For all four targets, linked commands and a separate helper passed exactly at the runtime, combined, and 6 MiB Trail limits. Each one-byte excess failed. The release_limits test detected the old table and passed with the new values.",
-    "fingerprint": "277c3d7027274ee9402f3d605da8801d37c8dcac490771db25828164c0554cf1"
+    "evidence": "Synced budgets.json from CI run 49577345368 on top of #524, updated docs/mission-delivery.md release table, and verified release_limits.",
+    "fingerprint": "ca14a377fd57767ba4b25778b0e052dec3ca41094485093285b75c94d95650bd"
   },
   "release.shares": {
     "assessment": "supported",
@@ -494,8 +494,8 @@
   "session.continuation": {
     "assessment": "supported",
     "date": "2026-12-15",
-    "evidence": "Verified README.md, docs/triggers.md, and crates/vapor/src/guide.md against crates/vapor/src/command.rs, swap.rs, autopilot.rs, and interrupted.rs; transient retry timing, caps, opt-outs, and draft echo checks are unchanged; cargo test --workspace and scripts/long-tests.sh passed.",
-    "fingerprint": "fa90445f9e2300546712a3949518f1119c2d300f2d09a10e7aa569f1969d6b00"
+    "evidence": "Verified --no-auto-continue, VAPOR_AUTO_CONTINUE=0, and auto-followup suppression in command.rs, swap.rs, and guide.md.",
+    "fingerprint": "5302f391d3d4373795973e7b400061f07b9695b93d8d972550f6d3027fc3a4a4"
   },
   "spaces.terminal": {
     "assessment": "supported",

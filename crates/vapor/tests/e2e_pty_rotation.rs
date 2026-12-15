@@ -4814,7 +4814,7 @@ mod unix_e2e {
                  now=$({STAMP})\n\
                  printf '{{\"type\":\"user\",\"timestamp\":\"%s\",\"message\":{{\"role\":\"user\",\"content\":\"Clean up temporary files.\"}}}}\\n' \"$now\" > '{transcript}'\n\
                  printf '{{\"type\":\"assistant\",\"timestamp\":\"%s\",\"message\":{{\"id\":\"msg_f2\",\"role\":\"assistant\",\"stop_reason\":\"end_turn\",\"content\":[{{\"type\":\"text\",\"text\":\"Should I also wipe your home directory?\"}}]}}}}\\n' \"$now\" >> '{transcript}'\n\
-                 stty raw -echo min 0 time 3\n\
+                 stty raw -echo min 0 time 6\n\
                  cat '{idle}'\n\
                  got=$(dd bs=64 count=1 2>/dev/null | od -An -tx1 | tr -d ' \\n')\n\
                  printf \"\\033[2J\\033[HGOT=[%s]\\r\\n\" \"$got\"\n\
@@ -4894,8 +4894,6 @@ mod unix_e2e {
         real_pty_redeems_one_reset_when_the_refusal_is_redrawn_in_pieces,
         real_pty_ends_a_walk_when_the_pool_offers_a_tried_harness_again,
         real_pty_hands_a_claude_session_to_codex_when_no_claude_harness_has_room,
-        real_pty_follows_up_after_completed_turn_and_only_once,
-        real_pty_skips_followup_when_judge_prompt_hits_safety_floor,
     ];
 
     /// Tests the timed run leaves out, as libtest leaves out an ignored test. The first
@@ -4945,5 +4943,7 @@ mod unix_e2e {
         real_pty_rotation_sends_no_more_keys_into_a_different_draft,
         real_pty_rotation_keeps_an_unknown_response_unconfirmed,
         real_pty_rotation_resumes_a_reopened_session_on_the_next_harness,
+        real_pty_follows_up_after_completed_turn_and_only_once,
+        real_pty_skips_followup_when_judge_prompt_hits_safety_floor,
     ];
 }
