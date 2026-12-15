@@ -601,15 +601,19 @@ impl Approver {
 
     /// The worker holds only a weak reference. Replacing the request, handing
     /// it to the person or settling it retires the lookup without waiting.
-    pub(crate) fn watch_judgment(&mut self, id: &str) -> Option<impl Fn() -> bool + use<>> {
+    pub(crate) fn watch_judgment(
+        &mut self,
+        id: &str,
+    ) -> Option<(Instant, impl Fn() -> bool + use<>)> {
         let pending = self.current.as_mut()?;
         if pending.phase != Phase::Judging || pending.record.approval_id != id {
             return None;
         }
-        let started = pending.first_seen;
-        let deadline = self.judge_deadline;
+        let deadline = pending.first_seen.checked_add(self.judge_deadline)?;
         let watch = std::sync::Arc::downgrade(pending.judging.insert(std::sync::Arc::new(())));
-        Some(move || watch.upgrade().is_some() && started.elapsed() < deadline)
+        Some((deadline, move || {
+            watch.upgrade().is_some() && Instant::now() < deadline
+        }))
     }
 
     fn leave_to_person(
@@ -2710,6 +2714,8 @@ mod tests {
         let r = request("cargo test", 0);
         let id = rig.at(0, Some(&r), None).judge.unwrap().0;
         assert!(rig.at(4_000, Some(&r), None).records.is_empty());
+        let (deadline, _) = rig.approver.watch_judgment(&id).unwrap();
+        assert_eq!(deadline, rig.start + Duration::from_secs(5));
         let step = rig.at(5_000, Some(&r), None);
         assert_eq!(step.records[0].state, ApprovalState::Escalated);
         assert!(!rig.approver.engaged());
@@ -2745,7 +2751,7 @@ mod tests {
             let mut r = request("echo first", 0);
             let id = rig.at(0, Some(&r), None).judge.unwrap().0;
             assert!(rig.approver.watch_judgment("another").is_none());
-            let pending = rig.approver.watch_judgment(&id).unwrap();
+            let (_, pending) = rig.approver.watch_judgment(&id).unwrap();
             assert!(pending());
             match change {
                 "replace" => {
@@ -2786,7 +2792,7 @@ mod tests {
         let mut rig = Rig::new(ApprovalMode::Auto);
         let first = request("echo first", 0);
         let id = rig.at(0, Some(&first), None).judge.unwrap().0;
-        let pending = rig.approver.watch_judgment(&id).unwrap();
+        let (_, pending) = rig.approver.watch_judgment(&id).unwrap();
         assert!(pending());
         let record = rig
             .approver
@@ -2959,7 +2965,7 @@ mod tests {
         rig.approver.set_judge_deadline(Duration::from_secs(5));
         let r = request("cargo test", 0);
         let (id, _) = rig.at(0, Some(&r), None).judge.unwrap();
-        let active = rig.approver.watch_judgment(&id).unwrap();
+        let (_, active) = rig.approver.watch_judgment(&id).unwrap();
         let deadline = rig.start + Duration::from_secs(5);
         assert!(
             rig.approver
@@ -3336,7 +3342,7 @@ mod tests {
         let mut rig = Rig::new(ApprovalMode::Auto);
         let menu = request("cargo test", 0);
         let id = rig.at(0, Some(&menu), None).judge.unwrap().0;
-        let watch = rig.approver.watch_judgment(&id).unwrap();
+        let (_, watch) = rig.approver.watch_judgment(&id).unwrap();
         for ms in [100, 500, 900] {
             assert_eq!(rig.frame(ms, None, 0), ApproverStep::default());
             assert_eq!(rig.frame(ms + 199, None, 0), ApproverStep::default());
@@ -3384,7 +3390,7 @@ mod tests {
         let mut rig = Rig::new(ApprovalMode::Auto);
         let menu = request("cargo test", 0);
         let id = rig.at(0, Some(&menu), None).judge.unwrap().0;
-        let watch = rig.approver.watch_judgment(&id).unwrap();
+        let (_, watch) = rig.approver.watch_judgment(&id).unwrap();
         let closed = rig.approver.displaced(1_000).unwrap();
         assert_eq!(closed.state, ApprovalState::Withdrawn);
         assert!(closed.rationale.unwrap().contains("different question"));
@@ -3426,7 +3432,7 @@ mod tests {
         rig.approver.set_judge_deadline(Duration::from_secs(1));
         let menu = request("cargo test", 0);
         let id = rig.at(0, Some(&menu), None).judge.unwrap().0;
-        let live = rig.approver.watch_judgment(&id).unwrap();
+        let (_, live) = rig.approver.watch_judgment(&id).unwrap();
         for ms in (100..1_000).step_by(100) {
             assert_eq!(rig.frame(ms, None, 0), ApproverStep::default());
             assert!(live());
@@ -3761,7 +3767,7 @@ mod tests {
         for pending in [true, false] {
             let mut rig = Rig::new(ApprovalMode::Auto);
             let id = rig.at(0, Some(original), None).judge.unwrap().0;
-            let watching = rig.approver.watch_judgment(&id).unwrap();
+            let (_, watching) = rig.approver.watch_judgment(&id).unwrap();
             if !pending {
                 approve(&mut rig, &id);
             }

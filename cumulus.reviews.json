@@ -37,9 +37,9 @@
   },
   "event.content": {
     "assessment": "supported",
-    "date": "2026-12-14",
-    "evidence": "At 3dfbaa23 the mapping tests searched the data, references, and subjects for marked session text. None reached the built-in events. The daemon test for an emit action returned the supplied kind field on user.session-finished. The command result test kept output separate from the event.",
-    "fingerprint": "27ac93fecfb1a1c091b8d2a3784403d763ccbe6ab7fdd49aaa54caa76904469b"
+    "date": "2026-12-15",
+    "evidence": "At 6e8c523 the mapping test found no marked session text in the built-in data, subjects, or references. The daemon test read the supplied field from user.session-finished. CLI replays with and without a command before emit rejected scalar data. Only the user event carried the supplied synthetic prompt field. The log omitted command output. Listing, showing, and tailing found the same data. A second read after a host restart confirmed each field.",
+    "fingerprint": "3f12b235c28ec08984772837c3784a72651262ff132acedb449816d12605cf81"
   },
   "event.forum": {
     "assessment": "supported",
@@ -146,8 +146,8 @@
   "health.native-approval": {
     "assessment": "supported",
     "date": "2026-12-15",
-    "evidence": "Vapor tree d6541089. I read both passages and compared the 11 source selections with 30 calls through the same hook code. Claude Code and Antigravity fixtures returned a choice to the person at 55.01 seconds. Cancellation stopped the reviewer. Health counted local and judged approvals without a terminal write. Each fallback menu redrew once and closed when the client resumed. Health recorded one withdrawal after handoff per menu and left the cause empty.",
-    "fingerprint": "be3645425021dab8cba418b9c0c8811c642d14bdaf9a0db35c97d5ac69a4b167"
+    "evidence": "Vapor tree 3cbedfde. I compared both passages with 13 source selections and 42 native hook calls. With two silent judges and a timeout of 80 seconds, Claude Code and Antigravity reached the third judge and received answers in 40.72 and 40.71 seconds. With one silent judge, the host returned the choice in 55.01 and 55.01 seconds. A cancellation stopped the reviewer. After switching to Review during a call, neither client received an approval. Both could proceed after switching back to Auto. Health counted local and judged approvals without terminal writes. Both terminal menus closed once after a redraw and handoff, without a recorded cause.",
+    "fingerprint": "acfbfe7af69d8a26d70f968bfc630fd440a6f34afd8c785ebed45b54d234018f"
   },
   "history.import": {
     "assessment": "supported",

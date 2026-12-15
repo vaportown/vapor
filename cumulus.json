@@ -15,7 +15,7 @@
   "claims": {
     "health.native-approval": {
       "maxAgeDays": 120,
-      "statement": "A native hook times the host decision. It can return an approval without a terminal write. At 55 seconds the host leaves the choice to the person. A terminal handoff can lack a recorded reason.",
+      "statement": "A native hook times the host decision. It can return an approval without a terminal write. The judges share the time left on the host clock. At 55 seconds the host leaves the choice to the person. A terminal handoff can lack a recorded reason.",
       "sources": [
         {"path": "crates/vapor-providers/src/approval_hook.rs", "range": {"start": "const HOOK_TIMEOUT_SECS: u64 = 65;", "end": "Duration::from_secs(HOOK_CLIENT_TIMEOUT.as_secs() - REPLY_MARGIN_SECS);"}},
         {"path": "crates/vapor/src/client.rs", "line": "vapor_providers::approval_hook::HOOK_CLIENT_TIMEOUT,"},
@@ -23,13 +23,15 @@
         {"path": "crates/vapord/src/approvals.rs", "range": {"start": "let deadline = tokio::time::Instant::now() + HOOK_REVIEW_TIMEOUT;", "end": "\"The review timed out. Choose an answer in the terminal.\","}},
         {"path": "crates/vapord/src/approvals.rs", "range": {"start": "let arrival = Instant::now();", "end": "measurement.record(&record, arrival.elapsed());"}},
         {"path": "crates/vapord/src/approvals.rs", "range": {"start": "let started = Instant::now();", "end": "(result, started.elapsed())"}},
+        {"path": "crates/vapord/src/approvals.rs", "line": "standby.ticket().with_deadline(review.deadline.into_std())"},
+        {"path": "crates/vapor-providers/src/judge.rs", "range": {"start": "let mut window = config.remote_budget();", "end": "let share = config.timeout.min(left / eligible.max(1));"}},
         {"path": "crates/vapor/src/approvals.rs", "range": {"start": "_ if self.hook_owned => {", "end": "_ if held => {"}},
         {"path": "crates/vapor/src/approvals.rs", "contains": "let phase = if self.hook_owned ||"},
         {"path": "crates/vapor/src/swap/health.rs", "range": {"start": "self.escalated.get_or_insert(now);", "end": "decision.checked_duration_since(start).map(ms)"}},
         {"path": "crates/vapor-store/src/local_health/report.rs", "range": {"start": "approvals.reached_person += u64::from(reached_person);", "end": "*approvals.causes.entry(why).or_default() += 1;"}},
         {"path": "crates/vapor-store/src/local_health/report.rs", "range": {"start": "series.judge_ms.extend(timing.judge_ms);", "end": "series.review.extend(review_ms);"}}
       ],
-      "review": "Run the native hooks with a local rule, a judge, and a reply after 60 seconds. Compare the approval count and timings with a terminal handoff. Check that cancelling a request stops the judge and leaves the next request usable."
+      "review": "Run the native hooks with a local rule, a judge, and a reply after 60 seconds. Compare the approval count and timings with a terminal handoff. Check that cancelling a request stops the judge and leaves the next request usable. With a longer timeout and two silent judges, check the time left for a third judge."
     },
     "recovery.queue": {
       "maxAgeDays": 120,
@@ -1566,11 +1568,18 @@
         {"path": "crates/vapor-events/src/map.rs", "range": {"start": "pub fn from_pool_event(event: &PoolEvent, record: Option<&str>) -> Vec<Draft> {", "end": "pub const POST: &str = \"post\";"}},
         {"path": "crates/vapor-events/src/map.rs", "range": {"start": "pub fn forum_question_changed(", "end": "mod tests {"}},
         {"path": "crates/vapor-events/src/map.rs", "range": {"start": "fn no_built_in_event_holds_prompt_text_or_other_session_content() {", "end": "!written.contains(text.as_str()),"}},
+        {"path": "crates/vapor-triggers/src/definition.rs", "range": {"start": "let allowed: &[&str] = if field(map, \"emit\").is_some() {", "end": "&[\"emit\", \"data\"]"}},
+        {"path": "crates/vapor-triggers/src/definition.rs", "line": "if let Some(name) = field(map, \"emit\") {"},
+        {"path": "crates/vapor-triggers/src/definition.rs", "range": {"start": "let event_type = name", "end": "return Ok(Self::Emit { event_type, data });"}},
+        {"path": "crates/vapord/src/triggers_v2.rs", "line": "event_type: EventType::parse(event_type)?,"},
+        {"path": "crates/vapord/src/triggers_v2.rs", "range": {"start": "trust: firing.trust,", "end": "Ok(append)"}},
         {"path": "crates/vapord/src/triggers_v2.rs", "range": {"start": "Action::Emit { event_type, data } => {", "end": "results.push(json!({ \"emit\": event_type }));"}},
+        {"path": "crates/vapord/src/trigger_runs.rs", "range": {"start": "Action::Emit { event_type, data } => {", "end": "results.push(json!({ \"emit\": event_type }));"}},
         {"path": "crates/vapord/tests/triggers/mod.rs", "line": "assert_eq!(emitted[0].data, json!({\"kind\": \"build\"}));"}
       ],
       "targets": [
-        {"path": "crates/vapor/src/guide.md", "quote": "Use `vapor event tail`", "context": "line"}
+        {"path": "crates/vapor/src/guide.md", "quote": "Use `vapor event tail`", "context": "line"},
+        {"path": "README.md", "quote": "`vapor event ls`", "context": "line"}
       ],
       "terms": ["Built-in events", "prompts and model output"],
       "review": "Check the built-in mapping and its marker test. Read the trigger emit path and follow a synthetic user event into the log. Keep the two kinds of payload distinct."

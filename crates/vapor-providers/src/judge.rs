@@ -458,6 +458,7 @@ pub struct StandbyTicket {
     slot: Weak<Mutex<StandbySlot<StandbyWorker>>>,
     generation: u64,
     current: Option<Current>,
+    deadline: Option<Instant>,
 }
 
 impl JudgeStandby {
@@ -468,6 +469,7 @@ impl JudgeStandby {
             slot: Arc::downgrade(&self.slot),
             generation: self.slot.lock().map_or(0, |s| s.generation),
             current: self.current.clone(),
+            deadline: None,
         }
     }
 
@@ -934,6 +936,14 @@ pub type ReviewResult = Result<(Verdict, ApprovalJudge), ReviewFailure>;
 type Attempt<T = Verdict> = Result<T, ReviewFailure>;
 
 impl StandbyTicket {
+    /// Limit this request to the time left on its caller's clock. The next
+    /// ticket gets its own deadline, even if it uses the same warm worker.
+    #[must_use]
+    pub const fn with_deadline(mut self, deadline: Instant) -> Self {
+        self.deadline = Some(deadline);
+        self
+    }
+
     /// Run the configured judges in order. A missed or disabled standby uses
     /// the ordinary isolated review path.
     ///
@@ -980,13 +990,17 @@ impl StandbyTicket {
     ) -> ReviewResult {
         let slot = self.slot.upgrade();
         let active = || {
-            current()
+            self.deadline.is_none_or(|end| Instant::now() < end)
+                && current()
                 && self.current.as_ref().is_none_or(|check| check())
                 && slot
                     .as_ref()
                     .is_some_and(|slot| slot.lock().is_ok_and(|s| s.generation == self.generation))
         };
-        let review = Review(&active);
+        let review = Review {
+            current: &active,
+            deadline: self.deadline,
+        };
         review.check()?;
         let installation = std::env::var_os("HOME")
             .and_then(|home| crate::host_identity::load_host_id(Path::new(&home)));
@@ -1017,7 +1031,10 @@ impl StandbyTicket {
 }
 
 #[derive(Clone, Copy)]
-struct Review<'a>(&'a dyn Fn() -> bool);
+struct Review<'a> {
+    current: &'a dyn Fn() -> bool,
+    deadline: Option<Instant>,
+}
 
 const INPUT_CLOSED: &str = "the reviewer closed its input";
 const INPUT_TIMEOUT: &str = "timed out sending the review request";
@@ -1029,11 +1046,22 @@ const OUTPUT_LIMIT: &str = "the reviewer exceeded its output limit";
 // spec[impl approval-request.reread]
 // Keep the request's lifetime separate from the session's standby. When a
 // menu leaves review, its worker goes away without clearing the next one.
-impl Review<'_> {
-    const ALWAYS: Review<'static> = Review(&|| true);
+impl<'a> Review<'a> {
+    #[cfg(test)]
+    const fn watch(current: &'a dyn Fn() -> bool) -> Self {
+        Self {
+            current,
+            deadline: None,
+        }
+    }
+
+    const ALWAYS: Review<'static> = Review {
+        current: &|| true,
+        deadline: None,
+    };
 
     fn check(self) -> Result<(), String> {
-        (self.0)()
+        (self.current)()
             .then_some(())
             .ok_or_else(|| "The request left review.".to_owned())
     }
@@ -1224,7 +1252,12 @@ fn try_judges<'a, I: Iterator<Item = (&'a AccountRecord, bool)>>(
     // Both passes use the same pool snapshot and quota timestamp. Count
     // only runnable choices, without retaining every choice's harness list.
     let start = clock();
-    let window = config.remote_budget();
+    // The caller started its clock before lookup and local review. Divide
+    // only the remaining time, even with a longer per-judge timeout.
+    let mut window = config.remote_budget();
+    if let Some(deadline) = review.deadline {
+        window = window.min(deadline.saturating_duration_since(start));
+    }
     let mut eligible = 0_u32;
     for choice in &config.judges {
         review.check()?;
@@ -1426,7 +1459,7 @@ fn try_local_ml_judge_at(
             body,
             timeout,
             64 * 1024,
-            review.0,
+            review.current,
             |status| status == 200,
         )
     };
@@ -4333,7 +4366,8 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         tx.send("late").unwrap();
         let active = std::cell::Cell::new(true);
-        let review = Review(&|| active.replace(false));
+        let current = || active.replace(false);
+        let review = Review::watch(&current);
         let result = review.receive(&rx, Instant::now() + Duration::from_secs(1), |e| {
             e.to_string()
         });
@@ -4389,6 +4423,31 @@ mod tests {
         drop(review);
         assert_eq!(done.try_recv(), Err(mpsc::TryRecvError::Disconnected));
         assert!(unused.slot.upgrade().is_none());
+    }
+
+    // spec[verify approval-request.judge.unavailable]
+    #[test]
+    fn an_expired_review_leaves_the_next_ticket_usable() {
+        let owner = JudgeStandby::default();
+        let expired = owner.ticket().with_deadline(Instant::now());
+        let next = owner.ticket();
+        let config = JudgeConfig {
+            local_ml: false,
+            judges: Vec::new(),
+            ..JudgeConfig::default()
+        };
+        assert_eq!(
+            expired
+                .run_judge(&config, &[], None, "fixture")
+                .unwrap_err(),
+            "The request left review."
+        );
+        assert_eq!(next.generation, expired.generation);
+        assert!(next.deadline.is_none());
+        assert_eq!(
+            next.run_judge(&config, &[], None, "fixture").unwrap_err(),
+            "no judge is configured"
+        );
     }
 
     #[test]
@@ -4459,7 +4518,7 @@ mod tests {
                 &config,
                 &accounts,
                 None,
-                Review(&|| live.get()),
+                Review::watch(&|| live.get()),
                 |_| true,
                 |_, _, _| {
                     attempts += 1;
@@ -4487,7 +4546,7 @@ mod tests {
     fn retired_review_leaves_queued_stream_output_unread() {
         let mut worker = standby_fixture("printf x; printf x >&2; kill -STOP $$");
         let (_sent, delivery) = mpsc::channel();
-        let mut stream = released_stream(&mut worker, Review(&|| false), delivery);
+        let mut stream = released_stream(&mut worker, Review::watch(&|| false), delivery);
         assert_eq!(
             stream.verdict().unwrap_err(),
             ReviewFailure::Unavailable("The request left review.".into())
@@ -4505,7 +4564,7 @@ mod tests {
             command,
             "fixture",
             Duration::from_secs(1),
-            Review(&|| false),
+            Review::watch(&|| false),
         );
         assert_eq!(result.unwrap_err(), "The request left review.");
     }
@@ -4523,7 +4582,7 @@ mod tests {
                 &config,
                 &[account("claude:other", ProviderKind::Claude)],
                 None,
-                Review(&|| active.get()),
+                Review::watch(&|| active.get()),
                 |_| true,
                 |_, _, _| panic!("retired local review retried"),
                 || {
@@ -4557,7 +4616,7 @@ mod tests {
             Command::new("cat"),
             "fixture",
             Duration::from_secs(1),
-            Review(&|| live.replace(false)),
+            Review::watch(&|| live.replace(false)),
         );
         assert_eq!(result.unwrap_err(), "The request left review.");
     }
@@ -4784,6 +4843,53 @@ mod tests {
 
     // spec[verify approval-request.judge.unavailable]
     #[test]
+    fn reviewers_share_only_the_time_left_after_lookup() {
+        let fixture = account("claude:review", ProviderKind::Claude);
+        let secs = Duration::from_secs;
+        for (timeout, window, lookup, share) in [
+            (80, 55, 1, 18),
+            (30, 60, 24, 12),
+            (30, 60, 3, 15),
+            (5, 30, 0, 5),
+        ] {
+            let config = JudgeConfig {
+                timeout: secs(timeout),
+                ..JudgeConfig::default()
+            };
+            let start = Instant::now();
+            let deadline = start + secs(window);
+            let now = std::cell::Cell::new(start + secs(lookup));
+            let current = || now.get() < deadline;
+            let mut grants = Vec::new();
+            let result = try_judges(
+                &config,
+                Review {
+                    current: &current,
+                    deadline: Some(deadline),
+                },
+                vec![],
+                |_| std::iter::once((&fixture, false)),
+                |_, _, budget| {
+                    grants.push(budget);
+                    if grants.len() < 3 {
+                        now.set(now.get() + budget);
+                        return Err("timeout".into());
+                    }
+                    now.set(now.get() + secs(4));
+                    Ok(Verdict::Escalate {
+                        rationale: "ask".into(),
+                    })
+                },
+                || now.get(),
+            );
+            assert_eq!(grants, [secs(share); 3], "{timeout}/{window}/{lookup}");
+            assert!(matches!(result, Ok((Verdict::Escalate { .. }, _))));
+            assert!(now.get() < deadline);
+        }
+    }
+
+    // spec[verify approval-request.judge.unavailable]
+    #[test]
     fn silent_judges_share_a_deadline_and_pass_unused_time_to_the_next() {
         use std::cell::Cell;
         let fixture = account("claude:review", ProviderKind::Claude);
@@ -4858,7 +4964,7 @@ mod tests {
         sent.send(()).unwrap();
         let first = std::cell::Cell::new(true);
         let current = || first.replace(false);
-        let result = Review(&current).finish((), Some(receipt), Instant::now());
+        let result = Review::watch(&current).finish((), Some(receipt), Instant::now());
         assert_eq!(
             result.unwrap_err(),
             ReviewFailure::Unavailable("The request left review.".into())
@@ -5432,7 +5538,7 @@ mod tests {
             }
             true
         };
-        let mut pipe = released_stream(&mut worker, Review(&current), delivery);
+        let mut pipe = released_stream(&mut worker, Review::watch(&current), delivery);
         assert_eq!(
             pipe.verdict().unwrap_err(),
             ReviewFailure::Unavailable(INPUT_CLOSED.into())
@@ -5485,7 +5591,7 @@ mod tests {
         let result = worker.send(
             &Value::String("x".repeat(196_608)),
             Instant::now() + Duration::from_secs(5),
-            Review(&|| {
+            Review::watch(&|| {
                 checks.set(checks.get() + 1);
                 checks.get() < 32
             }),
@@ -5513,7 +5619,7 @@ mod tests {
         let result = worker.send(
             &Value::String("x".repeat(2 * 1024 * 1024)),
             Instant::now() + Duration::from_secs(5),
-            Review(&active),
+            Review::watch(&active),
         );
         assert_eq!(
             result.unwrap_err(),
@@ -5532,7 +5638,7 @@ mod tests {
         let result = worker.send(
             &Value::String("x".repeat(2 * 1024 * 1024)),
             Instant::now() + Duration::from_secs(5),
-            Review(&active),
+            Review::watch(&active),
         );
         assert_eq!(
             result.unwrap_err(),

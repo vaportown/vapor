@@ -3808,14 +3808,14 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 if let Some((approval_id, prompt)) =
                     approver.dispatch_review(step.judge, visible && active.output_current())
                     && selection.current()
-                    && let Some(pending) = approver.watch_judgment(&approval_id)
+                    && let Some((deadline, pending)) = approver.watch_judgment(&approval_id)
                 {
                     let pending = selection.while_current(pending);
                     let transport = Arc::clone(&self.transport);
                     let judges = self.config.approvals.judges.effective_for(oversight);
                     let judge = self.judge.clone();
                     let session_account = active.account.id.clone();
-                    let standby = approver.standby.ticket();
+                    let standby = approver.standby.ticket().with_deadline(deadline);
                     let done = judged_tx.clone();
                     let wake = active.wake_tx.clone();
                     let gate = self.approval_control.clone();
@@ -8611,7 +8611,7 @@ mod tests {
         let gate = SessionApproval::new(true);
         let router = InputRouter::new(Arc::clone(&pty.writer));
         let selection = router.selection();
-        let pending = approver.watch_judgment(&id).unwrap();
+        let (_, pending) = approver.watch_judgment(&id).unwrap();
         let mut queued = None;
         let result = judge_with_accounts(
             &gate,
@@ -9699,7 +9699,7 @@ mod tests {
             pty.draw(menu.as_bytes());
             let open = terminal_step(&mut approver, &mut pty, start);
             let (id, prompt) = open.judge.expect("readable permission request");
-            let live = approver.watch_judgment(&id).unwrap();
+            let (_, live) = approver.watch_judgment(&id).unwrap();
             for (i, split) in [7, 9, 16, 23].into_iter().enumerate() {
                 let ms = 10 * (i as u64 + 1);
                 let (left, right) = menu.as_bytes().split_at(split);
