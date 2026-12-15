@@ -9,7 +9,7 @@
 use super::DaemonEndpoint;
 use crate::swap::SessionTokenSource;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use ring::aead::{Aad, CHACHA20_POLY1305, LessSafeKey, NONCE_LEN, Nonce, UnboundKey};
+use ring::aead::{AES_256_GCM, Aad, LessSafeKey, NONCE_LEN, Nonce, UnboundKey};
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 use std::time::Duration;
@@ -22,7 +22,7 @@ pub(crate) const MISSING: &str = "This session started without access to the hos
 const MISMATCH: &str = "Vapor could not verify this session’s connection to the host. Run the command from the original session on its host.";
 const MAX_PACKET: u64 = 256;
 
-// An ephemeral ChaCha20-Poly1305 key. No access to the connection store,
+// An ephemeral AES-256-GCM key. No access to the connection store,
 // no formatting or serialization, and no growth of a buffer holding the key.
 const KEY_LEN: usize = 32;
 struct LaunchKey(Zeroizing<[u8; KEY_LEN]>);
@@ -57,6 +57,7 @@ impl LaunchKey {
 /// The associated data must match the original session and local endpoint.
 struct Link {
     key: LessSafeKey,
+    sequence: u64,
     context: Vec<u8>,
     address: String,
 }
@@ -95,9 +96,10 @@ impl Link {
             .chain_update(&context)
             .finalize();
         let address = vapor_os::local_reply::socket_name(wrapper, &format!("{hash:x}")[..24]);
-        let key = LessSafeKey::new(UnboundKey::new(&CHACHA20_POLY1305, secret.0.as_slice()).ok()?);
+        let key = LessSafeKey::new(UnboundKey::new(&AES_256_GCM, secret.0.as_slice()).ok()?);
         Some(Self {
             key,
+            sequence: 0,
             context,
             address,
         })
@@ -118,13 +120,16 @@ impl Link {
         Self::for_wrapper(&secret, session, ep, wrapper).filter(|link| link.address == address)
     }
 
-    fn seal(&self, token: String) -> Option<Vec<u8>> {
+    fn seal(&mut self, token: String) -> Option<Vec<u8>> {
         let mut bytes = Zeroizing::new(token.into_bytes());
         if !is_session_token(&bytes) {
             return None;
         }
+        // Each PTY creates a fresh key and owns the only sender. Consume
+        // a nonce before sealing, even if the subsequent write fails.
+        self.sequence = self.sequence.checked_add(1)?;
         let mut nonce = [0; NONCE_LEN];
-        fill_random(&mut nonce).ok()?;
+        nonce[4..].copy_from_slice(&self.sequence.to_be_bytes());
         let tag = self
             .key
             .seal_in_place_separate_tag(
@@ -180,9 +185,9 @@ impl Prepared {
         Some((Self { socket, link }, marker))
     }
 
-    pub(crate) fn serve(self, pid: u32, token: SessionTokenSource) -> Option<Active> {
+    pub(crate) fn serve(mut self, pid: u32, token: SessionTokenSource) -> Option<Active> {
         let birth = vapor_os::peer::process_birth(pid)?;
-        Some(Active(tokio::spawn(async move {
+        Some(Active(super::spawn_session_task(async move {
             while self
                 .socket
                 .reply(pid, &birth, || self.link.seal(token()?))
@@ -265,7 +270,7 @@ mod tests {
     fn session_host_and_launch_must_all_match() {
         let secret = LaunchKey::random().unwrap();
         let ep = local();
-        let link = Link::new(&secret, "session", &ep).unwrap();
+        let mut link = Link::new(&secret, "session", &ep).unwrap();
         let value = secret.marker(&link.address).unwrap();
         let client = Link::from_env_value(&value, "session", &ep).unwrap();
         if let Ok(relative) = DaemonEndpoint::parse("unix://relative.sock") {
@@ -273,6 +278,11 @@ mod tests {
         }
         let token = fixture("a");
         let packet = link.seal(token.clone()).unwrap();
+        let second = link.seal(token.clone()).unwrap();
+        assert_ne!(&packet[..NONCE_LEN], &second[..NONCE_LEN]);
+        assert!(*client.open(second).unwrap() == token);
+        link.sequence = u64::MAX;
+        assert!(link.seal(token.clone()).is_none());
         assert!(packet.len() as u64 <= MAX_PACKET);
         assert!(!packet.windows(token.len()).any(|w| w == token.as_bytes()));
         assert!(*client.open(packet.clone()).unwrap() == token);
@@ -301,7 +311,7 @@ mod tests {
     fn interrupted_changed_and_wrong_role_replies_fail_closed() {
         let secret = LaunchKey::random().unwrap();
         let ep = local();
-        let link = Link::new(&secret, "session", &ep).unwrap();
+        let mut link = Link::new(&secret, "session", &ep).unwrap();
         // 31, 32, and 33 bytes have the same padded base64 length.
         for len in [KEY_LEN - 1, KEY_LEN, KEY_LEN + 1] {
             let encoded = STANDARD.encode(vec![0; len]);

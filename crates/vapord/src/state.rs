@@ -7,6 +7,7 @@ pub(crate) mod archive;
 #[cfg(test)]
 mod codex_reset_tests;
 mod health;
+mod rex_recovery;
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -5836,27 +5837,7 @@ impl DaemonState {
         if dead.is_empty() {
             return Ok(0);
         }
-        let blocks: Vec<String> = if check_panes {
-            dead.iter()
-                .filter_map(|t| t.rex_block.clone())
-                .filter(|b| !b.trim().is_empty())
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let closed_panes: std::collections::HashSet<String> = if blocks.is_empty() {
-            Default::default()
-        } else {
-            let rex = Arc::clone(&self.inner.rex_client);
-            crate::blocking::run(move || {
-                blocks
-                    .into_iter()
-                    .filter(|b| matches!(rex.block_exists(b), Ok(Some(false))))
-                    .collect()
-            })
-            .await
-            .unwrap_or_default()
-        };
+        let (dead, closed_panes, saved) = self.inspect_lost_sessions(dead, check_panes).await?;
         // When the machine last started: pid 1 has run since then.
         let booted_at = if closed_panes.is_empty() {
             None
@@ -5890,9 +5871,15 @@ impl DaemonState {
                         .rex_block
                         .as_ref()
                         .is_some_and(|b| closed_panes.contains(b))
-                        && !lost_in_restart(current.updated_at_secs, booted_at);
+                        && (saved.contains_key(&current.id)
+                            || !lost_in_restart(current.updated_at_secs, booted_at));
+                    let pending = saved
+                        .get(&t.id)
+                        .filter(|item| rex_recovery::eligible(&current, item));
                     let task = if pane_closed {
                         store.close(&t.id, CLOSED_IN_REX, now)?
+                    } else if let Some(item) = pending {
+                        store.lost_with_recovery(&item.session, now, Some(&item.conversation))?
                     } else {
                         store.session_lost(current.session_id.as_ref()?, now)?
                     };
@@ -5936,6 +5923,7 @@ impl DaemonState {
             }
         }
         self.persist_tasks().await?;
+        self.discard_closed_recoveries(saved, closed_panes).await;
         Ok(count)
     }
 
@@ -5947,6 +5935,7 @@ impl DaemonState {
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             // Skip immediate first tick at t=0.
             ticker.tick().await;
+            let mut recovering: Option<tokio::task::JoinHandle<()>> = None;
             loop {
                 ticker.tick().await;
                 if let Err(err) = state.reap_expired().await {
@@ -5954,6 +5943,10 @@ impl DaemonState {
                 }
                 if let Err(err) = state.reap_dead_tasks().await {
                     eprintln!("vapord: failed to settle tasks of dead sessions: {err}");
+                }
+                // Slow or unavailable Rex must never hold up lease expiry.
+                if recovering.as_ref().is_none_or(|job| job.is_finished()) {
+                    recovering = state.recover_lost_tabs();
                 }
             }
         })

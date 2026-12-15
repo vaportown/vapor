@@ -413,9 +413,9 @@ const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "rex",
-        description: "Check Rex terminal multiplexer status",
-        subcommands: &["status"],
-        flags: &["-h", "--help"],
+        description: "Check Rex status and configure session recovery",
+        subcommands: &["status", "recovery"],
+        flags: &["--continue", "-h", "--help"],
     },
     CommandSpec {
         name: "search",

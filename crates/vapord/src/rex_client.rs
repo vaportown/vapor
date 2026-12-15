@@ -14,6 +14,7 @@ use vapor_core::{
     RexBlockSlot, RexSessionInfo, RexWindowInfo, RoutePlacement, RoutePlan, SplitDirection,
 };
 use vapor_proto::{FocusTaskResponse, ProviderKind};
+use vapor_providers::rex_recovery::{Replacement, View};
 
 /// Default macOS Rex.app helper binary path.
 pub const MACOS_REX_APP_BINARY: &str =
@@ -72,6 +73,20 @@ pub trait RexClient: Send + Sync {
     /// In-process clients can launch without an external binary.
     fn check_launch_available(&self) -> Result<(), String> {
         Ok(())
+    }
+
+    /// The server generation and exact pane must come from one connection.
+    fn recovery_view(&self, _block: &str) -> Option<View> {
+        None
+    }
+
+    fn open_recovery_tab(
+        &self,
+        _plan: &RoutePlan,
+        _reference: &str,
+        _source: &Replacement,
+    ) -> Result<RexSpawnResult, String> {
+        Err("Rex cannot open a recovery tab.".into())
     }
 
     /// Returns a client bound to a wrapper that understands a stored model selection.
@@ -317,6 +332,18 @@ local status = rex.call("server.status")
 if not status or status.instance_id ~= args.instance or (status.api_revision or 0) < 26 then
   return { error = "the Rex server changed" }
 end
+if args.source then
+  local reply = rex.call("target.resolve", { kinds = { "block" }, queries = { args.source } })
+  local result = reply and reply.results and reply.results[1]
+  local target = result and result.target
+  if args.request.session_id then
+    if not target or target.block_id ~= args.source or target.session_id ~= args.request.session_id then
+      return { error = "the original Rex pane moved or closed" }
+    end
+  elseif not result or result.status ~= "not_found" then
+    return { error = "the original Rex layout may be available" }
+  end
+end
 if args.request.session_id then
   local attached, attach_error = rex.call("session.attach", { session_id = args.request.session_id })
   if not attached then return { error = attach_error } end
@@ -354,9 +381,10 @@ fn parse_focus_script_answer(raw: &str) -> Option<FocusScriptAnswer> {
 }
 
 #[derive(Clone, Copy)]
-enum Launch {
+enum Launch<'a> {
     NativeResume,
     Direct(ProviderKind),
+    Recovery(&'a Replacement),
 }
 
 impl CliRexClient {
@@ -412,7 +440,7 @@ impl CliRexClient {
         &self,
         plan: &RoutePlan,
         task_id: &str,
-        launch: Launch,
+        launch: Launch<'_>,
     ) -> Result<RexSpawnResult, String> {
         use serde_json::json;
 
@@ -430,22 +458,45 @@ impl CliRexClient {
         };
         // An earlier Rex understands structured launches but ignores an idempotency key.
         // It gets one request, with the same recovery label and fenced wrapper as a new Rex.
-        let instance = self
-            .query_rex(&["api", "call", "server.status"])
-            .ok()
-            .and_then(|reply| serde_json::from_str::<Value>(&reply).ok())
-            .filter(|status| {
-                status["api_revision"]
-                    .as_u64()
-                    .is_some_and(|revision| revision >= 26)
-            })
-            .and_then(|status| {
-                status["instance_id"]
-                    .as_str()
-                    .filter(|id| !id.trim().is_empty())
-                    .map(str::to_owned)
-            });
+        let instance = if let Launch::Recovery(source) = launch {
+            // Inspection already identified this instance. The guarded call
+            // verifies it on the connection that creates the tab.
+            Some(source.server.instance_id.clone())
+        } else {
+            self.query_rex(&["api", "call", "server.status"])
+                .ok()
+                .and_then(|reply| serde_json::from_str::<Value>(&reply).ok())
+                .filter(|status| {
+                    status["api_revision"]
+                        .as_u64()
+                        .is_some_and(|revision| revision >= 26)
+                })
+                .and_then(|status| {
+                    status["instance_id"]
+                        .as_str()
+                        .filter(|id| !id.trim().is_empty())
+                        .map(str::to_owned)
+                })
+        };
         let (command, label) = match launch {
+            Launch::Recovery(_) => {
+                if matches!(plan.placement, RoutePlacement::SplitBlock { .. })
+                    || !vapor_providers::trail::uuid(task_id)
+                {
+                    return Err("Rex could not confirm the recovery tab.".into());
+                }
+                let mut command = vec!["--".to_owned(), "/usr/bin/env".to_owned()];
+                if let Some(url) = self.daemon_url.as_deref().filter(|s| !s.is_empty()) {
+                    command.push(format!("VAPOR_DAEMON_URL={url}"));
+                }
+                command.extend([
+                    resolve_vapor_binary(),
+                    "rex".into(),
+                    "restore".into(),
+                    task_id.into(),
+                ]);
+                (command, plan.pane_label.clone())
+            }
             Launch::Direct(provider) => {
                 // A cold or legacy server gets one ordinary CLI launch. It cannot
                 // safely replay a mutation after a disconnect.
@@ -528,7 +579,10 @@ impl CliRexClient {
         // Each call checks the generation on the very connection that creates
         // the pane. A restarted server has forgotten the original key.
         let guarded = |instance: &str| {
-            let args = json!({"instance": instance, "method": method, "request": request});
+            let mut args = json!({"instance": instance, "method": method, "request": request});
+            if let Launch::Recovery(source) = launch {
+                args["source"] = json!(source.block);
+            }
             let answer = self.query_rex(&[
                 "do",
                 "-e",
@@ -545,7 +599,7 @@ impl CliRexClient {
             parse_receipt(&answer["result"].to_string())
         };
         let first = match (launch, instance.as_deref()) {
-            (Launch::Direct(_), Some(id)) => guarded(id),
+            (Launch::Direct(_) | Launch::Recovery(_), Some(id)) => guarded(id),
             _ => self
                 .query_rex(&["api", "call", method, &request.to_string()])
                 .and_then(|raw| parse_receipt(&raw)),
@@ -690,6 +744,19 @@ impl CliRexClient {
 }
 
 impl RexClient for CliRexClient {
+    fn recovery_view(&self, block: &str) -> Option<View> {
+        View::inspect(&self.resolve_binary().ok()?, block, None)
+    }
+
+    fn open_recovery_tab(
+        &self,
+        plan: &RoutePlan,
+        reference: &str,
+        source: &Replacement,
+    ) -> Result<RexSpawnResult, String> {
+        self.launch_pane(plan, reference, Launch::Recovery(source))
+    }
+
     fn check_launch_available(&self) -> Result<(), String> {
         let binary = self.resolve_binary()?;
         if !is_executable_file(&binary) {

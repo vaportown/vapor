@@ -104,10 +104,13 @@ struct Presence {
     input: Option<input::Offer>,
 }
 
-pub(crate) fn routes() -> Router<DaemonState> {
-    Router::new()
+pub(crate) fn routes(allow_enrollment: bool) -> Router<DaemonState> {
+    let mut router = Router::new();
+    if allow_enrollment {
+        router = router.route("/events/reports/enroll", post(enrollment::enroll));
+    }
+    router
         .merge(input::routes())
-        .route("/events/reports/enroll", post(enrollment::enroll))
         .route("/session-approval/read", post(read))
         .route("/session-approval/set", post(set))
         .route("/session-approval/sync", post(sync))

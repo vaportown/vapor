@@ -196,7 +196,35 @@ struct Enrollment {
     endpoint: DaemonEndpoint,
     session: String,
     report_id: String,
+    offered: u64,
+    candidate: u64,
     last_attempt: Option<tokio::time::Instant>,
+}
+
+impl Enrollment {
+    // A start can miss the host. Any later person-authenticated report can
+    // then get the first pair and lose its reply. Give those reports consecutive
+    // suffixes so we retain all possible IDs without keeping a list or events.
+    fn id(&self, n: u64) -> String {
+        if n == 0 {
+            self.report_id.clone()
+        } else {
+            format!("{}.{n:x}", self.report_id)
+        }
+    }
+
+    fn reserve(&mut self) -> String {
+        self.offered += 1;
+        self.id(self.offered)
+    }
+
+    fn conflict(&mut self) {
+        self.candidate = if self.candidate < self.offered {
+            self.candidate + 1
+        } else {
+            0
+        };
+    }
 }
 
 impl State {
@@ -387,7 +415,24 @@ impl Reports {
         self.state.lock().await.wrapper_for(session)
     }
 
-    fn install_roles(&self, state: &mut State, session: &str, report_id: &str, issued: &Value) {
+    pub(super) fn can_enroll(&self, ep: &DaemonEndpoint) -> bool {
+        !self.in_session
+            && self.auth.is_none()
+            && (DaemonEndpoint::parse(super::DEFAULT_DAEMON_URL).as_ref() == Ok(ep)
+                || ep
+                    .surface_target()
+                    .is_ok_and(|(target, _)| target.starts_with("unix:///")))
+    }
+
+    fn next_report_id(&self) -> String {
+        format!(
+            "{}-{}",
+            self.prefix,
+            self.next.fetch_add(1, Ordering::Relaxed)
+        )
+    }
+
+    fn install_roles(&self, state: &mut State, session: &str, issued: &Value) {
         let Some(wrapper) = issued["wrapper_token"].as_str() else {
             return;
         };
@@ -395,16 +440,20 @@ impl Reports {
         *self.session_token.lock().unwrap_or_else(|e| e.into_inner()) = issued["session_token"]
             .as_str()
             .map(|token| (token.to_owned(), session.to_owned()));
-        if let Some(attempt) = &mut state.enrollment
-            && attempt.session == session
-        {
-            attempt.report_id = report_id.to_owned();
-        }
         self.advance_wrapper_generation();
     }
 
-    fn forget_roles(&self, state: &mut State) {
-        state.wrapper = None;
+    fn forget_roles(&self, state: &mut State, retrying: Option<&str>) {
+        if let Some((_, session)) = state.wrapper.take()
+            && let Some(attempt) = &mut state.enrollment
+            && attempt.session == session
+        {
+            // Start a fresh sequence only for a rejected, known pair. A
+            // refusal of the person's request cannot discard uncertain IDs.
+            attempt.report_id = retrying.map_or_else(|| self.next_report_id(), str::to_owned);
+            attempt.offered = 0;
+            attempt.candidate = 0;
+        }
         *self.session_token.lock().unwrap_or_else(|e| e.into_inner()) = None;
         state.types_at = None;
         self.advance_wrapper_generation();
@@ -418,7 +467,7 @@ impl Reports {
             .as_ref()
             .is_some_and(|(value, owner)| value == token && owner == session)
         {
-            self.forget_roles(&mut state);
+            self.forget_roles(&mut state, None);
         }
     }
 
@@ -453,7 +502,7 @@ impl Reports {
         };
         let req = ReportEnrollment {
             session_id: session.to_owned(),
-            report_id: attempt.report_id.clone(),
+            report_id: attempt.id(attempt.candidate),
             host_id: host.to_owned(),
             instance: instance.to_owned(),
             birth,
@@ -480,6 +529,13 @@ impl Reports {
         else {
             return false;
         };
+        // Only an explicit conflict rules out this report. A lost enrollment
+        // reply can be retried with the same ID. Retain the one-second limit.
+        if answer.status == 409
+            && let Some(attempt) = &mut state.enrollment
+        {
+            attempt.conflict();
+        }
         if answer.status != 200 || answer.body.len() > 1024 {
             return false;
         }
@@ -497,7 +553,7 @@ impl Reports {
         {
             return false;
         }
-        self.install_roles(&mut state, session, &req.report_id, &issued);
+        self.install_roles(&mut state, session, &issued);
         state.wrapper.is_some()
     }
 
@@ -560,22 +616,16 @@ impl Reports {
             return Sent::UseV1;
         };
         let mut state = self.state.lock().await;
-        let id = format!(
-            "{}-{}",
-            self.prefix,
-            self.next.fetch_add(1, Ordering::Relaxed)
-        );
+        let mut id = self.next_report_id();
         // Reserve the ID even if the metadata probe loses its reply. The
         // watcher independently requires an offer from the original host.
         if matches!(event, PoolEvent::SessionStarted { .. }) {
-            let managed = DaemonEndpoint::parse(super::DEFAULT_DAEMON_URL).as_ref() == Ok(ep);
-            let socket = ep
-                .surface_target()
-                .is_ok_and(|(target, _)| target.starts_with("unix:///"));
-            state.enrollment = (!self.in_session && (managed || socket)).then(|| Enrollment {
+            state.enrollment = self.can_enroll(ep).then(|| Enrollment {
                 endpoint: ep.clone(),
                 session: session.to_owned(),
                 report_id: id.clone(),
+                offered: 0,
+                candidate: 0,
                 last_attempt: None,
             });
         } else if matches!(event, PoolEvent::SessionEnded { .. }) {
@@ -671,7 +721,7 @@ impl Reports {
             }
             break;
         }
-        let body = json!({ "id": id, "type": event_type, "event": event }).to_string();
+        let mut body = None;
         let mut refused = false;
         let mut retries = self.retries.iter();
         loop {
@@ -682,6 +732,17 @@ impl Reports {
                     return Sent::UseV1;
                 }
             };
+            let body = body.get_or_insert_with(|| {
+                if kind == Kind::Person
+                    && let Some(attempt) = &mut state.enrollment
+                    && attempt.session == session
+                    && &attempt.endpoint == ep
+                    && attempt.report_id != id
+                {
+                    id = attempt.reserve();
+                }
+                json!({ "id": id, "type": event_type, "event": event }).to_string()
+            });
             let answer = http_request_async_with_auth(
                 ep,
                 "POST",
@@ -698,7 +759,7 @@ impl Reports {
                         .then(|| serde_json::from_slice::<Value>(&answer.body).ok())
                         .flatten();
                     if let Some(issued) = issued {
-                        self.install_roles(&mut state, session, &id, &issued);
+                        self.install_roles(&mut state, session, &issued);
                     }
                     return Sent::Done;
                 }
@@ -712,12 +773,7 @@ impl Reports {
                 // local token: present the local token, read again, once.
                 Ok(answer) if answer.status == 401 && !refused => {
                     refused = true;
-                    self.forget_roles(&mut state);
-                    if let Some(attempt) = &mut state.enrollment
-                        && attempt.session == session
-                    {
-                        attempt.report_id = id.clone();
-                    }
+                    self.forget_roles(&mut state, Some(&id));
                 }
                 // The daemon's own words are never printed: a listener on its port
                 // could send anything.
@@ -1036,6 +1092,107 @@ mod tests {
                 .iter()
                 .all(|s| s.bearer.as_deref() != Some("local-secret"))
         );
+    }
+
+    // spec[verify files.agents.scoped-access]
+    #[test]
+    fn enrollment_requires_a_local_wrapper_without_a_configured_bearer() {
+        for (url, allowed) in [
+            (super::super::DEFAULT_DAEMON_URL, true),
+            ("unix:///host.sock", true),
+            ("http://127.0.0.1:8000", false),
+            ("https://127.0.0.1:7845", false),
+            ("http://remote.invalid", false),
+        ] {
+            let ep = match DaemonEndpoint::parse(url) {
+                Err(_) if url.starts_with("unix:") => continue,
+                result => result.unwrap(),
+            };
+            let normal = Reports::new(None, false, None, vec![]);
+            let nested = Reports::new(None, true, None, vec![]);
+            let configured = Reports::new(None, false, Some("fixture".to_owned()), vec![]);
+            assert_eq!(normal.can_enroll(&ep), allowed);
+            assert!(!nested.can_enroll(&ep) && !configured.can_enroll(&ep));
+        }
+    }
+
+    // spec[verify files.agents.scoped-access]
+    #[tokio::test]
+    async fn a_later_report_can_own_the_lost_enrollment_reply() {
+        let file = token_file("lost", "");
+        let reports = Reports::new(Some(file.path()), false, None, vec![])
+            .for_test(Duration::from_secs(2), Box::new(Screen::default()));
+        let Ok(local) = DaemonEndpoint::parse("unix:///unavailable.sock") else {
+            return;
+        };
+        reports.state.lock().await.route = Route::Reports;
+        assert_eq!(reports.send(&local, &started("s1")).await, Sent::UseV1);
+        assert!(!reports.holds_wrapper_token().await);
+
+        // A never arrived. B is applied but loses its answer. C receives a
+        // normal acknowledgment without the pair, which belongs only to B.
+        let issued = Mutex::new(None::<Value>);
+        let (ep, seen) = mock(Arc::new(move |r: &Seen| {
+            let mut owner = issued.lock().unwrap();
+            if r.line.starts_with("POST /v2/events/reports ") {
+                return if owner.is_none() {
+                    *owner = Some(r.body["id"].clone());
+                    (1, json!({}))
+                } else {
+                    (200, json!({}))
+                };
+            }
+            if r.line.starts_with("POST /v2/events/reports/enroll ")
+                && owner.as_ref() == Some(&r.body["report_id"])
+            {
+                return (200, json!({
+                    "wrapper_token": format!("vapor-wrapper-{}.{}", "1".repeat(16), "a".repeat(64)),
+                    "session_token": format!("vapor-session-{}.{}", "2".repeat(16), "b".repeat(64)),
+                }));
+            }
+            (409, json!({}))
+        })).await;
+        // Redirect only this fixture's reserved enrollment to the mock.
+        reports
+            .state
+            .lock()
+            .await
+            .enrollment
+            .as_mut()
+            .unwrap()
+            .endpoint = ep.clone();
+        std::fs::write(file.path(), "fixture").unwrap();
+        let activity = PoolEvent::SessionStatus {
+            session_id: SessionId("s1".into()),
+            activity: vapor_proto::SessionActivity::Working,
+            attention: None,
+            detail: None,
+        };
+        for _ in 0..2 {
+            assert_eq!(reports.send(&ep, &activity).await, Sent::Done);
+        }
+        for _ in 0..3 {
+            reports
+                .state
+                .lock()
+                .await
+                .enrollment
+                .as_mut()
+                .unwrap()
+                .last_attempt = None;
+            if reports.recover_roles(&ep, "s1", "host", "instance").await {
+                break;
+            }
+        }
+        assert!(reports.session_token_for("s1").is_some());
+        assert!(reports.holds_wrapper_token().await);
+        let log = seen.lock().unwrap();
+        assert_eq!(
+            log.iter().filter(|r| r.body.get("event").is_some()).count(),
+            2
+        );
+        assert_ne!(log[0].body["id"], log[1].body["id"]);
+        assert_eq!(log.last().unwrap().body["report_id"], log[0].body["id"]);
     }
 
     // An older daemon gets v1, silently. A daemon that restarted refuses the wrapper

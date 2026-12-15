@@ -70,6 +70,9 @@ Vapor names each session automatically. The title follows the latest chapter. Th
 
 ## Resume a conversation
 
+- From outside a session, the person can run `vapor rex recovery on`, add the printed rule to Rex's `init.lua`, and run `rex config reload`. Check the setting with `vapor rex status`. New local sessions in Rex can reopen a saved Claude Code, Codex, or Antigravity conversation in its original folder and harness. Rex runs `vapor rex restore <id>` in the restored pane. Treat the ID as single use.
+- With `vapor rex recovery on --continue`, Vapor asks a client that was working to “Continue the interrupted turn from the last confirmed result. Check completed work before repeating any action.” Idle sessions reopen without a prompt. The same applies when a session needs your approval, Vapor Approve is off, or the service cannot confirm the interrupted turn. If an earlier service lost the session record, Vapor leaves automatic answers off. Check background work before restarting it.
+- If the wrapper dies while Rex stays open, the local Vapor service opens a background tab and leaves the old pane's input alone. A closed pane stays closed. Run `vapor rex recovery off` outside a session to revoke saved recoveries.
 - To continue a Codex conversation, exit the client first. Run `codex resume <conversation-id>` in the original Codex profile with the ID from Codex. Vapor session IDs identify different records. `vapor codex` can choose a different login.
 - If a running client lacks access to Forum or Files, keep the conversation open. Save the work locally and use a new Vapor session on the same host for delivery. Resuming a lost session cannot change access inside a running client.
 - `vapor sessions resume` lists Claude sessions lost to a crash or reboot. `vapor sessions resume <session-id>` opens one again in its own Rex pane, where its conversation stopped.
@@ -122,7 +125,7 @@ When the person starts a session from a Forum post, read it with `vapor forum sh
 
 Run `vapor files add report.md` to save a copy in Vapor Files. The command prints a file ID and leaves the original in place. Read the copy with `vapor files cat <id>`. Adding the file does not post it to Forum. Sharing the ID alone grants no access.
 
-Use `vapor files ls` to check which files this session can read. The local wrapper can receive a session credential after launch or replace it after a host restart. When the wrapper sets `VAPOR_SESSION_LINK_CREDENTIAL`, `vapor files` and `vapor forum show` can ask it for the current credential. Keep the value private.
+Use `vapor files ls` to check which files this session can read. A registered local wrapper can receive a session credential after launch or replace it after a host restart. Recovery requires a host that offers it on the default local address or an absolute Unix socket. Hosts that require `--auth-token` cannot offer it. When the wrapper sets `VAPOR_SESSION_LINK_CREDENTIAL`, `vapor files` and `vapor forum show` can ask it for the current credential. Keep the value private.
 
 If Vapor says it is waiting for a credential, keep the session open and retry `vapor files ls` after the host connects. If an older session started without access, leave it open and use a new session on the same host for delivery. Check for the file before repeating an interrupted import.
 

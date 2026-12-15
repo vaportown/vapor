@@ -90,6 +90,15 @@ mod report;
 pub(crate) mod session_access;
 mod session_approval;
 
+// Share one Tokio task implementation across the local session watchers.
+// Each task is allocated once when the wrapper or its client starts.
+fn spawn_session_task(
+    task: impl std::future::Future<Output = ()> + Send + 'static,
+) -> tokio::task::JoinHandle<()> {
+    let task: futures_util::future::BoxFuture<'static, ()> = Box::pin(task);
+    tokio::spawn(task)
+}
+
 pub(crate) use report::{
     SESSION_CREDENTIAL_ENV, SESSION_CREDENTIAL_ENVS, SESSION_TOKEN_ENV, has_session_credential_env,
     local_token_path, read_token, session_token_from_env, session_token_from_env_strict,
@@ -799,6 +808,10 @@ impl VaporClient {
     /// Returns the configured daemon endpoint, if any.
     pub fn endpoint(&self) -> Option<&DaemonEndpoint> {
         self.endpoint.as_ref()
+    }
+
+    pub(crate) fn session_access_endpoint(&self) -> Option<&DaemonEndpoint> {
+        self.endpoint().filter(|ep| self.reports.can_enroll(ep))
     }
 
     pub async fn surface_feed(&self) -> Option<crate::surface_session::SurfaceFeed> {
@@ -2303,6 +2316,52 @@ impl VaporClient {
             return Err(format!("vapord {path} returned HTTP {}", resp.status));
         }
         Ok(())
+    }
+
+    pub(crate) async fn claim_rex_restore(
+        &self,
+        claim: &vapor_providers::rex_recovery::Claim,
+        host: &vapor_proto::HostId,
+    ) -> Result<Option<bool>, String> {
+        let ep = self
+            .endpoint
+            .as_ref()
+            .filter(|ep| ep.is_local())
+            .ok_or("Rex recovery needs a local host.")?;
+        // spec[impl naming.compat.features]
+        // A missing feature on a known local host admits an in-pane restore.
+        // A failed request or denied claim never permits a second path.
+        let reply = self.req_async(ep, "GET", "/v2/meta", None).await?;
+        let meta = (reply.status == 200 && reply.body.len() <= 256 * 1024)
+            .then(|| serde_json::from_slice::<vapor_events::Meta>(&reply.body).ok())
+            .flatten()
+            .filter(|m| {
+                m.host == host.0
+                    && m.features
+                        .iter()
+                        .any(|f| f.name == vapor_proto::session_approval::FEATURE)
+            })
+            .ok_or("Vapor could not confirm the original local host.")?;
+        if !meta
+            .features
+            .iter()
+            .any(|f| f.name == vapor_providers::rex_recovery::FEATURE)
+        {
+            return Ok(None);
+        }
+        let body = serde_json::to_vec(claim).map_err(|err| err.to_string())?;
+        let response = self
+            .req_async(ep, "POST", "/v1/sessions/recover-rex", Some(&body))
+            .await?;
+        match response.status {
+            200 => serde_json::from_slice::<bool>(&response.body)
+                .map(Some)
+                .map_err(|_| "The host could not confirm recovery.".into()),
+            _ => Err(format!(
+                "The host declined this recovery (HTTP {}).",
+                response.status
+            )),
+        }
     }
 
     /// Attaches a live PTY process/session/account to a tracked task (`POST /v1/tasks/{id}/attach`).

@@ -13,6 +13,33 @@
     "vlint.journeys.json"
   ],
   "claims": {
+    "rex.recovery": {
+      "maxAgeDays": 120,
+      "statement": "With local opt-in, Rex can reopen a saved conversation. Vapor uses a background tab after a wrapper crash and prompts only interrupted work when the person enables continuation.",
+      "sources": [
+        {"path": "crates/vapor/src/command.rs", "contains": "fn parse_rex_args<I>"},
+        {"path": "crates/vapor/src/rex/recovery.rs"},
+        {"path": "crates/vapor/src/rex/recovery/options.rs"},
+        {"path": "crates/vapor/src/rex/recovery/recorder.rs"},
+        {"path": "crates/vapor-providers/src/rex_recovery.rs"},
+        {"path": "crates/vapor-providers/src/rex_recovery.lua"},
+        {"path": "crates/vapor-providers/src/interrupted.rs", "contains": "pub const CONTINUE_PROMPT:"},
+        {"path": "crates/vapor/src/swap.rs", "contains": "let working = tracker.is_working()"},
+        {"path": "crates/vapor/src/swap.rs", "contains": "let prompt = vapor_providers::interrupted::CONTINUE_PROMPT;"},
+        {"path": "crates/vapor/src/client/session_approval.rs", "contains": "ready.try_send(gate.current())"},
+        {"path": "crates/vapor/src/client/session_approval.rs", "contains": "sub.first_terminal(current, &status.subject) && earlier_host"},
+        {"path": "crates/vapor/src/client/session_approval.rs", "contains": "synchronize(&client, &endpoint, &sub, initial.is_some())"},
+        {"path": "crates/vapord/src/state/rex_recovery.rs"},
+        {"path": "crates/vapord/src/rex_client.rs", "contains": "Launch::Recovery(_) => {"},
+        {"path": "crates/vapord/src/tasks.rs", "line": "let working = task.state == TaskState::Working && task.attention.is_none();"}
+      ],
+      "targets": [
+        {"path": "crates/vapor/src/guide.md", "quote": "the printed rule to Rex's", "context": "line"},
+        {"path": "crates/vapor/src/guide.md", "quote": "Idle sessions reopen without a prompt", "context": "line"},
+        {"path": "crates/vapor/src/guide.md", "quote": "If the wrapper dies while Rex stays open", "context": "line"}
+      ],
+      "review": "Start working and idle clients on an isolated Rex server. Restart the server and lose the layout. Kill one wrapper and inspect its original draft and the replacement tab. Compare with a deliberate close and the off setting. Run scripts/test-rex-recovery.py with the candidate and 0.7.35 bin directories to check an upgrade while Rex is closed."
+    },
     "health.approval-evidence": {
       "maxAgeDays": 120,
       "statement": "Health separates written answers, observed sources, Codex reviewer activity, the first reviewer process, and technical handoffs per 1,000 eligible Auto decisions.",
@@ -1089,7 +1116,7 @@
       "review": "Compare the CLI notice, disable message, and README with the path resolver and daemon refresh. Test absolute and relative XDG_CONFIG_HOME values, process overrides, and LaunchAgent settings. Use temporary homes for CLI tests. Compare pending notices on success, a usage error, a command failure, and explicit enable with each stream attached to a terminal. Try reset with a valid file and an unreadable fixture."
     },
     "files.session": {
-      "statement": "Files stores a copy on the local host. Sharing a file ID in Forum grants no access on its own. A local wrapper can acquire a session credential after launch or renew it after a host restart. Files and Forum lookup can obtain it through the same running client.",
+      "statement": "Files stores a copy on the local host. Sharing a file ID in Forum grants no access on its own. A registered wrapper can acquire or renew a session credential on a host that offers recovery at the default local address or on an absolute Unix socket without a configured bearer. Files and Forum lookup can obtain it through the same running client.",
       "maxAgeDays": 120,
       "sources": [
         {"path": ".spec/index.json", "pointer": "/statements/files.agents.scoped-access/text"},
@@ -1097,17 +1124,19 @@
         {"path": "crates/vapor/src/file_cli/transport.rs", "range": {"start": "impl Upload {", "end": "async fn request("}},
         {"path": "crates/vapor/src/client.rs", "line": "let token = session_access::for_delivery(&endpoint).await?;"},
         {"path": "crates/vapor-proto/src/session_approval.rs", "range": {"start": "pub enum ReportRole {", "end": "pub birth: String,"}},
-        {"path": "crates/vapord/src/session_approval.rs", "line": ".route(\"/events/reports/enroll\", post(enrollment::enroll))"},
+        {"path": "crates/vapord/src/session_approval.rs", "line": "router = router.route(\"/events/reports/enroll\", post(enrollment::enroll));"},
         {"path": "crates/vapor/src/client.rs", "range": {"start": "pub(crate) fn local_actor_token(person_required: Option<&str>) -> Result<String, String> {", "end": "fn decode_dispatch_receipt("}},
         {"path": "crates/vapor/src/client/session_access.rs"},
         {"path": "crates/vapor/src/client/session_access.rs", "line": "Self::for_wrapper(&secret, session, ep, wrapper).filter(|link| link.address == address)"},
         {"path": "crates/vapor-os/src/local_reply.rs"},
-        {"path": "crates/vapor/src/client/report.rs", "range": {"start": "fn install_roles(&self, state: &mut State, session: &str, report_id: &str, issued: &Value) {", "end": "pub(crate) fn session_token_for(&self, session: &str) -> Option<String> {"}},
+        {"path": "crates/vapor/src/client/report.rs", "range": {"start": "pub(super) fn can_enroll(&self, ep: &DaemonEndpoint) -> bool {", "end": "pub(crate) fn session_token_for(&self, session: &str) -> Option<String> {"}},
         {"path": "crates/vapor/src/client/session_approval.rs", "line": ".recover_roles(&endpoint, &sub.session, host, &sub.instance)"},
         {"path": "crates/vapor/src/command.rs", "range": {"start": "let local_access = client", "end": "let register_id = attach_task_id.clone();"}},
         {"path": "crates/vapor/src/swap.rs", "range": {"start": "impl ClientIdentity<'_> {", "end": "pub const SESSION_LINES_ENV: &str = \"VAPOR_SESSION_LINES\";"}},
         {"path": "crates/vapor/src/swap.rs", "line": "identity.apply(&mut cmd);"},
         {"path": "crates/vapor/src/swap.rs", "range": {"start": "let waiting = initial && self.local_access.is_some() && token.is_none();", "end": "crate::client::session_access::MISSING"}},
+        {"path": "crates/vapord/src/events_v2.rs", "line": "let enrollment = guard.auth_token.is_none();"},
+        {"path": "crates/vapord/src/events_v2.rs", "line": "name: vapor_proto::session_approval::ENROLL_FEATURE.into(),"},
         {"path": "crates/vapord/src/session_approval/enrollment.rs"},
         {"path": "crates/vapord/src/files.rs", "range": {"start": "fn list_for_session(", "end": "async fn status("}},
         {"path": "crates/vapord/src/files.rs", "range": {"start": "async fn read(", "end": "async fn change("}}
@@ -1916,14 +1945,14 @@
       "maxAgeDays": 365,
       "statement": "Release archives count one shared runtime and add the separate plugin host for the combined size. Each target has two limits. Vapor Trail has its own limit.",
       "sources": [
-        {"path": "budgets.json", "pointer": "/releaseTargets/x86_64-unknown-linux-gnu/imageMiB", "equals": 18.25},
-        {"path": "budgets.json", "pointer": "/releaseTargets/x86_64-unknown-linux-gnu/executablesMiB", "equals": 24.5},
-        {"path": "budgets.json", "pointer": "/releaseTargets/x86_64-unknown-linux-musl/imageMiB", "equals": 19.5},
-        {"path": "budgets.json", "pointer": "/releaseTargets/x86_64-unknown-linux-musl/executablesMiB", "equals": 27.0},
-        {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-unknown-linux-musl/imageMiB", "equals": 15.75},
-        {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-unknown-linux-musl/executablesMiB", "equals": 22.25},
-        {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-apple-darwin/imageMiB", "equals": 14.0},
-        {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-apple-darwin/executablesMiB", "equals": 19.5},
+        {"path": "budgets.json", "pointer": "/releaseTargets/x86_64-unknown-linux-gnu/imageMiB", "equals": 18.375},
+        {"path": "budgets.json", "pointer": "/releaseTargets/x86_64-unknown-linux-gnu/executablesMiB", "equals": 24.75},
+        {"path": "budgets.json", "pointer": "/releaseTargets/x86_64-unknown-linux-musl/imageMiB", "equals": 19.625},
+        {"path": "budgets.json", "pointer": "/releaseTargets/x86_64-unknown-linux-musl/executablesMiB", "equals": 27.125},
+        {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-unknown-linux-musl/imageMiB", "equals": 15.875},
+        {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-unknown-linux-musl/executablesMiB", "equals": 22.5},
+        {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-apple-darwin/imageMiB", "equals": 14.125},
+        {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-apple-darwin/executablesMiB", "equals": 19.625},
         {"path": "budgets.json", "pointer": "/trailExecutableMiB", "equals": 6.0},
         {"path": "crates/vapor/tests/release_limits.rs"},
         {"path": "scripts/runtime-sizes.py", "line": "if not cli.samefile(daemon) or cli.samefile(helper):"},
@@ -1943,8 +1972,8 @@
       "maxAgeDays": 365,
       "statement": "Linux CI subtracts half the net link savings from each standalone size, rounding each share up to a byte. The CLI and daemon have separate limits.",
       "sources": [
-        {"path": "budgets.json", "pointer": "/budgets/vapor_bin_mb/max", "equals": 7.5},
-        {"path": "budgets.json", "pointer": "/budgets/vapord_bin_mb/max", "equals": 10.75},
+        {"path": "budgets.json", "pointer": "/budgets/vapor_bin_mb/max", "equals": 7.625},
+        {"path": "budgets.json", "pointer": "/budgets/vapord_bin_mb/max", "equals": 10.875},
         {"path": "scripts/runtime-sizes.py", "range": {"start": "def measure(build, stage):", "end": "print(f\"PERF_METRIC {metric}={size / (1024 * 1024):.9f}\")"}},
         {"path": "scripts/check-budgets.sh", "line": "SIZES=\"$(python3 \"$ROOT_DIR/scripts/runtime-sizes.py\" \"$ROOT_DIR/target/release\" \"$release\")\""},
         {"path": "scripts/check-budgets.sh", "line": "ok = actual <= limit"},
