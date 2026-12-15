@@ -55,6 +55,189 @@ while True:
 """
 
 
+# The terminal and its single-use reviewer share this fixture. The command is
+# display text. Only the wrapper can send keys, and only the child records them.
+CODEX = r"""
+import json, os, select, sys, time, tty
+from pathlib import Path
+
+root = Path(__file__).resolve().parents[1] / "delivery"
+def record(event):
+    with (root / "events").open("a") as log:
+        log.write(f"{time.monotonic_ns()} {event}\n")
+
+if not os.isatty(0):
+    assert sys.argv[1] == "exec" and "--ephemeral" in sys.argv
+    prompt = sys.stdin.buffer.read()
+    marker = (root / "marker").read_bytes()
+    assert marker in prompt
+    verdict = json.dumps({"decision": "approve", "rationale": "Synthetic build."})
+    answer = json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": verdict}})
+    if marker == b"check-22":
+        # Keep this answer back until the replacement gets its own review.
+        record("pending")
+        deadline = time.monotonic() + 30
+        while not (root / "release").exists():
+            if time.monotonic() > deadline:
+                sys.exit(1)
+            time.sleep(.01)
+    else:
+        record("verdict")
+    print(answer, flush=True)
+    sys.exit(0)
+
+tty.setraw(0)
+state = None
+while True:
+    next_state = (root / "show").read_text()
+    if next_state != state:
+        state = next_state
+        data = (root / state).read_bytes()
+        record(state)
+        written = os.write(1, data)
+        assert written == len(data)
+    if select.select([0], [], [], .005)[0]:
+        data = os.read(0, 1024)
+        if not data:
+            break
+        record("enter" if data == b"\r" else "unexpected")
+"""
+
+
+# spec[verify approval-request.reread]
+# spec[verify health.review.outcomes]
+def check_delivery(vapor, home, env, account, frame, request, running):
+    """Match the host's decisions with the reviews and keys seen in the PTY."""
+    root = home / "delivery"
+    root.mkdir()
+    profile = root / "profile"
+    profile.mkdir()
+    codex = home / "bin/codex"
+    codex.write_text("#!" + sys.executable + "\n" + CODEX)
+    codex.chmod(0o700)
+    fixture = dict(account, id="codex:fixture", provider="codex", config_dir=str(profile))
+    assert request("/v1/accounts", fixture)[0] // 100 == 2
+    (root / "idle").write_text(frame("CODEX_IDLE"))
+    (root / "unknown").write_text("\x1b[2J\x1b[HWorking")
+    (root / "show").write_text("idle")
+    events = root / "events"
+
+    def show(name):
+        update = root / "next"
+        update.write_text(name)
+        update.replace(root / "show")
+
+    expected = ["idle"]
+
+    def observed():
+        if not events.exists():
+            return False
+        lines = [line.split() for line in events.read_text().splitlines()]
+        names = [name for _, name in lines]
+        assert names == expected[:len(names)], names
+        if names == expected:
+            return [int(stamp) for stamp, _ in lines]
+        return False
+
+    def settled(count, last):
+        code, reply = request(f"/v1/tasks/{task['id']}/approvals")
+        assert code == 200
+        rows = reply["approvals"]
+        if len(rows) == count and rows[-1]["state"] == last:
+            return rows
+        return None
+
+    # Only the disposable home's private Health database is in scope.
+    def health(*args):
+        return subprocess.check_output([vapor, "health", *args], cwd=home, env=env, timeout=5)
+
+    def measured():
+        report = json.loads(health("--json"))["development"]
+        assert report["enabled"]
+        approvals = report["current"]["approvals"]
+        if approvals["approved"] + approvals["withdrawn"] == len(markers):
+            return approvals
+        return None
+
+    health("development", "on")
+    # The child must ask the reviewer even for commands eligible for a local rule.
+    settings = home / ".config/vapor/approvals.json"
+    with settings.open("x") as config:
+        json.dump({"fast_allow": False, "local_ml": False}, config)
+    with process([vapor, "codex", "--no-primer", "--approvals", "auto"], home / "project",
+                 dict(env, VAPOR_CODEX_BIN=str(codex), VAPOR_DISABLE_UPDATES="1")) as wrapper:
+        task = wait_for(lambda: running(wrapper.pid), "Codex wrapper did not enroll")
+        wait_for(observed, "missing Codex prompt")
+        markers = []
+
+        def ask(number, *, pending=False):
+            marker = f"check-{number:02}"
+            markers.append(marker)
+            (root / "marker").write_text(marker)
+            menu = f"menu-{len(markers)}"
+            lines = [
+                "  Would you like to run the following command?", "",
+                "  Thread: /root/build", "", "  Environment: local", "",
+                "  Reason: Check the build output.", "",
+                "  $ python3 scripts/build.py --target", f"    {marker}", "",
+                "› 1. Yes, proceed (y)",
+                "  2. Yes, and don't ask again for commands that start with",
+                "     python3 scripts/build.py (p)",
+                "  3. No, and tell Codex what to do differently (esc)", "",
+                "  Press enter to confirm or esc to cancel or o to open thread",
+            ]
+            (root / menu).write_text("\x1b[?2026h\x1b[2J\x1b[H" + "\r\n".join(lines) + "\x1b[?2026l")
+            show(menu)
+            expected.extend([menu, "pending"] if pending else [menu, "verdict", "enter"])
+            return wait_for(observed, f"missing response to {menu}", 10)[-3:]
+
+        def close(screen, state):
+            expected.append(screen)
+            show(screen)
+            rows = wait_for(lambda: settled(len(markers), state), f"missing {state}", 10)
+            assert observed()
+            return rows
+
+        # A different command confirms the previous Enter. The last one
+        # needs a complete return screen before we repeat it verbatim.
+        timings = [ask(number) for number in range(1, 21)]
+        close("idle", "approved")
+        ask(20)
+        close("unknown", "withdrawn")
+
+        # Leave the question on screen. Vapor must ask the person to finish
+        # the choice, without pressing Enter again. Then check recovery.
+        ask(21)
+        wait_for(lambda: settled(len(markers), "escalated"), "missing handoff", 10)
+        close("idle", "withdrawn")
+        # A stalled judge must not block the next review or answer for it.
+        ask(22, pending=True)
+        try:
+            ask(23)
+        finally:
+            (root / "release").touch()
+        rows = close("idle", "approved")
+        assert [r["state"] for r in rows] == ["approved"] * 20 + ["withdrawn"] * 3 + ["approved"]
+        causes = ["menu_disappeared", "client_moved_on", "different_request"]
+        assert [r["withdrawn_on"] for r in rows[20:23]] == causes
+        assert len({r["approval_id"] for r in rows}) == len(markers)
+        assert all(marker in r["summary"] for marker, r in zip(markers, rows))
+        # Health writes asynchronously. Compare its final counts to both ends.
+        stats = wait_for(measured, "missing approval measurements", 10)
+        assert stats["auto"] == len(rows) and stats["approved"] == 21
+        assert stats["withdrawn_on"] == {cause: 1 for cause in causes}
+        assert stats["request_to_write_ms"]["count"] == expected.count("enter")
+        assert stats["verdict_to_write_ms"]["count"] == expected.count("verdict")
+        assert stats["acceptance_ms"]["count"] == stats["approved"]
+        assert stats["withdrawn_ms"]["count"] == len(causes)
+        assert observed()
+        for label, start in (("Menu to Enter", 0), ("Verdict to Enter", 1)):
+            elapsed = [entry[2] - entry[start] for entry in timings]
+            print(f"{label} p95 over 20 synthetic approvals  {sorted(elapsed)[18] / 1e6:.2f} ms")
+    health("development", "off")
+    settings.unlink()
+
+
 def check_trail(vapor, home, env, page, session):
     """Read the same host page through the bundled helper without a local ledger."""
     unused = home / "unused.db"
@@ -239,6 +422,7 @@ def exercise(binaries, home, parent_namespace, read_trail):
     with process(host, project, env) as daemon:
         wait_for(ready, "private daemon did not start")
         check_launch_offer()
+        check_delivery(binaries / "vapor", home, env, account, frame, request, running)
         assert request("/v1/accounts", account)[0] // 100 == 2
         with process([binaries / "vapor", "claude", "--no-primer", "--approvals", "off"], project, env) as wrapper:
             wait_for((home / "child-started").is_file, "no private PTY")
