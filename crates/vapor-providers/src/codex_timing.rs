@@ -20,6 +20,9 @@ pub struct MessageOutput {
 
 #[derive(Debug)]
 pub struct TurnTiming {
+    /// At least one attributed response. Codex can run several reviews in one
+    /// turn and does not include the decision in response metadata.
+    pub codex_review: bool,
     pub output: Option<MessageOutput>,
     pub clock: Option<CallTiming>,
     pub turn: String,
@@ -40,12 +43,36 @@ pub struct CodexTiming {
 
 struct OpenTurn {
     id: String,
+    codex_review: bool,
     started: u64,
     first: bool,
     model: Option<String>,
     ambiguous_model: bool,
     messages: Option<Messages>,
     calls: Option<spans::Calls>,
+}
+
+// spec[impl health.sample.evidence] spec[impl health.measurement.content]
+// The Codex rollout policy keeps RawResponseCompleted with Guardian
+// attribution. GuardianAssessment is transient. Neither tool text nor a
+// successful command establishes a native decision.
+#[derive(serde::Deserialize)]
+struct ReviewerResponse<'a> {
+    #[serde(borrow)]
+    payload: ReviewerPayload<'a>,
+}
+
+#[derive(serde::Deserialize)]
+struct ReviewerPayload<'a> {
+    response_id: &'a str,
+    #[serde(borrow)]
+    guardian: Attribution<'a>,
+}
+
+#[derive(serde::Deserialize)]
+struct Attribution<'a> {
+    parent_turn_id: &'a str,
+    model: &'a str,
 }
 
 /// Only the completion event pairs a message's native content-token count
@@ -264,6 +291,7 @@ impl CodexTiming {
                 let started = p.started_at.filter(|at| (since..=now).contains(at))?;
                 self.turn = Some(OpenTurn {
                     id: id.into(),
+                    codex_review: false,
                     started,
                     first,
                     model: None,
@@ -290,6 +318,18 @@ impl CodexTiming {
                         || calls.observe(buf, source, kind).is_none())
                 {
                     turn.calls = None;
+                }
+            }
+            ("event_msg", Some("raw_response_completed")) => {
+                if let Some(turn) = self.turn.as_mut()
+                    && !turn.codex_review
+                    && p.turn_id.is_none_or(|id| id == turn.id)
+                    && let Ok(ReviewerResponse { payload }) = serde_json::from_slice(buf)
+                    && payload.guardian.parent_turn_id == turn.id
+                    && identifier(payload.response_id)
+                    && identifier(payload.guardian.model)
+                {
+                    turn.codex_review = true;
                 }
             }
             ("event_msg", Some("item_completed")) => {
@@ -357,10 +397,11 @@ impl CodexTiming {
                         .finish(active.messages.as_ref()?, active.started, end, duration)
                 });
                 let first_token_ms = p.time_to_first_token_ms.filter(|n| *n <= duration);
-                if first_token_ms.is_none() && output.is_none() {
+                if first_token_ms.is_none() && output.is_none() && !active.codex_review {
                     return None;
                 }
                 return Some(TurnTiming {
+                    codex_review: active.codex_review,
                     output,
                     clock,
                     turn: active.id,
@@ -489,6 +530,38 @@ mod tests {
             format!("{HEADER}{BEGIN}garbage\n{END}"),
         ] {
             assert!(read(&mut CodexTiming::default(), &bad).is_empty());
+        }
+    }
+
+    // spec[verify health.measurement.content] spec[verify health.sample.evidence]
+    #[test]
+    fn only_an_attributed_reviewer_response_in_a_complete_turn_proves_activity() {
+        let event = r#"{"type":"event_msg","payload":{"type":"raw_response_completed","response_id":"resp_1","guardian":{"model":"hidden-model","parent_turn_id":"t1","incomplete_error":true},"other":"private response"}}"#;
+        let end = END.replace(r#""time_to_first_token_ms":213,"#, "");
+        let stream = |event: &str| format!("{HEADER}{BEGIN}{event}\n{end}");
+        let mut cursor = CodexTiming::default();
+        let input = stream(&format!("{event}\n{event}"));
+        let split = input.find("parent_turn_id").unwrap();
+        assert!(read(&mut cursor, &input[..split]).is_empty());
+        let turns = read(&mut cursor, &input);
+        assert_eq!(turns.len(), 1);
+        assert!(turns[0].first_token_ms.is_none());
+        assert!(read(&mut cursor, &input).is_empty());
+        assert!(!format!("{turns:?}").contains("hidden-model"));
+        for other in [
+            event.replace("t1", "t2"),
+            event.replace("event_msg", "response_item"),
+            event.replace("raw_response_completed", "guardian_assessment"),
+            event.replace("resp_1", ""),
+            event.replace("guardian", "unrelated"),
+            event.replace("parent_turn_id", "id"),
+            event.replace(r#""response_id""#, r#""turn_id":"wrong","response_id""#),
+            event.replace(
+                r#""parent_turn_id""#,
+                r#""parent_turn_id":"t1","parent_turn_id""#,
+            ),
+        ] {
+            assert!(read(&mut CodexTiming::default(), &stream(&other)).is_empty());
         }
     }
 
@@ -750,6 +823,15 @@ mod tests {
 
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(36))]
+
+        #[test]
+        fn only_the_matching_parent_can_supply_native_review_activity(parent in "[a-z0-9_-]{0,12}", matching in any::<bool>()) {
+            let id = if matching { "t1" } else { parent.as_str() };
+            let event = serde_json::json!({"type":"event_msg","payload":{"type":"raw_response_completed","response_id":"resp_2","guardian":{"model":"reviewer","parent_turn_id":id}}});
+            let text = format!("{HEADER}{BEGIN}{event}\n{END}");
+            let got=read(&mut CodexTiming::default(), &text);
+            prop_assert_eq!(got[0].codex_review, id=="t1");
+        }
         #[test]
         fn call_overlap_counts_each_millisecond_once(
             calls in prop::collection::vec((0_u64..1200,1_u64..250), 1..12),

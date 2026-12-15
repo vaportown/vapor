@@ -130,8 +130,61 @@ impl WithdrawalStage {
     }
 }
 
+/// Only an Auto decision with a known outcome can establish eligibility.
+/// Ambiguous screens, fixed rules and voluntary takeovers are separate counts.
+// spec[impl health.review.outcomes] spec[impl health.sample.evidence]
+#[derive(Debug, Default, Serialize)]
+pub struct TechnicalHandoffs {
+    pub numerator: u64,
+    pub denominator: u64,
+    pub per_thousand: Option<f64>,
+}
+
+impl TechnicalHandoffs {
+    fn observe(
+        &mut self,
+        outcome: ReviewOutcome,
+        reached_person: bool,
+        cause: Option<ReviewCause>,
+    ) {
+        match (outcome, reached_person, cause) {
+            (ReviewOutcome::Reviewing, ..) => return,
+            (_, true, Some(reason)) if reason.technical() => self.numerator += 1,
+            (_, true, Some(ReviewCause::JudgeAsked)) | (ReviewOutcome::Approved, false, None) => {}
+            _ => return,
+        }
+        self.denominator += 1;
+        self.per_thousand = Some(1_000.0 * self.numerator as f64 / self.denominator as f64);
+    }
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct EnterOutcomes {
+    pub accepted: u64,
+    pub left_standing: u64,
+    pub unconfirmed: u64,
+}
+
+/// Only the first process on a request contributes. A fallback cannot erase
+/// a slow start. These spans overlap the overall time spent with the judge.
+#[derive(Debug, Default, Serialize)]
+pub struct ReviewerStarts {
+    pub standby: u64,
+    pub starting: u64,
+    pub failed: u64,
+    pub started: u64,
+    pub spawn_ms: Distribution,
+    pub first_output_ms: Distribution,
+}
+
 #[derive(Debug, Default, Serialize)]
 pub struct Approvals {
+    pub sources: std::collections::BTreeMap<ReviewSource, u64>,
+    /// Count turns with positive evidence only. Absent events cannot prove
+    /// there was no native review, or that Codex approved a request.
+    pub codex_review_turns: Option<u64>,
+    pub enter: EnterOutcomes,
+    pub reviewer_starts: ReviewerStarts,
     pub auto: u64,
     pub review: u64,
     pub off: u64,
@@ -149,6 +202,7 @@ pub struct Approvals {
     pub unreadable_by_reason: std::collections::BTreeMap<UnreadableReason, u64>,
     pub autonomy: Fraction,
     pub intervention: Fraction,
+    pub technical_handoffs: TechnicalHandoffs,
     pub withdrawal: Fraction,
     pub oldest_review_age_secs: Option<u64>,
     pub oldest_wait_age_secs: Option<u64>,
@@ -299,6 +353,8 @@ struct Series {
     queue_ms: Vec<u64>,
     lookup_ms: Vec<u64>,
     judge_ms: Vec<u64>,
+    spawn_ms: Vec<u64>,
+    first_output_ms: Vec<u64>,
     verdict_delivery_ms: Vec<u64>,
     verdict_to_write_ms: Vec<u64>,
     request_to_write_ms: Vec<u64>,
@@ -394,11 +450,15 @@ impl Window {
                 series.verification.extend(verification_ms);
             }
             Sample::ClientTurn {
+                codex_review,
                 first_token_ms,
                 api_ms,
                 output_tokens,
                 ..
             } => {
+                if codex_review {
+                    *self.approvals.codex_review_turns.get_or_insert(0) += 1;
+                }
                 series.first_token.extend(first_token_ms);
                 if let Some(rate) = output_tokens
                     .zip(api_ms)
@@ -444,9 +504,34 @@ impl Window {
                 timing,
             } => {
                 let approvals = &mut self.approvals;
+                let details = timing.map(|t| t.details).unwrap_or_default();
+                *approvals.sources.entry(details.source).or_default() += 1;
+                if let Some(startup) = details.startup {
+                    use vapor_proto::session_approval::ReviewerStartup;
+                    let starts = &mut approvals.reviewer_starts;
+                    match startup {
+                        ReviewerStartup::Standby => starts.standby += 1,
+                        ReviewerStartup::Starting => starts.starting += 1,
+                        ReviewerStartup::Failed { spawn_ms } => {
+                            starts.failed += 1;
+                            series.spawn_ms.push(spawn_ms);
+                        }
+                        ReviewerStartup::Started {
+                            spawn_ms,
+                            first_output_ms,
+                        } => {
+                            starts.started += 1;
+                            series.spawn_ms.push(spawn_ms);
+                            series.first_output_ms.extend(first_output_ms);
+                        }
+                    }
+                }
                 match mode {
                     ReviewMode::Auto => {
                         approvals.auto += 1;
+                        approvals
+                            .technical_handoffs
+                            .observe(outcome, reached_person, cause);
                         if let Some(withdrawn) = outcome.withdrawal() {
                             series.closed_auto += 1;
                             series.withdrawn_auto += u64::from(withdrawn);
@@ -506,6 +591,21 @@ impl Window {
                 }
                 approvals.untimed += u64::from(review_ms.is_none());
                 if let Some(timing) = timing {
+                    // spec[impl health.review.outcomes]
+                    if timing.request_to_write_ms.is_some() || timing.verdict_to_write_ms.is_some()
+                    {
+                        match (outcome, cause) {
+                            (ReviewOutcome::Approved, _)
+                                if timing.acceptance_ms.is_some() && !reached_person =>
+                            {
+                                approvals.enter.accepted += 1
+                            }
+                            (_, Some(ReviewCause::ClientIgnored)) => {
+                                approvals.enter.left_standing += 1
+                            }
+                            _ => approvals.enter.unconfirmed += 1,
+                        }
+                    }
                     approvals.answer_expired += u64::from(timing.answer_expired);
                     series.queue_ms.extend(timing.queue_ms);
                     series.lookup_ms.extend(timing.lookup_ms);
@@ -623,6 +723,8 @@ impl Window {
         a.queue_ms = Distribution::summarize(series.queue_ms);
         a.lookup_ms = Distribution::summarize(series.lookup_ms);
         a.judge_ms = Distribution::summarize(series.judge_ms);
+        a.reviewer_starts.spawn_ms = Distribution::summarize(series.spawn_ms);
+        a.reviewer_starts.first_output_ms = Distribution::summarize(series.first_output_ms);
         a.verdict_delivery_ms = Distribution::summarize(series.verdict_delivery_ms);
         a.verdict_to_write_ms = Distribution::summarize(series.verdict_to_write_ms);
         a.request_to_write_ms = Distribution::summarize(series.request_to_write_ms);

@@ -121,9 +121,25 @@ while True:
 """
 
 
+def check_latency(timings, enforce):
+    """The release workflow runs this journey against the GNU Linux archive."""
+    assert len(timings) == 20
+    assert all(menu <= verdict <= enter for menu, verdict, enter in timings)
+    budgets = json.loads((Path(__file__).resolve().parents[1] / "budgets.json").read_text())["budgets"]
+    for start, name in enumerate(("menu", "verdict")):
+        key = f"approval_{name}_to_enter_ms_p95"
+        spec = budgets[key]
+        assert spec["runner"] == "linux-approval" and spec["unit"] == "ms"
+        # Nearest rank. One delayed scheduler tick cannot set the 95th percentile.
+        p95 = sorted(entry[2] - entry[start] for entry in timings)[18] / 1e6
+        print(f"{name.capitalize()} to Enter p95 over 20 synthetic approvals  {p95:.2f} ms")
+        if enforce and p95 > spec["max"]:
+            raise AssertionError(f"{key} took {p95:.2f} ms, above {spec['max']} ms")
+
+
 # spec[verify approval-request.reread]
 # spec[verify health.review.outcomes]
-def check_delivery(vapor, home, env, account, frame, request, running):
+def check_delivery(vapor, home, env, account, frame, request, running, *, enforce=False):
     """Match the host's decisions with the reviews and keys seen in the PTY."""
     root = home / "delivery"
     root.mkdir()
@@ -247,10 +263,17 @@ def check_delivery(vapor, home, env, account, frame, request, running):
         assert stats["verdict_to_write_ms"]["count"] == expected.count("verdict")
         assert stats["acceptance_ms"]["count"] == stats["approved"]
         assert stats["withdrawn_ms"]["count"] == len(causes)
+        assert stats["sources"] == {"terminal": len(rows)}
+        assert stats["enter"] == {"accepted": 21, "left_standing": 1, "unconfirmed": 1}
+        # The deliberately ignored Enter is the only technical handoff.
+        # The replaced review and the unexplained clear had no decision.
+        rate = stats["technical_handoffs"]
+        assert (rate["numerator"], rate["denominator"]) == (1, 22), rate
+        starts = stats["reviewer_starts"]
+        assert starts["started"] == starts["spawn_ms"]["count"] == len(rows), starts
+        assert starts["first_output_ms"]["count"] == expected.count("verdict"), starts
         assert observed()
-        for label, start in (("Menu to Enter", 0), ("Verdict to Enter", 1)):
-            elapsed = [entry[2] - entry[start] for entry in timings]
-            print(f"{label} p95 over 20 synthetic approvals  {sorted(elapsed)[18] / 1e6:.2f} ms")
+        check_latency(timings, enforce)
     health("development", "off")
     settings.unlink()
 
@@ -440,7 +463,8 @@ def exercise(binaries, home, parent_namespace, read_trail):
     with process(host, project, env) as daemon:
         wait_for(ready, "private daemon did not start")
         check_launch_offer()
-        check_delivery(binaries / "vapor", home, env, account, frame, request, running)
+        check_delivery(binaries / "vapor", home, env, account, frame, request, running,
+                       enforce=parent_namespace is not None)
         assert request("/v1/accounts", account)[0] // 100 == 2
         with process([binaries / "vapor", "claude", "--no-primer", "--approvals", "off"], project, env) as wrapper:
             wait_for((home / "child-started").is_file, "no private PTY")

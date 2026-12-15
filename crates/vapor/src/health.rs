@@ -438,6 +438,13 @@ impl Snapshot {
             }
         }
         let _ = writeln!(text, "Autonomy  {}", percent(&approvals.autonomy));
+        if let Some(turns) = approvals.codex_review_turns {
+            let unit = if turns == 1 { "turn" } else { "turns" };
+            let _ = writeln!(
+                text,
+                "Codex reviewer activity  {turns} {unit} with a reviewer response. The outcome is unknown."
+            );
+        }
         if approvals.auto == 0 && approvals.review == 0 && approvals.off == 0 {
             let _ = writeln!(text, "{NO_APPROVALS}");
         } else {
@@ -448,6 +455,42 @@ impl Snapshot {
                 approvals.reached_person,
                 approvals.answered,
                 approvals.withdrawn
+            );
+        }
+        for (source, count) in &approvals.sources {
+            use vapor_store::local_health::ReviewSource;
+            let name = match source {
+                ReviewSource::NativeHook => "Native hook",
+                ReviewSource::Terminal => "Terminal",
+                ReviewSource::Unmeasured => "Unknown source",
+            };
+            let _ = writeln!(text, "  {name}  {count}");
+        }
+        let technical = &approvals.technical_handoffs;
+        if let Some(rate) = technical.per_thousand {
+            let _ = writeln!(
+                text,
+                "Technical handoffs in Auto  {rate:.1} per 1,000 ({}/{})",
+                technical.numerator, technical.denominator
+            );
+        }
+        let enter = &approvals.enter;
+        if enter.accepted + enter.left_standing + enter.unconfirmed > 0 {
+            let _ = writeln!(
+                text,
+                "After Enter  {} accepted, {} left on screen, {} unconfirmed",
+                enter.accepted, enter.left_standing, enter.unconfirmed
+            );
+            if enter.unconfirmed > 0 {
+                let _ = writeln!(text, "  Check the session before repeating a command.");
+            }
+        }
+        let starts = &approvals.reviewer_starts;
+        if starts.standby + starts.started + starts.starting + starts.failed > 0 {
+            let _ = writeln!(
+                text,
+                "First reviewer process  {} on standby, {} launched, {} starting at last observation, {} failed to launch",
+                starts.standby, starts.started, starts.starting, starts.failed
             );
         }
         let _ = writeln!(
@@ -548,6 +591,8 @@ impl Snapshot {
             ("Wait for lookup", &approvals.queue_ms),
             ("Harness lookup", &approvals.lookup_ms),
             ("Judge", &approvals.judge_ms),
+            ("Reviewer process launch", &starts.spawn_ms),
+            ("Launch to first output", &starts.first_output_ms),
             ("Verdict delivery", &approvals.verdict_delivery_ms),
             ("Verdict to Enter", &approvals.verdict_to_write_ms),
             ("Request to Enter", &approvals.request_to_write_ms),
@@ -1132,6 +1177,34 @@ mod tests {
         report.development.enabled = false;
         report.development.current = Default::default();
         assert!(!report.text().contains("No matching approval measurements."));
+    }
+
+    // spec[verify health.review.outcomes] spec[verify health.scope.denominated]
+    #[test]
+    fn distinguish_reviewer_activity_from_approval_and_show_the_technical_rate() {
+        let mut snapshot = snapshot();
+        snapshot.development.current.observations = 2;
+        snapshot.development.current.approvals.codex_review_turns = Some(2);
+        let output = snapshot.text();
+        assert!(output.contains("Codex reviewer activity  2 turns"));
+        assert!(output.contains("No matching approval measurements."));
+        assert!(!output.contains("0 per 1,000"));
+        let approvals = &mut snapshot.development.current.approvals;
+        approvals.auto = 40;
+        approvals.technical_handoffs = vapor_store::local_health::TechnicalHandoffs {
+            numerator: 1,
+            denominator: 40,
+            per_thousand: Some(25.0),
+        };
+        approvals.enter.unconfirmed = 1;
+        approvals.reviewer_starts.started = 3;
+        approvals.reviewer_starts.spawn_ms = measured(7);
+        approvals.reviewer_starts.first_output_ms = measured(41);
+        let output = snapshot.text();
+        assert!(output.contains("25.0 per 1,000 (1/40)"));
+        assert!(output.contains("1 unconfirmed"));
+        assert!(output.contains("Reviewer process launch"));
+        assert!(output.contains("Launch to first output"));
     }
 
     fn measured(ms: u64) -> Distribution {

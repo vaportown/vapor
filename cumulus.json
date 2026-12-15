@@ -13,6 +13,35 @@
     "vlint.journeys.json"
   ],
   "claims": {
+    "health.approval-evidence": {
+      "maxAgeDays": 120,
+      "statement": "Health separates written answers, observed sources, Codex reviewer activity, the first reviewer process, and technical handoffs per 1,000 eligible Auto decisions.",
+      "sources": [
+        {"path": "crates/vapor/src/approvals.rs", "range": {"start": "fn confirming(&self, now: Instant, visible_for: Duration) -> bool {", "end": "<= self.pace.answer_grace"}},
+        {"path": "crates/vapor/src/approvals.rs", "line": "ApprovalFrame::SettlingProgress(age) if self.confirming(now, age) => return step,"},
+        {"path": "crates/vapor/src/swap.rs", "line": "ApprovalFrame::SettlingProgress(visible_for)"},
+        {"path": "crates/vapor/src/swap/health.rs", "range": {"start": "source: if self.started.is_some() {", "end": "startup: self.startup,"}},
+        {"path": "crates/vapord/src/approvals.rs", "line": "source: ReviewSource::NativeHook,"},
+        {"path": "crates/vapor-providers/src/codex_timing.rs", "range": {"start": "(\"event_msg\", Some(\"raw_response_completed\")) => {", "end": "turn.codex_review = true;"}},
+        {"path": "crates/vapor-providers/src/judge/startup.rs", "range": {"start": "pub(super) fn begin(&self, start: Instant) -> Option<Self> {", "end": "first_output_ms: output.get().and_then(|&at| ms(end, at)),"}},
+        {"path": "crates/vapor-store/src/local_health/observations.rs", "line": "JudgeUnavailable | JudgeTimeout | DeliveryFailed | ClientIgnored"},
+        {"path": "crates/vapor-store/src/local_health/report.rs", "range": {"start": "impl TechnicalHandoffs {", "end": "self.per_thousand = Some(1_000.0 * self.numerator as f64 / self.denominator as f64);"}},
+        {"path": "crates/vapor-store/src/local_health/report.rs", "line": "*self.approvals.codex_review_turns.get_or_insert(0) += 1;"},
+        {"path": "crates/vapor-store/src/local_health/report.rs", "range": {"start": "*approvals.sources.entry(details.source).or_default() += 1;", "end": "series.first_output_ms.extend(first_output_ms);"}},
+        {"path": "crates/vapor-store/src/local_health/report.rs", "range": {"start": "if timing.request_to_write_ms.is_some() || timing.verdict_to_write_ms.is_some()", "end": "_ => approvals.enter.unconfirmed += 1,"}}
+      ],
+      "review": "Compare Health with the keys, approvals, and withdrawals in a disposable session. Try a prompt at the deadline, a flash, a stalled process, and a replacement. Count two attributed responses in one Codex turn, an unrelated response, and no eligible requests."
+    },
+    "health.approval-retention": {
+      "maxAgeDays": 120,
+      "statement": "The bounded Health window protects up to 1,024 recent approval rows and lends unused slots to other observations.",
+      "sources": [
+        {"path": "crates/vapor-store/src/local_health/mod.rs", "line": "const MAX_ROWS: u64 = 8192;"},
+        {"path": "crates/vapor-store/src/local_health/capture.rs", "line": "const RESERVED_APPROVALS: u64 = MAX_ROWS / 8;"},
+        {"path": "crates/vapor-store/src/local_health/capture.rs", "range": {"start": "r#\"DELETE FROM samples WHERE seq = CASE", "end": "&[MAX_ROWS.into(), RESERVED_APPROVALS.into()],"}}
+      ],
+      "review": "Fill the window, exceed the reserve, and add work observations. Check the total, an approval update, expiry, opt-out, and the eviction rule in the preceding writer."
+    },
     "health.screen-labels": {
       "maxAgeDays": 120,
       "statement": "The local report measures coverage over observed working time, distinguishes absent observations from unclassified time, and includes the same unknown time in each upper bound.",
@@ -79,7 +108,7 @@
         {"path": "crates/vapord/src/approvals.rs", "range": {"start": "let deadline = tokio::time::Instant::now() + HOOK_REVIEW_TIMEOUT;", "end": "\"The review timed out. Choose an answer in the terminal.\","}},
         {"path": "crates/vapord/src/approvals.rs", "range": {"start": "let arrival = Instant::now();", "end": "measurement.record(&record, arrival.elapsed());"}},
         {"path": "crates/vapord/src/approvals.rs", "range": {"start": "let started = Instant::now();", "end": "(result, started.elapsed())"}},
-        {"path": "crates/vapord/src/approvals.rs", "line": "standby.ticket().with_deadline(review.deadline.into_std())"},
+        {"path": "crates/vapord/src/approvals.rs", "line": ".with_deadline(review.deadline.into_std())"},
         {"path": "crates/vapor-providers/src/judge.rs", "range": {"start": "let mut window = config.remote_budget();", "end": "let share = config.timeout.min(left / eligible.max(1));"}},
         {"path": "crates/vapor/src/approvals.rs", "range": {"start": "_ if self.route == ReviewRoute::Native => {", "end": "_ if held => {"}},
         {"path": "crates/vapor/src/approvals.rs", "contains": "let phase = if self.route != ReviewRoute::Terminal ||"},

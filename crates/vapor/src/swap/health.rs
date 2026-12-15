@@ -10,8 +10,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use vapor_proto::{ApprovalState, LiveActivity, PoolEvent, SessionActivity};
 use vapor_store::local_health::{
-    Observer, ReviewCause, ReviewMode, ReviewOutcome, ReviewTiming, Sample, Scope, SwitchOutcome,
-    UnreadableReason, WithdrawalEvent,
+    Observer, ReviewCause, ReviewDetails, ReviewMode, ReviewOutcome, ReviewSource, ReviewTiming,
+    Sample, Scope, SwitchOutcome, UnreadableReason, WithdrawalEvent,
 };
 
 fn ms(duration: Duration) -> u64 {
@@ -132,6 +132,17 @@ impl Health {
                 review.mark(stage, now);
             }
         });
+    }
+
+    /// Only observed sessions allocate a clock. A late worker can update only
+    /// the clock belonging to its own request.
+    pub(super) fn reviewer_clock(&self, id: &str) -> Option<vapor_providers::judge::ReviewClock> {
+        let mut state = self.0.as_ref()?.lock().ok()?;
+        let review = state.review_for(id)?;
+        if review.escalated.is_some() {
+            return None;
+        }
+        Some(review.clock.get_or_insert_default().clone())
     }
 
     fn intervention(
@@ -263,6 +274,8 @@ pub(super) enum ReviewStage {
 #[derive(Default)]
 struct Review {
     mode: Option<ReviewMode>,
+    clock: Option<vapor_providers::judge::ReviewClock>,
+    startup: Option<vapor_proto::session_approval::ReviewerStartup>,
     lookup_started: Option<Instant>,
     lookup_finished: Option<Instant>,
     verdict_ready: Option<Instant>,
@@ -297,6 +310,14 @@ impl Review {
             to?.checked_duration_since(from?).map(ms)
         }
         let timing = ReviewTiming {
+            details: ReviewDetails {
+                source: if self.started.is_some() {
+                    ReviewSource::Terminal
+                } else {
+                    ReviewSource::Unmeasured
+                },
+                startup: self.startup,
+            },
             queue_ms: between(self.started, self.lookup_started),
             lookup_ms: between(self.lookup_started, self.lookup_finished),
             judge_ms: between(self.lookup_finished, self.verdict_ready),
@@ -329,6 +350,13 @@ impl Review {
         withdrawn_on: Option<WithdrawalEvent>,
         now: Instant,
     ) -> Sample {
+        // Freeze the evidence at handoff. A delayed process cannot turn a
+        // timeout into a successful start while the person is responding.
+        if state != ApprovalState::Reviewing
+            && let Some(clock) = self.clock.take()
+        {
+            self.startup = clock.snapshot();
+        }
         let outcome = match state {
             ApprovalState::Reviewing => {
                 self.started.get_or_insert(now);
@@ -1145,6 +1173,9 @@ mod tests {
 
         let a = store.report(Scope::default()).unwrap().current.approvals;
         assert_eq!((a.auto, a.off, a.answered, a.approved), (3, 1, 1, 1));
+        let result = serde_json::to_value(&a).unwrap();
+        assert_eq!(result["sources"]["terminal"], 4);
+        assert_eq!(result["enter"]["accepted"], 1);
         assert_eq!(
             (a.withdrawn, a.untimed, a.failed, a.answer_expired),
             (2, 1, 1, 1)

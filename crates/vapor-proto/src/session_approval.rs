@@ -8,6 +8,23 @@ use serde::{Deserialize, Serialize};
 pub const CHECKPOINT_FEATURE: &str = "local-session-mission-checkpoint-reminder-v1";
 pub const FEATURE: &str = "local-session-vapor-approve-v1";
 
+/// First reviewer process attempted for this request. Local Health only.
+/// A successful spawn says nothing about when the client became responsive.
+// spec[impl health.measurement.content]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum ReviewerStartup {
+    Standby,
+    Starting,
+    Failed {
+        spawn_ms: u64,
+    },
+    Started {
+        spawn_ms: u64,
+        first_output_ms: Option<u64>,
+    },
+}
+
 /// A host-local record and the exact wrapper session currently attached to it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

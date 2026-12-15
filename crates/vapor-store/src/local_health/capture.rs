@@ -14,6 +14,9 @@ use vapor_os::private_file;
 
 const DATABASE: &str = "observations-v1.db";
 
+// A minimum within MAX_ROWS. Either class can use the entire window when alone.
+const RESERVED_APPROVALS: u64 = MAX_ROWS / 8;
+
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS development (
     id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -44,9 +47,12 @@ CREATE TABLE IF NOT EXISTS samples (
     review_end TEXT,
     turn_clock TEXT,
     review_display TEXT,
+    review_details TEXT,
+    codex_review INTEGER,
     UNIQUE (build, operation)
 );
 CREATE INDEX IF NOT EXISTS expiry ON samples(at_secs);
+CREATE INDEX IF NOT EXISTS sample_class ON samples((data GLOB '{\"approval\":*'), at_secs);
 CREATE INDEX IF NOT EXISTS membership_expiry ON membership(joined);
 CREATE INDEX IF NOT EXISTS origins ON samples(origin,build) WHERE origin IS NOT NULL;
 CREATE TABLE IF NOT EXISTS build_order (
@@ -84,6 +90,8 @@ fn ensure_schema(db: &SqliteConn) -> Result<(), String> {
         "review_end",
         "turn_clock",
         "review_display",
+        "review_details",
+        "codex_review",
     ] {
         if db
             .query(
@@ -92,7 +100,12 @@ fn ensure_schema(db: &SqliteConn) -> Result<(), String> {
             )?
             .is_empty()
         {
-            db.exec_batch(&format!("ALTER TABLE samples ADD COLUMN {column} TEXT;"))?;
+            let ty = if column == "codex_review" {
+                "INTEGER"
+            } else {
+                "TEXT"
+            };
+            db.exec_batch(&format!("ALTER TABLE samples ADD COLUMN {column} {ty};"))?;
         }
     }
     Ok(())
@@ -200,8 +213,9 @@ impl Development {
         let rows = db.query(
             "SELECT generation, EXISTS(SELECT 1 FROM sqlite_schema
                 WHERE type='table' AND name='build_order')
+                AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type='index' AND name='sample_class')
                 AND (SELECT COUNT(*) FROM pragma_table_info('samples')
-                     WHERE name IN ('review_timing','review_end','turn_clock','review_display'))=4
+                     WHERE name IN ('review_timing','review_end','turn_clock','review_display','review_details','codex_review'))=6
              FROM development WHERE id=1 AND enabled=1",
             &[],
         )?;
@@ -285,7 +299,8 @@ impl Development {
              ), measured AS (
                  SELECT s.seq, s.at_secs, s.build, s.data, s.session, s.mission, s.harness, s.submitted,
                         COALESCE(s.model,t.model) AS model, COALESCE(s.client,t.client) AS client,
-                        t.data AS timing, s.review_timing, s.review_end, s.turn_clock, s.review_display
+                        t.data AS timing, s.review_timing, s.review_end, s.turn_clock, s.review_display,
+                        s.review_details, s.codex_review
                  FROM samples s LEFT JOIN launches l
                    ON s.stage=2 AND s.operation=l.origin AND s.build=l.build
                  LEFT JOIN samples t ON t.seq=l.native_seq AND t.session=s.session AND t.harness=s.harness
@@ -293,7 +308,8 @@ impl Development {
                    AND (s.client IS NULL OR s.client=t.client)
              )
              SELECT at_secs, build, data, ordinal, harness, model, client,
-                    COALESCE((SELECT ordinal FROM build_order WHERE build=?10),9223372036854775807), timing, COALESCE(submitted,0), review_timing, review_end, turn_clock, review_display
+                    COALESCE((SELECT ordinal FROM build_order WHERE build=?10),9223372036854775807), timing, COALESCE(submitted,0), review_timing, review_end, turn_clock, review_display,
+                    review_details, COALESCE(codex_review,0)
              FROM measured JOIN build_order USING(build)
              WHERE at_secs BETWEEN ?1 AND ?2 AND (?3 IS NULL OR ?3=session)
              AND (?4 IS NULL OR ?4=mission) AND (?5 IS NULL OR ?5=harness)
@@ -343,7 +359,14 @@ impl Development {
                 measured.unreadable_reason = row
                     .get_opt_string(13)
                     .and_then(|reason| serde_json::from_str(&reason).ok());
+                measured.details = row
+                    .get_opt_string(14)
+                    .and_then(|data| serde_json::from_str(&data).ok())
+                    .unwrap_or_default();
                 *timing = Some(measured);
+            }
+            if let Sample::ClientTurn { codex_review, .. } = &mut sample {
+                *codex_review = row.get_u64(15) == 1;
             }
             if let Sample::Generation { clock, .. } = &mut sample {
                 *clock = row
@@ -529,35 +552,57 @@ impl Writer {
         };
         // Preserve the two strict payloads for readers from earlier builds.
         // Only fixed categories can reach these optional columns.
-        let (timing, end, display) = match sample {
+        let (timing, end, display, details) = match sample {
             Sample::Approval {
                 timing: Some(t), ..
             } => (
                 SqlVal::from(serde_json::to_string(t).map_err(|e| e.to_string())?),
                 optional_json(t.withdrawn_on)?,
                 optional_json(t.unreadable_reason)?,
+                optional_json((t.details != super::ReviewDetails::default()).then_some(t.details))?,
             ),
-            _ => (SqlVal::Null, SqlVal::Null, SqlVal::Null),
+            _ => (SqlVal::Null, SqlVal::Null, SqlVal::Null, SqlVal::Null),
+        };
+        let activity = match sample {
+            Sample::ClientTurn {
+                codex_review: true, ..
+            } => SqlVal::from(true),
+            _ => SqlVal::Null,
         };
         self.db.with_tx(|db| {
             self.expire(db, time)?;
             // A session reuses this writer. Prepare both statements once to
             // spend less time holding the write lock during a burst.
             let written = db.execute_cached(
-                "INSERT INTO samples(at_secs,build,session,mission,harness,model,client,operation,stage,data,origin,review_timing,review_end,turn_clock,review_display)
-                 SELECT ?1,?2,?3,COALESCE(?4,(SELECT mission FROM membership WHERE session=?3 AND joined<=?1)),?5,?6,?7,?8,?9,?10,?12,?13,?14,?15,?16
+                "INSERT INTO samples(at_secs,build,session,mission,harness,model,client,operation,stage,data,origin,review_timing,review_end,turn_clock,review_display,review_details,codex_review)
+                 SELECT ?1,?2,?3,COALESCE(?4,(SELECT mission FROM membership WHERE session=?3 AND joined<=?1)),?5,?6,?7,?8,?9,?10,?12,?13,?14,?15,?16,?17,?18
                  FROM development WHERE enabled=1 AND generation=?11
                  ON CONFLICT(build,operation) DO UPDATE SET at_secs=excluded.at_secs, stage=excluded.stage, data=excluded.data, review_timing=excluded.review_timing,
                  review_end=excluded.review_end, turn_clock=excluded.turn_clock, review_display=excluded.review_display,
+                 review_details=excluded.review_details, codex_review=excluded.codex_review,
                  session=COALESCE(samples.session,excluded.session), mission=COALESCE(samples.mission,excluded.mission),
                  harness=COALESCE(samples.harness,excluded.harness), model=COALESCE(samples.model,excluded.model),
                  client=COALESCE(samples.client,excluded.client)
                  WHERE samples.stage < excluded.stage",
-                &[time.into(), version.into(), session,mission,harness,model,client,key,stage.into(),data.into(),self.generation.clone().into(),self.digest("dispatch",origin),timing,end,clock,display])?;
+                &[time.into(), version.into(), session,mission,harness,model,client,key,stage.into(),data.into(),self.generation.clone().into(),self.digest("dispatch",origin),timing,end,clock,display,details,activity])?;
             if written == 0 {
                 return Ok(false);
             }
-            db.execute_cached("DELETE FROM samples WHERE seq <= (SELECT MAX(seq) FROM samples) - ?", &[MAX_ROWS.into()])?;
+            // spec[impl health.local.bounded-records]
+            // At most one new row. Protect the newest approvals, including a
+            // recent completion of an older request. Sequence numbers can have
+            // gaps after eviction. Both writers and readers use the v1 sample tag.
+            db.execute_cached(
+                r#"DELETE FROM samples WHERE seq = CASE
+                    WHEN (SELECT COUNT(*) FROM samples) > ?1 THEN CASE
+                        WHEN EXISTS (SELECT 1 FROM samples WHERE (data GLOB '{"approval":*')=1
+                                     LIMIT 1 OFFSET ?2)
+                        THEN (SELECT seq FROM samples ORDER BY at_secs,seq LIMIT 1)
+                        ELSE (SELECT seq FROM samples WHERE (data GLOB '{"approval":*')=0
+                              ORDER BY at_secs,seq LIMIT 1)
+                    END END"#,
+                &[MAX_ROWS.into(), RESERVED_APPROVALS.into()],
+            )?;
             Ok(true)
         })
     }
@@ -657,9 +702,26 @@ impl Permit {
         first_token_ms: u64,
         launch: Option<(&str, super::Interval)>,
     ) {
+        self.record_codex_turn(scope, operation, Some(first_token_ms), launch, false);
+    }
+
+    // spec[impl health.sample.evidence]
+    pub fn record_codex_turn(
+        &self,
+        scope: Scope<'_>,
+        operation: &str,
+        first_token_ms: Option<u64>,
+        launch: Option<(&str, super::Interval)>,
+        codex_review: bool,
+    ) {
+        if first_token_ms.is_none() && !codex_review {
+            return;
+        }
+        let launch = launch.filter(|_| first_token_ms.is_some());
         let sample = Sample::ClientTurn {
+            codex_review,
             first_token_at_ms: launch.map(|(_, time)| time),
-            first_token_ms: Some(first_token_ms),
+            first_token_ms,
             api_ms: None,
             output_tokens: None,
         };
