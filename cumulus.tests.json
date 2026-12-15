@@ -2480,6 +2480,41 @@
       "expect": ["update.request", "update.rollback"],
       "expectBroken": []
     },
+    "update.request-path": {
+      "path": "crates/vapor-update/src/fetch.rs",
+      "before": "url.path.starts_with(\"/vaportown/vapor/releases/\")",
+      "after": "url.path.starts_with(\"/vaportown/vapor/releases/download/\")",
+      "expect": ["update.request"],
+      "expectBroken": []
+    },
+    "update.request-latest-denied": {
+      "path": "crates/vapor-update/src/lib.rs",
+      "before": "if !fetch::allowed(url, &self.ctx.settings.base_url) {",
+      "after": "if url == check::GITHUB_LATEST_MANIFEST || !fetch::allowed(url, &self.ctx.settings.base_url) {",
+      "expect": ["update.request"],
+      "expectBroken": []
+    },
+    "update.request-result": {
+      "path": "crates/vapor-update/src/lib.rs",
+      "before": "let decision = if version > installed {",
+      "after": "let decision = if version < installed {",
+      "expect": ["update.request", "update.rollback"],
+      "expectBroken": []
+    },
+    "update.request-origin-control": {
+      "path": "crates/vapor-update/src/fetch.rs",
+      "before": ".strip_prefix(base.path)",
+      "after": ".strip_prefix(&base.path[..])",
+      "expect": [],
+      "expectBroken": []
+    },
+    "update.request-install-control": {
+      "path": "crates/vapor-update/src/lib.rs",
+      "before": "if !fetch::allowed(&artifact.url, &self.ctx.settings.base_url) {",
+      "after": "if !fetch::allowed(artifact.url.as_str(), &self.ctx.settings.base_url) {",
+      "expect": [],
+      "expectBroken": []
+    },
     "update.request-fields": {
       "kind": "document",
       "path": "README.md",
@@ -3191,6 +3226,62 @@
       "before": "\"run\": [\"cargo\",\"test\"",
       "after": "\"run\": [\"cargo\",\"test\",\"--release\"",
       "expect": ["development.checks", "terminal.replay"]
+    },
+    "rotation.pane-repeated": {
+      "path": "crates/vapor/src/swap.rs",
+      "before": "let _ = self.transport.release_lease(new_lease.token);\n                            let (next, _) = rotation.step(RotationInput::NoAccountAvailable {\n                                now_secs: now_secs(),\n                                reason: \"all eligible harnesses exhausted\".to_string(),\n                            });\n                            queue.extend(next);",
+      "after": "let _ = self.transport.release_lease(new_lease.token);\n                            return Err(\"all eligible harnesses exhausted\".into());",
+      "expect": ["rotation.pane"],
+      "expectBroken": []
+    },
+    "rotation.pane-handoff-control": {
+      "path": "crates/vapor/src/swap.rs",
+      "before": "reason: format!(\"handoff staging failed: {err}\"),",
+      "after": "reason: format!(\"could not stage handoff: {err}\"),",
+      "expect": [],
+      "expectBroken": []
+    },
+    "rotation.pane-claude": {
+      "path": "crates/vapor-providers/src/claude.rs",
+      "before": "cwd: cwd.to_string(),\n            initial_prompt_via_queue: true,",
+      "after": "cwd: account.config_dir.clone().unwrap_or_else(|| String::from(\"/\")),\n            initial_prompt_via_queue: true,",
+      "expect": ["rotation.pane"],
+      "expectBroken": ["rotation.pane"]
+    },
+    "rotation.pane-claude-bundle-control": {
+      "path": "crates/vapor-providers/src/claude.rs",
+      "before": "cwd: cwd.to_string(),\n            source_provider:",
+      "after": "cwd: String::from(cwd),\n            source_provider:",
+      "expect": [],
+      "expectBroken": []
+    },
+    "rotation.pane-codex": {
+      "path": "crates/vapor-providers/src/codex.rs",
+      "before": "cwd: cwd.to_string(),\n            initial_prompt_via_queue: true,",
+      "after": "cwd: account.config_dir.clone().unwrap_or_else(|| String::from(\"/\")),\n            initial_prompt_via_queue: true,",
+      "expect": ["rotation.pane"],
+      "expectBroken": ["rotation.pane"]
+    },
+    "rotation.pane-codex-bundle-control": {
+      "path": "crates/vapor-providers/src/codex.rs",
+      "before": "cwd: cwd.to_string(),\n        source_provider:",
+      "after": "cwd: String::from(cwd),\n        source_provider:",
+      "expect": [],
+      "expectBroken": []
+    },
+    "rotation.pane-antigravity": {
+      "path": "crates/vapor-providers/src/antigravity.rs",
+      "before": "cwd: cwd.to_string(),\n            initial_prompt_via_queue: true,",
+      "after": "cwd: account.config_dir.clone().unwrap_or_else(|| String::from(\"/\")),\n            initial_prompt_via_queue: true,",
+      "expect": ["rotation.pane"],
+      "expectBroken": ["rotation.pane"]
+    },
+    "rotation.pane-antigravity-bundle-control": {
+      "path": "crates/vapor-providers/src/antigravity.rs",
+      "before": "cwd: cwd.to_string(),\n            source_provider:",
+      "after": "cwd: String::from(cwd),\n            source_provider:",
+      "expect": [],
+      "expectBroken": []
     },
     "rotation.pane-empty": {
       "path": "crates/vapor/src/swap.rs",

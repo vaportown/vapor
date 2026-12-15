@@ -446,8 +446,8 @@
   "rotation.pane": {
     "assessment": "supported",
     "date": "2026-12-15",
-    "evidence": "At e90cdc3 with the new PTY assertions, both mock clients ran in the session directory. After the pool offered a tried harness, the original printed another line and kept the pane. The wait test switched after a reset. A wrong directory and missing output each failed their test in a temporary copy.",
-    "fingerprint": "562c6f16e508829ac30c21687c8f1975d7b05755be28b15ef09cf4f0ae97ec7e"
+    "evidence": "At f473eb6, all three providers set the session directory in their launch settings. Both mock clients ran there. The original printed another line after a repeated offer and the wait test switched after a reset. Substituting each launch directory failed its provider test. Ending the session on the repeated offer failed the terminal test.",
+    "fingerprint": "f4f574a8b4976177b2d465a4a4d81161e0b5143612e87b229ed50aab3871a04c"
   },
   "rotation.reset": {
     "assessment": "supported",
@@ -554,8 +554,8 @@
   "update.request": {
     "assessment": "supported",
     "date": "2026-12-15",
-    "evidence": "At e90cdc3, the vapor-update tests matched the default host and the six query fields, and accepted a local URL override. With the endpoint offline, the signed GitHub fixture supplied a newer version. Without trusted keys the check returned the network error.",
-    "fingerprint": "35b23883633e6b1391d7a153a498841f951120f05f74019b1602fbe8a31b36c2"
+    "evidence": "At f473eb6, the update tests matched the host and six fields and accepted a local override. Offline, the signed GitHub fixture supplied a newer version. Without trusted keys the check returned the endpoint error. The test failed when either URL check denied the latest manifest. It also failed with the version comparison reversed.",
+    "fingerprint": "a8bcc62e282908136f1997730011aab423d113c4c7ec2c974bb0b908067e77cd"
   },
   "update.restart": {
     "assessment": "supported",
