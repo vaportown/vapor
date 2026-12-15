@@ -1548,8 +1548,13 @@
         {"path": "crates/vapor-events/src/map.rs", "range": {"start": "pub fn from_pool_event(event: &PoolEvent, record: Option<&str>) -> Vec<Draft> {", "end": "pub const POST: &str = \"post\";"}},
         {"path": "crates/vapor-events/src/map.rs", "range": {"start": "pub fn forum_question_changed(", "end": "mod tests {"}},
         {"path": "crates/vapor-events/src/map.rs", "range": {"start": "fn no_built_in_event_holds_prompt_text_or_other_session_content() {", "end": "!written.contains(text.as_str()),"}},
-        {"path": "crates/vapor-triggers/src/definition.rs", "range": {"start": "if let Some(name) = field(map, \"emit\") {", "end": "return Ok(Self::Emit { event_type, data });"}},
+        {"path": "crates/vapor-triggers/src/definition.rs", "range": {"start": "let allowed: &[&str] = if field(map, \"emit\").is_some() {", "end": "&[\"emit\", \"data\"]"}},
+        {"path": "crates/vapor-triggers/src/definition.rs", "line": "if let Some(name) = field(map, \"emit\") {"},
+        {"path": "crates/vapor-triggers/src/definition.rs", "range": {"start": "let event_type = name", "end": "return Ok(Self::Emit { event_type, data });"}},
+        {"path": "crates/vapord/src/triggers_v2.rs", "line": "event_type: EventType::parse(event_type)?,"},
+        {"path": "crates/vapord/src/triggers_v2.rs", "range": {"start": "trust: firing.trust,", "end": "Ok(append)"}},
         {"path": "crates/vapord/src/triggers_v2.rs", "range": {"start": "Action::Emit { event_type, data } => {", "end": "results.push(json!({ \"emit\": event_type }));"}},
+        {"path": "crates/vapord/src/trigger_runs.rs", "range": {"start": "Action::Emit { event_type, data } => {", "end": "results.push(json!({ \"emit\": event_type }));"}},
         {"path": "crates/vapord/tests/triggers/mod.rs", "line": "assert_eq!(emitted[0].data, json!({\"kind\": \"build\"}));"}
       ],
       "targets": [

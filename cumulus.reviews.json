@@ -38,8 +38,8 @@
   "event.content": {
     "assessment": "supported",
     "date": "2026-12-15",
-    "evidence": "At 6e8c523 the mapping test found no marked session text in the built-in data, subjects, or references. The daemon test read the supplied field from user.session-finished. A local CLI replay rejected a scalar, then emitted a synthetic prompt field. Only the user event carried it. Listing, showing, and tailing returned the same event. After a host restart, the same position returned the field again.",
-    "fingerprint": "f42803a6aba8eb86f92619dd910b0b8e02b81711f615c44130c35e8eee729076"
+    "evidence": "At 6e8c523 the mapping test found no marked session text in the built-in data, subjects, or references. The daemon test read the supplied field from user.session-finished. CLI replays with and without a command before emit rejected scalar data. Only the user event carried the supplied synthetic prompt field. The log omitted command output. Listing, showing, and tailing found the same data. A second read after a host restart confirmed each field.",
+    "fingerprint": "3f12b235c28ec08984772837c3784a72651262ff132acedb449816d12605cf81"
   },
   "event.forum": {
     "assessment": "supported",
