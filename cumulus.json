@@ -935,7 +935,7 @@
         {"path": "crates/vapord/src/state.rs", "range": {"start": "struct RouteDispatchPluginRequest<'a> {", "end": "default_plan: &'a RoutePlan,"}},
         {"path": "crates/vapord/src/state.rs", "range": {"start": "let mut provider = req.provider.unwrap_or(resolved.provider);", "end": "default_plan: &plan,"}},
         {"path": "crates/vapord/src/state.rs", "range": {"start": "if req.provider.is_none()", "end": "provider_pinned = true;"}},
-        {"path": "crates/vapord/src/state.rs", "range": {"start": "if req.provider.is_some() && mission.is_none() {", "end": "if let Some((run, work_class, _)) = mission {"}},
+        {"path": "crates/vapord/src/state.rs", "range": {"start": "if provider_pinned && mission.is_none() {", "end": "if let Some((run, work_class, _)) = mission {"}},
         {"path": "crates/vapord/src/state.rs", "range": {"start": "if mission.is_none() && (!provider_pinned || selection.is_some()) {", "end": "provider = initial_provider;"}},
         {"path": "crates/vapord/src/model_dispatch.rs", "line": "order.retain(|family| pinned_provider.is_none_or(|p| family.provider() == p));"},
         {"path": "crates/vapor/src/command.rs", "range": {"start": "config.pin_initial_provider =", "end": "config.native_auto_review ="}},
