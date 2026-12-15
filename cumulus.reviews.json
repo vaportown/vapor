@@ -428,14 +428,14 @@
   "release.archive": {
     "assessment": "supported",
     "date": "2026-12-15",
-    "evidence": "At 062de4a2 with the Rex recovery changes, scripts/runtime-sizes.py accepted the GNU, both musl, and Apple silicon packages at each updated limit, and rejected one byte above each runtime, combined, or 6 MiB Trail cap. Synthetic commands shared one inode and the plugin host used another. Both scripts/test-release-archive.py paths run the same check before package_only. cargo test --workspace --test release_limits passed both tests and the guide table matches jq output. Historical measurements are unchanged.",
-    "fingerprint": "69e3f204579735641a56b4718987366fe8659c5290c6f5183097a77b881ca734"
+    "evidence": "At 2a15e774 with sizes from CI run 49611259759, scripts/runtime-sizes.py accepted the GNU, both musl, and Apple silicon packages at each updated limit, and rejected one byte above each runtime, combined, or 6 MiB Trail cap. Synthetic commands shared one inode and the plugin host used another. Both scripts/test-release-archive.py paths run the same check before package_only. cargo test --workspace --test release_limits passed both tests and the guide table matches jq output. Historical measurements are unchanged.",
+    "fingerprint": "81b8e5fe4de28b5e7c00b9a75d85904ca2374a203c3184607d305b20d648b28d"
   },
   "release.shares": {
     "assessment": "supported",
     "date": "2026-12-15",
-    "evidence": "At 062de4a2 with the Rex recovery changes, checked the guide against budgets.json, scripts/check-budgets.sh, and scripts/runtime-sizes.py. The CLI share limit is 7.625 MiB and the daemon share limit is 10.75 MiB. With separate builds saving 11 and 12 bytes, the fixture subtracted 5 and 6 bytes respectively from each role. It counted the shared image once and the separate plugin host once.",
-    "fingerprint": "8c981768d1024ae87063894183a23ff3eef16e4630b1f93e5565bb59061e03e7"
+    "evidence": "At 2a15e774 with sizes from CI run 49611259759, checked the guide against budgets.json, scripts/check-budgets.sh, and scripts/runtime-sizes.py. The CLI share limit is 7.625 MiB and the daemon share limit is 10.875 MiB. With separate builds saving 11 and 12 bytes, the fixture subtracted 5 and 6 bytes respectively from each role. It counted the shared image once and the separate plugin host once.",
+    "fingerprint": "eb32e4f99878b8876bb7b6327eb6a9f48e6bab9cf104dedfc19042cdb150d2d9"
   },
   "reset.background": {
     "assessment": "supported",
