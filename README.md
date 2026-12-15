@@ -69,7 +69,23 @@ Local use is free under [FSL-1.1-MIT](LICENSE). [Vapor Pro](https://vapor.town/p
 
 Install Vapor where Claude Code, Codex, or Antigravity will run. Sign in through that client first. If this machine has a Vapor service, [update it](#update) using the original installation method.
 
-Choose **one** installer for a new host. The Mac app includes Vapor Browser. Either command below installs the CLI and daemon.
+For a new host, choose the CLI alone or the Mac app with the CLI. Both include the local service. The app also includes Vapor Browser.
+
+### Ask your agent
+
+<!-- watch[install.first-run] -->
+```text
+Set up the Vapor CLI from https://github.com/vaportown/vapor
+on this machine. Check the OS, CPU, and any vapor on PATH.
+Reuse a working Vapor install. If another program owns that
+name or this host needs an upgrade, stop and show me the paths.
+On a new supported host, download https://vapor.town/install.sh
+to a temporary file. Stop on an error or an empty file.
+Inspect the installer, then run it with sh. Leave out --open.
+Check the installed binary with --version. Show me its path
+and the command to open Vapor in my terminal. Leave service
+setup and importing sign-ins to me. Do not edit my shell files.
+```
 
 ### Mac app and CLI
 

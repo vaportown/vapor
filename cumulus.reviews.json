@@ -206,8 +206,8 @@
   "install.first-run": {
     "assessment": "supported",
     "date": "2026-12-15",
-    "evidence": "In installer 20a78991, --open waits for a verified installation before launching its path. The terminal matrix exercised failed and empty transfers, an older copy on PATH, and interactive shells. At onboarding.rs cbdd7e9b and the panel at 8ccea180, the narrow and wide tmux replay covered quit during a stalled installation, service retry, explicit discovery, a missing sign-in, rescan, and routing details. The workspace tests recovered a lost import reply and kept a configured host in its workspace. The first-run journey passed all seven steps. The public installer predates --open until this change lands.",
-    "fingerprint": "6a27fee78b60c5746812f28e94fa34fd134d3ba54d0baad941fcc7150dcc0d65"
+    "evidence": "At f30d309, test-install-target.py and test-install-release-choice.py passed for scripts/install.sh and the script from vapor.town. With --open, only a successful install in a terminal ran the installed CLI, even with a different vapor on PATH. An isolated 0.7.37 install without --open printed its version on request. The first-run journey and onboarding tests covered consent, a failed import, retry, and a configured host.",
+    "fingerprint": "591894aceca316d87ef3dc2bbd36598a1e80f2f9df8e3717964313d1c4ed2186"
   },
   "install.glibc": {
     "assessment": "supported",

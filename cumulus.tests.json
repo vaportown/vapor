@@ -1,6 +1,20 @@
 {
   "version": 1,
   "cases": {
+    "setup.prompt": {
+      "kind": "document",
+      "path": "README.md",
+      "before": "Leave out --open.",
+      "after": "Add --open.",
+      "expect": ["install.first-run"]
+    },
+    "setup.heading": {
+      "kind": "document",
+      "path": "README.md",
+      "before": "### Ask your agent",
+      "after": "### Give the request to your agent",
+      "expect": []
+    },
     "health.approval-evidence-denominator": {
       "path": "crates/vapor-store/src/local_health/report.rs",
       "before": "self.per_thousand = Some(1_000.0 * self.numerator as f64 / self.denominator as f64);",
