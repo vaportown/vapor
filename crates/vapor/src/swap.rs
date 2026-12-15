@@ -2846,7 +2846,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
     }
 
     /// Where each client this session starts gets the session's token from. A client
-    /// started while the wrapper holds one sees it as `VAPOR_SESSION_TOKEN`.
+    /// started while the wrapper holds one sees it as `VAPOR_SESSION_TOKEN` and
+    /// `VAPOR_SESSION_CREDENTIAL`.
     pub fn with_session_token_source<F>(mut self, f: F) -> Self
     where
         F: Fn() -> Option<String> + Send + Sync + 'static,

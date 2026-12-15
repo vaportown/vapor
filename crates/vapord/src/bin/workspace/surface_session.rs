@@ -82,13 +82,11 @@ pub async fn sessions_view() -> Result<(), String> {
 /// from every HTTP reply: 0 = unavailable, 1 = invalid request or target,
 /// 2 = connection denied (for example by an OS sandbox).
 fn surface_error_pipe_status(error: &vapor_app_core::bindings::SurfaceError) -> u16 {
+    if vapor_app_core::network_session::is_connection_denied(error) {
+        return 2;
+    }
     match error {
         vapor_app_core::bindings::SurfaceError::Unavailable { .. } => 0,
-        vapor_app_core::bindings::SurfaceError::Invalid { message }
-            if message.contains("connection denied") =>
-        {
-            2
-        }
         vapor_app_core::bindings::SurfaceError::Invalid { .. } => 1,
     }
 }

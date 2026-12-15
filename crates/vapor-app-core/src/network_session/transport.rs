@@ -53,10 +53,13 @@ fn tls() -> Result<&'static Arc<rustls::ClientConfig>, &'static str> {
         .map_err(|e| *e)
 }
 
+pub(super) const LOCAL_CONNECTION_DENIED: &str = "local daemon connection denied";
+pub(super) const HOST_CONNECTION_DENIED: &str = "configured host connection denied";
+
 #[allow(dead_code)]
 pub(super) fn unix_connect_error(kind: std::io::ErrorKind) -> &'static str {
     match kind {
-        std::io::ErrorKind::PermissionDenied => "local daemon connection denied",
+        std::io::ErrorKind::PermissionDenied => LOCAL_CONNECTION_DENIED,
         std::io::ErrorKind::InvalidInput => "invalid local socket path",
         _ => "local daemon unavailable",
     }
@@ -64,7 +67,7 @@ pub(super) fn unix_connect_error(kind: std::io::ErrorKind) -> &'static str {
 
 pub(super) fn tcp_connect_error(kind: std::io::ErrorKind) -> &'static str {
     match kind {
-        std::io::ErrorKind::PermissionDenied => "configured host connection denied",
+        std::io::ErrorKind::PermissionDenied => HOST_CONNECTION_DENIED,
         std::io::ErrorKind::InvalidInput => "invalid host address",
         _ => "could not connect to configured host",
     }
