@@ -75,21 +75,38 @@ VAPORD_LONG_RUN=(
 # Every step selects what the timed run selects, so the test binaries it built are
 # reused, not rebuilt with other features.
 run_step() {
+  local -a pkg_args=()
+  if [[ -n "${VAPOR_LONG_TEST_PACKAGES:-}" ]]; then
+    read -r -a pkg_args <<< "${VAPOR_LONG_TEST_PACKAGES//$'\n'/ }"
+  fi
   case "$1" in
     pty)
       # The slowest PTY trials (LONG_RUN in crates/vapor/tests/e2e_pty_rotation.rs).
-      cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --workspace --exclude vapor-view-peers --test e2e_pty_rotation --quiet -- --ignored
+      if [[ "${#pkg_args[@]}" -gt 0 ]]; then
+        cargo test --manifest-path "$ROOT_DIR/Cargo.toml" "${pkg_args[@]}" --test e2e_pty_rotation --quiet -- --ignored
+      else
+        cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --workspace --exclude vapor-view-peers --test e2e_pty_rotation --quiet -- --ignored
+      fi
       ;;
     engine)
       # The program engine's costly tests (crates/vapor-program/tests/engine/long_run.rs).
-      cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --workspace --exclude vapor-view-peers --test engine --quiet -- --ignored
-      # Its unit tests that need the test probe (LONG_RUN_PROBE in the same file).
-      cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --workspace --exclude vapor-view-peers --lib --quiet -- --ignored engine_probe::
+      if [[ "${#pkg_args[@]}" -gt 0 ]]; then
+        cargo test --manifest-path "$ROOT_DIR/Cargo.toml" "${pkg_args[@]}" --test engine --quiet -- --ignored
+        cargo test --manifest-path "$ROOT_DIR/Cargo.toml" "${pkg_args[@]}" --lib --quiet -- --ignored engine_probe::
+      else
+        cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --workspace --exclude vapor-view-peers --test engine --quiet -- --ignored
+        # Its unit tests that need the test probe (LONG_RUN_PROBE in the same file).
+        cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --workspace --exclude vapor-view-peers --lib --quiet -- --ignored engine_probe::
+      fi
       ;;
     daemon_api)
       # Tests that run plugin processes, an installed copy, or real rename pauses
       # (crates/vapord/tests/long_run/mod.rs).
-      cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --workspace --exclude vapor-view-peers --test daemon_api --quiet -- --ignored
+      if [[ "${#pkg_args[@]}" -gt 0 ]]; then
+        cargo test --manifest-path "$ROOT_DIR/Cargo.toml" "${pkg_args[@]}" --test daemon_api --quiet -- --ignored
+      else
+        cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --workspace --exclude vapor-view-peers --test daemon_api --quiet -- --ignored
+      fi
       ;;
     vapord_lib)
       # Without names, --ignored would run every ignored unit test in the workspace,
@@ -98,7 +115,11 @@ run_step() {
         echo "VAPORD_LONG_RUN is empty" >&2
         exit 1
       fi
-      cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --workspace --exclude vapor-view-peers --lib --quiet -- --ignored --exact "${VAPORD_LONG_RUN[@]}"
+      if [[ "${#pkg_args[@]}" -gt 0 ]]; then
+        cargo test --manifest-path "$ROOT_DIR/Cargo.toml" "${pkg_args[@]}" --lib --quiet -- --ignored --exact "${VAPORD_LONG_RUN[@]}"
+      else
+        cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --workspace --exclude vapor-view-peers --lib --quiet -- --ignored --exact "${VAPORD_LONG_RUN[@]}"
+      fi
       ;;
     *)
       echo "unknown step: $1 (steps: pty engine daemon_api vapord_lib)" >&2

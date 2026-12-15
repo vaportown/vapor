@@ -823,15 +823,19 @@ impl DaemonState {
             return Ok(db.clone());
         }
         let db = match &self.inner.tasks_path {
-            None => VaporStore::open_in_memory(&self.inner.host_id.0),
+            None => VaporStore::open_in_memory_with_search_log(&self.inner.host_id.0),
             Some(legacy) => {
                 let path = self
                     .database_path()
                     .ok_or_else(|| io::Error::other("missing database path"))?;
-                VaporStore::open(&path, &self.inner.host_id.0).and_then(|db| {
-                    db.import_legacy_tasks_json_once(legacy)?;
-                    Ok(db)
-                })
+                if std::fs::symlink_metadata(legacy).is_ok() {
+                    VaporStore::open(&path, &self.inner.host_id.0).and_then(|db| {
+                        db.import_legacy_tasks_json_once(legacy)?;
+                        Ok(db)
+                    })
+                } else {
+                    VaporStore::open_with_search_log(&path, &self.inner.host_id.0)
+                }
             }
         }
         .map_err(io::Error::other)?;

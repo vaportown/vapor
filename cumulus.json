@@ -1704,7 +1704,7 @@
         {"path": "scripts/runtime-sizes.py", "range": {"start": "def measure(build, stage):", "end": "print(f\"PERF_METRIC {metric}={size / (1024 * 1024):.9f}\")"}},
         {"path": "scripts/check-budgets.sh", "line": "SIZES=\"$(python3 \"$ROOT_DIR/scripts/runtime-sizes.py\" \"$ROOT_DIR/target/release\" \"$release\")\""},
         {"path": "scripts/check-budgets.sh", "line": "ok = actual <= limit"},
-        {"path": ".github/workflows/ci.yml", "line": "run: bash scripts/check-budgets.sh --release"}
+        {"path": ".github/workflows/ci.yml", "line": "run: bash scripts/check-budgets.sh --release-budgets"}
       ],
       "terms": ["CLI share", "daemon share"],
       "review": "Compare vapor_bin_mb and vapord_bin_mb maxima with the guide. Trace the release budget step. Compare each reported share with the standalone size minus half the savings for odd and even byte counts."

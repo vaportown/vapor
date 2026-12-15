@@ -441,20 +441,26 @@ impl SqliteConn {
     pub fn open_file(path: &Path) -> Result<Self, String> {
         Self::configure(Self::file_connection(path)?)
     }
-    /// Seed a fresh test file before enabling WAL. Otherwise SQLite writes every
-    /// template page to the WAL and writes those pages again at checkpoint.
+    /// Seed a fresh test file from pre-migrated WAL or witness bytes, linking a
+    /// completed private sibling into place so racing openers preserve the winner.
     #[cfg(any(test, feature = "test-template"))]
-    pub(crate) fn copy_to_file(path: &Path, source: &Self) -> Result<bool, String> {
+    pub(crate) fn seed_bytes_to_file(path: &Path, bytes: &[u8]) -> Result<bool, String> {
+        use std::io::Write;
         use vapor_os::private_file::{Create, open};
 
-        // SQLite backup replaces its destination. Close the completed sibling before
-        // linking it into place so no other opener can see an empty or partial store.
+        sqlite_init();
         Self::prepare_parent(path)?;
-        let id = source.query("SELECT lower(hex(randomblob(16)))", &[])?[0].get_string(0);
-        let staged = path.with_file_name(format!(".vapor-{id}.db"));
-        drop(open(&staged, Create::New).map_err(|e| e.to_string())?);
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let staged = path.with_file_name(format!(".vapor-{}-{nanos}-{seq}.db", std::process::id()));
+        let mut file = open(&staged, Create::New).map_err(|e| e.to_string())?;
         let result = (|| {
-            drop(Self(Self::existing_file(&staged)?).copy_from(source)?);
+            file.write_all(bytes).map_err(|e| e.to_string())?;
+            drop(file);
             match std::fs::hard_link(&staged, path) {
                 Ok(()) => Ok(true),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
@@ -463,6 +469,16 @@ impl SqliteConn {
         })();
         let _ = std::fs::remove_file(staged);
         result
+    }
+    #[cfg(any(test, feature = "test-template"))]
+    pub(crate) fn open_existing_unsynced(path: &Path) -> Result<Self, String> {
+        sqlite_init();
+        let conn = Self::existing_file(path)?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))
+            .map_err(text)?;
+        conn.execute_batch("PRAGMA synchronous=OFF; PRAGMA foreign_keys=ON;")
+            .map_err(text)?;
+        Ok(Self(conn))
     }
     fn prepare_parent(path: &Path) -> Result<(), String> {
         let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
@@ -530,7 +546,7 @@ impl SqliteConn {
         conn.busy_timeout(std::time::Duration::from_secs(5))
             .map_err(text)?;
         conn.execute_batch(
-            "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;",
+            "PRAGMA synchronous=NORMAL; PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;",
         )
         .map_err(text)?;
         Ok(Self(conn))
