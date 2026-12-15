@@ -1042,6 +1042,7 @@ fn try_judges<'a, I: Iterator<Item = (&'a AccountRecord, bool)>>(
         }
     }
     let mut timed_out = false;
+    let mut repeated_timeout = false;
     for choice in &config.judges {
         review.check()?;
         let name = choice.provider.as_str();
@@ -1070,9 +1071,6 @@ fn try_judges<'a, I: Iterator<Item = (&'a AccountRecord, bool)>>(
         let left = window.saturating_sub(started.saturating_duration_since(start));
         let share = config.timeout.min(left / eligible.max(1));
         eligible = eligible.saturating_sub(1);
-        // Splitting 15 seconds four ways can time out every six-second reply.
-        // Leave room for a second attempt, or three in a full 30-second share.
-        let minimum = (share / 2).min(Duration::from_secs(10));
         let count = candidates.len();
         for (index, account) in candidates.into_iter().enumerate() {
             review.check()?;
@@ -1080,6 +1078,11 @@ fn try_judges<'a, I: Iterator<Item = (&'a AccountRecord, bool)>>(
             let remaining =
                 share.saturating_sub(attempt_started.saturating_duration_since(started));
             let remaining_candidates = u32::try_from(count - index).unwrap_or(u32::MAX);
+            // Splitting 15 seconds four ways can miss every six-second reply.
+            // After two timeouts, let retries reach more harnesses. Keep the
+            // first attempt on each new model long enough to get an answer.
+            let slots = if repeated_timeout && index > 0 { 4 } else { 2 };
+            let minimum = (share / slots).min(Duration::from_secs(10));
             let budget = (remaining / remaining_candidates).max(minimum.min(remaining));
             if budget.is_zero() {
                 timed_out = true;
@@ -1089,7 +1092,10 @@ fn try_judges<'a, I: Iterator<Item = (&'a AccountRecord, bool)>>(
             let result = run(choice, account, budget);
             review.check()?;
             let elapsed = clock().saturating_duration_since(attempt_started);
-            timed_out |= elapsed >= budget;
+            if elapsed >= budget {
+                repeated_timeout = timed_out;
+                timed_out = true;
+            }
             match result {
                 Err(error @ ReviewFailure::Deadline(_)) => return Err(error),
                 Ok(_) if elapsed >= budget => return Err(ReviewFailure::late_decision()),
@@ -4450,7 +4456,7 @@ mod tests {
             (3, 3, 0, 6_300, Some((0, 3))),
             (3, 0, 1, 13_500, Some((0, 1))),
             (3, 0, 2, 21_000, Some((1, 0))),
-            (3, 0, 6, 45_000, None),
+            (3, 0, 8, 45_000, None),
             (1, 0, 2, 26_000, Some((0, 2))),
         ] {
             let mut config = config.clone();
@@ -4491,6 +4497,45 @@ mod tests {
             } else {
                 assert!(matches!(result, Err(ReviewFailure::Deadline(_))));
             }
+        }
+    }
+
+    // spec[verify approval-request.judge.any-harness+2]
+    #[test]
+    fn a_late_harness_can_answer_after_repeated_timeouts() {
+        let mut config = JudgeConfig::default();
+        for choice in &mut config.judges {
+            choice.provider = ProviderKind::Claude;
+        }
+        let ready = ["a", "b", "c", "d"].map(|id| account(id, ProviderKind::Claude));
+        // Each reviewer sees the same silent harnesses before the one that answers.
+        for (choices, silent, elapsed, reviewer) in [(3, 2, 27_250, 1), (1, 3, 28_500, 0)] {
+            let mut config = config.clone();
+            config.judges.truncate(choices);
+            let start = Instant::now();
+            let now = std::cell::Cell::new(start);
+            let result = try_judges(
+                &config,
+                Review::ALWAYS,
+                vec![],
+                |_| ready.iter().map(|a| (a, false)),
+                |_, account, budget| {
+                    let delay = Duration::from_secs(1);
+                    if account.id != ready[silent].id || budget <= delay {
+                        now.set(now.get() + budget);
+                        return Err("timeout".into());
+                    }
+                    now.set(now.get() + delay);
+                    Ok(Verdict::Escalate {
+                        rationale: "ask".into(),
+                    })
+                },
+                || now.get(),
+            );
+            assert_eq!(now.get() - start, Duration::from_millis(elapsed));
+            let (_, judge) = result.unwrap();
+            assert_eq!(judge.account_id, ready[silent].id);
+            assert_eq!(judge.model, config.judges[reviewer].model);
         }
     }
 
