@@ -1482,10 +1482,7 @@ mod tests {
                 limited("Held until reset: weekly limit", Some(500)),
             ),
             ("later", limited(crate::ranking::LIMIT_SEEN, Some(900))),
-            (
-                "operator",
-                limited("Managed profile: unavailable", Some(500)),
-            ),
+            ("operator", limited("Local login unavailable", Some(500))),
             (
                 "held",
                 AccountReadiness::Held {

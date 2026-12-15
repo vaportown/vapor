@@ -319,7 +319,6 @@ const COMMANDS: &[CommandSpec] = &[
             "switch",
             "hold",
             "unhold",
-            "qualify",
             "rm",
             "claim-reset",
             "renew",

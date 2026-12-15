@@ -36,6 +36,18 @@ type Error = StatusCode;
 
 #[derive(Default)]
 pub(crate) struct Sessions(Mutex<HashMap<String, Presence>>);
+
+impl Sessions {
+    /// Returns the live wrapper's reported permission limits for `session_id` if a fresh
+    /// presence record exists on this daemon.
+    pub(crate) fn permission_limits(&self, session_id: &str) -> Option<Limits> {
+        let sessions = self.0.lock().ok()?;
+        sessions
+            .get(session_id)
+            .filter(|presence| presence.seen.elapsed() < FRESH)
+            .map(|presence| presence.limits)
+    }
+}
 struct Presence {
     subject: Subject,
     instance: String,

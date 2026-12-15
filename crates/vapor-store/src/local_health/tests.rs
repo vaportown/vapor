@@ -405,6 +405,97 @@ fn percentiles_and_rates_use_only_matching_evidence_and_merge_counts() {
     assert_eq!(report.approvals.autonomy.percent, None);
 }
 
+// spec[verify health.fuel.purpose]
+// spec[verify health.development.revisions]
+#[test]
+fn filtering_out_mission_debits_cannot_turn_a_summary_into_all_spending() {
+    let fixture = Fixture::new();
+    let host = fixture.health();
+    host.configure(true).unwrap();
+    let writer = host.writer().unwrap().unwrap();
+    let mission = Scope {
+        mission: Some("example"),
+        ..Scope::default()
+    };
+    // Settlement records the run. Digests record the provider conversation.
+    let run = Scope {
+        session: Some("mission-0123456789abcdef0123456789abcdef"),
+        ..mission
+    };
+    let digest = Scope {
+        session: Some("codex:0123456789abcdef01234567"),
+        harness: Some("helper"),
+        model: Some("summary"),
+        ..mission
+    };
+    for build in ["old", "new"] {
+        for (scope, purpose, microfuel) in
+            [(run, Purpose::User, 9900), (digest, Purpose::System, 100)]
+        {
+            writer
+                .append(scope, &Sample::Fuel { purpose, microfuel }, None, build, 10)
+                .unwrap();
+        }
+    }
+    for scope in [Scope::default(), mission] {
+        let report = host.read(scope, "new", 11).unwrap();
+        for window in [report.previous.unwrap(), report.current] {
+            let fuel = window.fuel;
+            assert_eq!(fuel.system_share_of_classified.percent, Some(1.0));
+            assert_eq!(fuel.coverage.percent, Some(100.0));
+            assert!(
+                serde_json::to_value(fuel)
+                    .unwrap()
+                    .get("ratios_unavailable")
+                    .is_none()
+            );
+        }
+    }
+    let all = Scope::default();
+    let run_only = Scope {
+        session: run.session,
+        ..all
+    };
+    let conversation = Scope {
+        session: digest.session,
+        ..all
+    };
+    let harness = Scope {
+        harness: digest.harness,
+        ..all
+    };
+    let model = Scope {
+        model: digest.model,
+        ..all
+    };
+    for (scope, amounts) in [
+        (run_only, (9900, 0)),
+        (conversation, (0, 100)),
+        (harness, (0, 100)),
+        (model, (0, 100)),
+        (digest, (0, 100)),
+    ] {
+        let report = host.read(scope, "new", 11).unwrap();
+        for window in [report.previous.unwrap(), report.current] {
+            let fuel = window.fuel;
+            assert_eq!((fuel.user_microfuel, fuel.system_microfuel), amounts);
+            for share in [&fuel.system_share_of_classified, &fuel.coverage] {
+                assert_eq!(share.percent, None, "filtered amounts {amounts:?}");
+                // Mac also derives the percentage from the two integers.
+                assert_eq!((share.numerator, share.denominator), (0, 0));
+            }
+            assert_eq!(
+                serde_json::to_value(fuel).unwrap()["ratios_unavailable"],
+                if scope.session.is_some() {
+                    "different_session_ids"
+                } else {
+                    "mission_work_untagged"
+                }
+            );
+        }
+    }
+}
+
 // spec[verify health.sample.evidence]
 #[test]
 fn concurrent_starts_share_one_opt_in_without_losing_a_permit_on_last_close() {
@@ -724,6 +815,58 @@ fn account_verification_and_provider_latency_use_separate_outcomes_and_endpoints
         Some(75.0)
     );
     assert_eq!(window.output.tokens_per_second.count, 0);
+}
+
+// spec[verify health.lifecycle.stages]
+// spec[verify health.development.revisions]
+#[test]
+fn each_failed_sign_in_has_one_last_measured_stage_in_its_own_build() {
+    use AccountOutcome::*;
+    let fixture = Fixture::new();
+    let health = fixture.health();
+    health.configure(true).unwrap();
+    let writer = health.writer().unwrap().unwrap();
+    let target = Scope {
+        harness: Some("target"),
+        ..Scope::default()
+    };
+    for (build, outcome, check_ms, authentication_ms, verification_ms) in [
+        ("old", Verified, Some(1), Some(2), Some(3)),
+        ("new", Failed, Some(0), None, None),
+        ("new", Failed, Some(1), Some(0), None),
+        ("new", WrongAccount, Some(1), Some(2), Some(0)),
+        ("new", Failed, Some(1), Some(2), Some(3)),
+        ("new", Failed, None, None, None),
+        ("new", Verified, Some(1), Some(2), Some(3)),
+        ("new", Refused, Some(1), None, None),
+        ("new", Unconfirmed, Some(1), Some(2), Some(3)),
+    ] {
+        let sample = Sample::AccountChange {
+            outcome,
+            elapsed_ms: 6,
+            check_ms,
+            authentication_ms,
+            verification_ms,
+        };
+        writer.append(target, &sample, None, build, 10).unwrap();
+    }
+    let report = health.read(target, "new", 11).unwrap();
+    let changes = &report.current.account_changes;
+    assert_eq!(
+        (changes.failure.numerator, changes.failure.denominator),
+        (5, 6)
+    );
+    let data = serde_json::to_value(report).unwrap();
+    assert_eq!(
+        data["current"]["account_changes"]["last_stage_on_failure"],
+        serde_json::json!({"check":1,"authentication":1,"verification":2,"unmeasured":1}),
+    );
+    assert_eq!(data["previous"]["account_changes"]["verified"], 1);
+    assert!(
+        data["previous"]["account_changes"]
+            .get("last_stage_on_failure")
+            .is_none()
+    );
 }
 
 #[test]

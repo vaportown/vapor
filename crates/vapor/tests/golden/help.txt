@@ -89,7 +89,6 @@ USAGE:
       Vapor Browser profile after active sessions on the slot finish.
   vapor harness hold <harness-id> [--reason <reason>] [--until <time>]
   vapor harness unhold <harness-id>
-  vapor harness qualify <managed-codex-id>
   vapor harness rm <harness-id> [--force]
   vapor harness claim-reset <harness-id>
   vapor harness renew <harness-id>

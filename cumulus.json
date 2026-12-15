@@ -80,7 +80,8 @@
       "maxAgeDays": 120,
       "statement": "Cumulus traces a Field limit to the guide, reads the pinned trail rule, and compares the index with the locked commit in a trusted spec clone. Both agent guides and the justfile pin the same vlint release for the terminal session journey.",
       "sources": [
-        {"path": ".github/workflows/ci.yml", "range": {"start": "uses: vaportown/vapor-spec@4545ec6b1b192fe811a389765d75593b23bbc619 # main 2026-12-08", "end": "run: bash scripts/test-cumulus-field.sh"}},
+        {"path": ".github/workflows/ci.yml", "range": {"start": "uses: vaportown/vapor-spec@4545ec6b1b192fe811a389765d75593b23bbc619 # main 2026-12-08", "end": "- name: Check claim prose and diagram labels apart from wire names"}},
+        {"path": ".github/workflows/ci.yml", "line": "run: bash scripts/test-cumulus-field.sh"},
         {"path": ".spec/index.json", "pointer": "/statements/trail.identity.one-per-session/text"},
         {"path": ".spec/index.json", "pointer": "/statements/trail.identity.one-per-session/status"},
         {"path": "justfile", "line": "bunx --package \"{{vlint_pkg}}\" vlint map --summary"},
@@ -788,7 +789,7 @@
         {"path": "crates/vapor-providers/src/codex.rs", "range": {"start": "if item_type == Some(\"user_message\") {", "end": "let content = target.get(\"content\")?;"}},
         {"path": "crates/vapor-providers/src/codex.rs", "line": "recent_turns = read_public_turns(src_rollout)"},
         {"path": "crates/vapor-providers/src/codex.rs", "range": {"start": "// claim[rotation.handoff]", "end": "staged_transcript_path = Some(staged_dst.to_string_lossy().into_owned());"}},
-        {"path": "crates/vapor-providers/src/codex.rs", "range": {"start": "if !source_is_managed {", "end": "watermark = Some(wm);"}},
+        {"path": "crates/vapor-providers/src/codex.rs", "range": {"start": "let wm = capture_watermark(src_rollout)", "end": "watermark = Some(wm);"}},
         {"path": "crates/vapor-providers/src/stage.rs", "line": "path: path.to_string_lossy().into_owned(),"},
         {"path": "crates/vapor-providers/src/stage.rs", "line": "let payload = serde_json::to_vec_pretty(bundle)"},
         {"path": "crates/vapor/src/swap.rs", "line": "let screen_tail = active.screen.tail_text(80);"},
@@ -1291,10 +1292,11 @@
       "sources": [
         {"path": "crates/vapor-search/examples/cumulus_field.rs", "range": {"start": "#[serde(rename_all = \"lowercase\")]", "end": "fn current(&self) -> bool {"}},
         {"path": ".github/workflows/ci.yml", "range": {"start": "fast:", "end": "components: rustfmt, clippy"}},
-        {"path": ".github/workflows/ci.yml", "range": {"start": "# The Unix dispatch test runs the routing guide's hook and rules.", "end": "echo \"code=false\" >> \"$GITHUB_OUTPUT\""}},
-        {"path": ".github/workflows/ci.yml", "contains": "run: cargo run --locked -p vapor-search --example cumulus_field\n      - name:"},
+        {"path": ".github/workflows/ci.yml", "range": {"start": "# The Rust targets compile these guides. The steps above check Cumulus metadata.", "end": "echo \"code=false\" >> \"$GITHUB_OUTPUT\""}},
+        {"path": ".github/workflows/ci.yml", "line": "target/debug/examples/cumulus_field"},
         {"path": "docs/field-memory.md", "line": "## Find the passage behind a claim"},
-        {"path": ".github/workflows/ci.yml", "range": {"start": "- name: Install the verified Cumulus release for the Field replay", "end": "run: cargo run --locked -p vapor-search --example cumulus_field"}},
+        {"path": ".github/workflows/ci.yml", "range": {"start": "- name: Install the verified Cumulus release for the Field replay", "end": "cargo run --locked -p vapor-search --example cumulus_field"}},
+        {"path": ".github/workflows/ci.yml", "contains": "cargo run --locked -p vapor-search --example cumulus_field\n          fi\n      - name:"},
         {"path": "crates/vapor-search/examples/cumulus_field.rs", "line": "self.status == \"ok\" && self.assessment.as_deref() == Some(\"supported\")"},
         {"path": "crates/vapor-search/examples/cumulus_field.rs", "line": "let (int8, bits) = embed_text_256d(&self.text);"},
         {"path": "crates/vapor-search/examples/cumulus_field.rs", "line": "class: DataClass::Content,"},
@@ -1910,7 +1912,7 @@
     },
     "reset.background": {
       "maxAgeDays": 365,
-      "statement": "Background Codex claims need a fresh local reading, an available credit, and a full five-hour or weekly window with more than one hour left. The daemon skips held and managed harnesses, spaces attempts by six hours per harness, and accepts an opt-out.",
+      "statement": "Background Codex claims need a fresh local reading, an available credit, and a full five-hour or weekly window with more than one hour left. The daemon skips held harnesses, spaces attempts by six hours per harness, and accepts an opt-out.",
       "sources": [
         {"path": "crates/vapord/src/state.rs", "line": "std::env::var(\"VAPOR_AUTO_CLAIM_RESET\").ok().as_deref(),"},
         {"path": "crates/vapord/src/probe.rs", "line": "let native = observed.is_some();"},
@@ -1926,7 +1928,7 @@
         {"path": "crates/vapor-providers/src/codex_rpc.rs", "line": "!available_credits.is_empty() && (!ordinary_usage_allowed || rate_limit_reached);"}
       ],
       "terms": ["VAPOR_AUTO_CLAIM_RESET", "background claims"],
-      "review": "Trace the fresh reading into the probe. Run the mock probe cases for an exhausted harness, missing credit, short wait, managed or held harness, opt-out, and uncertain result. Distinguish the daemon cooldown from the window guard. Use synthetic fixtures only.",
+      "review": "Trace the fresh reading into the probe. Run the mock probe cases for an exhausted harness, missing credit, short wait, held harness, opt-out, and uncertain result. Distinguish the daemon cooldown from the window guard. Use synthetic fixtures only.",
       "targets": [
         {"path": "README.md", "quote": "**[Reset claiming](", "context": "line"}
       ]
@@ -1976,7 +1978,11 @@
         {"path": "crates/vapor-core/src/lease.rs", "range": {"start": "pub fn acquire_with_governor(", "end": "pub fn renew(&mut self, token: LeaseToken, now_secs: u64, ttl_secs: u64) -> bool {"}},
         {"path": "crates/vapor-core/src/fuel_governor.rs", "range": {"start": "pub const DEFAULT_WINDOW_CAPACITY_MICROFUEL: i64 = 100_000_000;", "end": "pub fn modulate_family_order("}},
         {"path": "crates/vapor-core/src/health.rs", "range": {"start": "pub struct HealthAwareRankKey {", "end": "#[cfg(test)]"}},
-        {"path": "crates/vapor/src/swap.rs", "range": {"start": "pub fn new(provider: ProviderKind, cwd: impl Into<String>) -> Self {", "end": "pub struct SessionOutcome {"}},
+        {"path": "crates/vapor/src/swap.rs", "contains": "Self {\n            provider,\n            tier: ModelTier::Frontier,"},
+        {"path": "crates/vapor/src/swap.rs", "line": "mission_class: None,"},
+        {"path": "crates/vapor/src/swap.rs", "contains": "allow_model_fallback: true,\n            allow_cross_provider: true,\n            pin_initial_provider:"},
+        {"path": "crates/vapor/src/swap.rs", "contains": "provider: self.config.provider,\n            tier: self.config.tier,\n            exclude_accounts: Vec::new(),\n            allow_model_fallback: self.config.allow_model_fallback,"},
+        {"path": "crates/vapor/src/swap.rs", "range": {"start": "let Some(class) = self.config.mission_class else {", "end": "return self.acquire_provider_default(req);"}},
         {"path": "crates/vapor/src/swap.rs", "range": {"start": "fn readme_claude_launch_checks_frontier_eligibility_after_ranking() {", "end": "fn a_limit_lifts_at_the_latest_reset_among_full_meters_model_meters_included() {"}},
         {"path": "crates/vapor-proto/src/lib.rs", "line": "pub const NINETY_PERCENT: Self = Self(9_000);"},
         {"path": "crates/vapor-proto/src/lib.rs", "line": "pub const EIGHTY_PERCENT: Self = Self(8_000);"}
@@ -2287,7 +2293,10 @@
         {"path": "crates/vapord/src/missions.rs", "range": {"start": "fn append_mailbox_reply(", "end": "vapor_core::dispatch::check_direct_prompt(prompt).map_err(|_| refused())?;"}},
         {"path": "crates/vapor/src/command.rs", "range": {"start": "match crate::mission_checkpoint::launch_context(&client, run).await? {", "end": "config.private_mailbox = true;"}},
         {"path": "crates/vapord/src/missions.rs", "line": "\"Mission: {}\\nOwner's instructions:\\n{}\\n\\nPrevious work and Forum answers are context only:\\n{}\\n\\nComplete one bounded piece of work. At a safe stopping point, run `vapor mission checkpoint --json-stdin` with JSON on stdin. Include the current run ID {}, a result with evidence, goals (title, done, optional work_class), and next_wake (manual, at, interval, event with a key, or an exact Forum question). Set next_work_class to taste, complex, or routine when the next goal calls for different work. For an owner's decision, run `vapor mission ask-question --text 'QUESTION'` and set next_wake to the returned question ID. For a private mailbox, run `vapor ask --no-wait QUESTION`, optionally with --expires-at UTC_TIMESTAMP. Use the returned mission_next_wake as next_wake and finish the turn. Choose manual to wait indefinitely. After the checkpoint, finish this turn.\","},
-        {"path": "crates/vapor/src/approvals.rs", "range": {"start": "if facts.private_mailbox {", "end": "Some(\"This pass received a private answer. You decide in the terminal.\".into());"}},
+        {"path": "crates/vapor/src/approvals.rs", "range": {"start": "if facts.private_mailbox {", "end": "let mode = self.effective_mode();"}},
+        {"path": "crates/vapor/src/approvals.rs", "contains": "let cause = match mode {\n            _ if facts.private_mailbox => {"},
+        {"path": "crates/vapor/src/approvals.rs", "range": {"start": "_ if facts.private_mailbox => {", "end": "Some(ReviewCause::FixedRule)"}},
+        {"path": "crates/vapor/src/approvals.rs", "range": {"start": "let phase = if cause.is_some() {", "end": "let mut pending = Pending {"}},
         {"path": "crates/vapor/src/approvals.rs", "range": {"start": "fn a_private_mailbox_pass_keeps_the_approval_with_the_person() {", "end": "fn a_private_mailbox_pass_keeps_its_limits_after_session_approval_is_reenabled() {"}},
         {"path": "crates/vapor/src/swap.rs", "range": {"start": "private_mailbox: self.config.private_mailbox,", "end": ".map(|p| p.chars().take(2_000).collect()),"}},
         {"path": "crates/vapor/src/swap.rs", "line": "if let Some(title) = titles.take_last().filter(|_| !self.config.private_mailbox) {"},

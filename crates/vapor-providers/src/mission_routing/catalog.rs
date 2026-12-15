@@ -66,17 +66,13 @@ fn read(
         account: a.id.clone(),
         provider: a.provider,
     };
-    // A managed seat's executable here is Node, not the client chosen by its manager.
-    // Only the authority can tell whether the managed build or work profile changed.
-    let cacheable = managed_seat(a).is_none();
     let deadline = deadline.min(Instant::now() + PROBE_TIMEOUT);
     for attempt in 0..2 {
         let stamp = Instant::now();
         if stamp >= deadline {
             break;
         }
-        if cacheable
-            && discovery == Discovery::Preview
+        if discovery == Discovery::Preview
             && attempt == 0
             && let Ok(cache) = CACHE.lock()
             && let Some((time, offers)) = cache.get(&key)
@@ -101,7 +97,7 @@ fn read(
             continue;
         }
         let profile_key = key.profile_key.clone();
-        if cacheable && let Ok(mut cache) = CACHE.lock() {
+        if let Ok(mut cache) = CACHE.lock() {
             cache.retain(|_, (time, _)| stamp.saturating_duration_since(*time) < TTL);
             if cache.get(&key).is_none_or(|(time, _)| *time <= stamp) {
                 cache.remove(&key);

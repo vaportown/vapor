@@ -44,6 +44,162 @@ pub struct JudgeChoice {
     pub model: String,
 }
 
+/// What Vapor does with a request for permission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ApprovalMode {
+    /// A judge decides, and Vapor presses the choice it approves.
+    #[default]
+    Auto,
+    /// A judge decides and its verdict is recorded, but every request goes to the person.
+    Review,
+    /// Every request goes to the person without a judge.
+    Off,
+}
+
+impl ApprovalMode {
+    /// Reads `auto`, `review` or `off`.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "auto" | "on" => Some(Self::Auto),
+            "review" | "log" | "log-only" => Some(Self::Review),
+            "off" | "ask" | "none" => Some(Self::Off),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Review => "review",
+            Self::Off => "off",
+        }
+    }
+}
+
+/// The mode Vapor runs in when nothing chooses another.
+pub const DEFAULT_MODE: ApprovalMode = ApprovalMode::Auto;
+
+/// How a session handles requests for permission, and who judges them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovalSettings {
+    pub mode: ApprovalMode,
+    pub judges: JudgeConfig,
+    /// Approve clearly benign workspace operations locally in < 1 ms without calling a model.
+    pub fast_allow: bool,
+}
+
+impl Default for ApprovalSettings {
+    fn default() -> Self {
+        Self {
+            mode: DEFAULT_MODE,
+            judges: JudgeConfig::default(),
+            fast_allow: true,
+        }
+    }
+}
+
+/// `~/.config/vapor/approvals.json`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SettingsFile {
+    mode: Option<String>,
+    judges: Option<Vec<JudgeChoice>>,
+    elevated_judges: Option<Vec<JudgeChoice>>,
+    timeout_secs: Option<u64>,
+    fast_allow: Option<bool>,
+    local_ml: Option<bool>,
+}
+
+impl ApprovalSettings {
+    /// Where the settings file lives under `home`.
+    #[must_use]
+    pub fn path(home: &Path) -> PathBuf {
+        home.join(".config/vapor/approvals.json")
+    }
+
+    /// The settings from `file` (the settings file's text, or why it could not be read;
+    /// `None` when there is none), then `VAPOR_APPROVALS`, each overriding the one before.
+    /// A file that exists but cannot be read or understood, and a mode word nobody knows,
+    /// turn approvals off: whoever wrote them meant something Vapor cannot tell.
+    pub fn resolve(
+        file: Option<Result<&str, String>>,
+        env_mode: Option<&str>,
+    ) -> (Self, Vec<String>) {
+        let mut settings = Self::default();
+        let mut problems = Vec::new();
+        match file {
+            None => {}
+            Some(Err(e)) => {
+                problems.push(format!("approvals.json could not be read: {e}; using off"));
+                settings.mode = ApprovalMode::Off;
+            }
+            Some(Ok(text)) => match serde_json::from_str::<SettingsFile>(text) {
+                Ok(file) => {
+                    if let Some(mode) = file.mode {
+                        settings.mode = ApprovalMode::parse(&mode).unwrap_or_else(|| {
+                            problems.push(format!("unknown approvals mode {mode:?}; using off"));
+                            ApprovalMode::Off
+                        });
+                    }
+                    if let Some(judges) = file.judges {
+                        settings.judges.judges = judges;
+                    }
+                    if let Some(elevated_judges) = file.elevated_judges {
+                        settings.judges.elevated_judges = elevated_judges;
+                    }
+                    if let Some(secs) = file.timeout_secs {
+                        settings.judges.timeout = Duration::from_secs(secs.clamp(5, 600));
+                    }
+                    if let Some(fast_allow) = file.fast_allow {
+                        settings.fast_allow = fast_allow;
+                    }
+                    if let Some(local_ml) = file.local_ml {
+                        settings.judges.local_ml = local_ml;
+                    }
+                }
+                Err(e) => {
+                    problems.push(format!("approvals.json is not valid: {e}; using off"));
+                    settings.mode = ApprovalMode::Off;
+                }
+            },
+        }
+        if let Some(mode) = env_mode.map(str::trim).filter(|m| !m.is_empty()) {
+            settings.mode = ApprovalMode::parse(mode).unwrap_or_else(|| {
+                problems.push(format!("unknown VAPOR_APPROVALS {mode:?}; using off"));
+                ApprovalMode::Off
+            });
+        }
+        (settings, problems)
+    }
+
+    /// The settings for this machine: `~/.config/vapor/approvals.json`, then
+    /// `VAPOR_APPROVALS`.
+    #[must_use]
+    pub fn load() -> (Self, Vec<String>) {
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        Self::load_from(home.as_deref())
+    }
+
+    /// Like [`Self::load`], reading `approvals.json` from an explicit `home` directory.
+    #[must_use]
+    pub fn load_from(home: Option<&Path>) -> (Self, Vec<String>) {
+        let file = home
+            .map(Self::path)
+            .and_then(|path| match fs::read_to_string(path) {
+                Ok(text) => Some(Ok(text)),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+                Err(e) => Some(Err(e.to_string())),
+            });
+        let env = std::env::var("VAPOR_APPROVALS").ok();
+        Self::resolve(
+            file.as_ref().map(|r| r.as_deref().map_err(Clone::clone)),
+            env.as_deref(),
+        )
+    }
+}
+
 /// Hard stop for an unanswered request, including local review and lookup.
 pub const REVIEW_LIMIT: Duration = Duration::from_secs(90);
 /// Extra time shared by all eligible judges beyond one configured timeout.
@@ -71,7 +227,7 @@ impl Default for JudgeConfig {
             judges: default_judges(),
             elevated_judges: elevated_judges(),
             timeout: Duration::from_secs(30),
-            local_ml: true,
+            local_ml: false,
             allow_model_fallback: true,
         }
     }
@@ -115,25 +271,11 @@ impl JudgeConfig {
     }
 }
 
-/// Fast small-model judges across all three providers so fallback works in any available
-/// harness configuration: Claude Sonnet (fast tier, zero tools), Antigravity Hydrogen
-/// (sandboxed `stream-json`), and Codex Terra (`exec --sandbox read-only`).
+/// Mid-tier (`Opus`/`Neon`/`Sol`) judges across all three providers so fallback works in
+/// any available harness configuration with reliable judgment and few false escalations.
 #[must_use]
 pub fn default_judges() -> Vec<JudgeChoice> {
-    vec![
-        JudgeChoice {
-            provider: ProviderKind::Claude,
-            model: "sonnet".into(),
-        },
-        JudgeChoice {
-            provider: ProviderKind::Antigravity,
-            model: "gemini-4-hydrogen-low".into(),
-        },
-        JudgeChoice {
-            provider: ProviderKind::Codex,
-            model: "gpt-6.1-terra".into(),
-        },
-    ]
+    elevated_judges()
 }
 
 /// Standard-tier (`Opus`/`Neon`/`Sol`) judges across all three providers, used when
@@ -171,6 +313,9 @@ const LOCAL_ML_DECIDE_TIMEOUT: Duration = Duration::from_secs(4);
 
 /// Timeout for a local `ml.sock` completion call.
 const LOCAL_ML_COMPLETE_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// Target for a cold start before repeated timeouts favor shorter retries.
+const MIN_ATTEMPT_BUDGET: Duration = Duration::from_secs(10);
 
 /// Maximum lifetime of an idle pre-warmed standby judge process.
 const MAX_STANDBY_AGE: Duration = Duration::from_secs(300);
@@ -359,6 +504,23 @@ impl JudgeStandby {
         lookup: impl FnOnce() -> Option<Vec<AccountRecord>> + Send + 'static,
     ) {
         self.activate_at(config, session, ml_socket_path(), current, lookup);
+    }
+
+    /// Prime one standby worker if this standby has not been activated yet.
+    ///
+    /// Unlike [`Self::activate`], repeated calls keep the existing generation and any
+    /// warm worker so concurrent reviews sharing a daemon-wide standby are never
+    /// invalidated by later requests.
+    pub fn ensure_activated(
+        &mut self,
+        config: JudgeConfig,
+        session: AccountId,
+        current: impl Fn() -> bool + Send + Sync + 'static,
+        lookup: impl FnOnce() -> Option<Vec<AccountRecord>> + Send + 'static,
+    ) {
+        if self.current.is_none() {
+            self.activate(config, session, current, lookup);
+        }
     }
 
     fn activate_at(
@@ -717,8 +879,8 @@ fn select_standby(
 
 /// Tries local on-device ML (when enabled and available), then each configured judge in
 /// order. Eligible judges share one timeout plus up to 15 seconds for fallback.
-/// Each gets at most its configured timeout. A quick failure leaves time for
-/// another ready harness. Slow attempts can use the share before every harness runs.
+/// Each gets at most its configured timeout. A quick failure leaves time
+/// for another harness. Slow attempts can use the share before every harness runs.
 /// The session's own harness comes last for each judge.
 ///
 /// # Errors
@@ -1021,6 +1183,35 @@ fn run_judge_with(
     try_judges(config, review, failures, pool, run, Instant::now)
 }
 
+// spec[impl approval-request.judge.any-harness+2]
+fn attempt_budget(
+    share: Duration,
+    remaining: Duration,
+    candidates: u32,
+    first: bool,
+    timeouts: u8,
+) -> Option<Duration> {
+    let floor = MIN_ATTEMPT_BUDGET.min(share);
+    let target = if timeouts >= 2 {
+        // After repeated timeouts, keep a longer turn for a new model
+        // and leave room for another harness on the same model.
+        floor.min(share / if first { 2 } else { 4 })
+    } else if timeouts == 1 && !first {
+        floor
+    } else if !first && floor.saturating_sub(remaining).as_secs() > 0 {
+        // Dispatch and a quick failure can use a fraction of a second.
+        // Count that cost against the deadline without dropping the retry.
+        return None;
+    } else if remaining <= MIN_ATTEMPT_BUDGET * 2 {
+        remaining
+    } else {
+        // Allow a reply at ten seconds to arrive before the cutoff.
+        MIN_ATTEMPT_BUDGET + Duration::from_secs(1)
+    };
+    let budget = (remaining / candidates).max(target.min(remaining));
+    (!budget.is_zero()).then_some(budget)
+}
+
 fn try_judges<'a, I: Iterator<Item = (&'a AccountRecord, bool)>>(
     config: &JudgeConfig,
     review: Review<'_>,
@@ -1041,8 +1232,8 @@ fn try_judges<'a, I: Iterator<Item = (&'a AccountRecord, bool)>>(
             eligible = eligible.saturating_add(1);
         }
     }
-    let mut timed_out = false;
-    let mut repeated_timeout = false;
+    let mut expired = false;
+    let mut timeouts = 0_u8;
     for choice in &config.judges {
         review.check()?;
         let name = choice.provider.as_str();
@@ -1077,24 +1268,21 @@ fn try_judges<'a, I: Iterator<Item = (&'a AccountRecord, bool)>>(
             let attempt_started = clock();
             let remaining =
                 share.saturating_sub(attempt_started.saturating_duration_since(started));
-            let remaining_candidates = u32::try_from(count - index).unwrap_or(u32::MAX);
-            // Splitting 15 seconds four ways can miss every six-second reply.
-            // After two timeouts, let retries reach more harnesses. Keep the
-            // first attempt on each new model long enough to get an answer.
-            let slots = if repeated_timeout && index > 0 { 4 } else { 2 };
-            let minimum = (share / slots).min(Duration::from_secs(10));
-            let budget = (remaining / remaining_candidates).max(minimum.min(remaining));
-            if budget.is_zero() {
-                timed_out = true;
+            if remaining.is_zero() {
+                expired = true;
                 failures.push(format!("{name}: review budget expired"));
                 break;
             }
+            let left = u32::try_from(count - index).unwrap_or(u32::MAX);
+            let Some(budget) = attempt_budget(share, remaining, left, index == 0, timeouts) else {
+                failures.push(format!("{name}: remaining budget below attempt floor"));
+                break;
+            };
             let result = run(choice, account, budget);
             review.check()?;
             let elapsed = clock().saturating_duration_since(attempt_started);
             if elapsed >= budget {
-                repeated_timeout = timed_out;
-                timed_out = true;
+                timeouts = timeouts.saturating_add(1);
             }
             match result {
                 Err(error @ ReviewFailure::Deadline(_)) => return Err(error),
@@ -1122,7 +1310,7 @@ fn try_judges<'a, I: Iterator<Item = (&'a AccountRecord, bool)>>(
     } else {
         failures.join("; ")
     };
-    Err(if timed_out {
+    Err(if expired || timeouts != 0 {
         ReviewFailure::Deadline(summary)
     } else {
         ReviewFailure::Unavailable(summary)
@@ -1262,16 +1450,13 @@ fn try_local_ml_judge_at(
                         && prob >= LOCAL_DECIDE_CONFIDENCE
                     {
                         let pct = (prob * 100.0).round();
+                        // Local ML is fast-approve-only when explicitly opted in: an
+                        // `escalate` verdict falls through to a mid-tier remote judge
+                        // instead of interrupting the person unilaterally.
                         let verdict = match parsed.selected.as_str() {
                             "approve" => Some(Verdict::Approve {
                                 rationale: format!(
                                     "Local decision model ({}, {pct:.0}% confidence).",
-                                    parsed.model_id
-                                ),
-                            }),
-                            "escalate" => Some(Verdict::Escalate {
-                                rationale: format!(
-                                    "Local decision model ({}, {pct:.0}% confidence) left this for you.",
                                     parsed.model_id
                                 ),
                             }),
@@ -1313,7 +1498,7 @@ fn try_local_ml_judge_at(
                 _ if review.check().is_err() => return None,
                 Ok((200, resp_body)) => {
                     if let Ok(parsed) = serde_json::from_slice::<MlCompleteWireResponse>(&resp_body)
-                        && let Ok(verdict) = parse_verdict(&parsed.text)
+                        && let Ok(verdict @ Verdict::Approve { .. }) = parse_verdict(&parsed.text)
                     {
                         return Some(Ok((
                             verdict,
@@ -2915,7 +3100,10 @@ mod tests {
 
     #[test]
     fn prewarm_requires_exact_harness_model_and_lifetime() {
-        let fast = default_judges()[1].clone();
+        let fast = JudgeChoice {
+            provider: ProviderKind::Antigravity,
+            model: "gemini-4-hydrogen-low".into(),
+        };
         let elevated = elevated_judges()[1].clone();
         let first = AccountId("first".into());
         let second = AccountId("second".into());
@@ -3003,9 +3191,11 @@ mod tests {
         let defaults = default_judges();
         assert_eq!(defaults.len(), 3);
         assert_eq!(defaults[0].provider, ProviderKind::Claude);
-        assert_eq!(defaults[0].model, "sonnet");
+        assert_eq!(defaults[0].model, "opus");
         assert_eq!(defaults[1].provider, ProviderKind::Antigravity);
+        assert_eq!(defaults[1].model, "gemini-4-neon-low");
         assert_eq!(defaults[2].provider, ProviderKind::Codex);
+        assert_eq!(defaults[2].model, "gpt-6.2-sol");
 
         let agy = agy_judge_argv("gemini-4-hydrogen-low");
         assert!(agy.contains(&"--sandbox".to_string()));
@@ -3070,7 +3260,10 @@ mod tests {
 
     #[test]
     fn local_ml_verdict_short_circuits_remote_harnesses() {
-        let config = JudgeConfig::default();
+        let config = JudgeConfig {
+            local_ml: true,
+            ..JudgeConfig::default()
+        };
         let (verdict, judge) = run_judge_with(
             &config,
             &[],
@@ -4403,6 +4596,103 @@ mod tests {
 
     // spec[verify approval-request.judge.any-harness+2]
     #[test]
+    fn a_fast_failure_can_retry_across_a_whole_second_boundary() {
+        let share = Duration::from_secs(25) / 3;
+        let left = share - Duration::from_millis(500);
+        assert_eq!(attempt_budget(share, left, 5, false, 0), Some(left));
+        let left = share - Duration::from_secs(1);
+        assert_eq!(attempt_budget(share, left, 5, false, 0), None);
+    }
+
+    // spec[verify approval-request.judge.any-harness+2]
+    #[test]
+    fn two_timeouts_leave_a_longer_turn_for_the_next_model() {
+        let share = Duration::from_secs(15);
+        let budget = |left, n, first, timeouts| attempt_budget(share, left, n, first, timeouts);
+        assert_eq!(budget(share, 4, true, 1), Some(share));
+        assert_eq!(budget(share, 4, true, 2), Some(share / 2));
+        assert_eq!(budget(share / 2, 3, false, 2), Some(share / 4));
+        assert_eq!(budget(share / 2, 1, false, 2), Some(share / 2));
+    }
+
+    // spec[verify approval-request.judge.any-harness+2]
+    #[test]
+    fn scheduling_time_cannot_cost_a_turn_at_the_attempt_floor() {
+        let ready: Vec<_> = (0..4)
+            .map(|n| account(&n.to_string(), ProviderKind::Claude))
+            .collect();
+        for (seconds, fast_failures, silent, reply_ms) in [
+            (5, 3, 0, 1_650),
+            (30, 0, 0, 10_500),
+            (30, 0, 2, 6_000),
+            (30, 0, 3, 1_000),
+        ] {
+            let mut config = JudgeConfig::default();
+            config.judges.truncate(1);
+            config.timeout = Duration::from_secs(seconds);
+            let start = Instant::now();
+            let at = std::cell::Cell::new(start);
+            let mut attempts = 0;
+            let result = try_judges(
+                &config,
+                Review::ALWAYS,
+                vec![],
+                |_| ready.iter().map(|a| (a, false)),
+                |_, _, budget| {
+                    attempts += 1;
+                    if attempts <= fast_failures {
+                        at.set(at.get() + Duration::from_millis(50));
+                        return Err("offline".into());
+                    }
+                    let reply = Duration::from_millis(reply_ms);
+                    if attempts <= fast_failures + silent || reply >= budget {
+                        at.set(at.get() + budget);
+                        return Err("timeout".into());
+                    }
+                    at.set(at.get() + reply);
+                    Ok(Verdict::Escalate {
+                        rationale: "ask".into(),
+                    })
+                },
+                || {
+                    let sample = at.get();
+                    at.set(sample + Duration::from_micros(1));
+                    sample
+                },
+            );
+            let (_, judge) =
+                result.unwrap_or_else(|e| panic!("{seconds}s, {silent} silent: {e:?}"));
+            assert_eq!(judge.account_id, ready[fast_failures + silent].id);
+            assert_eq!(attempts, fast_failures + silent + 1);
+            assert!(at.get() - start < config.timeout);
+        }
+    }
+
+    // spec[verify approval-request.judge.unavailable]
+    #[test]
+    fn a_sub_millisecond_share_can_expire_without_losing_the_deadline() {
+        let mut config = JudgeConfig::default();
+        config.judges.truncate(1);
+        config.timeout = Duration::from_micros(500);
+        let first = account("a", ProviderKind::Claude);
+        let at = std::cell::Cell::new(Instant::now());
+        let result = try_judges(
+            &config,
+            Review::ALWAYS,
+            vec![],
+            |_| std::iter::once((&first, false)),
+            |_, _, budget| {
+                assert_eq!(budget, config.timeout);
+                at.set(at.get() + budget);
+                Err("timeout".into())
+            },
+            || at.get(),
+        );
+        assert!(matches!(result, Err(ReviewFailure::Deadline(_))));
+    }
+
+    // spec[verify approval-request.judge.any-harness+2]
+    #[test]
     fn a_choice_splits_its_share_between_harnesses_and_stops_on_a_decision() {
         let config = JudgeConfig::default().effective_for(OversightLevel::Elevated);
         assert!(!config.local_ml && !config.allow_model_fallback);
@@ -4439,104 +4729,6 @@ mod tests {
         );
         assert!(matches!(result, Ok((Verdict::Escalate { .. }, _))));
         assert_eq!(attempts, [(first.id, 11_250), (second.id, 22_250)]);
-    }
-
-    // spec[verify approval-request.judge.any-harness+2]
-    #[test]
-    fn a_large_pool_leaves_time_to_answer_and_try_a_backup() {
-        let mut config = JudgeConfig::default();
-        for choice in &mut config.judges {
-            choice.provider = ProviderKind::Claude;
-        }
-        let ready = ["a", "b", "c", "d"].map(|id| account(id, ProviderKind::Claude));
-        let answer = Duration::from_secs(6);
-        // Choices, offline harnesses, silent attempts, elapsed ms, and who answered.
-        for (choices, offline, silent, elapsed, answered) in [
-            (3, 0, 0, 6_000, Some((0usize, 0usize))),
-            (3, 3, 0, 6_300, Some((0, 3))),
-            (3, 0, 1, 13_500, Some((0, 1))),
-            (3, 0, 2, 21_000, Some((1, 0))),
-            (3, 0, 8, 45_000, None),
-            (1, 0, 2, 26_000, Some((0, 2))),
-        ] {
-            let mut config = config.clone();
-            config.judges.truncate(choices);
-            let start = Instant::now();
-            let now = std::cell::Cell::new(start);
-            let mut attempts = 0;
-            let result = try_judges(
-                &config,
-                Review::ALWAYS,
-                vec![],
-                |_| ready.iter().map(|a| (a, false)),
-                |_, _, budget| {
-                    attempts += 1;
-                    if attempts <= offline {
-                        now.set(now.get() + Duration::from_millis(100));
-                        return Err("offline".into());
-                    }
-                    if attempts <= silent || budget <= answer {
-                        now.set(now.get() + budget);
-                        return Err("timeout".into());
-                    }
-                    now.set(now.get() + answer);
-                    Ok(Verdict::Escalate {
-                        rationale: "ask".into(),
-                    })
-                },
-                || now.get(),
-            );
-            assert_eq!(now.get() - start, Duration::from_millis(elapsed));
-            assert_eq!(attempts, offline + silent + usize::from(answered.is_some()));
-            if let Some((choice, harness)) = answered {
-                let (Verdict::Escalate { .. }, judge) = result.unwrap() else {
-                    panic!("lost the reviewer's decision");
-                };
-                assert_eq!(judge.account_id, ready[harness].id);
-                assert_eq!(judge.model, config.judges[choice].model);
-            } else {
-                assert!(matches!(result, Err(ReviewFailure::Deadline(_))));
-            }
-        }
-    }
-
-    // spec[verify approval-request.judge.any-harness+2]
-    #[test]
-    fn a_late_harness_can_answer_after_repeated_timeouts() {
-        let mut config = JudgeConfig::default();
-        for choice in &mut config.judges {
-            choice.provider = ProviderKind::Claude;
-        }
-        let ready = ["a", "b", "c", "d"].map(|id| account(id, ProviderKind::Claude));
-        // Each reviewer sees the same silent harnesses before the one that answers.
-        for (choices, silent, elapsed, reviewer) in [(3, 2, 27_250, 1), (1, 3, 28_500, 0)] {
-            let mut config = config.clone();
-            config.judges.truncate(choices);
-            let start = Instant::now();
-            let now = std::cell::Cell::new(start);
-            let result = try_judges(
-                &config,
-                Review::ALWAYS,
-                vec![],
-                |_| ready.iter().map(|a| (a, false)),
-                |_, account, budget| {
-                    let delay = Duration::from_secs(1);
-                    if account.id != ready[silent].id || budget <= delay {
-                        now.set(now.get() + budget);
-                        return Err("timeout".into());
-                    }
-                    now.set(now.get() + delay);
-                    Ok(Verdict::Escalate {
-                        rationale: "ask".into(),
-                    })
-                },
-                || now.get(),
-            );
-            assert_eq!(now.get() - start, Duration::from_millis(elapsed));
-            let (_, judge) = result.unwrap();
-            assert_eq!(judge.account_id, ready[silent].id);
-            assert_eq!(judge.model, config.judges[reviewer].model);
-        }
     }
 
     // spec[verify approval-request.judge.unavailable]
@@ -5789,9 +5981,11 @@ mod tests {
     #[test]
     fn elevated_oversight_switches_to_standard_tier_judges_and_skips_small_local_ml() {
         let base = JudgeConfig::default();
-        assert!(base.local_ml);
+        assert!(!base.local_ml);
         assert!(base.allow_model_fallback);
-        assert_eq!(base.judges[0].model, "sonnet");
+        assert_eq!(base.judges[0].model, "opus");
+        assert_eq!(base.judges[1].model, "gemini-4-neon-low");
+        assert_eq!(base.judges[2].model, "gpt-6.2-sol");
 
         let elevated = base.effective_for(OversightLevel::Elevated);
         assert!(!elevated.local_ml);
@@ -5803,6 +5997,55 @@ mod tests {
         assert_eq!(elevated.judges[1].model, "gemini-4-neon-low");
         assert_eq!(elevated.judges[2].provider, ProviderKind::Codex);
         assert_eq!(elevated.judges[2].model, "gpt-6.2-sol");
+    }
+
+    #[test]
+    fn multiple_accounts_per_provider_do_not_starve_attempt_budget() {
+        use std::cell::Cell;
+        let config = JudgeConfig::default();
+        let claude_accounts = [
+            account("claude:1", ProviderKind::Claude),
+            account("claude:2", ProviderKind::Claude),
+            account("claude:3", ProviderKind::Claude),
+            account("claude:4", ProviderKind::Claude),
+            account("claude:5", ProviderKind::Claude),
+        ];
+        let agy_account = [account("agy:1", ProviderKind::Antigravity)];
+        let codex_account = [account("codex:1", ProviderKind::Codex)];
+        let now = Cell::new(Instant::now());
+        let mut seen_budgets = Vec::new();
+        let result = try_judges(
+            &config,
+            Review::ALWAYS,
+            vec![],
+            |choice| {
+                let slice: &[AccountRecord] = match choice.provider {
+                    ProviderKind::Claude => &claude_accounts,
+                    ProviderKind::Antigravity => &agy_account,
+                    ProviderKind::Codex => &codex_account,
+                };
+                slice.iter().map(|a| (a, false))
+            },
+            |choice, account, budget| {
+                seen_budgets.push((choice.provider, account.id.0.clone(), budget));
+                if choice.provider == ProviderKind::Claude && account.id.0 == "claude:1" {
+                    // Fail fast on first Claude account (e.g. transient error); second
+                    // Claude account still receives a full viable budget (>= 12s).
+                    now.set(now.get() + Duration::from_secs(1));
+                    Err(ReviewFailure::Unavailable("rate limited".into()))
+                } else {
+                    now.set(now.get() + Duration::from_secs(2));
+                    Ok(Verdict::Approve {
+                        rationale: "Approved.".into(),
+                    })
+                }
+            },
+            || now.get(),
+        );
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(seen_budgets.len(), 2);
+        assert_eq!(seen_budgets[0].2, Duration::from_secs(15));
+        assert_eq!(seen_budgets[1].2, Duration::from_secs(14));
     }
 
     #[test]
@@ -5860,23 +6103,32 @@ mod tests {
         );
 
         let fake_ml_sock = tmp.path().join("ml.sock");
+        let ml_enabled = JudgeConfig {
+            local_ml: true,
+            ..JudgeConfig::default()
+        };
         assert!(skip_agy_standby(
-            &JudgeConfig::default(),
+            &ml_enabled,
             ProviderKind::Antigravity,
             Some(&fake_ml_sock),
         ));
         assert!(!skip_agy_standby(
             &JudgeConfig::default(),
+            ProviderKind::Antigravity,
+            Some(&fake_ml_sock),
+        ));
+        assert!(!skip_agy_standby(
+            &ml_enabled,
             ProviderKind::Claude,
             Some(&fake_ml_sock),
         ));
         assert!(!skip_agy_standby(
-            &JudgeConfig::default().effective_for(OversightLevel::Elevated),
+            &ml_enabled.effective_for(OversightLevel::Elevated),
             ProviderKind::Antigravity,
             Some(&fake_ml_sock),
         ));
         assert!(!skip_agy_standby(
-            &JudgeConfig::default(),
+            &ml_enabled,
             ProviderKind::Antigravity,
             Some(&tmp.path().join("missing.sock")),
         ));
@@ -6024,5 +6276,100 @@ mod tests {
             !standby_brain.exists(),
             "unused pre-warmed standby brain/<uuid> should be cleaned up on drop"
         );
+    }
+
+    #[test]
+    fn ensure_activated_preserves_generation_for_concurrent_tickets() {
+        let mut standby = JudgeStandby::default();
+        standby.ensure_activated(
+            JudgeConfig::default(),
+            AccountId("claude:a".into()),
+            || true,
+            || None,
+        );
+        let first = standby.ticket();
+        let gen_first = first.generation;
+        standby.ensure_activated(
+            JudgeConfig::default(),
+            AccountId("claude:b".into()),
+            || true,
+            || None,
+        );
+        let second = standby.ticket();
+        assert_eq!(second.generation, gen_first);
+        // Earlier ticket stays valid and is not aborted by a subsequent ensure_activated call.
+        let err = first
+            .review_while(&JudgeConfig::default(), &[], None, "prompt", || true)
+            .unwrap_err();
+        assert!(
+            !err.into_message().contains("left review"),
+            "ensure_activated must not cancel an already-issued ticket"
+        );
+    }
+
+    #[test]
+    fn try_judges_clamps_floor_to_share_and_preserves_unavailable_cause() {
+        use std::cell::Cell;
+
+        // Share is 6s (< MIN_ATTEMPT_BUDGET 10s). First candidate fails quickly after 2s
+        // (Unavailable). Remaining 4s < floor 6s -> breaks cleanly without flipping to Deadline.
+        let config = JudgeConfig {
+            judges: vec![JudgeChoice {
+                provider: ProviderKind::Claude,
+                model: "opus".into(),
+            }],
+            timeout: Duration::from_secs(6),
+            ..JudgeConfig::default()
+        };
+
+        let a1 = account("claude:1", ProviderKind::Claude);
+        let a2 = account("claude:2", ProviderKind::Claude);
+        let accounts = [a1, a2];
+        let base = Instant::now();
+        let elapsed_ms = Cell::new(0_u64);
+        let calls = Cell::new(0_u32);
+        let result = try_judges(
+            &config,
+            Review::ALWAYS,
+            Vec::new(),
+            |_| accounts.iter().map(|a| (a, false)),
+            |_, _, budget| {
+                calls.set(calls.get() + 1);
+                assert_eq!(budget, Duration::from_secs(6));
+                elapsed_ms.set(elapsed_ms.get() + 2_000);
+                Err(ReviewFailure::Unavailable("fast fail".into()))
+            },
+            || base + Duration::from_millis(elapsed_ms.get()),
+        );
+        assert_eq!(calls.get(), 1);
+        assert!(
+            matches!(result, Err(ReviewFailure::Unavailable(_))),
+            "expected Unavailable, got {result:?}"
+        );
+
+        // When first candidate fails immediately (0ms elapsed), remaining == floor == 6s
+        // so the second candidate IS tried with the full 6s share.
+        let elapsed_zero = Cell::new(0_u64);
+        let calls_zero = Cell::new(0_u32);
+        let second_wins = try_judges(
+            &config,
+            Review::ALWAYS,
+            Vec::new(),
+            |_| accounts.iter().map(|a| (a, false)),
+            |_, acc, budget| {
+                calls_zero.set(calls_zero.get() + 1);
+                assert_eq!(budget, Duration::from_secs(6));
+                if acc.id.0 == "claude:1" {
+                    Err(ReviewFailure::Unavailable("unavailable".into()))
+                } else {
+                    Ok(Verdict::Approve {
+                        rationale: "ok".into(),
+                    })
+                }
+            },
+            || base + Duration::from_millis(elapsed_zero.get()),
+        );
+        assert_eq!(calls_zero.get(), 2);
+        assert!(second_wins.is_ok(), "{second_wins:?}");
     }
 }

@@ -667,17 +667,6 @@ fn mark_session_lines(spec: &mut SpawnSpec, types: bool) {
 /// The session token the daemon issued for this session, once the wrapper holds one.
 pub type SessionTokenSource = Arc<dyn Fn() -> Option<String> + Send + Sync>;
 
-/// Optional GPG `pinentry` and OpenSSH `SSH_ASKPASS` handoff configuration for a wrapped PTY.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CredentialHandoffOptions {
-    /// Executable path invoked by OpenSSH as `SSH_ASKPASS`.
-    pub askpass_helper: PathBuf,
-    /// Local loopback socket path bound by the owning session.
-    pub socket_path: PathBuf,
-    /// When true, sets `SSH_ASKPASS_REQUIRE=force` so OpenSSH invokes the helper inside the PTY.
-    pub force_ssh_askpass: bool,
-}
-
 /// Configuration for a `PtySessionRunner` invocation.
 #[derive(Debug, Clone)]
 pub struct RunnerConfig {
@@ -726,8 +715,6 @@ pub struct RunnerConfig {
     pub continue_policy: ContinuationPolicy,
     /// How long supervision waits at each step. Shorten only for mock clients.
     pub pace: Pace,
-    /// Optional native GPG `pinentry` and `SSH_ASKPASS` handoff plumbing for child PTYs.
-    pub credential_handoff: Option<CredentialHandoffOptions>,
 }
 
 impl RunnerConfig {
@@ -776,7 +763,6 @@ impl RunnerConfig {
             native_auto_review: false,
             continue_policy: ContinuationPolicy::default(),
             pace: Pace::default(),
-            credential_handoff: None,
         }
     }
 }
@@ -879,6 +865,9 @@ struct LivePty {
     /// When the client's copy question was first on screen.
     copy_asked_at: Option<Instant>,
     choice_audit: crate::launch_choice::Tracker,
+    /// True when Vapor's native structured approval hook (`PreToolUse` / `PermissionRequest`)
+    /// was wired into this client launch.
+    native_hook_active: bool,
 }
 
 /// Whether a person typed while the client's copy question was on screen: since `asked`,
@@ -965,7 +954,6 @@ impl CopyWatch {
 }
 
 impl LivePty {
-    #[allow(clippy::too_many_arguments)]
     fn spawn(
         spec: &SpawnSpec,
         account: AccountRecord,
@@ -974,7 +962,6 @@ impl LivePty {
         session_id: &SessionId,
         mission_run_id: Option<&str>,
         observe_native: bool,
-        credential_handoff: Option<&CredentialHandoffOptions>,
     ) -> Result<Self, String> {
         let TermSize { rows, cols } = size;
         let pty_system = native_pty_system();
@@ -1017,21 +1004,6 @@ impl LivePty {
         }
         cmd.env("VAPOR_ACCOUNT_ID", &account.id.0);
         cmd.env(SESSION_ID_ENV, &session_id.0);
-        if let Some(handoff) = credential_handoff {
-            let env_pairs = vapor_os::credential_handoff::build_handoff_env(
-                &vapor_os::credential_handoff::HandoffEnvConfig {
-                    askpass_helper: &handoff.askpass_helper,
-                    socket_path: &handoff.socket_path,
-                    session_id: &session_id.0,
-                    gpg_tty: None,
-                    force_ssh_askpass: handoff.force_ssh_askpass,
-                },
-            )
-            .map_err(|e| format!("failed to configure credential handoff environment: {e}"))?;
-            for (k, v) in env_pairs {
-                cmd.env(k, v);
-            }
-        }
 
         let child = pair
             .slave
@@ -1153,6 +1125,7 @@ impl LivePty {
             forks: false,
             copy_asked_at: None,
             choice_audit: Default::default(),
+            native_hook_active: false,
         })
     }
 
@@ -1181,6 +1154,7 @@ impl LivePty {
         }
         let previous = self.approval_progress.take();
         if view.folder_question.is_some()
+            || view.model_change
             || view.account_copy.is_some()
             || is_limit_state(view.classification).is_some()
         {
@@ -1469,6 +1443,8 @@ impl LivePty {
         // else the client reports.
         if self.blocked_handoff.is_some() || answering {
             None
+        } else if view.model_change {
+            Some("This model is unavailable. Review the change in the Codex terminal.")
         } else if view.folder_question.is_some() {
             Some("Asking whether to work in this folder")
         } else if view.account_copy.is_some() {
@@ -2347,8 +2323,9 @@ impl JudgeActivation {
         policy: SessionPolicy,
         account: &AccountId,
         oversight: vapor_core::approval::OversightLevel,
+        hook_owned: bool,
     ) -> bool {
-        if !policy.enabled {
+        if !policy.enabled || hook_owned {
             return self.0.take().is_some();
         }
         if let Some((previous, session, level)) = &self.0
@@ -3110,6 +3087,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             .with_oversight(oversight),
         );
         approver.apply_session_policy(last_policy.enabled, false, now_secs());
+        approver.set_hook_owned(active.native_hook_active);
         let (judged_tx, judged_rx) = mpsc::channel::<(SessionPolicy, String, ReviewResult)>();
         let mut facts = SessionFacts {
             private_mailbox: self.config.private_mailbox,
@@ -3540,6 +3518,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     approver.set_oversight(oversight);
                     let updated_judges = self.config.approvals.judges.effective_for(oversight);
                     approver.set_judge_deadline(updated_judges.review_deadline());
+                    approver.set_hook_owned(active.native_hook_active);
                     park = None;
                     limit_input = None;
                     menu_input = None;
@@ -3585,11 +3564,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     if still_at_limit {
                         let wait = self.rewalk_wait(&active.account.id);
                         park = Some(Park::new(Instant::now() + wait));
-                        let notice = format!(
-                            "\r\n[vapor] No harness has capacity. Waiting for a limit to \
-                             reset; Vapor tries the other harnesses again in {}.\r\n",
-                            wait_words(wait)
-                        );
+                        let notice = rotation_wait_notice(wait, &self.switch_misses.borrow());
                         host_out
                             .write_all(notice.as_bytes())
                             .and_then(|()| host_out.flush())
@@ -3635,11 +3610,14 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 last_policy = policy;
             }
             if may_prewarm
-                && approver
-                    .activation
-                    .changed(policy, &active.account.id, oversight)
+                && approver.activation.changed(
+                    policy,
+                    &active.account.id,
+                    oversight,
+                    active.native_hook_active,
+                )
             {
-                if policy.enabled {
+                if policy.enabled && !active.native_hook_active {
                     let transport = Arc::clone(&self.transport);
                     let control = self.approval_control.clone();
                     approver.standby.activate(
@@ -4501,6 +4479,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         AdmissionResult::Admitted => None,
                         AdmissionResult::Limited(_) => Some(SwitchMiss::Limited),
                         AdmissionResult::TimedOut => Some(SwitchMiss::DidNotStart),
+                        AdmissionResult::ModelChange => Some(SwitchMiss::ModelChange),
                     };
                     if let Some(miss) = miss {
                         self.switch_misses
@@ -4517,9 +4496,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             now_secs: now_secs(),
                             reason,
                         },
-                        AdmissionResult::TimedOut => RotationInput::ReplacementTimedOut {
-                            now_secs: now_secs(),
-                        },
+                        AdmissionResult::TimedOut | AdmissionResult::ModelChange => {
+                            RotationInput::ReplacementTimedOut {
+                                now_secs: now_secs(),
+                            }
+                        }
                     };
                     let (next, _) = rotation.step(input);
                     queue.extend(next);
@@ -4772,7 +4753,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             .switch_misses
             .borrow()
             .iter()
-            .any(|(_, miss)| *miss == SwitchMiss::DidNotStart)
+            .any(|(_, miss)| matches!(miss, SwitchMiss::DidNotStart | SwitchMiss::ModelChange))
         {
             timing.failed();
         }
@@ -4968,7 +4949,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         account: AccountRecord,
         initial: bool,
     ) -> Result<LivePty, String> {
-        let mut spec = self.build_spawn_spec(&account, initial)?;
+        let (mut spec, native_hook_active) = self.build_spawn_spec_with_hook(&account, initial)?;
         give_session_token(
             &mut spec,
             self.session_token.as_ref().and_then(|token| token()),
@@ -5011,7 +4992,6 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             &self.config.session_id,
             self.config.mission_run_id.as_deref(),
             self.health.enabled(),
-            self.config.credential_handoff.as_ref(),
         )?;
         // Copying a conversation from another account is part of resuming it here, and is
         // answered with the client's other launch questions.
@@ -5024,6 +5004,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         pty.known_conversations = known;
         pty.resumed = resumed;
         pty.forks = forks;
+        pty.native_hook_active = native_hook_active;
         // The client's own answer for who is signed in, beside the profile's record. A
         // profile named by no folder is the client's default, which `CLAUDE_CONFIG_DIR`
         // would move, so the client is not asked about it.
@@ -5220,11 +5201,22 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             })
     }
 
+    #[cfg(test)]
     fn build_spawn_spec(
         &self,
         account: &AccountRecord,
         include_initial_prompt: bool,
     ) -> Result<SpawnSpec, String> {
+        Ok(self
+            .build_spawn_spec_with_hook(account, include_initial_prompt)?
+            .0)
+    }
+
+    fn build_spawn_spec_with_hook(
+        &self,
+        account: &AccountRecord,
+        include_initial_prompt: bool,
+    ) -> Result<(SpawnSpec, bool), String> {
         let adapter = adapter_for(account.provider);
         let route = self.mission_route.borrow();
         if self.config.mission_class.is_some()
@@ -5245,12 +5237,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             }
             None => self.config.extra_args.clone(),
         };
-        if !self.config.private_mailbox
+        let owned_auto_review = !self.config.private_mailbox
             && self.config.native_auto_review
             && self.config.approvals.mode == crate::approvals::ApprovalMode::Auto
-        {
-            crate::approvals::default_native_permissions(account.provider, &mut extra);
-        }
+            && crate::approvals::default_native_permissions(account.provider, &mut extra);
         if include_initial_prompt
             && let Some(prompt) = self
                 .config
@@ -5345,31 +5335,53 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             r.bind_spawn(&mut spec)?;
         }
         // Every client of the session gets it, the first and each one after a switch.
+        let home = spec
+            .env
+            .iter()
+            .rev()
+            .find(|(k, _)| k == "HOME")
+            .map(|(_, v)| std::ffi::OsString::from(v))
+            .or_else(|| std::env::var_os("HOME"))
+            .filter(|h| !h.is_empty());
         if self.config.primer {
-            // The client's own home: a launch can set HOME for an isolated profile.
-            let home = spec
-                .env
-                .iter()
-                .rev()
-                .find(|(k, _)| k == "HOME")
-                .map(|(_, v)| std::ffi::OsString::from(v))
-                .or_else(|| std::env::var_os("HOME"))
-                .filter(|h| !h.is_empty());
             vapor_providers::primer::apply(
                 account.provider,
                 &mut spec,
                 home.as_deref().map(Path::new),
             );
         }
-        Ok(match &self.spawn_customizer {
+        // Wire native structured approval hooks (`PreToolUse` on Antigravity,
+        // `PermissionRequest` on Claude Code) whenever Vapor owns native auto-review
+        // on a real direct client launch (skipping mock test harnesses).
+        let native_hook_active = if owned_auto_review
+            && self.judge.is_none()
+            && self.spawn_customizer.is_none()
+            && let Ok(vapor_exe) = std::env::current_exe()
+        {
+            matches!(
+                vapor_providers::approval_hook::apply(
+                    account.provider,
+                    &mut spec,
+                    &vapor_exe,
+                    home.as_deref().map(Path::new),
+                ),
+                vapor_providers::approval_hook::Applied::Added
+                    | vapor_providers::approval_hook::Applied::Merged
+            )
+        } else {
+            false
+        };
+        let spec = match &self.spawn_customizer {
             Some(customizer) => customizer(account, spec),
             None => spec,
-        })
+        };
+        Ok((spec, native_hook_active))
     }
 }
 
 enum AdmissionResult {
     Admitted,
+    ModelChange,
     Limited(String),
     TimedOut,
 }
@@ -5531,6 +5543,11 @@ fn wait_for_replacement_admission(
         if permitted.is_none() && (view.folder_question.is_some() || view.account_copy.is_some()) {
             return AdmissionResult::TimedOut;
         }
+        // This client has no attached terminal for the person to decide in.
+        // Decline the handoff without approving a switch or charging a limit.
+        if view.model_change && rep.output_current() {
+            return AdmissionResult::ModelChange;
+        }
         if view.account_copy.is_some() {
             // Nobody else will answer it: a replacement left to wait cannot take over.
             if !rep.copier.enabled() || rep.copier.left_to_person().is_some() {
@@ -5556,6 +5573,8 @@ struct ScreenView {
     classification: ScreenClassification,
     /// The folder question the client is waiting on, read structurally.
     folder_question: Option<FolderQuestion>,
+    /// Only the person can accept the proposed model.
+    model_change: bool,
     /// The request for permission the client is waiting on, read structurally.
     approval: Option<ApprovalRequest>,
     /// Claude Code's question about a conversation another account started.
@@ -5570,6 +5589,7 @@ impl Default for ScreenView {
         Self {
             classification: ScreenClassification::ClaudeCode(ClaudeCodeState::Unknown),
             folder_question: None,
+            model_change: false,
             approval: None,
             account_copy: None,
             at_empty_prompt: false,
@@ -5617,6 +5637,7 @@ impl ScreenView {
             Self {
                 classification,
                 folder_question: None,
+                model_change: false,
                 approval: None,
                 account_copy: None,
                 at_empty_prompt: false,
@@ -5636,6 +5657,8 @@ impl ScreenView {
         Self {
             classification,
             folder_question: read_folder_question_lines(provider, &lines, cols),
+            model_change: pty.provider == ProviderKind::Codex
+                && vapor_vt::codex_model_change_lines(&lines),
             approval: read_approval_request_lines(provider, &lines, cols),
             account_copy: (pty.provider == ProviderKind::Claude)
                 .then(|| read_account_copy_question_lines(&lines, cols))
@@ -6471,6 +6494,21 @@ enum SwitchMiss {
     Limited,
     /// Its client did not start, or did not reach an empty prompt in time.
     DidNotStart,
+    /// Codex asked the person to change models.
+    ModelChange,
+}
+
+// spec[impl session.rotation.none-left]
+fn rotation_wait_notice(wait: Duration, misses: &[(String, SwitchMiss)]) -> String {
+    let why = if misses
+        .iter()
+        .any(|(_, miss)| *miss == SwitchMiss::ModelChange)
+    {
+        "Another login needs a model change in Codex. Retrying in"
+    } else {
+        "No harness has capacity. Waiting for a limit to reset; Vapor tries the other harnesses again in"
+    };
+    format!("\r\n[vapor] {why} {}.\r\n", wait_words(wait))
 }
 
 // spec[impl session.rotation.none-left]
@@ -6506,6 +6544,13 @@ fn rotation_failed_headline(
         [] => {}
         [one] => outcomes.push(format!("{one} did not reach its prompt")),
         many => outcomes.push(format!("{} did not reach their prompts", series(many))),
+    }
+    let changed = named(SwitchMiss::ModelChange);
+    if !changed.is_empty() {
+        outcomes.push(format!(
+            "Codex requires a model change on {}",
+            series(&changed)
+        ));
     }
     if outcomes.is_empty() {
         text.push_str(" No other harness is available.");
@@ -6732,11 +6777,7 @@ fn agreed_login(file: Option<String>, client: &StatusLogin) -> Option<String> {
 
 /// The directory a client keeps its conversations under for `account`.
 fn provider_config_dir(account: &AccountRecord, provider: ProviderKind) -> Option<PathBuf> {
-    if account
-        .id
-        .0
-        .starts_with(vapor_providers::managed_codex::PREFIX)
-    {
+    if vapor_providers::onboarding::is_retired_managed_codex(account) {
         return None;
     }
     let home = std::env::var_os("HOME").map(PathBuf::from);
@@ -6960,18 +7001,23 @@ mod tests {
         let control = SessionApproval::new(false);
         let first = AccountId("first".into());
         let second = AccountId("second".into());
-        assert!(!activation.changed(control.current(), &first, Fast));
+        assert!(!activation.changed(control.current(), &first, Fast, false));
         control.set_enabled(true);
-        assert!(activation.changed(control.current(), &first, Elevated));
-        assert!(!activation.changed(control.current(), &first, Elevated));
-        assert!(activation.changed(control.current(), &second, Elevated));
-        assert!(activation.changed(control.current(), &second, Fast));
+        assert!(activation.changed(control.current(), &first, Elevated, false));
+        assert!(!activation.changed(control.current(), &first, Elevated, false));
+        assert!(activation.changed(control.current(), &second, Elevated, false));
+        assert!(activation.changed(control.current(), &second, Fast, false));
+        // Native hook ownership disables wrapper-side standby once and stays quiet.
+        assert!(activation.changed(control.current(), &second, Fast, true));
+        assert!(!activation.changed(control.current(), &second, Fast, true));
+        // Leaving a hook-owned client (e.g. rotating to Codex) re-arms standby.
+        assert!(activation.changed(control.current(), &second, Fast, false));
         control.set_enabled(false);
         control.set_enabled(true);
-        assert!(activation.changed(control.current(), &second, Fast));
+        assert!(activation.changed(control.current(), &second, Fast, false));
         control.set_enabled(false);
-        assert!(activation.changed(control.current(), &second, Fast));
-        assert!(!activation.changed(control.current(), &second, Fast));
+        assert!(activation.changed(control.current(), &second, Fast, false));
+        assert!(!activation.changed(control.current(), &second, Fast, false));
     }
 
     #[test]
@@ -8036,7 +8082,6 @@ mod tests {
             &SessionId("scoped-status".into()),
             None,
             false,
-            None,
         )
         .unwrap();
         let mut wire = Vec::new();
@@ -8109,7 +8154,6 @@ mod tests {
             &SessionId("pending-menu".into()),
             None,
             false,
-            None,
         )
         .unwrap();
         let _ = pty.child.wait().unwrap();
@@ -8130,6 +8174,89 @@ mod tests {
             ..Pace::default()
         };
         (pty, tx, written, pace)
+    }
+
+    const MODEL_CHANGE: &str = "\x1b[2J\x1b[H\r\n  GPT-5.4 is no longer available\r\n\r\n  Codex now uses GPT-6 Sol in place of GPT-5.4. Switch to GPT-6 Sol to continue.\r\n  enter/esc continue · ⌃c quit";
+
+    // spec[verify session.rotation.at-limit]
+    #[test]
+    fn codex_model_change_on_the_hidden_replacement_cannot_be_answered() {
+        let (mut pty, reader, written, _) = idle_handoff_client();
+        pty.provider = ProviderKind::Codex;
+        reader
+            .send(PtyEvent::Output(MODEL_CHANGE.as_bytes().to_vec()))
+            .unwrap();
+        drop(reader);
+        let admission = wait_for_replacement_admission(
+            &mut pty,
+            Duration::from_secs(1),
+            &SessionApproval::new(true),
+            FolderAnswerer::finished(Instant::now()),
+        );
+        assert!(written.text().is_empty());
+        assert!(
+            matches!(admission, AdmissionResult::ModelChange),
+            "identify the model prompt before waiting for more output"
+        );
+    }
+
+    // spec[verify notification.needs-you.withdrawn]
+    // spec[verify session.commands.durable+2]
+    #[test]
+    fn codex_model_change_waits_for_the_person_and_clears_at_the_editor() {
+        let (mut pty, _reader, written, pace) = idle_handoff_client();
+        pty.provider = ProviderKind::Codex;
+
+        pty.draw(MODEL_CHANGE.as_bytes());
+        let start = Instant::now();
+        let view = ScreenView::read(&pty);
+        assert!(matches!(
+            pty.approval_frame(&view, start),
+            ApprovalFrame::OtherDialog
+        ));
+        let mut tracker = StatusTracker::new(SessionId("fixture".into()), start, pace);
+        let mut last = None;
+        let mut out = Vec::new();
+        let mut poll = |pty: &mut LivePty, seconds| {
+            let view = ScreenView::read(pty);
+            assert!(view.approval.is_none() && view.folder_question.is_none());
+            assert!(is_limit_state(view.classification).is_none());
+            if let Some(base) = pty.supervision_status(&view) {
+                tracker.set_base(base);
+            }
+            pty.sync_permission(
+                &mut tracker,
+                pty.pending_question(&view, false),
+                None,
+                &mut out,
+                &mut last,
+            )
+            .unwrap();
+            tracker.poll(start + Duration::from_secs(seconds), seconds, false)
+        };
+        assert!(!pty.ready_for_swap().unwrap());
+        assert!(poll(&mut pty, 0).is_none());
+        let Some(PoolEvent::SessionStatus {
+            activity: SessionActivity::NeedsYou,
+            attention: Some(why),
+            ..
+        }) = poll(&mut pty, 1)
+        else {
+            panic!("Codex is waiting for a model decision");
+        };
+        assert!(why.message.contains("model") && why.message.contains("terminal"));
+        assert!(poll(&mut pty, 2).is_none());
+        pty.draw(vapor_vt::samples::CODEX_IDLE.as_bytes());
+        assert!(matches!(
+            poll(&mut pty, 3),
+            Some(PoolEvent::SessionStatus {
+                activity: SessionActivity::Idle,
+                attention: None,
+                ..
+            })
+        ));
+        assert!(pty.ready_for_swap().unwrap());
+        assert!(written.text().is_empty());
     }
 
     #[test]
@@ -10267,7 +10394,6 @@ mod tests {
             &SessionId("refused-prompt".into()),
             None,
             false,
-            None,
         )
         .expect("spawn the stand-in client");
         // Any key write from here on fails and leaves this file behind.
@@ -10698,13 +10824,14 @@ mod tests {
         };
 
         let claude_settings = ["--settings", r#"{"skipWorkflowUsageWarning":true}"#];
+        let claude_auto = launch(&claude, &["--model", "opus"], ApprovalMode::Auto, true);
         assert_eq!(
-            launch(&claude, &["--model", "opus"], ApprovalMode::Auto, true),
-            [
-                &["--permission-mode", "auto", "--model", "opus"][..],
-                &claude_settings,
-            ]
-            .concat()
+            &claude_auto[..5],
+            ["--permission-mode", "auto", "--model", "opus", "--settings"]
+        );
+        assert!(
+            vapor_providers::approval_hook::is_vapor_claude_settings(&claude_auto[5]),
+            "{claude_auto:?}"
         );
         for explicit in [
             &["--permission-mode", "plan"][..],
@@ -10722,14 +10849,20 @@ mod tests {
             [&["--model", "opus"][..], &claude_settings].concat()
         );
 
+        let agy_auto = launch(
+            &agy,
+            &["--model", "gemini-4-neon"],
+            ApprovalMode::Auto,
+            true,
+        );
+        assert_eq!(agy_auto[0], "--add-dir");
+        assert!(
+            vapor_providers::approval_hook::is_vapor_agy_hook_dir(&agy_auto[1]),
+            "{agy_auto:?}"
+        );
         assert_eq!(
-            launch(
-                &agy,
-                &["--model", "gemini-4-neon"],
-                ApprovalMode::Auto,
-                true
-            ),
-            vec!["--mode", "auto", "--model", "gemini-4-neon"]
+            &agy_auto[2..],
+            ["--mode", "auto", "--model", "gemini-4-neon"]
         );
         for explicit in [
             &["--mode", "plan"][..],
@@ -11823,6 +11956,21 @@ esac
         let tried = |pairs: &[(&str, SwitchMiss)]| -> Vec<(String, SwitchMiss)> {
             pairs.iter().map(|(l, m)| ((*l).to_string(), *m)).collect()
         };
+        let mixed = tried(&[
+            ("work", SwitchMiss::Limited),
+            ("home", SwitchMiss::ModelChange),
+        ]);
+        let wait = Duration::from_secs(120);
+        assert_eq!(
+            rotation_wait_notice(wait, &mixed),
+            "\r\n[vapor] Another login needs a model change in Codex. Retrying in 2 minutes.\r\n"
+        );
+        assert!(rotation_wait_notice(wait, &mixed[..1]).contains("No harness has capacity"));
+        assert_eq!(
+            rotation_failed_headline("Codex usage limit reached", None, &mixed),
+            "Codex usage limit reached. No other harness took over: work is at its limit too, \
+             and Codex requires a model change on home."
+        );
         assert_eq!(
             rotation_failed_headline("Claude usage limit reached", None, &[]),
             "Claude usage limit reached. No other harness is available."
@@ -12572,17 +12720,16 @@ esac
     }
 
     #[test]
-    fn managed_codex_never_falls_back_to_default_codex_home_and_router_tracks_live_drafts() {
-        let dir = unique_temp_dir("managed-no-fallback");
-        let mut managed = codex_account(
+    fn router_tracks_live_drafts_and_ignores_stale_resumed_limit() {
+        let dir = unique_temp_dir("router-drafts-and-stale-limit");
+        let mut retired = codex_account(
             &format!("codex:managed:{}", "a".repeat(64)),
-            "Managed Seat",
+            "Retired",
             &dir,
             true,
         );
-        managed.config_dir = None;
-        assert_eq!(provider_config_dir(&managed, ProviderKind::Codex), None);
-
+        retired.config_dir = None;
+        assert_eq!(provider_config_dir(&retired, ProviderKind::Codex), None);
         let sink: SharedPtyWriter = Arc::new(Mutex::new(Box::new(std::io::sink())));
         let router = InputRouter::new(sink);
         assert!(!router.has_draft());
@@ -12691,65 +12838,5 @@ esac
             "a profile directory does not prove that this client owns the recording"
         );
         let _ = fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn live_pty_spawn_injects_credential_handoff_env_when_configured() {
-        if !Path::new("/usr/bin/env").exists() {
-            return;
-        }
-        let dir = tempfile::tempdir().unwrap();
-        let account = codex_account("codex:fixture", "codex:fixture", dir.path(), false);
-        let spec = SpawnSpec {
-            program: "/usr/bin/env".into(),
-            argv: Vec::new(),
-            env: Vec::new(),
-            cwd: dir.path().to_string_lossy().into_owned(),
-            initial_prompt_via_queue: false,
-        };
-        let handoff = CredentialHandoffOptions {
-            askpass_helper: dir.path().join("vapor-askpass"),
-            socket_path: dir.path().join("handoff.sock"),
-            force_ssh_askpass: true,
-        };
-        let mut pty = LivePty::spawn(
-            &spec,
-            account,
-            ProviderKind::Codex,
-            TermSize { rows: 24, cols: 80 },
-            &SessionId("sess-handoff-401".into()),
-            None,
-            false,
-            Some(&handoff),
-        )
-        .unwrap();
-        let mut wire = Vec::new();
-        while let PtyEvent::Output(chunk) = pty.rx.recv_timeout(Duration::from_secs(5)).unwrap() {
-            wire.extend(chunk);
-        }
-        pty.kill_and_reap();
-        let output = String::from_utf8_lossy(&wire);
-        assert!(output.contains(&format!(
-            "{}={}",
-            vapor_os::credential_handoff::SSH_ASKPASS_ENV,
-            handoff.askpass_helper.display()
-        )));
-        assert!(output.contains(&format!(
-            "{}=force",
-            vapor_os::credential_handoff::SSH_ASKPASS_REQUIRE_ENV
-        )));
-        assert!(output.contains(&format!(
-            "{}={}",
-            vapor_os::credential_handoff::HANDOFF_SOCKET_ENV,
-            handoff.socket_path.display()
-        )));
-        assert!(output.contains(&format!(
-            "{}=sess-handoff-401",
-            vapor_os::credential_handoff::HANDOFF_SESSION_ENV
-        )));
-        assert!(output.contains(&format!(
-            "{}=vapor-handoff:sess-handoff-401",
-            vapor_os::credential_handoff::PINENTRY_USER_DATA_ENV
-        )));
     }
 }

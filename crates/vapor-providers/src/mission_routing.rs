@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 //! Select a harness and a released model. Prefer persistent effort for Astra when offered.
-use crate::{adapter_for, antigravity, claude_usage, codex_rpc, managed_codex, trail};
+use crate::{adapter_for, antigravity, claude_usage, codex_rpc, trail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -42,25 +42,9 @@ pub struct ModelRoute {
     discovered_program: Option<catalog::Program>,
     #[serde(skip)]
     profile_key: String,
-    #[serde(skip)]
-    managed_identity: Option<String>,
-}
-
-fn managed_seat(account: &AccountRecord) -> Option<&str> {
-    if account.provider != ProviderKind::Codex || account.config_dir.is_some() {
-        return None;
-    }
-    account
-        .id
-        .0
-        .strip_prefix(managed_codex::PREFIX)
-        .filter(|key| managed_codex::valid_key(key))
 }
 
 fn binding_key(account: &AccountRecord) -> Option<String> {
-    if let Some(key) = managed_seat(account) {
-        return Some(format!("managed:{key}"));
-    }
     account
         .config_dir
         .as_deref()
@@ -74,19 +58,7 @@ impl ModelRoute {
                 "The client changed after model discovery. Start again to check its models.".into(),
             );
         }
-        if let Some(identity) = &self.managed_identity {
-            if Path::new(&spec.program) != self.program {
-                return Err("The managed Codex launcher changed after model discovery".into());
-            }
-            let (_, value) = spec
-                .env
-                .iter_mut()
-                .find(|(k, _)| k == "VAPOR_MANAGED_CODEX_MODEL_BINDING")
-                .ok_or("Missing managed Codex launcher binding")?;
-            value.clone_from(identity);
-        } else {
-            spec.program = self.program.to_string_lossy().into_owned();
-        }
+        spec.program = self.program.to_string_lossy().into_owned();
         Ok(())
     }
     /// A route is bound to the directory that supplied its catalog, even when an
@@ -95,7 +67,6 @@ impl ModelRoute {
         self.provider == account.provider
             && self.account_id == account.id
             && binding_key(account).is_some_and(|key| key == self.profile_key)
-            && managed_seat(account).is_some() == self.managed_identity.is_some()
     }
 
     /// These options accompany the adapter's exact --model argument.
@@ -278,7 +249,6 @@ struct Offer {
     model: String,
     family: ModelFamily,
     version: Vec<u32>,
-    managed_identity: Option<String>,
 }
 
 fn offer(kind: ProviderKind, id: &str, effort: &'static str, offered_id: &str) -> Option<Offer> {
@@ -288,7 +258,6 @@ fn offer(kind: ProviderKind, id: &str, effort: &'static str, offered_id: &str) -
         version,
         model: offered_id.to_owned(),
         effort,
-        managed_identity: None,
     })
 }
 
@@ -402,24 +371,6 @@ fn probe(
     account: &AccountRecord,
     deadline: Instant,
 ) -> Result<Vec<Offer>, String> {
-    if let Some(key) = managed_seat(account) {
-        let raw = managed_codex::models(home, key, deadline).map_err(|e| e.to_string())?;
-        #[derive(Deserialize)]
-        struct Catalog {
-            identity: String,
-            models: Vec<Value>,
-        }
-        let catalog: Catalog =
-            serde_json::from_str(&raw).map_err(|_| "Invalid managed model catalog")?;
-        if !managed_codex::valid_key(&catalog.identity) || catalog.models.len() > 800 {
-            return Err("Invalid managed model binding".into());
-        }
-        let mut offers = codex_offers(&catalog.models);
-        for offer in &mut offers {
-            offer.managed_identity = Some(catalog.identity.clone());
-        }
-        return Ok(offers);
-    }
     let profile = Path::new(
         account
             .config_dir
@@ -750,7 +701,6 @@ fn resolve_using(
                         program: bin.clone(),
                         discovered_program: Some(program.clone()),
                         profile_key: profile_key.clone(),
-                        managed_identity: o.managed_identity,
                     },
                 ));
             }
@@ -825,7 +775,6 @@ impl ModelRoute {
             program,
             discovered_program: None,
             profile_key: binding_key(account).expect("test account profile_key"),
-            managed_identity: None,
         }
     }
 }

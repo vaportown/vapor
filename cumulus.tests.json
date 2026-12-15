@@ -80,16 +80,16 @@
     },
     "development.ci": {
       "path": ".github/workflows/ci.yml",
-      "before": "run: cumulus check --require-reviews --summary",
-      "after": "run: cumulus check --summary",
-      "expect": ["development.checks", "review.passages"],
+      "before": "run: cumulus check --require-reviews --selectors --since \"${BASE:-HEAD}\"",
+      "after": "run: cumulus check --selectors --since \"${BASE:-HEAD}\"",
+      "expect": ["review.passages"],
       "expectBroken": []
     },
     "discovery.ci": {
       "path": ".github/workflows/ci.yml",
       "before": "--fail-on-exclusion --candidates",
       "after": "--fail-on-exclusion",
-      "expect": ["development.checks", "review.passages"],
+      "expect": ["review.passages"],
       "expectBroken": ["review.passages"]
     },
     "discovery.command": {
@@ -243,28 +243,28 @@
       "path": ".github/workflows/ci.yml",
       "before": "run: cumulus coverage --since \"$BASE\" --fail-on-loss --fail-on-exclusion --candidates",
       "after": "run: cumulus coverage --since \"$BASE\" --fail-on-loss --fail-on-exclusion --candidates || true",
-      "expect": ["development.checks", "review.passages"],
+      "expect": ["review.passages"],
       "expectBroken": ["review.passages"]
     },
     "coverage.no-exclusion": {
       "path": ".github/workflows/ci.yml",
       "before": "run: cumulus coverage --since \"$BASE\" --fail-on-loss --fail-on-exclusion --candidates",
       "after": "run: cumulus coverage --since \"$BASE\" --fail-on-loss --candidates",
-      "expect": ["development.checks", "review.passages"],
+      "expect": ["review.passages"],
       "expectBroken": ["review.passages"]
     },
     "coverage.no-gap": {
       "path": ".github/workflows/ci.yml",
       "before": "run: cumulus coverage --since \"$BASE\" --fail-on-loss --fail-on-exclusion --candidates",
       "after": "run: cumulus coverage --since \"$BASE\" --fail-on-exclusion --candidates",
-      "expect": ["development.checks", "review.passages"],
+      "expect": ["review.passages"],
       "expectBroken": ["review.passages"]
     },
     "coverage.wrong-base": {
       "path": ".github/workflows/ci.yml",
       "before": "run: cumulus coverage --since \"$BASE\" --fail-on-loss --fail-on-exclusion --candidates",
       "after": "run: cumulus coverage --since \"HEAD\" --fail-on-loss --fail-on-exclusion --candidates",
-      "expect": ["development.checks", "review.passages"],
+      "expect": ["review.passages"],
       "expectBroken": ["review.passages"]
     },
     "coverage.guide-no-exclusion": {
@@ -299,14 +299,14 @@
       "path": ".github/workflows/ci.yml",
       "before": "BASE: ${{ github.event.pull_request.base.sha }}\n        run: cumulus coverage",
       "after": "BASE: ${{ github.sha }}\n        run: cumulus coverage",
-      "expect": ["development.checks", "review.passages"],
+      "expect": ["review.passages"],
       "expectBroken": []
     },
     "coverage.ignore": {
       "path": ".github/workflows/ci.yml",
       "before": "run: cumulus coverage --since \"$BASE\" --fail-on-loss --fail-on-exclusion --candidates",
       "after": "run: cumulus coverage --since \"$BASE\" --fail-on-loss --fail-on-exclusion --candidates\n        continue-on-error: true",
-      "expect": ["development.checks", "review.passages"],
+      "expect": ["review.passages"],
       "expectBroken": []
     },
     "coverage.after-replay": {
@@ -3121,8 +3121,8 @@
     },
     "rotation.timeout": {
       "path": "crates/vapor/src/swap.rs",
-      "before": "AdmissionResult::TimedOut => RotationInput::ReplacementTimedOut",
-      "after": "AdmissionResult::TimedOut => RotationInput::ReplacementAdmitted",
+      "before": "AdmissionResult::TimedOut | AdmissionResult::ModelChange => {\n                            RotationInput::ReplacementTimedOut",
+      "after": "AdmissionResult::TimedOut | AdmissionResult::ModelChange => {\n                            RotationInput::ReplacementAdmitted",
       "expect": ["rotation.order"]
     },
     "handoff.claude-count": {
@@ -4495,8 +4495,29 @@
     },
     "field.ci-optional": {
       "path": ".github/workflows/ci.yml",
-      "before": "        run: cargo run --locked -p vapor-search --example cumulus_field",
-      "after": "        run: cargo run --locked -p vapor-search --example cumulus_field\n        continue-on-error: true",
+      "before": "            cargo run --locked -p vapor-search --example cumulus_field\n          fi",
+      "after": "            cargo run --locked -p vapor-search --example cumulus_field\n          fi\n        continue-on-error: true",
+      "expect": ["field.replay"],
+      "expectBroken": ["field.replay"]
+    },
+    "field.ci-pr-run": {
+      "path": ".github/workflows/ci.yml",
+      "before": "            target/debug/examples/cumulus_field",
+      "after": "            echo target/debug/examples/cumulus_field",
+      "expect": ["field.replay"],
+      "expectBroken": ["field.replay"]
+    },
+    "field.ci-workspace": {
+      "path": ".github/workflows/ci.yml",
+      "before": "cargo build --locked --workspace --exclude vapor-view-peers",
+      "after": "cargo build --workspace --exclude vapor-view-peers",
+      "expect": ["field.replay"],
+      "expectBroken": []
+    },
+    "field.ci-standalone": {
+      "path": ".github/workflows/ci.yml",
+      "before": "cargo run --locked -p vapor-search --example cumulus_field",
+      "after": "echo cargo run --locked -p vapor-search --example cumulus_field",
       "expect": ["field.replay"],
       "expectBroken": ["field.replay"]
     },
@@ -9241,7 +9262,7 @@
       "before": "_ if facts.private_mailbox => {",
       "after": "_ if false => {",
       "expect": ["mission.private"],
-      "expectBroken": []
+      "expectBroken": ["mission.private"]
     },
     "mission.private-summary": {
       "path": "crates/vapor/src/approvals.rs",
@@ -10087,6 +10108,118 @@
       "path": "crates/vapor-store/src/schema_inputs.rs",
       "before": "include_str!(\"replication/queue.sql\")",
       "after": "include_str!(\"other.sql\")",
+      "expect": [],
+      "expectBroken": []
+    },
+    "routing.terminal-size": {
+      "path": "crates/vapor/src/swap.rs",
+      "before": "rows: 24,\n            cols: 80,",
+      "after": "rows: 30,\n            cols: 100,",
+      "expect": [],
+      "expectBroken": []
+    },
+    "routing.default-tier": {
+      "path": "crates/vapor/src/swap.rs",
+      "before": "tier: ModelTier::Frontier,\n            session_id: SessionId(format!",
+      "after": "tier: ModelTier::Standard,\n            session_id: SessionId(format!",
+      "expect": ["routing.threshold"],
+      "expectBroken": ["routing.threshold"]
+    },
+    "routing.fallback": {
+      "path": "crates/vapor/src/swap.rs",
+      "before": "allow_model_fallback: true,\n            allow_cross_provider: true,\n            pin_initial_provider: false,",
+      "after": "allow_model_fallback: false,\n            allow_cross_provider: true,\n            pin_initial_provider: false,",
+      "expect": ["routing.threshold"],
+      "expectBroken": ["routing.threshold"]
+    },
+    "routing.example-tier": {
+      "path": "crates/vapor/src/swap.rs",
+      "before": "assert_eq!(request.tier, ModelTier::Frontier);",
+      "after": "assert_eq!(request.tier, ModelTier::Standard);",
+      "expect": ["routing.threshold"],
+      "expectBroken": []
+    },
+    "mission.private-redraw": {
+      "path": "crates/vapor/src/approvals.rs",
+      "before": "shows_new_action(&cleared, &request));",
+      "after": "shows_new_action(&cleared, request));",
+      "expect": [],
+      "expectBroken": []
+    },
+    "mission.private-reason": {
+      "path": "crates/vapor/src/approvals.rs",
+      "before": "record.client_reason = None;",
+      "after": "record.client_reason = request.reason.clone();",
+      "expect": ["mission.private", "trail.approvals"],
+      "expectBroken": ["trail.approvals"]
+    },
+    "mission.private-priority": {
+      "path": "crates/vapor/src/approvals.rs",
+      "before": "let cause = match mode {\n            _ if facts.private_mailbox",
+      "after": "let cause = match mode {\n            ApprovalMode::Auto => None,\n            _ if facts.private_mailbox",
+      "expect": ["mission.private"],
+      "expectBroken": ["mission.private"]
+    },
+    "mission.private-decision": {
+      "path": "crates/vapor/src/approvals.rs",
+      "before": "Some(ReviewCause::FixedRule)\n            }\n            ApprovalMode::Off",
+      "after": "None\n            }\n            ApprovalMode::Off",
+      "expect": ["mission.private"],
+      "expectBroken": ["mission.private"]
+    },
+    "routing.handoff-directory": {
+      "path": "crates/vapor/src/swap.rs",
+      "before": "let handoff_dir = default_handoff_dir();",
+      "after": "let handoff_dir = PathBuf::new();",
+      "expect": [],
+      "expectBroken": []
+    },
+    "routing.lease-duration": {
+      "path": "crates/vapor/src/swap.rs",
+      "before": "lease_ttl_secs: 300,",
+      "after": "lease_ttl_secs: 120,",
+      "expect": [],
+      "expectBroken": []
+    },
+    "routing.cross-provider": {
+      "path": "crates/vapor/src/swap.rs",
+      "before": "allow_cross_provider: true,\n            pin_initial_provider: false,",
+      "after": "allow_cross_provider: false,\n            pin_initial_provider: false,",
+      "expect": ["routing.threshold"],
+      "expectBroken": ["routing.threshold"]
+    },
+    "routing.default-mission": {
+      "path": "crates/vapor/src/swap.rs",
+      "before": "mission_class: None,",
+      "after": "mission_class: Some(WorkClass::Routine),",
+      "expect": ["routing.threshold"],
+      "expectBroken": ["routing.threshold"]
+    },
+    "routing.request-tier": {
+      "path": "crates/vapor/src/swap.rs",
+      "before": "tier: self.config.tier,\n            exclude_accounts: Vec::new(),",
+      "after": "tier: ModelTier::Standard,\n            exclude_accounts: Vec::new(),",
+      "expect": ["routing.threshold"],
+      "expectBroken": ["routing.threshold"]
+    },
+    "routing.mission-branch": {
+      "path": "crates/vapor/src/swap.rs",
+      "before": "let Some(class) = self.config.mission_class else {",
+      "after": "let Some(class) = self.config.mission_class.or(Some(WorkClass::Routine)) else {",
+      "expect": ["routing.threshold"],
+      "expectBroken": ["routing.threshold"]
+    },
+    "mission.private-escalation": {
+      "path": "crates/vapor/src/approvals.rs",
+      "before": "let phase = if cause.is_some() {",
+      "after": "let phase = if cause.is_none() {",
+      "expect": ["mission.private"],
+      "expectBroken": ["mission.private"]
+    },
+    "routing.runner-pin": {
+      "path": "crates/vapor/src/swap.rs",
+      "before": "pin_initial_provider: false,",
+      "after": "pin_initial_provider: true,",
       "expect": [],
       "expectBroken": []
     }

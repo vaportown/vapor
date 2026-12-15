@@ -412,9 +412,9 @@ pub struct OnboardingLogin {
     pub identity: Option<String>,
 }
 
-/// Read the effective login without opening its credential store. When an external
-/// manager is present, derive its comparison key from the same native method sequence.
-/// A missing rate limit or changed account can never establish an alias.
+/// Read the effective login without opening its credential store. When comparing
+/// multiple local profiles, derive the comparison key from the same native method
+/// sequence. A missing rate limit or changed account can never establish an alias.
 pub fn onboarding_login(
     bin: &str,
     profile: &Path,
