@@ -165,6 +165,49 @@ class CargoSlotTests(unittest.TestCase):
             self.assertTrue(third_dep.exists())
             self.assertTrue((fp / "fresh-crate-222").exists())
 
+    @unittest.skipUnless(sys.platform == "darwin", "APFS cp -c seeding applies on macOS")
+    def test_seeds_cold_slot_from_unlocked_donor_and_skips_locked_donor(self):
+        import fcntl
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pool = Path(tmp) / "pool"
+            # slot-0 is warm and locked; slot-1 is cold (acquired); slot-2 is warm and idle (donor).
+            for idx, marker in ((0, "locked.rlib"), (2, "donor2.rlib")):
+                deps = pool / f"slot-{idx}" / "debug" / "deps"
+                deps.mkdir(parents=True)
+                (deps / marker).write_text("seed")
+
+            fd0 = os.open(pool / "slot-0.lock", os.O_CREAT | os.O_RDWR, 0o600)
+            fcntl.flock(fd0, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+            try:
+                completed = subprocess.run(
+                    [
+                        sys.executable,
+                        str(SCRIPT),
+                        "--pool-dir",
+                        str(pool),
+                        "--slots",
+                        "3",
+                        "--prune-hours",
+                        "0",
+                        "--",
+                        sys.executable,
+                        "-c",
+                        "import os; print(os.environ['CARGO_TARGET_DIR'])",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+            finally:
+                os.close(fd0)
+
+            chosen = Path(completed.stdout.strip())
+            self.assertEqual(chosen.name, "slot-1")
+            self.assertFalse((chosen / "debug" / "deps" / "locked.rlib").exists())
+            self.assertTrue((chosen / "debug" / "deps" / "donor2.rlib").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

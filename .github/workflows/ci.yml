@@ -511,6 +511,23 @@ jobs:
       # Keep line-table backtraces while skipping per-binary dsymutil .dSYM packing.
       CARGO_PROFILE_DEV_SPLIT_DEBUGINFO: unpacked
       CARGO_PROFILE_TEST_SPLIT_DEBUGINFO: unpacked
+      MACOS_SMOKE_PACKAGES: >-
+        -p vapor-os
+        -p vapor-test-support
+        -p vapor-telemetry
+        -p vapor-program
+        -p vapor-update
+        -p vapor-files
+        -p vapor-library
+        -p vapor-store
+        -p vapor-search
+        -p vapor-providers
+        -p vapor-app-core
+        -p vapor-tui
+        -p vapor-view
+        -p vapord
+        -p vapor
+        -p vapor-runtime
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
@@ -519,25 +536,12 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      # Pure zero-I/O crates (enforced by check-platform-cfg.py) and doc-tests run on Linux;
-      # exercise every macOS-coupled crate, binary, and integration suite here.
-      - run: >-
-          cargo test
-          -p vapor-os
-          -p vapor-update
-          -p vapor-files
-          -p vapor-library
-          -p vapor-store
-          -p vapor-search
-          -p vapor-providers
-          -p vapor-app-core
-          -p vapor-tui
-          -p vapor-view
-          -p vapord
-          -p vapor
-          -p vapor-runtime
-          --lib --bins --tests
+      # Pure zero-I/O crates without host calls and doc-tests run on Linux; exercise every
+      # macOS-coupled crate, vapor-os consumer, binary, and integration suite with one feature graph.
+      - run: cargo test $MACOS_SMOKE_PACKAGES --lib --bins --tests
       - name: Tests left out of the timed run (PTY, daemon API, daemon unit tests)
+        env:
+          VAPOR_LONG_TEST_PACKAGES: ${{ env.MACOS_SMOKE_PACKAGES }}
         run: bash scripts/long-tests.sh pty daemon_api vapord_lib
       - name: Black-box installer upgrade over a running daemon
         run: python3 scripts/test-install.py scripts/install.sh target/debug/vapord

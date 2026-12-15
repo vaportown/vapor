@@ -22,7 +22,7 @@ case "$MODE" in
     ;;
 esac
 if [[ "$#" -gt 1 ]]; then
-  echo "Usage: $0 [--all | --dev | --release]" >&2
+  echo "Usage: $0 [--all | --dev | --release | --release-budgets]" >&2
   exit 2
 fi
 

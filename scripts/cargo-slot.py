@@ -140,7 +140,13 @@ def prune_stale_artifacts(
     return removed
 
 
-def seed_from_warm_slot(pool: Path, slot_dir: Path, max_slots: int) -> None:
+def seed_from_warm_slot(
+    pool: Path,
+    slot_dir: Path,
+    max_slots: int,
+    prune_hours: float | None = None,
+    deps_threshold: int = DEFAULT_DEPS_THRESHOLD,
+) -> None:
     if (slot_dir / "debug" / "deps").exists() or sys.platform != "darwin":
         return
     for idx in range(max_slots):
@@ -152,7 +158,18 @@ def seed_from_warm_slot(pool: Path, slot_dir: Path, max_slots: int) -> None:
         if donor_fd is None:
             continue
         try:
-            prune_stale_artifacts(donor)
+            if prune_hours is None:
+                prune_stale_artifacts(
+                    donor,
+                    max_age_hours=DEFAULT_PRUNE_HOURS,
+                    entry_threshold=deps_threshold,
+                )
+            elif prune_hours > 0:
+                prune_stale_artifacts(
+                    donor,
+                    max_age_hours=prune_hours,
+                    entry_threshold=0,
+                )
             for sub in ("deps", "build", ".fingerprint"):
                 src = donor / "debug" / sub
                 dst = slot_dir / "debug" / sub
@@ -231,7 +248,13 @@ def main(argv: list[str] | None = None) -> int:
             slot_dir = pool / f"slot-{idx}"
             slot_dir.mkdir(parents=True, exist_ok=True)
             if not args.no_seed:
-                seed_from_warm_slot(pool, slot_dir, args.slots)
+                seed_from_warm_slot(
+                    pool,
+                    slot_dir,
+                    args.slots,
+                    prune_hours=args.prune_hours,
+                    deps_threshold=args.deps_threshold,
+                )
             break
     if fd is None or slot_dir is None:
         lock_path = pool / "slot-0.lock"
