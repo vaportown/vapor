@@ -6406,6 +6406,24 @@
       "expect": ["event.content"],
       "expectBroken": []
     },
+    "event.emit-prefix": {
+      "path": "crates/vapor-triggers/src/definition.rs",
+      "before": "format!(\"user.{}\",",
+      "after": "format!(\"custom.{}\",",
+      "expect": ["event.content"]
+    },
+    "event.emit-data": {
+      "path": "crates/vapor-triggers/src/definition.rs",
+      "before": "Some(Value::Object(data.clone()))",
+      "after": "Some(json!({}))",
+      "expect": ["event.content"]
+    },
+    "event.notify-control": {
+      "path": "crates/vapor-triggers/src/definition.rs",
+      "before": "map[\"notify\"]",
+      "after": "map[\"notice\"]",
+      "expect": []
+    },
     "event.check": {
       "path": "crates/vapor-events/src/map.rs",
       "before": "!written.contains(text.as_str()),",
@@ -6419,6 +6437,27 @@
       "after": "fn warning(from: u64, to: u64) -> String {",
       "expect": [],
       "expectBroken": []
+    },
+    "docs.event-scope": {
+      "kind": "document",
+      "path": "README.md",
+      "before": "[Built-in events]",
+      "after": "[All events]",
+      "expect": ["event.content"]
+    },
+    "docs.event-data": {
+      "kind": "document",
+      "path": "README.md",
+      "before": "Log readers can see",
+      "after": "Log readers cannot see",
+      "expect": ["event.content"]
+    },
+    "docs.event-readme-control": {
+      "kind": "document",
+      "path": "README.md",
+      "before": "`vapor trigger add`",
+      "after": "`vapor trigger add NAME`",
+      "expect": []
     },
     "docs.event-prompt": {
       "kind": "document",

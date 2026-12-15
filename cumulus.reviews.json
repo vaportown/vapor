@@ -37,9 +37,9 @@
   },
   "event.content": {
     "assessment": "supported",
-    "date": "2026-12-14",
-    "evidence": "At 3dfbaa23 the mapping tests searched the data, references, and subjects for marked session text. None reached the built-in events. The daemon test for an emit action returned the supplied kind field on user.session-finished. The command result test kept output separate from the event.",
-    "fingerprint": "27ac93fecfb1a1c091b8d2a3784403d763ccbe6ab7fdd49aaa54caa76904469b"
+    "date": "2026-12-15",
+    "evidence": "At 6e8c523 the mapping test found no marked session text in the built-in data, subjects, or references. The daemon test read the supplied field from user.session-finished. A local CLI replay rejected a scalar, then emitted a synthetic prompt field. Only the user event carried it. Listing, showing, and tailing returned the same event. After a host restart, the same position returned the field again.",
+    "fingerprint": "f42803a6aba8eb86f92619dd910b0b8e02b81711f615c44130c35e8eee729076"
   },
   "event.forum": {
     "assessment": "supported",
