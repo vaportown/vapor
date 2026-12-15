@@ -608,6 +608,105 @@ mod unix_e2e {
         }
     }
 
+    // Exercise the shell-facing terminal as well as the client's PTY. The mock
+    // leaves a distinct keyboard stack on each screen, as Codex does.
+    fn interrupted_terminal(stop_wrapper: bool) -> String {
+        use portable_pty::{CommandBuilder, PtySize, native_pty_system};
+        use std::io::BufRead;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let home = unique_temp_dir("terminal-exit");
+        let store = LocalPoolStore::open(home.join(".config/vapor/pool.json")).unwrap();
+        let mut account = make_claude_account("codex:work", "Work", &home);
+        account.provider = ProviderKind::Codex;
+        store.upsert_account(account).unwrap();
+        write_executable_script(
+            &home.join("codex"),
+            "#!/bin/sh\n\
+                 printf '\\033[>4;0m\\033[>7u\\033[?1004h\\033[?1049h\\033[>7u'\n\
+                 printf '\\033[?1000;1002;1003;1015;1006h\\033[?25l\\033[?2026hready\\n'\n\
+                 read -r line\nexit 1\n",
+        );
+        let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_vapor"));
+        // The wrapper belongs to a shell. Giving it its own controlling
+        // terminal makes the OS tear that terminal down when the wrapper exits.
+        cmd.set_controlling_tty(false);
+        cmd.cwd(&*home);
+        cmd.env_clear();
+        cmd.env("HOME", &*home);
+        cmd.env("PATH", format!("{}:/usr/bin:/bin", home.display()));
+        cmd.env(
+            "VAPOR_DAEMON_URL",
+            format!("unix://{}/absent.sock", home.display()),
+        );
+        cmd.args(["codex", "--no-primer", "--approvals", "off"]);
+        let pair = native_pty_system().openpty(PtySize::default()).unwrap();
+        let input_flags = || {
+            pair.master.get_termios().unwrap().local_flags.bits()
+                & (libc::ECHO | libc::ICANON | libc::ISIG)
+        };
+        let original = input_flags();
+        assert_ne!(original, 0);
+        let mut reader = io::BufReader::new(pair.master.try_clone_reader().unwrap());
+        let mut wrapper = pair.slave.spawn_command(cmd).unwrap();
+        drop(pair.slave);
+        let mut shown = String::new();
+        while !shown.trim_end().ends_with("ready") {
+            assert_ne!(reader.read_line(&mut shown).unwrap(), 0, "{shown:?}");
+        }
+        assert_eq!(input_flags(), 0);
+        // Keep the shell end open across the exit. On macOS closing its last
+        // descriptor can discard unread bytes, including the terminal reset.
+        let mut shell = fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NOCTTY)
+            .open(pair.master.tty_name().unwrap())
+            .unwrap();
+        let mut keys = pair.master.take_writer().unwrap();
+        if stop_wrapper {
+            let pid = i32::try_from(wrapper.process_id().unwrap()).unwrap();
+            assert!(pid > 0);
+            // SAFETY: this child belongs to the test and has not been reaped.
+            assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
+        } else {
+            keys.write_all(b"\r").unwrap();
+        }
+        let status = wrapper.wait().unwrap();
+        assert_eq!(status.signal().is_some(), stop_wrapper, "{status:?}");
+        assert_eq!(input_flags(), original);
+        if !stop_wrapper {
+            assert_eq!(status.exit_code(), 1);
+        }
+        shell.write_all(b"shell\n").unwrap();
+        let mut tail = String::new();
+        while !tail.trim_end().ends_with("shell") {
+            assert_ne!(reader.read_line(&mut tail).unwrap(), 0, "{tail:?}");
+        }
+        tail
+    }
+
+    fn assert_terminal_restored(tail: &str) {
+        for mode in [2026, 1000, 1002, 1003, 1004, 1015, 1006] {
+            assert!(
+                tail.contains(&format!("\x1b[?{mode}l")),
+                "mode {mode}: {tail:?}"
+            );
+        }
+        let (alternate, primary) = tail.split_once("\x1b[?1049l").unwrap();
+        assert_eq!(alternate.matches("\x1b[<u").count(), 1);
+        assert_eq!(primary.matches("\x1b[<u").count(), 1);
+        assert!(primary.contains("\x1b[>4m"));
+        assert!(primary.contains("\x1b[?25h"));
+    }
+
+    fn real_pty_terminated_wrapper_returns_mouse_and_keys_to_the_shell() {
+        assert_terminal_restored(&interrupted_terminal(true));
+    }
+
+    fn real_pty_failed_client_returns_mouse_and_keys_to_the_shell() {
+        assert_terminal_restored(&interrupted_terminal(false));
+    }
+
     fn real_pty_rotates_in_place_on_usage_limit_and_delivers_handoff() {
         let dir = unique_temp_dir("rotation");
         let cfg_a = dir.join("cfg-a");
@@ -4576,6 +4675,8 @@ mod unix_e2e {
     /// same required CI jobs, slowest first. A test listed here is a test this file has,
     /// like any other.
     pub(crate) const LONG_RUN: &[crate::harness::Trial] = trials![
+        real_pty_terminated_wrapper_returns_mouse_and_keys_to_the_shell,
+        real_pty_failed_client_returns_mouse_and_keys_to_the_shell,
         real_pty_a_provider_pin_applies_only_to_the_first_launch,
         real_pty_rotation_copies_a_conversation_another_account_started,
         real_pty_answers_the_launch_copy_question_only_for_the_signed_in_account,

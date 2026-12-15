@@ -115,9 +115,6 @@ impl Default for InboxMessageMeta {
     }
 }
 
-/// Retention for `session_inbox_meta` rows (matches `INBOX_KEEP_SECS`).
-const META_KEEP_SECS: u64 = 7 * 24 * 60 * 60;
-
 fn parse_meta_row(row: &SqlRow) -> InboxMessageMeta {
     InboxMessageMeta {
         message_id: row.get_string(0),
@@ -161,71 +158,51 @@ const TRACKED_PR_COLS: &str = "id, forge, forge_host, repo, pr, url, kind, origi
     head_sha, is_draft, conflicting, checks_failed, state, last_action, last_notified_key, \
     last_review_notified_at, followup_json, created_at_secs, updated_at_secs";
 
-impl VaporStore {
-    /// Persists messaging v2 metadata for an inbox message id and prunes rows older than 7 days.
-    pub fn inbox_meta_put(&self, meta: &InboxMessageMeta, now: u64) -> Result<(), String> {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let conn = &guard.conn;
-        let cutoff = i64::try_from(now.saturating_sub(META_KEEP_SECS)).unwrap_or(0);
-        conn.execute(
-            "DELETE FROM session_inbox_meta WHERE created < ?1",
-            &[SqlVal::Int(cutoff)],
-        )?;
-        conn.execute(
-            "INSERT OR REPLACE INTO session_inbox_meta
-             (message_id, from_session, correlation_id, delivery_mode, expects_reply, reply_to_id, created)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            &[
-                SqlVal::Text(meta.message_id.clone()),
-                meta.from_session
-                    .clone()
-                    .map_or(SqlVal::Null, SqlVal::Text),
-                meta.correlation_id
-                    .clone()
-                    .map_or(SqlVal::Null, SqlVal::Text),
-                SqlVal::Text(meta.delivery_mode.as_str().to_owned()),
-                SqlVal::Int(i64::from(meta.expects_reply)),
-                meta.reply_to_id.clone().map_or(SqlVal::Null, SqlVal::Text),
-                SqlVal::Int(i64::try_from(meta.created).unwrap_or(i64::MAX)),
-            ],
-        )?;
-        Ok(())
-    }
+/// Called inside the inbox insert transaction, with the line's own key and timestamp.
+pub(crate) fn put_inbox_meta(
+    conn: &SqliteConn,
+    id: &str,
+    meta: &InboxMessageMeta,
+    now: u64,
+) -> Result<(), String> {
+    conn.execute(
+        "INSERT OR REPLACE INTO session_inbox_meta
+         (message_id, from_session, correlation_id, delivery_mode, expects_reply, reply_to_id, created)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        &[
+            id.into(),
+            meta.from_session
+                .clone()
+                .map_or(SqlVal::Null, SqlVal::Text),
+            meta.correlation_id
+                .clone()
+                .map_or(SqlVal::Null, SqlVal::Text),
+            SqlVal::Text(meta.delivery_mode.as_str().to_owned()),
+            SqlVal::Int(i64::from(meta.expects_reply)),
+            meta.reply_to_id.clone().map_or(SqlVal::Null, SqlVal::Text),
+            now.into(),
+        ],
+    )?;
+    Ok(())
+}
 
+pub(crate) fn get_inbox_meta(
+    conn: &SqliteConn,
+    message_id: &str,
+) -> Result<Option<InboxMessageMeta>, String> {
+    let rows = conn.query(
+        "SELECT message_id, from_session, correlation_id, delivery_mode, expects_reply, reply_to_id, created
+         FROM session_inbox_meta WHERE message_id = ?1 LIMIT 1",
+        &[message_id.into()],
+    )?;
+    Ok(rows.first().map(parse_meta_row))
+}
+
+impl VaporStore {
     /// Reads messaging v2 metadata for one inbox message id, if stored.
     pub fn inbox_meta_get(&self, message_id: &str) -> Result<Option<InboxMessageMeta>, String> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let conn = &guard.conn;
-        let rows = conn.query(
-            "SELECT message_id, from_session, correlation_id, delivery_mode, expects_reply, reply_to_id, created
-             FROM session_inbox_meta WHERE message_id = ?1 LIMIT 1",
-            &[SqlVal::Text(message_id.to_owned())],
-        )?;
-        Ok(rows.first().map(parse_meta_row))
-    }
-
-    /// Loads the `MessageDeliveryMode` for every queued/claimed inbox row of
-    /// `wrapper_session` in one query, avoiding nested store locks during claim planning.
-    pub fn inbox_meta_modes_for_wrapper(
-        &self,
-        wrapper_session: &str,
-    ) -> Result<std::collections::HashMap<String, MessageDeliveryMode>, String> {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let conn = &guard.conn;
-        let rows = conn.query(
-            "SELECT m.message_id, m.delivery_mode
-             FROM session_inbox_meta m
-             INNER JOIN session_inbox i ON i.id = m.message_id
-             WHERE i.wrapper_session = ?1 AND i.state IN ('queued', 'claimed')",
-            &[SqlVal::Text(wrapper_session.to_owned())],
-        )?;
-        let mut modes = std::collections::HashMap::with_capacity(rows.len());
-        for row in rows {
-            let id = row.get_string(0);
-            let mode = MessageDeliveryMode::parse(&row.get_string(1)).unwrap_or_default();
-            modes.insert(id, mode);
-        }
-        Ok(modes)
+        get_inbox_meta(&guard.conn, message_id)
     }
 
     /// Finds the original message metadata for a `correlation_id` (earliest row)
@@ -656,7 +633,14 @@ mod tests {
             reply_to_id: None,
             created: 1_000,
         };
-        store.inbox_meta_put(&meta, 1_000).unwrap();
+        let put = crate::landings::InboxPut {
+            id: &meta.message_id,
+            session: "session",
+            wrapper_session: "wrapper",
+            text: "Which build passed?",
+            source: "msg",
+        };
+        store.inbox_put_with_meta(&put, Some(&meta), 1_000).unwrap();
         assert_eq!(
             store.inbox_meta_get("msg/corr-1/1").unwrap(),
             Some(meta.clone())

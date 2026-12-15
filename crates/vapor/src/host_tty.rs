@@ -28,14 +28,47 @@ impl TermSize {
 #[cfg(unix)]
 mod imp {
     use super::TermSize;
-    use std::io;
+    use crate::autopilot::TermModes;
+    use std::io::{self, Write};
     use std::mem::MaybeUninit;
     use std::os::fd::RawFd;
-    use std::sync::Mutex;
+    use std::sync::{Mutex, OnceLock};
 
-    /// Terminal state to restore from a signal handler or panic hook. A plain `Mutex` is
-    /// enough: the handler path uses `try_lock`, so it can never deadlock against the owner.
+    // A stopped terminal can block a writer indefinitely. Keep the saved
+    // line discipline reachable without waiting for the output lock.
     static SAVED: Mutex<Option<(RawFd, libc::termios)>> = Mutex::new(None);
+    static MODES: Mutex<Option<TermModes>> = Mutex::new(None);
+
+    /// Observe only bytes sent to the host. A replacement client can draw
+    /// privately for some time before its keyboard and mouse modes take effect.
+    pub struct Output {
+        stdout: io::Stdout,
+        track: bool,
+    }
+
+    pub fn output() -> Output {
+        Output {
+            stdout: io::stdout(),
+            track: MODES.lock().unwrap_or_else(|e| e.into_inner()).is_some(),
+        }
+    }
+
+    impl Write for Output {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if !self.track {
+                return self.stdout.write(bytes);
+            }
+            let mut guard = MODES.lock().unwrap_or_else(|e| e.into_inner());
+            let modes = guard.as_mut().ok_or(io::ErrorKind::BrokenPipe)?;
+            let n = self.stdout.write(bytes)?;
+            modes.feed(&bytes[..n]);
+            Ok(n)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.stdout.flush()
+        }
+    }
 
     pub fn is_tty(fd: RawFd) -> bool {
         // SAFETY: `isatty` only inspects the descriptor.
@@ -75,70 +108,97 @@ mod imp {
         Ok(())
     }
 
-    pub fn enter_raw(fd: RawFd) -> io::Result<libc::termios> {
+    pub fn enter_raw(fd: RawFd) -> io::Result<()> {
         let original = get_attrs(fd)?;
         let mut raw = original;
         // SAFETY: `cfmakeraw` only mutates the provided struct.
         unsafe { libc::cfmakeraw(&mut raw) };
         raw.c_cc[libc::VMIN] = 1;
         raw.c_cc[libc::VTIME] = 0;
+        install_signal_restore()?;
+        let mut saved = SAVED.lock().unwrap_or_else(|e| e.into_inner());
         set_attrs(fd, &raw)?;
-        if let Ok(mut saved) = SAVED.lock() {
-            *saved = Some((fd, original));
-        }
-        install_signal_restore();
-        Ok(original)
+        *saved = Some((fd, original));
+        *MODES.lock().unwrap_or_else(|e| e.into_inner()) =
+            is_tty(STDOUT_FD).then(TermModes::default);
+        Ok(())
     }
 
-    pub fn restore(fd: RawFd, original: &libc::termios) {
-        let _ = set_attrs(fd, original);
-        if let Ok(mut saved) = SAVED.lock() {
-            *saved = None;
+    fn restore_attrs(saved: &mut Option<(RawFd, libc::termios)>) {
+        if let Some((fd, original)) = saved.take() {
+            let _ = set_attrs(fd, &original);
         }
     }
 
-    /// Restores the saved terminal state if a raw-mode session is active. Safe to call from
-    /// a panic hook; uses `try_lock` so it never blocks.
+    fn reset_output(modes: &mut Option<TermModes>) {
+        if let Some(modes) = modes.take().filter(TermModes::needs_reset) {
+            let mut out = io::stdout().lock();
+            let _ = out.write_all(&modes.reset_bytes());
+            let _ = out.flush();
+        }
+    }
+
+    pub fn restore() {
+        restore_attrs(&mut SAVED.lock().unwrap_or_else(|e| e.into_inner()));
+        reset_output(&mut MODES.lock().unwrap_or_else(|e| e.into_inner()));
+    }
+
+    /// A panic may have interrupted the thread holding either lock.
     pub fn restore_saved() {
-        if let Ok(saved) = SAVED.try_lock()
-            && let Some((fd, original)) = saved.as_ref()
-        {
-            let _ = set_attrs(*fd, original);
+        if let Ok(mut saved) = SAVED.try_lock() {
+            restore_attrs(&mut saved);
+        }
+        if let Ok(mut modes) = MODES.try_lock() {
+            reset_output(&mut modes);
         }
     }
 
-    extern "C" fn on_terminating_signal(signum: libc::c_int) {
-        restore_saved();
-        // SAFETY: re-raise with the default disposition so the exit status reflects the signal.
-        unsafe {
-            libc::signal(signum, libc::SIG_DFL);
-            libc::raise(signum);
-        }
-    }
-
-    fn install_signal_restore() {
-        use std::sync::Once;
-        static INSTALL: Once = Once::new();
-        INSTALL.call_once(|| {
-            for signum in [libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT] {
-                // SAFETY: installs a handler whose body only calls async-signal-safe
-                // `tcsetattr`/`signal`/`raise` behind a non-blocking `try_lock`.
-                unsafe {
-                    libc::signal(
-                        signum,
-                        on_terminating_signal as extern "C" fn(libc::c_int) as libc::sighandler_t,
-                    );
-                }
-            }
-            let previous = std::panic::take_hook();
-            std::panic::set_hook(Box::new(move |info| {
-                restore_saved();
-                previous(info);
-            }));
+    fn terminate(signal: i32) -> ! {
+        let mut saved = SAVED.lock().unwrap_or_else(|e| e.into_inner());
+        restore_attrs(&mut saved);
+        // A full output queue must not prevent termination. Give the last
+        // write and reset a bounded chance to drain before re-raising.
+        let (done, wait) = std::sync::mpsc::channel();
+        let _ = std::thread::Builder::new().spawn(move || {
+            reset_output(&mut MODES.lock().unwrap_or_else(|e| e.into_inner()));
+            let _ = done.send(());
         });
+        let _ = wait.recv_timeout(std::time::Duration::from_millis(200));
+        let _ = signal_hook::low_level::emulate_default_handler(signal);
+        std::process::exit(128 + signal);
     }
 
-    pub type SavedAttrs = libc::termios;
+    fn install_signal_restore() -> io::Result<()> {
+        static INSTALL: OnceLock<Result<(), io::ErrorKind>> = OnceLock::new();
+        INSTALL
+            .get_or_init(|| {
+                // Only the wakeup runs inside the signal handler. The listener can
+                // synchronize with the last write, allocate the reset, and flush it.
+                let mut signals = signal_hook::iterator::Signals::new([
+                    libc::SIGTERM,
+                    libc::SIGHUP,
+                    libc::SIGQUIT,
+                    libc::SIGINT,
+                ])
+                .map_err(|e| e.kind())?;
+                std::thread::Builder::new()
+                    .name("terminal-restore".into())
+                    .spawn(move || {
+                        if let Some(signal) = signals.forever().next() {
+                            terminate(signal);
+                        }
+                    })
+                    .map_err(|e| e.kind())?;
+                let previous = std::panic::take_hook();
+                std::panic::set_hook(Box::new(move |info| {
+                    restore_saved();
+                    previous(info);
+                }));
+                Ok(())
+            })
+            .map_err(io::Error::from)
+    }
+
     pub const STDIN_FD: RawFd = libc::STDIN_FILENO;
     pub const STDOUT_FD: RawFd = libc::STDOUT_FILENO;
 }
@@ -149,7 +209,6 @@ mod imp {
     use std::io;
 
     pub type RawFd = i32;
-    pub type SavedAttrs = ();
     pub const STDIN_FD: RawFd = 0;
     pub const STDOUT_FD: RawFd = 1;
 
@@ -159,15 +218,18 @@ mod imp {
     pub fn size(_fd: RawFd) -> Option<TermSize> {
         None
     }
-    pub fn enter_raw(_fd: RawFd) -> io::Result<SavedAttrs> {
+    pub fn enter_raw(_fd: RawFd) -> io::Result<()> {
         Err(io::Error::other("raw mode is only supported on unix"))
     }
-    pub fn restore(_fd: RawFd, _original: &SavedAttrs) {}
+    pub fn output() -> io::Stdout {
+        io::stdout()
+    }
+    pub fn restore() {}
     pub fn restore_saved() {}
 }
 
 /// Puts the terminal back as it was before raw mode, when a raw-mode session is active.
-/// Never blocks, so a panic hook may call it.
+/// A panic hook may call it without taking the terminal lock twice.
 pub fn restore_terminal() {
     imp::restore_saved();
 }
@@ -185,9 +247,9 @@ pub fn current_size() -> Option<TermSize> {
 }
 
 /// Puts the terminal on stdin into raw mode and restores it when dropped.
-pub struct RawModeGuard {
-    original: imp::SavedAttrs,
-}
+pub struct RawModeGuard(());
+
+pub(crate) use imp::output;
 
 impl RawModeGuard {
     /// Enters raw mode on stdin. Returns `Ok(None)` when stdin is not a terminal (piped
@@ -196,14 +258,14 @@ impl RawModeGuard {
         if !imp::is_tty(imp::STDIN_FD) {
             return Ok(None);
         }
-        let original = imp::enter_raw(imp::STDIN_FD)?;
-        Ok(Some(Self { original }))
+        imp::enter_raw(imp::STDIN_FD)?;
+        Ok(Some(Self(())))
     }
 }
 
 impl Drop for RawModeGuard {
     fn drop(&mut self) {
-        imp::restore(imp::STDIN_FD, &self.original);
+        imp::restore();
     }
 }
 
@@ -260,13 +322,13 @@ mod tests {
         );
         assert_ne!(before & libc::ICANON, 0);
 
-        let original = imp::enter_raw(fd).expect("enter raw mode");
+        imp::enter_raw(fd).expect("enter raw mode");
         let raw = lflag(fd);
         assert_eq!(raw & libc::ECHO, 0, "raw mode must not echo input");
         assert_eq!(raw & libc::ICANON, 0, "raw mode must not line-buffer input");
         assert_eq!(raw & libc::ISIG, 0, "Ctrl-C must reach the child as a byte");
 
-        imp::restore(fd, &original);
+        imp::restore();
         // `PENDIN` is kernel bookkeeping the tty sets by itself when canonical mode returns.
         assert_eq!(
             lflag(fd) & !libc::PENDIN,

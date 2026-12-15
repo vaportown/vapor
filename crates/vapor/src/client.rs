@@ -368,6 +368,18 @@ struct PersistedPool {
     handoffs: Vec<HandoffReceipt>,
 }
 
+fn removal_conflict(id: &AccountId, count: Option<u32>) -> String {
+    let sessions = match count {
+        Some(1) => "one active session".to_owned(),
+        Some(n) => format!("{n} active sessions"),
+        None => "active sessions".to_owned(),
+    };
+    format!(
+        "Harness `{}` has {sessions}. Check `vapor sessions` and wait for the work to finish before removal.",
+        id.0
+    )
+}
+
 /// Standalone local pool backed by `PoolLedger` and optional JSON file persistence.
 #[derive(Debug)]
 pub struct LocalPoolStore {
@@ -558,10 +570,7 @@ impl LocalPoolStore {
             .remove_account(id, force)
             .map_err(|err| match err {
                 RemoveAccountError::NotFound => format!("harness `{}` not found", id.0),
-                RemoveAccountError::ActiveSessions(n) => format!(
-                    "harness `{}` has {n} active session(s) (pass `--force` to revoke and remove)",
-                    id.0
-                ),
+                RemoveAccountError::ActiveSessions(n) => removal_conflict(id, Some(n)),
             })?;
         self.persist_locked(&guard)?;
         Ok(RemoveAccountResponse {
@@ -1212,18 +1221,10 @@ impl VaporClient {
                     return Err(format!("harness `{}` not found", account_id.0));
                 }
                 Ok(resp) if resp.status == 409 => {
-                    if let Ok(conflict) =
-                        serde_json::from_slice::<RemoveAccountConflict>(&resp.body)
-                    {
-                        return Err(format!(
-                            "harness `{}` has {} active session(s) (pass `--force` to revoke and remove)",
-                            account_id.0, conflict.active_sessions
-                        ));
-                    }
-                    return Err(format!(
-                        "harness `{}` has active sessions (pass `--force` to revoke and remove)",
-                        account_id.0
-                    ));
+                    let count = serde_json::from_slice::<RemoveAccountConflict>(&resp.body)
+                        .ok()
+                        .map(|conflict| conflict.active_sessions);
+                    return Err(removal_conflict(account_id, count));
                 }
                 Ok(resp) => {
                     return Err(format!("vapord {path} returned HTTP {}", resp.status));
@@ -4428,6 +4429,9 @@ exit 1
                 })
                 .unwrap()
                 .expect("lease");
+            let conflict = store.remove_account(&lease.account_id, false).unwrap_err();
+            assert!(conflict.contains("vapor sessions"));
+            assert!(!conflict.contains("--force"));
             assert!(store.renew_lease(lease.token, 120).unwrap());
             store.release_lease(lease.token).unwrap();
         }

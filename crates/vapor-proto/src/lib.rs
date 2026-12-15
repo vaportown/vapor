@@ -1076,6 +1076,8 @@ impl InboxSettle {
     /// The wrapper typed the message and left it for the person to submit. The session
     /// has not received it.
     pub const LEFT_IN_EDITOR: &'static str = "left_in_editor";
+    /// The complete line would exceed the typing limit. Nothing was typed.
+    pub const TOO_LONG: &'static str = "too_long";
 }
 
 /// Request payload for `POST /v1/dispatch`.
